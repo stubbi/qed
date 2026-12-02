@@ -1,0 +1,125 @@
+# Operations
+
+How to run the worker and the verifier. The design is in [verification.md](verification.md). The
+Kubernetes manifests live in `stubbi/cloud` (`deploy/apps/qed`); this page lists what they need from
+the engine.
+
+## Binaries
+
+| Binary | Where it runs | What it does |
+| --- | --- | --- |
+| `qed-worker` | Deployment in namespace `qed` | Ingest, the job queue, run orchestration, head signing, Rekor anchoring, sweeps, metrics |
+| `qed-verify` | Step pods, and on a witness's own machine | The pipeline steps, the measuring shim, references, witness runs |
+| `qed-export` | Step pods (verify image) | Writes NDJSON exports; one build per toolchain |
+
+## Commands
+
+```
+qed-worker migrate                       apply migrations
+qed-worker serve                         job loops, housekeeping, /metrics and /healthz
+qed-worker drain                         run jobs until the queue is empty, then stop
+qed-worker keygen                        new log signing key (prints the seed once)
+qed-worker sign-head                     sign the head now and anchor it
+qed-worker verify-log                    re-check every link, every stored attestation, the latest head
+qed-worker ingest-catalogue --repo … --feed … --source-id … --environment … --layout …
+qed-worker ingest-releases …             a library's release tags as projects
+qed-worker ingest-reservoir --index …    every buildable, OSI-licensed package version
+qed-worker submit-project --repo … --commit … --environment …
+qed-worker register-witness --key-id … --public-key … --name … [--url …] [--qed-operated]
+qed-worker submit-witness-run <file>
+
+qed-verify run --env <env.json> --spec <spec.json> --out <attestation.json> [--blobs <dir>]
+qed-verify reference --env <env.json> --out <reference.json>
+qed-verify inspect --export <file> <name>…
+qed-verify witness keygen --out <key>
+qed-verify witness run --env … --spec … --key … --out <signed.json>
+```
+
+`qed-verify run` exits 0 on pass, 1 on fail and 3 on fault.
+
+## Configuration of `qed-worker`
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DATABASE_URL` | required | Postgres |
+| `QED_WORKER_ID` | `worker-<random>` | Lease owner name; unique per replica |
+| `QED_ENVIRONMENTS` | `/opt/qed/environments` | Directory of `env-*.json` files (toolchain, packages, kernels, profile, image digests) |
+| `QED_DEFAULT_ENVIRONMENT` | none | Environment for candidates that name none |
+| `QED_BLOB_DIR` | `/var/lib/qed/blobs` | Local blob store directory |
+| `QED_BLOB_BUCKET`, `QED_BLOB_REGION` (`fsn1`), `QED_BLOB_ENDPOINT`, `QED_BLOB_PREFIX` | none | S3-compatible blob store; used when the bucket is set |
+| `QED_LOG_KEY` | none | Base64 Ed25519 seed of the log signing key. From 1Password; without it no head is signed |
+| `QED_REKOR_URL` | none | `https://rekor.sigstore.dev`, or `memory` for tests; unset means no anchoring |
+| `QED_EXECUTOR` | `local` | `local` (bubblewrap) or `kube` |
+| `QED_SANDBOX` | `bwrap` | Local sandbox; `none` only for tests on machines without bubblewrap |
+| `QED_WORK_ROOT` | `/var/tmp` | Where local runs make their work directories |
+| `QED_CLASSES` | `S=2,M=1,L=1,XL=0` | Concurrent jobs per cost class |
+| `QED_LEASE_SECS` | 120 | Job lease; renewed every third of it |
+| `QED_HEAD_INTERVAL_SECS` | 3600 | Head signing interval |
+| `QED_METRICS_ADDR` | none (off) | `/metrics` and `/healthz`, for example `0.0.0.0:9184` |
+| `QED_KEEP_EXPORTS_UP_TO` | 256 MiB | Store exports up to this many bytes in the blob store |
+| `PISA_URL` | none | PISA client, off when unset; never a verdict source |
+| `QED_NAMESPACE`, `QED_VERIFY_IMAGE`, `QED_RUNTIME_CLASS` | `qed-verify`, none, `gvisor-lean` | Kubernetes executor |
+
+## What the Kubernetes manifests need
+
+- **Namespaces.** `qed` for the worker and the site; `qed-verify` for step pods.
+- **RBAC.** A Role in `qed-verify` for the worker's service account: `pods` create, get, list, delete;
+  `pods/log` get. Nothing else, and no ClusterRole.
+- **Step pods.** No service account token, no secrets, public verify image (no pull secret),
+  RuntimeClass `gvisor-lean` on the tainted node pool. Requests and limits for CPU, memory and
+  `ephemeral-storage` (1 GiB request, 8 GiB limit); every `emptyDir` has a `sizeLimit`.
+- **Work volume.** One per run, mounted at `/work` by the orchestrator and the step pods; step pods
+  are pinned to the orchestrator's node.
+- **NetworkPolicies.** Default deny in `qed-verify`. Pods labelled `qed.so/network: fetch` may reach
+  the git hosts and the Mathlib cache by FQDN; pods labelled `none` reach nothing.
+- **Secrets** (1Password items, read only by the worker): `qed-database-url`, `qed-log-key`, the S3
+  keys for the blob bucket.
+- **Buckets.** One for blobs (logs, attestations, exports), versioned; one public bucket for the log
+  mirror.
+
+## Metrics
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `qed_runs_total` | counter | `result` |
+| `qed_run_seconds` | histogram | |
+| `qed_step_seconds` | histogram | `kind`, `verdict` |
+| `qed_jobs` | gauge | `kind`, `state` |
+| `qed_log_head_seq` | gauge | |
+
+Alerts to add in `stubbi/cloud`: no head signed for two intervals; `qed_jobs{state="queued"}`
+growing for an hour with no `qed_runs_total` increase; a run share of `fault` above 20 % over an
+hour; `verify-log` failing (run it as a CronJob).
+
+Logs are JSON lines from `tracing`. OpenTelemetry traces are not wired yet.
+
+## Runbook
+
+- **The log does not verify.** `qed-worker verify-log` names the first broken entry or the stored
+  attestation that no longer matches. Stop the worker, keep the database as it is, and compare with
+  the public mirror and the heads in Rekor. Do not repair rows by hand.
+- **Jobs stuck in `running`.** Housekeeping releases expired leases every 15 seconds and marks the runs
+  they left behind abandoned. A job stuck longer than its lease means no worker is running
+  housekeeping.
+- **Many faults.** Look at the reason of the first faulted step. Exit 137 is the out-of-memory
+  killer: lower the class concurrency or raise the pod limit. A time limit means the class is wrong
+  for the job.
+- **Rotating the log key.** `qed-worker keygen`, store the seed in 1Password, deploy. The worker
+  publishes the new key when it first signs; old heads keep their key id and stay verifiable.
+
+## Local development
+
+```
+scripts/dev-db.sh                                   # or any Postgres; tests use DATABASE_URL
+export DATABASE_URL=postgres://qed@127.0.0.1:5433/qed
+qed-worker migrate
+qed-worker ingest-catalogue … --limit 30
+QED_CLASSES=S=0,M=1 qed-worker drain
+qed-worker sign-head && qed-worker verify-log
+```
+
+The attack corpus needs a toolchain and an environment file:
+
+```
+QED_TEST_ENV=/path/env-test-v4.33.1-core.json cargo test -p qed-verify --test attacks -- --test-threads=1
+```

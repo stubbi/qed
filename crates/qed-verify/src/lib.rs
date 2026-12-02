@@ -1,0 +1,12 @@
+//! The QED verifier.
+//!
+//! [`export`] reads Lean exports and [`analysis`] concludes from them: that is the trusted half of
+//! every verdict. [`pipeline`] runs the steps of a pair or a project with any [`pipeline::Executor`]
+//! and seals the attestation; [`local`] runs one step on this machine in a bubblewrap sandbox.
+
+pub mod analysis;
+pub mod env;
+pub mod export;
+pub mod local;
+pub mod pipeline;
+pub mod spec;

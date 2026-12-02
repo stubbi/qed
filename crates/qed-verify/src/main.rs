@@ -1,3 +1,312 @@
-fn main() {
-    println!("qed-verify");
+//! `qed-verify`: run a verification here, or as a witness, or build a toolchain's reference table.
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+use qed_core::blob::LocalBlobStore;
+use qed_verify::env::{Environment, Reference};
+use qed_verify::export::{Export, Limits};
+use qed_verify::local::Sandbox;
+use qed_verify::pipeline::{self, Context, LocalExecutor, PrintObserver};
+use qed_verify::spec::Spec;
+
+#[derive(Parser)]
+#[command(name = "qed-verify", version, about = "The QED verifier")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(clap::Args, Clone)]
+struct RunArgs {
+    /// The environment file (toolchain, libraries, exporter, kernels).
+    #[arg(long)]
+    env: PathBuf,
+    /// The candidate: a pair or a project, as JSON.
+    #[arg(long)]
+    spec: PathBuf,
+    /// Where the sealed attestation is written.
+    #[arg(long)]
+    out: PathBuf,
+    /// Where step logs and kept exports are stored (content-addressed).
+    #[arg(long, default_value = "qed-blobs")]
+    blobs: PathBuf,
+    /// The run's work directory; a fresh one under /var/tmp by default. Removed unless --keep.
+    #[arg(long)]
+    work: Option<PathBuf>,
+    #[arg(long)]
+    keep: bool,
+    /// `bwrap` (needs root) or `none` (only on a machine you throw away).
+    #[arg(long, default_value = "bwrap")]
+    sandbox: String,
+    /// Exports up to this many bytes are kept in the blob store.
+    #[arg(long, default_value_t = 256 << 20)]
+    keep_exports_up_to: u64,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Verify a candidate (pair or project) and write its attestation.
+    Run(RunArgs),
+    /// Build the reference table of a toolchain's own constants: every constant of `Init`, which every
+    /// module that is not a `prelude` file imports, so that no other module can declare one of its names.
+    Reference {
+        #[arg(long)]
+        env: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value = "bwrap")]
+        sandbox: String,
+    },
+    /// Parse an export and print what QED reads from it.
+    Inspect { export: PathBuf, names: Vec<String> },
+    /// The measuring shim the sandbox runs in front of every step (internal).
+    #[command(hide = true)]
+    Measure {
+        #[arg(long)]
+        stats: PathBuf,
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
+    /// Witness tools: make a key, or run a candidate and sign the result.
+    #[command(subcommand)]
+    Witness(WitnessCmd),
+}
+
+#[derive(Subcommand)]
+enum WitnessCmd {
+    /// Make an ed25519 key. Prints the public key and key id; register them with QED.
+    Keygen {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Run a candidate as a witness and write a signed submission for POST /api/v1/witness-runs.
+    Run {
+        #[command(flatten)]
+        run: RunArgs,
+        /// The witness's key file (from `witness keygen`).
+        #[arg(long)]
+        key: PathBuf,
+    },
+}
+
+fn sandbox_of(s: &str) -> anyhow::Result<Sandbox> {
+    match s {
+        "bwrap" => {
+            anyhow::ensure!(
+                Sandbox::available(),
+                "the bubblewrap sandbox is not available here (it needs root, bwrap and setpriv); nothing was run"
+            );
+            Ok(Sandbox::Bwrap)
+        }
+        "none" => {
+            eprintln!("warning: running without a sandbox; the record says so");
+            Ok(Sandbox::None)
+        }
+        other => anyhow::bail!("unknown sandbox {other:?}; use bwrap or none"),
+    }
+}
+
+async fn run(
+    args: &RunArgs,
+    runner: &str,
+    operated_by: &str,
+) -> anyhow::Result<pipeline::RunOutput> {
+    let env = Environment::load(&args.env)?;
+    let (reference, reference_sha256) = Reference::load(&env.reference)?;
+    let spec: Spec = serde_json::from_slice(&std::fs::read(&args.spec)?)?;
+    let sandbox = sandbox_of(&args.sandbox)?;
+    let executor = LocalExecutor::new(sandbox);
+    let blobs = LocalBlobStore::new(&args.blobs);
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let work = match &args.work {
+        Some(w) => w.clone(),
+        None => PathBuf::from("/var/tmp").join(format!("qed-run-{run_id}")),
+    };
+    std::fs::create_dir_all(&work)?;
+    std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    let ctx = Context {
+        env: &env,
+        reference: &reference,
+        reference_sha256,
+        executor: &executor,
+        blobs: &blobs,
+        observer: &PrintObserver,
+        work: work.clone(),
+        run_id,
+        runner: runner.into(),
+        operated_by: operated_by.into(),
+        keep_exports_up_to: args.keep_exports_up_to,
+        limits: Limits::default(),
+    };
+    let out = match &spec {
+        Spec::Pair(p) => pipeline::run_pair(&ctx, p).await,
+        Spec::Project(p) => pipeline::run_project(&ctx, p).await,
+    };
+    if !args.keep {
+        let _ = std::fs::remove_dir_all(&work);
+    }
+    out
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    if let Cmd::Measure { stats, argv } = &cli.cmd {
+        qed_verify::local::measure_main(stats, argv);
+    }
+    tokio::runtime::Runtime::new()?.block_on(async_main(cli))
+}
+
+async fn async_main(cli: Cli) -> anyhow::Result<()> {
+    match cli.cmd {
+        Cmd::Measure { .. } => unreachable!("handled before the runtime starts"),
+        Cmd::Run(args) => {
+            let out = run(&args, "qed", "qed").await?;
+            let a = &out.attestation;
+            std::fs::write(&args.out, serde_json::to_vec_pretty(a)?)?;
+            std::fs::write(
+                args.out.with_extension("declarations.json"),
+                serde_json::to_vec_pretty(&out.declarations)?,
+            )?;
+            println!(
+                "{} {} {}",
+                a.claim.result.as_str(),
+                a.attestation_sha256,
+                a.claim.reason
+            );
+            std::process::exit(match a.claim.result {
+                qed_core::run::RunResult::Pass => 0,
+                qed_core::run::RunResult::Fail => 1,
+                qed_core::run::RunResult::Fault => 3,
+            });
+        }
+        Cmd::Reference { env, out, sandbox } => {
+            let env = Environment::load(&env)?;
+            let sandbox = sandbox_of(&sandbox)?;
+            let dir = PathBuf::from("/var/tmp").join(format!("qed-ref-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir)?;
+            std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+            let file = dir.join("reference.ndjson");
+            let cmd = qed_verify::local::Command {
+                argv: vec![
+                    env.exporter.display().to_string(),
+                    "--all".into(),
+                    "Init".into(),
+                ],
+                env: vec![
+                    (
+                        "LEAN_PATH".into(),
+                        env.toolchain_dir.join("lib/lean").display().to_string(),
+                    ),
+                    (
+                        "LEAN_SYSROOT".into(),
+                        env.toolchain_dir.display().to_string(),
+                    ),
+                    ("LEAN_ABORT_ON_PANIC".into(), "1".into()),
+                ],
+                cwd: PathBuf::from("/tmp"),
+                ro: env.mounts(),
+                rw: vec![],
+                stdout_to: Some(file.clone()),
+                network: false,
+                timeout: std::time::Duration::from_secs(3600),
+                max_file_bytes: 8 << 30,
+            };
+            let o = qed_verify::local::run(sandbox, &cmd, &mut |b| {
+                eprint!("{}", String::from_utf8_lossy(b))
+            })?;
+            anyhow::ensure!(o.ok(), "the exporter failed: {o:?}");
+            let e = Export::parse(std::fs::File::open(&file)?, Limits::default())?;
+            let r = Reference {
+                toolchain: env.toolchain.clone(),
+                lean_githash: e.meta.lean_githash.clone(),
+                export_sha256: e.sha256.clone(),
+                constants: e.local_table(),
+            };
+            std::fs::write(&out, serde_json::to_vec(&r)?)?;
+            let _ = std::fs::remove_dir_all(&dir);
+            println!(
+                "{} constants, export {} ({} bytes), {:.1}s",
+                r.constants.len(),
+                e.sha256,
+                e.bytes,
+                o.wall_ms as f64 / 1000.0
+            );
+        }
+        Cmd::Inspect { export, names } => {
+            let t = std::time::Instant::now();
+            let e = Export::parse(std::fs::File::open(&export)?, Limits::default())?;
+            println!(
+                "{} declarations, {} expressions, {} names, {} levels; sha256 {}; format {}; Lean {}; read in {:.2}s",
+                e.consts.len(),
+                e.exprs_count(),
+                e.names_count(),
+                e.levels_count(),
+                e.sha256,
+                e.meta.format_version,
+                e.meta.lean_version,
+                t.elapsed().as_secs_f64()
+            );
+            for n in names {
+                match e.index_of(&n) {
+                    None => println!("{n}: not in the export"),
+                    Some(i) => {
+                        let c = &e.consts[i];
+                        println!(
+                            "{n}: {} type {} statement {} closure {} local {} axioms {:?}",
+                            c.kind.as_str(),
+                            qed_verify::export::hx(&e.type_hash(c)),
+                            qed_verify::export::hx(&e.statement_hash(i)),
+                            qed_verify::export::hx(&e.closure_hash(i)),
+                            qed_verify::export::hx(&e.local_hash(i)),
+                            e.axioms(i)
+                        );
+                        for u in e.uses(i) {
+                            let j = e.index_of(&u).expect("declared");
+                            println!(
+                                "    uses {u} closure {}",
+                                qed_verify::export::hx(&e.closure_hash(j))
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Cmd::Witness(WitnessCmd::Keygen { out }) => {
+            use base64::Engine;
+            let key = qed_core::witness::generate_key();
+            let b64 = base64::engine::general_purpose::STANDARD;
+            std::fs::write(&out, b64.encode(key.to_bytes()))?;
+            std::fs::set_permissions(&out, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+            println!("key_id {}", qed_core::log::key_id(&key.verifying_key()));
+            println!("public_key {}", b64.encode(key.verifying_key().as_bytes()));
+        }
+        Cmd::Witness(WitnessCmd::Run { run: args, key }) => {
+            use base64::Engine;
+            let seed = base64::engine::general_purpose::STANDARD
+                .decode(std::fs::read_to_string(&key)?.trim())?;
+            let seed: [u8; 32] = seed
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("a witness key is 32 bytes"))?;
+            let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+            let kid = qed_core::log::key_id(&key.verifying_key());
+            let out = run(&args, &kid, "witness").await?;
+            let payload = qed_core::witness::WitnessRun {
+                schema: qed_core::witness::SCHEMA.into(),
+                witness: kid,
+                subject_sha256: out.attestation.subject.digest()?,
+                declarations: out.declaration_hashes(),
+                attestation: out.attestation,
+                submitted_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            };
+            let signed = qed_core::witness::sign(&key, payload)?;
+            std::fs::write(&args.out, serde_json::to_vec_pretty(&signed)?)?;
+            println!(
+                "{} {}",
+                signed.payload.attestation.claim.result.as_str(),
+                signed.payload.attestation.attestation_sha256
+            );
+        }
+    }
+    Ok(())
 }
