@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ meta.title }}</title>
+<meta name="description" content="{{ meta.description }}">
+<link rel="canonical" href="{{ meta.canonical }}">
+{%- if let Some(r) = meta.refresh %}
+<noscript><meta http-equiv="refresh" content="{{ r }}"></noscript>
+{%- endif %}
+{%- if let Some(robots) = meta.robots %}
+<meta name="robots" content="{{ robots }}">
+{%- endif %}
+<link rel="stylesheet" href="{{ chrome.css }}">
+{%- for f in chrome.preload %}
+<link rel="preload" href="{{ f }}" as="font" type="font/woff2" crossorigin>
+{%- endfor %}
+<link rel="icon" href="{{ chrome.favicon_svg }}" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="32x32">
+<link rel="apple-touch-icon" href="{{ chrome.touch_icon }}">
+<link rel="manifest" href="/site.webmanifest">
+<meta name="theme-color" content="#f3f4ef" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0f1318" media="(prefers-color-scheme: dark)">
+<link rel="search" type="application/opensearchdescription+xml" title="QED" href="/opensearch.xml">
+<link rel="alternate" type="application/atom+xml" title="QED: recently verified theorems" href="/feed.xml">
+{%- if let Some(feed) = meta.feed %}
+<link rel="alternate" type="application/atom+xml" title="{{ feed.0 }}" href="{{ feed.1 }}">
+{%- endif %}
+{%- if let Some(md) = meta.markdown %}
+<link rel="alternate" type="text/markdown" href="{{ md }}">
+{%- endif %}
+<meta property="og:site_name" content="QED">
+<meta property="og:type" content="{{ meta.og_type }}">
+<meta property="og:title" content="{{ meta.og_title }}">
+<meta property="og:description" content="{{ meta.description }}">
+<meta property="og:url" content="{{ meta.canonical }}">
+<meta property="og:image" content="{{ meta.og_image }}">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="{{ meta.og_image_alt }}">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="{{ meta.og_title }}">
+<meta name="twitter:description" content="{{ meta.description }}">
+<meta name="twitter:image" content="{{ meta.og_image }}">
+<script type="application/ld+json">{{ meta.json_ld|safe }}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+{%- if chrome.fixtures %}
+<div class="fixture" role="note"><div class="wrap"><b>Development data.</b> The verdicts on this server are fixtures written by the seed tool. They are not verifications.</div></div>
+{%- endif %}
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="/" aria-label="QED, home">QED<span class="sq" aria-hidden="true"></span></a>
+    <nav class="nav" aria-label="Main">
+      <a href="/f"{% if chrome.nav == "fields" %} aria-current="page"{% endif %}>Fields</a>
+      <a href="/p"{% if chrome.nav == "projects" %} aria-current="page"{% endif %}>Projects</a>
+      <a href="/s"{% if chrome.nav == "sources" %} aria-current="page"{% endif %}>Sources</a>
+      <a href="/log"{% if chrome.nav == "log" %} aria-current="page"{% endif %}>Log</a>
+      <a href="/submit"{% if chrome.nav == "submit" %} aria-current="page"{% endif %}>Submit</a>
+      <a href="/api"{% if chrome.nav == "api" %} aria-current="page"{% endif %}>API</a>
+      <a href="/about"{% if chrome.nav == "about" %} aria-current="page"{% endif %}>About</a>
+    </nav>
+    {%- if chrome.nav != "home" && chrome.nav != "search" %}
+    <form class="hsearch" role="search" action="/search" method="get">
+      <label class="sr-only" for="hq">Search verified theorems</label>
+      <input id="hq" type="search" name="q" placeholder="Search theorems" autocomplete="off">
+      <button type="submit">Search</button>
+    </form>
+    {%- endif %}
+  </div>
+</header>
+<main id="main" tabindex="-1">
+<div class="wrap">
+{%- if !chrome.crumbs.is_empty() %}
+<nav class="crumbs" aria-label="Breadcrumb"><ol>
+{%- for c in chrome.crumbs %}
+{%- if loop.last %}<li><span aria-current="page">{{ c.0 }}</span></li>{% else %}<li><a href="{{ c.1 }}">{{ c.0 }}</a></li>{% endif %}
+{%- endfor %}
+</ol></nav>
+{%- endif %}
+{% block main %}{% endblock %}
+</div>
+</main>
+<footer class="foot">
+  <div class="wrap cols">
+    <div class="stack">
+      <p><b>QED</b> lists Lean theorems that QED verified itself: a sandboxed build, an export of the compiled environment, a replay through six kernels and an axiom check. Each run is sealed in a hash-chained log with a signed head.</p>
+      <p class="small">QED checks the Lean statement shown on each page. It does not check whether a statement means what its authors say about it in prose.</p>
+    </div>
+    <nav aria-label="Site">
+      <a href="/about">About</a>
+      <a href="/search">Search</a>
+      <a href="/log">Log</a>
+      <a href="/status">Status</a>
+      <a href="/witness">Run a witness</a>
+      <a href="/api">REST API</a>
+      <a href="/mcp">MCP server</a>
+      <a href="/feed.xml">Atom feed</a>
+      <a href="/llms.txt">llms.txt</a>
+      <a href="{{ chrome.repo_url }}">Source code</a>
+    </nav>
+  </div>
+</footer>
+<script src="{{ chrome.js }}" defer></script>
+</body>
+</html>

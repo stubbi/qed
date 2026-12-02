@@ -1,0 +1,125 @@
+{
+ "commit": "507f8da1199633a19dd9f6836ad423c38a89a55f",
+ "steps": [
+  {
+   "key": "fetch",
+   "name": "Fetch source",
+   "command": "git clone --no-hardlinks file:///home/claude/qed-web-work/runs/src/qed-dev-examples /tmp/qedrun-qed-dev-examples",
+   "started_at": "2026-12-02T12:56:29Z",
+   "finished_at": "2026-12-02T12:56:29Z",
+   "seconds": 0.042,
+   "exit_code": 0,
+   "log": "$ git clone --no-hardlinks file:///home/claude/qed-web-work/runs/src/qed-dev-examples /tmp/qedrun-qed-dev-examples\nCloning into '/tmp/qedrun-qed-dev-examples'...\n[exit 0 after 0.04 s]\n$ git -C qedrun-qed-dev-examples rev-parse HEAD\n507f8da1199633a19dd9f6836ad423c38a89a55f\n",
+   "outputs": {
+    "commit": "507f8da1199633a19dd9f6836ad423c38a89a55f"
+   }
+  },
+  {
+   "key": "resolve",
+   "name": "Resolve dependencies",
+   "command": "lake update -v",
+   "started_at": "2026-12-02T12:56:29Z",
+   "finished_at": "2026-12-02T12:56:29Z",
+   "seconds": 0.064,
+   "exit_code": 0,
+   "log": "$ lake update -v\ninfo: QedExamples: no previous manifest, creating one from scratch\ninfo: toolchain not updated; already up-to-date\n[exit 0 after 0.06 s]\n",
+   "outputs": {
+    "manifest_sha256": "25f82dc8c4e758e4f72b62e65a972fc06c99c364fdd59614dcb5705630189ab4"
+   }
+  },
+  {
+   "key": "build",
+   "name": "Build",
+   "command": "lake build -v",
+   "started_at": "2026-12-02T12:56:29Z",
+   "finished_at": "2026-12-02T12:56:30Z",
+   "seconds": 1.054,
+   "exit_code": 0,
+   "log": "$ lake build -v\n\u2714 [0/6] Ran job computation\n\u2714 [1/6] Ran QedExamples:extraDep\n\u26a0 [2/6] Built QedExamples.Basic (634ms)\ntrace: .> LEAN_PATH=/tmp/qedrun-qed-dev-examples/.lake/build/lib/lean /home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0/bin/lean /tmp/qedrun-qed-dev-examples/QedExamples/Basic.lean -o /tmp/qedrun-qed-dev-examples/.lake/build/lib/lean/QedExamples/Basic.olean -i /tmp/qedrun-qed-dev-examples/.lake/build/lib/lean/QedExamples/Basic.ilean -c /tmp/qedrun-qed-dev-examples/.lake/build/ir/QedExamples/Basic.c --setup /tmp/qedrun-qed-dev-examples/.lake/build/ir/QedExamples/Basic.setup.json --json\nwarning: QedExamples/Basic.lean:23:28: This simp argument is unused:\n  Nat.mul_add\n\nHint: Omit it from the simp argument list.\n  [apply] simp only [Nat.add_mul, Nat.mul_one, Nat.one_mul]\n\nNote: This linter can be disabled with `set_option linter.unusedSimpArgs false`\n\u2714 [3/6] Ran QedExamples.Basic:irArts\n\u2139 [4/6] Built QedExamples (248ms)\ntrace: .> LEAN_PATH=/tmp/qedrun-qed-dev-examples/.lake/build/lib/lean /home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0/bin/lean /tmp/qedrun-qed-dev-examples/QedExamples.lean -o /tmp/qedrun-qed-dev-examples/.lake/build/lib/lean/QedExamples.olean -i /tmp/qedrun-qed-dev-examples/.lake/build/lib/lean/QedExamples.ilean -c /tmp/qedrun-qed-dev-examples/.lake/build/ir/QedExamples.c --setup /tmp/qedrun-qed-dev-examples/.lake/build/ir/QedExamples.setup.json --json\n\u2714 [5/6] Ran QedExamples:irArts\n\u2714 [6/6] Ran QedExamples/QedExamples:default\nBuild completed successfully (6 jobs).\n[exit 0 after 1.05 s]\n"
+  },
+  {
+   "key": "export",
+   "name": "Export",
+   "command": "lake env leanexport QedExamples.Basic > export.ndjson",
+   "started_at": "2026-12-02T12:56:30Z",
+   "finished_at": "2026-12-02T12:56:54Z",
+   "seconds": 24.056,
+   "exit_code": 0,
+   "log": "$ lake env leanexport QedExamples.Basic > export.ndjson\n[exit 0 after 24.06 s]\nwrote export.ndjson: 347836464 bytes, sha256 930446f9c39e9a736a9ff7329148b2a2e34622bc33b5e1b5741e3bbd18fae169\n",
+   "outputs": {
+    "export_sha256": "930446f9c39e9a736a9ff7329148b2a2e34622bc33b5e1b5741e3bbd18fae169",
+    "export_bytes": "347836464"
+   }
+  },
+  {
+   "key": "kernel:Lean default",
+   "name": "Kernel: Lean default",
+   "command": "lake env leanchecker QedExamples.Basic",
+   "started_at": "2026-12-02T12:56:55Z",
+   "finished_at": "2026-12-02T12:56:56Z",
+   "seconds": 0.696,
+   "exit_code": 0,
+   "log": "$ lake env leanchecker QedExamples.Basic\n[exit 0 after 0.70 s]\n"
+  },
+  {
+   "key": "kernel:Lean paranoid",
+   "name": "Kernel: Lean paranoid",
+   "command": "leanchecker-paranoid --from-export export.ndjson",
+   "started_at": "2026-12-02T12:56:56Z",
+   "finished_at": "2026-12-02T12:58:40Z",
+   "seconds": 104.527,
+   "exit_code": 0,
+   "log": "$ leanchecker-paranoid --from-export export.ndjson\nLean default kernel accepts the solution\n[exit 0 after 104.53 s]\n"
+  },
+  {
+   "key": "kernel:nanoda",
+   "name": "Kernel: nanoda",
+   "command": "nanoda_bin nanoda.json",
+   "started_at": "2026-12-02T12:58:40Z",
+   "finished_at": "2026-12-02T12:59:45Z",
+   "seconds": 64.786,
+   "exit_code": 0,
+   "log": "$ nanoda_bin nanoda.json\nChecked 59994 declarations with no typechecker errors, 1 pretty printer errors: [\n    \"Unable to print axioms\",\n]\n[exit 0 after 64.79 s]\n"
+  },
+  {
+   "key": "kernel:lean4lean",
+   "name": "Kernel: lean4lean",
+   "command": "lean4lean --import export.ndjson",
+   "started_at": "2026-12-02T12:59:45Z",
+   "finished_at": "2026-12-02T13:01:41Z",
+   "seconds": 115.965,
+   "exit_code": 0,
+   "log": "$ lean4lean --import export.ndjson\n[anonymous]:thmDecl _private.Init.Data.String.Lemmas.Lossy.0.String.fromUTF8Lossy_surrogate_append._proof_1_10: lean4lean took 1108\nchecked 58560 declarations\n[exit 0 after 115.96 s]\n"
+  },
+  {
+   "key": "kernel:con-leche",
+   "name": "Kernel: con-leche",
+   "command": "con-leche --jobs=1 export.ndjson",
+   "started_at": "2026-12-02T13:01:41Z",
+   "finished_at": "2026-12-02T13:05:12Z",
+   "seconds": 211.676,
+   "exit_code": 0,
+   "log": "$ con-leche --jobs=1 export.ndjson\ncon-leche: 1 inductive blocks modelled in-process: Lean.Syntax (30 generated records, checked by the fold as declarations and not counted as records of the file)\ncon-leche: accepted 58558 declarations (--verified)\n[exit 0 after 211.68 s]\n"
+  },
+  {
+   "key": "kernel:con-ron",
+   "name": "Kernel: con-ron",
+   "command": "con-ron --jobs=1 export.ndjson",
+   "started_at": "2026-12-02T13:05:12Z",
+   "finished_at": "2026-12-02T13:07:37Z",
+   "seconds": 144.321,
+   "exit_code": 0,
+   "log": "$ con-ron --jobs=1 export.ndjson\ncon-ron: 1 inductive blocks modelled in-process: Lean.Syntax (30 generated records, checked by the fold as declarations and not counted as records of the file)\ncon-ron: accepted 58558 declarations (--verified)\n[exit 0 after 144.32 s]\n"
+  },
+  {
+   "key": "axioms",
+   "name": "Axiom check",
+   "command": "lake env lean Axioms.lean",
+   "started_at": "2026-12-02T13:07:37Z",
+   "finished_at": "2026-12-02T13:07:37Z",
+   "seconds": 0.622,
+   "exit_code": 0,
+   "log": "$ lake env lean Axioms.lean\n'QedExamples.add_comm'' does not depend on any axioms\n'QedExamples.two_mul_triangle' depends on axioms: [propext, Quot.sound]\n'QedExamples.reverse_reverse'' depends on axioms: [propext]\n'QedExamples.length_append'' depends on axioms: [propext]\n'QedExamples.no_largest_nat' depends on axioms: [propext, Quot.sound]\n'QedExamples.even_or_odd' depends on axioms: [propext, Quot.sound]\n'QedExamples.two_pow_ten' does not depend on any axioms\n[exit 0 after 0.62 s]\n"
+  }
+ ]
+}

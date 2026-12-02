@@ -1,0 +1,26 @@
+{% extends "layout.html" %}
+{% block main %}
+<div class="stack-l">
+<header class="stack">
+  <p class="eyebrow">{% if let Some(p) = parent %}Area of <a href="{{ p.1 }}">{{ p.0 }}</a>{% else %}Field{% endif %}</p>
+  <h1>{{ name }}</h1>
+  <p class="prose">{{ blurb }} {{ count }}.</p>
+</header>
+{%- if !areas.is_empty() %}
+<section class="section" aria-labelledby="h-areas">
+  <header><h2 id="h-areas">Areas</h2></header>
+  <ul class="links plain cols2">{% for a in areas %}<li><a href="{{ a.1 }}">{{ a.0 }}</a> <span class="muted num">{{ a.2 }}</span></li>{% endfor %}</ul>
+</section>
+{%- endif %}
+<section class="section" aria-labelledby="h-th">
+  <header><h2 id="h-th">Verified theorems{% if page > 1 %}, page {{ page }}{% endif %}</h2><span class="aside">newest first</span></header>
+  {%- if rows.is_empty() %}
+  <p class="empty"><span class="sq" aria-hidden="true"></span>QED has not verified any theorem in {{ name|lower }} yet. Theorems appear here once a run of their project passes.</p>
+  {%- else %}
+  {% include "parts/legend.html" %}
+  <ul class="tlist">{% for row in rows %}{% include "parts/row.html" %}{% endfor %}</ul>
+  <nav class="pager" aria-label="Pages">{% if let Some(p) = prev %}<a href="{{ p }}" rel="prev">Previous page</a>{% else %}<span></span>{% endif %}{% if let Some(n) = next %}<a href="{{ n }}" rel="next">Next page</a>{% endif %}</nav>
+  {%- endif %}
+</section>
+</div>
+{% endblock %}

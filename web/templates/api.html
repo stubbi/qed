@@ -1,0 +1,64 @@
+{% extends "layout.html" %}
+{% block main %}
+<div class="layout">
+<article class="prose" aria-labelledby="h-api">
+  <h1 id="h-api">REST API</h1>
+  <p class="mt">Everything the site shows is available as JSON under <code>{{ origin }}/api/v1</code>. Reads need no key. The OpenAPI 3.1 document is at <a href="/api/openapi.json"><code>/api/openapi.json</code></a>. For agents there is also an <a href="/mcp">MCP server</a>.</p>
+
+  <h2 id="endpoints">Endpoints</h2>
+  <div class="tablewrap"><table class="stackable">
+    <thead><tr><th>Request</th><th>Returns</th></tr></thead>
+    <tbody>
+      <tr><td><code>GET /api/v1/theorems</code></td><td data-l="Returns">Verified theorems: search with <code>q</code>, filter with <code>project</code>, <code>field</code>, <code>status</code></td></tr>
+      <tr><td><code>GET /api/v1/theorems/{project}/{name}</code></td><td data-l="Returns">One theorem: statement, kernels, axioms, environment, runs, dependencies</td></tr>
+      <tr><td><code>GET /api/v1/verifications/{id}</code></td><td data-l="Returns">One run: steps, kernels, artifacts, the attestation, its log entry</td></tr>
+      <tr><td><code>GET /api/v1/verifications/{id}/steps/{n}/log</code></td><td data-l="Returns">One step's log as text</td></tr>
+      <tr><td><code>GET /api/v1/log/head</code></td><td data-l="Returns">The newest signed head of the log</td></tr>
+      <tr><td><code>GET /api/v1/log/entries</code></td><td data-l="Returns">Log entries after <code>after</code>, oldest first</td></tr>
+      <tr><td><code>GET /api/v1/projects</code>, <code>/projects/{slug}</code></td><td data-l="Returns">Projects with verified theorems</td></tr>
+      <tr><td><code>GET /api/v1/sources</code>, <code>/sources/{id}</code></td><td data-l="Returns">Sources and their candidates by state</td></tr>
+      <tr><td><code>GET /api/v1/fields</code></td><td data-l="Returns">Fields and areas with counts</td></tr>
+      <tr><td id="submissions"><code>POST /api/v1/submissions</code></td><td data-l="Returns">Queue a repository at a commit, or a challenge and a solution</td></tr>
+      <tr><td><code>GET /api/v1/submissions/{id}</code></td><td data-l="Returns">Where a submission stands</td></tr>
+      <tr><td><code>POST /api/v1/check</code></td><td data-l="Returns">Check one Lean file through PISA. Not a verification and never listed</td></tr>
+      <tr><td><code>POST /api/v1/witness-runs</code></td><td data-l="Returns">Post a signed witness run (see <a href="/witness">Run a witness</a>)</td></tr>
+      <tr><td><code>GET /api/v1/status</code></td><td data-l="Returns">Queue, workers, PISA and the log</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2 id="examples">Examples</h2>
+  <p>Search, then read one theorem:</p>
+  <pre class="cmd">curl -s '{{ origin }}/api/v1/theorems?q=infinitely+many+primes&amp;limit=3' | jq '.items[] | {name, project, status}'
+curl -s {{ origin }}/api/v1/theorems/{{ example }} | jq '{name, statement, status, kernels: [.kernels[] | .verdict]}'</pre>
+  <p>Submit a repository at a commit:</p>
+  <pre class="cmd">curl -s -X POST {{ origin }}/api/v1/submissions -H 'content-type: application/json' \
+  -d '{"kind": "repository", "repository": "https://github.com/owner/project", "commit": "0123456789abcdef0123456789abcdef01234567"}'</pre>
+
+  <h2 id="errors">Errors</h2>
+  <p>Every error is JSON with a code, a message and what to do next, and a status that matches the code:</p>
+  <pre class="cmd">{"error": {"code": "not_found", "message": "QED has no theorem Nat.foo in mathlib.", "next": "Search with GET /api/v1/theorems?q=Nat.foo. Only verified theorems are listed."}}</pre>
+  <p>Codes: <code>bad_request</code> 400, <code>not_found</code> 404, <code>invalid</code> 422 (with <code>fields</code>), <code>rate_limited</code> 429, <code>unavailable</code> 503, <code>internal</code> 500.</p>
+
+  <h2 id="paging">Paging</h2>
+  <p>Lists return <code>items</code>, <code>total</code> where it is cheap to count, and <code>next_cursor</code>. Pass the cursor back as <code>cursor</code> to get the next page. <code>limit</code> is at most 100.</p>
+
+  <h2 id="limits">Rate limits</h2>
+  <p>Per client address: 600 reads a minute, 20 submissions an hour, 10 Lean checks a minute. Every response carries <code>RateLimit-Limit</code>, <code>RateLimit-Remaining</code> and <code>RateLimit-Reset</code>. A refused request gets <code>429</code> with <code>Retry-After</code> in seconds.</p>
+
+  <h2 id="cors">Browsers</h2>
+  <p>GET requests answer any origin (<code>Access-Control-Allow-Origin: *</code>). POST requests are for servers and agents and carry no CORS headers.</p>
+
+  <h2 id="markdown">Pages as markdown</h2>
+  <p>Theorem and project pages also come as markdown. Add <code>.md</code> to the address, or send <code>Accept: text/markdown</code>.</p>
+</article>
+<aside class="rail" aria-label="On this page">
+  <section>
+    <h2 class="eyebrow">On this page</h2>
+    <ul class="links plain">
+      <li><a href="#endpoints">Endpoints</a></li><li><a href="#examples">Examples</a></li><li><a href="#errors">Errors</a></li>
+      <li><a href="#paging">Paging</a></li><li><a href="#limits">Rate limits</a></li><li><a href="#cors">Browsers</a></li><li><a href="#markdown">Pages as markdown</a></li>
+    </ul>
+  </section>
+</aside>
+</div>
+{% endblock %}

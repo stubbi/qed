@@ -1,0 +1,50 @@
+{% extends "layout.html" %}
+{% block main %}
+<div class="stack-l">
+<header class="stack">
+  <p class="eyebrow">Project from <a href="{{ source_href }}">{{ source }}</a></p>
+  <h1>{{ name }}{% if let Some(n) = ns %} <span class="dim">· {{ n }}</span>{% endif %}</h1>
+  {%- if let Some(d) = description %}<p class="prose">{{ d }}</p>{% endif %}
+  <dl class="kv small">
+    <dt>Verified theorems</dt><dd>{{ count }}{% if conditional > 0 %}, of which {{ conditional }} conditional{% endif %}</dd>
+    <dt>First and last run</dt><dd>{{ first }} to {{ last }}</dd>
+    <dt>Licence</dt><dd>{{ licence }}</dd>
+    {%- if let Some(r) = repo_url %}<dt>Repository</dt><dd><a href="{{ r }}">{{ r }}</a></dd>{% endif %}
+    {%- if let Some(h) = homepage %}<dt>Homepage</dt><dd><a href="{{ h }}">{{ h }}</a></dd>{% endif %}
+    <dt>Feed</dt><dd><a href="{{ feed }}">Atom feed of this project's verifications</a></dd>
+  </dl>
+</header>
+
+{%- if !namespaces.is_empty() %}
+<section class="section" aria-labelledby="h-ns">
+  <header><h2 id="h-ns">Namespaces</h2>{% if ns.is_some() %}<a class="aside" href="/p/{{ slug }}">All namespaces</a>{% endif %}</header>
+  <p class="row small">{% for n in namespaces %}<a href="{{ n.1 }}"{% if let Some(c) = ns %}{% if c == &n.0 %} aria-current="page"{% endif %}{% endif %}><code>{{ n.0 }}</code></a> <span class="muted">{{ n.2 }}</span>{% endfor %}</p>
+</section>
+{%- endif %}
+
+<section class="section" aria-labelledby="h-list">
+  <header><h2 id="h-list">Theorems{% if let Some(n) = ns %} in {{ n }}{% endif %}</h2><span class="aside">by name</span></header>
+  {%- if rows.is_empty() %}
+  <p class="empty"><span class="sq" aria-hidden="true"></span>No verified theorem here yet.</p>
+  {%- else %}
+  {% include "parts/legend.html" %}
+  <ul class="tlist">
+  {%- for row in rows %}
+  {% include "parts/row.html" %}
+  {%- endfor %}
+  </ul>
+  {%- if let Some(n) = next %}<nav class="pager" aria-label="Pages"><span></span><a href="{{ n }}" rel="next">Next 50 theorems</a></nav>{% endif %}
+  {%- endif %}
+</section>
+
+{%- if !builds.is_empty() %}
+<section class="section" aria-labelledby="h-builds">
+  <header><h2 id="h-builds">Builds</h2></header>
+  <div class="tablewrap"><table class="stackable">
+    <thead><tr><th>Commit</th><th>Toolchain</th><th>Built</th></tr></thead>
+    <tbody>{% for b in builds %}<tr><td><a href="{{ b.href }}"><code>{{ b.commit }}</code></a></td><td data-l="Toolchain">{{ b.toolchain }}</td><td data-l="Built">{{ b.date }}</td></tr>{% endfor %}</tbody>
+  </table></div>
+</section>
+{%- endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,24 @@
+{% extends "layout.html" %}
+{% block main %}
+<div class="stack-l">
+<header class="stack">
+  <h1>Search</h1>
+  <form class="sform" role="search" action="/search" method="get">
+    <div class="q">
+      <label class="sr-only" for="sq">Search verified theorems</label>
+      <input id="sq" type="search" name="q" value="{{ q }}" placeholder="A Lean name, part of a statement, or words" autocomplete="off" data-live="results">
+      <button class="primary" type="submit">Search</button>
+    </div>
+    <div class="filters">
+      <div><label for="sp" class="small">Project</label><select id="sp" name="project"><option value="">Any project</option>{% for p in projects %}<option value="{{ p.0 }}"{% if p.0 == project %} selected{% endif %}>{{ p.1 }}</option>{% endfor %}</select></div>
+      <div><label for="sf" class="small">Field</label><select id="sf" name="field"><option value="">Any field</option>{% for f in fields %}<option value="{{ f.0 }}"{% if f.0 == field %} selected{% endif %}>{{ f.1 }}</option>{% endfor %}</select></div>
+      <div><label for="ss" class="small">Status</label><select id="ss" name="status"><option value="">Verified or conditional</option><option value="verified"{% if status == "verified" %} selected{% endif %}>Verified</option><option value="conditional"{% if status == "conditional" %} selected{% endif %}>Conditional</option></select></div>
+    </div>
+  </form>
+  <p class="small dim">Search matches Lean names in whole or in part (<code>two_le</code>, <code>Nat.Prime</code>), words in statements and docstrings, and, through PISA's declaration search, statements with a similar meaning. Only theorems QED verified are listed.</p>
+</header>
+<div id="results" aria-live="polite">
+{{ results|safe }}
+</div>
+</div>
+{% endblock %}

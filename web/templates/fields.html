@@ -1,0 +1,16 @@
+{% extends "layout.html" %}
+{% block main %}
+<div class="stack-l">
+<header class="stack">
+  <h1>Fields</h1>
+  <p class="prose dim">Theorems are grouped by the Lean module they are stated in. <code>Mathlib.NumberTheory.Wilson</code> belongs to number theory, <code>Mathlib.Topology.Compactness.Compact</code> to topology. Physics and computer science follow the layout of Physlib and CSLib.</p>
+</header>
+{%- for f in fields %}
+<section class="section" aria-labelledby="h-{{ loop.index }}">
+  <header><h2 id="h-{{ loop.index }}"><a href="{{ f.href }}">{{ f.name }}</a></h2><span class="aside">{{ f.count_text }}</span></header>
+  <p class="dim">{{ f.blurb }}</p>
+  <ul class="links plain cols2 mt">{% for a in f.areas %}<li><a href="{{ a.1 }}">{{ a.0 }}</a> <span class="muted num">{{ a.2 }}</span></li>{% endfor %}</ul>
+</section>
+{%- endfor %}
+</div>
+{% endblock %}

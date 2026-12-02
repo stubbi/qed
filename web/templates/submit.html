@@ -1,0 +1,84 @@
+{% extends "layout.html" %}
+{% block main %}
+<div class="stack-l">
+<header class="stack">
+  <h1>Submit to QED</h1>
+  <p class="prose">Send a Lean project as a repository at a commit, or send a challenge and a solution. QED queues it, builds it in a sandbox, replays it through six kernels and checks its axioms. You get a status page at once. Only what passes is listed.</p>
+</header>
+
+{%- if !errors.is_empty() %}
+<div class="note bad" role="alert" tabindex="-1" id="errors">
+  <p><b>The submission was not sent.</b></p>
+  <ul>{% for e in errors %}<li>{{ e.message }} {{ e.next }}</li>{% endfor %}</ul>
+</div>
+{%- endif %}
+
+<div class="grid2">
+<form class="stack" action="/submit" method="post" aria-labelledby="h-repo">
+  <input type="hidden" name="kind" value="repository">
+  <h2 id="h-repo">A repository at a commit</h2>
+  <div class="field">
+    <label for="repository">Repository URL</label>
+    <input id="repository" name="repository" type="url" inputmode="url" required placeholder="https://github.com/owner/project" value="{% if kind == "repository" %}{{ self.value(form.repository) }}{% endif %}"{% if kind == "repository" %}{% if let Some(e) = self.error_for("repository") %} aria-invalid="true" aria-describedby="repository-err"{% endif %}{% endif %} class="wide">
+    {%- if kind == "repository" %}{% if let Some(e) = self.error_for("repository") %}<p class="error-text" id="repository-err">{{ e.message }}</p>{% endif %}{% endif %}
+    <p class="hint">A public repository on {{ hosts }}, with a <code>lean-toolchain</code> file and a Lake manifest.</p>
+  </div>
+  <div class="field">
+    <label for="commit">Commit</label>
+    <input id="commit" name="commit" type="text" required pattern="[0-9a-fA-F]{40}([0-9a-fA-F]{24})?" placeholder="40 hexadecimal digits" value="{% if kind == "repository" %}{{ self.value(form.commit) }}{% endif %}"{% if kind == "repository" %}{% if let Some(e) = self.error_for("commit") %} aria-invalid="true" aria-describedby="commit-err"{% endif %}{% endif %} class="wide mono" autocomplete="off" spellcheck="false">
+    {%- if kind == "repository" %}{% if let Some(e) = self.error_for("commit") %}<p class="error-text" id="commit-err">{{ e.message }}</p>{% endif %}{% endif %}
+    <p class="hint">The full hash from <code>git rev-parse HEAD</code>. Branch and tag names are not accepted because they can move.</p>
+  </div>
+  <div class="field">
+    <label for="contact-r">Email for the result <span class="muted">(optional)</span></label>
+    <input id="contact-r" name="contact" type="email" autocomplete="email" class="wide" value="{% if kind == "repository" %}{{ self.value(form.contact) }}{% endif %}">
+    <p class="hint">Kept with the submission and never shown on the site.</p>
+  </div>
+  <p><button class="primary" type="submit">Submit repository</button></p>
+</form>
+
+<form class="stack" action="/submit" method="post" aria-labelledby="h-pair">
+  <input type="hidden" name="kind" value="pair">
+  <h2 id="h-pair">A challenge and a solution</h2>
+  <div class="field">
+    <label for="challenge">Challenge</label>
+    <textarea id="challenge" name="challenge" required spellcheck="false" placeholder="import Mathlib&#10;&#10;theorem main : ∀ n : ℕ, n + 0 = n := sorry"{% if kind == "pair" %}{% if let Some(e) = self.error_for("challenge") %} aria-invalid="true" aria-describedby="challenge-err"{% endif %}{% endif %}>{% if kind == "pair" %}{{ self.value(form.challenge) }}{% endif %}</textarea>
+    {%- if kind == "pair" %}{% if let Some(e) = self.error_for("challenge") %}<p class="error-text" id="challenge-err">{{ e.message }}</p>{% endif %}{% endif %}
+    <p class="hint">The statements to prove, with <code>sorry</code> as their proofs. At most {{ max_kb }} kB.</p>
+  </div>
+  <div class="field">
+    <label for="solution">Solution</label>
+    <textarea id="solution" name="solution" required spellcheck="false" placeholder="import Mathlib&#10;&#10;theorem main : ∀ n : ℕ, n + 0 = n := fun n => rfl"{% if kind == "pair" %}{% if let Some(e) = self.error_for("solution") %} aria-invalid="true" aria-describedby="solution-err"{% endif %}{% endif %}>{% if kind == "pair" %}{{ self.value(form.solution) }}{% endif %}</textarea>
+    {%- if kind == "pair" %}{% if let Some(e) = self.error_for("solution") %}<p class="error-text" id="solution-err">{{ e.message }}</p>{% endif %}{% endif %}
+    <p class="hint">The same statements, proved. Comparator checks that each one is unchanged.</p>
+  </div>
+  <div class="field">
+    <label for="contact-p">Email for the result <span class="muted">(optional)</span></label>
+    <input id="contact-p" name="contact" type="email" autocomplete="email" class="wide" value="{% if kind == "pair" %}{{ self.value(form.contact) }}{% endif %}">
+  </div>
+  <p><button class="primary" type="submit">Submit pair</button></p>
+</form>
+</div>
+
+<section class="section grid2" aria-label="What verification checks">
+  <div class="stack">
+    <h2>What QED checks</h2>
+    <ul>
+      <li>The project builds in a sandbox, with its own toolchain and the dependencies its Lake manifest names. The build has no network.</li>
+      <li>The compiled environment is exported, and every declaration in it is replayed through six kernels: Lean default, Lean paranoid, nanoda, lean4lean, con-leche and con-ron.</li>
+      <li>Each theorem's axioms. A theorem that needs an axiom beyond <code>propext</code>, <code>Classical.choice</code> and <code>Quot.sound</code> is listed as conditional.</li>
+      <li>For a pair, that the solution proves each statement of the challenge as it was written, and that the definitions those statements use are unchanged.</li>
+    </ul>
+  </div>
+  <div class="stack">
+    <h2>What QED does not check</h2>
+    <ul>
+      <li>Whether a Lean statement means what anyone says it means. A theorem about your own definitions is listed as it is written.</li>
+      <li>Whether a result is new, important or correctly attributed.</li>
+      <li>Anything the build prints. Building runs your project's code, so QED trusts only the export and the kernels' exit codes.</li>
+    </ul>
+    <p class="small dim">Agents can submit through the <a href="/api#submissions">REST API</a> or the MCP tools <code>submit_repository</code> and <code>submit_pair</code>. Each address may send 20 submissions an hour.</p>
+  </div>
+</section>
+</div>
+{% endblock %}

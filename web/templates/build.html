@@ -1,0 +1,24 @@
+{% extends "layout.html" %}
+{% block main %}
+<div class="stack-l">
+<header class="stack">
+  <p class="eyebrow">Build of <a href="{{ project_href }}">{{ project }}</a></p>
+  <h1 class="mono">{{ commit }}</h1>
+  <dl class="kv small">
+    <dt>Commit</dt><dd>{% if let Some(h) = commit_href %}<a href="{{ h }}"><code>{{ commit }}</code></a>{% else %}<code>{{ commit }}</code>{% endif %}</dd>
+    <dt>Toolchain</dt><dd><code>{{ toolchain }}</code></dd>
+    {%- if !environment.is_empty() %}<dt>Environment</dt><dd><code>{{ environment }}</code></dd>{% endif %}
+    {%- for p in packages %}<dt>{{ p.0 }}</dt><dd><code>{{ p.1 }}</code></dd>{% endfor %}
+  </dl>
+</header>
+<section class="section" aria-labelledby="h-runs">
+  <header><h2 id="h-runs">Verification runs of this build</h2></header>
+  {%- if runs.is_empty() %}<p class="empty"><span class="sq" aria-hidden="true"></span>No run of this build has finished yet.</p>{% else %}
+  <div class="tablewrap"><table class="stackable">
+    <thead><tr><th>Result</th><th>Kernels</th><th>Finished</th><th class="r">Declarations</th><th>Log</th></tr></thead>
+    <tbody>{% for r in runs %}<tr><td><a class="result {{ r.result_class }} small" href="{{ r.href }}">{{ r.result }}</a></td><td data-l="Kernels">{{ r.strip|safe }}</td><td data-l="Finished">{{ r.date }}</td><td class="r" data-l="Declarations">{{ r.declarations }}</td><td data-l="Log">{% if let Some(s) = r.seq %}<a href="/log/{{ s }}">entry {{ s }}</a>{% else %}<span class="muted">not logged</span>{% endif %}</td></tr>{% endfor %}</tbody>
+  </table></div>
+  {%- endif %}
+</section>
+</div>
+{% endblock %}

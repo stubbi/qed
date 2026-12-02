@@ -1,0 +1,408 @@
+//! Server-rendered pages. Each page builds a view model from `qed_core::read` and renders an
+//! Askama template from `web/templates`.
+
+pub mod browse;
+pub mod docs;
+pub mod home;
+pub mod log;
+pub mod run;
+pub mod search;
+pub mod submit;
+pub mod theorem;
+
+use askama::Template;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use qed_core::read::kernels::{self, KernelResult};
+use qed_core::read::theorems::TheoremRow;
+
+use crate::state::AppState;
+use crate::util::{self, esc};
+
+/// What goes in `<head>`.
+pub struct Meta {
+    pub title: String,
+    pub og_title: String,
+    pub description: String,
+    pub canonical: String,
+    pub robots: Option<&'static str>,
+    pub og_type: &'static str,
+    pub og_image: String,
+    pub og_image_alt: String,
+    pub json_ld: String,
+    pub markdown: Option<String>,
+    pub feed: Option<(String, String)>,
+    /// Seconds after which a page without JavaScript reloads (runs in progress).
+    pub refresh: Option<u32>,
+    org: serde_json::Value,
+}
+
+impl Meta {
+    /// A page at `path` on the canonical origin. `title` is the page's own name; the site name is
+    /// added after it.
+    pub fn new(st: &AppState, path: &str, title: &str, description: &str) -> Meta {
+        let full = if title == "QED" {
+            title.to_string()
+        } else {
+            format!("{title} · QED")
+        };
+        let mut m = Meta {
+            title: full,
+            og_title: title.to_string(),
+            description: util::clip(description, 300),
+            canonical: st.cfg.url(path),
+            robots: None,
+            og_type: "website",
+            og_image: st.cfg.url("/og/site.png"),
+            og_image_alt: "QED followed by the end-of-proof mark, with the line: Lean theorems verified by QED.".into(),
+            json_ld: "{}".into(),
+            markdown: None,
+            feed: None,
+            refresh: None,
+            org: serde_json::json!({
+                "@type": "Organization",
+                "@id": st.cfg.url("/#org"),
+                "name": "QED",
+                "url": st.cfg.url("/"),
+                "logo": st.cfg.url("/icon-512.png"),
+                "sameAs": [st.cfg.repo_url.clone()]
+            }),
+        };
+        let org = m.org.clone();
+        m.json_ld =
+            serde_json::json!({"@context": "https://schema.org", "@graph": [org]}).to_string();
+        m
+    }
+    /// Keep the page out of search engines but let them follow its links.
+    pub fn noindex(mut self) -> Meta {
+        self.robots = Some("noindex, follow");
+        self
+    }
+    /// Structured data, serialised safely for a `<script>` element. The site's `Organization`
+    /// is added to every page's graph.
+    pub fn ld(mut self, v: serde_json::Value) -> Meta {
+        let mut v = v;
+        let mut graph: Vec<serde_json::Value> =
+            match v.get_mut("@graph").and_then(|g| g.as_array_mut()) {
+                Some(g) => std::mem::take(g),
+                None => {
+                    let mut one = v.clone();
+                    if let Some(o) = one.as_object_mut() {
+                        o.remove("@context");
+                    }
+                    vec![one]
+                }
+            };
+        graph.push(self.org.clone());
+        let doc = serde_json::json!({"@context": "https://schema.org", "@graph": graph});
+        self.json_ld = doc.to_string().replace("</", "<\\/");
+        self
+    }
+}
+
+/// The parts of the page around the content.
+pub struct Chrome {
+    pub css: String,
+    pub js: String,
+    pub favicon_svg: String,
+    pub touch_icon: String,
+    pub preload: Vec<String>,
+    pub nav: &'static str,
+    pub fixtures: bool,
+    pub crumbs: Vec<(String, String)>,
+    pub repo_url: String,
+}
+
+impl Chrome {
+    pub fn new(st: &AppState, nav: &'static str, crumbs: Vec<(String, String)>) -> Chrome {
+        Chrome {
+            css: st.assets.url("site.css"),
+            js: st.assets.url("site.js"),
+            favicon_svg: st.assets.url("favicon.svg"),
+            touch_icon: "/icon-180.png".into(),
+            preload: vec![
+                st.assets.url("fonts/plex-400.woff2"),
+                st.assets.url("fonts/stix-600.woff2"),
+            ],
+            nav,
+            fixtures: st.has_fixtures(),
+            crumbs,
+            repo_url: st.cfg.repo_url.clone(),
+        }
+    }
+}
+
+/// `BreadcrumbList` structured data for crumbs.
+pub fn breadcrumb_ld(st: &AppState, crumbs: &[(String, String)]) -> serde_json::Value {
+    let items: Vec<serde_json::Value> = crumbs
+        .iter()
+        .enumerate()
+        .map(|(i, (name, href))| {
+            serde_json::json!({"@type": "ListItem", "position": i + 1, "name": name, "item": st.cfg.url(href)})
+        })
+        .collect();
+    serde_json::json!({"@type": "BreadcrumbList", "itemListElement": items})
+}
+
+/// One square of a kernel strip.
+#[derive(Clone)]
+pub struct Mark {
+    pub class: &'static str,
+    pub name: String,
+    pub verdict: &'static str,
+    pub about: &'static str,
+    pub detail: String,
+}
+
+/// The six marks of a run, from its kernels record.
+pub fn marks(kernels_json: &serde_json::Value) -> Vec<Mark> {
+    kernels::from_json(kernels_json).iter().map(mark).collect()
+}
+
+fn mark(k: &KernelResult) -> Mark {
+    let mut detail = String::new();
+    if let Some(v) = &k.version {
+        detail.push_str(v);
+    }
+    if let Some(s) = k.seconds {
+        if !detail.is_empty() {
+            detail.push_str(" · ");
+        }
+        detail.push_str(&util::duration(s));
+    }
+    if !k.recorded.is_empty()
+        && k.verdict.label() != k.recorded
+        && k.verdict != kernels::Verdict::Accepted
+    {
+        if !detail.is_empty() {
+            detail.push_str(" · ");
+        }
+        detail.push_str(&k.recorded.replace('_', " "));
+    }
+    Mark {
+        class: k.verdict.class(),
+        name: k.name.clone(),
+        verdict: k.verdict.label(),
+        about: k.about,
+        detail,
+    }
+}
+
+/// A one-line description of a strip for screen readers and tooltips.
+pub fn strip_label(marks: &[Mark]) -> String {
+    let acc = marks.iter().filter(|m| m.class == "acc").count();
+    let mut parts = vec![format!("{acc} of {} kernels accepted", marks.len())];
+    for m in marks.iter().filter(|m| m.class != "acc") {
+        parts.push(format!("{}: {}", m.name, m.verdict));
+    }
+    parts.join(". ")
+}
+
+/// The HTML of a small strip, used in lists.
+pub fn strip_html(marks: &[Mark], large: bool) -> String {
+    let label = strip_label(marks);
+    let mut s = format!(
+        "<span class=\"strip{}\" role=\"img\" aria-label=\"{}\" title=\"{}\">",
+        if large { " lg" } else { "" },
+        esc(&label),
+        esc(&label)
+    );
+    for m in marks {
+        s.push_str(&format!("<i class=\"k {}\"></i>", m.class));
+    }
+    s.push_str("</span>");
+    s
+}
+
+/// A theorem in a list.
+pub struct Row {
+    pub href: String,
+    pub name_html: String,
+    pub name: String,
+    pub title: Option<String>,
+    pub statement: String,
+    pub project: String,
+    pub project_href: String,
+    pub date: String,
+    pub date_iso: String,
+    pub conditional: bool,
+    pub strip: String,
+}
+
+/// Break a Lean name after its dots so long names wrap at sensible places.
+pub fn name_html(name: &str) -> String {
+    esc(name).replace('.', ".<wbr>").replace('_', "_<wbr>")
+}
+
+impl Row {
+    pub fn from(r: &TheoremRow) -> Row {
+        let marks = marks(r.kernels.as_ref().unwrap_or(&serde_json::Value::Null));
+        Row {
+            href: util::slug_path(&r.slug),
+            name_html: name_html(&r.name),
+            name: r.name.clone(),
+            title: r.title.clone(),
+            statement: util::clip(r.type_text.as_deref().unwrap_or(""), 220),
+            project: r.project_name.clone(),
+            project_href: format!("/p/{}", util::seg(&r.project_slug)),
+            date: util::day_opt(&r.last_verified_at),
+            date_iso: r
+                .last_verified_at
+                .as_ref()
+                .map(util::rfc3339)
+                .unwrap_or_default(),
+            conditional: r.status == "conditional",
+            strip: strip_html(&marks, false),
+        }
+    }
+}
+
+/// Render a template into an HTML response with the site's headers.
+pub fn html<T: Template>(t: &T, robots: Option<&str>) -> Response {
+    html_status(t, robots, StatusCode::OK)
+}
+
+/// As [`html`], with a status code.
+pub fn html_status<T: Template>(t: &T, robots: Option<&str>, status: StatusCode) -> Response {
+    match t.render() {
+        Ok(body) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            );
+            headers.insert(
+                header::VARY,
+                HeaderValue::from_static("Accept, Accept-Encoding"),
+            );
+            if let Some(r) = robots {
+                if let Ok(v) = HeaderValue::from_str(r) {
+                    headers.insert("x-robots-tag", v);
+                }
+                headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            } else if status == StatusCode::OK {
+                headers.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=60, stale-while-revalidate=600"),
+                );
+            } else {
+                headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            }
+            (status, headers, body).into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "template failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The page could not be rendered.",
+            )
+                .into_response()
+        }
+    }
+}
+
+/// A markdown response for agents, naming the HTML page as canonical.
+pub fn markdown(body: String, canonical: &str, robots: Option<&str>) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/markdown; charset=utf-8"),
+    );
+    headers.insert(
+        header::VARY,
+        HeaderValue::from_static("Accept, Accept-Encoding"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&format!("<{canonical}>; rel=\"canonical\"")) {
+        headers.insert(header::LINK, v);
+    }
+    if let Some(r) = robots
+        && let Ok(v) = HeaderValue::from_str(r)
+    {
+        headers.insert("x-robots-tag", v);
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=60"),
+    );
+    (StatusCode::OK, headers, body).into_response()
+}
+
+/// True when the client asked for markdown in `Accept`.
+pub fn wants_markdown(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|a| {
+            let a = a.to_ascii_lowercase();
+            a.contains("text/markdown") && !a.starts_with("text/html")
+        })
+        .unwrap_or(false)
+}
+
+#[derive(Template)]
+#[template(path = "error.html")]
+pub struct ErrorPage {
+    pub meta: Meta,
+    pub chrome: Chrome,
+    pub heading: String,
+    pub message: String,
+    pub next: Vec<(String, String)>,
+}
+
+/// An error a page handler returns; rendered as the error page.
+pub enum PageError {
+    NotFound { what: String, hint: String },
+    BadRequest(String),
+    Db(sqlx::Error),
+}
+
+impl From<sqlx::Error> for PageError {
+    fn from(e: sqlx::Error) -> Self {
+        PageError::Db(e)
+    }
+}
+
+impl PageError {
+    pub fn not_found(what: impl Into<String>, hint: impl Into<String>) -> PageError {
+        PageError::NotFound {
+            what: what.into(),
+            hint: hint.into(),
+        }
+    }
+
+    pub fn render(self, st: &AppState, path: &str) -> Response {
+        let (status, heading, message) = match self {
+            PageError::NotFound { what, hint } => (StatusCode::NOT_FOUND, what, hint),
+            PageError::BadRequest(m) => (
+                StatusCode::BAD_REQUEST,
+                "The request could not be read".into(),
+                m,
+            ),
+            PageError::Db(e) => {
+                tracing::error!(error = %e, path, "database error");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The registry database did not answer".into(),
+                    "Try again in a minute. The status page says whether the database is up."
+                        .into(),
+                )
+            }
+        };
+        let meta = Meta::new(st, path, &heading, &message).noindex();
+        let page = ErrorPage {
+            meta,
+            chrome: Chrome::new(st, "", vec![]),
+            heading,
+            message,
+            next: vec![
+                ("Search the registry".into(), "/search".into()),
+                ("Browse by field".into(), "/f".into()),
+                ("Status".into(), "/status".into()),
+            ],
+        };
+        html_status(&page, Some("noindex, follow"), status)
+    }
+}
+
+/// The result type of page handlers: a response, or an error to render.
+pub type PageResult = Result<Response, PageError>;

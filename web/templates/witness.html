@@ -1,0 +1,17 @@
+{% extends "layout.html" %}
+{% block main %}
+<article class="prose stack" aria-labelledby="h-w">
+  <h1 id="h-w">Run a witness</h1>
+  <p>QED's runs happen on QED's machines. A witness repeats them somewhere else. Anyone can be one: run <code>qed-verify</code> on the same subject in the same environment image, sign the result with your own key, and post it to QED. Each run's page then shows your result beside QED's, step by step and hash by hash, with your name and your key's fingerprint.</p>
+  <h2>How it works</h2>
+  <ol>
+    <li>Make an Ed25519 key pair and keep the private half to yourself. Your key's fingerprint is how readers tell your runs apart from anyone else's.</li>
+    <li>Pick a run on QED and note its id, its subject (a commit or a pair) and its environment.</li>
+    <li>Run <code>qed-verify</code> with that subject and that environment image. It performs the same steps and writes a result with each step's exit code and each output hash.</li>
+    <li>Sign the result and send it to <code>POST {{ origin }}/api/v1/witness-runs</code>. QED checks the signature and compares your steps and hashes with its own.</li>
+  </ol>
+  <p>QED does not choose or approve witnesses. A witness that QED itself runs is labelled QED-operated on every page, so it is never mistaken for an independent one.</p>
+  <h2>The format</h2>
+  <p>The witness result format belongs to <code>qed-verify</code> and is published with it. Until a server accepts witness runs, the endpoint answers <code>503</code> with code <code>unavailable</code> and says so.</p>
+</article>
+{% endblock %}

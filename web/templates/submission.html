@@ -1,0 +1,34 @@
+{% extends "layout.html" %}
+{% block main %}
+<div class="stack-l">
+<header class="stack">
+  <p class="eyebrow">Submission <code>{{ id }}</code></p>
+  <h1>{{ what }}</h1>
+  <p class="row"><span class="result {{ state_class }}"><span class="sq" aria-hidden="true"></span>{{ state }}</span>{% if fixture %}<span class="tag fix">Development fixture</span>{% endif %}</p>
+  <p class="prose">{{ explain }}{% if let Some(p) = position %} It is number {{ p }} in the queue.{% endif %}</p>
+  {%- if let Some(r) = reason %}<p class="note bad">{{ r }}</p>{% endif %}
+  <dl class="kv small">
+    <dt>Kind</dt><dd>{{ kind }}</dd>
+    <dt>Sent</dt><dd>{{ when }}, through {{ via }}</dd>
+  </dl>
+  <p class="small dim">Keep this page's address to come back to it. Search engines are asked not to index it.</p>
+</header>
+<section class="section" aria-labelledby="h-runs">
+  <header><h2 id="h-runs">Runs</h2></header>
+  {%- if runs.is_empty() %}
+  <p class="empty"><span class="sq" aria-hidden="true"></span>No run has finished yet. This page shows each run as it ends.</p>
+  {%- else %}
+  <div class="tablewrap"><table class="stackable">
+    <thead><tr><th>Result</th><th>Kernels</th><th>Finished</th><th>Reason</th></tr></thead>
+    <tbody>{% for r in runs %}<tr><td><a class="result {{ r.2 }} small" href="{{ r.0 }}">{{ r.1 }}</a></td><td data-l="Kernels">{{ r.4|safe }}</td><td data-l="Finished">{{ r.3 }}</td><td data-l="Reason">{% if let Some(x) = r.5 %}{{ x }}{% endif %}</td></tr>{% endfor %}</tbody>
+  </table></div>
+  {%- endif %}
+</section>
+{%- if !listed.is_empty() %}
+<section class="section" aria-labelledby="h-listed">
+  <header><h2 id="h-listed">Theorems from this submission</h2></header>
+  <ul class="links">{% for t in listed %}<li><a href="{{ t.0 }}">{{ t.1 }}</a><span class="ts">{{ t.2 }}</span></li>{% endfor %}</ul>
+</section>
+{%- endif %}
+</div>
+{% endblock %}

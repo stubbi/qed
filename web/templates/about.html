@@ -1,0 +1,64 @@
+{% extends "layout.html" %}
+{% block main %}
+<div class="layout">
+<article class="prose" aria-labelledby="h-about">
+  <h1 id="h-about">About QED</h1>
+  <p class="lead mt"><b>QED.</b> A registry of Lean theorems that QED verified itself. A source's own report that a proof compiles is never enough to list it. QED fetches the project, builds it, exports what Lean compiled and replays every declaration through six independent kernels. Each run is sealed in a public, hash-chained log. {{ listed }} theorems are listed today.<span class="end" aria-hidden="true"></span></p>
+
+  <h2 id="checks">What a verification checks</h2>
+  <ol>
+    <li><b>Sandboxed build.</b> The project is fetched at one commit. Lake resolves its dependencies from the manifest, with network access only to the git hosts and the Mathlib cache. The build itself has no network, runs as an unprivileged user under gVisor and bubblewrap, and has limits on CPU, memory, time and disk.</li>
+    <li><b>Export.</b> <code>lean4export</code> writes the compiled environment of each module. Every later step reads the export, never the build's output.</li>
+    <li><b>Kernel replay.</b> Six kernels re-check every declaration of the export, each in its own sandbox: Lean's kernel, Lean's kernel in paranoid mode, nanoda, lean4lean, con-leche and con-ron. A kernel that cannot run is a fault, never a pass.</li>
+    <li><b>Axioms.</b> For each theorem, every axiom it rests on. <code>propext</code>, <code>Classical.choice</code> and <code>Quot.sound</code> are standard. Any other axiom is listed on the theorem's page and the theorem is marked conditional.</li>
+    <li><b>Pairs.</b> For a challenge and a solution, comparator checks that the solution proves each challenge theorem with the same statement, and that the definitions those statements use are unchanged.</li>
+  </ol>
+  <p>The worker trusts only the export and the kernels' exit codes. It records the image digest of every component it ran.</p>
+
+  <h2 id="not">What it does not check</h2>
+  <p>The Lean statement is the claim. QED shows exactly what Lean checked. It does not judge whether a formal statement means what its authors, a paper or a problem list say in words, and no page on this site says that it does. Docstrings and titles are shown as the author's.</p>
+  <p>QED also does not judge whether a result is new or important, and it does not review who gets credit. Credit is what the project records.</p>
+
+  <h2 id="reading">How to read a theorem page</h2>
+  <ul>
+    <li><b>The mark.</b> The end-of-proof square follows the name QED. On a theorem page, six of them stand for the six kernels: <span class="strip" aria-hidden="true"><i class="k acc"></i></span> filled means the kernel accepted, <span class="strip" aria-hidden="true"><i class="k nr"></i></span> outlined means it did not run, <span class="strip" aria-hidden="true"><i class="k rej"></i></span> struck means it rejected, and <span class="strip" aria-hidden="true"><i class="k nov"></i></span> barred means it gave no verdict.</li>
+    <li><b>Verified.</b> The latest run passed: every kernel accepted, and the theorem uses only the three standard axioms.</li>
+    <li><b>Conditional.</b> The latest run passed, and the theorem uses an axiom beyond the standard three. The axiom is named on the page. Kernels that do not support such axioms decline them, and the page says which.</li>
+    <li><b>Not listed.</b> Runs that are waiting, failed or gave no verdict are not listed and are kept out of search engines. A submission's status page shows them.</li>
+    <li><b>Runs.</b> Every run that produced the theorem, newest first, each with its environment and its entry in the log.</li>
+  </ul>
+
+  <h2 id="log">The log</h2>
+  <p>Each run's attestation is appended to a log in which every entry names the hash of the entry before it. Every hour QED signs the newest hash with Ed25519 and records the signed head in Sigstore's Rekor. The <a href="/log">log page</a> gives the commands to check a head, its signature and the chain. Witnesses can repeat runs on their own machines and post signed results; the <a href="/witness">witness page</a> explains how.</p>
+
+  <h2 id="licences">Sources and licences</h2>
+  <p>Each theorem belongs to its project and keeps the project's licence, which its page names. The <a href="/s">sources page</a> lists where candidates come from. QED copies statements, docstrings and positions from the compiled export so that a page can show them. It does not copy proofs onto its pages; it links to them at the verified commit.</p>
+  <p>QED's own code is released under the Apache-2.0 licence at <a href="{{ repo_url }}">{{ repo_url }}</a>. The fonts are STIX Two Text, IBM Plex Sans and JetBrains Mono, each under the SIL Open Font License, served from this site.</p>
+
+  <h2 id="faq">Questions</h2>
+  <h3>Does a listed theorem mean the conjecture is solved?</h3>
+  <p>It means Lean's kernels accepted a proof of the Lean statement on the page. Whether that statement says the same thing as the conjecture in words is a question for people. QED does not answer it.</p>
+  <h3>Who decides what is listed?</h3>
+  <p>The verification runs decide. Ingest, verification, listing and re-verification are automatic. A person may change QED's code, configuration and policy. No one edits a verdict.</p>
+  <h3>What happens when Lean or Mathlib changes?</h3>
+  <p>QED verifies each new release again. A theorem's page shows every run with the toolchain and library revisions it used. If a later run fails, the theorem stops being listed, and its earlier runs stay in the log.</p>
+  <h3>How do I cite a theorem?</h3>
+  <p>Each theorem page has a BibTeX entry and a plain-text citation. They name the project, the module, the commit and the verification.</p>
+  <h3>Can agents use QED?</h3>
+  <p>Yes. The <a href="/api">REST API</a> and the <a href="/mcp">MCP server</a> do what the site does, with errors that say what went wrong and what to do next. Every theorem page is also available as markdown.</p>
+</article>
+<aside class="rail" aria-label="On this page">
+  <section>
+    <h2 class="eyebrow">On this page</h2>
+    <ul class="links plain">
+      <li><a href="#checks">What a verification checks</a></li>
+      <li><a href="#not">What it does not check</a></li>
+      <li><a href="#reading">How to read a theorem page</a></li>
+      <li><a href="#log">The log</a></li>
+      <li><a href="#licences">Sources and licences</a></li>
+      <li><a href="#faq">Questions</a></li>
+    </ul>
+  </section>
+</aside>
+</div>
+{% endblock %}

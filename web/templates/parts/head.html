@@ -1,0 +1,8 @@
+<dl class="kv small">
+  <dt>Position</dt><dd>entry {{ h.seq }}</dd>
+  <dt>Head</dt><dd><code>{{ h.head }}</code></dd>
+  <dt>Signing key</dt><dd><code>{{ h.key_id }}</code></dd>
+  <dt>Signature</dt><dd><code>{{ h.signature }}</code></dd>
+  <dt>Check</dt><dd>{% match h.valid %}{% when Some(true) %}<span class="tag ok">signature checks out</span>{% when Some(false) %}<span class="tag bad">signature does not check out</span>{% when None %}<span class="tag">key not known to this server</span>{% endmatch %}</dd>
+  <dt>Rekor</dt><dd>{% if let Some(ix) = h.rekor_index %}<a href="{{ h.rekor_url.as_deref().unwrap_or_default() }}">log index {{ ix }}</a>{% else %}<span class="muted">not recorded yet</span>{% endif %}</dd>
+</dl>

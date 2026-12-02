@@ -1,0 +1,3 @@
+[general]
+dirs = ["../../web/templates"]
+whitespace = "preserve"
