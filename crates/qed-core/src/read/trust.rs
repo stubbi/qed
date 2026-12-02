@@ -76,7 +76,7 @@ pub async fn model_reviews(
     .fetch_all(pool)
     .await
     .map(|mut v: Vec<ModelReview>| {
-        v.sort_by(|a, b| b.completed_at.cmp(&a.completed_at));
+        v.sort_by_key(|r| std::cmp::Reverse(r.completed_at));
         v
     })
 }

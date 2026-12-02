@@ -73,7 +73,9 @@ async fn dois_resolve_and_reviews_stay_opinions() {
     let r = a.get(&format!("/doi/{DOI}")).await;
     assert_eq!(r.status, StatusCode::FOUND, "{}", r.body);
     assert_eq!(
-        r.headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+        r.headers
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
         Some(path.as_str())
     );
     let r = a.get(&format!("/doi/{}", DOI.to_uppercase())).await;
@@ -121,10 +123,19 @@ async fn dois_resolve_and_reviews_stay_opinions() {
         )
         .await;
     let v: Value = serde_json::from_str(&r.body).expect("json");
-    assert_eq!(v["status"], "verified", "a review does not change the status");
+    assert_eq!(
+        v["status"], "verified",
+        "a review does not change the status"
+    );
     assert_eq!(v["doi"], DOI);
     assert_eq!(v["model_reviews"]["agree"], false);
-    assert_eq!(v["model_reviews"]["items"].as_array().map(Vec::len), Some(2));
-    assert!(v["status"].is_string(), "reviews are beside the status, not in it");
+    assert_eq!(
+        v["model_reviews"]["items"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert!(
+        v["status"].is_string(),
+        "reviews are beside the status, not in it"
+    );
     db.drop().await;
 }
