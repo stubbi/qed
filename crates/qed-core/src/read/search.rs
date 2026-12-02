@@ -160,3 +160,112 @@ mod tests {
         assert_eq!(words("  prime   two "), "prime two");
     }
 }
+
+/// What `find_statement` found for a statement.
+#[derive(Debug, Clone, Default)]
+pub struct StatementMatches {
+    /// Listed theorems whose exported type has exactly this SHA-256.
+    pub by_hash: Vec<TheoremRow>,
+    /// Listed theorems whose statement text is the same once whitespace and the name are removed.
+    pub by_text: Vec<TheoremRow>,
+    /// The closest listed statements by text similarity, best first.
+    pub similar: Vec<TheoremRow>,
+}
+
+/// The statement part of a Lean declaration, without `theorem Name` and with whitespace collapsed:
+/// `theorem foo (n : ℕ) : n = n := by simp` gives `(n : ℕ) : n = n`.
+pub fn statement_key(text: &str) -> String {
+    let mut t = text.trim();
+    for kw in ["theorem ", "lemma ", "example "] {
+        if let Some(rest) = t.strip_prefix(kw) {
+            t = rest.trim_start();
+            if kw != "example " {
+                // Drop the name, up to the first space or binder.
+                let end = t.find(|c: char| c.is_whitespace() || c == '(' || c == '{' || c == '[' || c == ':').unwrap_or(t.len());
+                t = t[end..].trim_start();
+            }
+            break;
+        }
+    }
+    if let Some(i) = t.find(":=") {
+        t = &t[..i];
+    }
+    let t = t.trim().trim_end_matches(" where").trim();
+    let collapsed = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.trim_start_matches(": ").to_string()
+}
+
+/// Is this a SHA-256 in hex?
+pub fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// "Has this been proved already?": exact matches by type hash, then by statement text, then
+/// the closest statements.
+pub async fn find_statement(
+    pool: &PgPool,
+    statement: Option<&str>,
+    type_sha256: Option<&str>,
+    limit: i64,
+) -> Result<StatementMatches, sqlx::Error> {
+    let listed: Vec<String> = LISTED.iter().map(|s| s.to_string()).collect();
+    let mut m = StatementMatches::default();
+    if let Some(h) = type_sha256.filter(|h| is_sha256(h)) {
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "select t.id from theorems t join declarations d on d.id = t.latest_declaration_id
+             where d.type_sha256 = $1 and t.status = any($2) order by t.last_verified_at desc limit 50",
+        )
+        .bind(h.to_ascii_lowercase())
+        .bind(&listed)
+        .fetch_all(pool)
+        .await?;
+        m.by_hash = rows_in_order(pool, &ids).await?;
+    }
+    let Some(text) = statement.map(statement_key).filter(|t| !t.is_empty()) else {
+        return Ok(m);
+    };
+    let bare = text.trim_start_matches(':').trim().to_string();
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "select t.id from theorems t join declarations d on d.id = t.latest_declaration_id
+         where t.status = any($1)
+           and (regexp_replace(trim(d.type_text), '\\s+', ' ', 'g') = $2
+                or regexp_replace(trim(leading ': ' from trim(d.type_text)), '\\s+', ' ', 'g') = $3)
+         limit 50",
+    )
+    .bind(&listed)
+    .bind(&text)
+    .bind(&bare)
+    .fetch_all(pool)
+    .await?;
+    let known: Vec<Uuid> = m.by_hash.iter().map(|r| r.id).collect();
+    m.by_text = rows_in_order(pool, &ids.into_iter().filter(|i| !known.contains(i)).collect::<Vec<_>>()).await?;
+    let mut exclude: Vec<Uuid> = known;
+    exclude.extend(m.by_text.iter().map(|r| r.id));
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "select t.id from theorems t join declarations d on d.id = t.latest_declaration_id
+         where t.status = any($1) and d.type_text % $2 and not (t.id = any($3))
+         order by similarity(d.type_text, $2) desc limit $4",
+    )
+    .bind(&listed)
+    .bind(&bare)
+    .bind(&exclude)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    m.similar = rows_in_order(pool, &ids).await?;
+    Ok(m)
+}
+
+#[cfg(test)]
+mod statement_tests {
+    use super::*;
+
+    #[test]
+    fn statement_keys() {
+        assert_eq!(statement_key("theorem foo (n : ℕ) :\n    n = n := by simp"), "(n : ℕ) : n = n");
+        assert_eq!(statement_key("theorem bar : 2 ^ 10 = 1024 := by decide"), "2 ^ 10 = 1024");
+        assert_eq!(statement_key("  ∀ n : ℕ,  n + 0 = n "), "∀ n : ℕ, n + 0 = n");
+        assert!(is_sha256(&"a".repeat(64)));
+        assert!(!is_sha256("abc"));
+    }
+}

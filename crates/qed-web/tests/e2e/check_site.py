@@ -1,0 +1,91 @@
+"""End-to-end checks of the site in Chrome: every page type at 320, 390, 768, 1280 and 1920 px, in
+light and dark. For each it checks that the page does not scroll sideways, that controls are at
+least 24 px tall and wide, that focus is visible, that there is one h1, and runs axe-core
+(WCAG 2.2 A and AA rules). Screenshots go to OUTDIR.
+
+  python3 -I check_site.py BASE_URL OUTDIR AXE_JS [--quick]
+
+Exit status 1 if any page fails a check. Needs Playwright for Python and Chrome.
+"""
+import json, os, sys, urllib.request
+from playwright.sync_api import sync_playwright
+
+base, out, axe_path = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3]
+quick = "--quick" in sys.argv
+os.makedirs(out, exist_ok=True)
+axe = open(axe_path).read()
+
+def first(path, prefix):
+    html = urllib.request.urlopen(base + path).read().decode()
+    i = html.find('href="' + prefix)
+    return html[i + 6: html.find('"', i + 6)] if i >= 0 else None
+
+theorem = first("/p/mathlib", "/t/")
+run = first("/log", "/v/")
+submission = None
+api = json.loads(urllib.request.urlopen(base + "/api/v1/status").read())
+pages = {
+    "home": "/", "theorem": theorem, "theorem-conditional": "/t/qed-dev-native/QedNative.fib_thirty",
+    "theorem-unlisted": "/t/qed-dev-broken/QedBroken.lt_double", "project": "/p/mathlib", "projects": "/p",
+    "build": first("/p/mathlib", "/p/mathlib/b/"), "source": "/s/mathlib", "sources": "/s", "fields": "/f",
+    "field": "/f/mathematics/number-theory", "field-empty": "/f/physics", "search": "/search?q=prime",
+    "search-empty": "/search", "run": run, "log": "/log", "log-entry": "/log/1", "submit": "/submit",
+    "submission": "/submit/00000000-0000-4000-8000-000000000001", "about": "/about", "api": "/api",
+    "mcp": "/mcp", "status": "/status", "data": "/data", "witness": "/witness", "not-found": "/no/such/page",
+}
+widths = [390, 1280] if quick else [320, 390, 768, 1280, 1920]
+themes = ["light", "dark"]
+failures = []
+
+CHECK = """() => {
+  const res = {overflow: document.documentElement.scrollWidth - window.innerWidth, small: [], h1: document.querySelectorAll('h1').length};
+  for (const el of document.querySelectorAll('button, input, select, textarea, .nav a, .pager a, summary, .btn')) {
+    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+    if (s.display === 'none' || s.visibility === 'hidden' || el.hidden || r.width === 0) continue;
+    if (r.height < 24 || r.width < 24) res.small.push((el.id || el.tagName) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height));
+  }
+  return res;
+}"""
+
+FOCUS = """() => {
+  const el = document.activeElement; if (!el || el === document.body) return 'none';
+  const s = getComputedStyle(el);
+  return (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) >= 2) ? 'ok' : ('no ring on ' + el.tagName);
+}"""
+
+with sync_playwright() as p:
+    b = p.chromium.launch(executable_path="/usr/bin/google-chrome", args=["--no-sandbox"])
+    for theme in themes:
+        for w in widths:
+            ctx = b.new_context(viewport={"width": w, "height": 900}, color_scheme=theme, bypass_csp=True)
+            page = ctx.new_page()
+            for name, path in pages.items():
+                if not path:
+                    continue
+                page.goto(base + path, wait_until="networkidle")
+                page.screenshot(path=os.path.join(out, f"{name}_{w}_{theme}.png"), full_page=True)
+                r = page.evaluate(CHECK)
+                if r["overflow"] > 0:
+                    failures.append(f"{name} {w} {theme}: scrolls sideways by {r['overflow']} px")
+                if r["small"]:
+                    failures.append(f"{name} {w} {theme}: targets under 24 px: {', '.join(r['small'][:5])}")
+                if r["h1"] != 1:
+                    failures.append(f"{name} {w} {theme}: {r['h1']} h1 elements")
+                if w in (390, 1280):
+                    page.keyboard.press("Tab")
+                    page.keyboard.press("Tab")
+                    f = page.evaluate(FOCUS)
+                    if f != "ok":
+                        failures.append(f"{name} {w} {theme}: focus {f}")
+                if w == 1280 or (w == 390 and theme == "dark"):
+                    page.add_script_tag(content=axe)
+                    res = page.evaluate("""async () => { const r = await axe.run(document, {runOnly: {type: 'tag', values: ['wcag2a','wcag2aa','wcag21a','wcag21aa','wcag22aa']}}); return r.violations.map(v => v.id + ' (' + v.impact + '): ' + v.nodes.slice(0,3).map(n => n.target.join(' ')).join(' | ')); }""")
+                    for v in res:
+                        failures.append(f"{name} {w} {theme}: axe {v}")
+            ctx.close()
+    b.close()
+
+for f in failures:
+    print("FAIL", f)
+print(f"{len(failures)} problems in {len(pages)} page types x {len(widths)} widths x {len(themes)} themes")
+sys.exit(1 if failures else 0)

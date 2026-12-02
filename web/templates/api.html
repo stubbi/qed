@@ -28,15 +28,15 @@
 
   <h2 id="examples">Examples</h2>
   <p>Search, then read one theorem:</p>
-  <pre class="cmd">curl -s '{{ origin }}/api/v1/theorems?q=infinitely+many+primes&amp;limit=3' | jq '.items[] | {name, project, status}'
+  <pre class="cmd" tabindex="0">curl -s '{{ origin }}/api/v1/theorems?q=infinitely+many+primes&amp;limit=3' | jq '.items[] | {name, project, status}'
 curl -s {{ origin }}/api/v1/theorems/{{ example }} | jq '{name, statement, status, kernels: [.kernels[] | .verdict]}'</pre>
   <p>Submit a repository at a commit:</p>
-  <pre class="cmd">curl -s -X POST {{ origin }}/api/v1/submissions -H 'content-type: application/json' \
+  <pre class="cmd" tabindex="0">curl -s -X POST {{ origin }}/api/v1/submissions -H 'content-type: application/json' \
   -d '{"kind": "repository", "repository": "https://github.com/owner/project", "commit": "0123456789abcdef0123456789abcdef01234567"}'</pre>
 
   <h2 id="errors">Errors</h2>
   <p>Every error is JSON with a code, a message and what to do next, and a status that matches the code:</p>
-  <pre class="cmd">{"error": {"code": "not_found", "message": "QED has no theorem Nat.foo in mathlib.", "next": "Search with GET /api/v1/theorems?q=Nat.foo. Only verified theorems are listed."}}</pre>
+  <pre class="cmd" tabindex="0">{"error": {"code": "not_found", "message": "QED has no theorem Nat.foo in mathlib.", "next": "Search with GET /api/v1/theorems?q=Nat.foo. Only verified theorems are listed."}}</pre>
   <p>Codes: <code>bad_request</code> 400, <code>not_found</code> 404, <code>invalid</code> 422 (with <code>fields</code>), <code>rate_limited</code> 429, <code>unavailable</code> 503, <code>internal</code> 500.</p>
 
   <h2 id="paging">Paging</h2>

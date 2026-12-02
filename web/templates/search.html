@@ -2,7 +2,22 @@
 {% block main %}
 <div class="stack-l">
 <header class="stack">
-  <h1>Search</h1>
+  <h1>{% if statement_mode %}Has this been proved already?{% else %}Search{% endif %}</h1>
+  <nav class="modes" aria-label="Kind of search">
+    <a href="/search"{% if !statement_mode %} aria-current="page"{% endif %}>By name or words</a>
+    <a href="/search?mode=statement"{% if statement_mode %} aria-current="page"{% endif %}>By Lean statement</a>
+  </nav>
+  {%- if statement_mode %}
+  <form class="stack" action="/search" method="get">
+    <input type="hidden" name="mode" value="statement">
+    <div>
+      <label for="stmt-in">Lean statement</label>
+      <textarea id="stmt-in" name="statement" rows="4" spellcheck="false" placeholder="theorem t (n : ℕ) (h : 0 &lt; n) : 1 ≤ n">{{ statement }}</textarea>
+      <p class="hint">With or without <code>theorem name</code>, without the proof. QED compares it with every statement it has verified: the same type first, then the same text, then the closest statements.</p>
+    </div>
+    <p><button class="primary" type="submit">Check</button></p>
+  </form>
+  {%- else %}
   <form class="sform" role="search" action="/search" method="get">
     <div class="q">
       <label class="sr-only" for="sq">Search verified theorems</label>
@@ -15,10 +30,29 @@
       <div><label for="ss" class="small">Status</label><select id="ss" name="status"><option value="">Verified or conditional</option><option value="verified"{% if status == "verified" %} selected{% endif %}>Verified</option><option value="conditional"{% if status == "conditional" %} selected{% endif %}>Conditional</option></select></div>
     </div>
   </form>
+  {%- endif %}
+  {%- if !statement_mode %}
   <p class="small dim">Search matches Lean names in whole or in part (<code>two_le</code>, <code>Nat.Prime</code>), words in statements and docstrings, and, through PISA's declaration search, statements with a similar meaning. Only theorems QED verified are listed.</p>
+  {%- endif %}
 </header>
+{%- if let Some(f) = found %}
+<section class="section stack" aria-labelledby="h-found">
+  <header><h2 id="h-found">{% if statement_mode %}Answer{% else %}This statement, verified{% endif %}</h2></header>
+  <p class="answer"><span class="sq" aria-hidden="true"></span>{{ f.answer }}</p>
+  {%- if !f.exact.is_empty() %}
+  <ul class="tlist">{% for e in f.exact %}{% let row = e.0 %}{% include "parts/row.html" %}{% endfor %}</ul>
+  {%- endif %}
+  {%- if statement_mode && !f.similar.is_empty() %}
+  <h3 class="mt">Closest verified statements</h3>
+  <ul class="tlist">{% for row in f.similar %}{% include "parts/row.html" %}{% endfor %}</ul>
+  {%- endif %}
+  <p class="small dim">Agents can ask the same with the MCP tool <code>find_statement</code> or <code>POST /api/v1/statements/find</code>.</p>
+</section>
+{%- endif %}
+{%- if !statement_mode %}
 <div id="results" aria-live="polite">
 {{ results|safe }}
 </div>
+{%- endif %}
 </div>
 {% endblock %}

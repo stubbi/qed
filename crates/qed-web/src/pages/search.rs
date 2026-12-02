@@ -21,6 +21,42 @@ pub struct SearchQuery {
     pub page: Option<i64>,
     /// `1` returns only the results fragment, for the search-as-you-type script.
     pub partial: Option<String>,
+    /// `statement` asks "has this been proved already?" for `statement`.
+    pub mode: Option<String>,
+    pub statement: Option<String>,
+}
+
+/// The answer to "has this been proved already?".
+pub struct Found {
+    pub answer: String,
+    pub exact: Vec<(Row, &'static str)>,
+    pub similar: Vec<Row>,
+}
+
+/// Does a search look like a Lean statement rather than words?
+fn looks_like_statement(q: &str) -> bool {
+    let t = q.trim_start();
+    t.starts_with("theorem ") || t.starts_with("lemma ") || (t.contains(" : ") && t.chars().any(|c| matches!(c, '=' | '≤' | '<' | '→' | '↔' | '∀' | '∃' | '¬')))
+}
+
+async fn find(st: &Shared, text: &str) -> Result<Found, sqlx::Error> {
+    let m = search::find_statement(&st.db, Some(text), None, 10).await?;
+    let mut exact: Vec<(Row, &'static str)> = m.by_hash.iter().map(|r| (Row::from(r), "same type")).collect();
+    exact.extend(m.by_text.iter().map(|r| (Row::from(r), "same statement text")));
+    let mut similar: Vec<Row> = m.similar.iter().map(Row::from).collect();
+    if let Ok(hits) = st.pisa.search(text, 8).await {
+        let seen: Vec<String> = m.by_hash.iter().chain(&m.by_text).chain(&m.similar).map(|r| r.name.clone()).collect();
+        let names: Vec<String> = hits.into_iter().map(|h| h.name).filter(|n| !seen.contains(n)).collect();
+        similar.extend(search::by_exact_names(&st.db, &names).await?.iter().map(Row::from));
+    }
+    let answer = if !m.by_hash.is_empty() {
+        "Yes. QED has verified a theorem with exactly this type."
+    } else if !m.by_text.is_empty() {
+        "Probably. QED has verified a theorem whose statement reads the same. The same text can elaborate differently under other imports, so compare the type on its page."
+    } else {
+        "QED has not verified this statement. The closest verified statements follow."
+    };
+    Ok(Found { answer: answer.into(), exact, similar })
 }
 
 #[derive(Template)]
@@ -35,6 +71,9 @@ pub struct SearchPage {
     pub projects: Vec<(String, String)>,
     pub fields: Vec<(String, String)>,
     pub results: Results,
+    pub statement_mode: bool,
+    pub statement: String,
+    pub found: Option<Found>,
 }
 
 #[derive(Template)]
@@ -51,7 +90,16 @@ pub struct Results {
 
 pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Response {
     let r: PageResult = async {
+        let statement_mode = q.mode.as_deref() == Some("statement");
+        let statement = q.statement.clone().unwrap_or_default().chars().take(20_000).collect::<String>();
         let text = q.q.clone().unwrap_or_default().chars().take(300).collect::<String>();
+        let found = if statement_mode && !statement.trim().is_empty() {
+            Some(find(&st, &statement).await?)
+        } else if !statement_mode && looks_like_statement(&text) {
+            Some(find(&st, &text).await?).filter(|f| !f.exact.is_empty())
+        } else {
+            None
+        };
         let page = q.page.unwrap_or(1).clamp(1, 400);
         let filters = search::Filters {
             project: q.project.clone().filter(|p| !p.is_empty()),
@@ -122,9 +170,18 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
             )
                 .into_response_parts());
         }
-        let title = if text.trim().is_empty() { "Search".to_string() } else { format!("Search: {}", util::clip(&text, 60)) };
-        let mut meta = Meta::new(&st, "/search", &title, "Search the theorems QED has verified by Lean name, by words in the statement or docstring, or by meaning.");
-        if searched {
+        let title = if statement_mode {
+            "Has this been proved already?".to_string()
+        } else if text.trim().is_empty() {
+            "Search".to_string()
+        } else {
+            format!("Search: {}", util::clip(&text, 60))
+        };
+        let mut meta = Meta::new(&st, "/search", &title, "Search the theorems QED has verified by Lean name, by words in the statement or docstring, or by meaning. Paste a Lean statement to see whether QED has verified it already.");
+        if statement_mode {
+            meta.canonical = st.cfg.url("/search?mode=statement");
+        }
+        if searched || found.is_some() || statement_mode {
             meta = meta.noindex();
         }
         let robots = meta.robots;
@@ -139,6 +196,9 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
             projects,
             fields: fields::FIELDS.iter().map(|f| (f.id.to_string(), if f.is_top() { f.name.to_string() } else { format!("  {}", f.name) })).collect(),
             results,
+            statement_mode,
+            statement,
+            found,
         };
         Ok(html(&page_view, robots))
     }

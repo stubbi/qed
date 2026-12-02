@@ -93,7 +93,7 @@
   </div>
   <details class="more"><summary>The attestation as stored</summary>
     <div class="copyrow mt"><span class="small dim">SHA-256 over this JSON with sorted keys, no whitespace and no <code>attestation_sha256</code> field gives <code>{{ attestation_sha256 }}</code>.</span><button class="small copy" type="button" data-copy="att" hidden>Copy</button></div>
-    <pre class="json" id="att">{{ attestation_json }}</pre>
+    <pre class="json" id="att" tabindex="0">{{ attestation_json }}</pre>
   </details>
 </section>
 
@@ -109,7 +109,7 @@
   </dl>
   {%- if let Some(ix) = h.rekor_index %}
   <p>The head is also recorded in Sigstore's public transparency log, Rekor, at log index <a href="{{ h.rekor_url.as_deref().unwrap_or_default() }}">{{ ix }}</a>{% if let Some(u) = h.rekor_uuid %} (entry <code>{{ u }}</code>){% endif %}. Rekor publishes a signed tree head and an inclusion proof for each entry, so anyone can check that QED did not sign a different head later.</p>
-  {%- if let Some(c) = h.rekor_cmd %}<pre class="cmd">{{ h.message_cmd }}
+  {%- if let Some(c) = h.rekor_cmd %}<pre class="cmd" tabindex="0">{{ h.message_cmd }}
 {{ c }}</pre>{% endif %}
   {%- else %}
   <p class="dim">This head has no Rekor entry yet. Heads are posted to Rekor when they are signed; the <a href="/log">log page</a> shows how to check one that has.</p>
@@ -143,7 +143,7 @@
 <section class="section stack" aria-labelledby="h-repro">
   <header><h2 id="h-repro">Reproduce this run</h2></header>
   <div><div class="copyrow"><h3>Commands</h3><button class="small copy" type="button" data-copy="repro" hidden>Copy</button></div>
-  <pre class="cmd" id="repro">{{ reproduce }}</pre></div>
+  <pre class="cmd" tabindex="0" id="repro">{{ reproduce }}</pre></div>
 </section>
 
 <section class="section" aria-labelledby="h-thm">

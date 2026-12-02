@@ -931,3 +931,79 @@ pub async fn openapi(State(st): State<Shared>) -> Response {
     );
     r
 }
+
+
+/// The body of `POST /api/v1/statements/find`.
+#[derive(Deserialize, Default)]
+pub struct FindBody {
+    pub statement: Option<String>,
+    pub type_sha256: Option<String>,
+    pub limit: Option<i64>,
+}
+
+/// "Has this been proved already?" Shared with MCP and the search page.
+pub async fn find_statement_json(st: &AppState, b: &FindBody) -> Result<Value, ApiError> {
+    let statement = b.statement.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let hash = b.type_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if statement.is_none() && hash.is_none() {
+        return Err(ApiError::bad_request(
+            "Give a Lean statement or a type hash.",
+            "Send statement (for example \"theorem t (n : ℕ) : n + 0 = n\") or type_sha256 (64 hexadecimal digits).",
+        ));
+    }
+    if let Some(h) = hash {
+        if !search::is_sha256(h) {
+            return Err(ApiError::bad_request("type_sha256 is not 64 hexadecimal digits.", "Send the SHA-256 of the exported type, as theorem records give it in type_sha256."));
+        }
+    }
+    if statement.is_some_and(|s| s.len() > 20_000) {
+        return Err(ApiError::bad_request("The statement is longer than 20,000 characters.", "Send only the statement, without its proof."));
+    }
+    let limit = b.limit.unwrap_or(10).clamp(1, 50);
+    let m = search::find_statement(&st.db, statement, hash, limit).await?;
+    let mut similar: Vec<Value> = m.similar.iter().map(|r| { let mut v = serde_json::to_value(item(st, r)).unwrap_or_default(); v["match"] = json!("similar text"); v }).collect();
+    if let Some(text) = statement {
+        if let Ok(hits) = st.pisa.search(text, 8).await {
+            let seen: Vec<&str> = m.by_hash.iter().chain(&m.by_text).chain(&m.similar).map(|r| r.name.as_str()).collect();
+            let names: Vec<String> = hits.into_iter().map(|h| h.name).filter(|n| !seen.contains(&n.as_str())).collect();
+            for r in search::by_exact_names(&st.db, &names).await? {
+                let mut v = serde_json::to_value(item(st, &r)).unwrap_or_default();
+                v["match"] = json!("similar meaning (PISA search)");
+                similar.push(v);
+            }
+        }
+    }
+    let exact: Vec<Value> = m
+        .by_hash
+        .iter()
+        .map(|r| (r, "type_sha256"))
+        .chain(m.by_text.iter().map(|r| (r, "statement_text")))
+        .map(|(r, how)| { let mut v = serde_json::to_value(item(st, r)).unwrap_or_default(); v["match"] = json!(how); v })
+        .collect();
+    let answer = if !m.by_hash.is_empty() {
+        "Yes. QED has verified a theorem with exactly this type."
+    } else if !m.by_text.is_empty() {
+        "Probably. QED has verified a theorem whose statement reads the same. Compare the type hash to be sure, since the same text can elaborate differently under other imports."
+    } else {
+        "QED has not verified this statement. The closest verified statements are listed."
+    };
+    Ok(json!({
+        "answer": answer,
+        "exact": exact,
+        "similar": similar,
+        "note": "Matches are by the exported type's SHA-256 first, then by statement text with whitespace and the name removed, then by text similarity and PISA search. Only theorems QED verified are searched.",
+    }))
+}
+
+/// `POST /api/v1/statements/find`
+pub async fn post_find_statement(State(st): State<Shared>, body: Result<Json<FindBody>, axum::extract::rejection::JsonRejection>) -> ApiResult {
+    let Json(b) = body.map_err(|e| ApiError::bad_request(format!("The body is not the JSON QED expects: {}", e.body_text()), "Send {\"statement\": \"...\"} or {\"type_sha256\": \"...\"} with Content-Type: application/json."))?;
+    let mut r = Json(find_statement_json(&st, &b).await?).into_response();
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(r)
+}
+
+/// `GET /api/v1/statements/find?statement=…` or `?type_sha256=…`
+pub async fn get_find_statement(State(st): State<Shared>, Query(b): Query<FindBody>) -> ApiResult {
+    ok(find_statement_json(&st, &b).await?)
+}

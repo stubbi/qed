@@ -15,6 +15,6 @@
   <p>Each theorem keeps the licence of its project, which the export does not change. The <a href="/s">sources page</a> names each source's licence.</p>
   <h2>What the data says</h2>
   <p>A line in the export means QED verified that Lean statement: it built the project, exported it, replayed it through six kernels and checked its axioms. It does not mean the statement says what its authors say it does.</p>
-  <pre class="cmd">curl -s {{ origin }}/data/theorems.jsonl | head -n 2 | jq .</pre>
+  <pre class="cmd" tabindex="0">curl -s {{ origin }}/data/theorems.jsonl | head -n 2 | jq .</pre>
 </article>
 {% endblock %}

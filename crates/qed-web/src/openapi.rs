@@ -38,6 +38,8 @@ pub const PATHS: &[(&str, &str)] = &[
     ("post", "/api/v1/submissions"),
     ("get", "/api/v1/submissions/{id}"),
     ("post", "/api/v1/check"),
+    ("get", "/api/v1/statements/find"),
+    ("post", "/api/v1/statements/find"),
     ("post", "/api/v1/witness-runs"),
     ("get", "/api/v1/status"),
 ];
@@ -128,6 +130,19 @@ pub fn document(origin: &str) -> Value {
                 "parameters": [path_param("id", "submission_id")],
                 "responses": with(json!({"200": ok("The submission", "Submission"), "404": err("No such submission")}))
             }},
+            "/api/v1/statements/find": {
+                "get": {
+                    "tags": ["theorems"], "operationId": "findStatementGet", "summary": "Has this been proved already? (query form)",
+                    "parameters": [query("statement", "A Lean statement, with or without `theorem name`", json!({"type": "string", "maxLength": 20000})), query("type_sha256", "SHA-256 of the exported type", json!({"type": "string", "pattern": "^[0-9a-fA-F]{64}$"})), query("limit", "Similar statements to return, at most 50", json!({"type": "integer", "minimum": 1, "maximum": 50, "default": 10}))],
+                    "responses": with(json!({"200": ok("Exact matches and the closest verified statements", "StatementMatches")}))
+                },
+                "post": {
+                    "tags": ["theorems"], "operationId": "findStatement", "summary": "Has this been proved already?",
+                    "description": "Exact matches by the exported type's SHA-256, then by statement text, then the closest verified statements. Check here before spending compute on a statement.",
+                    "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FindStatement"}}}},
+                    "responses": with(json!({"200": ok("Exact matches and the closest verified statements", "StatementMatches")}))
+                }
+            },
             "/api/v1/check": {"post": {
                 "tags": ["checks"], "operationId": "checkLean", "summary": "Check one Lean file through PISA",
                 "description": "A quick check, not a verification: nothing is listed or logged. The result is PISA's check result with a note added.",
@@ -184,6 +199,8 @@ pub fn document(origin: &str) -> Value {
                 ]},
                 "SubmissionCreated": {"type": "object", "properties": {"submission_id": {"type": "string", "format": "uuid"}, "candidate_id": {"type": "string", "format": "uuid"}, "state": {"type": "string"}, "already_submitted": {"type": "boolean"}, "status_url": {"type": "string"}, "api_url": {"type": "string"}, "next": {"type": "string"}}},
                 "Submission": {"type": "object", "properties": {"id": {"type": "string"}, "via": {"type": "string"}, "created_at": {"type": "string"}, "kind": {"type": ["string", "null"]}, "state": {"type": ["string", "null"]}, "reason": {"type": ["string", "null"]}, "queue_position": {"type": ["integer", "null"]}, "runs": {"type": "array"}, "listed": {"type": "array"}, "status_url": {"type": "string"}}},
+                "FindStatement": {"type": "object", "properties": {"statement": {"type": "string", "maxLength": 20000}, "type_sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"}, "limit": {"type": "integer", "minimum": 1, "maximum": 50}}},
+                "StatementMatches": {"type": "object", "properties": {"answer": {"type": "string"}, "exact": {"type": "array", "items": {"$ref": "#/components/schemas/TheoremItem"}}, "similar": {"type": "array", "items": {"$ref": "#/components/schemas/TheoremItem"}}, "note": {"type": "string"}}},
                 "CheckRequest": {"type": "object", "required": ["code"], "properties": {"code": {"type": "string", "maxLength": 262144}, "version": {"type": "string", "description": "A PISA version label, such as v4.36.0-54500a67"}, "timeout": {"type": "integer", "minimum": 1, "maximum": 300}}},
                 "Status": {"type": "object"}
             }
