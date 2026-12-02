@@ -129,6 +129,10 @@
 <section class="section stack" aria-labelledby="h-wit">
   <header><h2 id="h-wit">Independent runs</h2><a class="aside" href="/witness">Run a witness</a></header>
   <p>A witness repeats this run with <code>qed-verify</code> on a machine QED does not control and posts a signed result. QED compares it step by step and hash by hash with its own run.</p>
+  {%- if !files.is_empty() %}
+  <p>To repeat this run, start from these files. <a href="/witness">Run a witness</a> says what to do with them.</p>
+  <ul class="links">{% for f in files %}<li><a href="{{ f.1 }}" download>{{ f.0 }}</a><span class="ts">{{ f.2 }}</span></li>{% endfor %}</ul>
+  {%- endif %}
   {%- if witnesses.is_empty() %}
   <p class="empty"><span class="sq" aria-hidden="true"></span>No witness has posted a run for this verification yet.</p>
   {%- endif %}

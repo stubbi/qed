@@ -1,0 +1,37 @@
+name: Register a witness key
+description: Ask QED's operators to register the public key of a witness, so that QED compares the runs it signs.
+title: "Register witness key "
+labels: ["witness"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        `qed-verify witness keygen --out witness.key` prints the key id and the public key. Paste both below. Never paste witness.key itself.
+  - type: input
+    id: key_id
+    attributes:
+      label: Key id
+      description: The key_id line, such as ed25519:0123456789abcdef.
+    validations:
+      required: true
+  - type: input
+    id: public_key
+    attributes:
+      label: Public key
+      description: The public_key line, in base64.
+    validations:
+      required: true
+  - type: input
+    id: name
+    attributes:
+      label: Name
+      description: The name readers see beside your runs.
+    validations:
+      required: true
+  - type: input
+    id: url
+    attributes:
+      label: URL
+      description: A page about you or your organisation, if you want one shown.
+    validations:
+      required: false

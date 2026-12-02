@@ -143,6 +143,8 @@ pub struct WitnessPage {
     pub meta: Meta,
     pub chrome: Chrome,
     pub origin: String,
+    /// Where to ask for a key to be registered.
+    pub register: String,
 }
 
 pub async fn witness(State(st): State<Shared>) -> Response {
@@ -164,6 +166,7 @@ pub async fn witness(State(st): State<Shared>) -> Response {
                 ],
             ),
             origin: st.cfg.origin.clone(),
+            register: witness_registration(&st.cfg),
         },
         None,
     )
@@ -350,7 +353,8 @@ pub async fn page_markdown(
             md
         }
         "witness.md" => format!(
-            "# Run a witness\n\nRepeat a QED run with qed-verify on a machine QED does not control, sign the result with your own Ed25519 key and POST it to {o}/api/v1/witness-runs. QED shows it beside its own run, step by step and hash by hash, with your name and key fingerprint. QED-operated witnesses are labelled as such.\n\nQED accepts runs signed by a registered key; any other key is refused with code unknown_witness.\n"
+            "# Run a witness\n\nRepeat a QED run with qed-verify on a machine QED does not control, sign the result with your own Ed25519 key and POST it to {o}/api/v1/witness-runs. QED shows it beside its own run, step by step and hash by hash, with your name and key fingerprint. QED-operated witnesses are labelled as such.\n\n1. `qed-verify witness keygen --out witness.key` prints your key_id and public_key.\n2. Ask QED's operators to register the key: {register}. Give the key_id, the public_key, a name and an optional URL. QED compares only runs signed by a registered key; any other key is refused with code unknown_witness.\n3. Download the run's spec.json and environment.json: GET {o}/api/v1/verifications/{{id}}/files/spec.json and .../environment.json, or the MCP tool get_run_file. Write env.json for your machine with the toolchain, packages, exporter and kernels environment.json names.\n4. `qed-verify witness run --env env.json --spec spec.json --key witness.key --out signed.json`, then POST signed.json unchanged.\n",
+            register = witness_registration(&st.cfg)
         ),
         _ => {
             return super::PageError::not_found(

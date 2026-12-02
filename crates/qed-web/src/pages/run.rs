@@ -112,6 +112,9 @@ pub struct RunPage {
     pub theorems: Vec<(String, Option<String>, String)>,
     pub theorems_more: i64,
     pub declarations: i64,
+    /// Files a witness needs to repeat the run, and a submitted pair's sources: name, address and
+    /// what it is.
+    pub files: Vec<(String, String, &'static str)>,
 }
 
 pub async fn get(State(st): State<Shared>, Path(id): Path<String>) -> Response {
@@ -458,6 +461,18 @@ pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError
         theorems_more: (v.declarations - theorems.len() as i64).max(0),
         theorems,
         declarations: v.declarations,
+        // Only a sealed run has files: a run in progress has no record to serve them from yet.
+        files: if v.attestation_sha256.is_empty() {
+            vec![]
+        } else {
+            crate::api::run_files(st, v)
+                .into_iter()
+                .map(|f| {
+                    let path = f.url.trim_start_matches(&st.cfg.origin).to_string();
+                    (f.name, path, f.about)
+                })
+                .collect()
+        },
     })
 }
 
