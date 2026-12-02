@@ -426,6 +426,7 @@ impl SourceAdapter for Catalogue {
                 environment: Some(self.environment.clone()),
                 provenance: prov,
                 skip,
+                project: None,
             });
             catalogue.push(CatalogueItem {
                 external_id: pid.clone(),

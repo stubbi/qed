@@ -27,7 +27,7 @@ pub struct SourceInfo {
     pub licence: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectInfo {
     pub slug: String,
     pub name: String,
@@ -45,6 +45,9 @@ pub struct Found {
     /// Set when QED cannot check it in any environment it has (an import it does not provide, say);
     /// the candidate is stored as `skipped` with this reason and never run.
     pub skip: Option<String>,
+    /// The project its theorems are listed under, when it is not the discovery's one (each package
+    /// of an index, each submitted repository).
+    pub project: Option<ProjectInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +113,13 @@ pub async fn store(
     }
     let mut todo = Vec::new();
     for f in &d.candidates {
+        let project_id = match &f.project {
+            Some(p) => Some(
+                registry::upsert_project(pool, &p.slug, &info.id, &p.name, p.repo.as_deref())
+                    .await?,
+            ),
+            None => project_id,
+        };
         let kind = match f.spec {
             Spec::Pair(_) => "pair",
             Spec::Project(_) => "build",

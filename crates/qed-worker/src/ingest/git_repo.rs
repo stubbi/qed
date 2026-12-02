@@ -44,6 +44,37 @@ pub fn local_project_candidate(
     candidate(source, repo, commit, provenance)
 }
 
+/// The project a repository's theorems are listed under: its last path segment, in lower case,
+/// with anything outside `[a-z0-9-]` turned into `-`.
+pub fn project_of(repo: &str) -> ProjectInfo {
+    let last = repo
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .rsplit('/')
+        .next()
+        .unwrap_or("project");
+    let slug: String = last
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    ProjectInfo {
+        slug: if slug.trim_matches('-').is_empty() {
+            "project".into()
+        } else {
+            slug
+        },
+        name: last.to_string(),
+        repo: Some(repo.to_string()),
+    }
+}
+
 fn candidate(source: &str, repo: &str, commit: &str, provenance: Value) -> anyhow::Result<Found> {
     anyhow::ensure!(
         commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -60,6 +91,7 @@ fn candidate(source: &str, repo: &str, commit: &str, provenance: Value) -> anyho
         environment: None,
         provenance,
         skip: None,
+        project: Some(project_of(repo)),
     })
 }
 
@@ -145,12 +177,9 @@ impl SourceAdapter for ReleaseTags {
             }
             let prov = json!({"repository": self.repo, "tag": tag, "commit": commit, "licence": self.source.licence,
                 "exclude_roots": self.exclude_roots});
-            found.push(project_candidate(
-                &self.source.id,
-                &self.repo,
-                &commit,
-                prov,
-            )?);
+            let mut f = project_candidate(&self.source.id, &self.repo, &commit, prov)?;
+            f.project = Some(self.project.clone());
+            found.push(f);
             all.push(tag);
         }
         Ok(Discovery {
@@ -176,6 +205,14 @@ mod tests {
                 ("v4.36.0".into(), "bbb".into())
             ]
         );
+    }
+
+    #[test]
+    fn a_repository_names_its_project() {
+        let p = project_of("https://github.com/Owner/Carleson.git");
+        assert_eq!((p.slug.as_str(), p.name.as_str()), ("carleson", "Carleson"));
+        assert_eq!(project_of("https://example.org/a/My_Lib/").slug, "my-lib");
+        assert_eq!(project_of("/home/x/demo").slug, "demo");
     }
 
     #[test]
