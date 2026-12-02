@@ -51,7 +51,9 @@ When two of these pull in different directions, the earlier one wins.
 | `crates/qed-verify` | The verifier that runs inside a sandboxed job: build, export, multi-kernel replay, statement extraction |
 | `migrations/` | SQL migrations, applied by `qed-core` at start |
 | `web/` | Templates, the stylesheet, the few scripts, images |
-| `deploy/` | Container images; the Kubernetes manifests live in `stubbi/cloud` (`deploy/apps/qed`) |
+| `deploy/` | Container images, `deploy/<image>/Dockerfile`; the Kubernetes manifests live in `stubbi/cloud` (`deploy/apps/qed`) |
+| `scripts/` | Build, release and check scripts of the pipeline (`docs/deployment.md`); `scripts/tests` tests them |
+| `.github/workflows/` | CI, Images (publishes `main`), Merge train, Production check |
 | `docs/` | Architecture, decisions (`docs/decisions/NNNN-*.md`), operations |
 | `prototype/` | The first static prototype and its Python verifier, kept for reference and its attack tests |
 
@@ -62,6 +64,11 @@ When two of these pull in different directions, the earlier one wins.
 | Format, lint | `cargo fmt --all --check && cargo clippy --all-targets -- -D warnings` |
 | Tests | `cargo test --all` (needs `DATABASE_URL` for database tests; `scripts/dev-db.sh` starts one) |
 | Run the site | `scripts/dev.sh` |
+| Licences and advisories | `cargo deny check` |
+| Pipeline tests | `TOOLS_DIR=.tools scripts/install-ci-tools.sh python && .tools/bin/python-ci -m unittest discover -s scripts/tests -t scripts/tests` |
+| Check the tests catch each weakening | `.tools/bin/python-ci scripts/tests/mutate.py` |
+| Build and check an image | `c=$(git rev-parse HEAD); t=main-$(date -u +%Y%m%d%H%M%S)-${c::7}; scripts/build-image.sh web $c $t load && scripts/smoke-image.sh web ghcr.io/stubbi/qed-web:$t $c $t` |
+| Ship a branch | `scripts/ship.sh <branch>`: the pull request, the label `ship`, the merge; `docs/deployment.md` has the rest |
 
 ## Engineering standards
 
