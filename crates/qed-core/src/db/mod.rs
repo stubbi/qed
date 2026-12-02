@@ -38,6 +38,26 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The advisory lock that serializes [`create_trgm`]; the test set-ups of qed-doi and qed-review
+/// take the same one.
+pub const EXTENSION_LOCK: i64 = 7340;
+
+/// Create pg_trgm in `public` when it is missing, one caller at a time. Two concurrent
+/// `create extension if not exists` on a database without it collide on pg_extension's unique
+/// index; tests that set up schemas of one database in parallel call this first.
+pub async fn create_trgm(pool: &PgPool) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("select pg_advisory_xact_lock($1)")
+        .bind(EXTENSION_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("create extension if not exists pg_trgm schema public")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) mod testdb {
     use super::*;
@@ -47,13 +67,15 @@ pub(crate) mod testdb {
     /// test instead of skipping it.
     pub async fn pool() -> Option<PgPool> {
         let url = std::env::var("DATABASE_URL").ok()?;
-        let admin = connect(&url, 2, 60_000)
+        Some(pool_at(&url).await)
+    }
+
+    /// A pool on a fresh schema of the database at `url`, with every migration applied.
+    pub async fn pool_at(url: &str) -> PgPool {
+        let admin = connect(url, 2, 60_000)
             .await
             .expect("DATABASE_URL is set, so the database must answer");
-        sqlx::query("create extension if not exists pg_trgm schema public")
-            .execute(&admin)
-            .await
-            .expect("create pg_trgm");
+        create_trgm(&admin).await.expect("create pg_trgm");
         let schema = format!("t_{}", uuid::Uuid::new_v4().simple());
         sqlx::query(&format!("create schema {schema}"))
             .execute(&admin)
@@ -70,6 +92,45 @@ pub(crate) mod testdb {
         migrate(&pool)
             .await
             .expect("the migrations apply to a fresh schema");
-        Some(pool)
+        pool
+    }
+
+    /// Tests set up their schemas in parallel, the first ones on a database that has no pg_trgm
+    /// yet, as in CI. Run on a new database, so that the extension is missing.
+    #[tokio::test]
+    async fn many_test_schemas_set_up_at_once_on_a_new_database() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let admin = connect(&url, 1, 60_000).await.expect("connect");
+        let name = format!("qed_race_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!("create database {name}"))
+            .execute(&admin)
+            .await
+            .expect("create a database");
+        let mut u = url.clone();
+        let path_start = u.find("://").map(|i| i + 3).unwrap_or(0);
+        let slash = u[path_start..]
+            .find('/')
+            .map(|i| i + path_start)
+            .expect("a database in the URL");
+        let end = u[slash..].find('?').map(|i| i + slash).unwrap_or(u.len());
+        u.replace_range(slash..end, &format!("/{name}"));
+        let tasks: Vec<_> = (0..16)
+            .map(|_| {
+                let u = u.clone();
+                tokio::spawn(async move { pool_at(&u).await.close().await })
+            })
+            .collect();
+        let mut failed = 0;
+        for t in tasks {
+            failed += usize::from(t.await.is_err());
+        }
+        sqlx::query(&format!("drop database {name} with (force)"))
+            .execute(&admin)
+            .await
+            .expect("drop the database");
+        assert_eq!(failed, 0, "{failed} of 16 set-ups failed");
     }
 }

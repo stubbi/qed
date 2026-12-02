@@ -11,10 +11,7 @@ async fn pool() -> Option<PgPool> {
     let admin = qed_core::db::connect(&url, 2, 60_000)
         .await
         .expect("DATABASE_URL is set, so the database must answer");
-    sqlx::query("create extension if not exists pg_trgm schema public")
-        .execute(&admin)
-        .await
-        .unwrap();
+    qed_core::db::create_trgm(&admin).await.unwrap();
     let schema = format!("t_{}", uuid::Uuid::new_v4().simple());
     sqlx::query(&format!("create schema {schema}"))
         .execute(&admin)
