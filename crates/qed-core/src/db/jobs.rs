@@ -46,9 +46,15 @@ impl<'a> NewJob<'a> {
     }
 }
 
-/// Enqueue a job. With an idempotency key already used by a job that is not finished, returns
-/// that job's id and enqueues nothing.
+/// Enqueue a job. With an idempotency key some job already has, returns that job's id and
+/// enqueues nothing.
 pub async fn enqueue(pool: &PgPool, job: NewJob<'_>) -> anyhow::Result<Uuid> {
+    Ok(enqueue_new(pool, job).await?.0)
+}
+
+/// Enqueue a job, and say whether it is new: false when a job with its idempotency key exists, in
+/// any state, whose id is returned.
+pub async fn enqueue_new(pool: &PgPool, job: NewJob<'_>) -> anyhow::Result<(Uuid, bool)> {
     let row = sqlx::query(
         "insert into jobs (kind, payload, priority, idempotency_key, run_after, max_attempts, cost_class)
          values ($1, $2, $3, $4, coalesce($5, now()), $6, $7)
@@ -65,13 +71,13 @@ pub async fn enqueue(pool: &PgPool, job: NewJob<'_>) -> anyhow::Result<Uuid> {
     .fetch_optional(pool)
     .await?;
     if let Some(r) = row {
-        return Ok(r.try_get("id")?);
+        return Ok((r.try_get("id")?, true));
     }
     let r = sqlx::query("select id from jobs where idempotency_key = $1")
         .bind(&job.idempotency_key)
         .fetch_one(pool)
         .await?;
-    Ok(r.try_get("id")?)
+    Ok((r.try_get("id")?, false))
 }
 
 /// Claim the next ready job of one of `kinds` and cost `classes` for `worker`, with a lease of
@@ -184,6 +190,21 @@ pub fn backoff_secs(attempts: i32) -> i64 {
     (30i64 << (a - 1)).min(3600)
 }
 
+/// What a job's failed attempt leaves: the run it was making is abandoned, and the candidate it
+/// names is queued again, or ends in `fault` with the error after the last attempt. Every failure
+/// ends in a recorded state.
+const LEFT_BEHIND: &str = "with run as (
+        update runs set state = 'abandoned', finished_at = now(), updated_at = now()
+        where state = 'running' and job_id = $1
+        returning id
+     )
+     update candidates set
+        state = case when $3 then 'fault' else 'queued' end,
+        reason = case when $3 then $2 else 'a run stopped and is tried again: ' || $2 end,
+        updated_at = now()
+     where id::text = (select payload->>'candidate' from jobs where id = $1)
+       and state in ('queued', 'running')";
+
 /// Record a failed attempt: queued again after a backoff, or `failed` after the last attempt.
 pub async fn fail(pool: &PgPool, id: Uuid, worker: &str, error: &str) -> anyhow::Result<()> {
     let row = sqlx::query("select attempts, max_attempts from jobs where id = $1 and locked_by = $2 and state = 'running'")
@@ -216,6 +237,12 @@ pub async fn fail(pool: &PgPool, id: Uuid, worker: &str, error: &str) -> anyhow:
         .execute(pool)
         .await?;
     }
+    sqlx::query(LEFT_BEHIND)
+        .bind(id)
+        .bind(&error)
+        .bind(attempts >= max)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -235,6 +262,13 @@ pub async fn release_expired(pool: &PgPool) -> anyhow::Result<u64> {
             update runs set state = 'abandoned', finished_at = now(), updated_at = now()
             where state = 'running' and job_id in (select id from released)
             returning id
+         ), candidates_left as (
+            update candidates c set
+               state = case when j.state = 'failed' then 'fault' else 'queued' end,
+               reason = 'the worker stopped renewing its lease', updated_at = now()
+            from released r join jobs j on j.id = r.id
+            where c.id::text = j.payload->>'candidate' and c.state in ('queued', 'running')
+            returning c.id
          )
          select count(*) from released",
     )
@@ -370,5 +404,93 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state, "done", "after the last attempt the fault stands");
+    }
+
+    /// A job that fails for good leaves no run and no candidate `running`: the run is abandoned and
+    /// the candidate ends in `fault` with the error. An attempt that will be retried queues it.
+    #[tokio::test]
+    async fn a_failed_job_leaves_a_recorded_state() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        sqlx::query("insert into sources (id, name, kind) values ('s', 's', 'library')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let empty = json!({});
+        let none = json!([]);
+        crate::db::registry::upsert_environment(
+            &pool,
+            &crate::db::registry::EnvironmentRow {
+                id: "e",
+                toolchain: "t",
+                packages: &empty,
+                image_digest: None,
+                kernels: &none,
+                kernel_profile: "p",
+                reference_sha256: "r",
+            },
+        )
+        .await
+        .unwrap();
+        let kinds = vec!["verify".to_string()];
+        let classes = vec!["M".to_string()];
+        for max_attempts in [1, 2] {
+            let c: Uuid = sqlx::query_scalar(
+                "insert into candidates (source_id, external_id, kind, payload, state)
+                 values ('s', $1, 'pair', '{}', 'running') returning id",
+            )
+            .bind(format!("x{max_attempts}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let mut j = NewJob::new("verify", json!({"candidate": c.to_string()}));
+            j.max_attempts = max_attempts;
+            let id = enqueue(&pool, j).await.unwrap();
+            claim(&pool, "w", &kinds, &classes, 60)
+                .await
+                .unwrap()
+                .unwrap();
+            let run = Uuid::new_v4();
+            crate::db::runs::create_run(&pool, run, Some(c), Some(id), "pair", "qed", "e")
+                .await
+                .unwrap();
+            fail(&pool, id, "w", "Not a directory (os error 20)")
+                .await
+                .unwrap();
+            let (cand, reason): (String, Option<String>) =
+                sqlx::query_as("select state, reason from candidates where id = $1")
+                    .bind(c)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let run_state: String = sqlx::query_scalar("select state from runs where id = $1")
+                .bind(run)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(run_state, "abandoned");
+            assert!(reason.unwrap_or_default().contains("os error 20"));
+            if max_attempts == 1 {
+                assert_eq!(cand, "fault", "the last attempt failed");
+            } else {
+                assert_eq!(cand, "queued", "another attempt follows");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn enqueue_says_whether_the_job_is_new() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let mut j = NewJob::new("verify", json!({"candidate": "c"}));
+        j.idempotency_key = Some("verify:c:submit:aaaa".into());
+        let (a, new) = enqueue_new(&pool, j.clone()).await.unwrap();
+        assert!(new);
+        let (b, again) = enqueue_new(&pool, j).await.unwrap();
+        assert_eq!((a, again), (b, false));
     }
 }
