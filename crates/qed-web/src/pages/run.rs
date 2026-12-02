@@ -157,20 +157,24 @@ async fn load(st: &AppState, id: &str) -> Result<Verification, PageError> {
         })
 }
 
+/// The 64 bytes of a stored head signature. The worker writes base64
+/// (`qed_core::log::SignedHead`); development fixtures wrote hex.
+pub fn signature_bytes(stored: &str) -> Option<[u8; 64]> {
+    use base64::Engine;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(stored)
+        .ok()
+        .filter(|b| b.len() == 64)
+        .or_else(|| hex::decode(stored).ok())?;
+    raw.try_into().ok()
+}
+
 /// Verify a head's signature against the configured public keys.
 pub fn head_valid(st: &AppState, h: &Head) -> Option<bool> {
-    use base64::Engine;
     let keys = st.log_keys();
     let (_, key) = keys.iter().find(|(id, _)| id == &h.key_id)?;
     let vk = ed25519_dalek::VerifyingKey::from_bytes(key).ok()?;
-    // The worker writes base64 (qed_core::log::SignedHead); development fixtures wrote hex.
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(&h.signature)
-        .ok()
-        .filter(|b| b.len() == 64)
-        .or_else(|| hex::decode(&h.signature).ok())?;
-    let sig_bytes: [u8; 64] = raw.try_into().ok()?;
-    let sig = ed25519_dalek::Signature::from_bytes(&sig_bytes);
+    let sig = ed25519_dalek::Signature::from_bytes(&signature_bytes(&h.signature)?);
     Some(vk.verify_strict(h.message().as_bytes(), &sig).is_ok())
 }
 

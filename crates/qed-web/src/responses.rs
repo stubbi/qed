@@ -409,16 +409,18 @@ pub struct Rekor {
 pub struct LogHead {
     pub seq: i64,
     pub head: String,
+    /// The id of the key that signed it: `ed25519:` and 16 hex digits of the SHA-256 of the key.
     pub key_id: String,
-    /// The Ed25519 signature over `signed_message`, as the worker stored it.
+    /// The 64-byte Ed25519 signature over `signed_message`, in base64.
     pub signature: String,
-    /// The signature in base64, for `base64 -d`.
+    /// The same signature in base64, for `base64 -d`. Equal to `signature`.
     pub signature_base64: String,
     pub signed_message: String,
     /// Whether the signature checks out against the key; null when this server does not know it.
     pub signature_valid: Option<bool>,
     pub created_at: Option<String>,
     pub rekor: Option<Rekor>,
+    /// The PEM of the one key `key_id` names (`/log/keys/{key_id}.pem`).
     pub public_key_url: String,
 }
 

@@ -107,6 +107,7 @@ pub fn app(st: Shared) -> Router {
         .route("/v/{id}/steps/{n}/log.txt", get(pages::run::step_log_txt))
         .route("/log", get(pages::log::index))
         .route("/log/key.pem", get(pages::log::key_pem))
+        .route("/log/keys/{file}", get(pages::log::one_key_pem))
         .route("/log/{seq}", get(pages::log::entry))
         .route(
             "/submit",

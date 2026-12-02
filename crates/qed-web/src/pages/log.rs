@@ -2,7 +2,7 @@
 
 use askama::Template;
 use axum::extract::{Path, Query, State};
-use axum::http::header;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use qed_core::read::log as qlog;
@@ -85,10 +85,11 @@ pub async fn index(State(st): State<Shared>, Query(q): Query<LogQuery>) -> Respo
         let head = qlog::latest_head(&st.db).await?;
         let heads = qlog::heads(&st.db, 10).await?;
         let o = &st.cfg.origin;
+        let head_url = crate::shell::quote(&format!("{o}/api/v1/log/head"));
         let check = format!(
             "# 1. The newest signed head and the key that signed it\n\
-             curl -s {o}/api/v1/log/head > head.json\n\
-             curl -s {o}/log/key.pem > qed-log-key.pem\n\
+             curl -s {head_url} > head.json\n\
+             curl -s \"$(jq -r .public_key_url head.json)\" > qed-log-key.pem\n\
              # 2. Rebuild the signed message and check the Ed25519 signature\n\
              printf 'qed-log-head/v1\\n%s\\n%s' \"$(jq -r .seq head.json)\" \"$(jq -r .head head.json)\" > head.txt\n\
              jq -r .signature_base64 head.json | base64 -d > head.sig\n\
@@ -201,7 +202,33 @@ pub async fn entry(State(st): State<Shared>, Path(seq): Path<String>) -> Respons
     r.unwrap_or_else(|e| e.render(&st, &path))
 }
 
-/// `/log/key.pem`: the public key(s) that sign heads.
+/// Where the PEM of one signing key is: `/log/keys/{key_id}.pem`.
+pub fn key_path(key_id: &str) -> String {
+    format!("/log/keys/{}.pem", util::seg(key_id))
+}
+
+/// `/log/keys/{key_id}.pem`: one key, so that `openssl` reads the key that signed a head.
+pub async fn one_key_pem(State(st): State<Shared>, Path(file): Path<String>) -> Response {
+    let id = file.strip_suffix(".pem").unwrap_or(&file);
+    match st.log_keys().into_iter().find(|(k, _)| k == id) {
+        Some((_, k)) => (
+            [
+                (header::CONTENT_TYPE, "application/x-pem-file"),
+                (header::CACHE_CONTROL, "public, max-age=86400"),
+            ],
+            pem(&k),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            format!("QED has no signing key {id}. The keys are listed at /log and, together, at /log/key.pem.\n"),
+        )
+            .into_response(),
+    }
+}
+
+/// `/log/key.pem`: every public key that signs heads, each after a `# key_id` line.
 pub async fn key_pem(State(st): State<Shared>) -> Response {
     let mut body = String::new();
     for (id, k) in &st.log_keys() {

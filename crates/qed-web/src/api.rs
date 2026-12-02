@@ -1161,10 +1161,8 @@ pub fn head_json(st: &AppState, h: &qlog::Head) -> r::LogHead {
         seq: h.seq,
         head: h.head.clone(),
         key_id: h.key_id.clone(),
-        signature: h.signature.clone(),
-        signature_base64: hex::decode(&h.signature)
-            .map(|b| base64::engine::general_purpose::STANDARD.encode(b))
-            .unwrap_or_default(),
+        signature: signature_b64(&h.signature),
+        signature_base64: signature_b64(&h.signature),
         signed_message: h.message(),
         signature_valid: head_valid(st, h),
         created_at: h.created_at.clone(),
@@ -1176,8 +1174,15 @@ pub fn head_json(st: &AppState, h: &qlog::Head) -> r::LogHead {
                 format!("https://search.sigstore.dev/?logIndex={}", x.log_index)
             }),
         }),
-        public_key_url: st.cfg.url("/log/key.pem"),
+        public_key_url: st.cfg.url(&crate::pages::log::key_path(&h.key_id)),
     }
+}
+
+/// A head signature in base64, whatever encoding it was stored in.
+fn signature_b64(stored: &str) -> String {
+    crate::pages::run::signature_bytes(stored)
+        .map(|b| base64::engine::general_purpose::STANDARD.encode(b))
+        .unwrap_or_else(|| stored.to_string())
 }
 
 /// `GET /api/v1/verifications/{id}`
