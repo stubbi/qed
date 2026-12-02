@@ -181,7 +181,11 @@ pub fn statement_key(text: &str) -> String {
             t = rest.trim_start();
             if kw != "example " {
                 // Drop the name, up to the first space or binder.
-                let end = t.find(|c: char| c.is_whitespace() || c == '(' || c == '{' || c == '[' || c == ':').unwrap_or(t.len());
+                let end = t
+                    .find(|c: char| {
+                        c.is_whitespace() || c == '(' || c == '{' || c == '[' || c == ':'
+                    })
+                    .unwrap_or(t.len());
                 t = t[end..].trim_start();
             }
             break;
@@ -238,7 +242,13 @@ pub async fn find_statement(
     .fetch_all(pool)
     .await?;
     let known: Vec<Uuid> = m.by_hash.iter().map(|r| r.id).collect();
-    m.by_text = rows_in_order(pool, &ids.into_iter().filter(|i| !known.contains(i)).collect::<Vec<_>>()).await?;
+    m.by_text = rows_in_order(
+        pool,
+        &ids.into_iter()
+            .filter(|i| !known.contains(i))
+            .collect::<Vec<_>>(),
+    )
+    .await?;
     let mut exclude: Vec<Uuid> = known;
     exclude.extend(m.by_text.iter().map(|r| r.id));
     let ids: Vec<Uuid> = sqlx::query_scalar(
@@ -262,9 +272,18 @@ mod statement_tests {
 
     #[test]
     fn statement_keys() {
-        assert_eq!(statement_key("theorem foo (n : ℕ) :\n    n = n := by simp"), "(n : ℕ) : n = n");
-        assert_eq!(statement_key("theorem bar : 2 ^ 10 = 1024 := by decide"), "2 ^ 10 = 1024");
-        assert_eq!(statement_key("  ∀ n : ℕ,  n + 0 = n "), "∀ n : ℕ, n + 0 = n");
+        assert_eq!(
+            statement_key("theorem foo (n : ℕ) :\n    n = n := by simp"),
+            "(n : ℕ) : n = n"
+        );
+        assert_eq!(
+            statement_key("theorem bar : 2 ^ 10 = 1024 := by decide"),
+            "2 ^ 10 = 1024"
+        );
+        assert_eq!(
+            statement_key("  ∀ n : ℕ,  n + 0 = n "),
+            "∀ n : ℕ, n + 0 = n"
+        );
         assert!(is_sha256(&"a".repeat(64)));
         assert!(!is_sha256("abc"));
     }

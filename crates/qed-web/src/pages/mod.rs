@@ -229,6 +229,17 @@ pub struct Row {
     pub strip: String,
 }
 
+/// A statement as lists show it: without universe parameters or a leading colon.
+pub fn list_statement(t: &str) -> &str {
+    let mut t = t.trim();
+    if t.starts_with(".{")
+        && let Some(i) = t.find('}')
+    {
+        t = t[i + 1..].trim_start();
+    }
+    t.trim_start_matches(':').trim_start()
+}
+
 /// Break a Lean name after its dots so long names wrap at sensible places.
 pub fn name_html(name: &str) -> String {
     esc(name).replace('.', ".<wbr>").replace('_', "_<wbr>")

@@ -203,7 +203,10 @@ fn link_view(l: &TheoremLink) -> LinkView {
     LinkView {
         href: util::slug_path(&l.slug),
         name_html: super::name_html(&l.name),
-        statement: util::clip(l.type_text.as_deref().unwrap_or(""), 120),
+        statement: util::clip(
+            super::list_statement(l.type_text.as_deref().unwrap_or("")),
+            120,
+        ),
     }
 }
 
@@ -613,10 +616,23 @@ fn check_commands(st: &Shared, t: &TheoremDetail, toolchain: &str, pair: bool) -
         ));
     } else if pair {
         let up = t.candidate_upstream.clone().unwrap_or_default();
-        let repo = up.get("repo").and_then(|r| r.as_str()).unwrap_or("<repository>");
-        let commit = up.get("commit").and_then(|r| r.as_str()).unwrap_or("<commit>");
-        let dir = repo.trim_end_matches('/').rsplit('/').next().unwrap_or("project");
-        let problem = t.candidate_problem.clone().unwrap_or_else(|| "<problem>".into());
+        let repo = up
+            .get("repo")
+            .and_then(|r| r.as_str())
+            .unwrap_or("<repository>");
+        let commit = up
+            .get("commit")
+            .and_then(|r| r.as_str())
+            .unwrap_or("<commit>");
+        let dir = repo
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("project");
+        let problem = t
+            .candidate_problem
+            .clone()
+            .unwrap_or_else(|| "<problem>".into());
         s.push_str(&format!(
             "# Fetch the catalogue at the commit QED read\ngit clone --filter=blob:none {repo} && cd {dir}\ngit checkout {commit}\n# Check the solution against its statement with the same toolchain ({toolchain})\nlake exe cache get\nlake env lean proofs/{problem}.lean\n"
         ));
@@ -629,7 +645,11 @@ fn check_commands(st: &Shared, t: &TheoremDetail, toolchain: &str, pair: bool) -
     // A pair from a catalogue is checked by compiling its proof file above; the others get a
     // separate file that prints the statement and its axioms.
     if !pair || t.candidate_has_files == Some(true) {
-        let import = if pair { "Solution".to_string() } else { module.clone() };
+        let import = if pair {
+            "Solution".to_string()
+        } else {
+            module.clone()
+        };
         s.push_str(&format!(
             "# Print the statement and the axioms it rests on\nprintf 'import {import}\\n#check @{name}\\n#print axioms {name}\\n' > Check.lean\nlake env lean Check.lean\n",
             name = t.name

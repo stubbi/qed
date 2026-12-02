@@ -55,7 +55,10 @@ pub fn app(st: Shared) -> Router {
         .route("/submissions", post(api::post_submission))
         .route("/submissions/{id}", get(api::get_submission))
         .route("/check", post(api::post_check))
-        .route("/statements/find", get(api::get_find_statement).post(api::post_find_statement))
+        .route(
+            "/statements/find",
+            get(api::get_find_statement).post(api::post_find_statement),
+        )
         .route("/witness-runs", post(api::post_witness))
         .route("/status", get(api::status))
         .fallback(api::not_found)

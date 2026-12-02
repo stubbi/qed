@@ -22,7 +22,7 @@
   {%- if jobs.is_empty() %}<p class="empty"><span class="sq" aria-hidden="true"></span>The queue is empty.</p>{% else %}
   <table><thead><tr><th>Job</th><th>State</th><th class="r">Count</th></tr></thead><tbody>{% for j in jobs %}<tr><td>{{ j.0 }}</td><td>{{ j.1 }}</td><td class="r">{{ j.2 }}</td></tr>{% endfor %}</tbody></table>
   {%- endif %}
-  <p class="small dim mt">{{ failed_day }} jobs failed in the last day.</p>
+  <p class="small dim mt">{{ failed_day }} failed in the last day.</p>
 </section>
 <section class="section" aria-labelledby="h-workers">
   <header><h2 id="h-workers">Workers</h2><span class="aside">holding a job in the last day</span></header>

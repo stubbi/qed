@@ -546,9 +546,9 @@ async fn the_site_the_api_and_mcp() {
         .and_then(|s| s.split(".fallback(").next())
         .expect("api router block");
     let routed: BTreeSet<String> = block
-        .split(".route(\"")
+        .split(".route(")
         .skip(1)
-        .filter_map(|s| s.split('"').next())
+        .filter_map(|s| s.trim_start().strip_prefix('"')?.split('"').next())
         .map(|p| format!("/api/v1{}", p.replace("{*name}", "{name}")))
         .collect();
     assert_eq!(

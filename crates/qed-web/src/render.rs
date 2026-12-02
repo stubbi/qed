@@ -17,7 +17,10 @@ pub fn lean_statement(kind: &str, name: &str, type_text: &str) -> String {
         || t.starts_with('[')
         || t.starts_with('⦃')
         || t.starts_with(':');
-    if starts_binder {
+    if let Some(rest) = t.strip_prefix(".{") {
+        // Universe parameters attach to the name: `theorem foo.{u_1} {α : Type u_1} …`.
+        format!("{kw} {name}.{{{rest}")
+    } else if starts_binder {
         format!("{kw} {name} {t}")
     } else {
         format!("{kw} {name} : {t}")

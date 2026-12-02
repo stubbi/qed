@@ -36,18 +36,45 @@ pub struct Found {
 /// Does a search look like a Lean statement rather than words?
 fn looks_like_statement(q: &str) -> bool {
     let t = q.trim_start();
-    t.starts_with("theorem ") || t.starts_with("lemma ") || (t.contains(" : ") && t.chars().any(|c| matches!(c, '=' | '≤' | '<' | '→' | '↔' | '∀' | '∃' | '¬')))
+    t.starts_with("theorem ")
+        || t.starts_with("lemma ")
+        || (t.contains(" : ")
+            && t.chars()
+                .any(|c| matches!(c, '=' | '≤' | '<' | '→' | '↔' | '∀' | '∃' | '¬')))
 }
 
 async fn find(st: &Shared, text: &str) -> Result<Found, sqlx::Error> {
     let m = search::find_statement(&st.db, Some(text), None, 10).await?;
-    let mut exact: Vec<(Row, &'static str)> = m.by_hash.iter().map(|r| (Row::from(r), "same type")).collect();
-    exact.extend(m.by_text.iter().map(|r| (Row::from(r), "same statement text")));
+    let mut exact: Vec<(Row, &'static str)> = m
+        .by_hash
+        .iter()
+        .map(|r| (Row::from(r), "same type"))
+        .collect();
+    exact.extend(
+        m.by_text
+            .iter()
+            .map(|r| (Row::from(r), "same statement text")),
+    );
     let mut similar: Vec<Row> = m.similar.iter().map(Row::from).collect();
     if let Ok(hits) = st.pisa.search(text, 8).await {
-        let seen: Vec<String> = m.by_hash.iter().chain(&m.by_text).chain(&m.similar).map(|r| r.name.clone()).collect();
-        let names: Vec<String> = hits.into_iter().map(|h| h.name).filter(|n| !seen.contains(n)).collect();
-        similar.extend(search::by_exact_names(&st.db, &names).await?.iter().map(Row::from));
+        let seen: Vec<String> = m
+            .by_hash
+            .iter()
+            .chain(&m.by_text)
+            .chain(&m.similar)
+            .map(|r| r.name.clone())
+            .collect();
+        let names: Vec<String> = hits
+            .into_iter()
+            .map(|h| h.name)
+            .filter(|n| !seen.contains(n))
+            .collect();
+        similar.extend(
+            search::by_exact_names(&st.db, &names)
+                .await?
+                .iter()
+                .map(Row::from),
+        );
     }
     let answer = if !m.by_hash.is_empty() {
         "Yes. QED has verified a theorem with exactly this type."
@@ -56,7 +83,11 @@ async fn find(st: &Shared, text: &str) -> Result<Found, sqlx::Error> {
     } else {
         "QED has not verified this statement. The closest verified statements follow."
     };
-    Ok(Found { answer: answer.into(), exact, similar })
+    Ok(Found {
+        answer: answer.into(),
+        exact,
+        similar,
+    })
 }
 
 #[derive(Template)]

@@ -807,8 +807,7 @@ pub async fn check(
     }
     match st.pisa.check(req).await {
         Ok(mut v) => {
-            v["note"] =
-                json!("PISA checked this file. QED does not list or log the result.");
+            v["note"] = json!("PISA checked this file. QED does not list or log the result.");
             Ok((v, d))
         }
         Err(e) => {
@@ -933,7 +932,6 @@ pub async fn openapi(State(st): State<Shared>) -> Response {
     r
 }
 
-
 /// The body of `POST /api/v1/statements/find`.
 #[derive(Deserialize, Default)]
 pub struct FindBody {
@@ -944,34 +942,66 @@ pub struct FindBody {
 
 /// "Has this been proved already?" Shared with MCP and the search page.
 pub async fn find_statement_json(st: &AppState, b: &FindBody) -> Result<Value, ApiError> {
-    let statement = b.statement.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let hash = b.type_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let statement = b
+        .statement
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let hash = b
+        .type_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if statement.is_none() && hash.is_none() {
         return Err(ApiError::bad_request(
             "Give a Lean statement or a type hash.",
             "Send statement (for example \"theorem t (n : ℕ) : n + 0 = n\") or type_sha256 (64 hexadecimal digits).",
         ));
     }
-    if let Some(h) = hash {
-        if !search::is_sha256(h) {
-            return Err(ApiError::bad_request("type_sha256 is not 64 hexadecimal digits.", "Send the SHA-256 of the exported type, as theorem records give it in type_sha256."));
-        }
+    if let Some(h) = hash
+        && !search::is_sha256(h)
+    {
+        return Err(ApiError::bad_request(
+            "type_sha256 is not 64 hexadecimal digits.",
+            "Send the SHA-256 of the exported type, as theorem records give it in type_sha256.",
+        ));
     }
     if statement.is_some_and(|s| s.len() > 20_000) {
-        return Err(ApiError::bad_request("The statement is longer than 20,000 characters.", "Send only the statement, without its proof."));
+        return Err(ApiError::bad_request(
+            "The statement is longer than 20,000 characters.",
+            "Send only the statement, without its proof.",
+        ));
     }
     let limit = b.limit.unwrap_or(10).clamp(1, 50);
     let m = search::find_statement(&st.db, statement, hash, limit).await?;
-    let mut similar: Vec<Value> = m.similar.iter().map(|r| { let mut v = serde_json::to_value(item(st, r)).unwrap_or_default(); v["match"] = json!("similar text"); v }).collect();
-    if let Some(text) = statement {
-        if let Ok(hits) = st.pisa.search(text, 8).await {
-            let seen: Vec<&str> = m.by_hash.iter().chain(&m.by_text).chain(&m.similar).map(|r| r.name.as_str()).collect();
-            let names: Vec<String> = hits.into_iter().map(|h| h.name).filter(|n| !seen.contains(&n.as_str())).collect();
-            for r in search::by_exact_names(&st.db, &names).await? {
-                let mut v = serde_json::to_value(item(st, &r)).unwrap_or_default();
-                v["match"] = json!("similar meaning (PISA search)");
-                similar.push(v);
-            }
+    let mut similar: Vec<Value> = m
+        .similar
+        .iter()
+        .map(|r| {
+            let mut v = serde_json::to_value(item(st, r)).unwrap_or_default();
+            v["match"] = json!("similar text");
+            v
+        })
+        .collect();
+    if let Some(text) = statement
+        && let Ok(hits) = st.pisa.search(text, 8).await
+    {
+        let seen: Vec<&str> = m
+            .by_hash
+            .iter()
+            .chain(&m.by_text)
+            .chain(&m.similar)
+            .map(|r| r.name.as_str())
+            .collect();
+        let names: Vec<String> = hits
+            .into_iter()
+            .map(|h| h.name)
+            .filter(|n| !seen.contains(&n.as_str()))
+            .collect();
+        for r in search::by_exact_names(&st.db, &names).await? {
+            let mut v = serde_json::to_value(item(st, &r)).unwrap_or_default();
+            v["match"] = json!("similar meaning (PISA search)");
+            similar.push(v);
         }
     }
     let exact: Vec<Value> = m
@@ -979,7 +1009,11 @@ pub async fn find_statement_json(st: &AppState, b: &FindBody) -> Result<Value, A
         .iter()
         .map(|r| (r, "type_sha256"))
         .chain(m.by_text.iter().map(|r| (r, "statement_text")))
-        .map(|(r, how)| { let mut v = serde_json::to_value(item(st, r)).unwrap_or_default(); v["match"] = json!(how); v })
+        .map(|(r, how)| {
+            let mut v = serde_json::to_value(item(st, r)).unwrap_or_default();
+            v["match"] = json!(how);
+            v
+        })
         .collect();
     let answer = if !m.by_hash.is_empty() {
         "Yes. QED has verified a theorem with exactly this type."
@@ -997,10 +1031,14 @@ pub async fn find_statement_json(st: &AppState, b: &FindBody) -> Result<Value, A
 }
 
 /// `POST /api/v1/statements/find`
-pub async fn post_find_statement(State(st): State<Shared>, body: Result<Json<FindBody>, axum::extract::rejection::JsonRejection>) -> ApiResult {
+pub async fn post_find_statement(
+    State(st): State<Shared>,
+    body: Result<Json<FindBody>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult {
     let Json(b) = body.map_err(|e| ApiError::bad_request(format!("The body is not the JSON QED expects: {}", e.body_text()), "Send {\"statement\": \"...\"} or {\"type_sha256\": \"...\"} with Content-Type: application/json."))?;
     let mut r = Json(find_statement_json(&st, &b).await?).into_response();
-    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(r)
 }
 

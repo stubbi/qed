@@ -40,7 +40,7 @@ pub async fn about(State(st): State<Shared>) -> Response {
             chrome: Chrome::new(&st, "about", vec![]),
             origin: st.cfg.origin.clone(),
             repo_url: st.cfg.repo_url.clone(),
-            listed: util::n(listed),
+            listed: util::plural(listed, "theorem is", "theorems are"),
         },
         None,
     )
@@ -178,7 +178,7 @@ pub async fn status(State(st): State<Shared>) -> Response {
             jobs: q.jobs.iter().map(|(k, s, n)| (k.clone(), s.clone(), util::n(*n))).collect(),
             oldest: q.oldest_queued.as_ref().map(util::when).unwrap_or_else(|| "none queued".into()),
             workers: q.workers.iter().map(|(w, t)| (w.clone(), util::when(t))).collect(),
-            failed_day: util::n(q.failed_last_day),
+            failed_day: util::plural(q.failed_last_day, "job", "jobs"),
             candidates: q.candidates.iter().map(|(s, n)| (s.clone(), util::n(*n))).collect(),
             last_run: q.last_verification.as_ref().map(util::when).unwrap_or_else(|| "none yet".into()),
             runs_day: util::n(q.verifications_last_day),
