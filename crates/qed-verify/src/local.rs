@@ -116,6 +116,23 @@ fn ancestors_to_create(path: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// The `qed-verify` binary that serves as the measuring shim: `QED_VERIFY_BIN`, this binary when it
+/// is `qed-verify`, or a `qed-verify` beside it (the worker's case).
+pub fn measuring_shim() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("QED_VERIFY_BIN")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+    {
+        return Some(p);
+    }
+    let exe = std::env::current_exe().ok()?;
+    if exe.file_name().is_some_and(|n| n == "qed-verify") {
+        return Some(exe);
+    }
+    let sibling = exe.parent()?.join("qed-verify");
+    sibling.is_file().then_some(sibling)
+}
+
 /// The bubblewrap command line for `cmd`.
 pub fn bwrap_argv(cmd: &Command) -> Vec<String> {
     let mut a: Vec<String> = [
@@ -201,14 +218,12 @@ pub fn bwrap_argv(cmd: &Command) -> Vec<String> {
 /// Run `cmd`, streaming its output (standard error, and standard output unless it goes to a file)
 /// to `log`. Output is read as it comes; nothing is buffered beyond one read.
 pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyhow::Result<Outcome> {
-    // The measuring shim, when this binary is qed-verify and has a place to write its figures.
+    // The measuring shim, when there is one and a place to write its figures.
     let stats_dir = tempfile::Builder::new()
         .prefix("qed-stats-")
         .tempdir_in("/var/tmp")
         .ok();
-    let shim = std::env::current_exe()
-        .ok()
-        .filter(|p| p.file_name().is_some_and(|n| n == "qed-verify"));
+    let shim = measuring_shim();
     let mut cmd = cmd.clone();
     let stats_file = match (&stats_dir, &shim) {
         (Some(d), Some(exe)) if !cmd.argv.is_empty() => {
