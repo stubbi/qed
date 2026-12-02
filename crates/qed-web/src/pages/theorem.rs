@@ -52,6 +52,15 @@ pub struct DefView {
     pub href: Option<String>,
 }
 
+/// One model review, in the words docs/reviews.md allows.
+pub struct ReviewView {
+    pub who: String,
+    pub says: &'static str,
+    pub summary: String,
+    pub prompt: String,
+    pub date: String,
+}
+
 #[derive(Template)]
 #[template(path = "theorem.html")]
 pub struct TheoremPage {
@@ -111,6 +120,11 @@ pub struct TheoremPage {
     pub repo_url: Option<String>,
     /// Who the repository credits, as it records it.
     pub credit: Option<String>,
+    /// The record's DOI, once registered.
+    pub doi: Option<String>,
+    /// Model reviews of the statement, shown apart from the verdict (ADR 0001).
+    pub reviews: Vec<ReviewView>,
+    pub reviews_agree: Option<bool>,
     pub bibtex: String,
     pub plain_cite: String,
     pub badge_url: String,
@@ -447,8 +461,19 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
     } else {
         String::new()
     };
+    let (doi, reviews) = match &t.statement_sha256 {
+        Some(h) => (
+            qed_core::read::trust::theorem_doi(&st.db, t.id, h).await?,
+            qed_core::read::trust::model_reviews(&st.db, t.id, h).await?,
+        ),
+        _ => (None, vec![]),
+    };
+    let doi_line = doi
+        .as_ref()
+        .map(|d| format!("  doi          = {{{d}}},\n"))
+        .unwrap_or_default();
     let bibtex = format!(
-        "@misc{{{key},\n  title        = {{{{{}}}}},\n  author       = {{{{{} contributors}}}},\n  howpublished = {{Lean 4 theorem in {}, {}, commit {}}},\n  note         = {{Verified by QED on {}{}, verification {}{}. QED checked the Lean statement only.}},\n  year         = {{{year}}},\n  url          = {{{url}}}\n}}",
+        "@misc{{{key},\n  title        = {{{{{}}}}},\n  author       = {{{{{} contributors}}}},\n  howpublished = {{Lean 4 theorem in {}, {}, commit {}}},\n  note         = {{Verified by QED on {}{}, verification {}{}. QED checked the Lean statement only.}},\n  year         = {{{year}}},\n{doi_line}  url          = {{{url}}}\n}}",
         render::tex(&t.name),
         render::tex(&t.project_name),
         render::tex(&t.project_name),
@@ -539,12 +564,25 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
                 "datePublished": t.first_verified_at.as_ref().map(util::rfc3339),
                 "about": module_field.as_ref().map(|f| serde_json::json!({"@type": "Thing", "name": f.0})),
                 "subjectOf": t.verification_id.map(|v| serde_json::json!({"@type": "CreativeWork", "name": format!("QED verification {v}"), "url": st.cfg.url(&format!("/v/{v}"))})),
+                "identifier": doi.as_ref().map(|d| format!("https://doi.org/{d}")),
                 "isAccessibleForFree": true
             },
             breadcrumb_ld(st, &crumbs)
         ]
     });
-    let meta = meta.ld(ld);
+    let mut meta = meta.ld(ld);
+    meta.dc_identifier = doi.as_ref().map(|d| format!("https://doi.org/{d}"));
+    let reviews_agree = qed_core::read::trust::agree(&reviews);
+    let reviews: Vec<ReviewView> = reviews
+        .iter()
+        .map(|r| ReviewView {
+            who: format!("{} {} ({})", r.provider, r.model, r.model_version),
+            says: r.says(),
+            summary: r.summary(),
+            prompt: r.prompt_version.clone(),
+            date: util::day(&r.completed_at),
+        })
+        .collect();
     Ok(TheoremPage {
         meta,
         chrome: Chrome::new(st, "", crumbs),
@@ -615,6 +653,9 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             .unwrap_or_else(|| "not stated".into()),
         repo_url: repo,
         credit: t.candidate_credit.as_ref().and_then(credit_text),
+        doi,
+        reviews,
+        reviews_agree,
         bibtex,
         plain_cite,
         badge_url,

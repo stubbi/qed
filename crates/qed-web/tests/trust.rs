@@ -1,0 +1,130 @@
+//! DOIs and model reviews as the site shows them: `/doi/{doi}` resolves to the record, the record
+//! names its DOI, and model reviews sit beside the status without changing it (ADR 0001, 0002).
+
+mod common;
+
+use axum::http::{StatusCode, header};
+use common::*;
+use serde_json::Value;
+
+const DOI: &str = "10.82995/qed.2612.t3st0";
+
+#[tokio::test]
+async fn dois_resolve_and_reviews_stay_opinions() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let (id, slug, hash): (uuid::Uuid, String, String) = sqlx::query_as(
+        "update theorems set statement_sha256 = repeat('ab', 32)
+         where id = (select id from theorems where status = 'verified' and visibility = 'public'
+                     order by slug limit 1)
+         returning id, slug, statement_sha256",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("a verified theorem");
+    sqlx::query(
+        "insert into dois (id, doi, entry_kind, entry_id, subject, state, next_attempt_at, reserved_at,
+                           registered_at, updated_at)
+         values (gen_random_uuid(), $1, 'theorem', $2, $3, 'registered', now(), now(), now(), now())",
+    )
+    .bind(DOI)
+    .bind(id)
+    .bind(&hash)
+    .execute(&db.pool)
+    .await
+    .expect("doi");
+    for (provider, faithful) in [("anthropic", "yes"), ("openai", "no")] {
+        let request: uuid::Uuid = sqlx::query_scalar(
+            "insert into review_requests (id, theorem_id, statement_sha256, provider, model, prompt_version,
+                                          state, next_attempt_at, created_at, updated_at)
+             values (gen_random_uuid(), $1, $2, $3, $3 || '-model', 'statement-review/1', 'done', now(), now(), now())
+             returning id",
+        )
+        .bind(id)
+        .bind(&hash)
+        .bind(provider)
+        .fetch_one(&db.pool)
+        .await
+        .expect("request");
+        sqlx::query(
+            "insert into reviews (id, request_id, theorem_id, statement_sha256, provider, model, model_version,
+                                  prompt_version, prompt_sha256, inputs_sha256, outcome, faithful, output,
+                                  raw_output, input_tokens, output_tokens, cost_micro_usd, started_at, completed_at)
+             values (gen_random_uuid(), $1, $2, $3, $4, $4 || '-model', $4 || '-model-1', 'statement-review/1',
+                     repeat('0', 64), repeat('1', 64), 'valid', $5,
+                     jsonb_build_object('faithful', $5, 'summary', 'A summary by ' || $4, 'issues', '[]'::jsonb,
+                                        'confidence', 'high'),
+                     '{}', 10, 10, 1, now(), now())",
+        )
+        .bind(request)
+        .bind(id)
+        .bind(&hash)
+        .bind(provider)
+        .bind(faithful)
+        .execute(&db.pool)
+        .await
+        .expect("review");
+    }
+    let path = qed_web::util::slug_path(&slug);
+
+    let r = a.get(&format!("/doi/{DOI}")).await;
+    assert_eq!(r.status, StatusCode::FOUND, "{}", r.body);
+    assert_eq!(
+        r.headers.get(header::LOCATION).and_then(|v| v.to_str().ok()),
+        Some(path.as_str())
+    );
+    let r = a.get(&format!("/doi/{}", DOI.to_uppercase())).await;
+    assert_eq!(r.status, StatusCode::FOUND, "DOIs are case-insensitive");
+    let r = a
+        .req(
+            "GET",
+            "/doi/10.82995/qed.2612.zzzzz",
+            &[("accept", "application/json")],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert!(r.body.contains("not_found"), "{}", r.body);
+
+    let page = a.get(&path).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains(&format!("https://doi.org/{DOI}")));
+    assert!(page.body.contains("name=\"DC.identifier\""));
+    assert!(
+        !page.body.contains("citation_"),
+        "pages carry no citation_* tags (ADR 0002)"
+    );
+    assert!(page.body.contains(&format!("doi          = {{{DOI}}}")));
+    let reviews = page
+        .body
+        .split("id=\"h-reviews\"")
+        .nth(1)
+        .and_then(|s| s.split("</section>").next())
+        .expect("a model review section");
+    assert!(reviews.contains("The models disagree"));
+    assert!(reviews.contains("anthropic anthropic-model (anthropic-model-1)"));
+    assert!(reviews.contains("does not appear to match"));
+    for word in ["verified", "confirmed", " checked"] {
+        assert!(!reviews.contains(word), "the review section says {word}");
+    }
+
+    let (project, name) = slug.split_once('/').expect("slug");
+    let r = a
+        .req(
+            "GET",
+            &format!("/api/v1/theorems/{project}/{}", qed_web::util::seg(name)),
+            &[("accept", "application/json")],
+            None,
+        )
+        .await;
+    let v: Value = serde_json::from_str(&r.body).expect("json");
+    assert_eq!(v["status"], "verified", "a review does not change the status");
+    assert_eq!(v["doi"], DOI);
+    assert_eq!(v["model_reviews"]["agree"], false);
+    assert_eq!(v["model_reviews"]["items"].as_array().map(Vec::len), Some(2));
+    assert!(v["status"].is_string(), "reviews are beside the status, not in it");
+    db.drop().await;
+}

@@ -9,4 +9,5 @@ pub mod metrics;
 pub mod pisa;
 pub mod signer;
 pub mod sweep;
+pub mod trust;
 pub mod verify;

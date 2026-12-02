@@ -158,6 +158,9 @@ pub fn tools() -> Vec<Tool> {
                 o.extend(json!({
                     "listed": {"type": "boolean"}, "note": {"type": "string"}, "kind": {"type": "string"},
                     "type_sha256": {"type": ["string", "null"]}, "statement_sha256": {"type": ["string", "null"]}, "title": {"type": ["string", "null"]},
+                    "doi": {"type": ["string", "null"], "description": "The record's DOI once registered"},
+                    "doi_url": {"type": ["string", "null"]},
+                    "model_reviews": {"type": "object", "description": "Opinions of language models on whether the statement matches its authors' description; never part of the status"},
                     "docstring": {"type": ["string", "null"]}, "axioms": {"type": "array", "items": {"type": "string"}},
                     "kernel_verdicts": {"type": "array"}, "environment": {"type": "object"},
                     "commit": {"type": ["string", "null"]}, "source_url": {"type": ["string", "null"]},

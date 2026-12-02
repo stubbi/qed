@@ -9,6 +9,9 @@
 {%- if let Some(robots) = meta.robots %}
 <meta name="robots" content="{{ robots }}">
 {%- endif %}
+{%- if let Some(d) = meta.dc_identifier %}
+<meta name="DC.identifier" content="{{ d }}">
+{%- endif %}
 <link rel="stylesheet" href="{{ chrome.css }}">
 {%- for f in chrome.preload %}
 <link rel="preload" href="{{ f }}" as="font" type="font/woff2" crossorigin>

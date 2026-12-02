@@ -21,6 +21,7 @@ pub mod statement;
 pub mod stats;
 pub mod submissions;
 pub mod theorems;
+pub mod trust;
 pub mod verifications;
 
 use sqlx::PgPool;
@@ -113,6 +114,7 @@ mod tests {
             ("stats.rs", include_str!("stats.rs")),
             ("submissions.rs", include_str!("submissions.rs")),
             ("theorems.rs", include_str!("theorems.rs")),
+            ("trust.rs", include_str!("trust.rs")),
             ("verifications.rs", include_str!("verifications.rs")),
         ];
         for (file, text) in sources {

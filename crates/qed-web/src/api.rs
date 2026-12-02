@@ -748,6 +748,13 @@ pub async fn theorem_json(st: &AppState, project: &str, name: &str) -> Result<Va
             "attestation_sha256": t.attestation_sha256, "log_seq": t.log_seq, "fixture": t.fixture.unwrap_or(false)
         });
     }
+    let (doi, reviews) = match &t.statement_sha256 {
+        Some(h) if listed => (
+            read::trust::theorem_doi(&st.db, t.id, h).await?,
+            read::trust::model_reviews(&st.db, t.id, h).await?,
+        ),
+        _ => (None, vec![]),
+    };
     let note = match t.status.as_str() {
         "verified" | "conditional" => {
             "QED checked this Lean statement. It did not check whether the statement means what its authors or any informal text say."
@@ -764,6 +771,9 @@ pub async fn theorem_json(st: &AppState, project: &str, name: &str) -> Result<Va
     let more = json!({
         "listed": listed,
         "note": note,
+        "doi": doi,
+        "doi_url": doi.as_ref().map(|d| format!("https://doi.org/{d}")),
+        "model_reviews": model_reviews_json(&reviews),
         "kind": kind,
         "type_sha256": t.type_sha256,
         "statement_sha256": t.statement_sha256,
@@ -808,6 +818,20 @@ pub async fn theorem_json(st: &AppState, project: &str, name: &str) -> Result<Va
         o.extend(m.clone());
     }
     Ok(v)
+}
+
+/// Model reviews as theorem records carry them: beside `status`, never part of it (ADR 0001).
+pub fn model_reviews_json(reviews: &[read::trust::ModelReview]) -> Value {
+    json!({
+        "note": "Opinions of language models on whether the Lean statement matches its authors' description. They are not checks: the status does not depend on them, and QED does not vouch for them.",
+        "agree": read::trust::agree(reviews),
+        "items": reviews.iter().map(|r| json!({
+            "provider": r.provider, "model": r.model, "model_version": r.model_version,
+            "prompt_version": r.prompt_version, "date": util::rfc3339(&r.completed_at),
+            "faithful": r.faithful, "says": r.says(), "summary": r.summary(),
+            "issues": r.output.get("issues").cloned().unwrap_or(Value::Array(vec![])),
+        })).collect::<Vec<_>>(),
+    })
 }
 
 /// Up to three listed theorems whose names are close to `name`, as references.

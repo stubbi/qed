@@ -46,11 +46,23 @@
   {%- endfor %}
   </ul>
   {%- if conditional %}
-  <p class="small muted mt">QED lists a conditional theorem when no kernel rejected it and every kernel accepted it or declined an axiom it does not support. A kernel that crashes or runs out of time or memory gives no verdict, and then the theorem is not listed.</p>
+  <p class="small muted mt">QED lists a conditional theorem when every kernel that counts for its Lean version accepted it, at least two independent kernels among them, except kernels that declined an axiom they do not support. Those are shown as declined, never as accepted. An advisory kernel is run and shown but does not decide.</p>
   {%- else %}
-  <p class="small muted mt">QED lists a theorem only when every kernel accepted it.</p>
+  <p class="small muted mt">QED lists a theorem when every kernel that counts for its Lean version accepted it, at least two independent kernels among them. An advisory kernel is run and shown but does not decide.</p>
   {%- endif %}
 </section>
+
+{%- if !reviews.is_empty() %}
+<section class="section" aria-labelledby="h-reviews">
+  <header><h2 id="h-reviews">Model reviews</h2></header>
+  <p class="small muted">Language models were asked whether the Lean statement matches its authors' description. These are opinions. They are not checks, and the status of this theorem does not depend on them.{% if let Some(a) = reviews_agree %}{% if a %} The models agree.{% else %} The models disagree.{% endif %}{% endif %}</p>
+  <ul class="stack">
+  {%- for r in reviews %}
+    <li><b>{{ r.who }}</b> says {{ r.says }}. <span class="small dim">Prompt {{ r.prompt }}, {{ r.date }}.</span>{% if !r.summary.is_empty() %}<br><span class="small">{{ r.summary }}</span>{% endif %}</li>
+  {%- endfor %}
+  </ul>
+</section>
+{%- endif %}
 
 <section class="section" aria-labelledby="h-axioms">
   <header><h2 id="h-axioms">Axioms</h2></header>
@@ -184,6 +196,7 @@
     <dt>Status</dt><dd>{% if conditional %}Verified, conditional{% else %}Verified{% endif %}</dd>
     <dt>Last run</dt><dd>{% if let Some(r) = run_href %}<a href="{{ r }}">{{ verified_on }}</a>{% else %}{{ verified_on }}{% endif %}</dd>
     <dt>First verified</dt><dd>{{ first_verified }}</dd>
+    {%- if let Some(d) = doi %}<dt>DOI</dt><dd><a href="https://doi.org/{{ d }}">{{ d }}</a></dd>{% endif %}
     {%- if let Some(s) = log_seq %}<dt>Log entry</dt><dd><a href="/log/{{ s }}">{{ s }}</a></dd>{% endif %}
   </dl>
 </section>

@@ -1,6 +1,6 @@
 //! `qed-worker`: ingest, the job queue, verification runs, the signed log.
 
-use qed_worker::{app, config, ingest, metrics, signer, sweep};
+use qed_worker::{app, config, ingest, metrics, signer, sweep, trust};
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -114,6 +114,13 @@ enum Cmd {
     },
     /// Take a signed witness run (what POST /api/v1/witness-runs does) and print the agreement.
     SubmitWitnessRun { file: PathBuf },
+    /// Queue model reviews of one listed theorem (QED_REVIEWS_ENABLED must be true).
+    RequestReview {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        name: String,
+    },
 }
 
 fn init_tracing() {
@@ -190,6 +197,19 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             handles.push(tokio::spawn(app::housekeeping(app.clone(), rx.clone())));
+            let trust = Arc::new(trust::Trust::from_env(&app.pool)?);
+            tracing::info!(
+                dois = trust.dois.is_some(),
+                reviews = trust.reviews.is_some(),
+                "trust services"
+            );
+            if trust.any() {
+                handles.push(tokio::spawn(trust::trust_loop(
+                    app.pool.clone(),
+                    trust,
+                    rx.clone(),
+                )));
+            }
             if matches!(cli.cmd, Cmd::Drain) {
                 let parked: Vec<String> = app
                     .config
@@ -447,6 +467,14 @@ async fn main() -> anyhow::Result<()> {
                 ),
                 Err(e) => anyhow::bail!("{e}"),
             }
+        }
+        Cmd::RequestReview { project, name } => {
+            let t = trust::Trust::from_env(&app.pool)?;
+            let reviews = t.reviews.ok_or_else(|| {
+                anyhow::anyhow!("model reviews are off; set QED_REVIEWS_ENABLED=true and their settings (docs/reviews.md)")
+            })?;
+            let n = trust::request_review(&app.pool, &reviews, &project, &name).await?;
+            println!("queued {n} review requests for {project}/{name}");
         }
         Cmd::Migrate | Cmd::Keygen => {}
     }

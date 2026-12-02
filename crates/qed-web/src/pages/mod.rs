@@ -33,6 +33,8 @@ pub struct Meta {
     pub json_ld: String,
     pub markdown: Option<String>,
     pub feed: Option<(String, String)>,
+    /// Dublin Core `DC.identifier`: the record's DOI as a URL, once registered (ADR 0002).
+    pub dc_identifier: Option<String>,
     /// Seconds after which a page without JavaScript reloads (runs in progress).
     org: serde_json::Value,
 }
@@ -58,6 +60,7 @@ impl Meta {
             json_ld: "{}".into(),
             markdown: None,
             feed: None,
+            dc_identifier: None,
             org: serde_json::json!({
                 "@type": "Organization",
                 "@id": st.cfg.url("/#org"),
@@ -169,9 +172,16 @@ fn mark(k: &KernelResult) -> Mark {
         }
         detail.push_str(&util::duration(s));
     }
+    if !k.counts {
+        if !detail.is_empty() {
+            detail.push_str(" · ");
+        }
+        detail.push_str("advisory");
+    }
     if !k.recorded.is_empty()
         && k.verdict.label() != k.recorded
         && k.verdict != kernels::Verdict::Accepted
+        && k.recorded != "fault"
     {
         if !detail.is_empty() {
             detail.push_str(" · ");
