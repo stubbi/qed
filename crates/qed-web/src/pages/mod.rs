@@ -154,6 +154,8 @@ pub struct Mark {
     pub verdict: &'static str,
     pub about: &'static str,
     pub detail: String,
+    /// False for an advisory kernel: shown, never deciding.
+    pub counts: bool,
 }
 
 /// The six marks of a run, from its kernels record.
@@ -194,15 +196,28 @@ fn mark(k: &KernelResult) -> Mark {
         verdict: k.verdict.label(),
         about: k.about,
         detail,
+        counts: k.counts,
     }
 }
 
 /// A one-line description of a strip for screen readers and tooltips.
 pub fn strip_label(marks: &[Mark]) -> String {
-    let acc = marks.iter().filter(|m| m.class == "acc").count();
-    let mut parts = vec![format!("{acc} of {} kernels accepted", marks.len())];
-    for m in marks.iter().filter(|m| m.class != "acc") {
+    let counted = marks.iter().filter(|m| m.counts).count();
+    let acc = marks
+        .iter()
+        .filter(|m| m.counts && m.class == "acc")
+        .count();
+    let mut parts = vec![format!("{acc} of {counted} counted kernels accepted")];
+    for m in marks.iter().filter(|m| m.counts && m.class != "acc") {
         parts.push(format!("{}: {}", m.name, m.verdict));
+    }
+    let advisory: Vec<String> = marks
+        .iter()
+        .filter(|m| !m.counts && m.class != "nr")
+        .map(|m| format!("{} {}", m.name, m.verdict))
+        .collect();
+    if !advisory.is_empty() {
+        parts.push(format!("Advisory, not deciding: {}", advisory.join(", ")));
     }
     parts.join(". ")
 }
@@ -217,7 +232,8 @@ pub fn strip_html(marks: &[Mark], large: bool) -> String {
         esc(&label)
     );
     for m in marks {
-        s.push_str(&format!("<i class=\"k {}\"></i>", m.class));
+        let adv = if m.counts { "" } else { " adv" };
+        s.push_str(&format!("<i class=\"k {}{adv}\"></i>", m.class));
     }
     s.push_str("</span>");
     s
@@ -264,7 +280,11 @@ impl Row {
         let marks = marks(r.kernels.as_ref().unwrap_or(&serde_json::Value::Null));
         Row {
             href: util::slug_path(&r.slug),
-            name_html: name_html(&r.name),
+            name_html: if qed_core::read::is_disproof(r.polarity.as_deref()) {
+                format!("Disproof of {}", name_html(&r.name))
+            } else {
+                name_html(&r.name)
+            },
             name: r.name.clone(),
             title: r.title.clone(),
             statement: util::clip(list_statement(r.type_text.as_deref().unwrap_or("")), 220),

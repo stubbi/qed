@@ -563,15 +563,23 @@ pub struct TheoremItem {
     pub api_url: String,
     #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked"]))]
     pub status: String,
-    /// The declaration as Lean checked it: `theorem Name binders : type`.
+    /// The declaration as Lean checked it: `theorem Name binders : type`. For a disproof, the
+    /// solution's theorem, which states the negation of `name`'s statement.
     pub statement: String,
+    /// For a pair: `proof`, or `disproof` when the record refutes the statement `name` refers to.
+    #[schemars(extend("enum" = ["proof", "disproof", null]))]
+    pub polarity: Option<String>,
     pub module: Option<String>,
     /// When QED first verified it.
     pub first_verified_at: Option<String>,
     /// When QED last ran it.
     pub last_verified_at: Option<String>,
+    /// Counted kernels that accepted it, of `kernels`.
     pub kernels_accepted: usize,
+    /// Kernels whose verdict counts for its Lean version.
     pub kernels: usize,
+    /// Advisory kernels that also ran: recorded, never deciding.
+    pub kernels_advisory: usize,
     /// Axioms beyond propext, Classical.choice and Quot.sound; empty for a verified theorem.
     pub nonstandard_axioms: Vec<String>,
     /// The run behind the status.
@@ -622,7 +630,7 @@ pub fn theorem_ref(st: &AppState, project: &str, name: &str) -> TheoremRef {
 
 pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
     let ks = kernels::from_json(r.kernels.as_ref().unwrap_or(&Value::Null));
-    let (acc, _, _) = kernels::summary(&ks);
+    let tally = kernels::tally(&ks);
     let at = theorem_ref(st, &r.project_slug, &r.name);
     TheoremItem {
         project: at.project,
@@ -631,16 +639,20 @@ pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
         url: at.url,
         api_url: at.api_url,
         status: r.status.clone(),
-        statement: crate::render::lean_statement(
+        statement: crate::render::record_statement(
             r.kind.as_deref().unwrap_or("theorem"),
             &r.name,
+            r.declaration_name.as_deref(),
             r.type_text.as_deref().unwrap_or(""),
+            r.polarity.as_deref(),
         ),
+        polarity: r.polarity.clone(),
         module: r.module.clone(),
         first_verified_at: r.first_verified_at.as_ref().map(util::rfc3339),
         last_verified_at: r.last_verified_at.as_ref().map(util::rfc3339),
-        kernels_accepted: acc,
-        kernels: ks.len(),
+        kernels_accepted: tally.accepted,
+        kernels: tally.counted,
+        kernels_advisory: tally.advisory,
         nonstandard_axioms: r
             .axioms
             .iter()
@@ -732,11 +744,19 @@ pub async fn theorem_json(
     };
     let listed = read::LISTED.contains(&t.status.as_str());
     let ks = kernels::from_json(t.kernels.as_ref().unwrap_or(&Value::Null));
-    let (acc, _, _) = kernels::summary(&ks);
+    let tally = kernels::tally(&ks);
+    let disproof = read::is_disproof(t.polarity.as_deref());
     let uses = t.uses.clone().unwrap_or_default();
     let deps = theorems::by_names(&st.db, &uses, t.project_id).await?;
     let (dependents, dep_total) = theorems::dependents(&st.db, &t.name, 50).await?;
-    let runs = theorems::runs(&st.db, t.project_id, &t.name, t.verification_id).await?;
+    let runs = theorems::runs(
+        &st.db,
+        t.project_id,
+        &t.name,
+        t.verification_id,
+        t.kind.as_deref() == Some("pair") || t.polarity.is_some(),
+    )
+    .await?;
     let axioms = t.axioms.clone().unwrap_or_default();
     let kind = t.kind.clone().unwrap_or_else(|| "theorem".into());
     let at = theorem_ref(st, &t.project_slug, &t.name);
@@ -748,17 +768,26 @@ pub async fn theorem_json(
         _ => (None, vec![]),
     };
     let note = match t.status.as_str() {
+        "verified" | "conditional" if disproof => format!(
+            "This is a disproof of {}: QED checked the solution's theorem, which states the negation of {}'s statement, as `statement` shows. It did not check whether any statement means what its authors or any informal text say.",
+            t.name, t.name
+        ),
         "verified" | "conditional" => {
-            "QED checked this Lean statement. It did not check whether the statement means what its authors or any informal text say."
+            "QED checked this Lean statement. It did not check whether the statement means what its authors or any informal text say.".to_string()
         }
-        "failed" => {
-            "QED's latest run of this theorem did not pass, so it is not listed. The run says which step failed."
-        }
-        "incomplete" => "The proof uses sorry, so QED does not list this theorem.",
+        "failed" => match (&t.last_verified_at, &t.finished_at) {
+            (Some(passed), Some(failed)) if t.first_verified_at.is_some() => format!(
+                "QED verified this theorem on {}. A re-check of the same source in the same environment on {} did not pass, so QED no longer lists it. The run says which step failed.",
+                util::rfc3339(passed),
+                util::rfc3339(failed)
+            ),
+            _ => "QED's latest run of this theorem did not pass, so it is not listed. The run says which step failed.".to_string(),
+        },
+        "incomplete" => "The proof uses sorry, so QED does not list this theorem.".to_string(),
         "unchecked" => {
-            "Fewer kernels accepted this theorem than QED's listing rule needs (docs/verification.md), so it is not listed. The run shows each kernel's verdict."
+            "Fewer kernels accepted this theorem than QED's listing rule needs (docs/verification.md), so it is not listed. The run shows each kernel's verdict.".to_string()
         }
-        _ => "QED has not finished a run of this theorem, so it is not listed.",
+        _ => "QED has not finished a run of this theorem, so it is not listed.".to_string(),
     };
     let pair_file = |up: &Value, key: &str| -> Option<r::PairFile> {
         let p = up.get(key).and_then(|p| p.as_str())?;
@@ -777,16 +806,20 @@ pub async fn theorem_json(
         url: at.url,
         api_url: at.api_url,
         status: t.status.clone(),
-        statement: crate::render::lean_statement(
+        statement: crate::render::record_statement(
             &kind,
             &t.name,
+            t.declaration_name.as_deref(),
             t.type_text.as_deref().unwrap_or(""),
+            t.polarity.as_deref(),
         ),
+        polarity: t.polarity.clone(),
         module: t.module.clone(),
         first_verified_at: t.first_verified_at.as_ref().map(util::rfc3339),
         last_verified_at: t.last_verified_at.as_ref().map(util::rfc3339),
-        kernels_accepted: acc,
-        kernels: ks.len(),
+        kernels_accepted: tally.accepted,
+        kernels: tally.counted,
+        kernels_advisory: tally.advisory,
         nonstandard_axioms: axioms
             .iter()
             .filter(|a| !read::is_standard_axiom(a))

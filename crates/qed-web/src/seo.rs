@@ -217,14 +217,20 @@ fn atom(
             .map(|t| util::rfc3339(&t))
             .unwrap_or_else(|| updated.clone());
         let id = url.clone();
-        let status = if r.status == "conditional" {
+        let status = if qed_core::read::is_disproof(r.polarity.as_deref()) {
+            "Disproof verified"
+        } else if r.status == "conditional" {
             "Verified, conditional"
         } else {
             "Verified"
         };
         s.push_str(&format!(
             "<entry>\n<title>{}</title>\n<id>{}</id>\n<link rel=\"alternate\" type=\"text/html\" href=\"{}\"/>\n<updated>{when}</updated>\n<summary>{}</summary>\n</entry>\n",
-            xml(&format!("{} ({})", r.name, r.project_name)),
+            xml(&format!(
+                "{} ({})",
+                crate::render::record_title(&r.name, r.polarity.as_deref()),
+                r.project_name
+            )),
             xml(&id),
             xml(&url),
             xml(&format!("{status} by QED on {}. Lean statement: {}", util::day_opt(&r.first_verified_at), util::clip(crate::pages::list_statement(r.type_text.as_deref().unwrap_or("")), 300)))
@@ -464,6 +470,7 @@ type ExportRow = (
     Option<chrono::DateTime<chrono::Utc>>,
     Option<uuid::Uuid>,
     Option<String>,
+    Option<String>,
 );
 
 fn async_stream(
@@ -476,7 +483,7 @@ fn async_stream(
             return None;
         }
         let rows: Result<Vec<ExportRow>, _> = sqlx::query_as(
-            "select t.id, t.slug, t.name, t.status, d.type_text, d.module, d.axioms, t.last_verified_at, t.latest_verification_id, v.attestation_sha256
+            "select t.id, t.slug, t.name, t.status, d.type_text, d.module, d.axioms, t.last_verified_at, t.latest_verification_id, v.attestation_sha256, t.polarity
              from theorems t left join declarations d on d.id = t.latest_declaration_id left join verifications v on v.id = t.latest_verification_id
              where t.status = any($1) and t.visibility = 'public' and ($2::uuid is null or t.id > $2) order by t.id limit 2000",
         )
@@ -488,8 +495,8 @@ fn async_stream(
             Ok(rows) if !rows.is_empty() => {
                 let last = rows.last().map(|r| r.0);
                 let mut chunk = String::new();
-                for (_, slug, name, status, ty, module, axioms, at, vid, ah) in rows {
-                    chunk.push_str(&json!({"slug": slug, "name": name, "status": status, "type": ty, "module": module, "axioms": axioms,
+                for (_, slug, name, status, ty, module, axioms, at, vid, ah, polarity) in rows {
+                    chunk.push_str(&json!({"slug": slug, "name": name, "status": status, "polarity": polarity, "type": ty, "module": module, "axioms": axioms,
                         "verified_at": at.as_ref().map(util::rfc3339), "verification_id": vid, "attestation_sha256": ah,
                         "url": format!("{origin}{}", util::slug_path(&slug))}).to_string());
                     chunk.push('\n');

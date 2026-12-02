@@ -28,12 +28,19 @@ pub struct TheoremRow {
     pub axioms: Option<Vec<String>>,
     pub kernels: Option<serde_json::Value>,
     pub verification_id: Option<Uuid>,
+    /// For a pair: `proof` or `disproof`. A disproof's statement is the negation of the theorem
+    /// its name refers to ([`super::is_disproof`]).
+    #[sqlx(default)]
+    pub polarity: Option<String>,
+    /// The name of the declaration Lean checked: for a pair, the solution's theorem.
+    #[sqlx(default)]
+    pub declaration_name: Option<String>,
 }
 
 pub(crate) const ROW_SELECT: &str = "
     select t.id, t.slug, t.name, t.title, t.status, t.fields, t.first_verified_at, t.last_verified_at,
            p.slug as project_slug, p.name as project_name,
-           d.type_text, d.kind, d.module, d.axioms,
+           d.type_text, d.kind, d.module, d.axioms, t.polarity, d.name as declaration_name,
            case when d.kernels is not null and d.kernels <> '{}'::jsonb
                 then jsonb_build_object('run', v.kernels, 'declaration', d.kernels) else v.kernels end as kernels,
            v.id as verification_id
@@ -338,6 +345,10 @@ pub struct TheoremDetail {
     pub candidate_has_files: Option<bool>,
     /// Who the repository credits for the proof, as it records it. Never checked by QED.
     pub candidate_credit: Option<serde_json::Value>,
+    #[sqlx(default)]
+    pub polarity: Option<String>,
+    #[sqlx(default)]
+    pub declaration_name: Option<String>,
 }
 
 impl TheoremDetail {
@@ -386,7 +397,7 @@ pub async fn detail(pool: &PgPool, slug: &str) -> Result<Option<TheoremDetail>, 
                 le.seq as log_seq,
                 c.id as candidate_id, c.kind as candidate_kind, c.payload->'upstream' as candidate_upstream,
                 (c.payload ? 'files') as candidate_has_files,
-                c.payload->'credit' as candidate_credit
+                c.payload->'credit' as candidate_credit, t.polarity, d.name as declaration_name
          from theorems t
          join projects p on p.id = t.project_id and p.visibility = 'public'
          join sources s on s.id = p.source_id
@@ -421,16 +432,29 @@ pub struct TheoremRun {
     pub fixture: bool,
 }
 
-/// Every run with a declaration of this name in this project, and the theorem's latest run,
-/// newest first.
+/// The runs of a theorem in this project, newest first: every run with a declaration of its
+/// name, every run of the candidate behind its latest run (a run that failed before it declared
+/// anything included), and, for a pair (`pair`), every run whose declaration proves or refutes
+/// it. Each run's kernels carry the theorem's own verdicts, as the theorem's do.
 pub async fn runs(
     pool: &PgPool,
     project_id: Uuid,
     name: &str,
     latest: Option<Uuid>,
+    pair: bool,
 ) -> Result<Vec<TheoremRun>, sqlx::Error> {
     sqlx::query_as(
-        "select v.id as verification_id, v.result, v.reason, v.started_at, v.finished_at, v.kernels,
+        "with mine as (
+            select d2.verification_id as id from declarations d2 where d2.name = $2
+            union
+            select d3.verification_id from declarations d3 where $4 and d3.uses @> array[$2]::text[]
+            union
+            select v4.id from verifications v4
+            where v4.candidate_id = (select candidate_id from verifications where id = $3)
+         )
+         select v.id as verification_id, v.result, v.reason, v.started_at, v.finished_at,
+                case when d.kernels is not null and d.kernels <> '{}'::jsonb
+                     then jsonb_build_object('run', v.kernels, 'declaration', d.kernels) else v.kernels end as kernels,
                 v.verifier_version, coalesce(v.environment_id, b.environment_id) as environment_id,
                 coalesce(e.toolchain, b.toolchain) as toolchain, b.commit, le.seq as log_seq,
                 d.type_sha256,
@@ -439,18 +463,21 @@ pub async fn runs(
          left join builds b on b.id = v.build_id
          left join environments e on e.id = coalesce(v.environment_id, b.environment_id)
          left join log_entries le on le.verification_id = v.id
-         left join declarations d on d.verification_id = v.id and d.name = $2
+         left join lateral (select dd.type_sha256, dd.kernels from declarations dd
+                            where dd.verification_id = v.id
+                              and (dd.name = $2 or ($4 and dd.uses @> array[$2]::text[]))
+                            limit 1) d on true
          where v.visibility = 'public' and (v.id = $3
-            or exists (select 1 from declarations d2
-                       where d2.verification_id = v.id and d2.name = $2
-                         and (b.project_id = $1
-                              or exists (select 1 from candidates c where c.id = v.candidate_id and c.project_id = $1))))
+            or (v.id in (select id from mine)
+                and (b.project_id = $1
+                     or exists (select 1 from candidates c where c.id = v.candidate_id and c.project_id = $1))))
          order by v.finished_at desc
          limit 50",
     )
     .bind(project_id)
     .bind(name)
     .bind(latest)
+    .bind(pair)
     .fetch_all(pool)
     .await
 }

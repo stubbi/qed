@@ -92,6 +92,12 @@ pub(crate) fn ji64(v: &serde_json::Value, key: &str) -> Option<i64> {
     v.get(key).and_then(|x| x.as_i64())
 }
 
+/// Whether a theorem record is a disproof: a pair whose solution proves the negation of the
+/// statement the record is named after.
+pub fn is_disproof(polarity: Option<&str>) -> bool {
+    polarity == Some("disproof")
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

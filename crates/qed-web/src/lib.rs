@@ -261,19 +261,21 @@ async fn badge(
     Path((project, name)): Path<(String, String)>,
 ) -> Response {
     let name = name.strip_suffix(".svg").unwrap_or(&name).to_string();
-    let status = match qed_core::read::theorems::detail(&st.db, &format!("{project}/{name}")).await
-    {
-        Ok(Some(t)) => t.status,
-        Ok(None) => "unknown".into(),
-        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
-    };
+    let (status, polarity) =
+        match qed_core::read::theorems::detail(&st.db, &format!("{project}/{name}")).await {
+            Ok(Some(t)) => (t.status, t.polarity),
+            Ok(None) => ("unknown".into(), None),
+            Err(_) => {
+                return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response();
+            }
+        };
     (
         [
             (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
             (header::CACHE_CONTROL, "public, max-age=3600"),
             (header::HeaderName::from_static("x-robots-tag"), "noindex"),
         ],
-        render::badge_svg(&status),
+        render::badge_svg(&status, polarity.as_deref()),
     )
         .into_response()
 }

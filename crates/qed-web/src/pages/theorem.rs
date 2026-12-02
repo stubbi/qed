@@ -85,8 +85,10 @@ pub struct TheoremPage {
     pub doc_html: Option<String>,
     pub marks: Vec<Mark>,
     pub strip_lg: String,
-    pub accepted: usize,
-    pub kernels_total: usize,
+    /// "6 of 6 counted kernels accepted", with the advisory kernels that also ran.
+    pub kernels_sentence: String,
+    /// A disproof: the record refutes the statement its name refers to.
+    pub disproof: bool,
     pub axioms: Vec<String>,
     pub other_axioms: Vec<String>,
     pub toolchain: String,
@@ -212,14 +214,21 @@ async fn inner(st: &Shared, project: &str, name: &str, headers: &HeaderMap) -> P
 fn unlisted(st: &Shared, t: &TheoremDetail) -> Response {
     let path = util::theorem_path(&t.project_slug, &t.name);
     let status = match t.status.as_str() {
-        "failed" => "Its latest verification did not pass, so QED does not list it.",
-        "incomplete" => "Its proof uses sorry, so QED does not list it.",
+        "failed" => match (&t.last_verified_at, &t.finished_at) {
+            (Some(passed), Some(failed)) if t.first_verified_at.is_some() => format!(
+                "QED verified it on {}. A re-check of the same source in the same environment on {} did not pass, so QED no longer lists it.",
+                util::when(passed),
+                util::when(failed)
+            ),
+            _ => "Its latest verification did not pass, so QED does not list it.".to_string(),
+        },
+        "incomplete" => "Its proof uses sorry, so QED does not list it.".to_string(),
         "unchecked" => {
             "Fewer kernels accepted it than QED's listing rule needs, so QED does not list it."
+                .to_string()
         }
-        _ => "It has not been verified yet, so QED does not list it.",
-    }
-    .to_string();
+        _ => "It has not been verified yet, so QED does not list it.".to_string(),
+    };
     let meta = Meta::new(
         st,
         &path,
@@ -275,12 +284,19 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         }
     }
     let kind = t.kind.clone().unwrap_or_else(|| "theorem".into());
-    let statement_text =
-        render::lean_statement(&kind, &t.name, t.type_text.as_deref().unwrap_or(""));
+    let disproof = qed_core::read::is_disproof(t.polarity.as_deref());
+    let heading = render::record_title(&t.name, t.polarity.as_deref());
+    let statement_text = render::record_statement(
+        &kind,
+        &t.name,
+        t.declaration_name.as_deref(),
+        t.type_text.as_deref().unwrap_or(""),
+        t.polarity.as_deref(),
+    );
     let statement_html = render::link_statement(&statement_text, &links, &uses);
     let kernels_json = t.kernels.clone().unwrap_or(serde_json::Value::Null);
     let mk = marks(&kernels_json);
-    let (accepted, _, _) = kernels::summary(&kernels::from_json(&kernels_json));
+    let tally = kernels::tally(&kernels::from_json(&kernels_json));
     let axioms = t.axioms.clone().unwrap_or_default();
     let other_axioms: Vec<String> = axioms
         .iter()
@@ -294,7 +310,14 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         .count();
     let (dependents, dependents_total) = theorems::dependents(&st.db, &t.name, 24).await?;
     let related = theorems::related(&st.db, t.id, &t.name, t.module.as_deref(), 8).await?;
-    let runs = theorems::runs(&st.db, t.project_id, &t.name, t.verification_id).await?;
+    let runs = theorems::runs(
+        &st.db,
+        t.project_id,
+        &t.name,
+        t.verification_id,
+        t.candidate_kind.as_deref() == Some("pair") || t.polarity.is_some(),
+    )
+    .await?;
     let latest_hash = t.type_sha256.clone();
     let run_rows: Vec<RunRow> = runs
         .iter()
@@ -474,7 +497,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         .unwrap_or_default();
     let bibtex = format!(
         "@misc{{{key},\n  title        = {{{{{}}}}},\n  author       = {{{{{} contributors}}}},\n  howpublished = {{Lean 4 theorem in {}, {}, commit {}}},\n  note         = {{Verified by QED on {}{}, verification {}{}. QED checked the Lean statement only.}},\n  year         = {{{year}}},\n{doi_line}  url          = {{{url}}}\n}}",
-        render::tex(&t.name),
+        render::tex(&heading),
         render::tex(&t.project_name),
         render::tex(&t.project_name),
         render::tex(&where_text),
@@ -491,7 +514,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
     );
     let plain_cite = format!(
         "{}. Lean 4 theorem in {} ({}, commit {}). Verified by QED on {}{condition}. {}",
-        t.name, t.project_name, where_text, commit_short, verified_on, url
+        heading, t.project_name, where_text, commit_short, verified_on, url
     );
     let badge_path = format!(
         "/badge/{}/{}.svg",
@@ -499,7 +522,9 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         util::seg(&t.name)
     );
     let badge_url = st.cfg.url(&badge_path);
-    let badge_alt = if conditional {
+    let badge_alt = if disproof {
+        "Disproof verified by QED"
+    } else if conditional {
         "Verified by QED, conditional"
     } else {
         "Verified by QED"
@@ -519,11 +544,11 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             t.project_name.clone(),
             format!("/p/{}", util::seg(&t.project_slug)),
         ),
-        (t.name.clone(), path.clone()),
+        (heading.clone(), path.clone()),
     ];
     let mut description = format!(
         "{} in {}, verified by QED on {}. Lean statement: {}",
-        t.name,
+        heading,
         t.project_name,
         verified_on,
         util::clip(t.type_text.as_deref().unwrap_or(""), 140)
@@ -531,8 +556,8 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
     if t.status == "conditional" {
         description.push_str(&format!(" Conditional on {}.", other_axioms.join(", ")));
     }
-    let mut meta = Meta::new(st, &path, &t.name, &description);
-    meta.title = format!("{} · {} · QED", t.name, t.project_name);
+    let mut meta = Meta::new(st, &path, &heading, &description);
+    meta.title = format!("{} · {} · QED", heading, t.project_name);
     meta.og_type = "article";
     meta.og_image = st.cfg.url(&format!(
         "/og/t/{}/{}.png",
@@ -541,7 +566,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
     ));
     meta.og_image_alt = format!(
         "QED. {} in {}, verified on {}.",
-        t.name, t.project_name, verified_on
+        heading, t.project_name, verified_on
     );
     meta.markdown = Some(format!("{path}.md"));
     let ld = serde_json::json!({
@@ -550,8 +575,8 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             {
                 "@type": ["CreativeWork", "SoftwareSourceCode"],
                 "@id": format!("{url}#theorem"),
-                "name": t.name,
-                "headline": t.name,
+                "name": heading,
+                "headline": heading,
                 "alternativeHeadline": title_text,
                 "description": description,
                 "url": url,
@@ -587,7 +612,11 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         meta,
         chrome: Chrome::new(st, "", crumbs),
         name: t.name.clone(),
-        name_html: super::name_html(&t.name),
+        name_html: if disproof {
+            format!("Disproof of {}", super::name_html(&t.name))
+        } else {
+            super::name_html(&t.name)
+        },
         title: title_text,
         conditional,
         declined,
@@ -610,8 +639,8 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             .as_deref()
             .filter(|d| !d.trim().is_empty())
             .map(render::docstring),
-        accepted,
-        kernels_total: mk.len(),
+        kernels_sentence: tally.sentence(),
+        disproof,
         strip_lg: strip_html(&mk, true),
         marks: mk,
         axioms,
@@ -858,10 +887,15 @@ pub fn check_commands(st: &Shared, t: &TheoremDetail, toolchain: &str, pair: boo
 
 /// The markdown form of the page.
 fn theorem_markdown(st: &Shared, t: &TheoremDetail, p: &TheoremPage) -> String {
-    let mut md = format!("# {}\n\n", t.name);
+    let mut md = format!(
+        "# {}\n\n",
+        render::record_title(&t.name, t.polarity.as_deref())
+    );
     md.push_str(&format!(
         "Status: {}. Verified by QED on {}. Project: {} ({}{}).\n\n",
-        if p.conditional {
+        if p.disproof {
+            "verified disproof: the statement below is the negation of this name's statement"
+        } else if p.conditional {
             "verified, conditional"
         } else {
             "verified"

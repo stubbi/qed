@@ -748,7 +748,11 @@ impl ServerHandler for QedMcp {
             .iter()
             .map(|r| {
                 Resource::new(self.st.cfg.url(&util::slug_path(&r.slug)), r.name.clone())
-                    .with_title(format!("{} ({})", r.name, r.project_name))
+                    .with_title(format!(
+                        "{} ({})",
+                        crate::render::record_title(&r.name, r.polarity.as_deref()),
+                        r.project_name
+                    ))
                     .with_description(format!(
                         "Verified by QED on {}. {}",
                         util::day_opt(&r.last_verified_at),

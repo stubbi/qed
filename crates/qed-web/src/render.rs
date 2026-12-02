@@ -27,6 +27,32 @@ pub fn lean_statement(kind: &str, name: &str, type_text: &str) -> String {
     }
 }
 
+/// The heading of a theorem record. A disproof is never shown under the bare name of the statement
+/// it refutes: it is "Disproof of <name>".
+pub fn record_title(name: &str, polarity: Option<&str>) -> String {
+    if qed_core::read::is_disproof(polarity) {
+        format!("Disproof of {name}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// The Lean statement of a theorem record. For a disproof it is the solution's theorem, under its
+/// own name, stating the negation (`theorem QED.disproof : ¬…`): what Lean checked.
+pub fn record_statement(
+    kind: &str,
+    name: &str,
+    declaration_name: Option<&str>,
+    type_text: &str,
+    polarity: Option<&str>,
+) -> String {
+    if qed_core::read::is_disproof(polarity) {
+        lean_statement("theorem", declaration_name.unwrap_or(name), type_text)
+    } else {
+        lean_statement(kind, name, type_text)
+    }
+}
+
 fn is_ident_char(c: char) -> bool {
     c.is_alphanumeric()
         || matches!(c, '_' | '.' | '\'' | '!' | '?')
@@ -276,8 +302,10 @@ pub fn tex(s: &str) -> String {
 }
 
 /// The SVG badge for a theorem: the mark, `QED`, and the status.
-pub fn badge_svg(status: &str) -> String {
+pub fn badge_svg(status: &str, polarity: Option<&str>) -> String {
+    let disproof = qed_core::read::is_disproof(polarity);
     let (label, colour) = match status {
+        "verified" if disproof => ("disproved", "#141920"),
         "verified" => ("verified", "#141920"),
         "conditional" => ("conditional", "#8a5700"),
         _ => ("not verified", "#5c6470"),
@@ -295,6 +323,29 @@ pub fn badge_svg(status: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A disproof is named and stated as what Lean checked: the negation, under the solution's
+    /// name, never "verified" beside the refuted statement's name.
+    #[test]
+    fn disproofs_say_so() {
+        assert_eq!(
+            record_title("QED.Statement.main", Some("disproof")),
+            "Disproof of QED.Statement.main"
+        );
+        assert_eq!(record_title("A.b", Some("proof")), "A.b");
+        assert_eq!(
+            record_statement(
+                "theorem",
+                "QED.Statement.main",
+                Some("QED.disproof"),
+                "¬∀ (n : Nat), n = 0",
+                Some("disproof")
+            ),
+            "theorem QED.disproof : ¬∀ (n : Nat), n = 0"
+        );
+        let b = badge_svg("verified", Some("disproof"));
+        assert!(b.contains("QED: disproved") && !b.contains("QED: verified"));
+    }
 
     #[test]
     fn statement_forms() {

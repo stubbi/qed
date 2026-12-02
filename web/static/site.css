@@ -83,6 +83,7 @@ small, .small { font-size: 13.5px; }
 .k.nr { border-color: var(--ink-3); border-style: solid; }
 .k.dec { border-color: var(--ink-3); background: linear-gradient(to top left, var(--ink-3) 50%, transparent 50%); }
 .k.run { border-color: var(--accent); }
+.k.adv { opacity: .4; }
 @media (prefers-reduced-motion: no-preference) {
   .k.run { animation: pulse 1.4s ease-in-out infinite; }
   @keyframes pulse { 50% { background: var(--accent-soft); } }

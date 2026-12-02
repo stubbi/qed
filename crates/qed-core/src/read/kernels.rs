@@ -201,6 +201,48 @@ fn normalise(name: &str) -> String {
     }
 }
 
+/// What the kernels of a record say, counted the way the listing rule counts them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Tally {
+    /// Counted kernels that accepted.
+    pub accepted: usize,
+    /// Kernels whose verdict counts for the record's Lean version.
+    pub counted: usize,
+    /// Advisory kernels that ran: their verdicts are recorded and decide nothing.
+    pub advisory: usize,
+}
+
+impl Tally {
+    /// "2 of 2 counted kernels accepted; 4 advisory kernels also ran".
+    pub fn sentence(&self) -> String {
+        let mut s = format!(
+            "{} of {} counted kernels accepted",
+            self.accepted, self.counted
+        );
+        match self.advisory {
+            0 => {}
+            1 => s.push_str("; 1 advisory kernel also ran"),
+            n => s.push_str(&format!("; {n} advisory kernels also ran")),
+        }
+        s
+    }
+}
+
+/// Count a record's kernels: counted ones, how many of them accepted, and advisory ones that ran.
+pub fn tally(results: &[KernelResult]) -> Tally {
+    Tally {
+        accepted: results
+            .iter()
+            .filter(|k| k.counts && k.verdict == Verdict::Accepted)
+            .count(),
+        counted: results.iter().filter(|k| k.counts).count(),
+        advisory: results
+            .iter()
+            .filter(|k| !k.counts && k.verdict != Verdict::NotRun)
+            .count(),
+    }
+}
+
 /// How many of the kernels accepted, and whether all six did.
 pub fn summary(results: &[KernelResult]) -> (usize, usize, bool) {
     let accepted = results
@@ -221,6 +263,44 @@ pub fn summary(results: &[KernelResult]) -> (usize, usize, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v4.33.1 counts Lean's kernel and lean4lean; the v4.36 kernels are advisory and never in
+    /// the count of accepted kernels.
+    #[test]
+    fn advisory_kernels_are_not_counted() {
+        let v = serde_json::json!([
+            {"name": "kernel:lean-4.33.1", "verdict": "ok", "counts": true},
+            {"name": "kernel:lean4lean-4.33.1", "verdict": "ok", "counts": true},
+            {"name": "kernel:lean-default-4.36", "verdict": "ok", "counts": false},
+            {"name": "kernel:lean-paranoid-4.36", "verdict": "ok", "counts": false},
+            {"name": "kernel:nanoda-4.36", "verdict": "ok", "counts": false},
+            {"name": "kernel:con-leche-4.36", "verdict": "ok", "counts": false},
+            {"name": "kernel:con-ron-4.36", "verdict": "ok", "counts": false}
+        ]);
+        let t = tally(&from_json(&v));
+        assert_eq!(
+            t,
+            Tally {
+                accepted: 2,
+                counted: 2,
+                advisory: 4
+            }
+        );
+        assert_eq!(
+            t.sentence(),
+            "2 of 2 counted kernels accepted; 4 advisory kernels also ran"
+        );
+        // A conditional theorem's own verdicts: the con kernels declined it.
+        let d = serde_json::json!({"run": [
+            {"name": "kernel:lean-default", "verdict": "ok"}, {"name": "kernel:lean-paranoid", "verdict": "ok"},
+            {"name": "kernel:nanoda", "verdict": "ok"}, {"name": "kernel:lean4lean", "verdict": "ok"},
+            {"name": "kernel:con-leche", "verdict": "ok"}, {"name": "kernel:con-ron", "verdict": "ok"}],
+            "declaration": {"kernel:con-leche": "declined", "kernel:con-ron": "declined"}});
+        assert_eq!(
+            tally(&from_json(&d)).sentence(),
+            "4 of 6 counted kernels accepted"
+        );
+    }
 
     #[test]
     fn reads_the_six_kernels_in_order() {

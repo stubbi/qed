@@ -257,19 +257,26 @@ pub struct TheoremRecord {
     pub api_url: String,
     #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked"]))]
     pub status: String,
-    /// The declaration as Lean checked it.
+    /// The declaration as Lean checked it. For a disproof, the solution's theorem, which states
+    /// the negation of `name`'s statement.
     pub statement: String,
+    /// For a pair: `proof`, or `disproof` when the record refutes the statement `name` refers to.
+    #[schemars(extend("enum" = ["proof", "disproof", null]))]
+    pub polarity: Option<String>,
     pub module: Option<String>,
     pub first_verified_at: Option<String>,
     pub last_verified_at: Option<String>,
-    /// Kernels that accepted it, of `kernels`.
+    /// Counted kernels that accepted it, of `kernels`.
     pub kernels_accepted: usize,
-    /// How many kernels ran; `kernel_verdicts` has each one.
+    /// Kernels whose verdict counts for its Lean version; `kernel_verdicts` has each one, with
+    /// `counts`.
     pub kernels: usize,
+    /// Advisory kernels that also ran: recorded, never deciding.
+    pub kernels_advisory: usize,
     pub nonstandard_axioms: Vec<String>,
     pub verification: Option<VerificationSummary>,
     pub listed: bool,
-    pub note: &'static str,
+    pub note: String,
     /// The record's DOI once registered.
     pub doi: Option<String>,
     pub doi_url: Option<String>,

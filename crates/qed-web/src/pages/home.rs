@@ -159,7 +159,7 @@ async fn home_markdown(st: &Shared, latest: &[theorems::TheoremRow], listed: i64
     for r in latest {
         md.push_str(&format!(
             "- [{}]({}{}) ({}, verified {}){}\n",
-            r.name,
+            crate::render::record_title(&r.name, r.polarity.as_deref()),
             st.cfg.origin,
             util::slug_path(&r.slug),
             r.project_name,

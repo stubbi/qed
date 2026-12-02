@@ -80,10 +80,10 @@ fn wordmark(x: f32, y: f32, size: f32) -> String {
     )
 }
 
-/// Six marks with their names under them.
-fn strip(x: f32, y: f32, verdicts: &[(String, &'static str)]) -> String {
+/// Six marks with their names under them. An advisory kernel's mark is faint: it does not decide.
+fn strip(x: f32, y: f32, verdicts: &[(String, &'static str, bool)]) -> String {
     let mut s = String::new();
-    for (i, (name, class)) in verdicts.iter().enumerate() {
+    for (i, (name, class, counts)) in verdicts.iter().enumerate() {
         let cx = x + i as f32 * 158.0;
         let (fill, stroke, extra) = match *class {
             "acc" => (INK, INK, String::new()),
@@ -121,7 +121,8 @@ fn strip(x: f32, y: f32, verdicts: &[(String, &'static str)]) -> String {
             ),
             _ => ("none", LINE, String::new()),
         };
-        s.push_str(&format!(r#"<rect x="{cx}" y="{y}" width="36" height="52" fill="{fill}" stroke="{stroke}" stroke-width="4"/>{extra}"#));
+        let opacity = if *counts { "1" } else { "0.35" };
+        s.push_str(&format!(r#"<g opacity="{opacity}"><rect x="{cx}" y="{y}" width="36" height="52" fill="{fill}" stroke="{stroke}" stroke-width="4"/>{extra}</g>"#));
         s.push_str(&format!(r#"<text x="{cx}" y="{ty}" font-family="IBM Plex Sans" font-size="20" fill="{GREY}">{}</text>"#, esc(name), ty = y + 84.0));
     }
     s
@@ -161,9 +162,9 @@ fn frame(body: &str) -> String {
 
 /// The site's default card.
 pub fn site_svg() -> String {
-    let all: Vec<(String, &'static str)> = qed_core::read::kernels::KERNELS
+    let all: Vec<(String, &'static str, bool)> = qed_core::read::kernels::KERNELS
         .iter()
-        .map(|(n, _)| (n.to_string(), "acc"))
+        .map(|(n, _)| (n.to_string(), "acc", true))
         .collect();
     frame(&format!(
         r#"{wm}<text x="80" y="300" font-family="STIX Two Text" font-weight="600" font-size="62" fill="{INK}">Lean decides what is proved.</text><text x="80" y="378" font-family="STIX Two Text" font-weight="600" font-size="62" fill="{INK}">QED keeps the evidence.</text>{st}<text x="80" y="590" font-family="IBM Plex Sans" font-size="24" fill="{GREY}">Lean theorems verified by QED, each replayed through independent kernels</text>"#,
@@ -178,9 +179,12 @@ pub fn theorem_svg(
     project: &str,
     date: &str,
     statement: &str,
-    marks: &[(String, &'static str)],
+    marks: &[(String, &'static str, bool)],
     conditional: bool,
+    disproof: bool,
 ) -> String {
+    let heading = crate::render::record_title(name, disproof.then_some("disproof"));
+    let name = heading.as_str();
     let mut lines = name_lines(name, 30);
     let mut size = 50.0;
     if lines.len() > 3 {
@@ -195,7 +199,9 @@ pub fn theorem_svg(
         y += size * 1.22;
     }
     let st_line = util::clip(statement, 64);
-    let status = if conditional {
+    let status = if disproof {
+        "Disproof verified by QED"
+    } else if conditional {
         "Verified, conditional"
     } else {
         "Verified by QED"
@@ -263,10 +269,10 @@ pub async fn theorem(
         t.slug,
         t.last_verified_at.map(|d| d.timestamp()).unwrap_or(0)
     );
-    let marks: Vec<(String, &'static str)> =
+    let marks: Vec<(String, &'static str, bool)> =
         crate::pages::marks(t.kernels.as_ref().unwrap_or(&serde_json::Value::Null))
             .into_iter()
-            .map(|m| (m.name, m.class))
+            .map(|m| (m.name, m.class, m.counts))
             .collect();
     let svg = theorem_svg(
         &t.name,
@@ -275,6 +281,7 @@ pub async fn theorem(
         t.type_text.as_deref().unwrap_or(""),
         &marks,
         t.status == "conditional",
+        qed_core::read::is_disproof(t.polarity.as_deref()),
     );
     match st.og.get_or(&key, || render(&svg, 1200, 630)) {
         Some(b) => png(b, 86400),
@@ -345,6 +352,28 @@ pub async fn favicon_ico(State(st): State<Shared>) -> Response {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_disproof_card_says_so() {
+        let marks = vec![
+            ("Lean default".to_string(), "acc", true),
+            ("nanoda".to_string(), "acc", false),
+        ];
+        let svg = theorem_svg(
+            "QED.Statement.main",
+            "corpus",
+            "2 Dec 2026",
+            "¬∀ (n : Nat), n = 0",
+            &marks,
+            false,
+            true,
+        );
+        assert!(svg.contains("Disproof of QED.Statement.main") || svg.contains("Disproof of"));
+        assert!(svg.contains("Disproof verified by QED"));
+        assert!(!svg.contains(">Verified by QED"));
+        assert!(svg.contains("opacity=\"0.35\""), "advisory marks are faint");
+    }
+
     use super::*;
 
     #[test]
