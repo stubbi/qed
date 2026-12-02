@@ -212,7 +212,8 @@ axioms a declaration rests on is the analysis's finding, never a kernel's). `con
 decline (exit 2) any export with an axiom outside the standard three, `sorryAx` included. They check
 the export without the declarations that rest on such axioms (`standard_axioms_only` in the
 environment file), and the step records how many it left out (`left_out`) and the SHA-256 of what it
-checked. A verified theorem is checked by all six; a conditional or incomplete one by four.
+checked. A verified theorem is accepted by all six; a conditional one by four, and the two con
+kernels are recorded as declined for it (see [Listing](#listing)).
 
 ### Lean v4.33.1 (the catalogue's environment): `v4.33-module-replay+v4.36-advisory`
 
@@ -261,12 +262,23 @@ rejected like one in the submission. The attack `a09_unchecked_declaration` (a d
 without kernel checking) is rejected by the kernel step. In the module-replay profile it is not
 enough, as said above; the environment replay closes that gap.
 
-## Axioms
+## Listing
 
-For every declaration, the transitive set of axioms it uses. A theorem with only `propext`,
-`Classical.choice` and `Quot.sound` is verified. A theorem that uses `sorryAx` is incomplete. Any
-other axiom (a library's own, `Lean.ofReduceBool` from `native_decide`, `Lean.trustCompiler`) makes
-it conditional, and the axioms are listed. For pairs, only the three standard axioms pass.
+Each declaration is judged on its own, from a passing run (`crates/qed-core/src/listing.rs`).
+
+| Status | Rule | Listed |
+| --- | --- | --- |
+| verified | Every counting kernel of its toolchain accepted it; at least two independent kernels accepted it, the toolchain's own checker and one of another family; it rests only on `propext`, `Classical.choice` and `Quot.sound` | yes |
+| conditional | The same, except that it rests on other axioms. The page names them, `native_decide`'s axiom included. A kernel that declined it because of those axioms counts as declined, never as accepted | yes |
+| incomplete | It rests on `sorryAx` | never, and never indexed |
+| unchecked | Fewer kernels accepted it than the rule needs | never |
+
+Kernels of one family share an implementation: Lean's checker and its paranoid mode are one family,
+con-leche and con-ron another. Each environment file names every kernel's `family` and marks the
+toolchain's own checker (`own`). Every declaration row stores which counting kernels accepted or
+declined it (`declarations.kernels`), and the page and API show exactly that.
+
+For a pair, only the three standard axioms pass at all, so a listed pair is verified.
 
 ## Limits
 

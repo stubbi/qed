@@ -3,6 +3,17 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0003_engine_listing.sql (engine, 2 Dec 2026)
+
+- `declarations.kernels` (jsonb): for a passing run, each counting kernel step's name mapped to
+  `accepted` or `declined` for this declaration. Empty for runs that did not pass.
+- `theorems.status` may be `unchecked`: fewer kernels accepted it than the listing rule needs. Not
+  listed, like `incomplete`.
+- New table `statements` (`statement_sha256` primary key, `type_sha256`, `type_text`,
+  `first_seen_at`): one row per distinct statement. Declarations refer to it by
+  `statement_sha256`; "where else is this stated" is a lookup on `declarations.statement_sha256`.
+- Declarations are written in batches of 5,000 rows with `unnest`.
+
 ## 0002_engine.sql (engine, 2 Dec 2026)
 
 **New tables**

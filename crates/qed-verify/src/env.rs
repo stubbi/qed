@@ -45,6 +45,13 @@ pub struct KernelSpec {
     /// declarations that rest on such axioms, and the step records how many it left out.
     #[serde(default)]
     pub standard_axioms_only: bool,
+    /// Kernels of one family share an implementation (Lean's checker and its paranoid mode); a
+    /// verdict needs two families. Defaults to the kernel's name.
+    #[serde(default)]
+    pub family: Option<String>,
+    /// The toolchain's own checker, which every listed declaration needs.
+    #[serde(default)]
+    pub own: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

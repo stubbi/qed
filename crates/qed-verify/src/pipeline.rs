@@ -705,6 +705,12 @@ async fn kernels(
         if !k.note.is_empty() {
             outputs.insert("note".into(), json!(k.note));
         }
+        outputs.insert(
+            "family".into(),
+            json!(k.family.as_deref().unwrap_or(&k.name)),
+        );
+        outputs.insert("own".into(), json!(k.own));
+        outputs.insert("standard_axioms_only".into(), json!(k.standard_axioms_only));
         let cmd = match k.input {
             KernelInput::Export => {
                 let Some(export) = export else {

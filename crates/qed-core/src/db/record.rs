@@ -5,6 +5,7 @@ use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::attestation::{Attestation, Subject};
+use crate::listing;
 use crate::log::Entry;
 use crate::run::RunResult;
 
@@ -66,16 +67,92 @@ pub async fn append_log(
     Ok(e)
 }
 
-/// Theorem status from a passing run's axioms.
-pub fn status_of(axioms: &[String]) -> &'static str {
-    const STANDARD: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
-    if axioms.iter().any(|a| a == "sorryAx") {
-        "incomplete"
-    } else if axioms.iter().all(|a| STANDARD.contains(&a.as_str())) {
-        "verified"
-    } else {
-        "conditional"
+/// Rows per insert statement: large exports are written in batches of this many.
+const BATCH: usize = 5000;
+
+/// Insert the declarations of a verification in batches (`unnest`), record each distinct statement
+/// once in `statements`, and return the new ids in the order of `rows`.
+async fn insert_declarations(
+    tx: &mut Transaction<'_, Postgres>,
+    vid: Uuid,
+    rows: &[DeclarationRow],
+    judgements: &[Option<listing::Judgement>],
+) -> anyhow::Result<Vec<Uuid>> {
+    let mut ids = Vec::with_capacity(rows.len());
+    for (chunk, js) in rows.chunks(BATCH).zip(judgements.chunks(BATCH)) {
+        let col =
+            |f: &dyn Fn(&DeclarationRow) -> String| chunk.iter().map(f).collect::<Vec<String>>();
+        let names = col(&|d| d.name.clone());
+        let kinds = col(&|d| d.kind.clone());
+        let modules: Vec<Option<String>> = chunk.iter().map(|d| d.module.clone()).collect();
+        let lines: Vec<Option<i32>> = chunk.iter().map(|d| d.line).collect();
+        let type_texts = col(&|d| d.type_text.clone());
+        let type_shas = col(&|d| d.type_sha256.clone());
+        let value_shas: Vec<Option<String>> =
+            chunk.iter().map(|d| d.value_sha256.clone()).collect();
+        let axioms: Vec<serde_json::Value> =
+            chunk.iter().map(|d| serde_json::json!(d.axioms)).collect();
+        let docs: Vec<Option<String>> = chunk.iter().map(|d| d.docstring.clone()).collect();
+        let uses: Vec<serde_json::Value> =
+            chunk.iter().map(|d| serde_json::json!(d.uses)).collect();
+        let stmts = col(&|d| d.statement_sha256.clone());
+        let kernels: Vec<serde_json::Value> = js
+            .iter()
+            .map(|j| {
+                j.as_ref()
+                    .map(|j| serde_json::json!(j.kernels))
+                    .unwrap_or_else(|| serde_json::json!({}))
+            })
+            .collect();
+        // Names are unique in one export, so the returned rows are matched by name.
+        let got: Vec<(String, Uuid)> = sqlx::query_as(
+            "insert into declarations (verification_id, name, kind, module, line, type_text, type_sha256, value_sha256, axioms,
+                                       docstring, uses, statement_sha256, kernels)
+             select $1, u.name, u.kind, u.module, u.line, u.type_text, u.type_sha256, u.value_sha256,
+                    array(select jsonb_array_elements_text(u.axioms)), u.doc,
+                    array(select jsonb_array_elements_text(u.uses)), u.stmt, u.kernels
+             from unnest($2::text[], $3::text[], $4::text[], $5::int[], $6::text[], $7::text[], $8::text[], $9::jsonb[],
+                         $10::text[], $11::jsonb[], $12::text[], $13::jsonb[])
+                  as u(name, kind, module, line, type_text, type_sha256, value_sha256, axioms, doc, uses, stmt, kernels)
+             returning name, id",
+        )
+        .bind(vid)
+        .bind(&names)
+        .bind(&kinds)
+        .bind(&modules)
+        .bind(&lines)
+        .bind(&type_texts)
+        .bind(&type_shas)
+        .bind(&value_shas)
+        .bind(&axioms)
+        .bind(&docs)
+        .bind(&uses)
+        .bind(&stmts)
+        .bind(&kernels)
+        .fetch_all(&mut **tx)
+        .await?;
+        let by_name: std::collections::HashMap<String, Uuid> = got.into_iter().collect();
+        for n in &names {
+            let id = by_name
+                .get(n)
+                .ok_or_else(|| anyhow::anyhow!("declaration {n} was not written"))?;
+            ids.push(*id);
+        }
+        // One row per distinct statement, wherever it occurs.
+        sqlx::query(
+            "insert into statements (statement_sha256, type_sha256, type_text)
+             select distinct on (u.stmt) u.stmt, u.type_sha256, u.type_text
+             from unnest($1::text[], $2::text[], $3::text[]) as u(stmt, type_sha256, type_text)
+             where u.stmt <> ''
+             on conflict (statement_sha256) do nothing",
+        )
+        .bind(&stmts)
+        .bind(&type_shas)
+        .bind(&type_texts)
+        .execute(&mut **tx)
+        .await?;
     }
+    Ok(ids)
 }
 
 /// Record a sealed run. `project_id` is the project the candidate belongs to (for a pair, the
@@ -169,32 +246,25 @@ pub async fn record(
     .bind(&visibility)
     .fetch_one(&mut **tx)
     .await?;
-    let mut decl_ids: Vec<(String, Uuid, String, Vec<String>, String)> = Vec::new();
-    for d in declarations {
-        let id: Uuid = sqlx::query_scalar(
-            "insert into declarations (verification_id, name, kind, module, line, type_text, type_sha256, value_sha256, axioms,
-                                       docstring, uses, statement_sha256)
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) returning id",
-        )
-        .bind(vid)
-        .bind(&d.name)
-        .bind(&d.kind)
-        .bind(&d.module)
-        .bind(d.line)
-        .bind(&d.type_text)
-        .bind(&d.type_sha256)
-        .bind(&d.value_sha256)
-        .bind(&d.axioms)
-        .bind(&d.docstring)
-        .bind(&d.uses)
-        .bind(&d.statement_sha256)
-        .fetch_one(&mut **tx)
-        .await?;
+    // Each declaration is judged on its own (crate::listing); a run that did not pass judges none.
+    let counted = if a.claim.result == RunResult::Pass {
+        listing::counted_kernels(a)
+    } else {
+        Vec::new()
+    };
+    let judgements: Vec<Option<listing::Judgement>> = declarations
+        .iter()
+        .map(|d| (a.claim.result == RunResult::Pass).then(|| listing::judge(&d.axioms, &counted)))
+        .collect();
+    let ids = insert_declarations(tx, vid, declarations, &judgements).await?;
+    let mut decl_ids: Vec<(String, Uuid, String, &'static str, String)> = Vec::new();
+    for ((d, id), j) in declarations.iter().zip(ids).zip(&judgements) {
+        let status = j.as_ref().map(|j| j.status).unwrap_or("pending");
         decl_ids.push((
             d.name.clone(),
             id,
             d.kind.clone(),
-            d.axioms.clone(),
+            status,
             d.statement_sha256.clone(),
         ));
     }
@@ -208,7 +278,7 @@ pub async fn record(
             .await?;
         match &a.subject {
             Subject::Pair(p) => {
-                if let Some((_, did, _, axioms, stmt)) = decl_ids.first() {
+                if let Some((_, did, _, status, stmt)) = decl_ids.first() {
                     upsert_theorem(
                         tx,
                         pid,
@@ -216,7 +286,7 @@ pub async fn record(
                         &p.target,
                         "pair",
                         a.claim.polarity.as_deref(),
-                        status_of(axioms),
+                        status,
                         *did,
                         vid,
                         stmt,
@@ -226,7 +296,7 @@ pub async fn record(
                 }
             }
             Subject::Project(_) => {
-                for (name, did, kind, axioms, stmt) in &decl_ids {
+                for (name, did, kind, status, stmt) in &decl_ids {
                     if kind == "theorem" {
                         upsert_theorem(
                             tx,
@@ -235,7 +305,7 @@ pub async fn record(
                             name,
                             "declaration",
                             None,
-                            status_of(axioms),
+                            status,
                             *did,
                             vid,
                             stmt,
@@ -401,6 +471,64 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn large_exports_are_written_in_batches_and_statements_once() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let vid: Uuid = sqlx::query_scalar("insert into verifications (verifier_version, started_at, finished_at, result, attestation, attestation_sha256)
+             values ('test', now(), now(), 'fail', '{}', 'x') returning id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let rows: Vec<DeclarationRow> = (0..BATCH + 7)
+            .map(|i| DeclarationRow {
+                name: format!("X.d{i}"),
+                kind: "theorem".into(),
+                module: Some("X".into()),
+                line: Some(i as i32),
+                type_text: "True".into(),
+                type_sha256: "ab".repeat(32),
+                // two distinct statements across all the rows
+                statement_sha256: if i % 2 == 0 {
+                    "cd".repeat(32)
+                } else {
+                    "ef".repeat(32)
+                },
+                value_sha256: None,
+                axioms: vec!["propext".into()],
+                docstring: None,
+                uses: vec!["True".into()],
+            })
+            .collect();
+        let judgements = vec![None; rows.len()];
+        let mut tx = pool.begin().await.unwrap();
+        let ids = insert_declarations(&mut tx, vid, &rows, &judgements)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(ids.len(), rows.len());
+        let (name, axioms): (String, Vec<String>) =
+            sqlx::query_as("select name, axioms from declarations where id = $1")
+                .bind(ids[BATCH + 3])
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            (name.as_str(), axioms),
+            (
+                format!("X.d{}", BATCH + 3).as_str(),
+                vec!["propext".to_string()]
+            )
+        );
+        let n: i64 = sqlx::query_scalar("select count(*) from statements")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 2);
+    }
+
+    #[tokio::test]
     async fn a_recorded_run_is_in_the_log_and_an_edit_is_found() {
         let Some(pool) = crate::db::testdb::pool().await else {
             eprintln!("DATABASE_URL not set; skipped");
@@ -444,6 +572,11 @@ mod tests {
         assert_eq!(r.log_entry.seq, 1);
         let c = check_log(&pool).await.unwrap();
         assert_eq!(c.entries, 1);
+        let n: i64 = sqlx::query_scalar("select count(*) from statements")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 1, "the statement is recorded once");
         let found = crate::db::lookup::proved(
             &pool,
             crate::db::lookup::By::Statement,
