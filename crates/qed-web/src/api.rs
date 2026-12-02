@@ -1164,16 +1164,10 @@ pub async fn create_submission(
             )
             .await?
         }
-        Some("pair") => {
-            submit::pair(
-                &st.db,
-                b.challenge.as_deref().unwrap_or(""),
-                b.solution.as_deref().unwrap_or(""),
-                via,
-                &hash,
-            )
-            .await?
-        }
+        Some("pair") => submit::pair(
+            b.challenge.as_deref().unwrap_or(""),
+            b.solution.as_deref().unwrap_or(""),
+        ),
         other => {
             return Err(ApiError::bad_request(
                 format!(

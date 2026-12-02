@@ -37,7 +37,7 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `get_log_head` | Get the log head | true | Position, hash, signature, whether it checks out, Rekor entry |
 | `list_sources` | List sources | true | Sources with verified theorems and candidates by state |
 | `submit_repository` | Submit a repository | false | Queue a public repository at a full commit hash |
-| `submit_pair` | Submit a challenge and a solution | false | Queue a pair |
+| `submit_pair` | Submit a challenge and a solution | false | Refused with `not_supported` until the worker can derive a pair's target from two files |
 | `get_submission` | Get a submission | true | State, queue position, runs, listed and unlisted theorems, and `poll_after_seconds` while it runs |
 | `check_lean` | Check a Lean file | true | PISA's check of one file. QED does not list or log the answer |
 

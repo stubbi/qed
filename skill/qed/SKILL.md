@@ -43,9 +43,9 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
 ## After proving: submit and follow
 
 1. Push the proof to a public repository and call `submit_repository` with its https URL and the
-   full 40-digit commit hash. For a statement with `sorry` and its proof as two files, call
-   `submit_pair` with `challenge` and `solution`. Submitting the same thing twice joins the
-   existing run.
+   full 40-digit commit hash. A challenge and a solution pasted as text (`submit_pair`) are not
+   run yet; push both files to a repository and submit that. Submitting the same thing twice
+   joins the existing run.
 2. Keep the `submission_id`. Call `get_submission` with it until `finished` is true, waiting
    `poll_after_seconds` (30 s) between calls. `listed` holds the theorems QED verified;
    `not_listed` holds the rest with their status.

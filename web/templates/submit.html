@@ -32,23 +32,10 @@
   <p><button class="primary" type="submit">Submit repository</button></p>
 </form>
 
-<form class="stack" action="/submit" method="post" aria-labelledby="h-pair">
-  <input type="hidden" name="kind" value="pair">
+<section class="stack" aria-labelledby="h-pair">
   <h2 id="h-pair">A challenge and a solution</h2>
-  <div class="field">
-    <label for="challenge">Challenge</label>
-    <textarea id="challenge" name="challenge" required spellcheck="false" placeholder="import Mathlib&#10;&#10;theorem main : ∀ n : ℕ, n + 0 = n := sorry" aria-describedby="challenge-hint{% if kind == "pair" %}{% if self.error_for("challenge").is_some() %} challenge-err{% endif %}{% endif %}"{% if kind == "pair" %}{% if self.error_for("challenge").is_some() %} aria-invalid="true"{% endif %}{% endif %}>{% if kind == "pair" %}{{ self.value(form.challenge) }}{% endif %}</textarea>
-    {%- if kind == "pair" %}{% if let Some(e) = self.error_for("challenge") %}<p class="error-text" id="challenge-err">{{ e.message }}</p>{% endif %}{% endif %}
-    <p class="hint" id="challenge-hint">The statements to prove, with <code>sorry</code> as their proofs. At most {{ max_kb }} kB.</p>
-  </div>
-  <div class="field">
-    <label for="solution">Solution</label>
-    <textarea id="solution" name="solution" required spellcheck="false" placeholder="import Mathlib&#10;&#10;theorem main : ∀ n : ℕ, n + 0 = n := fun n => rfl" aria-describedby="solution-hint{% if kind == "pair" %}{% if self.error_for("solution").is_some() %} solution-err{% endif %}{% endif %}"{% if kind == "pair" %}{% if self.error_for("solution").is_some() %} aria-invalid="true"{% endif %}{% endif %}>{% if kind == "pair" %}{{ self.value(form.solution) }}{% endif %}</textarea>
-    {%- if kind == "pair" %}{% if let Some(e) = self.error_for("solution") %}<p class="error-text" id="solution-err">{{ e.message }}</p>{% endif %}{% endif %}
-    <p class="hint" id="solution-hint">The same statements, proved. Comparator checks that each one is unchanged.</p>
-  </div>
-  <p><button class="primary" type="submit">Submit pair</button></p>
-</form>
+  <p>QED does not run a challenge and a solution pasted as text yet. Push both files to a public repository and submit the repository with its commit above.</p>
+</section>
 </div>
 
 <section class="section grid2" aria-label="What verification checks">
@@ -68,7 +55,7 @@
       <li>Whether a result is new, important or correctly attributed.</li>
       <li>Anything the build prints. Building runs your project's code, so QED trusts only the export and the kernels' exit codes.</li>
     </ul>
-    <p class="small dim">Agents can submit through the <a href="/api#submissions">REST API</a> or the MCP tools <code>submit_repository</code> and <code>submit_pair</code>. Each address may send 20 submissions an hour.</p>
+    <p class="small dim">Agents can submit through the <a href="/api#submissions">REST API</a> or the MCP tool <code>submit_repository</code>. Each address may send 20 submissions an hour.</p>
   </div>
 </section>
 </div>

@@ -253,7 +253,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(writes("Submit a repository")),
         Tool::new(
             "submit_pair",
-            "Queue a challenge (statements with sorry) and a solution (the same statements, proved) for verification. Comparator checks that each statement is unchanged; six kernels check the proofs. Returns a submission id; follow it with get_submission.",
+            "Not run yet: QED refuses a challenge and a solution pasted as text with code not_supported. Push both files to a public repository and call submit_repository instead.",
             schema(json!({"type": "object", "properties": {
                 "challenge": {"type": "string", "description": "Lean source of the challenge, at most 256 kB"},
                 "solution": {"type": "string", "description": "Lean source of the solution, at most 256 kB"}

@@ -153,6 +153,46 @@ fn check_file(field: &'static str, name: &str, text: &str) -> Result<(), Invalid
     Ok(())
 }
 
+/// The project a submitted repository's theorems are listed under: `{owner}-{repo}` from its URL,
+/// so that a repository cannot take the name of another project. A name that another repository
+/// holds already gets the start of the URL's SHA-256 added.
+async fn submission_project(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo: &str,
+) -> Result<Uuid, sqlx::Error> {
+    let tail: Vec<&str> = repo.trim_end_matches('/').rsplit('/').take(2).collect();
+    let raw = format!(
+        "{}-{}",
+        tail.get(1).copied().unwrap_or("repo"),
+        tail.first().copied().unwrap_or("repo")
+    );
+    let mut slug: String = raw
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let holder: Option<(Uuid, Option<String>)> =
+        sqlx::query_as("select id, repo_url from projects where slug = $1")
+            .bind(&slug)
+            .fetch_optional(&mut **tx)
+            .await?;
+    match holder {
+        Some((id, Some(url))) if url == repo => return Ok(id),
+        Some(_) => slug = format!("{slug}-{}", &sha256_hex(repo.as_bytes())[..8]),
+        None => {}
+    }
+    let name = tail.first().copied().unwrap_or("repo");
+    sqlx::query_scalar(
+        "insert into projects (slug, source_id, name, repo_url) values ($1, 'submissions', $2, $3)
+         on conflict (slug) do update set slug = excluded.slug returning id",
+    )
+    .bind(&slug)
+    .bind(name)
+    .bind(repo)
+    .fetch_one(&mut **tx)
+    .await
+}
+
 async fn insert(
     pool: &PgPool,
     kind: &str,
@@ -162,6 +202,13 @@ async fn insert(
     ip_hash: &str,
 ) -> Result<Created, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    sqlx::query(
+        "insert into sources (id, name, kind, description)
+         values ('submissions', 'Submissions', 'submissions', 'Repositories submitted to QED through the site, the API or MCP.')
+         on conflict (id) do nothing",
+    )
+    .execute(&mut *tx)
+    .await?;
     let found: Option<(Uuid, String)> = sqlx::query_as(
         "select id, state from candidates where source_id = 'submissions' and external_id = $1",
     )
@@ -171,19 +218,31 @@ async fn insert(
     let (candidate_id, state, existing) = match found {
         Some((id, state)) => (id, state, true),
         None => {
+            let project = match payload.get("repo").and_then(|r| r.as_str()) {
+                Some(repo) => Some(submission_project(&mut tx, repo).await?),
+                None => None,
+            };
+            // The worker's formats (crates/qed-worker/src/ingest and sweep.rs): the candidate holds
+            // a qed-verify spec, and the job names the candidate.
             let id: Uuid = sqlx::query_scalar(
-                "insert into candidates (source_id, external_id, kind, payload, state) values ('submissions', $1, $2, $3, 'new') returning id",
+                "insert into candidates (source_id, external_id, kind, project_id, payload, state, cost_class)
+                 values ('submissions', $1, $2, $3, $4, 'queued', 'L') returning id",
             )
             .bind(external_id)
             .bind(kind)
+            .bind(project)
             .bind(&payload)
             .fetch_one(&mut *tx)
             .await?;
-            sqlx::query("insert into jobs (kind, payload, priority) values ('verify', $1, 100)")
-                .bind(serde_json::json!({"candidate_id": id, "via": via.as_str()}))
-                .execute(&mut *tx)
-                .await?;
-            (id, "new".to_string(), false)
+            sqlx::query(
+                "insert into jobs (kind, payload, priority, idempotency_key, cost_class)
+                 values ('verify', $1, 100, $2, 'L')",
+            )
+            .bind(serde_json::json!({"candidate": id.to_string(), "via": via.as_str()}))
+            .bind(format!("verify:{id}:submission"))
+            .execute(&mut *tx)
+            .await?;
+            (id, "queued".to_string(), false)
         }
     };
     let submission_id: Uuid = sqlx::query_scalar(
@@ -225,20 +284,18 @@ pub async fn repository(
     if !errs.is_empty() {
         return Ok(Err(errs));
     }
-    let payload = serde_json::json!({"repo": r, "commit": c});
-    insert(pool, "build", &format!("{r}@{c}"), payload, via, ip_hash)
+    let external_id = format!("{r}@{c}");
+    let payload = serde_json::json!({
+        "repo": r, "commit": c,
+        "spec": {"kind": "project", "source": "submissions", "external_id": external_id, "repo": r, "commit": c},
+    });
+    insert(pool, "build", &external_id, payload, via, ip_hash)
         .await
         .map(Ok)
 }
 
 /// Submit a challenge and a solution.
-pub async fn pair(
-    pool: &PgPool,
-    challenge: &str,
-    solution: &str,
-    via: Via,
-    ip_hash: &str,
-) -> Result<Result<Created, Vec<Invalid>>, sqlx::Error> {
+pub fn pair(challenge: &str, solution: &str) -> Result<Created, Vec<Invalid>> {
     let mut errs = Vec::new();
     if let Err(e) = check_file("challenge", "challenge", challenge) {
         errs.push(e);
@@ -247,24 +304,17 @@ pub async fn pair(
         errs.push(e);
     }
     if !errs.is_empty() {
-        return Ok(Err(errs));
+        return Err(errs);
     }
-    let ch = sha256_hex(challenge.as_bytes());
-    let sh = sha256_hex(solution.as_bytes());
-    let payload = serde_json::json!({
-        "files": {"Challenge.lean": challenge, "Solution.lean": solution},
-        "challenge_sha256": ch, "solution_sha256": sh
-    });
-    insert(
-        pool,
-        "pair",
-        &format!("pair:{ch}:{sh}"),
-        payload,
-        via,
-        ip_hash,
-    )
-    .await
-    .map(Ok)
+    // The worker checks a pair from its spec, which names the target theorem and the modules
+    // (qed_verify::spec::PairSpec); two pasted files do not say which theorem is the target.
+    Err(vec![Invalid {
+        field: "challenge",
+        code: "not_supported",
+        message: "QED does not run a challenge and a solution pasted as text yet.".into(),
+        next: "Push both files to a public repository and submit the repository with its commit."
+            .into(),
+    }])
 }
 
 #[cfg(test)]

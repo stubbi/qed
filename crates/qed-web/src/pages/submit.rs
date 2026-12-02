@@ -93,14 +93,10 @@ pub async fn post(
     }
     let hash = submit::ip_hash(&st.cfg.ip_salt, &ip);
     let result = if f.kind.as_deref() == Some("pair") {
-        submit::pair(
-            &st.db,
+        Ok(submit::pair(
             f.challenge.as_deref().unwrap_or(""),
             f.solution.as_deref().unwrap_or(""),
-            Via::Web,
-            &hash,
-        )
-        .await
+        ))
     } else {
         submit::repository(
             &st.db,
