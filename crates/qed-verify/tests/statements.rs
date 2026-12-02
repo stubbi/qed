@@ -62,7 +62,8 @@ fn statements_read_as_lean_prints_them() {
     };
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/statements/Stmt.lean");
     let (x, described) = exported(&env, "Stmt", &src);
-    let listed = list(&x, &described).unwrap();
+    let listed = list(&x, &described, &["Stmt".to_string()]).unwrap();
+    assert!(list(&x, &described, &["Other".to_string()]).is_err());
     let expected = [
         ("Stmt.add_comm'", "∀ (a b : Nat), a + b = b + a"),
         ("Stmt.uses_exists", "∃ n, n > 5"),

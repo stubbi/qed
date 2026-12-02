@@ -555,8 +555,13 @@ pub fn is_auxiliary(name: &str, kind: Kind) -> bool {
 /// The declarations a project run lists: the own declarations the export step named (its describe
 /// lines), each found in the export by name, without Lean's auxiliary ones. Kinds, hashes and axioms
 /// come from the export, the statement text from [`crate::pretty`]. A named declaration the export
-/// does not contain is an error: the two files come from one process.
-pub fn list(export: &Export, described: &[Described]) -> Result<Vec<Listed>, String> {
+/// does not contain, or one placed in a module outside `modules` (the run's own), is an error: the
+/// two files come from one process, which describes only those modules.
+pub fn list(
+    export: &Export,
+    described: &[Described],
+    modules: &[String],
+) -> Result<Vec<Listed>, String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for d in described {
@@ -568,6 +573,13 @@ pub fn list(export: &Export, described: &[Described]) -> Result<Vec<Listed>, Str
                 "the declaration list names {name}, which the export does not contain"
             ));
         };
+        // Lean escapes a module part such as `fun` as `«fun»`; QED's module names are unescaped.
+        if !modules.contains(&d.module.replace(['«', '»'], "")) {
+            return Err(format!(
+                "the declaration list puts {name} in module {}, which this run did not build",
+                d.module
+            ));
+        }
         let c = &export.consts[i];
         if is_auxiliary(&name, c.kind) || !seen.insert(name) {
             continue;
@@ -620,6 +632,44 @@ pub fn summary(listed: &[Listed]) -> BTreeMap<String, u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TINY: &str = r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.33.1"}}}
+{"in":1,"str":{"pre":0,"str":"P"}}
+{"in":2,"str":{"pre":0,"str":"p"}}
+{"in":3,"str":{"pre":0,"str":"t"}}
+{"il":1,"succ":0}
+{"ie":0,"sort":0}
+{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}
+{"ie":1,"const":{"name":1,"us":[]}}
+{"axiom":{"name":2,"levelParams":[],"type":1,"isUnsafe":false}}
+{"ie":2,"const":{"name":2,"us":[]}}
+{"thm":{"name":3,"levelParams":[],"type":1,"value":2,"all":[3]}}
+"#;
+
+    /// A project lists only declarations of the modules the run built, whatever the describe
+    /// lines say: a constant of a dependency or of `Init` is never listed as the project's.
+    #[test]
+    fn a_listed_declaration_is_in_a_module_the_run_built() {
+        let e = Export::parse(TINY.as_bytes(), crate::export::Limits::default()).unwrap();
+        let d = vec![Described {
+            parts: vec![serde_json::json!("t")],
+            module: "Proj.Sub".into(),
+            ..Default::default()
+        }];
+        let own = ["Proj".to_string(), "Proj.Sub".to_string()];
+        let l = list(&e, &d, &own).unwrap();
+        assert_eq!(
+            (l[0].hashes.name.as_str(), l[0].module.as_str()),
+            ("t", "Proj.Sub")
+        );
+        let err = list(&e, &d, &own[..1]).unwrap_err();
+        assert!(err.contains("t") && err.contains("Proj.Sub"), "{err}");
+        let escaped = vec![Described {
+            module: "Proj.«fun»".into(),
+            ..d[0].clone()
+        }];
+        assert!(list(&e, &escaped, &["Proj.fun".to_string()]).is_ok());
+    }
 
     #[test]
     fn auxiliary_names() {
