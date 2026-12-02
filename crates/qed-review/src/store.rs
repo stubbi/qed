@@ -159,6 +159,9 @@ pub struct BudgetMonth {
 pub enum BudgetDecision {
     Reserved,
     Refused(BudgetMonth),
+    /// The request is no longer queued or waiting: another worker took it after this claim ran
+    /// out. Nothing was held.
+    Taken,
 }
 
 /// Release a reservation and record what was spent.
@@ -205,13 +208,14 @@ pub trait ReviewStore: Send + Sync {
     ) -> Result<Vec<RequestRow>, ReviewError>;
 
     /// Atomically: if spent + reserved + `estimate` fits in `budget` for `month`, hold `estimate`
-    /// and mark the request running.
+    /// and mark the request running, claimed until `lease_until`.
     async fn reserve_budget(
         &self,
         request_id: Uuid,
         month: NaiveDate,
         estimate: i64,
         budget: i64,
+        lease_until: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<BudgetDecision, ReviewError>;
 
@@ -408,19 +412,16 @@ impl ReviewStore for MemoryReviewStore {
         month: NaiveDate,
         estimate: i64,
         budget: i64,
+        lease_until: DateTime<Utc>,
         _now: DateTime<Utc>,
     ) -> Result<BudgetDecision, ReviewError> {
         let mut inner = self.lock();
-        let index = inner
-            .requests
-            .iter()
-            .position(|r| {
-                r.id == request_id
-                    && matches!(r.state, RequestState::Queued | RequestState::WaitingBudget)
-            })
-            .ok_or_else(|| {
-                ReviewError::Store(format!("review request {request_id} is no longer waiting"))
-            })?;
+        let Some(index) = inner.requests.iter().position(|r| {
+            r.id == request_id
+                && matches!(r.state, RequestState::Queued | RequestState::WaitingBudget)
+        }) else {
+            return Ok(BudgetDecision::Taken);
+        };
         let m = inner.months.entry(month).or_insert(BudgetMonth {
             month,
             budget_micro_usd: budget,
@@ -434,6 +435,7 @@ impl ReviewStore for MemoryReviewStore {
         m.reserved_micro_usd += estimate;
         let r = &mut inner.requests[index];
         r.state = RequestState::Running;
+        r.lease_expires_at = Some(lease_until);
         r.reserved_micro_usd = estimate;
         r.reserved_month = Some(month);
         Ok(BudgetDecision::Reserved)

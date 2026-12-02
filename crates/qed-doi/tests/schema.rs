@@ -25,13 +25,13 @@ fn words(sql: &str) -> Vec<String> {
 }
 
 /// The table named after each occurrence of `keyword` (one or two words), skipping `if`, `not`,
-/// `exists` and `only`. `for update`, a row lock, names no table.
+/// `exists` and `only`. `for update` (a row lock) and `do update` (an upsert) name no table.
 fn targets(words: &[String], keyword: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     for i in 0..words.len() {
         if words[i..].len() > keyword.len()
             && keyword.iter().zip(&words[i..]).all(|(k, w)| k == w)
-            && !(i > 0 && words[i - 1] == "for")
+            && !(i > 0 && matches!(words[i - 1].as_str(), "for" | "do"))
             && let Some(name) = words[i + keyword.len()..]
                 .iter()
                 .find(|w| !matches!(w.as_str(), "if" | "not" | "exists" | "only"))

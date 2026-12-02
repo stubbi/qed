@@ -285,6 +285,7 @@ impl ReviewStore for PgReviewStore {
         month_start: NaiveDate,
         estimate: i64,
         budget: i64,
+        lease_until: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<BudgetDecision, ReviewError> {
         let mut tx = self.pool.begin().await?;
@@ -324,20 +325,20 @@ impl ReviewStore for PgReviewStore {
         }
         let running = sqlx::query(
             "update review_requests \
-             set state = 'running', reserved_micro_usd = $2, reserved_month = $3, updated_at = $4 \
+             set state = 'running', reserved_micro_usd = $2, reserved_month = $3, \
+                 lease_expires_at = $5, updated_at = $4 \
              where id = $1 and state in ('queued', 'waiting_budget')",
         )
         .bind(request_id)
         .bind(estimate)
         .bind(month_start)
         .bind(now)
+        .bind(lease_until)
         .execute(&mut *tx)
         .await?;
         if running.rows_affected() != 1 {
             tx.rollback().await?;
-            return Err(ReviewError::Store(format!(
-                "review request {request_id} is no longer waiting"
-            )));
+            return Ok(BudgetDecision::Taken);
         }
         tx.commit().await?;
         Ok(BudgetDecision::Reserved)

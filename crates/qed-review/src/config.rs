@@ -50,6 +50,12 @@ impl ReviewSettings {
             }
         };
         let timeout = Duration::from_secs(number("QED_REVIEW_TIMEOUT_SECS", 300)?);
+        // A call, its two retries and their waits must end within the lease of a running review.
+        if timeout.is_zero() || timeout > Duration::from_secs(1_500) {
+            return Err(ReviewError::Config(
+                "QED_REVIEW_TIMEOUT_SECS must be between 1 and 1500.".into(),
+            ));
+        }
         let http = |prefix: &str, default_endpoint: &str| -> Result<HttpConfig, ReviewError> {
             let endpoint =
                 var(&format!("{prefix}_ENDPOINT")).unwrap_or_else(|| default_endpoint.into());

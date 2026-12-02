@@ -49,6 +49,9 @@ pub enum ReviewError {
     #[error("No price is configured for {provider} {model}.")]
     PriceUnknown { provider: String, model: String },
 
+    #[error("The request asks for prompt version {version}, which this build no longer runs.")]
+    PromptRetired { version: String },
+
     #[error("No provider {provider} with model {model} is configured.")]
     ProviderMissing { provider: String, model: String },
 
@@ -79,6 +82,7 @@ impl ReviewError {
             ReviewError::RateLimited { .. } => "provider_rate_limited",
             ReviewError::Unavailable { .. } => "provider_unavailable",
             ReviewError::PriceUnknown { .. } => "price_unknown",
+            ReviewError::PromptRetired { .. } => "prompt_retired",
             ReviewError::ProviderMissing { .. } => "provider_missing",
             ReviewError::Store(_) => "store_failed",
             ReviewError::Config(_) => "config_invalid",
@@ -110,6 +114,10 @@ impl ReviewError {
             ReviewError::PriceUnknown { .. } => {
                 "Set the provider's price in QED_ANTHROPIC_PRICE or QED_OPENAI_PRICE; without it the budget cannot be kept.".into()
             }
+            ReviewError::PromptRetired { .. } => format!(
+                "Request the review again; new requests use {}.",
+                crate::prompt::PROMPT_VERSION
+            ),
             ReviewError::ProviderMissing { .. } => {
                 "Configure the provider again, or leave the request failed; a new request uses the configured models.".into()
             }

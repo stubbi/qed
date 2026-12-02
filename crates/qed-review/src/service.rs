@@ -37,7 +37,8 @@ pub struct ServiceConfig {
     pub max_output_tokens: u32,
     pub batch_size: u32,
     pub max_attempts: i32,
-    /// How long a batch holds a request; longer than a provider call can take.
+    /// How long one review may hold its request. It must be longer than a provider call can take
+    /// (`HttpConfig::timeout` and its retries); a batch claims `lease × batch_size`.
     pub lease: Duration,
     pub backoff_base: Duration,
     pub backoff_max: Duration,
@@ -131,11 +132,21 @@ impl ReviewService {
         };
         let claimed = self
             .store
-            .claim_due(now, self.config.batch_size, after(now, self.config.lease))
+            .claim_due(
+                now,
+                self.config.batch_size,
+                after(
+                    now,
+                    self.config.lease.saturating_mul(self.config.batch_size),
+                ),
+            )
             .await?;
         report.claimed = claimed.len();
+        // Review times are `now` plus the time this batch has taken, so that they stay in order.
+        let batch = Instant::now();
         for request in &claimed {
-            self.run_one(request, source, now, &mut report).await?;
+            self.run_one(request, source, now, batch, &mut report)
+                .await?;
         }
         Ok(report)
     }
@@ -145,6 +156,7 @@ impl ReviewService {
         request: &RequestRow,
         source: &dyn InputSource,
         now: DateTime<Utc>,
+        batch: Instant,
         report: &mut RunReport,
     ) -> Result<(), ReviewError> {
         let Some(provider) = self
@@ -160,6 +172,14 @@ impl ReviewService {
                 .record_failure(request, e, None, None, now, report)
                 .await;
         };
+        if request.prompt_version != PROMPT_VERSION {
+            let e = ReviewError::PromptRetired {
+                version: request.prompt_version.clone(),
+            };
+            return self
+                .record_failure(request, e, None, None, now, report)
+                .await;
+        }
         let inputs = match source.inputs(&request.subject).await {
             Ok(Some(inputs)) => inputs,
             Ok(None) => {
@@ -189,6 +209,8 @@ impl ReviewService {
                     .await;
             }
         };
+        let schema =
+            schema().map_err(|e| ReviewError::Config(format!("the prompt's schema: {e}")))?;
         let user = inputs.render();
         let estimate = price.cost(
             input_tokens_upper_bound(&[PROMPT, &user]),
@@ -196,12 +218,24 @@ impl ReviewService {
         );
         let month = month_of(now);
         let budget = self.config.monthly_budget_micro_usd;
+        let lease_until = after(now, batch.elapsed().saturating_add(self.config.lease));
         match self
             .store
-            .reserve_budget(request.id, month, to_i64(estimate), to_i64(budget), now)
+            .reserve_budget(
+                request.id,
+                month,
+                to_i64(estimate),
+                to_i64(budget),
+                lease_until,
+                now,
+            )
             .await?
         {
             BudgetDecision::Reserved => {}
+            BudgetDecision::Taken => {
+                info!(request = %request.id, "review request taken by another worker");
+                return Ok(());
+            }
             BudgetDecision::Refused(m) => {
                 let until = next_month_start(now);
                 let reason = format!(
@@ -222,9 +256,7 @@ impl ReviewService {
             }
         }
 
-        let schema =
-            schema().map_err(|e| ReviewError::Config(format!("the prompt's schema: {e}")))?;
-        let started = Instant::now();
+        let started_at = after(now, batch.elapsed());
         let result = provider
             .complete(&ProviderRequest {
                 system: PROMPT,
@@ -233,7 +265,7 @@ impl ReviewService {
                 max_output_tokens: self.config.max_output_tokens,
             })
             .await;
-        let completed_at = after(now, started.elapsed());
+        let completed_at = after(now, batch.elapsed());
         let answer = match result {
             Ok(answer) => answer,
             Err(e) => {
@@ -302,7 +334,7 @@ impl ReviewService {
             output_tokens: to_i64(answer.output_tokens),
             cost_micro_usd: to_i64(cost),
             response_id: answer.response_id.clone(),
-            started_at: now,
+            started_at,
             completed_at,
         };
         let settle = Settle {
