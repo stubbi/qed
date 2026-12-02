@@ -25,7 +25,6 @@ pub mod state;
 pub mod submit;
 pub mod util;
 
-use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::Router;
@@ -239,13 +238,8 @@ async fn mcp_dispatch(State(st): State<Shared>, req: Request) -> Response {
         return api::ApiError::limited(&d, "MCP requests a minute").into_response();
     }
     let svc = mcp::service(st.clone());
-    match svc.oneshot(req).await {
-        Ok(r) => r.map(Body::new).into_response(),
-        Err(e) => {
-            let e: Infallible = e;
-            match e {}
-        }
-    }
+    let Ok(r) = svc.oneshot(req).await;
+    r.map(Body::new).into_response()
 }
 
 async fn healthz(State(st): State<Shared>) -> Response {
