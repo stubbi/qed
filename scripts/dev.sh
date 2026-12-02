@@ -7,5 +7,5 @@ export DATABASE_URL=${DATABASE_URL:-postgres://qed@127.0.0.1:5434/qed_web}
 export QED_ORIGIN=${QED_ORIGIN:-http://127.0.0.1:8791}
 export QED_BIND=${QED_BIND:-127.0.0.1:8791}
 cargo build -p qed-web
-if [ "${1:-}" = "seed" ]; then ./target/debug/qed-seed --reset ${QED_L2S:+--l2s "$QED_L2S"}; fi
+if [ "${1:-}" = "seed" ]; then ./target/debug/qed-seed --reset ${QED_PAIRS:+--pairs "$QED_PAIRS"}; fi
 exec ./target/debug/qed-web

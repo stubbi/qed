@@ -1,0 +1,188 @@
+//! Summaries of the registry: listed theorems per project, field, namespace and module, and
+//! candidates per source. They live in materialized views (`migrations/0103_web_scale.sql`) so that
+//! lists and counts stay fast at millions of theorems; `refresh` recomputes them.
+
+use chrono::{DateTime, Utc};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// The summary views, in the order `refresh` recomputes them. `web_registry_stats` is last because
+/// its `refreshed_at` says when the others were computed.
+pub const VIEWS: [&str; 6] = [
+    "web_project_stats",
+    "web_field_stats",
+    "web_namespace_stats",
+    "web_module_stats",
+    "web_candidate_stats",
+    "web_registry_stats",
+];
+
+/// Advisory lock key, so that one replica refreshes at a time.
+const LOCK: i64 = 0x5145_445f_7374_6174;
+
+/// Recompute every summary unless another process is doing it now. Returns whether this call did.
+///
+/// This writes only the summary views, which are derived from the registry and hold no verdict.
+/// Each refresh is concurrent, so readers see the previous numbers until the new ones are ready.
+pub async fn refresh(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    let got: bool = sqlx::query_scalar("select pg_try_advisory_lock($1)")
+        .bind(LOCK)
+        .fetch_one(&mut *conn)
+        .await?;
+    if !got {
+        return Ok(false);
+    }
+    let mut result = Ok(true);
+    for view in VIEWS {
+        let sql = format!("refresh materialized view concurrently {view}");
+        if let Err(e) = sqlx::query(&sql).execute(&mut *conn).await {
+            result = Err(e);
+            break;
+        }
+    }
+    sqlx::query("select pg_advisory_unlock($1)")
+        .bind(LOCK)
+        .execute(&mut *conn)
+        .await?;
+    result
+}
+
+/// When the summaries were last computed.
+pub async fn refreshed_at(pool: &PgPool) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+    sqlx::query_scalar("select refreshed_at from web_registry_stats")
+        .fetch_optional(pool)
+        .await
+}
+
+/// Listed theorems in a field, counting each theorem once; a top-level field includes its areas.
+pub async fn field(pool: &PgPool, id: &str) -> Result<i64, sqlx::Error> {
+    let n: Option<i64> =
+        sqlx::query_scalar("select theorems from web_field_stats where field = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(n.unwrap_or(0))
+}
+
+/// Every field and top-level field with its listed theorems.
+pub async fn fields(pool: &PgPool) -> Result<Vec<(String, i64)>, sqlx::Error> {
+    sqlx::query_as("select field, theorems from web_field_stats order by field")
+        .fetch_all(pool)
+        .await
+}
+
+/// The count of one field in the result of `fields`; a top-level field already includes its areas.
+pub fn count_in(fields: &[(String, i64)], id: &str) -> i64 {
+    fields
+        .iter()
+        .find(|(f, _)| f == id)
+        .map(|(_, n)| *n)
+        .unwrap_or(0)
+}
+
+/// A namespace with its listed theorems.
+#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
+pub struct Namespace {
+    pub namespace: String,
+    pub theorems: i64,
+}
+
+/// The namespaces one level below `parent` (or the top level), largest first, and how many
+/// there are in all.
+pub async fn namespaces(
+    pool: &PgPool,
+    project_id: Uuid,
+    parent: Option<&str>,
+    limit: i64,
+) -> Result<(Vec<Namespace>, i64), sqlx::Error> {
+    let depth = parent.map(|p| p.split('.').count() as i32 + 1).unwrap_or(1);
+    if depth > 4 {
+        return Ok((vec![], 0));
+    }
+    let filter = "project_id = $1 and depth = $2
+          and ($3::text is null or (namespace collate \"C\" > $3 || '.' and namespace collate \"C\" < $3 || '/'))";
+    let rows = sqlx::query_as(&format!(
+        "select namespace, theorems from web_namespace_stats where {filter}
+         order by theorems desc, namespace limit $4"
+    ))
+    .bind(project_id)
+    .bind(depth)
+    .bind(parent)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    let total: i64 = sqlx::query_scalar(&format!(
+        "select count(*) from web_namespace_stats where {filter}"
+    ))
+    .bind(project_id)
+    .bind(depth)
+    .bind(parent)
+    .fetch_one(pool)
+    .await?;
+    Ok((rows, total))
+}
+
+/// Listed theorems in one namespace of a project, at any depth up to 4.
+pub async fn namespace_count(
+    pool: &PgPool,
+    project_id: Uuid,
+    namespace: &str,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select theorems from web_namespace_stats where project_id = $1 and namespace = $2",
+    )
+    .bind(project_id)
+    .bind(namespace)
+    .fetch_optional(pool)
+    .await
+}
+
+/// One level of a module tree: the next segment after a prefix, with the theorems below it,
+/// whether that exact module exists and whether it has modules below it.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow, serde::Serialize)]
+pub struct ModuleGroup {
+    pub module: String,
+    pub theorems: i64,
+    pub is_module: bool,
+    pub children: bool,
+}
+
+/// A project's modules one segment below `prefix` (or the top level), in byte order.
+pub async fn module_groups(
+    pool: &PgPool,
+    project_id: Uuid,
+    prefix: Option<&str>,
+) -> Result<Vec<ModuleGroup>, sqlx::Error> {
+    sqlx::query_as(
+        "select g.module, sum(g.theorems)::bigint as theorems,
+                bool_or(g.leaf) as is_module, bool_or(not g.leaf) as children
+         from (
+           select case when $2::text is null then split_part(module, '.', 1)
+                       else $2 || '.' || split_part(substr(module, length($2) + 2), '.', 1) end as module,
+                  theorems,
+                  position('.' in case when $2::text is null then module
+                                       else substr(module, length($2) + 2) end) = 0 as leaf
+           from web_module_stats
+           where project_id = $1
+             and ($2::text is null or (module collate \"C\" > $2 || '.' and module collate \"C\" < $2 || '/'))
+         ) g
+         group by g.module
+         order by g.module collate \"C\"",
+    )
+    .bind(project_id)
+    .bind(prefix)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether `module` is a module of the project with listed theorems.
+pub async fn is_module(pool: &PgPool, project_id: Uuid, module: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists (select 1 from web_module_stats where project_id = $1 and module = $2)",
+    )
+    .bind(project_id)
+    .bind(module)
+    .fetch_one(pool)
+    .await
+}

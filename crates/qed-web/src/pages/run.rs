@@ -223,7 +223,7 @@ fn trigger(v: &Verification) -> String {
     match (v.source_id.as_deref(), v.candidate_kind.as_deref()) {
         (Some("submissions"), _) => "Direct submission".into(),
         (Some(src), Some("pair")) => format!(
-            "Pair from the {} catalogue",
+            "Pair from {}",
             v.source_name.clone().unwrap_or_else(|| src.into())
         ),
         (Some(_), _) if v.build_id.is_some() => format!(

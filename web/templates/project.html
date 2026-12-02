@@ -3,10 +3,10 @@
 <div class="stack-l">
 <header class="stack">
   <p class="eyebrow">Project from <a href="{{ source_href }}">{{ source }}</a></p>
-  <h1>{{ name }}{% if let Some(n) = ns %} <span class="dim">· {{ n }}</span>{% endif %}</h1>
+  <h1>{{ name }}{% if let Some(l) = scope_label %} <span class="dim">· {{ l }}</span>{% endif %}</h1>
   {%- if let Some(d) = description %}<p class="prose">{{ d }}</p>{% endif %}
   <dl class="kv small">
-    <dt>Verified theorems</dt><dd>{{ count }}{% if conditional > 0 %}, of which {{ conditional }} conditional{% endif %}</dd>
+    <dt>Verified theorems</dt><dd>{{ count }}{% if conditional > 0 %}, of which {{ conditional }} conditional{% endif %}{% if !counted_at.is_empty() %} <span class="dim">(counted {{ counted_at }})</span>{% endif %}</dd>
     <dt>First and last run</dt><dd>{{ first }} to {{ last }}</dd>
     <dt>Licence</dt><dd>{{ licence }}</dd>
     {%- if let Some(r) = repo_url %}<dt>Repository</dt><dd><a href="{{ r }}">{{ r }}</a></dd>{% endif %}
@@ -15,17 +15,49 @@
   </dl>
 </header>
 
+<section class="section" aria-labelledby="h-find">
+  <header><h2 id="h-find">Find in {{ name }}</h2><a class="aside" href="/search?project={{ slug }}">Search this project</a></header>
+  <form class="filters" method="get" action="/p/{{ slug }}">
+    {%- if !ns.is_empty() %}<input type="hidden" name="ns" value="{{ ns }}">{% endif %}
+    {%- if !module.is_empty() %}<input type="hidden" name="module" value="{{ module }}">{% endif %}
+    <label>Go to name <input type="text" name="from" value="{{ from }}" placeholder="{% if ns.is_empty() %}Nat.Prime{% else %}{{ ns }}.{% endif %}" autocomplete="off" spellcheck="false"></label>
+    <label>Status <select name="status">
+      <option value=""{% if status.is_empty() %} selected{% endif %}>Verified and conditional</option>
+      <option value="verified"{% if status == "verified" %} selected{% endif %}>Verified</option>
+      <option value="conditional"{% if status == "conditional" %} selected{% endif %}>Conditional</option>
+    </select></label>
+    <button type="submit">Show</button>
+  </form>
+  {%- if scope.len() > 1 %}
+  <nav class="scope small" aria-label="Where this list is"><ol>{% for s in scope %}<li>{% if loop.last %}<span aria-current="page"><code>{{ s.0 }}</code></span>{% else %}<a href="{{ s.1 }}">{% if loop.first %}{{ s.0 }}{% else %}<code>{{ s.0 }}</code>{% endif %}</a>{% endif %}</li>{% endfor %}</ol></nav>
+  {%- endif %}
+</section>
+
+{%- if !namespaces.is_empty() || !modules.is_empty() %}
+<div class="browse">
 {%- if !namespaces.is_empty() %}
 <section class="section" aria-labelledby="h-ns">
-  <header><h2 id="h-ns">Namespaces</h2>{% if ns.is_some() %}<a class="aside" href="/p/{{ slug }}">All namespaces</a>{% endif %}</header>
-  <p class="row small">{% for n in namespaces %}<a href="{{ n.1 }}"{% if let Some(c) = ns %}{% if c == &n.0 %} aria-current="page"{% endif %}{% endif %}><code>{{ n.0 }}</code></a> <span class="muted">{{ n.2 }}</span>{% endfor %}</p>
+  <header><h2 id="h-ns">{% if ns.is_empty() %}Namespaces{% else %}Namespaces in {{ ns }}{% endif %}</h2><span class="aside">largest first</span></header>
+  <ul class="groups small">{% for n in namespaces %}<li><a href="{{ n.href }}"><code>{{ n.label }}</code></a> <span class="muted">{{ n.count }}</span></li>{% endfor %}</ul>
+  {%- if !namespaces_more.is_empty() %}<p class="small dim">{{ namespaces_more }}</p>{% endif %}
 </section>
+{%- endif %}
+{%- if !modules.is_empty() %}
+<section class="section" aria-labelledby="h-mod">
+  <header><h2 id="h-mod">{% if module.is_empty() %}Modules{% else %}Modules in {{ module }}{% endif %}</h2><span class="aside">by name</span></header>
+  <ul class="groups small">{% for m in modules %}<li><a href="{{ m.href }}"><code>{{ m.label }}</code></a> <span class="muted">{{ m.count }}</span></li>{% endfor %}</ul>
+  {%- if !modules_more.is_empty() %}<p class="small dim">{{ modules_more }}</p>{% endif %}
+</section>
+{%- endif %}
+</div>
 {%- endif %}
 
 <section class="section" aria-labelledby="h-list">
-  <header><h2 id="h-list">Theorems{% if let Some(n) = ns %} in {{ n }}{% endif %}</h2><span class="aside">by name</span></header>
-  {%- if rows.is_empty() %}
-  <p class="empty"><span class="sq" aria-hidden="true"></span>No verified theorem here yet.</p>
+  <header><h2 id="h-list">Theorems{% if let Some(l) = scope_label %} in {{ l }}{% endif %}</h2><span class="aside">by name</span></header>
+  {%- if let Some(n) = list_note %}
+  <p class="empty"><span class="sq" aria-hidden="true"></span>{{ n }}</p>
+  {%- else if rows.is_empty() %}
+  <p class="empty"><span class="sq" aria-hidden="true"></span>{% if from.is_empty() %}No verified theorem here yet.{% else %}No verified theorem here at or after {{ from }}.{% endif %}</p>
   {%- else %}
   {% include "parts/legend.html" %}
   <ul class="tlist">
@@ -33,8 +65,8 @@
   {% include "parts/row.html" %}
   {%- endfor %}
   </ul>
-  {%- if let Some(n) = next %}<nav class="pager" aria-label="Pages"><span></span><a href="{{ n }}" rel="next">Next 50 theorems</a></nav>{% endif %}
   {%- endif %}
+  {%- if next.is_some() || first_page.is_some() %}<nav class="pager" aria-label="Pages">{% if let Some(f) = first_page %}<a href="{{ f }}" rel="first">From the first name</a>{% else %}<span></span>{% endif %}{% if let Some(n) = next %}<a href="{{ n }}" rel="next">Next 50 theorems</a>{% endif %}</nav>{% endif %}
 </section>
 
 {%- if !builds.is_empty() %}

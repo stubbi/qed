@@ -226,13 +226,7 @@ pub async fn data(State(st): State<Shared>) -> Response {
         .ok()
         .and_then(|v| v.first().and_then(|r| r.last_verified_at));
     let first: Option<chrono::DateTime<chrono::Utc>> =
-        sqlx::query_scalar("select min(first_verified_at) from theorems where status = any($1)")
-            .bind(
-                qed_core::read::LISTED
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect::<Vec<_>>(),
-            )
+        sqlx::query_scalar("select min(first_verified_at) from web_project_stats")
             .fetch_one(&st.db)
             .await
             .ok()

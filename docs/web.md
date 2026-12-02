@@ -154,8 +154,9 @@ The ingress must not route `/internal/*` or `/metrics`.
 - Three small projects whose runs were made on this machine with Lean 4.36.0 and its six kernels.
   Their logs are kept verbatim: one passes, one uses `native_decide` (con-leche and con-ron decline
   its axiom; an earlier run had no verdict because nanoda stopped on it), one fails to build.
-- The Left to Solve catalogue as pending pairs (the embedded sample of 240, or all of it with
-  `--l2s`), with the nine runs of QED's prototype verifier as verified pairs.
+- The statement and proof files of the `open-math-agents` repository as pending pairs (the
+  embedded sample of 240, or all of them with `--pairs FILE` from `fixtures/pairs_extract.py`),
+  with the nine runs of QED's prototype verifier as verified pairs.
 - A hash-chained log of every run with three heads signed by a published development key.
 
 Every attestation the seed writes has `"fixture": true` and its verifier is "qed-verify

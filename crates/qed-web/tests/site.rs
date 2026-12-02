@@ -113,7 +113,7 @@ async fn app(pool: &PgPool) -> App {
     qed_web::seed::run(
         pool,
         &qed_web::seed::Options {
-            l2s_path: None,
+            pairs_path: None,
             reset: false,
         },
     )
@@ -253,12 +253,22 @@ async fn the_site_the_api_and_mcp() {
         "/witness",
         "/p/mathlib",
         "/s/mathlib",
-        "/s/left-to-solve",
+        "/s/open-math-agents",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
     indexable.extend(links(&home.body, "/t/"));
+    let module: String = sqlx::query_scalar(
+        "select module from web_module_stats s join projects p on p.id = s.project_id
+         where p.slug = 'mathlib' order by theorems desc, module limit 1",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("a Mathlib module in the summary");
+    let module_page = format!("/p/mathlib?module={}", qed_web::util::q(&module));
+    indexable.insert("/p/mathlib?ns=Nat".into());
+    indexable.insert(module_page.clone());
     let p = a.get("/p/mathlib").await;
     indexable.extend(links(&p.body, "/t/").into_iter().take(15));
     for path in &indexable {
@@ -272,6 +282,9 @@ async fn the_site_the_api_and_mcp() {
         "/status",
         "/log/1",
         "/p/mathlib?after=Nat",
+        "/p/mathlib?from=Nat",
+        "/p/mathlib?status=conditional",
+        "/p/mathlib?module=Mathlib",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -420,6 +433,109 @@ async fn the_site_the_api_and_mcp() {
     assert_eq!(v["items"].as_array().map(|a| a.len()), Some(2));
     assert!(v["next_cursor"].is_string());
     assert!(r.headers.contains_key("ratelimit-remaining"));
+
+    // Keyset pages: following next_cursor never repeats a theorem and ends.
+    for first in [
+        "/api/v1/theorems?q=prime&limit=3",
+        "/api/v1/theorems?limit=40",
+        "/api/v1/theorems?project=mathlib&limit=50",
+        "/api/v1/theorems?field=mathematics&limit=50",
+    ] {
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut uri = first.to_string();
+        for _ in 0..100 {
+            let r = a.get(&uri).await;
+            assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.body);
+            let v: serde_json::Value = serde_json::from_str(&r.body).expect("json");
+            for it in v["items"].as_array().expect("items") {
+                let slug = it["slug"].as_str().expect("slug").to_string();
+                assert!(seen.insert(slug.clone()), "{first} repeats {slug}");
+            }
+            match v["next_cursor"].as_str() {
+                Some(c) => uri = format!("{first}&cursor={c}"),
+                None => break,
+            }
+        }
+        assert!(seen.len() > 3, "{first} returned {} theorems", seen.len());
+    }
+    let listed_total: i64 = sqlx::query_scalar(
+        "select count(*) from theorems where status in ('verified', 'conditional')",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("count");
+    let v: serde_json::Value =
+        serde_json::from_str(&a.get("/api/v1/theorems").await.body).expect("json");
+    assert_eq!(
+        v["total"].as_i64(),
+        Some(listed_total),
+        "the summary views are stale"
+    );
+    let r = a.get("/api/v1/theorems?q=prime&cursor=bm9wZQ").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.contains("\"next\""), "{}", r.body);
+    // A search cursor is not a list cursor.
+    let v: serde_json::Value =
+        serde_json::from_str(&a.get("/api/v1/theorems?q=prime&limit=2").await.body).expect("json");
+    let c = v["next_cursor"].as_str().expect("cursor").to_string();
+    assert_eq!(
+        a.get(&format!("/api/v1/theorems?cursor={c}")).await.status,
+        StatusCode::BAD_REQUEST
+    );
+
+    // A project's list: by namespace, by module, by page, from a name.
+    let r = a.get("/p/mathlib?ns=Nat").await;
+    let names = links(&r.body, "/t/mathlib/");
+    assert!(
+        !names.is_empty() && names.iter().all(|n| n.starts_with("/t/mathlib/Nat.")),
+        "{names:?}"
+    );
+    let r = a.get(&module_page).await;
+    assert!(
+        !links(&r.body, "/t/mathlib/").is_empty(),
+        "{module_page} lists no theorem"
+    );
+    let r = a.get("/p/mathlib?module=Mathlib").await;
+    assert!(
+        r.body.contains("is a group of modules"),
+        "a module group should browse, not list"
+    );
+    assert!(
+        r.body.contains("?module=Mathlib."),
+        "a module group links its modules"
+    );
+    let page1 = a.get("/p/mathlib").await;
+    let first = links(&page1.body, "/t/mathlib/");
+    let next = links(&page1.body, "/p/mathlib?after=");
+    assert_eq!(next.len(), 1, "/p/mathlib should link one next page");
+    let next = next.into_iter().next().unwrap_or_default();
+    let second = links(&a.get(&next).await.body, "/t/mathlib/");
+    assert!(
+        !second.is_empty() && second.is_disjoint(&first),
+        "{next} repeats the first page"
+    );
+    let r = a.get("/p/mathlib?from=Nat.Prime").await;
+    let from = links(&r.body, "/t/mathlib/");
+    assert!(
+        from.iter().all(|n| n.as_str() >= "/t/mathlib/Nat.Prime"),
+        "{from:?}"
+    );
+    let field1 = a.get("/f/mathematics").await;
+    let fnext = links(&field1.body, "/f/mathematics?after=");
+    if let Some(n) = fnext.iter().next() {
+        let more = links(&a.get(n).await.body, "/t/");
+        assert!(
+            more.is_disjoint(&links(&field1.body, "/t/")),
+            "{n} repeats the first page"
+        );
+        check_head(n, &a.get(n).await, false);
+    }
+    let s1 = a.get("/search?q=prime").await;
+    if let Some(n) = links(&s1.body, "/search?q=prime&after=").iter().next() {
+        let r = a.get(n).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert!(!links(&r.body, "/t/").is_empty(), "{n} is empty");
+    }
     let r = a
         .req(
             "GET",
@@ -665,6 +781,48 @@ async fn the_site_the_api_and_mcp() {
         plan.to_string().contains("Index"),
         "theorem lookup does not use an index: {plan}"
     );
+
+    // The busiest lists can be served by the indexes made for them. The seed is too small for
+    // the planner to prefer them, so sequential scans are switched off; a query whose shape no
+    // longer matches its index then still fails here. The SQL mirrors qed_core::read.
+    let mut conn = db.pool.acquire().await.expect("connection");
+    for setting in ["set enable_seqscan = off", "set enable_sort = off"] {
+        sqlx::query(setting).execute(&mut *conn).await.expect("set");
+    }
+    let pid: uuid::Uuid = sqlx::query_scalar("select id from projects where slug = 'mathlib'")
+        .fetch_one(&mut *conn)
+        .await
+        .expect("mathlib");
+    let plans = [
+        ("web_theorems_project_name", format!(
+            "select t.id from theorems t where t.status in ('verified', 'conditional') and t.project_id = '{pid}'
+               and t.name collate \"C\" > 'Nat.' and t.name collate \"C\" < 'Nat/' and t.name collate \"C\" > 'Nat.A'
+             order by t.name collate \"C\" limit 51")),
+        ("web_theorems_listed_recent", "select t.id from theorems t where t.status in ('verified', 'conditional')
+               and (t.last_verified_at, t.id) < (now(), '00000000-0000-0000-0000-000000000000')
+             order by t.last_verified_at desc nulls last, t.id desc limit 51".to_string()),
+        ("web_theorems_project_recent", format!("select t.id from theorems t where t.status in ('verified', 'conditional')
+               and t.project_id = '{pid}' order by t.last_verified_at desc nulls last, t.id desc limit 51")),
+        ("web_theorems_listed_id|theorems_pkey", "select id, slug from theorems where status in ('verified', 'conditional')
+               and id >= '00000000-0000-0000-0000-000000000000' order by id limit 50000".to_string()),
+        ("web_declarations_statement_key", "select d.id from declarations d
+             where md5(regexp_replace(trim(leading ': ' from trim(d.type_text)), '\\s+', ' ', 'g')) = md5('x')".to_string()),
+        ("theorems_search", "select t.id from theorems t where t.status in ('verified', 'conditional')
+               and t.search @@ plainto_tsquery('simple', 'prime') limit 2000".to_string()),
+        ("web_declarations_uses", "select d.id from declarations d where d.uses @> array['Nat']::text[] limit 1000".to_string()),
+    ];
+    for (index, sql) in plans {
+        let plan: serde_json::Value = sqlx::query_scalar(&format!("explain (format json) {sql}"))
+            .fetch_one(&mut *conn)
+            .await
+            .expect("plan");
+        let plan = plan.to_string();
+        assert!(
+            index.split('|').any(|i| plan.contains(&format!("\"{i}\""))),
+            "{index} is not used by: {sql}\n{plan}"
+        );
+    }
+    drop(conn);
 
     db.drop().await;
 }

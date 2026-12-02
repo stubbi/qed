@@ -1,7 +1,11 @@
 //! Read-only queries for the site, the REST API and the MCP server.
 //!
-//! Nothing in this module writes. Every function takes a pool and returns view models shaped for
-//! display; the write side (ingest, verification, the log) belongs to the worker.
+//! Nothing in this module writes registry data. Every function takes a pool and returns view
+//! models shaped for display; the write side (ingest, verification, the log) belongs to the worker.
+//! The one exception is `stats::refresh`, which recomputes the summary views derived from it.
+//!
+//! Lists page by keyset (the last row's sort key), never by `OFFSET`, so a page deep in a list of
+//! millions costs the same as the first. A test reads this module and fails on `offset`.
 //!
 //! Some tables are still being designed by the engine (steps, logs, witness runs, Rekor entries).
 //! Queries against them read rows as `jsonb` (`to_jsonb(t.*)`) and pick the fields they know, so a
@@ -13,6 +17,7 @@ pub mod log;
 pub mod registry;
 pub mod runs;
 pub mod search;
+pub mod stats;
 pub mod submissions;
 pub mod theorems;
 pub mod verifications;
@@ -21,6 +26,10 @@ use sqlx::PgPool;
 
 /// Statuses that may be listed, linked from lists and indexed by search engines.
 pub const LISTED: &[&str] = &["verified", "conditional"];
+
+/// `LISTED` as SQL, written literally so the planner can use the partial indexes of
+/// `migrations/0103_web_scale.sql` in generic plans as well.
+pub const LISTED_SQL: &str = "('verified', 'conditional')";
 
 /// The axioms QED counts as proved. Any other axiom makes a theorem conditional.
 pub const STANDARD_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
@@ -86,5 +95,34 @@ mod tests {
     #[test]
     fn like_escape_escapes_wildcards() {
         assert_eq!(super::like_escape("two_le%"), "two\\_le\\%");
+    }
+
+    /// Lists page by keyset. An `OFFSET` makes page n cost n pages, which at millions of
+    /// theorems is a page that never loads.
+    #[test]
+    fn no_query_pages_by_offset() {
+        let sources = [
+            ("fields.rs", include_str!("fields.rs")),
+            ("kernels.rs", include_str!("kernels.rs")),
+            ("log.rs", include_str!("log.rs")),
+            ("registry.rs", include_str!("registry.rs")),
+            ("runs.rs", include_str!("runs.rs")),
+            ("search.rs", include_str!("search.rs")),
+            ("stats.rs", include_str!("stats.rs")),
+            ("submissions.rs", include_str!("submissions.rs")),
+            ("theorems.rs", include_str!("theorems.rs")),
+            ("verifications.rs", include_str!("verifications.rs")),
+        ];
+        for (file, text) in sources {
+            let lower = text.to_lowercase();
+            for (i, _) in lower.match_indices("offset") {
+                let rest = lower[i + 6..].trim_start();
+                let next = rest.chars().next().unwrap_or(' ');
+                assert!(
+                    !(next == '$' || next == '{' || next.is_ascii_digit()),
+                    "{file} pages by OFFSET near byte {i}"
+                );
+            }
+        }
     }
 }

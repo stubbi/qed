@@ -13,13 +13,13 @@
 </section>
 {%- endif %}
 <section class="section" aria-labelledby="h-th">
-  <header><h2 id="h-th">Verified theorems{% if page > 1 %}, page {{ page }}{% endif %}</h2><span class="aside">newest first</span></header>
+  <header><h2 id="h-th">Verified theorems{% if later %}, continued{% endif %}</h2><span class="aside">newest first</span></header>
   {%- if rows.is_empty() %}
   <p class="empty"><span class="sq" aria-hidden="true"></span>QED has not verified any theorem in {{ name|lower }} yet. Theorems appear here once a run of their project passes.</p>
   {%- else %}
   {% include "parts/legend.html" %}
   <ul class="tlist">{% for row in rows %}{% include "parts/row.html" %}{% endfor %}</ul>
-  <nav class="pager" aria-label="Pages">{% if let Some(p) = prev %}<a href="{{ p }}" rel="prev">Previous page</a>{% else %}<span></span>{% endif %}{% if let Some(n) = next %}<a href="{{ n }}" rel="next">Next page</a>{% endif %}</nav>
+  <nav class="pager" aria-label="Pages">{% if let Some(p) = first_page %}<a href="{{ p }}" rel="first">Newest</a>{% else %}<span></span>{% endif %}{% if let Some(n) = next %}<a href="{{ n }}" rel="next">Older theorems</a>{% endif %}</nav>
   {%- endif %}
 </section>
 </div>

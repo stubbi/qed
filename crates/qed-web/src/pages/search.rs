@@ -3,7 +3,8 @@
 use askama::Template;
 use axum::extract::{Query, State};
 use axum::response::Response;
-use qed_core::read::{fields, registry, search};
+use qed_core::read::theorems::{self, RecentKey};
+use qed_core::read::{fields, registry, search, stats};
 use serde::Deserialize;
 
 use super::{Chrome, Meta, PageResult, Row, html};
@@ -18,7 +19,8 @@ pub struct SearchQuery {
     pub project: Option<String>,
     pub field: Option<String>,
     pub status: Option<String>,
-    pub page: Option<i64>,
+    /// Where the page starts: the cursor of the previous page's last result.
+    pub after: Option<String>,
     /// `1` returns only the results fragment, for the search-as-you-type script.
     pub partial: Option<String>,
     /// `statement` asks "has this been proved already?" for `statement`.
@@ -131,23 +133,59 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         } else {
             None
         };
-        let page = q.page.unwrap_or(1).clamp(1, 400);
         let filters = search::Filters {
             project: q.project.clone().filter(|p| !p.is_empty()),
             field: q.field.clone().filter(|f| !f.is_empty()).map(|f| fields::matching_ids(&f)),
             status: q.status.clone().filter(|s| !s.is_empty()),
         };
         let searched = !text.trim().is_empty() || filters.project.is_some() || filters.field.is_some();
-        let (rows, total) = if searched {
-            let r = search::search(&st.db, &text, &filters, PAGE, (page - 1) * PAGE).await?;
-            (r.rows, r.total)
+        let after = q.after.clone().filter(|a| !a.is_empty());
+        let first_page = after.is_none();
+        // Words or a name: ranked matches. Filters alone: the newest verified theorems.
+        let (rows, count, next) = if !text.trim().is_empty() {
+            let r = search::search(&st.db, &text, &filters, after.as_deref().and_then(search::SearchKey::decode), PAGE).await?;
+            let count = if r.capped {
+                format!("More than {} verified theorems match. Add a word, or choose a project or a field, to narrow them.", util::n(search::MATCH_CAP))
+            } else if r.total == 0 && first_page {
+                "No verified theorem matches.".to_string()
+            } else {
+                format!("{} verified theorem{} match{}.", util::n(r.total), if r.total == 1 { "" } else { "s" }, if r.total == 1 { "es" } else { "" })
+            };
+            (r.rows, count, r.next.map(|k| k.encode()))
+        } else if searched {
+            let project = match &filters.project {
+                Some(slug) => registry::project(&st.db, slug).await?,
+                None => None,
+            };
+            let rows = theorems::recent_page(
+                &st.db,
+                project.as_ref().map(|p| p.id),
+                filters.field.as_deref(),
+                filters.status.as_deref(),
+                after.as_deref().and_then(RecentKey::decode),
+                PAGE + 1,
+            )
+            .await?;
+            let more = rows.len() as i64 > PAGE;
+            let rows: Vec<_> = rows.into_iter().take(PAGE as usize).collect();
+            let next = if more { rows.last().and_then(RecentKey::of).map(|k| k.encode()) } else { None };
+            let total = match (&project, &q.field.as_ref().filter(|f| !f.is_empty()), &filters.status) {
+                (Some(p), None, None) => Some(p.theorems),
+                (None, Some(f), None) => Some(stats::field(&st.db, f).await?),
+                _ => None,
+            };
+            let count = match total {
+                Some(n) => format!("{}, newest first.", util::plural(n, "verified theorem", "verified theorems")),
+                None => "Verified theorems, newest first.".to_string(),
+            };
+            (rows, count, next)
         } else {
-            (vec![], 0)
+            (vec![], String::new(), None)
         };
         // PISA's semantic hits that QED lists and the registry search did not already return.
         let mut semantic = Vec::new();
         let mut semantic_note = None;
-        if page == 1 && text.trim().len() >= 3 {
+        if first_page && text.trim().len() >= 3 {
             match st.pisa.search(&text, 10).await {
                 Ok(hits) => {
                     let names: Vec<String> = hits.into_iter().map(|h| h.name).filter(|n| !rows.iter().any(|r| &r.name == n)).collect();
@@ -174,23 +212,14 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         if let Some(f) = q.field.as_ref().filter(|f| !f.is_empty()) {
             base.push_str(&format!("&field={}", util::q(f)));
         }
-        let pages = (total + PAGE - 1) / PAGE;
         let results = Results {
             searched,
-            count: if searched {
-                if total == 0 {
-                    "No verified theorem matches.".into()
-                } else {
-                    format!("{} verified theorem{} match{}.", util::n(total), if total == 1 { "" } else { "s" }, if total == 1 { "es" } else { "" })
-                }
-            } else {
-                String::new()
-            },
+            count,
             rows: rows.iter().map(Row::from).collect(),
             semantic: semantic.iter().map(Row::from).collect(),
             semantic_note,
-            prev: (page > 1).then(|| format!("{base}&page={}", page - 1)),
-            next: (page < pages).then(|| format!("{base}&page={}", page + 1)),
+            prev: (!first_page).then(|| base.clone()),
+            next: next.map(|n| format!("{base}&after={}", util::q(&n))),
         };
         if q.partial.as_deref() == Some("1") {
             let body = results.render().unwrap_or_default();

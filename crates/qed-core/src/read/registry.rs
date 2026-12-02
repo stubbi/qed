@@ -5,12 +5,6 @@ use serde::Serialize;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-use super::LISTED;
-
-fn listed() -> Vec<String> {
-    LISTED.iter().map(|s| s.to_string()).collect()
-}
-
 /// Counts for the home page, read from the database.
 #[derive(Debug, Clone, Default, FromRow, Serialize)]
 pub struct Counts {
@@ -21,24 +15,28 @@ pub struct Counts {
     pub verifications: i64,
     pub log_entries: i64,
     pub pending_candidates: i64,
-    pub fixture_verifications: i64,
+    /// True when any verification in the database is a development fixture.
+    pub has_fixtures: bool,
+    /// When the summary views behind these counts were computed.
+    pub counted_at: Option<DateTime<Utc>>,
 }
 
-/// The counts the home page and `/status` show.
+/// The counts the home page and `/status` show. Listed theorems, projects, sources, verifications
+/// and candidates come from the summary views; the log size is read live.
 pub async fn counts(pool: &PgPool) -> Result<Counts, sqlx::Error> {
     sqlx::query_as(
         "select
-            (select count(*) from theorems where status = 'verified') as verified,
-            (select count(*) from theorems where status = 'conditional') as conditional,
-            (select count(distinct project_id) from theorems where status = any($1)) as projects,
-            (select count(distinct p.source_id) from theorems t join projects p on p.id = t.project_id
-              where t.status = any($1)) as sources,
-            (select count(*) from verifications) as verifications,
-            (select count(*) from log_entries) as log_entries,
-            (select count(*) from candidates where state in ('new', 'queued', 'running')) as pending_candidates,
-            (select count(*) from verifications where attestation->>'fixture' = 'true') as fixture_verifications",
+            coalesce((select sum(verified) from web_project_stats), 0)::bigint as verified,
+            coalesce((select sum(conditional) from web_project_stats), 0)::bigint as conditional,
+            (select count(*) from web_project_stats) as projects,
+            (select count(distinct p.source_id) from web_project_stats s join projects p on p.id = s.project_id) as sources,
+            coalesce((select verifications from web_registry_stats), 0) as verifications,
+            coalesce((select max(seq) from log_entries), 0) as log_entries,
+            coalesce((select sum(candidates) from web_candidate_stats where state in ('new', 'queued', 'running')), 0)::bigint
+              as pending_candidates,
+            exists (select 1 from verifications where attestation->>'fixture' = 'true') as has_fixtures,
+            (select refreshed_at from web_registry_stats) as counted_at",
     )
-    .bind(listed())
     .fetch_one(pool)
     .await
 }
@@ -63,31 +61,30 @@ pub struct Source {
 
 const SOURCE_SELECT: &str = "
     select s.id, s.name, s.kind, s.url, s.licence, s.description,
-      (select count(*) from theorems t join projects p on p.id = t.project_id
-        where p.source_id = s.id and t.status = any($1)) as theorems,
+      coalesce((select sum(ps.verified + ps.conditional) from web_project_stats ps
+                join projects p on p.id = ps.project_id where p.source_id = s.id), 0)::bigint as theorems,
       (select count(*) from projects p where p.source_id = s.id) as projects,
-      (select count(*) from candidates c where c.source_id = s.id) as candidates,
-      (select count(*) from candidates c where c.source_id = s.id and c.state in ('new', 'queued', 'running')) as candidates_pending,
-      (select count(*) from candidates c where c.source_id = s.id and c.state = 'verified') as candidates_verified,
-      (select count(*) from candidates c where c.source_id = s.id and c.state in ('failed', 'fault')) as candidates_failed,
-      (select max(t.last_verified_at) from theorems t join projects p on p.id = t.project_id
-        where p.source_id = s.id and t.status = any($1)) as last_verified_at
+      coalesce((select sum(c.candidates) from web_candidate_stats c where c.source_id = s.id), 0)::bigint as candidates,
+      coalesce((select sum(c.candidates) from web_candidate_stats c
+                where c.source_id = s.id and c.state in ('new', 'queued', 'running')), 0)::bigint as candidates_pending,
+      coalesce((select sum(c.candidates) from web_candidate_stats c
+                where c.source_id = s.id and c.state = 'verified'), 0)::bigint as candidates_verified,
+      coalesce((select sum(c.candidates) from web_candidate_stats c
+                where c.source_id = s.id and c.state in ('failed', 'fault')), 0)::bigint as candidates_failed,
+      (select max(ps.last_verified_at) from web_project_stats ps
+        join projects p on p.id = ps.project_id where p.source_id = s.id) as last_verified_at
     from sources s";
 
 /// Every source, those with listed theorems first.
 pub async fn sources(pool: &PgPool) -> Result<Vec<Source>, sqlx::Error> {
     let sql = format!("select * from ({SOURCE_SELECT}) x order by theorems desc, name");
-    sqlx::query_as(&sql).bind(listed()).fetch_all(pool).await
+    sqlx::query_as(&sql).fetch_all(pool).await
 }
 
 /// One source.
 pub async fn source(pool: &PgPool, id: &str) -> Result<Option<Source>, sqlx::Error> {
-    let sql = format!("{SOURCE_SELECT} where s.id = $2");
-    sqlx::query_as(&sql)
-        .bind(listed())
-        .bind(id)
-        .fetch_optional(pool)
-        .await
+    let sql = format!("{SOURCE_SELECT} where s.id = $1");
+    sqlx::query_as(&sql).bind(id).fetch_optional(pool).await
 }
 
 /// A project with its listed theorems and latest build.
@@ -114,35 +111,27 @@ pub struct Project {
 const PROJECT_SELECT: &str = "
     select p.id, p.slug, p.name, p.source_id, s.name as source_name, p.repo_url, p.homepage, p.licence,
            p.description, p.fields,
-           (select count(*) from theorems t where t.project_id = p.id and t.status = any($1)) as theorems,
-           (select count(*) from theorems t where t.project_id = p.id and t.status = 'conditional') as conditional,
-           (select min(t.first_verified_at) from theorems t where t.project_id = p.id and t.status = any($1)) as first_verified_at,
-           (select max(t.last_verified_at) from theorems t where t.project_id = p.id and t.status = any($1)) as last_verified_at,
+           coalesce(ps.verified + ps.conditional, 0)::bigint as theorems,
+           coalesce(ps.conditional, 0)::bigint as conditional,
+           ps.first_verified_at, ps.last_verified_at,
            (select b.commit from builds b where b.project_id = p.id order by b.created_at desc limit 1) as latest_commit,
            (select b.toolchain from builds b where b.project_id = p.id order by b.created_at desc limit 1) as latest_toolchain
-    from projects p join sources s on s.id = p.source_id";
+    from projects p join sources s on s.id = p.source_id
+    left join web_project_stats ps on ps.project_id = p.id";
 
 /// Projects with at least one listed theorem, largest first, optionally of one source.
 pub async fn projects(pool: &PgPool, source: Option<&str>) -> Result<Vec<Project>, sqlx::Error> {
     let sql = format!(
-        "select * from ({PROJECT_SELECT} where ($2::text is null or p.source_id = $2)) x
+        "select * from ({PROJECT_SELECT} where ($1::text is null or p.source_id = $1)) x
          where theorems > 0 order by theorems desc, name"
     );
-    sqlx::query_as(&sql)
-        .bind(listed())
-        .bind(source)
-        .fetch_all(pool)
-        .await
+    sqlx::query_as(&sql).bind(source).fetch_all(pool).await
 }
 
 /// One project by slug, whether or not it has listed theorems.
 pub async fn project(pool: &PgPool, slug: &str) -> Result<Option<Project>, sqlx::Error> {
-    let sql = format!("{PROJECT_SELECT} where p.slug = $2");
-    sqlx::query_as(&sql)
-        .bind(listed())
-        .bind(slug)
-        .fetch_optional(pool)
-        .await
+    let sql = format!("{PROJECT_SELECT} where p.slug = $1");
+    sqlx::query_as(&sql).bind(slug).fetch_optional(pool).await
 }
 
 /// A build of a project at one commit, with its verifications.
@@ -220,15 +209,9 @@ pub async fn build_runs(pool: &PgPool, build_id: Uuid) -> Result<Vec<BuildRun>, 
     .await
 }
 
-/// Listed theorems per field, for the field index.
+/// Listed theorems per field and top-level field, for the field index.
 pub async fn field_counts(pool: &PgPool) -> Result<Vec<(String, i64)>, sqlx::Error> {
-    sqlx::query_as(
-        "select f, count(*) from theorems t, unnest(t.fields) f where t.status = any($1)
-         group by f order by f",
-    )
-    .bind(listed())
-    .fetch_all(pool)
-    .await
+    super::stats::fields(pool).await
 }
 
 /// The queue and the workers, for `/status`.

@@ -93,6 +93,8 @@ pub struct TheoremPage {
     pub related: Vec<LinkView>,
     pub project_licence: String,
     pub repo_url: Option<String>,
+    /// Who the repository credits, as it records it.
+    pub credit: Option<String>,
     pub bibtex: String,
     pub plain_cite: String,
     pub badge_url: String,
@@ -319,8 +321,8 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         })
         .unwrap_or_default();
     let toolchain = t.toolchain.clone().unwrap_or_default();
-    let commit = t.build_commit.clone();
-    let repo = t.project_repo_url.clone();
+    let commit = t.commit();
+    let repo = t.repository();
     let file = t
         .file
         .clone()
@@ -437,7 +439,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
                 "programmingLanguage": {"@type": "ComputerLanguage", "name": "Lean 4", "url": "https://lean-lang.org"},
                 "text": statement_text,
                 "codeRepository": repo,
-                "isPartOf": {"@type": "SoftwareSourceCode", "name": t.project_name, "url": st.cfg.url(&format!("/p/{}", util::seg(&t.project_slug))), "codeRepository": t.project_repo_url},
+                "isPartOf": {"@type": "SoftwareSourceCode", "name": t.project_name, "url": st.cfg.url(&format!("/p/{}", util::seg(&t.project_slug))), "codeRepository": t.repository()},
                 "license": t.project_licence.as_ref().map(|l| format!("https://spdx.org/licenses/{l}.html")),
                 "dateModified": t.last_verified_at.as_ref().map(util::rfc3339),
                 "datePublished": t.first_verified_at.as_ref().map(util::rfc3339),
@@ -514,6 +516,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             .or_else(|| t.source_licence.clone())
             .unwrap_or_else(|| "not stated".into()),
         repo_url: repo,
+        credit: t.candidate_credit.as_ref().and_then(credit_text),
         bibtex,
         plain_cite,
         badge_url,
@@ -593,12 +596,30 @@ fn first_sentence(doc: &str) -> String {
     util::clip(d[..end].trim(), 160)
 }
 
+/// `solver Ada, agent x, model y` from a repository's own credit record.
+fn credit_text(c: &serde_json::Value) -> Option<String> {
+    let parts: Vec<String> = ["author", "authors", "solver", "agent", "model"]
+        .iter()
+        .filter_map(|k| {
+            let v = c.get(*k)?;
+            let text = match v {
+                serde_json::Value::String(s) => s.trim().to_string(),
+                serde_json::Value::Array(a) => a
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                _ => return None,
+            };
+            (!text.is_empty()).then(|| format!("{} {text}", k.trim_end_matches('s')))
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
 fn check_commands(st: &Shared, t: &TheoremDetail, toolchain: &str, pair: bool) -> String {
-    let commit = t.build_commit.clone().unwrap_or_else(|| "<commit>".into());
-    let repo = t
-        .project_repo_url
-        .clone()
-        .unwrap_or_else(|| "<repository>".into());
+    let commit = t.commit().unwrap_or_else(|| "<commit>".into());
+    let repo = t.repository().unwrap_or_else(|| "<repository>".into());
     let dir = repo
         .trim_end_matches('/')
         .trim_end_matches(".git")
@@ -634,7 +655,7 @@ fn check_commands(st: &Shared, t: &TheoremDetail, toolchain: &str, pair: bool) -
             .clone()
             .unwrap_or_else(|| "<problem>".into());
         s.push_str(&format!(
-            "# Fetch the catalogue at the commit QED read\ngit clone --filter=blob:none {repo} && cd {dir}\ngit checkout {commit}\n# Check the solution against its statement with the same toolchain ({toolchain})\nlake exe cache get\nlake env lean proofs/{problem}.lean\n"
+            "# Fetch the repository at the commit QED read\ngit clone --filter=blob:none {repo} && cd {dir}\ngit checkout {commit}\n# Check the solution against its statement with the same toolchain ({toolchain})\nlake exe cache get\nlake env lean proofs/{problem}.lean\n"
         ));
     } else {
         s.push_str(&format!(
@@ -642,7 +663,7 @@ fn check_commands(st: &Shared, t: &TheoremDetail, toolchain: &str, pair: bool) -
             cache = if t.project_slug == "mathlib" { "lake exe cache get\n" } else { "" }
         ));
     }
-    // A pair from a catalogue is checked by compiling its proof file above; the others get a
+    // A pair read from a repository is checked by compiling its proof file above; the others get a
     // separate file that prints the statement and its axioms.
     if !pair || t.candidate_has_files == Some(true) {
         let import = if pair {

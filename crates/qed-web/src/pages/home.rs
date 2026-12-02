@@ -45,13 +45,7 @@ async fn inner(st: &Shared, headers: &HeaderMap) -> PageResult {
     let c = st.counts().await?;
     let latest = theorems::latest(&st.db, 12).await?;
     let fc = registry::field_counts(&st.db).await?;
-    let count_of = |id: &str| -> i64 {
-        let ids = fields::matching_ids(id);
-        fc.iter()
-            .filter(|(f, _)| ids.contains(f))
-            .map(|(_, n)| *n)
-            .sum()
-    };
+    let count_of = |id: &str| -> i64 { qed_core::read::stats::count_in(&fc, id) };
     let fields_cards: Vec<Card> = fields::FIELDS
         .iter()
         .filter(|f| f.is_top())

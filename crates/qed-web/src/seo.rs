@@ -16,7 +16,11 @@ use crate::state::Shared;
 use crate::util::{self, xml};
 
 /// At most this many URLs per sitemap (the protocol allows 50,000).
-pub const SITEMAP_SIZE: i64 = 50_000;
+/// Theorems per sitemap shard when the shards are cut. Below the limit of 50,000 URLs so that a
+/// shard can take the theorems verified until the shards are cut again.
+pub const SITEMAP_SIZE: i64 = 45_000;
+/// The most URLs one sitemap file may hold.
+pub const SITEMAP_MAX: i64 = 50_000;
 
 fn text(body: String, ctype: &'static str, max_age: u32) -> Response {
     let mut r = (StatusCode::OK, body).into_response();
@@ -60,12 +64,10 @@ pub async fn robots(State(st): State<Shared>) -> Response {
 
 /// `/sitemap.xml`: the sitemap index.
 pub async fn sitemap_index(State(st): State<Shared>) -> Response {
-    let c = match st.counts().await {
-        Ok(c) => c,
+    let pages = match st.sitemap_bounds(SITEMAP_SIZE).await {
+        Ok(b) => b.len().max(1),
         Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
     };
-    let listed = c.verified + c.conditional;
-    let pages = ((listed + SITEMAP_SIZE - 1) / SITEMAP_SIZE).max(1);
     let last = theorems::latest(&st.db, 1)
         .await
         .ok()
@@ -139,7 +141,7 @@ pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
     text(s, "application/xml; charset=utf-8", 600)
 }
 
-/// `/sitemaps/theorems-{n}.xml`: listed theorems, 50,000 to a file, with `lastmod`.
+/// `/sitemaps/theorems-{n}.xml`: one shard of listed theorems in id order, with `lastmod`.
 pub async fn sitemap_theorems(State(st): State<Shared>, Path(file): Path<String>) -> Response {
     let n: i64 = match file
         .strip_prefix("theorems-")
@@ -149,9 +151,24 @@ pub async fn sitemap_theorems(State(st): State<Shared>, Path(file): Path<String>
         Some(n) if n >= 1 => n,
         _ => return (StatusCode::NOT_FOUND, "no such sitemap").into_response(),
     };
-    let rows = match theorems::sitemap_page(&st.db, n - 1, SITEMAP_SIZE).await {
-        Ok(r) => r,
+    let bounds = match st.sitemap_bounds(SITEMAP_SIZE).await {
+        Ok(b) => b,
         Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
+    };
+    let i = (n - 1) as usize;
+    let rows = match bounds.get(i) {
+        Some(from) => {
+            match theorems::sitemap_shard(&st.db, *from, bounds.get(i + 1).copied(), SITEMAP_MAX)
+                .await
+            {
+                Ok(r) => r,
+                Err(_) => {
+                    return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable")
+                        .into_response();
+                }
+            }
+        }
+        None => vec![],
     };
     if rows.is_empty() && n > 1 {
         return (StatusCode::NOT_FOUND, "no such sitemap").into_response();

@@ -108,7 +108,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Get the log head")),
         Tool::new(
             "list_sources",
-            "Where QED's candidates come from (libraries, catalogues, feeds, direct submissions), with verified theorems and candidates by state for each.",
+            "Every source QED reads candidates from (libraries, repositories, direct submissions), with its verified theorems and its candidates by state.",
             schema(json!({"type": "object", "properties": {}})),
         )
         .with_title("List sources")
@@ -200,15 +200,6 @@ impl QedMcp {
                     .and_then(|v| v.as_i64())
                     .unwrap_or(10)
                     .clamp(1, 50);
-                let offset = match arg(&args, "cursor") {
-                    Some(c) => c.parse::<i64>().map_err(|_| {
-                        ApiError::bad_request(
-                            "The cursor is not one QED gave out.",
-                            "Pass next_cursor from the previous call, or leave it out.",
-                        )
-                    })?,
-                    None => 0,
-                };
                 let field = arg(&args, "field").map(|f| f.to_string());
                 if let Some(f) = &field
                     && qed_core::read::fields::field(f).is_none()
@@ -220,17 +211,18 @@ impl QedMcp {
                 }
                 let filters = qed_core::read::search::Filters {
                     project: arg(&args, "project").map(String::from),
-                    field: field.map(|f| qed_core::read::fields::matching_ids(&f)),
+                    field: field.as_deref().map(qed_core::read::fields::matching_ids),
                     status: arg(&args, "status").map(String::from),
                 };
-                let r = qed_core::read::search::search(&st.db, &q, &filters, limit, offset).await?;
-                let next = (offset + limit < r.total).then(|| (offset + limit).to_string());
+                let cursor = arg(&args, "cursor");
+                let r =
+                    api::theorem_page(st, &q, &filters, field.as_deref(), limit, cursor).await?;
                 let mut items: Vec<Value> = r
                     .rows
                     .iter()
                     .map(|x| serde_json::to_value(api::item(st, x)).unwrap_or_default())
                     .collect();
-                if offset == 0
+                if cursor.is_none()
                     && q.trim().len() >= 3
                     && let Ok(hits) = st.pisa.search(&q, 5).await
                 {
@@ -246,7 +238,7 @@ impl QedMcp {
                     }
                 }
                 Ok(
-                    json!({"items": items, "total": r.total, "next_cursor": next,
+                    json!({"items": items, "total": r.total, "total_is_lower_bound": r.capped, "next_cursor": r.next_cursor,
                           "note": "Only theorems QED verified are listed. QED checked each Lean statement and nothing about its informal meaning."}),
                 )
             }

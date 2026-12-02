@@ -1,7 +1,7 @@
 //! `qed-seed`: fill a local database with development fixtures.
 //!
 //! ```text
-//! DATABASE_URL=postgres://qed@127.0.0.1:5434/qed_web qed-seed --reset [--l2s l2s-full.json]
+//! DATABASE_URL=postgres://qed@127.0.0.1:5434/qed_web qed-seed --reset [--pairs pairs-full.json]
 //! ```
 
 use qed_web::seed::{self, Options};
@@ -11,10 +11,10 @@ async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "qed-seed [--reset] [--l2s FILE] [--allow-remote]\n\n\
+            "qed-seed [--reset] [--pairs FILE] [--allow-remote]\n\n\
              Applies the migrations, then writes development fixtures: Mathlib theorems, three runs with real\n\
-             Lean logs, and the Left to Solve catalogue as pending candidates (the embedded sample, or FILE\n\
-             from fixtures/l2s_extract.py). Every verdict it writes is marked as a fixture.\n\
+             Lean logs, and the pairs of one repository as pending candidates (the embedded sample, or FILE\n\
+             from fixtures/pairs_extract.py). Every verdict it writes is marked as a fixture.\n\
              Reads DATABASE_URL (default postgres://qed@127.0.0.1:5434/qed_web)."
         );
         return Ok(());
@@ -22,13 +22,13 @@ async fn main() -> anyhow::Result<()> {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://qed@127.0.0.1:5434/qed_web".into());
     seed::check_target(&url, args.iter().any(|a| a == "--allow-remote"))?;
-    let l2s_path = args
+    let pairs_path = args
         .iter()
-        .position(|a| a == "--l2s")
+        .position(|a| a == "--pairs")
         .and_then(|i| args.get(i + 1))
         .cloned();
     let opts = Options {
-        l2s_path,
+        pairs_path,
         reset: args.iter().any(|a| a == "--reset"),
     };
     let pool = sqlx::postgres::PgPoolOptions::new()

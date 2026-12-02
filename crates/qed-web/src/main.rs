@@ -26,15 +26,15 @@ async fn main() -> anyhow::Result<()> {
         .acquire_timeout(std::time::Duration::from_secs(5))
         .connect(&cfg.database_url)
         .await?;
-    let fixtures: i64 = sqlx::query_scalar(
-        "select count(*) from verifications where attestation->>'fixture' = 'true'",
+    let fixtures: bool = sqlx::query_scalar(
+        "select exists (select 1 from verifications where attestation->>'fixture' = 'true')",
     )
     .fetch_one(&db)
     .await
-    .unwrap_or(0);
-    if cfg.production && fixtures > 0 {
+    .unwrap_or(false);
+    if cfg.production && fixtures {
         anyhow::bail!(
-            "refusing to start: QED_ENV is production and the database holds {fixtures} development fixtures written by qed-seed"
+            "refusing to start: QED_ENV is production and the database holds development fixtures written by qed-seed"
         );
     }
     // The fake PISA searches the names of listed theorems; the real one has its own index.
@@ -49,7 +49,8 @@ async fn main() -> anyhow::Result<()> {
     let pisa = pisa::from_config(cfg.pisa_url.as_deref(), names);
     let bind = cfg.bind;
     let st = Arc::new(AppState::new(db, cfg, pisa));
-    st.set_fixtures(fixtures > 0);
+    st.set_fixtures(fixtures);
+    tokio::spawn(refresh_summaries(st.clone()));
     let app = qed_web::app(st);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(%bind, fixtures, "qed-web listening");
@@ -62,4 +63,27 @@ async fn main() -> anyhow::Result<()> {
     })
     .await?;
     Ok(())
+}
+
+/// Recompute the summary views behind every count on the site, now and then every
+/// `QED_STATS_REFRESH_SECS` (300 by default). One replica does it at a time.
+async fn refresh_summaries(st: Arc<AppState>) {
+    let every = std::env::var("QED_STATS_REFRESH_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v >= 10)
+        .unwrap_or(300);
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(every));
+    loop {
+        tick.tick().await;
+        let started = std::time::Instant::now();
+        match qed_core::read::stats::refresh(&st.db).await {
+            Ok(true) => tracing::info!(
+                seconds = started.elapsed().as_secs_f64(),
+                "summary views refreshed"
+            ),
+            Ok(false) => tracing::debug!("another process is refreshing the summary views"),
+            Err(e) => tracing::warn!(error = %e, "refreshing the summary views failed"),
+        }
+    }
 }

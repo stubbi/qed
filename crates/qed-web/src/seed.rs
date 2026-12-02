@@ -1,5 +1,5 @@
-//! Development fixtures for the site: real Mathlib names and statements, the Left to Solve
-//! catalogue as pending candidates, and verification records shaped like QED's attestations.
+//! Development fixtures for the site: real Mathlib names and statements, the pairs of the
+//! open-math-agents repository as pending candidates, and verification records shaped like QED's attestations.
 //!
 //! Every verdict this module writes is a fixture. Each attestation carries `"fixture": true`,
 //! each verifier version says "development fixture", and the site refuses to start in
@@ -27,7 +27,7 @@ pub const FIXTURE_NOTE: &str =
 pub const VERIFIER: &str = "qed-verify (development fixture)";
 
 const MATHLIB_JSON: &str = include_str!("../fixtures/mathlib-theorems.json");
-const L2S_SAMPLE: &str = include_str!("../fixtures/l2s-sample.json");
+const PAIRS_SAMPLE: &str = include_str!("../fixtures/pairs-sample.json");
 const RUN_EXAMPLES: &str = include_str!("../fixtures/runs/examples.json");
 const RUN_NATIVE: &str = include_str!("../fixtures/runs/native.json");
 const RUN_NATIVE_FAULT: &str = include_str!("../fixtures/runs/native-fault.json");
@@ -36,8 +36,8 @@ const RUN_BROKEN: &str = include_str!("../fixtures/runs/broken.json");
 /// Options for one seeding.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
-    /// The full catalogue from `l2s_extract.py`; the embedded sample when `None`.
-    pub l2s_path: Option<String>,
+    /// All pairs, from `pairs_extract.py`; the embedded sample when `None`.
+    pub pairs_path: Option<String>,
     /// Empty every registry table first.
     pub reset: bool,
 }
@@ -50,6 +50,9 @@ pub struct Summary {
     pub candidates: usize,
     pub log_entries: usize,
 }
+
+/// The repository the pair fixtures come from. Provenance, linked like every other repository.
+const PAIRS_REPO: &str = "https://github.com/lefttosolve2/open-math-agents";
 
 const MATHLIB_NEW: &str = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842";
 const MATHLIB_OLD: &str = "0df444a360eaa60ab8c11dca51a86af692955474";
@@ -110,19 +113,20 @@ pub async fn run(pool: &PgPool, opts: &Options) -> anyhow::Result<Summary> {
     let projects = w.projects().await?;
     s.theorems += w.mathlib(&projects).await?;
     s.theorems += w.genuine_runs(&projects).await?;
-    let l2s: Value = match &opts.l2s_path {
+    let pairs: Value = match &opts.pairs_path {
         Some(p) => serde_json::from_str(
             &std::fs::read_to_string(p).with_context(|| format!("reading {p}"))?,
         )?,
-        None => serde_json::from_str(L2S_SAMPLE)?,
+        None => serde_json::from_str(PAIRS_SAMPLE)?,
     };
-    let (th, cand) = w.left_to_solve(&projects, &l2s).await?;
+    let (th, cand) = w.repository_pairs(&projects, &pairs).await?;
     s.theorems += th;
     s.candidates += cand;
     s.verifications = w.runs.len();
     s.log_entries = w.log().await?;
     w.jobs_and_submissions().await?;
     w.tx.commit().await?;
+    qed_core::read::stats::refresh(pool).await?;
     Ok(s)
 }
 
@@ -134,7 +138,7 @@ struct Writer {
 
 struct Projects {
     mathlib: Uuid,
-    l2s: Uuid,
+    oma: Uuid,
     examples: Uuid,
     native: Uuid,
     broken: Uuid,
@@ -181,12 +185,12 @@ impl Writer {
                 "The community library of mathematics for Lean 4. QED verifies each release tag.",
             ),
             (
-                "left-to-solve",
-                "Left to Solve",
-                "catalogue",
-                "https://lefttosolve.com",
+                "open-math-agents",
+                "open-math-agents",
+                "repository",
+                PAIRS_REPO,
                 "Apache-2.0 (Lean files); problem texts from OEIS, MathOverflow and Mathematics Stack Exchange are CC BY-SA 4.0",
-                "A catalogue of open problems stated in Lean, with the proofs agents submit for them. QED checks each proof against its statement as a pair.",
+                "A Lean repository of problem statements and proofs of them. QED checks each proof file against its statement file as a pair.",
             ),
             (
                 "physlib",
@@ -284,7 +288,7 @@ impl Writer {
         let tx = &mut self.tx;
         Ok(Projects {
             mathlib: p(tx, "mathlib", "mathlib", "Mathlib", Some("https://github.com/leanprover-community/mathlib4"), Some("https://leanprover-community.github.io"), "Apache-2.0", "The community library of mathematics for Lean 4.", &["mathematics"]).await?,
-            l2s: p(tx, "left-to-solve", "left-to-solve", "Left to Solve", Some("https://github.com/lefttosolve2/open-math-agents"), Some("https://lefttosolve.com"), "Apache-2.0", "Open problems stated in Lean, each checked as a pair: the catalogue's statement and a submitted solution.", &["mathematics"]).await?,
+            oma: p(tx, "open-math-agents", "open-math-agents", "open-math-agents", Some(PAIRS_REPO), None, "Apache-2.0", "Lean statements of problems and proofs of them. Each proof is checked as a pair: the repository's statement file and its proof file.", &["mathematics"]).await?,
             examples: p(tx, "qed-dev-examples", "submissions", "QED development examples", None, None, "Apache-2.0", "A small core-Lean project used as a development fixture. Its run was made locally with Lean 4.36.0 and its six kernels.", &["mathematics/arithmetic"]).await?,
             native: p(tx, "qed-dev-native", "submissions", "QED native_decide example", None, None, "Apache-2.0", "A one-theorem fixture proved with native_decide, which adds the axiom Lean.ofReduceBool.", &["computer-science"]).await?,
             broken: p(tx, "qed-dev-broken", "submissions", "QED failing example", None, None, "Apache-2.0", "A fixture whose build fails, to show a failed run.", &["mathematics/arithmetic"]).await?,
@@ -969,8 +973,8 @@ impl Writer {
         Ok(n)
     }
 
-    /// The Left to Solve catalogue: every proof as a pending pair, and the attested ones verified.
-    async fn left_to_solve(
+    /// The repository's proofs: every proof as a pending pair, and the attested ones verified.
+    async fn repository_pairs(
         &mut self,
         p: &Projects,
         data: &Value,
@@ -995,18 +999,18 @@ impl Writer {
             states.push(state.to_string());
             payloads.push(json!({
                 "fixture": true,
-                "upstream": {"repo": "https://github.com/lefttosolve2/open-math-agents", "commit": commit, "pr": r["pr"], "merged_at": r["merged_at"]},
+                "upstream": {"repo": PAIRS_REPO, "commit": commit, "pr": r["pr"], "merged_at": r["merged_at"]},
                 "problem": r["problem"], "title": r["title"], "polarity": r["polarity"],
-                "credit": {"solver": r["solver"], "agent": r["agent"], "model": r["model"], "note": "As Left to Solve records it. Not verified by QED."},
+                "credit": {"solver": r["solver"], "agent": r["agent"], "model": r["model"]},
                 "statement": r["statement"], "statement_sha256": r["statement_sha256"], "proof_sha256": r["proof_sha256"],
                 "imports": r["imports"], "source": r["source"], "fields": r["fields"], "url": r["url"]
             }));
         }
         let ids: Vec<(Uuid, String)> = sqlx::query_as(
             "insert into candidates (source_id, external_id, kind, project_id, payload, state, created_at, updated_at)
-             select 'left-to-solve', e, 'pair', $1, p, s, $5, $5 from unnest($2::text[], $3::jsonb[], $4::text[]) as x(e, p, s)
+             select 'open-math-agents', e, 'pair', $1, p, s, $5, $5 from unnest($2::text[], $3::jsonb[], $4::text[]) as x(e, p, s)
              returning id, external_id")
-            .bind(p.l2s).bind(&ext).bind(&payloads).bind(&states).bind(t("2026-11-29T12:41:00Z"))
+            .bind(p.oma).bind(&ext).bind(&payloads).bind(&states).bind(t("2026-11-29T12:41:00Z"))
             .fetch_all(&mut *self.tx).await?;
         let by_ext: HashMap<String, Uuid> = ids.into_iter().map(|(i, e)| (e, i)).collect();
         let mut theorems = 0;
@@ -1150,7 +1154,7 @@ impl Writer {
             ));
             let att = json!({
                 "schema": "qed.attestation/dev-fixture", "fixture": true, "note": FIXTURE_NOTE,
-                "subject": {"kind": "pair", "source": "left-to-solve", "problem": r["problem"], "target": target,
+                "subject": {"kind": "pair", "source": "open-math-agents", "problem": r["problem"], "target": target,
                             "statement_sha256": r["statement_sha256"], "proof_sha256": r["proof_sha256"]},
                 "environment": {"id": "v4.33.1-0df444a3", "toolchain": "leanprover/lean4:v4.33.1"},
                 "claim": {"result": "pass", "polarity": polarity, "axioms": axioms, "statement_match": a["claim"]["statement_match"]},
@@ -1185,8 +1189,8 @@ impl Writer {
             ];
             let title = r["title"].as_str();
             self.theorem(
-                p.l2s,
-                "left-to-solve",
+                p.oma,
+                "open-math-agents",
                 &target,
                 title,
                 &fields,
@@ -1225,7 +1229,7 @@ impl Writer {
             s["status"] = json!("no_verdict");
             steps.push(s);
             let att = json!({"schema": "qed.attestation/dev-fixture", "fixture": true, "note": FIXTURE_NOTE,
-                "subject": {"kind": "pair", "source": "left-to-solve", "candidate": key}, "claim": {"result": "fault"}, "steps": steps});
+                "subject": {"kind": "pair", "source": "open-math-agents", "candidate": key}, "claim": {"result": "fault"}, "steps": steps});
             self.verification(
                 Some(cand),
                 None,

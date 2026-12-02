@@ -5,7 +5,9 @@ use serde::Serialize;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-use super::LISTED;
+use sqlx::{Postgres, QueryBuilder};
+
+use super::{LISTED, LISTED_SQL};
 
 /// One row of a theorem list.
 #[derive(Debug, Clone, FromRow, Serialize)]
@@ -41,16 +43,69 @@ fn listed() -> Vec<String> {
     LISTED.iter().map(|s| s.to_string()).collect()
 }
 
+/// The sort key of a newest-first list: a page continues after the row with this date and id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecentKey {
+    pub at: DateTime<Utc>,
+    pub id: Uuid,
+}
+
+impl RecentKey {
+    /// The key of a row, when it has a date. Listed theorems always have one.
+    pub fn of(row: &TheoremRow) -> Option<RecentKey> {
+        row.last_verified_at.map(|at| RecentKey { at, id: row.id })
+    }
+
+    /// `<microseconds since 1970>_<uuid>`, for a URL.
+    pub fn encode(&self) -> String {
+        format!("{}_{}", self.at.timestamp_micros(), self.id)
+    }
+
+    pub fn decode(s: &str) -> Option<RecentKey> {
+        let (at, id) = s.split_once('_')?;
+        Some(RecentKey {
+            at: DateTime::from_timestamp_micros(at.parse().ok()?)?,
+            id: id.parse().ok()?,
+        })
+    }
+}
+
+/// Listed theorems newest first, in one project and in any of some fields when given, after
+/// `after`. Reads the partial indexes `web_theorems_listed_recent` and `web_theorems_project_recent`.
+pub async fn recent_page(
+    pool: &PgPool,
+    project: Option<Uuid>,
+    fields: Option<&[String]>,
+    status: Option<&str>,
+    after: Option<RecentKey>,
+    limit: i64,
+) -> Result<Vec<TheoremRow>, sqlx::Error> {
+    let mut q: QueryBuilder<Postgres> =
+        QueryBuilder::new(format!("{ROW_SELECT} where t.status in {LISTED_SQL}"));
+    if let Some(p) = project {
+        q.push(" and t.project_id = ").push_bind(p);
+    }
+    if let Some(f) = fields {
+        q.push(" and t.fields && ").push_bind(f.to_vec());
+    }
+    if let Some(s) = status {
+        q.push(" and t.status = ").push_bind(s.to_string());
+    }
+    if let Some(k) = after {
+        q.push(" and (t.last_verified_at, t.id) < (")
+            .push_bind(k.at)
+            .push(", ")
+            .push_bind(k.id)
+            .push(")");
+    }
+    q.push(" order by t.last_verified_at desc nulls last, t.id desc limit ")
+        .push_bind(limit);
+    q.build_query_as().fetch_all(pool).await
+}
+
 /// The most recently verified listed theorems.
 pub async fn latest(pool: &PgPool, limit: i64) -> Result<Vec<TheoremRow>, sqlx::Error> {
-    let sql = format!(
-        "{ROW_SELECT} where t.status = any($1) order by t.last_verified_at desc nulls last, t.id limit $2"
-    );
-    sqlx::query_as(&sql)
-        .bind(listed())
-        .bind(limit)
-        .fetch_all(pool)
-        .await
+    recent_page(pool, None, None, None, None, limit).await
 }
 
 /// The most recently verified listed theorems, in one project or all (feeds).
@@ -59,72 +114,60 @@ pub async fn recent(
     project: Option<Uuid>,
     limit: i64,
 ) -> Result<Vec<TheoremRow>, sqlx::Error> {
-    let sql = format!(
-        "{ROW_SELECT} where t.status = any($1) and ($2::uuid is null or t.project_id = $2)
-         order by t.last_verified_at desc nulls last, t.id limit $3"
-    );
-    sqlx::query_as(&sql)
-        .bind(listed())
-        .bind(project)
-        .bind(limit)
-        .fetch_all(pool)
-        .await
+    recent_page(pool, project, None, None, None, limit).await
 }
 
-/// A project's listed theorems by name, after `after` (keyset), optionally in one namespace.
+/// What a project's theorem list shows: one namespace or one module, one status, from a name.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectFilter {
+    /// Theorems whose name starts with this namespace and a dot.
+    pub namespace: Option<String>,
+    /// Theorems whose latest declaration is in exactly this module.
+    pub module: Option<String>,
+    /// `verified` or `conditional`.
+    pub status: Option<String>,
+    /// Start at the first name at or after this one ("jump to").
+    pub from: Option<String>,
+    /// Continue after this name (the last name of the previous page).
+    pub after: Option<String>,
+}
+
+/// A project's listed theorems by name (byte order), filtered. Reads `web_theorems_project_name`,
+/// or `web_declarations_module` for one module.
 pub async fn by_project(
     pool: &PgPool,
     project_id: Uuid,
-    namespace: Option<&str>,
-    after: Option<&str>,
+    filter: &ProjectFilter,
     limit: i64,
 ) -> Result<Vec<TheoremRow>, sqlx::Error> {
-    let sql = format!(
-        "{ROW_SELECT} where t.project_id = $1 and t.status = any($2)
-           and ($3::text is null or left(t.name, length($3) + 1) = $3 || '.')
-           and ($4::text is null or t.name > $4)
-         order by t.name limit $5"
-    );
-    sqlx::query_as(&sql)
-        .bind(project_id)
-        .bind(listed())
-        .bind(namespace)
-        .bind(after)
-        .bind(limit)
-        .fetch_all(pool)
-        .await
+    let mut q: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+        "{ROW_SELECT} where t.status in {LISTED_SQL} and t.project_id = "
+    ));
+    q.push_bind(project_id);
+    if let Some(s) = &filter.status {
+        q.push(" and t.status = ").push_bind(s.clone());
+    }
+    if let Some(ns) = &filter.namespace {
+        q.push(" and t.name collate \"C\" > ")
+            .push_bind(format!("{ns}."))
+            .push(" and t.name collate \"C\" < ")
+            .push_bind(format!("{ns}/"));
+    }
+    if let Some(m) = &filter.module {
+        q.push(" and d.module = ").push_bind(m.clone());
+    }
+    if let Some(f) = &filter.from {
+        q.push(" and t.name collate \"C\" >= ").push_bind(f.clone());
+    }
+    if let Some(a) = &filter.after {
+        q.push(" and t.name collate \"C\" > ").push_bind(a.clone());
+    }
+    q.push(" order by t.name collate \"C\" limit ")
+        .push_bind(limit);
+    q.build_query_as().fetch_all(pool).await
 }
 
-/// Listed theorems in any of the given fields, newest first, with offset paging.
-pub async fn by_fields(
-    pool: &PgPool,
-    fields: &[String],
-    limit: i64,
-    offset: i64,
-) -> Result<Vec<TheoremRow>, sqlx::Error> {
-    let sql = format!(
-        "{ROW_SELECT} where t.status = any($1) and t.fields && $2
-         order by t.last_verified_at desc nulls last, t.id limit $3 offset $4"
-    );
-    sqlx::query_as(&sql)
-        .bind(listed())
-        .bind(fields)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(pool)
-        .await
-}
-
-/// Count of listed theorems in any of the given fields.
-pub async fn count_by_fields(pool: &PgPool, fields: &[String]) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("select count(*) from theorems where status = any($1) and fields && $2")
-        .bind(listed())
-        .bind(fields)
-        .fetch_one(pool)
-        .await
-}
-
-/// Every listed theorem's slug and date, for sitemaps, in pages of `limit` after an id.
+/// Every listed theorem's slug and date, for sitemaps.
 #[derive(Debug, Clone, FromRow)]
 pub struct SitemapRow {
     pub id: Uuid,
@@ -132,21 +175,36 @@ pub struct SitemapRow {
     pub last_verified_at: Option<DateTime<Utc>>,
 }
 
-/// One sitemap's worth of listed theorems: the `page`-th block of `size`, ordered by id.
-pub async fn sitemap_page(
-    pool: &PgPool,
-    page: i64,
-    size: i64,
-) -> Result<Vec<SitemapRow>, sqlx::Error> {
-    sqlx::query_as(
-        "select id, slug, last_verified_at from theorems where status = any($1)
-         order by id limit $2 offset $3",
-    )
-    .bind(listed())
-    .bind(size)
-    .bind(page * size)
+/// The first id of each sitemap shard of `size` listed theorems, in id order. One index-only
+/// scan of `web_theorems_listed_id`; callers cache the result.
+pub async fn sitemap_bounds(pool: &PgPool, size: i64) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(&format!(
+        "select id from (
+            select id, row_number() over (order by id) as n from theorems where status in {LISTED_SQL}
+         ) x where n % $1 = 1 order by id"
+    ))
+    .bind(size.max(1))
     .fetch_all(pool)
     .await
+}
+
+/// One sitemap shard: listed theorems with ids from `from` up to (not including) `to`, at most
+/// `limit` of them. A range scan of `web_theorems_listed_id`.
+pub async fn sitemap_shard(
+    pool: &PgPool,
+    from: Uuid,
+    to: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<SitemapRow>, sqlx::Error> {
+    let mut q: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+        "select id, slug, last_verified_at from theorems where status in {LISTED_SQL} and id >= "
+    ));
+    q.push_bind(from);
+    if let Some(to) = to {
+        q.push(" and id < ").push_bind(to);
+    }
+    q.push(" order by id limit ").push_bind(limit);
+    q.build_query_as().fetch_all(pool).await
 }
 
 /// The theorem page: the theorem, its project and source, its latest declaration and run.
@@ -200,12 +258,38 @@ pub struct TheoremDetail {
     pub log_seq: Option<i64>,
     pub candidate_id: Option<Uuid>,
     pub candidate_kind: Option<String>,
-    /// For a pair from a catalogue: where the catalogue keeps it (`{"repo", "commit"}`).
+    /// For a pair read from a repository: where it is kept (`{"repo", "commit"}`).
     pub candidate_upstream: Option<serde_json::Value>,
-    /// The catalogue's id of the problem, for a pair.
+    /// The repository's own id of the problem, for a pair.
     pub candidate_problem: Option<String>,
     /// True when the pair's files were submitted to QED and are served by the API.
     pub candidate_has_files: Option<bool>,
+    /// Who the repository credits for the proof, as it records it. Never checked by QED.
+    pub candidate_credit: Option<serde_json::Value>,
+}
+
+impl TheoremDetail {
+    fn upstream(&self, key: &str) -> Option<String> {
+        self.candidate_upstream
+            .as_ref()
+            .and_then(|u| u.get(key))
+            .and_then(|v| v.as_str())
+            .map(String::from)
+    }
+
+    /// The repository the theorem was read from: the project's, or the pair's upstream one.
+    pub fn repository(&self) -> Option<String> {
+        self.project_repo_url
+            .clone()
+            .or_else(|| self.upstream("repo"))
+    }
+
+    /// The commit QED read: the build's, or the pair's upstream one.
+    pub fn commit(&self) -> Option<String> {
+        self.build_commit
+            .clone()
+            .or_else(|| self.upstream("commit"))
+    }
 }
 
 /// Load a theorem by its slug (`project/Lean.Name`), whatever its status.
@@ -225,7 +309,8 @@ pub async fn detail(pool: &PgPool, slug: &str) -> Result<Option<TheoremDetail>, 
                 coalesce(e.toolchain, b.toolchain) as toolchain, e.packages, e.image_digest,
                 le.seq as log_seq,
                 c.id as candidate_id, c.kind as candidate_kind, c.payload->'upstream' as candidate_upstream,
-                c.payload->>'problem' as candidate_problem, (c.payload ? 'files') as candidate_has_files
+                c.payload->>'problem' as candidate_problem, (c.payload ? 'files') as candidate_has_files,
+                c.payload->'credit' as candidate_credit
          from theorems t
          join projects p on p.id = t.project_id
          join sources s on s.id = p.source_id
@@ -331,34 +416,38 @@ pub async fn by_names(
         .await
 }
 
-/// Listed theorems whose latest declaration uses `name`.
+/// How many dependents `dependents` counts before it stops.
+pub const DEPENDENTS_CAP: i64 = 1000;
+
+/// Listed theorems whose latest declaration uses `name`: up to `limit` of them by name, and their
+/// number up to `DEPENDENTS_CAP` (a constant used everywhere can have hundreds of thousands).
+/// The GIN index `web_declarations_uses` finds them.
 pub async fn dependents(
     pool: &PgPool,
     name: &str,
     limit: i64,
 ) -> Result<(Vec<TheoremLink>, i64), sqlx::Error> {
-    let sql = format!(
-        "{LINK_SELECT} where d.uses @> array[$1]::text[] and t.status = any($2) and t.name <> $1
-         order by t.name limit $3"
+    let found = format!(
+        "select t.id from theorems t join declarations d on d.id = t.latest_declaration_id
+         where d.uses @> array[$1]::text[] and t.status in {LISTED_SQL} and t.name <> $1
+         limit {DEPENDENTS_CAP}"
     );
-    let rows = sqlx::query_as(&sql)
-        .bind(name)
-        .bind(listed())
-        .bind(limit)
-        .fetch_all(pool)
-        .await?;
-    let count: i64 = sqlx::query_scalar(
-        "select count(*) from theorems t join declarations d on d.id = t.latest_declaration_id
-         where d.uses @> array[$1]::text[] and t.status = any($2) and t.name <> $1",
-    )
+    let rows = sqlx::query_as(&format!(
+        "{LINK_SELECT} where t.id in ({found}) order by t.name collate \"C\" limit $2"
+    ))
     .bind(name)
-    .bind(listed())
-    .fetch_one(pool)
+    .bind(limit)
+    .fetch_all(pool)
     .await?;
+    let count: i64 = sqlx::query_scalar(&format!("select count(*) from ({found}) x"))
+        .bind(name)
+        .fetch_one(pool)
+        .await?;
     Ok((rows, count))
 }
 
-/// Listed theorems in the same module, then theorems with similar names.
+/// Listed theorems in the same module, closest names first, then the names next to this one in
+/// its namespace. Both read btree indexes, so the cost does not grow with the registry.
 pub async fn related(
     pool: &PgPool,
     id: Uuid,
@@ -369,51 +458,63 @@ pub async fn related(
     let mut out: Vec<TheoremLink> = Vec::new();
     if let Some(module) = module {
         let sql = format!(
-            "{LINK_SELECT} where d.module = $1 and t.id <> $2 and t.status = any($3)
-             order by similarity(t.name, $4) desc, t.name limit $5"
+            "{LINK_SELECT} where d.module = $1 and t.id <> $2 and t.status in {LISTED_SQL}
+             order by similarity(t.name, $3) desc, t.name limit $4"
         );
         out = sqlx::query_as(&sql)
             .bind(module)
             .bind(id)
-            .bind(listed())
             .bind(name)
             .bind(limit)
             .fetch_all(pool)
             .await?;
     }
-    if (out.len() as i64) < limit {
+    let namespace = name.rsplit_once('.').map(|(ns, _)| ns.to_string());
+    if (out.len() as i64) < limit
+        && let Some(ns) = namespace
+    {
+        let want = limit - out.len() as i64;
         let sql = format!(
-            "{LINK_SELECT} where t.name % $1 and t.id <> $2 and t.status = any($3)
-               and ($4::text is null or d.module is distinct from $4)
-             order by similarity(t.name, $1) desc limit $5"
+            "(select * from ({LINK_SELECT} where t.status in {LISTED_SQL} and t.name collate \"C\" > $1
+               and t.name collate \"C\" < $2 and t.id <> $3
+               and ($5::text is null or d.module is distinct from $5)
+             order by t.name collate \"C\" desc limit $4) a)
+             union all
+             (select * from ({LINK_SELECT} where t.status in {LISTED_SQL} and t.name collate \"C\" > $2
+               and t.name collate \"C\" < $6 and t.id <> $3
+               and ($5::text is null or d.module is distinct from $5)
+             order by t.name collate \"C\" limit $4) b)"
         );
         let more: Vec<TheoremLink> = sqlx::query_as(&sql)
+            .bind(format!("{ns}."))
             .bind(name)
             .bind(id)
-            .bind(listed())
+            .bind(want)
             .bind(module)
-            .bind(limit - out.len() as i64)
+            .bind(format!("{ns}/"))
             .fetch_all(pool)
             .await?;
-        out.extend(more);
+        let seen: std::collections::HashSet<String> = out.iter().map(|l| l.slug.clone()).collect();
+        out.extend(
+            more.into_iter()
+                .filter(|l| !seen.contains(&l.slug))
+                .take(want as usize),
+        );
     }
     Ok(out)
 }
 
-/// Top-level namespaces of a project's listed theorems with counts.
-pub async fn namespaces(
-    pool: &PgPool,
-    project_id: Uuid,
-    limit: i64,
-) -> Result<Vec<(String, i64)>, sqlx::Error> {
-    sqlx::query_as(
-        "select split_part(name, '.', 1) as ns, count(*) as n from theorems
-         where project_id = $1 and status = any($2)
-         group by 1 order by 2 desc, 1 limit $3",
-    )
-    .bind(project_id)
-    .bind(listed())
-    .bind(limit)
-    .fetch_all(pool)
-    .await
+#[cfg(test)]
+mod tests {
+    use super::RecentKey;
+
+    #[test]
+    fn recent_keys_round_trip() {
+        let k = RecentKey {
+            at: chrono::DateTime::from_timestamp_micros(1_795_000_000_123_456).unwrap(),
+            id: uuid::Uuid::nil(),
+        };
+        assert_eq!(RecentKey::decode(&k.encode()), Some(k));
+        assert_eq!(RecentKey::decode("x_y"), None);
+    }
 }

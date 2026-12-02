@@ -1,12 +1,19 @@
-//! Registry search over listed theorems: full text on `theorems.search`, and trigram similarity
-//! on the Lean name, so that `two_le`, `Nat.Prime` and `prime two le` all find
-//! `Nat.Prime.two_le`.
+//! Registry search over listed theorems: full text on `theorems.search` and name prefixes, so
+//! that `two_le`, `Nat.Prime` and `prime two le` all find `Nat.Prime.two_le`.
+//!
+//! The cost is bounded at any registry size. The GIN index `theorems_search` and the btree index
+//! `web_theorems_name_c` find at most `MATCH_CAP` matching theorems; only those are ranked, and a
+//! page continues after the last (score, id), never by `OFFSET`.
 
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use super::theorems::{ROW_SELECT, TheoremRow};
-use super::{LISTED, like_escape};
+use super::{LISTED, LISTED_SQL, like_escape};
+
+/// How many matching theorems a search ranks. A query that matches more says so and asks for
+/// another word or a filter.
+pub const MATCH_CAP: i64 = 2000;
 
 /// Filters for a search.
 #[derive(Debug, Clone, Default)]
@@ -20,7 +27,34 @@ pub struct Filters {
 #[derive(Debug, Clone)]
 pub struct Results {
     pub rows: Vec<TheoremRow>,
+    /// Matches ranked, at most `MATCH_CAP`.
     pub total: i64,
+    /// True when more theorems match than were ranked.
+    pub capped: bool,
+    /// Where the next page starts, when there is one.
+    pub next: Option<SearchKey>,
+}
+
+/// The sort key of a search result: a page continues after this score and id.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SearchKey {
+    pub score: f64,
+    pub id: Uuid,
+}
+
+impl SearchKey {
+    /// `0.8351_<uuid>`, for a URL.
+    pub fn encode(&self) -> String {
+        format!("{}_{}", self.score, self.id)
+    }
+
+    pub fn decode(s: &str) -> Option<SearchKey> {
+        let (score, id) = s.split_once('_')?;
+        Some(SearchKey {
+            score: score.parse().ok().filter(|f: &f64| f.is_finite())?,
+            id: id.parse().ok()?,
+        })
+    }
 }
 
 /// Split a Lean name or a query into words: `Nat.Prime.two_le` gives `Nat Prime two le`.
@@ -52,62 +86,99 @@ pub const SEARCH_VECTOR_SQL: &str = "setweight(to_tsvector('simple', $1), 'A') |
 #[derive(FromRow)]
 struct Scored {
     id: Uuid,
+    score: f64,
+    total: i64,
 }
 
-/// Search listed theorems. `q` may be words, a Lean name or part of one.
+/// True when `q` reads as (part of) a Lean name rather than words: one token, no spaces.
+fn name_like(q: &str) -> bool {
+    !q.is_empty() && !q.contains(char::is_whitespace)
+}
+
+/// Search listed theorems. `q` may be words, a Lean name or the start of one.
 pub async fn search(
     pool: &PgPool,
     q: &str,
     filters: &Filters,
+    after: Option<SearchKey>,
     limit: i64,
-    offset: i64,
 ) -> Result<Results, sqlx::Error> {
     let q = q.trim();
-    let statuses: Vec<String> = match &filters.status {
-        Some(s) if LISTED.contains(&s.as_str()) => vec![s.clone()],
-        _ => LISTED.iter().map(|s| s.to_string()).collect(),
-    };
-    let fields: Option<Vec<String>> = filters.field.clone();
     let tsq = words(q);
-    let like = format!("%{}%", like_escape(q));
-    let base = "
-        from theorems t
-        join projects p on p.id = t.project_id
-        where t.status = any($1)
-          and ($2::text is null or p.slug = $2)
-          and ($3::text[] is null or t.fields && $3)
-          and ($4 = '' or t.search @@ plainto_tsquery('simple', $4) or t.name ilike $5 or t.name % $6)";
-    let total: i64 = sqlx::query_scalar(&format!("select count(*) {base}"))
-        .bind(&statuses)
-        .bind(&filters.project)
-        .bind(&fields)
-        .bind(&tsq)
-        .bind(&like)
-        .bind(q)
-        .fetch_one(pool)
-        .await?;
-    let ids: Vec<Scored> = sqlx::query_as(&format!(
-        "select t.id {base}
-         order by (case when lower(t.name) = lower($6) then 10 else 0 end)
-                + (case when $4 = '' then 0 else ts_rank(t.search, plainto_tsquery('simple', $4)) * 4 end)
-                + similarity(t.name, $6) * 2
-                + (case when t.name ilike $5 then 1 else 0 end) desc,
-                  t.last_verified_at desc nulls last, t.id
-         limit $7 offset $8"
-    ))
-    .bind(&statuses)
-    .bind(&filters.project)
-    .bind(&fields)
-    .bind(&tsq)
-    .bind(&like)
-    .bind(q)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(pool)
-    .await?;
-    let ids: Vec<Uuid> = ids.into_iter().map(|s| s.id).collect();
+    let mut b: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+        "with m as materialized (
+            select t.id, t.name, t.search from theorems t
+            where t.status in {LISTED_SQL}"
+    ));
+    if let Some(s) = filters
+        .status
+        .as_ref()
+        .filter(|s| LISTED.contains(&s.as_str()))
+    {
+        b.push(" and t.status = ").push_bind(s.clone());
+    }
+    if let Some(p) = &filters.project {
+        b.push(" and t.project_id = (select id from projects where slug = ")
+            .push_bind(p.clone())
+            .push(")");
+    }
+    if let Some(f) = &filters.field {
+        b.push(" and t.fields && ").push_bind(f.clone());
+    }
+    b.push(" and (t.search @@ plainto_tsquery('simple', ")
+        .push_bind(tsq.clone())
+        .push(")");
+    if name_like(q) {
+        b.push(" or (t.name collate \"C\" >= ")
+            .push_bind(q.to_string())
+            .push(" and t.name collate \"C\" < ")
+            .push_bind(format!("{q}\u{10FFFF}"))
+            .push(")");
+    }
+    b.push(") limit ").push_bind(MATCH_CAP).push(
+        "), scored as (
+            select id, ((case when lower(name) = lower(",
+    );
+    b.push_bind(q.to_string())
+        .push(") then 10 else 0 end) + ts_rank(search, plainto_tsquery('simple', ")
+        .push_bind(tsq)
+        .push(")) * 4 + similarity(name, ")
+        .push_bind(q.to_string())
+        .push(") * 2 + (case when name ilike ")
+        .push_bind(format!("%{}%", like_escape(q)))
+        .push(
+            " then 1 else 0 end))::float8 as score from m)
+         select id, score, (select count(*) from m) as total from scored",
+        );
+    if let Some(k) = after {
+        b.push(" where (score, id) < (")
+            .push_bind(k.score)
+            .push(", ")
+            .push_bind(k.id)
+            .push(")");
+    }
+    b.push(" order by score desc, id desc limit ")
+        .push_bind(limit + 1);
+    let scored: Vec<Scored> = b.build_query_as().fetch_all(pool).await?;
+    let total = scored.first().map(|s| s.total).unwrap_or(0);
+    let more = scored.len() as i64 > limit;
+    let page: Vec<&Scored> = scored.iter().take(limit as usize).collect();
+    let next = if more {
+        page.last().map(|s| SearchKey {
+            score: s.score,
+            id: s.id,
+        })
+    } else {
+        None
+    };
+    let ids: Vec<Uuid> = page.iter().map(|s| s.id).collect();
     let rows = rows_in_order(pool, &ids).await?;
-    Ok(Results { rows, total })
+    Ok(Results {
+        rows,
+        total,
+        capped: total >= MATCH_CAP,
+        next,
+    })
 }
 
 /// Load theorem rows for ids, keeping the order of `ids`.
@@ -148,6 +219,20 @@ pub async fn by_exact_names(
 #[cfg(test)]
 mod tests {
     use super::words;
+
+    #[test]
+    fn search_keys_round_trip() {
+        let k = super::SearchKey {
+            score: 1.234_567_890_123_456_7,
+            id: uuid::Uuid::nil(),
+        };
+        assert_eq!(super::SearchKey::decode(&k.encode()), Some(k));
+        assert_eq!(
+            super::SearchKey::decode("nan_00000000-0000-0000-0000-000000000000"),
+            None
+        );
+        assert_eq!(super::SearchKey::decode("1.0"), None);
+    }
 
     #[test]
     fn splits_lean_names() {
@@ -229,15 +314,13 @@ pub async fn find_statement(
         return Ok(m);
     };
     let bare = text.trim_start_matches(':').trim().to_string();
-    let ids: Vec<Uuid> = sqlx::query_scalar(
-        "select t.id from theorems t join declarations d on d.id = t.latest_declaration_id
-         where t.status = any($1)
-           and (regexp_replace(trim(d.type_text), '\\s+', ' ', 'g') = $2
-                or regexp_replace(trim(leading ': ' from trim(d.type_text)), '\\s+', ' ', 'g') = $3)
-         limit 50",
-    )
-    .bind(&listed)
-    .bind(&text)
+    // The expression of the index `web_declarations_statement_key`.
+    let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
+        "select t.id from declarations d join theorems t on t.latest_declaration_id = d.id
+         where md5(regexp_replace(trim(leading ': ' from trim(d.type_text)), '\\s+', ' ', 'g')) = md5($1)
+           and t.status in {LISTED_SQL}
+         limit 50"
+    ))
     .bind(&bare)
     .fetch_all(pool)
     .await?;
@@ -251,19 +334,59 @@ pub async fn find_statement(
     .await?;
     let mut exclude: Vec<Uuid> = known;
     exclude.extend(m.by_text.iter().map(|r| r.id));
-    let ids: Vec<Uuid> = sqlx::query_scalar(
-        "select t.id from theorems t join declarations d on d.id = t.latest_declaration_id
-         where t.status = any($1) and d.type_text % $2 and not (t.id = any($3))
-         order by similarity(d.type_text, $2) desc limit $4",
-    )
-    .bind(&listed)
-    .bind(&bare)
-    .bind(&exclude)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
-    m.similar = rows_in_order(pool, &ids).await?;
+    // Closest statements: theorems that share the statement's distinctive words (the GIN index
+    // `theorems_search`, at most MATCH_CAP of them), ranked by trigram similarity of the text.
+    let tokens = statement_tokens(&bare);
+    for joiner in [" & ", " | "] {
+        if tokens.is_empty() || m.similar.len() as i64 >= limit {
+            break;
+        }
+        let tsq = tokens
+            .iter()
+            .map(|t| format!("'{t}'"))
+            .collect::<Vec<_>>()
+            .join(joiner);
+        let mut skip = exclude.clone();
+        skip.extend(m.similar.iter().map(|r| r.id));
+        let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "with c as materialized (
+                select t.id, d.type_text from theorems t join declarations d on d.id = t.latest_declaration_id
+                where t.status in {LISTED_SQL} and t.search @@ to_tsquery('simple', $1)
+                  and not (t.id = any($2))
+                limit {MATCH_CAP})
+             select id from c order by similarity(type_text, $3) desc, id limit $4"
+        ))
+        .bind(&tsq)
+        .bind(&skip)
+        .bind(&bare)
+        .bind(limit - m.similar.len() as i64)
+        .fetch_all(pool)
+        .await?;
+        m.similar.extend(rows_in_order(pool, &ids).await?);
+    }
     Ok(m)
+}
+
+/// The words of a statement that say what it is about: names and words of three or more letters
+/// or digits, at most eight, longest first. Bound variables and symbols are left out.
+pub fn statement_tokens(statement: &str) -> Vec<String> {
+    const COMMON: &[&str] = &[
+        "fun", "Type", "Prop", "Sort", "then", "else", "have", "show", "from",
+    ];
+    let mut out: Vec<String> = Vec::new();
+    for w in words(statement).split_whitespace() {
+        let t: String = w.chars().filter(|c| c.is_alphanumeric()).collect();
+        if t.chars().count() >= 3
+            && t.chars().any(char::is_alphabetic)
+            && !COMMON.contains(&t.as_str())
+            && !out.iter().any(|o| o.eq_ignore_ascii_case(&t))
+        {
+            out.push(t);
+        }
+    }
+    out.sort_by_key(|t| std::cmp::Reverse(t.chars().count()));
+    out.truncate(8);
+    out.into_iter().map(|t| t.to_lowercase()).collect()
 }
 
 #[cfg(test)]
@@ -285,6 +408,11 @@ mod statement_tests {
             "∀ n : ℕ, n + 0 = n"
         );
         assert!(is_sha256(&"a".repeat(64)));
+        assert_eq!(
+            statement_tokens("(p : ℕ) (hp : p.Prime) : 2 ≤ p"),
+            vec!["prime".to_string()]
+        );
+        assert!(statement_tokens("∀ n : ℕ, n + 0 = n").is_empty());
         assert!(!is_sha256("abc"));
     }
 }

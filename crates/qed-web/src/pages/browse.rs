@@ -4,7 +4,7 @@ use askama::Template;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use qed_core::read::{fields, registry, theorems};
+use qed_core::read::{fields, registry, stats, theorems};
 use serde::Deserialize;
 
 use super::{
@@ -59,8 +59,53 @@ pub async fn projects(State(st): State<Shared>) -> Response {
 
 #[derive(Deserialize, Default)]
 pub struct ProjectQuery {
+    /// Continue after this name.
     pub after: Option<String>,
+    /// Start at the first name at or after this one.
+    pub from: Option<String>,
+    /// One namespace: `Nat.Prime`.
     pub ns: Option<String>,
+    /// One module, or a module prefix to browse: `Mathlib.Data.Nat`.
+    pub module: Option<String>,
+    /// `verified` or `conditional`.
+    pub status: Option<String>,
+}
+
+impl ProjectQuery {
+    fn clean(v: &Option<String>) -> Option<String> {
+        v.as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.len() <= 400)
+    }
+
+    /// The filter parameters as a query string (without `after` and `from`), starting with `?`.
+    fn scope(&self, extra: &[(&str, &str)]) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for (k, v) in [
+            ("ns", &self.ns),
+            ("module", &self.module),
+            ("status", &self.status),
+        ] {
+            if let Some(v) = Self::clean(v) {
+                parts.push(format!("{k}={}", util::q(&v)));
+            }
+        }
+        for (k, v) in extra {
+            parts.push(format!("{k}={}", util::q(v)));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", parts.join("&"))
+        }
+    }
+}
+
+/// A namespace or module link with its count.
+pub struct Group {
+    pub label: String,
+    pub href: String,
+    pub count: String,
 }
 
 pub struct BuildRow {
@@ -87,13 +132,27 @@ pub struct ProjectPage {
     pub conditional: i64,
     pub first: String,
     pub last: String,
-    pub namespaces: Vec<(String, String, String)>,
-    pub ns: Option<String>,
+    pub counted_at: String,
+    /// Where the list is: links from the whole project down to the current namespace or module.
+    pub scope: Vec<(String, String)>,
+    pub scope_label: Option<String>,
+    pub namespaces: Vec<Group>,
+    pub namespaces_more: String,
+    pub modules: Vec<Group>,
+    pub modules_more: String,
+    pub ns: String,
+    pub module: String,
+    pub status: String,
+    pub from: String,
+    pub list_note: Option<String>,
     pub rows: Vec<Row>,
     pub next: Option<String>,
+    pub first_page: Option<String>,
     pub builds: Vec<BuildRow>,
     pub feed: String,
 }
+
+const GROUPS_SHOWN: usize = 60;
 
 pub async fn project(
     State(st): State<Shared>,
@@ -113,22 +172,91 @@ pub async fn project(
                 "Projects appear here once QED has verified at least one of their theorems.",
             ));
         };
-        let rows = theorems::by_project(&st.db, p.id, q.ns.as_deref(), q.after.as_deref(), PAGE + 1).await?;
+        let ns = ProjectQuery::clean(&q.ns);
+        let module = ProjectQuery::clean(&q.module);
+        let status = ProjectQuery::clean(&q.status).filter(|s| qed_core::read::LISTED.contains(&s.as_str()));
+        let from = ProjectQuery::clean(&q.from);
+        let base = format!("/p/{}", util::seg(&p.slug));
+        let is_module = match &module {
+            Some(m) => stats::is_module(&st.db, p.id, m).await?,
+            None => false,
+        };
+        // A module prefix that is not itself a module only browses; a list needs one module.
+        let lists = module.is_none() || is_module;
+        let filter = theorems::ProjectFilter {
+            namespace: ns.clone(),
+            module: module.clone().filter(|_| is_module),
+            status: status.clone(),
+            from: from.clone(),
+            after: ProjectQuery::clean(&q.after),
+        };
+        let rows = if lists { theorems::by_project(&st.db, p.id, &filter, PAGE + 1).await? } else { vec![] };
         let more = rows.len() as i64 > PAGE;
         let rows: Vec<_> = rows.into_iter().take(PAGE as usize).collect();
-        let base = format!("/p/{}", util::seg(&p.slug));
-        let next = if more {
-            rows.last().map(|r| {
-                let mut u = format!("{base}?after={}", util::q(&r.name));
-                if let Some(ns) = &q.ns {
-                    u.push_str(&format!("&ns={}", util::q(ns)));
-                }
-                u
-            })
+        let next = if more { rows.last().map(|r| format!("{base}{}", q.scope(&[("after", &r.name)]))) } else { None };
+        let (nss, ns_total) = if module.is_none() {
+            stats::namespaces(&st.db, p.id, ns.as_deref(), GROUPS_SHOWN as i64).await?
         } else {
-            None
+            (vec![], 0)
         };
-        let nss = theorems::namespaces(&st.db, p.id, 40).await?;
+        let status_q = status.as_ref().map(|s| format!("&status={s}")).unwrap_or_default();
+        let namespaces: Vec<Group> = nss
+            .iter()
+            .map(|n| Group {
+                label: match &ns {
+                    Some(parent) => n.namespace.strip_prefix(&format!("{parent}.")).unwrap_or(&n.namespace).to_string(),
+                    None => n.namespace.clone(),
+                },
+                href: format!("{base}?ns={}{status_q}", util::q(&n.namespace)),
+                count: util::n(n.theorems),
+            })
+            .collect();
+        let namespaces_more = if ns_total > namespaces.len() as i64 {
+            format!("The {} largest of {} namespaces here. To reach another, type its name in Go to name.", namespaces.len(), util::n(ns_total))
+        } else {
+            String::new()
+        };
+        let groups = if ns.is_none() { stats::module_groups(&st.db, p.id, module.as_deref()).await? } else { vec![] };
+        let modules_more = if groups.len() > GROUPS_SHOWN {
+            format!("The first {GROUPS_SHOWN} of {} groups by name. Choose a group to see the modules in it.", util::n(groups.len() as i64))
+        } else {
+            String::new()
+        };
+        let modules: Vec<Group> = groups
+            .iter()
+            .take(GROUPS_SHOWN)
+            .map(|g| Group {
+                label: match &module {
+                    Some(m) => g.module.strip_prefix(&format!("{m}.")).unwrap_or(&g.module).to_string(),
+                    None => g.module.clone(),
+                },
+                href: format!("{base}?module={}", util::q(&g.module)),
+                count: util::n(g.theorems),
+            })
+            .collect();
+        let mut scope = vec![(p.name.clone(), base.clone())];
+        if let Some(full) = ns.clone().or(module.clone()) {
+            let key = if ns.is_some() { "ns" } else { "module" };
+            let mut acc = String::new();
+            for part in full.split('.') {
+                if !acc.is_empty() {
+                    acc.push('.');
+                }
+                acc.push_str(part);
+                scope.push((part.to_string(), format!("{base}?{key}={}", util::q(&acc))));
+            }
+        }
+        let scope_label = match (&ns, &module) {
+            (Some(n), _) => Some(format!("namespace {n}")),
+            (None, Some(m)) => Some(format!("module {m}")),
+            _ => None,
+        };
+        let list_note = (!lists).then(|| {
+            format!(
+                "{} is a group of modules. Choose a module to list its theorems.",
+                module.clone().unwrap_or_default()
+            )
+        });
         let builds = registry::builds(&st.db, p.id, 10).await?;
         if as_md {
             let mut md = format!("# {}\n\n{}\n\n{} verified theorems. Source: {}.\n\n", p.name, p.description.clone().unwrap_or_default(), p.theorems, p.source_name);
@@ -140,9 +268,9 @@ pub async fn project(
             }
             return Ok(markdown(md, &st.cfg.url(&base), None));
         }
-        let paged = q.after.is_some() || q.ns.is_some();
-        let title = match &q.ns {
-            Some(ns) => format!("{}: theorems in {ns}", p.name),
+        let narrowed = q.after.is_some() || from.is_some() || status.is_some();
+        let title = match &scope_label {
+            Some(l) => format!("{}, {l}", p.name),
             None => p.name.clone(),
         };
         let description = format!(
@@ -152,19 +280,27 @@ pub async fn project(
             p.latest_commit.as_deref().map(|c| format!(" at commit {}", util::short(c, 8))).unwrap_or_default(),
             p.description.clone().unwrap_or_default()
         );
+        let description = match (&scope_label, &ns) {
+            (Some(l), Some(n)) => match stats::namespace_count(&st.db, p.id, n).await? {
+                Some(c) => format!("{} verified theorems of {} in {l}, listed by name. {description}", util::n(c), p.name),
+                None => format!("The verified theorems of {} in {l}, listed by name. {description}", p.name),
+            },
+            (Some(l), None) => format!("The verified theorems of {} in {l}, listed by name. {description}", p.name),
+            _ => description,
+        };
         let mut meta = Meta::new(&st, &base, &title, &description);
-        if paged {
-            // Deeper pages and namespace filters canonicalise to themselves but stay out of the index.
-            meta.canonical = st.cfg.url(&format!(
-                "{base}{}",
-                match (&q.ns, &q.after) {
-                    (Some(ns), _) => format!("?ns={}", util::q(ns)),
-                    _ => String::new(),
-                }
-            ));
-            if q.after.is_some() {
-                meta = meta.noindex();
+        // A namespace or a module is a page of its own. A status filter, a jump or a later page is
+        // a view of one and stays out of the index.
+        meta.canonical = st.cfg.url(&format!(
+            "{base}{}",
+            match (&ns, &module) {
+                (Some(n), _) => format!("?ns={}", util::q(n)),
+                (None, Some(m)) => format!("?module={}", util::q(m)),
+                _ => String::new(),
             }
+        ));
+        if narrowed || !lists {
+            meta = meta.noindex();
         }
         meta.markdown = Some(format!("{base}.md"));
         meta.feed = Some((format!("{}: recently verified", p.name), format!("{base}/feed.xml")));
@@ -191,9 +327,20 @@ pub async fn project(
             conditional: p.conditional,
             first: util::day_opt(&p.first_verified_at),
             last: util::day_opt(&p.last_verified_at),
-            namespaces: nss.iter().map(|(ns, n)| (ns.clone(), format!("{base}?ns={}", util::q(ns)), util::n(*n))).collect(),
-            ns: q.ns.clone(),
+            counted_at: st.counts().await.ok().and_then(|c| c.counted_at).map(|d| util::when(&d)).unwrap_or_default(),
+            scope,
+            scope_label,
+            namespaces,
+            namespaces_more,
+            modules,
+            modules_more,
+            ns: ns.unwrap_or_default(),
+            module: module.unwrap_or_default(),
+            status: status.unwrap_or_default(),
+            from: from.unwrap_or_default(),
+            list_note,
             rows: rows.iter().map(Row::from).collect(),
+            first_page: (q.after.is_some() || q.from.is_some()).then(|| format!("{base}{}", q.scope(&[]))),
             next,
             builds: builds
                 .iter()
@@ -362,7 +509,7 @@ pub struct SourcesPage {
 fn kind_word(k: &str) -> &'static str {
     match k {
         "library" => "Library",
-        "catalogue" => "Catalogue of problems",
+        "catalogue" => "Collection of problems",
         "feed" => "Feed",
         "submissions" => "Direct submissions",
         "repository" => "Repository",
@@ -373,7 +520,7 @@ fn kind_word(k: &str) -> &'static str {
 pub async fn sources(State(st): State<Shared>) -> Response {
     let r: PageResult = async {
         let ss = registry::sources(&st.db).await?;
-        let meta = Meta::new(&st, "/s", "Sources", "Where QED's candidates come from: libraries, catalogues of problems, feeds and direct submissions. Each source is listed with what QED has verified from it so far.");
+        let meta = Meta::new(&st, "/s", "Sources", "Where QED's candidates come from: libraries, repositories and direct submissions. Each source is listed with what QED has verified from it so far.");
         let crumbs = vec![("QED".to_string(), "/".to_string()), ("Sources".to_string(), "/s".to_string())];
         let meta = meta.ld(serde_json::json!({"@context": "https://schema.org", "@graph": [{"@type": "CollectionPage", "name": "Sources", "url": st.cfg.url("/s")}, breadcrumb_ld(&st, &crumbs)]}));
         let sources = ss
@@ -486,11 +633,7 @@ async fn field_counts(st: &Shared) -> Result<Vec<(String, i64)>, sqlx::Error> {
 }
 
 fn count_in(fc: &[(String, i64)], id: &str) -> i64 {
-    let ids = fields::matching_ids(id);
-    fc.iter()
-        .filter(|(f, _)| ids.contains(f))
-        .map(|(_, n)| *n)
-        .sum()
+    qed_core::read::stats::count_in(fc, id)
 }
 
 pub async fn fields_index(State(st): State<Shared>) -> Response {
@@ -524,7 +667,8 @@ pub async fn fields_index(State(st): State<Shared>) -> Response {
 
 #[derive(Deserialize, Default)]
 pub struct PageQuery {
-    pub page: Option<i64>,
+    /// Continue after this row: the `next` cursor of the previous page.
+    pub after: Option<String>,
 }
 
 #[derive(Template)]
@@ -539,9 +683,9 @@ pub struct FieldPage {
     pub total: i64,
     pub areas: Vec<(String, String, String)>,
     pub rows: Vec<Row>,
-    pub prev: Option<String>,
+    pub first_page: Option<String>,
     pub next: Option<String>,
-    pub page: i64,
+    pub later: bool,
 }
 
 pub async fn field(
@@ -555,9 +699,12 @@ pub async fn field(
             return Err(PageError::not_found(format!("QED has no field called {id}"), "The fields page lists every field and area."));
         };
         let ids = fields::matching_ids(f.id);
-        let total = theorems::count_by_fields(&st.db, &ids).await?;
-        let page = q.page.unwrap_or(1).max(1);
-        let rows = theorems::by_fields(&st.db, &ids, PAGE, (page - 1) * PAGE).await?;
+        let total = stats::field(&st.db, f.id).await?;
+        let after = q.after.as_deref().and_then(theorems::RecentKey::decode);
+        let rows = theorems::recent_page(&st.db, None, Some(&ids), None, after, PAGE + 1).await?;
+        let more = rows.len() as i64 > PAGE;
+        let rows: Vec<_> = rows.into_iter().take(PAGE as usize).collect();
+        let next = if more { rows.last().and_then(theorems::RecentKey::of).map(|k| format!("{path}?after={}", k.encode())) } else { None };
         let fc = field_counts(&st).await?;
         let areas: Vec<(String, String, String)> = if f.is_top() {
             fields::areas(f.id).map(|a| (a.name.to_string(), format!("/f/{}", a.id), util::n(count_in(&fc, a.id)))).collect()
@@ -575,18 +722,14 @@ pub async fn field(
             None => f.name.to_string(),
         };
         let mut meta = Meta::new(&st, &path, &title, &format!("{} {} verified by QED in {}.", f.blurb, util::plural(total, "theorem", "theorems"), f.name.to_lowercase()));
-        if page > 1 {
-            meta.canonical = st.cfg.url(&format!("{path}?page={page}"));
-            meta.title = format!("{title}, page {page} · QED");
-        }
-        if total == 0 {
+        // Later pages move as theorems are verified, so only the first page is indexed.
+        if after.is_some() || total == 0 {
             meta = meta.noindex();
         }
         let robots = meta.robots;
         let meta = meta.ld(serde_json::json!({"@context": "https://schema.org", "@graph": [
             {"@type": "CollectionPage", "name": title, "url": st.cfg.url(&path), "about": {"@type": "Thing", "name": f.name}},
             breadcrumb_ld(&st, &crumbs)]}));
-        let pages = (total + PAGE - 1) / PAGE;
         let page_view = FieldPage {
             meta,
             chrome: Chrome::new(&st, "fields", crumbs),
@@ -597,9 +740,9 @@ pub async fn field(
             total,
             areas,
             rows: rows.iter().map(Row::from).collect(),
-            prev: (page > 1).then(|| if page == 2 { path.clone() } else { format!("{path}?page={}", page - 1) }),
-            next: (page < pages).then(|| format!("{path}?page={}", page + 1)),
-            page,
+            first_page: after.is_some().then(|| path.clone()),
+            next,
+            later: after.is_some(),
         };
         Ok(html(&page_view, robots))
     }

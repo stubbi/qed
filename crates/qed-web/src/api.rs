@@ -8,7 +8,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use qed_core::read::{
-    self, fields, kernels, log as qlog, registry, runs, search, submissions, theorems,
+    self, fields, kernels, log as qlog, registry, runs, search, stats, submissions, theorems,
     verifications,
 };
 use serde::{Deserialize, Serialize};
@@ -176,28 +176,116 @@ pub async fn not_found() -> ApiError {
     )
 }
 
-fn cursor_encode(offset: i64) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("o:{offset}"))
+fn cursor_encode(kind: char, key: &str) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("{kind}:{key}"))
 }
 
-fn cursor_decode(c: Option<&str>) -> Result<i64, ApiError> {
+/// The key inside a cursor of `kind`: `s` for ranked search results, `r` for newest-first lists.
+fn cursor_decode(c: Option<&str>, kind: char) -> Result<Option<String>, ApiError> {
     let Some(c) = c.filter(|c| !c.is_empty()) else {
-        return Ok(0);
+        return Ok(None);
     };
     let bad = || {
         ApiError::bad_request(
-            "The cursor is not one QED gave out.",
-            "Pass back next_cursor from the previous page exactly, or leave cursor out to start again.",
+            "The cursor is not one QED gave out for this query.",
+            "Pass back next_cursor from the previous page exactly, with the same q and filters, or leave cursor out to start again.",
         )
     };
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(c)
         .map_err(|_| bad())?;
     let s = String::from_utf8(raw).map_err(|_| bad())?;
-    s.strip_prefix("o:")
-        .and_then(|n| n.parse::<i64>().ok())
-        .filter(|n| *n >= 0)
+    s.strip_prefix(&format!("{kind}:"))
+        .map(|k| Some(k.to_string()))
         .ok_or_else(bad)
+}
+
+/// One page of theorems for the API and MCP.
+pub struct TheoremPage {
+    pub rows: Vec<theorems::TheoremRow>,
+    /// How many match, when QED can say cheaply: up to `search::MATCH_CAP` for a search, the
+    /// project's or the field's count for a list.
+    pub total: Option<i64>,
+    /// True when more theorems match the words than QED ranked.
+    pub capped: bool,
+    pub next_cursor: Option<String>,
+}
+
+/// Ranked matches for `q`, or with no `q` the newest verified theorems, filtered. Both page by
+/// keyset cursor.
+pub async fn theorem_page(
+    st: &AppState,
+    q: &str,
+    filters: &search::Filters,
+    field: Option<&str>,
+    limit: i64,
+    cursor: Option<&str>,
+) -> Result<TheoremPage, ApiError> {
+    if !q.trim().is_empty() {
+        let after = match cursor_decode(cursor, 's')? {
+            Some(k) => Some(search::SearchKey::decode(&k).ok_or_else(|| {
+                ApiError::bad_request(
+                    "The cursor is not one QED gave out.",
+                    "Pass back next_cursor exactly, or leave cursor out to start again.",
+                )
+            })?),
+            None => None,
+        };
+        let r = search::search(&st.db, q, filters, after, limit).await?;
+        return Ok(TheoremPage {
+            total: Some(r.total),
+            capped: r.capped,
+            next_cursor: r.next.map(|k| cursor_encode('s', &k.encode())),
+            rows: r.rows,
+        });
+    }
+    let after = match cursor_decode(cursor, 'r')? {
+        Some(k) => Some(theorems::RecentKey::decode(&k).ok_or_else(|| {
+            ApiError::bad_request(
+                "The cursor is not one QED gave out.",
+                "Pass back next_cursor exactly, or leave cursor out to start again.",
+            )
+        })?),
+        None => None,
+    };
+    let project = match &filters.project {
+        Some(slug) => Some(registry::project(&st.db, slug).await?.ok_or_else(|| {
+            ApiError::not_found(
+                format!("QED has no project {slug}."),
+                "GET /api/v1/projects lists every project with verified theorems.",
+            )
+        })?),
+        None => None,
+    };
+    let rows = theorems::recent_page(
+        &st.db,
+        project.as_ref().map(|p| p.id),
+        filters.field.as_deref(),
+        filters.status.as_deref(),
+        after,
+        limit + 1,
+    )
+    .await?;
+    let more = rows.len() as i64 > limit;
+    let rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
+    let total = match (&project, field, &filters.status) {
+        (Some(p), None, None) => Some(p.theorems),
+        (None, Some(f), None) => Some(stats::field(&st.db, f).await?),
+        (None, None, None) => st.counts().await.ok().map(|c| c.verified + c.conditional),
+        _ => None,
+    };
+    Ok(TheoremPage {
+        next_cursor: if more {
+            rows.last()
+                .and_then(theorems::RecentKey::of)
+                .map(|k| cursor_encode('r', &k.encode()))
+        } else {
+            None
+        },
+        rows,
+        total,
+        capped: false,
+    })
 }
 
 fn limit_of(l: Option<i64>, default: i64) -> Result<i64, ApiError> {
@@ -262,7 +350,6 @@ pub struct ListQuery {
 /// `GET /api/v1/theorems`
 pub async fn list_theorems(State(st): State<Shared>, Query(q): Query<ListQuery>) -> ApiResult {
     let limit = limit_of(q.limit, 20)?;
-    let offset = cursor_decode(q.cursor.as_deref())?;
     if let Some(s) = q.status.as_deref().filter(|s| !s.is_empty())
         && !read::LISTED.contains(&s)
     {
@@ -289,12 +376,14 @@ pub async fn list_theorems(State(st): State<Shared>, Query(q): Query<ListQuery>)
         status: q.status.clone().filter(|s| !s.is_empty()),
     };
     let text = q.q.clone().unwrap_or_default();
-    let r = search::search(&st.db, &text, &filters, limit, offset).await?;
-    let next = (offset + limit < r.total).then(|| cursor_encode(offset + limit));
+    let field = q.field.as_deref().filter(|f| !f.is_empty());
+    let page = theorem_page(&st, &text, &filters, field, limit, q.cursor.as_deref()).await?;
     ok(json!({
-        "items": r.rows.iter().map(|x| item(&st, x)).collect::<Vec<_>>(),
-        "total": r.total,
-        "next_cursor": next,
+        "items": page.rows.iter().map(|x| item(&st, x)).collect::<Vec<_>>(),
+        "total": page.total,
+        "total_is_lower_bound": page.capped,
+        "order": if text.trim().is_empty() { "newest" } else { "relevance" },
+        "next_cursor": page.next_cursor,
     }))
 }
 
@@ -336,7 +425,7 @@ pub async fn theorem_json(st: &AppState, project: &str, name: &str) -> Result<Va
         "module": t.module,
         "file": t.file.clone().or_else(|| t.module.as_deref().map(util::module_file)),
         "line": t.line,
-        "source_url": match (&t.project_repo_url, &t.build_commit, &t.module) {
+        "source_url": match (&t.repository(), &t.commit(), &t.module) {
             (Some(r), Some(c), Some(m)) => util::source_url(r, c, &t.file.clone().unwrap_or_else(|| util::module_file(m)), t.line),
             _ => None,
         },
@@ -351,8 +440,9 @@ pub async fn theorem_json(st: &AppState, project: &str, name: &str) -> Result<Va
             "attestation_sha256": t.attestation_sha256, "log_seq": t.log_seq, "fixture": t.fixture.unwrap_or(false)
         })),
         "environment": {"id": t.environment_id, "toolchain": t.toolchain, "packages": t.packages, "image_digest": t.image_digest, "verifier": t.verifier_version},
-        "commit": t.build_commit,
-        "project_info": {"name": t.project_name, "repository": t.project_repo_url, "homepage": t.project_homepage, "licence": t.project_licence, "url": st.cfg.url(&format!("/p/{}", util::seg(&t.project_slug)))},
+        "commit": t.commit(),
+        "credit": t.candidate_credit.as_ref().map(|c| json!({"as_recorded_by_repository": c, "note": "The repository's own record. QED did not check it."})),
+        "project_info": {"name": t.project_name, "repository": t.repository(), "homepage": t.project_homepage, "licence": t.project_licence, "url": st.cfg.url(&format!("/p/{}", util::seg(&t.project_slug)))},
         "source": {"id": t.source_id, "name": t.source_name, "url": t.source_url, "licence": t.source_licence},
         "uses_listed": deps.iter().filter(|d| d.name != t.name).map(|d| json!({"name": d.name, "url": st.cfg.url(&util::slug_path(&d.slug))})).collect::<Vec<_>>(),
         "uses": uses,
@@ -630,13 +720,7 @@ pub async fn get_project(State(st): State<Shared>, Path(slug): Path<String>) -> 
 /// `GET /api/v1/fields`
 pub async fn list_fields(State(st): State<Shared>) -> ApiResult {
     let fc = registry::field_counts(&st.db).await?;
-    let count = |id: &str| -> i64 {
-        let ids = fields::matching_ids(id);
-        fc.iter()
-            .filter(|(f, _)| ids.contains(f))
-            .map(|(_, n)| *n)
-            .sum()
-    };
+    let count = |id: &str| -> i64 { qed_core::read::stats::count_in(&fc, id) };
     ok(
         json!({"items": fields::FIELDS.iter().map(|f| json!({"id": f.id, "name": f.name, "parent": if f.is_top() { None } else { Some(f.top()) }, "verified_theorems": count(f.id), "page": st.cfg.url(&format!("/f/{}", f.id))})).collect::<Vec<_>>()}),
     )

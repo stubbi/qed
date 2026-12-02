@@ -1,7 +1,7 @@
-"""Turn the Left to Solve catalogue, as the prototype's importer wrote it, into the JSON the seed
+"""Turn the open-math-agents pairs, as the prototype's importer wrote them, into the JSON the seed
 tool reads. Run with python3 -I. Reads only; writes one file.
 
-  python3 -I l2s_extract.py <prototype site/data dir> <attestations dir> <out.json> [--sample N]
+  python3 -I pairs_extract.py <prototype site/data dir> <attestations dir> <out.json> [--sample N]
 """
 import glob, json, os, random, sys
 
@@ -23,6 +23,7 @@ root_by_id = {r[R["id"]]: r for r in roots}
 atts = {}
 for p in glob.glob(os.path.join(attdir, "*.json")):
     a = json.load(open(p))
+    a["subject"]["source"] = "open-math-agents"
     atts[a["subject"]["entry"]] = a
 
 keys = [e[C["key"]] for e in entries]

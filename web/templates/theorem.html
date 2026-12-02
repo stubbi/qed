@@ -177,6 +177,7 @@
     <dt>Source</dt><dd><a href="{{ source_href }}">{{ source }}</a></dd>
     <dt>Licence</dt><dd>{{ project_licence }}</dd>
     {%- if let Some(r) = repo_url %}<dt>Repository</dt><dd><a href="{{ r }}">{{ r }}</a></dd>{% endif %}
+    {%- if let Some(c) = credit %}<dt>Credit</dt><dd>{{ c }}<br><span class="small dim">The repository's own record. QED did not check it.</span></dd>{% endif %}
     {%- if let Some(c) = commit %}<dt>Commit</dt><dd>{% if let Some(h) = commit_href %}<a href="{{ h }}" title="{{ c }}"><code>{{ commit_short }}</code></a>{% else %}<code title="{{ c }}">{{ commit_short }}</code>{% endif %}</dd>{% endif %}
   </dl>
   <p class="small dim mt">The proof is the work of the project's authors. QED only checked it.</p>
