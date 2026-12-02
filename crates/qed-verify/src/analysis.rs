@@ -440,7 +440,7 @@ mod tests {
         ] {
             assert!(is_auxiliary(aux), "{aux}");
         }
-        for real in ["Nat.add_comm", "OMA.solution", "Foo.matches"] {
+        for real in ["Nat.add_comm", "Cat.solution", "Foo.matches"] {
             assert!(!is_auxiliary(real), "{real}");
         }
     }

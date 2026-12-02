@@ -1,0 +1,175 @@
+//! The worker's adapters, chosen once at start-up, and its loops.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use qed_core::blob::{BlobStore, LocalBlobStore, S3BlobStore};
+use qed_core::db::jobs;
+use qed_core::log::LogSigner;
+use qed_core::rekor::{HttpRekor, MemoryLog, TransparencyLog};
+use qed_verify::local::Sandbox;
+use qed_verify::pipeline::{Executor, LocalExecutor};
+use sqlx::PgPool;
+
+use crate::config::{Blobs, Config, Environments};
+
+pub struct App {
+    pub pool: PgPool,
+    pub config: Config,
+    pub environments: Environments,
+    pub executor: Arc<dyn Executor>,
+    pub blobs: Arc<dyn BlobStore>,
+    pub signer: Option<LogSigner>,
+    pub rekor: Option<Arc<dyn TransparencyLog>>,
+}
+
+impl App {
+    pub async fn new(config: Config) -> anyhow::Result<App> {
+        let pool = qed_core::db::connect(&config.database_url, 8, 120_000).await?;
+        let environments = Environments::load(&config.environments_dir)?;
+        let blobs: Arc<dyn BlobStore> = match &config.blobs {
+            Blobs::Local(p) => Arc::new(LocalBlobStore::new(p)),
+            Blobs::S3 {
+                bucket,
+                region,
+                endpoint,
+                prefix,
+            } => Arc::new(S3BlobStore::new(
+                bucket,
+                region,
+                endpoint.as_deref(),
+                prefix,
+            )?),
+        };
+        let executor: Arc<dyn Executor> = match config.executor.as_str() {
+            "local" => {
+                let sandbox = match config.sandbox.as_str() {
+                    "bwrap" => {
+                        anyhow::ensure!(
+                            Sandbox::available(),
+                            "QED_SANDBOX=bwrap, but bubblewrap does not work here"
+                        );
+                        Sandbox::Bwrap
+                    }
+                    "none" => Sandbox::None,
+                    other => anyhow::bail!("unknown QED_SANDBOX {other:?}"),
+                };
+                Arc::new(LocalExecutor::new(sandbox))
+            }
+            "kube" => Arc::new(crate::kube::KubeExecutor::new(&config).await?),
+            other => anyhow::bail!("unknown QED_EXECUTOR {other:?}; use local or kube"),
+        };
+        let signer = config
+            .log_key
+            .as_deref()
+            .map(LogSigner::from_seed_base64)
+            .transpose()?;
+        let rekor: Option<Arc<dyn TransparencyLog>> = match config.rekor.as_deref() {
+            None => None,
+            Some("memory") => Some(Arc::new(MemoryLog::default())),
+            Some(url) => Some(Arc::new(HttpRekor::new(url)?)),
+        };
+        Ok(App {
+            pool,
+            config,
+            environments,
+            executor,
+            blobs,
+            signer,
+            rekor,
+        })
+    }
+}
+
+/// Take and run jobs of `class` until `stop`, `slots` at a time.
+pub async fn job_loop(
+    app: Arc<App>,
+    class: String,
+    slots: usize,
+    stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let sem = Arc::new(tokio::sync::Semaphore::new(slots));
+    let kinds = vec![
+        "verify".to_string(),
+        "ingest".to_string(),
+        "sweep".to_string(),
+    ];
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
+        };
+        let job = match jobs::claim(
+            &app.pool,
+            &app.config.worker_id,
+            &kinds,
+            std::slice::from_ref(&class),
+            app.config.lease_secs,
+        )
+        .await
+        {
+            Ok(Some(j)) => j,
+            Ok(None) => {
+                drop(permit);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            Err(e) => {
+                drop(permit);
+                tracing::warn!(error = %e, "claiming a job failed");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+        let app2 = app.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let r = match job.kind.as_str() {
+                "verify" => crate::verify::run(&app2, &job).await,
+                "sweep" => crate::sweep::run(&app2, &job).await,
+                other => Err(anyhow::anyhow!("unknown job kind {other}")),
+            };
+            if let Err(e) = r {
+                tracing::warn!(job = %job.id, kind = %job.kind, error = %format!("{e:#}"), "job failed");
+                if let Err(e2) = jobs::fail(
+                    &app2.pool,
+                    job.id,
+                    &app2.config.worker_id,
+                    &format!("{e:#}"),
+                )
+                .await
+                {
+                    tracing::error!(error = %e2, "recording a job failure failed");
+                }
+            }
+        });
+    }
+}
+
+/// Release expired leases and sign the log head, every `interval`.
+pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool>) {
+    let mut last_sign =
+        std::time::Instant::now() - Duration::from_secs(app.config.head_interval_secs);
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        match jobs::release_expired(&app.pool).await {
+            Ok(n) if n > 0 => tracing::info!(released = n, "released jobs whose lease ran out"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "releasing expired leases failed"),
+        }
+        if last_sign.elapsed() >= Duration::from_secs(app.config.head_interval_secs) {
+            last_sign = std::time::Instant::now();
+            if let Err(e) = crate::signer::sign_and_anchor(&app).await {
+                tracing::warn!(error = %format!("{e:#}"), "signing the log head failed");
+            }
+        }
+        if let Err(e) = crate::metrics::refresh(&app.pool).await {
+            tracing::warn!(error = %e, "refreshing metrics failed");
+        }
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    }
+}

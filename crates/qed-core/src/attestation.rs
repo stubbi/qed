@@ -19,9 +19,9 @@ pub const SCHEMA: &str = "qed.attestation/v3";
 pub struct InputFile {
     /// `challenge` or `solution` for a pair; `source` for a project file QED read itself.
     pub role: String,
-    /// The Lean module the file becomes, e.g. `OMAStatements.S_mo_1`.
+    /// The Lean module the file becomes, e.g. `Statements.S_x`.
     pub module: String,
-    /// The path in the source, e.g. `statements/mo-1.lean`.
+    /// The path in the source repository, e.g. `statements/x.lean`.
     pub path: String,
     pub sha256: String,
     pub bytes: u64,
@@ -32,7 +32,7 @@ pub struct InputFile {
 pub struct PairSubject {
     pub source: String,
     pub external_id: String,
-    /// Where the files came from, e.g. the Left to Solve repository at a commit. Provenance only.
+    /// The repository and commit the files came from. Provenance only.
     pub origin: Option<Origin>,
     /// Challenge modules in build order, then the solution.
     pub inputs: Vec<InputFile>,
@@ -282,13 +282,13 @@ pub(crate) mod tests {
         Attestation {
             schema: SCHEMA.into(),
             subject: Subject::Pair(PairSubject {
-                source: "left-to-solve".into(),
-                external_id: "mo-1".into(),
+                source: "catalogue".into(),
+                external_id: "x-1".into(),
                 origin: None,
                 inputs: vec![],
-                target: "OMA.S_mo_1.main".into(),
-                target_module: "OMAStatements.S_mo_1".into(),
-                candidates: vec!["OMA.solution".into()],
+                target: "Cat.S_x.main".into(),
+                target_module: "CatStatements.S_x".into(),
+                candidates: vec!["Cat.solution".into()],
             }),
             environment: EnvironmentRecord {
                 id: "v4.36.0-00000000".into(),
@@ -315,8 +315,8 @@ pub(crate) mod tests {
                 result: RunResult::Pass,
                 reason: String::new(),
                 polarity: Some("proof".into()),
-                theorem: Some("OMA.solution".into()),
-                target: Some("OMA.S_mo_1.main".into()),
+                theorem: Some("Cat.solution".into()),
+                target: Some("Cat.S_x.main".into()),
                 axioms: vec![],
                 conditional: false,
                 kernels: BTreeMap::new(),

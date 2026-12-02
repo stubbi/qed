@@ -8,7 +8,7 @@ pub use qed_core::attestation::Origin;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceFile {
     pub module: String,
-    /// Where it comes from, for the reader (`statements/mo-1.lean`).
+    /// Where it comes from in its repository, for the reader (`statements/x.lean`).
     pub path: String,
     pub text: String,
 }
@@ -18,11 +18,11 @@ pub struct SourceFile {
 #[serde(rename_all = "snake_case")]
 pub enum PairStyle {
     /// The challenge declares the target (a theorem with `sorry`, or a `def … : Prop`); the solution
-    /// imports it and proves it, or its negation, under one of the candidate names. Left to Solve.
+    /// imports it and proves it, or its negation, under one of the candidate names.
     #[default]
     Statement,
     /// The challenge and the solution declare the same theorems (`theorem_names`); the solution
-    /// proves them with the same statements. `lake comparator`'s own style (Palomar, bounties).
+    /// proves them with the same statements, as `lake comparator` checks them.
     SameName,
 }
 
@@ -103,8 +103,8 @@ mod tests {
     #[test]
     fn module_names_become_safe_paths() {
         assert_eq!(
-            module_path("OMAStatements.S_mo_1").unwrap(),
-            "OMAStatements/S_mo_1.lean"
+            module_path("Statements.S_x_1").unwrap(),
+            "Statements/S_x_1.lean"
         );
         for bad in ["../x", "a/b", "", "A..B", "A.B C", "A.\u{0}", "1A", "A.«x»"] {
             assert!(module_path(bad).is_err(), "{bad:?}");
@@ -114,7 +114,7 @@ mod tests {
     #[test]
     fn challenge_modules_cannot_shadow_libraries() {
         let roots = vec!["Mathlib".to_string()];
-        assert!(check_challenge_module("OMAStatements.S_mo_1", &roots).is_ok());
+        assert!(check_challenge_module("Statements.S_x_1", &roots).is_ok());
         for bad in [
             "Init",
             "Mathlib.Tactic",
