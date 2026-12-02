@@ -42,26 +42,34 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
 pub(crate) mod testdb {
     use super::*;
 
-    /// A pool on a fresh schema of the database at `DATABASE_URL`, or `None` (the test is skipped).
+    /// A pool on a fresh schema of the database at `DATABASE_URL`, or `None` when it is not set
+    /// (the test is skipped). A database that does not answer, or a migration that fails, fails the
+    /// test instead of skipping it.
     pub async fn pool() -> Option<PgPool> {
         let url = std::env::var("DATABASE_URL").ok()?;
-        let admin = connect(&url, 2, 60_000).await.ok()?;
+        let admin = connect(&url, 2, 60_000)
+            .await
+            .expect("DATABASE_URL is set, so the database must answer");
         sqlx::query("create extension if not exists pg_trgm schema public")
             .execute(&admin)
             .await
-            .ok()?;
+            .expect("create pg_trgm");
         let schema = format!("t_{}", uuid::Uuid::new_v4().simple());
         sqlx::query(&format!("create schema {schema}"))
             .execute(&admin)
             .await
-            .ok()?;
+            .expect("create the test's schema");
         let url2 = if url.contains('?') {
             format!("{url}&options=-csearch_path%3D{schema},public")
         } else {
             format!("{url}?options=-csearch_path%3D{schema},public")
         };
-        let pool = connect(&url2, 4, 60_000).await.ok()?;
-        migrate(&pool).await.ok()?;
+        let pool = connect(&url2, 4, 60_000)
+            .await
+            .expect("connect to the test's schema");
+        migrate(&pool)
+            .await
+            .expect("the migrations apply to a fresh schema");
         Some(pool)
     }
 }
