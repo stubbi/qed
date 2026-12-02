@@ -69,6 +69,8 @@ MUTATIONS = [
      "if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'",
      "if: steps.cache.outputs.cache-hit != 'true'", "test_pipeline"),
     ("the image runs as root", "deploy/worker/Dockerfile", "USER 65532:65532", "USER 0", "test_pipeline"),
+    ("local builds use another compiler than CI", "rust-toolchain.toml",
+     'channel = "1.100.1"', 'channel = "1.97.0"', "test_pipeline"),
     # Signatures
     ("the image is not signed", SIGN, 'cosign sign --yes "$ref"\n', "", "test_pipeline"),
     ("the signature is not checked against the image's commit", SIGN,
@@ -125,6 +127,7 @@ def copy():
     scratch = Path(tempfile.mkdtemp(prefix="qed-mutate-"))
     for part in (".github", "scripts", "deploy"):
         shutil.copytree(ROOT / part, scratch / part, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copy(ROOT / "rust-toolchain.toml", scratch / "rust-toolchain.toml")
     (scratch / "docs").mkdir()
     shutil.copy(ROOT / "docs" / "deployment.md", scratch / "docs" / "deployment.md")
     return scratch

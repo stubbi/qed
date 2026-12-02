@@ -6,6 +6,7 @@ behaviour of the scripts is tested in the other files of this directory.
 
 import json
 import re
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -332,6 +333,11 @@ class Dockerfiles(unittest.TestCase):
         version = WORKFLOWS["ci.yaml"]["env"]["RUST_VERSION"]
         for path in self.files:
             self.assertIn(f"/rust:{version}-", path.read_text(), path)
+
+    def test_local_builds_use_the_compiler_ci_uses(self):
+        toolchain = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]
+        self.assertEqual(toolchain["channel"], WORKFLOWS["ci.yaml"]["env"]["RUST_VERSION"])
+        self.assertLessEqual({"rustfmt", "clippy"}, set(toolchain["components"]))
 
 
 class Tools(unittest.TestCase):
