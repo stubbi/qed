@@ -382,7 +382,7 @@ pub async fn resolve_project(st: &AppState, slug: &str) -> Result<registry::Proj
         format!("{hint}GET /api/v1/projects lists every project with verified theorems."),
     )
     .mcp(format!(
-        "{hint}Call search_theorems without a project to search them all."
+        "{hint}Call list_projects for every project, or search_theorems without a project."
     ))
     .suggest(near.into_iter().map(Value::String).collect()))
 }
@@ -1407,13 +1407,7 @@ pub async fn list_projects(State(st): State<Shared>) -> ApiResult {
 
 /// `GET /api/v1/projects/{slug}`
 pub async fn get_project(State(st): State<Shared>, Path(slug): Path<String>) -> ApiResult {
-    match registry::project(&st.db, &slug).await? {
-        Some(p) => ok(project_json(&st, &p)),
-        None => Err(ApiError::not_found(
-            format!("QED has no project {slug}."),
-            "GET /api/v1/projects lists projects with verified theorems.",
-        )),
-    }
+    ok(project_json(&st, &resolve_project(&st, &slug).await?))
 }
 
 /// Every field and area with its count. Shared with MCP.

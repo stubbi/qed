@@ -215,6 +215,14 @@ async fn answers_match_the_generated_schemas() {
         );
     }
 
+    // Project slugs are found in any letter case, and a near miss is named (AGT-14).
+    let r = a.get("/api/v1/projects/MATHLIB").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.contains("\"slug\":\"mathlib\""));
+    let r = a.get("/api/v1/projects/mathlb").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert!(r.body.contains("did_you_mean"), "{}", r.body);
+
     // A run's files: what a witness needs, as JSON.
     let r = a.get(&format!("/api/v1/verifications/{vid}")).await;
     let v: Value = serde_json::from_str(&r.body).expect("json");
