@@ -117,6 +117,17 @@ pub struct RunPage {
 pub async fn get(State(st): State<Shared>, Path(id): Path<String>) -> Response {
     let path = format!("/v/{}", util::seg(&id));
     let r: PageResult = async {
+        // A run that has been sealed since its address was handed out moves to its verification.
+        if let Ok(uuid) = Uuid::parse_str(&id)
+            && verifications::get(&st.db, uuid).await?.is_none()
+            && let Some(sealed) = verifications::of_run(&st.db, uuid).await?
+        {
+            let mut r = StatusCode::SEE_OTHER.into_response();
+            if let Ok(v) = axum::http::HeaderValue::from_str(&format!("/v/{sealed}")) {
+                r.headers_mut().insert(header::LOCATION, v);
+            }
+            return Ok(r);
+        }
         let v = load(&st, &id).await?;
         let page = build(&st, &v).await?;
         Ok(html(&page, Some("noindex, follow")))
@@ -125,23 +136,37 @@ pub async fn get(State(st): State<Shared>, Path(id): Path<String>) -> Response {
     r.unwrap_or_else(|e| e.render(&st, &path))
 }
 
+/// A verification, or a run that is not sealed yet, by id.
 async fn load(st: &AppState, id: &str) -> Result<Verification, PageError> {
     let uuid = Uuid::parse_str(id).map_err(|_| {
         PageError::not_found(format!("{id} is not a verification id"), "Verification ids look like 6f1c2a9e-4b7d-4c1e-9a55-0d2f3b8e7a11. Theorem pages link to theirs.")
     })?;
-    verifications::get(&st.db, uuid).await?.ok_or_else(|| {
-        PageError::not_found(
-            "QED has no verification with this id",
-            "The id may be mistyped. The log lists every verification QED has sealed.",
-        )
-    })
+    if let Some(v) = verifications::get(&st.db, uuid).await? {
+        return Ok(v);
+    }
+    verifications::unsealed_run(&st.db, uuid)
+        .await?
+        .ok_or_else(|| {
+            PageError::not_found(
+                "QED has no verification with this id",
+                "The id may be mistyped. The log lists every verification QED has sealed.",
+            )
+        })
 }
 
 /// Verify a head's signature against the configured public keys.
 pub fn head_valid(st: &AppState, h: &Head) -> Option<bool> {
-    let (_, key) = st.cfg.log_keys.iter().find(|(id, _)| id == &h.key_id)?;
+    use base64::Engine;
+    let keys = st.log_keys();
+    let (_, key) = keys.iter().find(|(id, _)| id == &h.key_id)?;
     let vk = ed25519_dalek::VerifyingKey::from_bytes(key).ok()?;
-    let sig_bytes: [u8; 64] = hex::decode(&h.signature).ok()?.try_into().ok()?;
+    // The worker writes base64 (qed_core::log::SignedHead); development fixtures wrote hex.
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(&h.signature)
+        .ok()
+        .filter(|b| b.len() == 64)
+        .or_else(|| hex::decode(&h.signature).ok())?;
+    let sig_bytes: [u8; 64] = raw.try_into().ok()?;
     let sig = ed25519_dalek::Signature::from_bytes(&sig_bytes);
     Some(vk.verify_strict(h.message().as_bytes(), &sig).is_ok())
 }
@@ -238,7 +263,7 @@ pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError
     let steps = runs::steps(&st.db, v.id, &v.attestation).await?;
     let mut views = Vec::new();
     for s in &steps {
-        let log = runs::step_log(&st.db, v.id, s, &v.attestation).await?;
+        let log = runs::step_log(&st.db, st.blobs.as_deref(), s, &v.attestation).await?;
         views.push(step_view(s, log, &v.id));
     }
     let (result, result_class) = result_word(&v.result);
@@ -281,9 +306,17 @@ pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError
                     (k.clone(), ours.clone(), theirs.clone(), &theirs == ours)
                 })
                 .collect();
-            let agrees = steps_cmp.iter().all(|s| s.3)
+            let mut agrees = steps_cmp.iter().all(|s| s.3)
                 && hashes_cmp.iter().all(|h| h.3)
                 && !hashes_cmp.is_empty();
+            // The server compared the witness's run when it arrived; show that comparison.
+            let (steps_cmp, hashes_cmp) = match &w.agreement {
+                Some(a) => {
+                    agrees = a == "agree";
+                    (w.step_agreement.clone(), w.hash_agreement.clone())
+                }
+                None => (steps_cmp, hashes_cmp),
+            };
             WitnessView {
                 name: w.witness_name.clone(),
                 fingerprint: w
@@ -462,7 +495,8 @@ pub async fn step_log_txt(
                 "Steps are numbered from 1 on the run's page.",
             ));
         };
-        let Some(log) = runs::step_log(&st.db, v.id, s, &v.attestation).await? else {
+        let Some(log) = runs::step_log(&st.db, st.blobs.as_deref(), s, &v.attestation).await?
+        else {
             return Err(PageError::not_found(
                 format!("Step {n} of run {id} kept no log"),
                 "Some steps write nothing; the run's page says which.",
@@ -540,7 +574,10 @@ fn event_stream(st: Shared, id: Uuid) -> impl Stream<Item = Result<Event, Infall
         if n > 0 {
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
-        let v = verifications::get(&st.db, id).await.ok().flatten();
+        let v = match verifications::get(&st.db, id).await.ok().flatten() {
+            Some(v) => Some(v),
+            None => verifications::unsealed_run(&st.db, id).await.ok().flatten(),
+        };
         let Some(v) = v else {
             return Some((
                 Ok(Event::default().event("done").data("{}")),

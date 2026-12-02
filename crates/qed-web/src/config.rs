@@ -32,6 +32,23 @@ pub struct Config {
     pub ip_salt: String,
     /// The source repository, linked from the footer and the docs.
     pub repo_url: String,
+    /// Where finished step logs are.
+    pub blobs: Option<Blobs>,
+}
+
+/// The blob store the worker writes logs, exports and attestations to.
+#[derive(Debug, Clone)]
+pub enum Blobs {
+    /// `QED_ARTIFACTS_BUCKET`, `_ENDPOINT`, `_REGION`, `_PREFIX`; credentials from
+    /// `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+    S3 {
+        bucket: String,
+        region: String,
+        endpoint: Option<String>,
+        prefix: String,
+    },
+    /// `QED_BLOB_DIR`, for development.
+    Local(std::path::PathBuf),
 }
 
 /// The development key that signs fixture log heads. Its private half is published in the seed
@@ -119,6 +136,15 @@ impl Config {
                 .unwrap_or(production),
             ip_salt: ip_salt.unwrap_or_else(|| "qed-dev-salt".into()),
             repo_url: var("QED_REPO_URL").unwrap_or_else(|| "https://github.com/stubbi/qed".into()),
+            blobs: match var("QED_ARTIFACTS_BUCKET") {
+                Some(bucket) => Some(Blobs::S3 {
+                    bucket,
+                    region: var("QED_ARTIFACTS_REGION").unwrap_or_else(|| "nbg1".into()),
+                    endpoint: var("QED_ARTIFACTS_ENDPOINT"),
+                    prefix: var("QED_ARTIFACTS_PREFIX").unwrap_or_default(),
+                }),
+                None => var("QED_BLOB_DIR").map(|d| Blobs::Local(d.into())),
+            },
         })
     }
 
@@ -145,6 +171,7 @@ impl Config {
             trust_proxy: true,
             ip_salt: "test".into(),
             repo_url: "https://github.com/stubbi/qed".into(),
+            blobs: None,
         }
     }
 

@@ -183,12 +183,17 @@ pub async fn status(State(st): State<Shared>, Path(id): Path<String>) -> Respons
             "failed" => ("Did not pass", "fail", "The run finished and a step failed. Nothing from it is listed. The run's page shows the step and its log."),
             "fault" => ("No verdict", "fault", "The run stopped before it reached a verdict, for example at a time or memory limit. This says nothing about the proof."),
             "skipped" => ("Skipped", "fault", "QED did not run this submission. The reason is below."),
+            "parked" => ("Waiting for capacity", "run", "QED does not run work of this size yet. The submission stays in the queue until a worker takes it. The reason is below."),
             _ => ("Unknown", "fault", "QED does not recognise this state."),
         };
         let position = if state == "new" || state == "queued" { submissions::queue_position(&st.db, s.candidate_id.unwrap_or_default()).await? } else { None };
         let runs = match s.candidate_id {
             Some(c) => submissions::runs(&st.db, c).await?,
             None => vec![],
+        };
+        let live = match s.candidate_id {
+            Some(c) => qed_core::read::runs::running_for_candidate(&st.db, c).await?,
+            None => None,
         };
         let listed = match s.candidate_id {
             Some(c) => submissions::listed_theorems(&st.db, c).await?,
@@ -209,12 +214,13 @@ pub async fn status(State(st): State<Shared>, Path(id): Path<String>) -> Respons
             explain: explain.into(),
             reason: s.reason.clone(),
             position,
-            runs: runs
-                .iter()
-                .map(|r| {
+            runs: live
+                .map(|id| (format!("/v/{id}"), "Running", "run", "now".to_string(), String::new(), None))
+                .into_iter()
+                .chain(runs.iter().map(|r| {
                     let (w, c) = result_word(&r.result);
                     (format!("/v/{}", r.id), w, c, util::when(&r.finished_at), strip_html(&marks(&r.kernels), false), r.reason.clone())
-                })
+                }))
                 .collect(),
             listed: listed
                 .into_iter()

@@ -118,7 +118,7 @@ pub async fn index(State(st): State<Shared>, Query(q): Query<LogQuery>) -> Respo
             heads: heads.iter().map(|h| head_view(&st, h)).collect(),
             rows: entries.iter().map(row).collect(),
             older,
-            keys: st.cfg.log_keys.iter().map(|(id, k)| (id.clone(), hex::encode(k))).collect(),
+            keys: st.log_keys().iter().map(|(id, k)| (id.clone(), hex::encode(k))).collect(),
             check,
             origin: st.cfg.origin.clone(),
         };
@@ -202,7 +202,7 @@ pub async fn entry(State(st): State<Shared>, Path(seq): Path<String>) -> Respons
 /// `/log/key.pem`: the public key(s) that sign heads.
 pub async fn key_pem(State(st): State<Shared>) -> Response {
     let mut body = String::new();
-    for (id, k) in &st.cfg.log_keys {
+    for (id, k) in &st.log_keys() {
         body.push_str(&format!("# key_id {id}\n{}", pem(k)));
     }
     (

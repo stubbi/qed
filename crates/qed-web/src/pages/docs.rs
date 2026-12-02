@@ -305,7 +305,7 @@ pub async fn page_markdown(
             md
         }
         "witness.md" => format!(
-            "# Run a witness\n\nRepeat a QED run with qed-verify on a machine QED does not control, sign the result with your own Ed25519 key and POST it to {o}/api/v1/witness-runs. QED shows it beside its own run, step by step and hash by hash, with your name and key fingerprint. QED-operated witnesses are labelled as such.\n\nUntil a server accepts witness runs, the endpoint answers 503 with code unavailable.\n"
+            "# Run a witness\n\nRepeat a QED run with qed-verify on a machine QED does not control, sign the result with your own Ed25519 key and POST it to {o}/api/v1/witness-runs. QED shows it beside its own run, step by step and hash by hash, with your name and key fingerprint. QED-operated witnesses are labelled as such.\n\nQED accepts runs signed by a registered key; any other key is refused with code unknown_witness.\n"
         ),
         _ => {
             return super::PageError::not_found(

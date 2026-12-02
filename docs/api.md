@@ -23,7 +23,7 @@ router disagree. The examples below were run against a development server seeded
 | `POST /api/v1/submissions` | Queue a repository at a commit, or a challenge and a solution |
 | `GET /api/v1/submissions/{id}` | Where a submission stands, its runs and what it listed |
 | `POST /api/v1/check` | One Lean file checked by PISA. QED does not list or log the result |
-| `POST /api/v1/witness-runs` | A signed witness run. Answers `503 unavailable` until the engine stores them |
+| `POST /api/v1/witness-runs` | A signed witness run (`qed.witness-run/v1`). `201` with the agreement; `422 unknown_witness` or `refused`; `409 duplicate` |
 | `GET /api/v1/status` | Database, PISA, queue, workers, candidates and the log head |
 
 Theorem pages and project pages also come as markdown: add `.md`, or send `Accept: text/markdown`.

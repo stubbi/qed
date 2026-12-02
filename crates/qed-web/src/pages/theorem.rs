@@ -199,6 +199,10 @@ fn unlisted(st: &Shared, t: &TheoremDetail) -> Response {
     let path = util::theorem_path(&t.project_slug, &t.name);
     let status = match t.status.as_str() {
         "failed" => "Its latest verification did not pass, so QED does not list it.",
+        "incomplete" => "Its proof uses sorry, so QED does not list it.",
+        "unchecked" => {
+            "Fewer kernels accepted it than QED's listing rule needs, so QED does not list it."
+        }
         _ => "It has not been verified yet, so QED does not list it.",
     }
     .to_string();

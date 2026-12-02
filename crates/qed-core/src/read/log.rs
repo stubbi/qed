@@ -122,8 +122,8 @@ impl Head {
     }
 }
 
-/// Read a Rekor entry from a head row, whichever way the engine names it: a `rekor` object, or
-/// columns `rekor_log_index`, `rekor_uuid`, `rekor_integrated_time`.
+/// Read a head's Rekor entry: the `rekor` object the queries here build from `log_head_anchors`,
+/// or columns `rekor_log_index`, `rekor_uuid`, `rekor_integrated_time` as the fixtures write them.
 fn rekor_of(row: &serde_json::Value) -> Option<Rekor> {
     let obj = row.get("rekor").filter(|v| v.is_object());
     let get_i = |k: &str| {
@@ -146,17 +146,28 @@ fn rekor_of(row: &serde_json::Value) -> Option<Rekor> {
 
 /// The newest signed head.
 pub async fn latest_head(pool: &PgPool) -> Result<Option<Head>, sqlx::Error> {
-    let row: Option<serde_json::Value> =
-        sqlx::query_scalar("select to_jsonb(h.*) from log_heads h order by seq desc limit 1")
-            .fetch_optional(pool)
-            .await?;
+    let row: Option<serde_json::Value> = sqlx::query_scalar(
+        "select to_jsonb(h.*) || coalesce((
+            select jsonb_build_object('rekor', jsonb_build_object(
+                'log_index', a.log_index, 'uuid', a.entry_uuid, 'log_id', a.log_id,
+                'integrated_time', extract(epoch from a.integrated_time)::bigint))
+            from log_head_anchors a where a.seq = h.seq and a.service = 'rekor'), '{}'::jsonb)
+         from log_heads h order by seq desc limit 1",
+    )
+    .fetch_optional(pool)
+    .await?;
     Ok(row.and_then(Head::from_row))
 }
 
 /// The first signed head at or after `seq`: the head that covers that entry.
 pub async fn head_covering(pool: &PgPool, seq: i64) -> Result<Option<Head>, sqlx::Error> {
     let row: Option<serde_json::Value> = sqlx::query_scalar(
-        "select to_jsonb(h.*) from log_heads h where seq >= $1 order by seq limit 1",
+        "select to_jsonb(h.*) || coalesce((
+            select jsonb_build_object('rekor', jsonb_build_object(
+                'log_index', a.log_index, 'uuid', a.entry_uuid, 'log_id', a.log_id,
+                'integrated_time', extract(epoch from a.integrated_time)::bigint))
+            from log_head_anchors a where a.seq = h.seq and a.service = 'rekor'), '{}'::jsonb)
+         from log_heads h where seq >= $1 order by seq limit 1",
     )
     .bind(seq)
     .fetch_optional(pool)
@@ -166,11 +177,17 @@ pub async fn head_covering(pool: &PgPool, seq: i64) -> Result<Option<Head>, sqlx
 
 /// Recent signed heads, newest first.
 pub async fn heads(pool: &PgPool, limit: i64) -> Result<Vec<Head>, sqlx::Error> {
-    let rows: Vec<serde_json::Value> =
-        sqlx::query_scalar("select to_jsonb(h.*) from log_heads h order by seq desc limit $1")
-            .bind(limit)
-            .fetch_all(pool)
-            .await?;
+    let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+        "select to_jsonb(h.*) || coalesce((
+            select jsonb_build_object('rekor', jsonb_build_object(
+                'log_index', a.log_index, 'uuid', a.entry_uuid, 'log_id', a.log_id,
+                'integrated_time', extract(epoch from a.integrated_time)::bigint))
+            from log_head_anchors a where a.seq = h.seq and a.service = 'rekor'), '{}'::jsonb)
+         from log_heads h order by seq desc limit $1",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
     Ok(rows.into_iter().filter_map(Head::from_row).collect())
 }
 

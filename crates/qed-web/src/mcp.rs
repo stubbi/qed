@@ -58,7 +58,7 @@ fn item_schema() -> Value {
         "project": {"type": "string"}, "name": {"type": "string"},
         "slug": {"type": "string", "description": "{project}/{name}, the stable id"},
         "url": {"type": "string"}, "api_url": {"type": "string"},
-        "status": {"type": "string", "enum": ["verified", "conditional", "failed", "pending", "incomplete"]},
+        "status": {"type": "string", "enum": ["verified", "conditional", "failed", "pending", "incomplete", "unchecked"]},
         "statement": {"type": "string", "description": "The declaration as Lean checked it"},
         "module": {"type": ["string", "null"]},
         "first_verified_at": {"type": ["string", "null"], "format": "date-time"},
@@ -130,6 +130,7 @@ pub fn tools() -> Vec<Tool> {
             schema(json!({"type": "object", "properties": {
                 "statement": {"type": "string", "description": "A Lean statement, e.g. \"theorem t (n : ℕ) : n + 0 = n\" or just its type"},
                 "type_sha256": {"type": "string", "description": "SHA-256 of the exported type, 64 hexadecimal digits"},
+                "statement_sha256": {"type": "string", "description": "SHA-256 of the statement: its type and every definition it uses, as theorem records give it"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10}
             }})),
         )
@@ -156,7 +157,7 @@ pub fn tools() -> Vec<Tool> {
             if let Some(o) = p.as_object_mut() {
                 o.extend(json!({
                     "listed": {"type": "boolean"}, "note": {"type": "string"}, "kind": {"type": "string"},
-                    "type_sha256": {"type": ["string", "null"]}, "title": {"type": ["string", "null"]},
+                    "type_sha256": {"type": ["string", "null"]}, "statement_sha256": {"type": ["string", "null"]}, "title": {"type": ["string", "null"]},
                     "docstring": {"type": ["string", "null"]}, "axioms": {"type": "array", "items": {"type": "string"}},
                     "kernel_verdicts": {"type": "array"}, "environment": {"type": "object"},
                     "commit": {"type": ["string", "null"]}, "source_url": {"type": ["string", "null"]},
@@ -407,6 +408,7 @@ impl QedMcp {
                 let b = api::FindBody {
                     statement: arg(&args, "statement").map(String::from),
                     type_sha256: arg(&args, "type_sha256").map(String::from),
+                    statement_sha256: arg(&args, "statement_sha256").map(String::from),
                     limit: args.get("limit").and_then(|v| v.as_i64()),
                 };
                 api::find_statement_json(st, &b).await

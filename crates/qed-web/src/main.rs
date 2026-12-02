@@ -53,8 +53,32 @@ async fn main() -> anyhow::Result<()> {
     let pisa = pisa::from_config(cfg.pisa_url.as_deref(), names);
     let bind = cfg.bind;
     let metrics_bind = cfg.metrics_bind;
-    let st = Arc::new(AppState::new(db, cfg, pisa));
+    let blobs: Option<Arc<dyn qed_core::blob::BlobStore>> = match &cfg.blobs {
+        Some(qed_web::config::Blobs::S3 {
+            bucket,
+            region,
+            endpoint,
+            prefix,
+        }) => Some(Arc::new(qed_core::blob::S3BlobStore::new(
+            bucket,
+            region,
+            endpoint.as_deref(),
+            prefix,
+        )?)),
+        Some(qed_web::config::Blobs::Local(dir)) => {
+            Some(Arc::new(qed_core::blob::LocalBlobStore::new(dir)))
+        }
+        None => None,
+    };
+    let mut state = AppState::new(db, cfg, pisa);
+    if let Some(b) = blobs {
+        state = state.with_blobs(b);
+    }
+    let st = Arc::new(state);
     st.set_fixtures(fixtures);
+    if let Err(e) = st.refresh_log_keys().await {
+        tracing::warn!(error = %e, "reading the published log keys failed");
+    }
     tokio::spawn(refresh_summaries(st.clone()));
     if let Some(addr) = metrics_bind {
         let internal = qed_web::internal_app(st.clone());
@@ -92,6 +116,9 @@ async fn refresh_summaries(st: Arc<AppState>) {
     loop {
         tick.tick().await;
         let started = std::time::Instant::now();
+        if let Err(e) = st.refresh_log_keys().await {
+            tracing::warn!(error = %e, "reading the published log keys failed");
+        }
         match qed_core::read::stats::refresh(&st.db).await {
             Ok(true) => tracing::info!(
                 seconds = started.elapsed().as_secs_f64(),

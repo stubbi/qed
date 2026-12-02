@@ -34,7 +34,9 @@ pub(crate) const ROW_SELECT: &str = "
     select t.id, t.slug, t.name, t.title, t.status, t.fields, t.first_verified_at, t.last_verified_at,
            p.slug as project_slug, p.name as project_name,
            d.type_text, d.kind, d.module, d.axioms,
-           v.kernels, v.id as verification_id
+           case when d.kernels is not null and d.kernels <> '{}'::jsonb
+                then jsonb_build_object('run', v.kernels, 'declaration', d.kernels) else v.kernels end as kernels,
+           v.id as verification_id
     from theorems t
     join projects p on p.id = t.project_id and p.visibility = 'public'
     left join declarations d on d.id = t.latest_declaration_id
@@ -307,6 +309,7 @@ pub struct TheoremDetail {
     pub line: Option<i32>,
     pub type_text: Option<String>,
     pub type_sha256: Option<String>,
+    pub statement_sha256: Option<String>,
     pub value_sha256: Option<String>,
     pub axioms: Option<Vec<String>>,
     pub docstring: Option<String>,
@@ -368,10 +371,14 @@ pub async fn detail(pool: &PgPool, slug: &str) -> Result<Option<TheoremDetail>, 
                 p.id as project_id, p.slug as project_slug, p.name as project_name, p.repo_url as project_repo_url,
                 p.homepage as project_homepage, p.licence as project_licence, p.description as project_description,
                 s.id as source_id, s.name as source_name, s.url as source_url, s.licence as source_licence,
-                d.id as declaration_id, d.kind, d.module, d.file, d.line, d.type_text, d.type_sha256, d.value_sha256,
+                d.id as declaration_id, d.kind, d.module, d.file, d.line, d.type_text, d.type_sha256,
+                coalesce(d.statement_sha256, t.statement_sha256) as statement_sha256, d.value_sha256,
                 d.axioms, d.docstring, d.uses,
                 v.id as verification_id, v.result as verification_result, v.reason as verification_reason,
-                v.verifier_version, v.started_at, v.finished_at, v.kernels, v.stats, v.attestation_sha256,
+                v.verifier_version, v.started_at, v.finished_at,
+                case when d.kernels is not null and d.kernels <> '{}'::jsonb
+                then jsonb_build_object('run', v.kernels, 'declaration', d.kernels) else v.kernels end as kernels,
+                v.stats, v.attestation_sha256,
                 (coalesce(v.attestation->>'fixture', 'false') = 'true') as fixture,
                 b.commit as build_commit,
                 coalesce(v.environment_id, b.environment_id) as environment_id,

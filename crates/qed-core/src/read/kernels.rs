@@ -1,5 +1,12 @@
 //! Kernel verdicts, read from `verifications.kernels`
-//! (`[{"name", "version", "verdict", "seconds"}]`).
+//! (`[{"name", "version", "verdict", "seconds", "counts"}]`).
+//!
+//! The engine names each entry after its step (`kernel:lean-default`, `kernel:lean-4.33.1`,
+//! `kernel:nanoda-4.36`) and records whether it counted toward the result; `compare:comparator` is
+//! a step, not a kernel. A theorem's own verdicts come from its declaration (`declarations.kernels`,
+//! `{step name: "accepted" | "declined"}`, migration 0003): a kernel that declined the
+//! declaration's axioms is shown as declined even though its step passed. Theorem queries pass both
+//! as `{"run": [...], "declaration": {...}}`.
 
 use serde::Serialize;
 
@@ -40,7 +47,9 @@ impl Verdict {
         match word.to_ascii_lowercase().as_str() {
             "accepted" | "accept" | "pass" | "passed" | "ok" => Verdict::Accepted,
             "rejected" | "reject" | "fail" | "failed" | "refused" => Verdict::Rejected,
-            "" | "not_run" | "not run" | "skipped" | "pending" | "queued" => Verdict::NotRun,
+            "" | "not_run" | "not run" | "skipped" | "not_applicable" | "pending" | "queued" => {
+                Verdict::NotRun
+            }
             "unsupported" | "declined" | "unsupported_axiom" | "declined_axiom" => {
                 Verdict::Declined
             }
@@ -80,20 +89,44 @@ pub struct KernelResult {
     pub seconds: Option<f64>,
     pub reason: Option<String>,
     pub about: &'static str,
+    /// False for an advisory kernel, whose verdict is recorded but did not decide the result.
+    pub counts: bool,
 }
 
 /// The six kernels of a verification, in [`KERNELS`] order. Kernels the record does not name are
 /// `NotRun`; kernels the record names that QED does not know are appended.
 pub fn from_json(v: &serde_json::Value) -> Vec<KernelResult> {
-    let items: Vec<&serde_json::Value> =
-        v.as_array().map(|a| a.iter().collect()).unwrap_or_default();
+    let (run, declaration) = match v.get("run") {
+        Some(run) => (run, v.get("declaration")),
+        None => (v, None),
+    };
+    let items: Vec<&serde_json::Value> = run
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|k| {
+                    !k.get("name")
+                        .and_then(|n| n.as_str())
+                        .is_some_and(|n| n.starts_with("compare:"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let counts = |k: &serde_json::Value| k.get("counts").and_then(|c| c.as_bool()) != Some(false);
+    // A counted kernel wins over an advisory one of the same kind (the v4.33.1 profile runs
+    // Lean's kernel twice: v4.33.1's, counted, and v4.36's, advisory).
     let find = |name: &str| {
-        items.iter().find(|k| {
+        let mut found = items.iter().filter(|k| {
             k.get("name")
                 .and_then(|n| n.as_str())
                 .map(|n| normalise(n) == normalise(name))
                 .unwrap_or(false)
-        })
+        });
+        let first = found.next();
+        match first {
+            Some(f) if !counts(f) => found.find(|k| counts(k)).or(Some(f)),
+            other => other,
+        }
     };
     let mut out: Vec<KernelResult> = KERNELS
         .iter()
@@ -107,6 +140,7 @@ pub fn from_json(v: &serde_json::Value) -> Vec<KernelResult> {
                 seconds: None,
                 reason: None,
                 about,
+                counts: true,
             },
         })
         .collect();
@@ -114,6 +148,19 @@ pub fn from_json(v: &serde_json::Value) -> Vec<KernelResult> {
         let name = k.get("name").and_then(|n| n.as_str()).unwrap_or("");
         if !KERNELS.iter().any(|(n, _)| normalise(n) == normalise(name)) && !name.is_empty() {
             out.push(result(name, "", k));
+        }
+    }
+    if let Some(d) = declaration.and_then(|d| d.as_object()) {
+        for (step, word) in d {
+            let Some(word) = word.as_str() else { continue };
+            if let Some(k) = out
+                .iter_mut()
+                .find(|k| normalise(&k.name) == normalise(step))
+            {
+                k.verdict = Verdict::parse(word);
+                k.recorded = word.to_string();
+                k.counts = true;
+            }
         }
     }
     out
@@ -129,10 +176,18 @@ fn result(name: &str, about: &'static str, k: &serde_json::Value) -> KernelResul
         seconds: super::jf64(k, "seconds"),
         reason: super::jstr(k, "reason"),
         about,
+        counts: k.get("counts").and_then(|c| c.as_bool()) != Some(false),
     }
 }
 
 fn normalise(name: &str) -> String {
+    // `kernel:lean-default-4.36` and `kernel:lean4lean-4.33.1` name the kernel and its toolchain.
+    let name = name.strip_prefix("kernel:").unwrap_or(name);
+    let name = name
+        .split('-')
+        .take_while(|part| !part.starts_with(|c: char| c.is_ascii_digit()))
+        .collect::<Vec<_>>()
+        .join("-");
     let n: String = name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -184,5 +239,35 @@ mod tests {
         assert_eq!(ks[3].verdict, Verdict::Rejected);
         assert_eq!(ks[5].verdict, Verdict::NoVerdict);
         assert_eq!(summary(&ks), (2, 4, false));
+    }
+
+    #[test]
+    fn reads_the_engines_step_names_and_a_declarations_own_verdicts() {
+        let run = serde_json::json!([
+            {"name": "kernel:lean-4.33.1", "verdict": "ok", "counts": true, "version": "4.33.1"},
+            {"name": "kernel:lean4lean-4.33.1", "verdict": "ok", "counts": true},
+            {"name": "kernel:lean-default-4.36", "verdict": "fault", "counts": false},
+            {"name": "kernel:nanoda-4.36", "verdict": "ok", "counts": false},
+            {"name": "kernel:con-leche-4.36", "verdict": "ok", "counts": false},
+            {"name": "compare:comparator", "verdict": "not_applicable", "counts": false},
+        ]);
+        let ks = from_json(&run);
+        assert_eq!(ks.len(), 6, "the comparator is not a kernel");
+        assert_eq!((ks[0].verdict, ks[0].counts), (Verdict::Accepted, true));
+        assert_eq!(ks[0].version.as_deref(), Some("4.33.1"));
+        assert_eq!(ks[1].verdict, Verdict::NotRun);
+        assert_eq!((ks[2].verdict, ks[2].counts), (Verdict::Accepted, false));
+        assert_eq!(ks[3].verdict, Verdict::Accepted);
+        let six = serde_json::json!({
+            "run": [
+                {"name": "kernel:lean-default", "verdict": "ok", "counts": true},
+                {"name": "kernel:con-ron", "verdict": "ok", "counts": true},
+            ],
+            "declaration": {"kernel:lean-default": "accepted", "kernel:con-ron": "declined"},
+        });
+        let ks = from_json(&six);
+        assert_eq!(ks[0].verdict, Verdict::Accepted);
+        assert_eq!(ks[5].verdict, Verdict::Declined);
+        assert_eq!(ks[5].recorded, "declined");
     }
 }

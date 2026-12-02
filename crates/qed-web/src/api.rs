@@ -210,7 +210,10 @@ pub async fn read_limits(
 /// as `since=` does not silently return everything.
 const PARAMS: &[(&str, &[&str])] = &[
     ("/theorems", LIST_PARAMS),
-    ("/statements/find", &["statement", "type_sha256", "limit"]),
+    (
+        "/statements/find",
+        &["statement", "type_sha256", "statement_sha256", "limit"],
+    ),
     ("/log/entries", &["after", "limit"]),
 ];
 
@@ -752,6 +755,10 @@ pub async fn theorem_json(st: &AppState, project: &str, name: &str) -> Result<Va
         "failed" => {
             "QED's latest run of this theorem did not pass, so it is not listed. The run says which step failed."
         }
+        "incomplete" => "The proof uses sorry, so QED does not list this theorem.",
+        "unchecked" => {
+            "Fewer kernels accepted this theorem than QED's listing rule needs (docs/verification.md), so it is not listed. The run shows each kernel's verdict."
+        }
         _ => "QED has not finished a run of this theorem, so it is not listed.",
     };
     let more = json!({
@@ -759,6 +766,7 @@ pub async fn theorem_json(st: &AppState, project: &str, name: &str) -> Result<Va
         "note": note,
         "kind": kind,
         "type_sha256": t.type_sha256,
+        "statement_sha256": t.statement_sha256,
         "title": t.title,
         "docstring": t.docstring,
         "docstring_is_authors": true,
@@ -917,7 +925,7 @@ pub async fn step_log_text(st: &AppState, id: &str, n: usize) -> Result<(String,
             format!("Steps are numbered 1 to {}.", steps.len()),
         ));
     };
-    let Some(log) = runs::step_log(&st.db, v.id, s, &v.attestation).await? else {
+    let Some(log) = runs::step_log(&st.db, st.blobs.as_deref(), s, &v.attestation).await? else {
         return Err(ApiError::not_found(
             format!("Step {n} kept no log."),
             "The step list in GET /api/v1/verifications/{id} says which steps have logs.",
@@ -1354,24 +1362,56 @@ pub async fn post_witness(
     if !d.allowed {
         return Err(ApiError::limited(&d, "witness runs an hour"));
     }
-    let _: Value = serde_json::from_slice(&body).map_err(|e| {
+    let sub: qed_core::witness::SignedWitnessRun = serde_json::from_slice(&body).map_err(|e| {
         ApiError::bad_request(
-            format!("The body is not JSON: {e}"),
-            "Send the signed result qed-verify wrote, as JSON.",
+            format!("The body is not a signed witness run: {e}"),
+            "Send the file `qed-verify witness run` wrote, unchanged.",
         )
     })?;
-    if !read::table_exists(&st.db, "witness_runs").await? {
-        let mut e = ApiError::unavailable(
-            "This server does not accept witness runs yet.",
-            "The witness format and its storage are being added. See /witness for the protocol, and try again after the next release.",
-        );
-        e.header("retry-after", "86400".into());
-        return Err(e);
+    use qed_core::db::witness::SubmitError;
+    match qed_core::db::witness::submit(&st.db, &sub).await {
+        Ok((id, agreement)) => {
+            let verification: Option<uuid::Uuid> =
+                sqlx::query_scalar("select verification_id from witness_runs where id = $1")
+                    .bind(id)
+                    .fetch_one(&st.db)
+                    .await?;
+            let mut r = Json(json!({
+                "id": id,
+                "agreement": agreement.as_ref().map(|a| a.verdict).map(|v| serde_json::to_value(v).unwrap_or_default()),
+                "compared_with": verification.map(|v| verification_ref(&st, v)),
+                "detail": agreement,
+            }))
+            .into_response();
+            *r.status_mut() = StatusCode::CREATED;
+            Ok(r)
+        }
+        Err(e @ SubmitError::UnknownWitness(_)) => Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            e.code(),
+            e.to_string(),
+            "Register the witness's public key first; /witness says how.",
+        )),
+        Err(e @ SubmitError::Refused(_)) => Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            e.code(),
+            e.to_string(),
+            "Send the file qed-verify wrote without changing it, signed with the registered key.",
+        )),
+        Err(e @ SubmitError::Duplicate) => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            e.code(),
+            e.to_string(),
+            "Nothing to do: QED has this run already. The run page of the verification shows it.",
+        )),
+        Err(SubmitError::Other(e)) => {
+            tracing::error!(error = %e, "storing a witness run failed");
+            Err(ApiError::unavailable(
+                "The witness run could not be stored.",
+                "Try again in a minute; the status page says whether the database is up.",
+            ))
+        }
     }
-    Err(ApiError::unavailable(
-        "Witness runs are stored by the worker's ingest, which this server does not run yet.",
-        "See /witness. The endpoint will accept runs once the engine's witness ingest is deployed.",
-    ))
 }
 
 /// `GET /api/v1/status`
@@ -1418,6 +1458,7 @@ pub async fn openapi(State(st): State<Shared>) -> Response {
 pub struct FindBody {
     pub statement: Option<String>,
     pub type_sha256: Option<String>,
+    pub statement_sha256: Option<String>,
     pub limit: Option<i64>,
 }
 
@@ -1433,10 +1474,23 @@ pub async fn find_statement_json(st: &AppState, b: &FindBody) -> Result<Value, A
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if statement.is_none() && hash.is_none() {
+    let statement_hash = b
+        .statement_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if statement.is_none() && hash.is_none() && statement_hash.is_none() {
         return Err(ApiError::bad_request(
-            "Give a Lean statement or a type hash.",
-            "Send statement (for example \"theorem t (n : ℕ) : n + 0 = n\") or type_sha256 (64 hexadecimal digits).",
+            "Give a Lean statement or a hash.",
+            "Send statement (for example \"theorem t (n : ℕ) : n + 0 = n\"), statement_sha256 or type_sha256 (64 hexadecimal digits each).",
+        ));
+    }
+    if let Some(h) = statement_hash
+        && !search::is_sha256(h)
+    {
+        return Err(ApiError::bad_request(
+            "statement_sha256 is not 64 hexadecimal digits.",
+            "Send the statement hash as theorem records give it in statement_sha256.",
         ));
     }
     if let Some(h) = hash
@@ -1454,7 +1508,7 @@ pub async fn find_statement_json(st: &AppState, b: &FindBody) -> Result<Value, A
         ));
     }
     let limit = b.limit.unwrap_or(10).clamp(1, 50);
-    let m = search::find_statement(&st.db, statement, hash, limit).await?;
+    let m = search::find_statement(&st.db, statement, hash, statement_hash, limit).await?;
     Ok(statement_answer(st, &m))
 }
 
@@ -1463,7 +1517,9 @@ pub fn answer_text(m: &search::StatementMatches) -> String {
     if let Some(p) = &m.problem {
         return format!("This does not read as a Lean statement: {p} QED compared nothing.");
     }
-    if !m.by_hash.is_empty() {
+    if !m.by_statement.is_empty() {
+        "Yes. QED has verified a theorem with exactly this statement: the same type about the same definitions.".into()
+    } else if !m.by_hash.is_empty() {
         "Yes. QED has verified a theorem with exactly this type.".into()
     } else if !m.by_shape.is_empty() {
         "Probably. QED has verified a theorem whose statement is the same once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside. QED compared the statements as text, so compare the type hash to be sure.".into()
@@ -1474,9 +1530,10 @@ pub fn answer_text(m: &search::StatementMatches) -> String {
 
 fn statement_answer(st: &AppState, m: &search::StatementMatches) -> Value {
     let exact: Vec<Value> = m
-        .by_hash
+        .by_statement
         .iter()
-        .map(|r| (r, "type_sha256"))
+        .map(|r| (r, "statement_sha256"))
+        .chain(m.by_hash.iter().map(|r| (r, "type_sha256")))
         .chain(m.by_shape.iter().map(|r| (r, "same_statement")))
         .map(|(r, how)| {
             let mut v = json!(item(st, r));
@@ -1499,7 +1556,7 @@ fn statement_answer(st: &AppState, m: &search::StatementMatches) -> Value {
         "parsed": m.problem.is_none(),
         "exact": exact,
         "similar": similar,
-        "note": "QED matches by the exported type's SHA-256, then by the statement's text once the theorem name, the names of bound variables and notation such as Nat for ℕ are set aside, then by text similarity with a score from 0 to 1. QED does not elaborate the statement. Only theorems QED verified are searched.",
+        "note": "QED matches by the statement's SHA-256 (the type and every definition it uses), then by the exported type's SHA-256, then by the statement's text once the theorem name, the names of bound variables and notation such as Nat for ℕ are set aside, then by text similarity with a score from 0 to 1. QED does not elaborate the statement. Only theorems QED verified are searched.",
     })
 }
 

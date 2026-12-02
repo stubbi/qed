@@ -1,15 +1,17 @@
 //! The steps of a verification run, their logs, and witness runs by other runners.
 //!
-//! The engine is adding tables for steps, logs and witness runs. Until a table exists, steps come
-//! from the attestation (`steps`, or `run.stages` in `qed.attestation/v2`), logs from the
-//! attestation's `log_tail`, and witness runs are empty. Rows are read as `jsonb`, so the names of
-//! optional columns can settle without breaking the site.
+//! A run the engine recorded has its steps in `run_steps`, the output of a running step in
+//! `run_log_chunks`, and each finished step's log in the blob store under its SHA-256
+//! (docs/verification.md, "Logs"). Development fixtures and older records keep their steps in the
+//! attestation instead (`steps`, or `run.stages` in `qed.attestation/v2`).
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::PgPool;
+use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-use super::{jf64, ji64, jstr, table_exists};
+use super::{jf64, ji64, jstr};
+use crate::blob::BlobStore;
 
 /// The order and names of the steps QED shows for a run.
 pub const STEP_ORDER: &[(&str, &str)] = &[
@@ -97,6 +99,10 @@ pub struct Step {
     /// The row's own id and position, when the step came from the steps table.
     pub step_id: Option<String>,
     pub ordinal: Option<i64>,
+    /// The engine's run this step belongs to, with `ordinal` its `idx`.
+    pub run: Option<Uuid>,
+    /// Why the step ended as it did, in the engine's words.
+    pub reason: Option<String>,
     pub raw: serde_json::Value,
 }
 
@@ -169,9 +175,93 @@ fn step_from(index: usize, v: &serde_json::Value) -> Step {
         peak_memory_mb: jf64(v, "peak_memory_mb").or_else(|| jf64(v, "max_rss_mb")),
         step_id: jstr(v, "id"),
         ordinal: ordinal_of(v),
+        run: None,
+        reason: jstr(v, "reason"),
         key,
         raw: v.clone(),
     }
+}
+
+/// A step as the engine records it, in `run_steps` or an attestation's `steps`: `name`
+/// (`kernel:lean-default`), `kind`, `state`, `verdict`, `counts`, times in milliseconds, memory in
+/// bytes, the command as a list, and the log's digest and sizes.
+fn engine_step(index: usize, run: Option<Uuid>, v: &serde_json::Value) -> Step {
+    let key = jstr(v, "name").unwrap_or_else(|| format!("step-{index}"));
+    let name = match key.split_once(':') {
+        Some((kind, rest)) => format!("{}: {rest}", title_case(kind)),
+        None => title_case(&key),
+    };
+    let status = match jstr(v, "state").as_deref() {
+        Some("running") => StepStatus::Running,
+        Some("pending") => StepStatus::Queued,
+        _ => match jstr(v, "verdict").as_deref() {
+            Some("ok") => StepStatus::Passed,
+            Some("rejected") => StepStatus::Failed,
+            Some("skipped") | Some("not_applicable") => StepStatus::Skipped,
+            _ => StepStatus::Fault,
+        },
+    };
+    let mut outputs: Vec<(String, String)> = Vec::new();
+    if v.get("counts").and_then(|c| c.as_bool()) == Some(false) {
+        outputs.push((
+            "counts".into(),
+            "no: advisory, recorded but not deciding".into(),
+        ));
+    }
+    if let Some(o) = v.get("outputs").and_then(|o| o.as_object()) {
+        for (k, val) in o {
+            let text = match val {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                _ => continue,
+            };
+            outputs.push((k.clone(), text));
+        }
+    }
+    let command = v.get("command").and_then(|c| match c {
+        serde_json::Value::Array(a) => Some(
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        serde_json::Value::String(s) => Some(s.clone()),
+        _ => None,
+    });
+    let log = v.get("log").filter(|l| l.is_object());
+    Step {
+        index,
+        name,
+        status,
+        started_at: jstr(v, "started_at"),
+        finished_at: jstr(v, "finished_at"),
+        seconds: ji64(v, "wall_ms").map(|ms| ms as f64 / 1000.0),
+        exit_code: ji64(v, "exit_code"),
+        image_digest: jstr(v, "image"),
+        command: command.filter(|c| !c.is_empty()),
+        log_bytes: ji64(v, "log_bytes").or_else(|| log.and_then(|l| ji64(l, "bytes"))),
+        log_sha256: jstr(v, "log_sha256").or_else(|| log.and_then(|l| jstr(l, "sha256"))),
+        log_truncated: v
+            .get("log_truncated")
+            .or_else(|| log.and_then(|l| l.get("truncated")))
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false),
+        outputs,
+        cpu_seconds: ji64(v, "cpu_ms").map(|ms| ms as f64 / 1000.0),
+        peak_memory_mb: ji64(v, "peak_memory_bytes").map(|b| b as f64 / 1_048_576.0),
+        step_id: None,
+        ordinal: ji64(v, "idx"),
+        run,
+        reason: jstr(v, "reason"),
+        key,
+        raw: v.clone(),
+    }
+}
+
+/// Whether a step record is in the engine's shape.
+fn is_engine_step(v: &serde_json::Value) -> bool {
+    v.get("name").is_some() && v.get("kind").is_some() && v.get("verdict").is_some()
 }
 
 fn title_case(key: &str) -> String {
@@ -182,27 +272,76 @@ fn title_case(key: &str) -> String {
     c
 }
 
-/// The steps of a run, from the steps table if the engine has added it, else the attestation.
+/// The engine's run of a verification or of a run not sealed yet.
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct Run {
+    pub id: Uuid,
+    pub kind: String,
+    pub state: String,
+    pub result: Option<String>,
+    pub verification_id: Option<Uuid>,
+    pub candidate_id: Option<Uuid>,
+    pub environment_id: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// A public run by its id.
+pub async fn run(pool: &PgPool, id: Uuid) -> Result<Option<Run>, sqlx::Error> {
+    sqlx::query_as(
+        "select id, kind, state, result, verification_id, candidate_id, environment_id, started_at, finished_at
+         from runs where id = $1 and visibility = 'public'",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The latest public run of a candidate that is still running.
+pub async fn running_for_candidate(
+    pool: &PgPool,
+    candidate: Uuid,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select id from runs where candidate_id = $1 and state = 'running' and visibility = 'public'
+         order by started_at desc limit 1",
+    )
+    .bind(candidate)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The steps of an engine run, in order.
+pub async fn run_steps(pool: &PgPool, run: Uuid) -> Result<Vec<Step>, sqlx::Error> {
+    let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+        "select to_jsonb(s.*) from run_steps s where s.run_id = $1 order by s.idx",
+    )
+    .bind(run)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| engine_step(i + 1, Some(run), r))
+        .collect())
+}
+
+/// The steps of a verification: from the engine's run when it has one, else the attestation.
 pub async fn steps(
     pool: &PgPool,
     verification_id: Uuid,
     attestation: &serde_json::Value,
 ) -> Result<Vec<Step>, sqlx::Error> {
-    if table_exists(pool, "verification_steps").await? {
-        let rows: Vec<serde_json::Value> = sqlx::query_scalar(
-            "select to_jsonb(s.*) from verification_steps s where s.verification_id = $1",
-        )
-        .bind(verification_id)
-        .fetch_all(pool)
-        .await?;
-        if !rows.is_empty() {
-            let mut rows = rows;
-            rows.sort_by_key(|r| ordinal_of(r).unwrap_or(i64::MAX));
-            return Ok(rows
-                .iter()
-                .enumerate()
-                .map(|(i, r)| step_from(i + 1, r))
-                .collect());
+    // `verification_id` is a run's own id while the run is not sealed (verifications::unsealed_run).
+    let run: Option<Uuid> =
+        sqlx::query_scalar("select id from runs where verification_id = $1 or id = $1 limit 1")
+            .bind(verification_id)
+            .fetch_optional(pool)
+            .await?;
+    if let Some(run) = run {
+        let steps = run_steps(pool, run).await?;
+        if !steps.is_empty() {
+            return Ok(steps);
         }
     }
     Ok(steps_from_attestation(attestation))
@@ -219,49 +358,57 @@ pub fn steps_from_attestation(att: &serde_json::Value) -> Vec<Step> {
         Some(items) => items
             .iter()
             .enumerate()
-            .map(|(i, v)| step_from(i + 1, v))
+            .map(|(i, v)| {
+                if is_engine_step(v) {
+                    engine_step(i + 1, None, v)
+                } else {
+                    step_from(i + 1, v)
+                }
+            })
             .collect(),
         None => vec![],
     }
 }
 
-/// The log of one step (1-based), from the logs table if it exists, else from the attestation.
+/// The log of one step: a running step's output so far from `run_log_chunks`, a finished step's
+/// log from the blob store, else what the attestation kept. A log the blob store cannot serve
+/// reads as missing; the step still shows its digest.
 pub async fn step_log(
     pool: &PgPool,
-    verification_id: Uuid,
+    blobs: Option<&dyn BlobStore>,
     step: &Step,
     attestation: &serde_json::Value,
 ) -> Result<Option<StepLog>, sqlx::Error> {
-    for table in ["verification_step_logs", "verification_logs", "step_logs"] {
-        if !table_exists(pool, table).await? {
-            continue;
+    if let (Some(run), Some(idx)) = (step.run, step.ordinal) {
+        if step.status == StepStatus::Running || step.log_sha256.is_none() {
+            let chunks: Vec<Vec<u8>> = sqlx::query_scalar(
+                "select data from run_log_chunks where run_id = $1 and step_idx = $2 order by seq",
+            )
+            .bind(run)
+            .bind(idx as i32)
+            .fetch_all(pool)
+            .await?;
+            if !chunks.is_empty() {
+                return Ok(Some(StepLog {
+                    text: String::from_utf8_lossy(&chunks.concat()).into_owned(),
+                    truncated: false,
+                    full_bytes: None,
+                }));
+            }
         }
-        let rows: Vec<serde_json::Value> = sqlx::query_scalar(&format!(
-            "select to_jsonb(l.*) from {table} l where l.verification_id = $1"
-        ))
-        .bind(verification_id)
-        .fetch_all(pool)
-        .await?;
-        let found = rows.into_iter().find(|r| {
-            let by_id = step.step_id.is_some() && jstr(r, "step_id") == step.step_id;
-            let by_ordinal = step.ordinal.is_some() && ordinal_of(r) == step.ordinal;
-            let by_key =
-                jstr(r, "step").or_else(|| jstr(r, "key")).as_deref() == Some(step.key.as_str());
-            by_id || by_ordinal || by_key
-        });
-        if let Some(r) = found {
-            let text = jstr(&r, "text")
-                .or_else(|| jstr(&r, "content"))
-                .or_else(|| jstr(&r, "log"))
-                .unwrap_or_default();
-            return Ok(Some(StepLog {
-                text,
-                truncated: r
-                    .get("truncated")
-                    .and_then(|b| b.as_bool())
-                    .unwrap_or(false),
-                full_bytes: ji64(&r, "full_bytes").or_else(|| ji64(&r, "bytes")),
-            }));
+        if let (Some(sha), Some(store)) = (&step.log_sha256, blobs) {
+            match store.get(sha).await {
+                Ok(bytes) => {
+                    return Ok(Some(StepLog {
+                        text: String::from_utf8_lossy(&bytes).into_owned(),
+                        truncated: step.log_truncated,
+                        full_bytes: step.log_bytes,
+                    }));
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, sha, "a step log is missing from the blob store")
+                }
+            }
         }
     }
     // Logs kept inside the attestation, per step or as one tail.
@@ -289,7 +436,8 @@ pub async fn step_log(
 }
 
 /// A witness run: the same verification repeated by a runner QED does not control, posted
-/// through `POST /api/v1/witness-runs`.
+/// through `POST /api/v1/witness-runs`. The server checked its signature on receipt and compared
+/// it with QED's run step by step and hash by hash (`qed_core::witness::agreement`).
 #[derive(Debug, Clone, Serialize)]
 pub struct Witness {
     pub id: String,
@@ -302,21 +450,23 @@ pub struct Witness {
     pub runner: Option<String>,
     pub steps: Vec<Step>,
     pub hashes: Vec<(String, String)>,
+    /// `agree`, `partial`, `disagree`, `different_subject` or `no_qed_run`.
+    pub agreement: Option<String>,
+    /// Per step: name, QED's verdict, the witness's verdict, whether they agree.
+    pub step_agreement: Vec<(String, String, String, bool)>,
+    /// Per hash: what, QED's, the witness's, whether they agree.
+    pub hash_agreement: Vec<(String, String, String, bool)>,
     pub raw: serde_json::Value,
 }
 
-/// Witness runs of a verification, empty until the engine adds the table.
+/// Witness runs compared with a verification, oldest first.
 pub async fn witnesses(pool: &PgPool, verification_id: Uuid) -> Result<Vec<Witness>, sqlx::Error> {
-    let table = if table_exists(pool, "witness_runs").await? {
-        "witness_runs"
-    } else if table_exists(pool, "witnesses").await? {
-        "witnesses"
-    } else {
-        return Ok(vec![]);
-    };
-    let rows: Vec<serde_json::Value> = sqlx::query_scalar(&format!(
-        "select to_jsonb(w.*) from {table} w where w.verification_id = $1"
-    ))
+    let rows: Vec<serde_json::Value> = sqlx::query_scalar(
+        "select to_jsonb(w.*) || jsonb_build_object('display_name', k.display_name,
+                                                    'operated_by_qed', k.operated_by_qed)
+         from witness_runs w join witnesses k on k.key_id = w.witness_key_id
+         where w.verification_id = $1 order by w.received_at",
+    )
     .bind(verification_id)
     .fetch_all(pool)
     .await?;
@@ -324,54 +474,59 @@ pub async fn witnesses(pool: &PgPool, verification_id: Uuid) -> Result<Vec<Witne
 }
 
 fn witness_from(r: serde_json::Value) -> Witness {
-    let body = r
-        .get("result")
-        .filter(|v| v.is_object())
-        .or_else(|| r.get("payload").filter(|v| v.is_object()))
-        .or_else(|| r.get("report").filter(|v| v.is_object()))
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
-    let steps = body
-        .get("steps")
+    let detail = r.get("agreement_detail").cloned().unwrap_or_default();
+    let side = |x: Option<&serde_json::Value>| match x {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Null) | None => "not reported".into(),
+        Some(other) => other.to_string(),
+    };
+    let pairs = |key: &str, name: &str| -> Vec<(String, String, String, bool)> {
+        detail
+            .get(key)
+            .and_then(|a| a.as_array())
+            .map(|a| {
+                a.iter()
+                    .map(|x| {
+                        (
+                            jstr(x, name).unwrap_or_default(),
+                            side(x.get("qed")),
+                            side(x.get("witness")),
+                            x.get("agree").and_then(|b| b.as_bool()).unwrap_or(false),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let steps = r
+        .get("submission")
+        .and_then(|s| s.get("attestation"))
+        .and_then(|a| a.get("steps"))
         .and_then(|s| s.as_array())
         .map(|a| {
             a.iter()
                 .enumerate()
-                .map(|(i, v)| step_from(i + 1, v))
+                .map(|(i, v)| engine_step(i + 1, None, v))
                 .collect()
         })
         .unwrap_or_default();
-    let mut hashes = Vec::new();
-    if let Some(h) = body.get("hashes").and_then(|h| h.as_object()) {
-        for (k, v) in h {
-            if let Some(s) = v.as_str() {
-                hashes.push((k.clone(), s.to_string()));
-            }
-        }
-    }
     Witness {
         id: jstr(&r, "id").unwrap_or_default(),
-        witness_name: jstr(&r, "witness_name")
-            .or_else(|| jstr(&r, "witness"))
-            .or_else(|| jstr(&r, "name"))
-            .unwrap_or_else(|| "unnamed witness".into()),
-        key_fingerprint: jstr(&r, "key_fingerprint").or_else(|| jstr(&r, "public_key_fingerprint")),
-        signature_valid: r.get("signature_valid").and_then(|b| b.as_bool()),
+        witness_name: jstr(&r, "display_name").unwrap_or_else(|| "unnamed witness".into()),
+        key_fingerprint: jstr(&r, "witness_key_id"),
+        signature_valid: Some(true),
         qed_operated: r
-            .get("qed_operated")
+            .get("operated_by_qed")
             .and_then(|b| b.as_bool())
             .unwrap_or(false),
-        result: jstr(&r, "verdict")
-            .or_else(|| jstr(&body, "result"))
-            .or_else(|| {
-                r.get("result")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            }),
-        submitted_at: jstr(&r, "created_at").or_else(|| jstr(&r, "submitted_at")),
-        runner: jstr(&r, "runner").or_else(|| jstr(&body, "runner")),
+        result: jstr(&r, "result"),
+        submitted_at: jstr(&r, "received_at"),
+        runner: None,
         steps,
-        hashes,
+        hashes: vec![],
+        agreement: jstr(&r, "agreement"),
+        step_agreement: pairs("steps", "name"),
+        hash_agreement: pairs("hashes", "what"),
         raw: r,
     }
 }

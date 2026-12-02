@@ -399,6 +399,9 @@ mod tests {
 pub struct StatementMatches {
     /// Why the text does not read as a Lean statement; nothing was compared then.
     pub problem: Option<String>,
+    /// Listed theorems whose statement has exactly this SHA-256: the same type about the same
+    /// definitions (`theorems.statement_sha256`, docs/verification.md, "Hashes").
+    pub by_statement: Vec<TheoremRow>,
     /// Listed theorems whose exported type has exactly this SHA-256.
     pub by_hash: Vec<TheoremRow>,
     /// Listed theorems whose statement has the same shape (`statement::shape`): the same text
@@ -453,9 +456,22 @@ pub async fn find_statement(
     pool: &PgPool,
     statement: Option<&str>,
     type_sha256: Option<&str>,
+    statement_sha256: Option<&str>,
     limit: i64,
 ) -> Result<StatementMatches, sqlx::Error> {
     let mut m = StatementMatches::default();
+    if let Some(h) = statement_sha256.filter(|h| is_sha256(h)) {
+        let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "select t.id from theorems t
+             where t.statement_sha256 = $1 and t.status in {LISTED_SQL} and t.visibility = 'public'
+             order by t.first_verified_at desc limit $2"
+        ))
+        .bind(h.to_ascii_lowercase())
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+        m.by_statement = rows_in_order(pool, &ids).await?;
+    }
     if let Some(h) = type_sha256.filter(|h| is_sha256(h)) {
         let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
             "select t.id from theorems t join declarations d on d.id = t.latest_declaration_id
@@ -466,7 +482,12 @@ pub async fn find_statement(
         .bind(limit)
         .fetch_all(pool)
         .await?;
-        m.by_hash = rows_in_order(pool, &ids).await?;
+        let known: Vec<Uuid> = m.by_statement.iter().map(|r| r.id).collect();
+        m.by_hash = rows_in_order(pool, &ids)
+            .await?
+            .into_iter()
+            .filter(|r| !known.contains(&r.id))
+            .collect();
     }
     let Some(raw) = statement else {
         return Ok(m);
@@ -488,7 +509,12 @@ pub async fn find_statement(
     .bind(limit)
     .fetch_all(pool)
     .await?;
-    let known: Vec<Uuid> = m.by_hash.iter().map(|r| r.id).collect();
+    let known: Vec<Uuid> = m
+        .by_statement
+        .iter()
+        .chain(&m.by_hash)
+        .map(|r| r.id)
+        .collect();
     exact.retain(|i| !known.contains(i));
     let mut close: Vec<(Uuid, f64)> = Vec::new();
     let words = match &wanted {

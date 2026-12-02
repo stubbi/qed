@@ -71,6 +71,50 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<Verification>, sqlx::
     .await
 }
 
+/// A run the engine has not sealed yet (running, or abandoned by a worker that stopped), in the
+/// shape of a verification so that the run page can follow it. `result` is `running` or `fault`,
+/// and it has no attestation or log entry. A sealed run has a verification of its own.
+pub async fn unsealed_run(
+    pool: &PgPool,
+    run_id: Uuid,
+) -> Result<Option<Verification>, sqlx::Error> {
+    sqlx::query_as(
+        "select r.id, r.candidate_id, null::uuid as build_id, '' as verifier_version, r.started_at,
+                coalesce(r.finished_at, r.updated_at) as finished_at,
+                case when r.state = 'running' then 'running' else 'fault' end as result,
+                case when r.state = 'abandoned'
+                     then 'The worker stopped before this run finished. QED runs the candidate again.' end as reason,
+                '[]'::jsonb as kernels, '{}'::jsonb as stats, '{}'::jsonb as attestation,
+                '' as attestation_sha256, r.started_at as created_at, false as fixture,
+                r.environment_id, e.toolchain, e.packages, e.image_digest, e.kernels as env_kernels,
+                c.payload->>'commit' as commit,
+                p.slug as project_slug, p.name as project_name, p.repo_url as project_repo_url,
+                coalesce(p.source_id, c.source_id) as source_id, s.name as source_name,
+                c.kind as candidate_kind, c.external_id as candidate_external_id, c.payload as candidate_payload,
+                null::bigint as log_seq, null::text as entry_sha256, null::text as prev,
+                null::timestamptz as logged_at, 0::bigint as declarations
+         from runs r
+         left join candidates c on c.id = r.candidate_id
+         left join projects p on p.id = c.project_id and p.visibility = 'public'
+         left join sources s on s.id = coalesce(p.source_id, c.source_id)
+         left join environments e on e.id = r.environment_id
+         where r.id = $1 and r.visibility = 'public' and r.verification_id is null",
+    )
+    .bind(run_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The verification a sealed run produced.
+pub async fn of_run(pool: &PgPool, run_id: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select verification_id from runs where id = $1 and visibility = 'public' and verification_id is not null",
+    )
+    .bind(run_id)
+    .fetch_optional(pool)
+    .await
+}
+
 /// A theorem that a verification produced, with the theorem's current status.
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct ProducedTheorem {

@@ -46,7 +46,7 @@ fn looks_like_statement(q: &str) -> bool {
 }
 
 async fn find(st: &Shared, text: &str) -> Result<Found, sqlx::Error> {
-    let m = search::find_statement(&st.db, Some(text), None, 10).await?;
+    let m = search::find_statement(&st.db, Some(text), None, None, 10).await?;
     let mut exact: Vec<(Row, &'static str)> = m
         .by_hash
         .iter()

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use qed_core::blob::BlobStore;
 use qed_core::read::registry::Counts;
 use sqlx::PgPool;
 
@@ -23,6 +24,11 @@ pub struct AppState {
     pub limiter: RateLimiter,
     pub og: OgCache,
     pub metrics: Metrics,
+    /// Where finished step logs are (the artifacts bucket); `None` shows only what the database
+    /// and the attestation hold.
+    pub blobs: Option<Arc<dyn BlobStore>>,
+    /// The log signing keys the worker published in `signing_keys`.
+    published_keys: Mutex<Vec<(String, [u8; 32])>>,
     counts: Mutex<Option<(Instant, Counts)>>,
     sitemap_bounds: Mutex<Option<(Instant, Arc<Vec<uuid::Uuid>>)>>,
     fixtures: AtomicBool,
@@ -40,6 +46,8 @@ impl AppState {
             limiter: RateLimiter::default(),
             og: OgCache::default(),
             metrics: Metrics::default(),
+            blobs: None,
+            published_keys: Mutex::new(Vec::new()),
             counts: Mutex::new(None),
             sitemap_bounds: Mutex::new(None),
             fixtures: AtomicBool::new(false),
@@ -76,6 +84,45 @@ impl AppState {
             *guard = Some((Instant::now(), b.clone()));
         }
         Ok(b)
+    }
+
+    pub fn with_blobs(mut self, blobs: Arc<dyn BlobStore>) -> AppState {
+        self.blobs = Some(blobs);
+        self
+    }
+
+    /// Every key that may sign a head: the worker's published keys (`signing_keys`, retired ones
+    /// included, so old heads stay checkable) and those configured with `QED_LOG_KEYS`.
+    pub fn log_keys(&self) -> Vec<(String, [u8; 32])> {
+        let mut keys = self.cfg.log_keys.clone();
+        if let Ok(published) = self.published_keys.lock() {
+            for k in published.iter() {
+                if !keys.iter().any(|(id, _)| id == &k.0) {
+                    keys.push(k.clone());
+                }
+            }
+        }
+        keys
+    }
+
+    /// Read the published keys again. Called at start and with every summary refresh.
+    pub async fn refresh_log_keys(&self) -> Result<(), sqlx::Error> {
+        use base64::Engine;
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("select key_id, public_key from signing_keys order by created_at")
+                .fetch_all(&self.db)
+                .await?;
+        let keys: Vec<(String, [u8; 32])> = rows
+            .into_iter()
+            .filter_map(|(id, b64)| {
+                let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+                Some((id, bytes.try_into().ok()?))
+            })
+            .collect();
+        if let Ok(mut guard) = self.published_keys.lock() {
+            *guard = keys;
+        }
+        Ok(())
     }
 
     /// Whether the database holds development fixtures. Pages show a banner when it does.
