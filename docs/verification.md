@@ -131,8 +131,15 @@ directory (`LocalBlobStore`) and S3-compatible storage (`S3BlobStore`, via `obje
 
 ### Local runs (development, witnesses)
 
-`bwrap` with new pid, ipc, uts and cgroup namespaces, a new network namespace unless the step
-fetches, `--die-with-parent`, `--new-session` and `--clearenv`. The host root is bound read-only;
+`bwrap` with new pid, ipc, uts, cgroup and network namespaces, `--die-with-parent`,
+`--new-session` and `--clearenv`. A step without a network has only a loopback interface of its
+own. A fetch step gets an outbound-only interface from `slirp4netns` with the host's loopback
+refused (`--disable-host-loopback`), and a resolver of its own; bubblewrap starts the command only
+once that interface is up, and without `slirp4netns` the step faults. The project's code runs in
+fetch steps too (`lake env true` elaborates the lakefile), and it can reach the Internet, never a
+service on the host's 127.0.0.1. The one exception is development behind an HTTP proxy on the host's
+loopback (`QED_FETCH_PROXY`): the step then reaches the host's loopback through `10.0.2.2`, and its
+log says so. `scripts/dev-db.sh` therefore listens on its Unix socket only. The host root is bound read-only;
 `/home`, `/root`, `/tmp`, `/run` and `/var/tmp` are replaced by empty tmpfs mounts, then the step's
 own directories are bound (inputs read-only, its output directory writable). Inside, `setpriv`
 drops to uid 65534 with no capabilities, an empty bounding set and `no_new_privs`. rlimits: no core
@@ -145,6 +152,12 @@ local runs have no cgroup of their own. Two Mathlib pairs at once on an 8 GB mac
 the out-of-memory killer (exit 137, recorded as a fault and retried). Local runs therefore take one
 Mathlib job at a time (`QED_CLASSES=S=0,M=1`). A witness on their own machine should keep secrets
 in `/home`, `/root` or files that uid 65534 cannot read.
+
+What a fetch step can still reach: everything the host can reach except its loopback, so other
+machines on the host's network and, on a cloud machine, the provider's metadata service
+(169.254.169.254). A witness, or QED's own second witness, runs on a machine whose network holds
+nothing a submission should reach, or blocks those addresses for the user that runs `qed-verify`;
+in production every step is a pod whose NetworkPolicy names the hosts it may reach.
 
 ### Kubernetes (production)
 

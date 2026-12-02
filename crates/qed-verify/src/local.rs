@@ -181,8 +181,17 @@ pub fn bwrap_argv(cmd: &Command) -> Vec<String> {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    if !cmd.network {
-        a.push("--unshare-net".into());
+    // Every step has a network namespace of its own. A step with a network gets an outbound-only
+    // interface from slirp4netns ([`run`]); bubblewrap waits on fd 4 until it is up and reports
+    // its child's pid on fd 3.
+    a.push("--unshare-net".into());
+    if cmd.network {
+        a.extend([
+            "--info-fd".into(),
+            "3".into(),
+            "--block-fd".into(),
+            "4".into(),
+        ]);
     }
     for c in COVERED {
         if Path::new(c).exists() {
@@ -242,8 +251,128 @@ pub fn bwrap_argv(cmd: &Command) -> Vec<String> {
     a
 }
 
+/// The address slirp4netns gives the host's loopback inside a step's network namespace, when the
+/// host's loopback is not refused.
+const SLIRP_HOST: &str = "10.0.2.2";
+/// slirp4netns's resolver inside the namespace.
+const SLIRP_DNS: &str = "10.0.2.3";
+
+/// A step's proxy settings that name the host's loopback (`QED_FETCH_PROXY` for development
+/// behind a proxy), rewritten to the address the host's loopback has inside the step's namespace.
+/// True when any were rewritten: the step then needs the host's loopback.
+fn proxy_through_host(env: &mut [(String, String)]) -> bool {
+    let mut any = false;
+    for (k, v) in env.iter_mut() {
+        if !k.to_ascii_lowercase().ends_with("_proxy") {
+            continue;
+        }
+        for local in ["://127.0.0.1:", "://localhost:", "://[::1]:"] {
+            if v.contains(local) {
+                *v = v.replace(local, &format!("://{SLIRP_HOST}:"));
+                any = true;
+            }
+        }
+    }
+    any
+}
+
+/// A pipe whose ends are moved to fds from 100 up, so that a child can put them at 3 and 4.
+fn high_pipe() -> anyhow::Result<(libc::c_int, libc::c_int)> {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        anyhow::bail!("pipe: {}", std::io::Error::last_os_error());
+    }
+    let mut out = [0; 2];
+    for (i, fd) in fds.iter().enumerate() {
+        out[i] = unsafe { libc::fcntl(*fd, libc::F_DUPFD_CLOEXEC, 100) };
+        unsafe { libc::close(*fd) };
+        if out[i] < 0 {
+            anyhow::bail!("fcntl: {}", std::io::Error::last_os_error());
+        }
+    }
+    Ok((out[0], out[1]))
+}
+
+/// Read from `fd` until `done` says the bytes are complete, the pipe closes, or `timeout` passes.
+fn read_until(fd: libc::c_int, timeout: Duration, done: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+    let end = Instant::now() + timeout;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 256];
+    while !done(&out) && Instant::now() < end {
+        let mut p = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let wait = end.saturating_duration_since(Instant::now()).as_millis() as libc::c_int;
+        if unsafe { libc::poll(&mut p, 1, wait.max(1)) } <= 0 {
+            break;
+        }
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+    }
+    out
+}
+
+/// Give the network namespace of bubblewrap's child an outbound-only interface: slirp4netns
+/// with the host's loopback refused, unless `host_loopback`. Returns the slirp4netns process.
+fn start_network(info_r: libc::c_int, host_loopback: bool) -> Result<std::process::Child, String> {
+    let info = read_until(info_r, Duration::from_secs(20), |b| b.contains(&b'}'));
+    let v: serde_json::Value = serde_json::from_slice(&info)
+        .map_err(|_| "bubblewrap did not report its child".to_string())?;
+    let pid = v["child-pid"]
+        .as_i64()
+        .ok_or("bubblewrap did not report its child")?;
+    let (ready_r, ready_w) = high_pipe().map_err(|e| e.to_string())?;
+    let mut c = std::process::Command::new("slirp4netns");
+    c.args(["--configure", "--mtu=65520", "--ready-fd=3"]);
+    if !host_loopback {
+        c.arg("--disable-host-loopback");
+    }
+    c.args([pid.to_string().as_str(), "tap0"]);
+    c.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        c.pre_exec(move || {
+            if libc::dup2(ready_w, 3) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let spawned = c.spawn();
+    unsafe { libc::close(ready_w) };
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => {
+            unsafe { libc::close(ready_r) };
+            return Err(format!(
+                "slirp4netns could not start ({e}); QED runs a step with a network only in a network namespace of its own"
+            ));
+        }
+    };
+    let ready = read_until(ready_r, Duration::from_secs(20), |b| !b.is_empty());
+    unsafe { libc::close(ready_r) };
+    if ready.is_empty() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("slirp4netns did not bring the step's network up".into());
+    }
+    Ok(child)
+}
+
 /// Run `cmd`, streaming its output (standard error, and standard output unless it goes to a file)
 /// to `log`. Output is read as it comes; nothing is buffered beyond one read.
+///
+/// In bubblewrap, a step with a network runs in a network namespace of its own whose only way out
+/// is slirp4netns, with the host's loopback refused: the project's code (a lakefile runs during
+/// `fetch:dependencies`) reaches the Internet, never a service on the host's 127.0.0.1. Only a proxy
+/// setting that itself names the host's loopback (`QED_FETCH_PROXY`, for development behind a
+/// proxy) opens it, and the step's log says so. Without slirp4netns such a step does not run.
 pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyhow::Result<Outcome> {
     // The measuring shim, when there is one and a place to write its figures.
     let stats_dir = tempfile::Builder::new()
@@ -252,6 +381,14 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         .ok();
     let shim = measuring_shim();
     let mut cmd = cmd.clone();
+    let networked = sandbox == Sandbox::Bwrap && cmd.network;
+    let host_loopback = networked && proxy_through_host(&mut cmd.env);
+    if host_loopback {
+        log(format!(
+            "[qed: this fetch step can reach the host's loopback through {SLIRP_HOST}, because QED_FETCH_PROXY names it]\n"
+        )
+        .as_bytes());
+    }
     let stats_file = match (&stats_dir, &shim) {
         (Some(d), Some(exe)) if !cmd.argv.is_empty() => {
             std::fs::set_permissions(
@@ -276,9 +413,32 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         }
         _ => None,
     };
+    let resolv = match (&stats_dir, networked) {
+        (Some(d), true) => {
+            let f = d.path().join("resolv.conf");
+            std::fs::write(&f, format!("nameserver {SLIRP_DNS}\n"))?;
+            Some(f)
+        }
+        _ => None,
+    };
     let cmd = &cmd;
     let argv = match sandbox {
-        Sandbox::Bwrap => bwrap_argv(cmd),
+        Sandbox::Bwrap => {
+            let mut a = bwrap_argv(cmd);
+            if let Some(f) = &resolv
+                && let Some(i) = a.iter().position(|x| x == "--chdir")
+            {
+                a.splice(
+                    i..i,
+                    [
+                        "--ro-bind".to_string(),
+                        f.display().to_string(),
+                        "/etc/resolv.conf".to_string(),
+                    ],
+                );
+            }
+            a
+        }
         Sandbox::None => cmd.argv.clone(),
     };
     for d in &cmd.rw {
@@ -324,8 +484,21 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
     }
     c.stderr(Stdio::piped());
     let fsize = cmd.max_file_bytes;
+    let net = if networked {
+        let (info_r, info_w) = high_pipe()?;
+        let (block_r, block_w) = high_pipe()?;
+        Some((info_r, info_w, block_r, block_w))
+    } else {
+        None
+    };
+    let child_fds = net.map(|(_, info_w, block_r, _)| (info_w, block_r));
     unsafe {
         c.pre_exec(move || {
+            if let Some((info_w, block_r)) = child_fds
+                && (libc::dup2(info_w, 3) < 0 || libc::dup2(block_r, 4) < 0)
+            {
+                return Err(std::io::Error::last_os_error());
+            }
             let core = libc::rlimit {
                 rlim_cur: 0,
                 rlim_max: 0,
@@ -343,8 +516,48 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         });
     }
     let started = Instant::now();
-    let mut child = c.spawn()?;
+    let spawned = c.spawn();
+    if let Some((_, info_w, block_r, _)) = net {
+        unsafe {
+            libc::close(info_w);
+            libc::close(block_r);
+        }
+    }
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some((info_r, _, _, block_w)) = net {
+                unsafe {
+                    libc::close(info_r);
+                    libc::close(block_w);
+                }
+            }
+            return Err(e.into());
+        }
+    };
     let pid = child.id() as libc::pid_t;
+    // The step's network: up before bubblewrap runs the command, or the step never runs.
+    let mut slirp = None;
+    let mut network_error = None;
+    if let Some((info_r, _, _, block_w)) = net {
+        match start_network(info_r, host_loopback) {
+            Ok(s) => {
+                slirp = Some(s);
+                unsafe { libc::write(block_w, b"1".as_ptr().cast(), 1) };
+            }
+            Err(e) => {
+                network_error = Some(e);
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+        unsafe {
+            libc::close(info_r);
+            libc::close(block_w);
+        }
+    }
     let mut readers = Vec::new();
     for stream in [
         child
@@ -422,6 +635,10 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
+    if let Some(mut s) = slirp {
+        let _ = s.kill();
+        let _ = s.wait();
+    }
     let wall_ms = started.elapsed().as_millis() as u64;
     let (exit_code, signal) = if libc::WIFEXITED(status) {
         (Some(libc::WEXITSTATUS(status)), None)
@@ -432,19 +649,22 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
     };
     let cpu_ms = (ru.ru_utime.tv_sec as u64 * 1000 + ru.ru_utime.tv_usec as u64 / 1000)
         + (ru.ru_stime.tv_sec as u64 * 1000 + ru.ru_stime.tv_usec as u64 / 1000);
-    let sandbox_error =
-        if sandbox == Sandbox::Bwrap && exit_code == Some(1) && sandbox_log.starts_with(b"bwrap: ")
-        {
-            Some(
-                String::from_utf8_lossy(&sandbox_log)
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .to_string(),
-            )
-        } else {
-            None
-        };
+    let sandbox_error = if network_error.is_some() {
+        network_error
+    } else if sandbox == Sandbox::Bwrap
+        && exit_code == Some(1)
+        && sandbox_log.starts_with(b"bwrap: ")
+    {
+        Some(
+            String::from_utf8_lossy(&sandbox_log)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+        )
+    } else {
+        None
+    };
     let mut peak_memory_bytes = ru.ru_maxrss as u64 * 1024;
     let mut cpu_ms = cpu_ms;
     if let Some(f) = stats_file
@@ -688,5 +908,67 @@ mod tests {
         );
         assert!(rw.join("ok").exists());
         assert!(!Path::new("/etc/qed-no").exists());
+    }
+
+    /// A step with a network reaches out through slirp4netns, never a service on the host's
+    /// loopback; only a proxy setting that names the host's loopback opens it, rewritten to the
+    /// address the host has inside the namespace.
+    #[test]
+    fn a_fetch_step_never_reaches_the_hosts_loopback() {
+        let slirp = std::process::Command::new("slirp4netns")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !Sandbox::available() || !slirp {
+            eprintln!("bubblewrap or slirp4netns not available here; skipped");
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                use std::io::Write;
+                let mut s = s;
+                let _ = s.write_all(b"secret\n");
+            }
+        });
+        let probe = format!(
+            "grep -c tap0 /proc/net/dev; \
+             (exec 3<>/dev/tcp/127.0.0.1/{port} && echo REACHED-127) 2>/dev/null; \
+             (exec 3<>/dev/tcp/10.0.2.2/{port} && echo REACHED-HOST) 2>/dev/null; \
+             echo \"proxy=$HTTPS_PROXY\"; echo done"
+        );
+        let mut c = cmd(&["bash", "-c", &probe]);
+        c.network = true;
+        let mut out = Vec::new();
+        let o = run(Sandbox::Bwrap, &c, &mut |b| out.extend_from_slice(b)).unwrap();
+        let text = String::from_utf8_lossy(&out).to_string();
+        assert!(o.ok(), "{text} {:?}", o.sandbox_error);
+        assert!(
+            text.lines().next() == Some("1"),
+            "an interface of its own: {text}"
+        );
+        assert!(!text.contains("REACHED"), "{text}");
+
+        // A proxy on the host's loopback, as QED_FETCH_PROXY sets it for development.
+        c.env
+            .push(("HTTPS_PROXY".into(), format!("http://127.0.0.1:{port}")));
+        let mut out = Vec::new();
+        let o = run(Sandbox::Bwrap, &c, &mut |b| out.extend_from_slice(b)).unwrap();
+        let text = String::from_utf8_lossy(&out).to_string();
+        assert!(o.ok(), "{text}");
+        assert!(
+            text.contains(&format!("proxy=http://10.0.2.2:{port}")),
+            "{text}"
+        );
+        assert!(text.contains("REACHED-HOST"), "{text}");
+        assert!(text.contains("can reach the host's loopback"), "{text}");
+
+        // A step without a network still has none.
+        let mut c = cmd(&["bash", "-c", "grep -c : /proc/net/dev"]);
+        c.network = false;
+        let mut out = Vec::new();
+        run(Sandbox::Bwrap, &c, &mut |b| out.extend_from_slice(b)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "1");
     }
 }

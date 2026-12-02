@@ -3,7 +3,7 @@
 # `scripts/dev.sh seed` first replaces the data with the development fixtures.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export DATABASE_URL=${DATABASE_URL:-postgres://qed@127.0.0.1:5434/qed_web}
+export DATABASE_URL=${DATABASE_URL:-postgres://qed@localhost/qed_web?host=$PWD/.dev-db&port=5434}
 export QED_BASE_URL=${QED_BASE_URL:-http://127.0.0.1:8791}
 export QED_HTTP=${QED_HTTP:-127.0.0.1:8791}
 cargo build -p qed-web
