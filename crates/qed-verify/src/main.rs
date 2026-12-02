@@ -329,7 +329,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                             e.axioms(i)
                         );
                         for u in e.uses(i) {
-                            let j = e.index_of(&u).expect("declared");
+                            let Some(j) = e.index_of(&u) else { continue };
                             println!(
                                 "    uses {u} closure {}",
                                 qed_verify::export::hx(&e.closure_hash(j))

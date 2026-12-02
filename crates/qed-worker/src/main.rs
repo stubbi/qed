@@ -129,10 +129,11 @@ fn init_tracing() {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_tracing();
+    metrics::init();
     let cli = Cli::parse();
     if let Cmd::Keygen = cli.cmd {
         let s = qed_core::log::LogSigner::generate();
-        let k = qed_core::log::publish_key(&s.verifying_key());
+        let k = qed_core::log::publish_key(&s.verifying_key())?;
         println!("QED_LOG_KEY={}", s.seed_base64());
         println!("key_id {}", k.key_id);
         println!("public_key {}", k.public_key);

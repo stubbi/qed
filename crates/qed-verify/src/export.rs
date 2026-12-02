@@ -138,9 +138,10 @@ pub struct Export {
     /// SHA-256 of the file and its size.
     pub sha256: String,
     pub bytes: u64,
-    analysis: Option<Analysis>,
+    analysis: Analysis,
 }
 
+#[derive(Default)]
 struct Analysis {
     type_refs: Vec<Vec<usize>>,
     value_refs: Vec<Vec<usize>>,
@@ -284,7 +285,10 @@ impl Export {
                         .unwrap_or_default()
                         .to_string(),
                 });
-                let fv = meta.as_ref().unwrap().format_version.clone();
+                let fv = meta
+                    .as_ref()
+                    .map(|m| m.format_version.clone())
+                    .unwrap_or_default();
                 if !fv.starts_with("3.") {
                     return p.err(format!("export format {fv:?} is not 3.x"));
                 }
@@ -505,7 +509,7 @@ impl Export {
             blocks,
             sha256: hex::encode(file_hash.finalize()),
             bytes: total,
-            analysis: None,
+            analysis: Analysis::default(),
         };
         e.analyze()
             .map_err(|msg| ExportError::Malformed { line: 0, msg })?;
@@ -529,7 +533,7 @@ impl Export {
     }
 
     fn a(&self) -> &Analysis {
-        self.analysis.as_ref().expect("analyzed at parse")
+        &self.analysis
     }
 
     pub fn closure_hash(&self, i: usize) -> Hash {
@@ -805,12 +809,12 @@ impl Export {
                 node_axioms[node] = ax.clone();
             }
         }
-        self.analysis = Some(Analysis {
+        self.analysis = Analysis {
             type_refs,
             value_refs,
             closure,
             axioms,
-        });
+        };
         Ok(())
     }
 
@@ -958,8 +962,7 @@ fn tarjan(adj: &[Vec<usize>], members: &[Vec<usize>]) -> Vec<Vec<usize>> {
                 }
                 if low[v] == index[v] {
                     let mut comp = Vec::new();
-                    loop {
-                        let w = stack.pop().expect("on stack");
+                    while let Some(w) = stack.pop() {
                         on_stack[w] = false;
                         comp.push(w);
                         if w == v {

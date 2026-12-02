@@ -191,13 +191,17 @@ static TOOL_HASHES: std::sync::LazyLock<Mutex<BTreeMap<PathBuf, String>>> =
     std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 fn tool_sha256(path: &Path) -> String {
-    if let Some(h) = TOOL_HASHES.lock().unwrap().get(path) {
+    if let Some(h) = TOOL_HASHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(path)
+    {
         return h.clone();
     }
     let h = file_sha256(path).unwrap_or_else(|_| "missing".into());
     TOOL_HASHES
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(path.to_path_buf(), h.clone());
     h
 }
@@ -280,7 +284,10 @@ impl<'a> Recorder<'a> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let header = format!("$ {}\n", command.join(" "));
         let capture = Arc::new(Mutex::new(LogCapture::default()));
-        capture.lock().unwrap().push(header.as_bytes());
+        capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(header.as_bytes());
         self.ctx.observer.step_log(idx, header.as_bytes()).await;
         let mut head = Vec::new();
         let run = self.ctx.executor.run(cmd, tx);
@@ -292,7 +299,7 @@ impl<'a> Recorder<'a> {
                         if head.len() < 256 * 1024 {
                             head.extend_from_slice(&chunk[..chunk.len().min(256 * 1024 - head.len())]);
                         }
-                        capture.lock().unwrap().push(&chunk);
+                        capture.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk);
                         self.ctx.observer.step_log(idx, &chunk).await;
                     }
                 }
@@ -303,7 +310,10 @@ impl<'a> Recorder<'a> {
             if head.len() < 256 * 1024 {
                 head.extend_from_slice(&chunk[..chunk.len().min(256 * 1024 - head.len())]);
             }
-            capture.lock().unwrap().push(&chunk);
+            capture
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(&chunk);
             self.ctx.observer.step_log(idx, &chunk).await;
         }
         let (outcome, verdict, reason) = match outcome {
@@ -333,7 +343,7 @@ impl<'a> Recorder<'a> {
             ),
         };
         let cap = Arc::try_unwrap(capture)
-            .map(|m| m.into_inner().unwrap())
+            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
             .unwrap_or_default();
         let log = cap.store(self.ctx.blobs).await.ok();
         if let Some(sig) = outcome.signal {
@@ -1374,8 +1384,11 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                 PairStyle::SameName => analysis::check_same_name(&ce, &se, &names, reference),
             };
             match result {
+                Ok(vs) if vs.is_empty() => (StepVerdict::Fault, "the check named no theorem".into(), out),
                 Ok(vs) => {
-                    let v = vs.into_iter().next().expect("one verdict at least");
+                    let Some(v) = vs.into_iter().next() else {
+                        return (StepVerdict::Fault, "the check named no theorem".into(), out);
+                    };
                     log.extend_from_slice(
                         format!(
                             "{} is a {} of {target}\ntype_sha256 {}\nstatement_sha256 {}\naxioms {:?}\n",
@@ -1428,7 +1441,10 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         } else if !applicable {
             rec.skip("compare:comparator", StepKind::Compare, cmp.counts, "not applicable: comparator compares theorems with the same statement; a disproof or an unfolded hypothesis is checked by QED's analysis and the kernels").await;
         } else {
-            let p = pair.as_ref().expect("analysis passed");
+            // `applicable` came from the pair verdict, so it is there.
+            let Some(p) = pair.as_ref() else {
+                anyhow::bail!("the comparator step has no pair verdict to compare");
+            };
             let dir = w.join("comparator");
             mkdir(&dir)?;
             let renamed = w.join("exports/solution-as-target.ndjson");
