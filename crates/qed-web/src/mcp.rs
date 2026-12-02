@@ -82,7 +82,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Has this been proved already?")),
         Tool::new(
             "get_theorem",
-            "One theorem: the exact Lean statement QED checked, each kernel's verdict, the axioms it uses, the environment, its runs, and the listed theorems it uses. QED checked the Lean statement, not its informal meaning.",
+            "One theorem: the exact Lean statement QED checked, each kernel's verdict, the axioms it uses, the environment, its runs, and the listed theorems it uses. QED checked the Lean statement only.",
             schema(json!({"type": "object", "properties": {
                 "project": {"type": "string", "description": "Project slug, e.g. mathlib"},
                 "name": {"type": "string", "description": "Full Lean name, e.g. Nat.Prime.two_le"}
@@ -137,7 +137,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(writes("Submit a challenge and a solution")),
         Tool::new(
             "check_lean",
-            "Check one Lean file with PISA and return its check result (ok, messages, sorries, axioms per declaration). This is a quick check, not a QED verification: nothing is listed or logged. 10 checks a minute per client.",
+            "Check one Lean file with PISA and return its check result (ok, messages, sorries, axioms per declaration). PISA checks the file once; QED does not list or log the answer. 10 checks a minute per client.",
             schema(json!({"type": "object", "properties": {
                 "code": {"type": "string", "description": "A Lean file"},
                 "version": {"type": "string", "description": "A PISA version, e.g. v4.36.0-54500a67. Leave out for the default."},
@@ -247,7 +247,7 @@ impl QedMcp {
                 }
                 Ok(
                     json!({"items": items, "total": r.total, "next_cursor": next,
-                          "note": "Only theorems QED verified are listed. QED checked each Lean statement, not its informal meaning."}),
+                          "note": "Only theorems QED verified are listed. QED checked each Lean statement and nothing about its informal meaning."}),
                 )
             }
             "find_statement" => {

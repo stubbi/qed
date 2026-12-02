@@ -2,3 +2,4 @@
 *.swp
 .env
 /web/static/build
+/.dev-db

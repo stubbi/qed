@@ -355,7 +355,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
     };
     let key = format!("qed:{}:{}", t.project_slug, t.name).replace(['{', '}', ',', ' '], "");
     let bibtex = format!(
-        "@misc{{{key},\n  title        = {{{{{}}}}},\n  author       = {{{{{} contributors}}}},\n  howpublished = {{Lean 4 theorem in {}, {}, commit {}}},\n  note         = {{Verified by QED on {}, verification {}{}. QED checked the Lean statement, not its informal meaning.}},\n  year         = {{{year}}},\n  url          = {{{url}}}\n}}",
+        "@misc{{{key},\n  title        = {{{{{}}}}},\n  author       = {{{{{} contributors}}}},\n  howpublished = {{Lean 4 theorem in {}, {}, commit {}}},\n  note         = {{Verified by QED on {}, verification {}{}. QED checked the Lean statement only.}},\n  year         = {{{year}}},\n  url          = {{{url}}}\n}}",
         render::tex(&t.name),
         render::tex(&t.project_name),
         render::tex(&t.project_name),
@@ -606,10 +606,19 @@ fn check_commands(st: &Shared, t: &TheoremDetail, toolchain: &str, pair: bool) -
     let module = t.module.clone().unwrap_or_else(|| "<Module>".into());
     let v = t.verification_id.map(|v| v.to_string()).unwrap_or_default();
     let mut s = String::new();
-    if pair {
+    if pair && t.candidate_has_files == Some(true) {
         s.push_str(&format!(
             "# Download the challenge and the solution QED checked\ncurl -sO {origin}/api/v1/verifications/{v}/files/Challenge.lean\ncurl -sO {origin}/api/v1/verifications/{v}/files/Solution.lean\n# Check the solution with the same toolchain ({toolchain})\nlake env lean Solution.lean\n",
             origin = st.cfg.origin
+        ));
+    } else if pair {
+        let up = t.candidate_upstream.clone().unwrap_or_default();
+        let repo = up.get("repo").and_then(|r| r.as_str()).unwrap_or("<repository>");
+        let commit = up.get("commit").and_then(|r| r.as_str()).unwrap_or("<commit>");
+        let dir = repo.trim_end_matches('/').rsplit('/').next().unwrap_or("project");
+        let problem = t.candidate_problem.clone().unwrap_or_else(|| "<problem>".into());
+        s.push_str(&format!(
+            "# Fetch the catalogue at the commit QED read\ngit clone --filter=blob:none {repo} && cd {dir}\ngit checkout {commit}\n# Check the solution against its statement with the same toolchain ({toolchain})\nlake exe cache get\nlake env lean proofs/{problem}.lean\n"
         ));
     } else {
         s.push_str(&format!(
@@ -617,15 +626,15 @@ fn check_commands(st: &Shared, t: &TheoremDetail, toolchain: &str, pair: bool) -
             cache = if t.project_slug == "mathlib" { "lake exe cache get\n" } else { "" }
         ));
     }
-    let import = if pair {
-        "Solution".to_string()
-    } else {
-        module.clone()
-    };
-    s.push_str(&format!(
-        "# Print the statement and the axioms it rests on\nprintf 'import {import}\\n#check @{name}\\n#print axioms {name}\\n' > Check.lean\nlake env lean Check.lean\n",
-        name = t.name
-    ));
+    // A pair from a catalogue is checked by compiling its proof file above; the others get a
+    // separate file that prints the statement and its axioms.
+    if !pair || t.candidate_has_files == Some(true) {
+        let import = if pair { "Solution".to_string() } else { module.clone() };
+        s.push_str(&format!(
+            "# Print the statement and the axioms it rests on\nprintf 'import {import}\\n#check @{name}\\n#print axioms {name}\\n' > Check.lean\nlake env lean Check.lean\n",
+            name = t.name
+        ));
+    }
     if !pair {
         s.push_str(&format!("# Replay the module's declarations through Lean's kernel\nlake env leanchecker {module}\n"));
     }

@@ -90,7 +90,7 @@ pub async fn index(State(st): State<Shared>, Query(q): Query<LogQuery>) -> Respo
              curl -s {o}/log/key.pem > qed-log-key.pem\n\
              # 2. Rebuild the signed message and check the Ed25519 signature\n\
              printf 'qed-log-head/v1\\n%s\\n%s' \"$(jq -r .seq head.json)\" \"$(jq -r .head head.json)\" > head.txt\n\
-             jq -r .signature head.json | xxd -r -p > head.sig\n\
+             jq -r .signature_base64 head.json | base64 -d > head.sig\n\
              openssl pkeyutl -verify -pubin -inkey qed-log-key.pem -rawin -in head.txt -sigfile head.sig\n\
              # 3. Recompute every entry's hash and its link to the one before\n\
              prev=0000000000000000000000000000000000000000000000000000000000000000\n\

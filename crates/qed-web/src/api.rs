@@ -426,6 +426,7 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<Value, ApiErro
 pub fn head_json(st: &AppState, h: &qlog::Head) -> Value {
     json!({
         "seq": h.seq, "head": h.head, "key_id": h.key_id, "signature": h.signature,
+        "signature_base64": hex::decode(&h.signature).map(|b| base64::engine::general_purpose::STANDARD.encode(b)).unwrap_or_default(),
         "signed_message": h.message(), "signature_valid": head_valid(st, h), "created_at": h.created_at,
         "rekor": h.rekor.as_ref().map(|r| json!({"log_index": r.log_index, "uuid": r.uuid, "integrated_time": r.integrated_time,
             "url": r.url.clone().unwrap_or_else(|| format!("https://search.sigstore.dev/?logIndex={}", r.log_index))})),
@@ -807,7 +808,7 @@ pub async fn check(
     match st.pisa.check(req).await {
         Ok(mut v) => {
             v["note"] =
-                json!("A check by PISA, not a QED verification. Nothing is listed or logged.");
+                json!("PISA checked this file. QED does not list or log the result.");
             Ok((v, d))
         }
         Err(e) => {

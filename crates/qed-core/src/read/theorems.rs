@@ -200,6 +200,12 @@ pub struct TheoremDetail {
     pub log_seq: Option<i64>,
     pub candidate_id: Option<Uuid>,
     pub candidate_kind: Option<String>,
+    /// For a pair from a catalogue: where the catalogue keeps it (`{"repo", "commit"}`).
+    pub candidate_upstream: Option<serde_json::Value>,
+    /// The catalogue's id of the problem, for a pair.
+    pub candidate_problem: Option<String>,
+    /// True when the pair's files were submitted to QED and are served by the API.
+    pub candidate_has_files: Option<bool>,
 }
 
 /// Load a theorem by its slug (`project/Lean.Name`), whatever its status.
@@ -218,7 +224,8 @@ pub async fn detail(pool: &PgPool, slug: &str) -> Result<Option<TheoremDetail>, 
                 coalesce(v.environment_id, b.environment_id) as environment_id,
                 coalesce(e.toolchain, b.toolchain) as toolchain, e.packages, e.image_digest,
                 le.seq as log_seq,
-                c.id as candidate_id, c.kind as candidate_kind
+                c.id as candidate_id, c.kind as candidate_kind, c.payload->'upstream' as candidate_upstream,
+                c.payload->>'problem' as candidate_problem, (c.payload ? 'files') as candidate_has_files
          from theorems t
          join projects p on p.id = t.project_id
          join sources s on s.id = p.source_id
