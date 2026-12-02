@@ -82,12 +82,27 @@ pub fn words(s: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The text the engine (and the seed tool) should index in `theorems.search`, by weight:
-/// A the name's words and the name, B the title, C the docstring, D the statement.
+/// What `theorems.search` indexes, by weight: A the name's words and the name, B the title, C the
+/// docstring, D the statement, all with the `simple` configuration that queries use
+/// (the terms of queries are not stemmed). The engine (`db::record`) and the seed tool write it.
 pub const SEARCH_VECTOR_SQL: &str = "setweight(to_tsvector('simple', $1), 'A') || \
      setweight(to_tsvector('simple', coalesce($2, '')), 'B') || \
      setweight(to_tsvector('simple', coalesce($3, '')), 'C') || \
      setweight(to_tsvector('simple', coalesce($4, '')), 'D')";
+
+/// [`SEARCH_VECTOR_SQL`] with its four parameters numbered from `first`.
+pub fn search_vector_sql(first: usize) -> String {
+    SEARCH_VECTOR_SQL
+        .replace("$4", &format!("${}", first + 3))
+        .replace("$3", &format!("${}", first + 2))
+        .replace("$2", &format!("${}", first + 1))
+        .replace("$1", &format!("${first}"))
+}
+
+/// The name text of a search vector: the name's words, then the name.
+pub fn name_text(name: &str) -> String {
+    format!("{} {name}", words(name))
+}
 
 #[derive(FromRow)]
 struct Scored {
@@ -354,6 +369,17 @@ pub async fn by_exact_names(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_search_vector_numbers_its_parameters() {
+        assert_eq!(super::search_vector_sql(1), super::SEARCH_VECTOR_SQL);
+        let v = super::search_vector_sql(5);
+        for k in 5..=8 {
+            assert!(v.contains(&format!("${k}")), "{v}");
+        }
+        assert!(!v.contains("$1,") && !v.contains("$4)"), "{v}");
+    }
+
     use super::words;
 
     #[test]

@@ -257,16 +257,10 @@ pub async fn record(
         .map(|d| (a.claim.result == RunResult::Pass).then(|| listing::judge(&d.axioms, &counted)))
         .collect();
     let ids = insert_declarations(tx, vid, declarations, &judgements).await?;
-    let mut decl_ids: Vec<(String, Uuid, String, &'static str, String)> = Vec::new();
+    let mut decl_ids: Vec<(&DeclarationRow, Uuid, &'static str)> = Vec::new();
     for ((d, id), j) in declarations.iter().zip(ids).zip(&judgements) {
         let status = j.as_ref().map(|j| j.status).unwrap_or("pending");
-        decl_ids.push((
-            d.name.clone(),
-            id,
-            d.kind.clone(),
-            status,
-            d.statement_sha256.clone(),
-        ));
+        decl_ids.push((d, id, status));
     }
     // Theorems: a passing run lists what it proved; a run that did not pass changes no listing.
     if a.claim.result == RunResult::Pass
@@ -278,44 +272,66 @@ pub async fn record(
             .await?;
         match &a.subject {
             Subject::Pair(p) => {
-                if let Some((_, did, _, status, stmt)) = decl_ids.first() {
+                if let Some((d, did, status)) = decl_ids.first() {
                     upsert_theorem(
                         tx,
-                        pid,
-                        &slug_project,
-                        &p.target,
-                        "pair",
-                        a.claim.polarity.as_deref(),
-                        status,
-                        *did,
-                        vid,
-                        stmt,
-                        &visibility,
+                        &Listing {
+                            project_id: pid,
+                            project_slug: &slug_project,
+                            name: &p.target,
+                            kind: "pair",
+                            polarity: a.claim.polarity.as_deref(),
+                            status,
+                            declaration: d,
+                            declaration_id: *did,
+                            verification_id: vid,
+                            visibility: &visibility,
+                        },
                     )
                     .await?;
                 }
             }
             Subject::Project(_) => {
-                for (name, did, kind, status, stmt) in &decl_ids {
-                    if kind == "theorem" {
+                for (d, did, status) in &decl_ids {
+                    if d.kind == "theorem" {
                         upsert_theorem(
                             tx,
-                            pid,
-                            &slug_project,
-                            name,
-                            "declaration",
-                            None,
-                            status,
-                            *did,
-                            vid,
-                            stmt,
-                            &visibility,
+                            &Listing {
+                                project_id: pid,
+                                project_slug: &slug_project,
+                                name: &d.name,
+                                kind: "declaration",
+                                polarity: None,
+                                status,
+                                declaration: d,
+                                declaration_id: *did,
+                                verification_id: vid,
+                                visibility: &visibility,
+                            },
                         )
                         .await?;
                     }
                 }
             }
         }
+    }
+    // A run that a counted kernel or check rejected, of the same subject in the same environment as
+    // the passing run a theorem is listed by, takes the listing back: the theorem is `failed`,
+    // never listed or indexed, and its latest verification is the failed one. A fault is no verdict
+    // and changes nothing (docs/architecture.md, "Re-verification").
+    if a.claim.result == RunResult::Fail {
+        sqlx::query(
+            "update theorems t set status = 'failed', latest_verification_id = $1
+             from verifications v
+             where t.latest_verification_id = v.id and v.result = 'pass' and v.runner = 'qed'
+               and v.subject_sha256 = $2 and v.environment_id = $3 and $4 = 'qed'",
+        )
+        .bind(vid)
+        .bind(a.subject.digest()?)
+        .bind(&a.environment.id)
+        .bind(&a.run.runner)
+        .execute(&mut **tx)
+        .await?;
     }
     let entry = append_log(tx, vid, &a.attestation_sha256).await?;
     sqlx::query("update runs set state = 'finished', result = $2, verification_id = $3, subject_sha256 = $4, finished_at = now(), updated_at = now() where id = $1")
@@ -349,20 +365,21 @@ pub async fn record(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn upsert_theorem(
-    tx: &mut Transaction<'_, Postgres>,
+/// What a passing run lists for one theorem.
+struct Listing<'a> {
     project_id: Uuid,
-    project_slug: &str,
-    name: &str,
-    kind: &str,
-    polarity: Option<&str>,
-    status: &str,
+    project_slug: &'a str,
+    name: &'a str,
+    kind: &'a str,
+    polarity: Option<&'a str>,
+    status: &'a str,
+    declaration: &'a DeclarationRow,
     declaration_id: Uuid,
     verification_id: Uuid,
-    statement_sha256: &str,
-    visibility: &str,
-) -> anyhow::Result<()> {
+    visibility: &'a str,
+}
+
+async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> anyhow::Result<()> {
     // first_verified_at is the first run that listed the theorem: verified or conditional. An
     // incomplete or unchecked run never sets it, and no later run moves it.
     sqlx::query(
@@ -375,30 +392,36 @@ async fn upsert_theorem(
              statement_sha256 = excluded.statement_sha256, last_verified_at = now(),
              first_verified_at = coalesce(theorems.first_verified_at, excluded.first_verified_at)",
     )
-    .bind(project_id)
-    .bind(name)
-    .bind(format!("{project_slug}/{name}"))
-    .bind(status)
-    .bind(kind)
-    .bind(polarity)
-    .bind(declaration_id)
-    .bind(verification_id)
-    .bind(statement_sha256)
-    .bind(visibility)
+    .bind(l.project_id)
+    .bind(l.name)
+    .bind(format!("{}/{}", l.project_slug, l.name))
+    .bind(l.status)
+    .bind(l.kind)
+    .bind(l.polarity)
+    .bind(l.declaration_id)
+    .bind(l.verification_id)
+    .bind(&l.declaration.statement_sha256)
+    .bind(l.visibility)
     .execute(&mut **tx)
     .await?;
     // The title is the docstring's first paragraph, shown as the author's words. Search covers the
-    // name's parts and the title.
-    sqlx::query(
-        "update theorems t
-         set title = nullif(split_part(trim(coalesce(d.docstring, '')), E'\n\n', 1), ''),
-             search = setweight(to_tsvector('simple', replace(t.name, '.', ' ')), 'A')
-                   || setweight(to_tsvector('english', split_part(trim(coalesce(d.docstring, '')), E'\n\n', 1)), 'B')
-         from declarations d
-         where t.project_id = $1 and t.name = $2 and d.id = t.latest_declaration_id",
-    )
-    .bind(project_id)
-    .bind(name)
+    // name, the title, the docstring and the statement, as the site's queries read them.
+    let doc = l.declaration.docstring.as_deref().map(str::trim);
+    let title = doc
+        .and_then(|d| d.split("\n\n").next())
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    sqlx::query(&format!(
+        "update theorems set title = $3, search = {} where project_id = $1 and name = $2",
+        crate::read::search::search_vector_sql(4)
+    ))
+    .bind(l.project_id)
+    .bind(l.name)
+    .bind(title)
+    .bind(crate::read::search::name_text(l.name))
+    .bind(title)
+    .bind(doc)
+    .bind(&l.declaration.type_text)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -587,20 +610,27 @@ mod tests {
         };
         let list = |name: &'static str, status: &'static str| {
             let pool = pool.clone();
+            let row = row.clone();
             async move {
                 let mut tx = pool.begin().await.unwrap();
+                let row = DeclarationRow {
+                    name: name.into(),
+                    ..row.clone()
+                };
                 upsert_theorem(
                     &mut tx,
-                    pid,
-                    "p",
-                    name,
-                    "declaration",
-                    None,
-                    status,
-                    did,
-                    vid,
-                    &"cd".repeat(32),
-                    "public",
+                    &Listing {
+                        project_id: pid,
+                        project_slug: "p",
+                        name,
+                        kind: "declaration",
+                        polarity: None,
+                        status,
+                        declaration: &row,
+                        declaration_id: did,
+                        verification_id: vid,
+                        visibility: "public",
+                    },
                 )
                 .await
                 .unwrap();
@@ -689,6 +719,298 @@ mod tests {
         assert!(
             check_log(&pool).await.is_err(),
             "an edited attestation is found"
+        );
+    }
+
+    use crate::attestation::{Attestation, ProjectSubject};
+    use crate::run::{RunResult, StepKind, StepRecord, StepVerdict};
+
+    fn kernel_step(
+        name: &str,
+        family: &str,
+        own: bool,
+        counts: bool,
+        v: StepVerdict,
+    ) -> StepRecord {
+        let mut s = crate::attestation::tests::sample().steps[0].clone();
+        s.name = format!("kernel:{name}");
+        s.kind = StepKind::Kernel;
+        s.verdict = v;
+        s.counts = counts;
+        s.exit_code = Some(if v == StepVerdict::Ok { 0 } else { 1 });
+        s.outputs.insert("family".into(), serde_json::json!(family));
+        s.outputs.insert("own".into(), serde_json::json!(own));
+        s
+    }
+
+    /// A project run at `commit` in `env`, as v4.33.1 records one: two counted module kernels and
+    /// advisory export kernels.
+    fn project_run(commit: &str, env: &str, steps: Vec<StepRecord>) -> Attestation {
+        let mut a = crate::attestation::tests::sample();
+        a.subject = Subject::Project(ProjectSubject {
+            source: "s".into(),
+            external_id: "p".into(),
+            repo: "https://github.com/o/p".into(),
+            commit: commit.into(),
+            toolchain_file: "leanprover/lean4:v4.33.1".into(),
+            manifest_sha256: String::new(),
+        });
+        a.environment.id = env.into();
+        a.claim.result = RunResult::of_steps(&steps);
+        a.claim.polarity = None;
+        a.steps = steps;
+        a.run.run_id = Uuid::new_v4().to_string();
+        a.seal().unwrap()
+    }
+
+    fn v433(lean4lean: StepVerdict) -> Vec<StepRecord> {
+        vec![
+            kernel_step("lean-4.33.1", "lean", true, true, StepVerdict::Ok),
+            kernel_step("lean4lean-4.33.1", "lean4lean", false, true, lean4lean),
+            kernel_step("nanoda-4.36", "nanoda", false, false, StepVerdict::Ok),
+            kernel_step("con-leche-4.36", "con", false, false, StepVerdict::Rejected),
+        ]
+    }
+
+    fn theorem_row(name: &str, doc: Option<&str>, type_text: &str) -> DeclarationRow {
+        DeclarationRow {
+            name: name.into(),
+            kind: "theorem".into(),
+            module: Some("Demo".into()),
+            line: Some(1),
+            type_text: type_text.into(),
+            type_sha256: "ab".repeat(32),
+            statement_sha256: format!("{:0>64}", name.len()),
+            value_sha256: None,
+            axioms: vec![],
+            docstring: doc.map(String::from),
+            uses: vec![],
+        }
+    }
+
+    async fn setup(pool: &sqlx::PgPool) -> Uuid {
+        for env in ["v4.33.1-core", "v4.36.0-core"] {
+            let empty = serde_json::json!({});
+            let none = serde_json::json!([]);
+            crate::db::registry::upsert_environment(
+                pool,
+                &crate::db::registry::EnvironmentRow {
+                    id: env,
+                    toolchain: "leanprover/lean4:v4.33.1",
+                    packages: &empty,
+                    image_digest: None,
+                    kernels: &none,
+                    kernel_profile: "p",
+                    reference_sha256: "r",
+                },
+            )
+            .await
+            .unwrap();
+        }
+        sqlx::query("insert into sources (id, name, kind) values ('s', 's', 'library')")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query_scalar(
+            "insert into projects (slug, source_id, name) values ('demo', 's', 'demo') returning id",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn record_run(
+        pool: &sqlx::PgPool,
+        pid: Uuid,
+        a: &Attestation,
+        rows: &[DeclarationRow],
+    ) -> Uuid {
+        let mut tx = pool.begin().await.unwrap();
+        let r = record(&mut tx, Uuid::new_v4(), None, Some(pid), a, rows)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        r.verification_id
+    }
+
+    async fn theorem(pool: &sqlx::PgPool, name: &str) -> Option<(String, Uuid)> {
+        sqlx::query_as("select status, latest_verification_id from theorems where name = $1")
+            .bind(name)
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Only counted kernels that accepted decide a listing: advisory kernels never count.
+    #[test]
+    fn counted_kernels_are_the_counted_steps_that_accepted() {
+        let a = project_run("c1", "v4.33.1-core", v433(StepVerdict::Ok));
+        let k = crate::listing::counted_kernels(&a);
+        let names: Vec<&str> = k.iter().map(|k| k.name.as_str()).collect();
+        assert_eq!(names, ["kernel:lean-4.33.1", "kernel:lean4lean-4.33.1"]);
+        assert!(k[0].own && k[0].family == "lean" && !k[1].own);
+        let j = crate::listing::judge(&[], &k);
+        assert_eq!(j.status, "verified");
+        assert_eq!(
+            j.kernels.len(),
+            2,
+            "advisory kernels are never in a verdict"
+        );
+    }
+
+    /// A pass lists its theorems; a later run of the same subject in the same environment that a
+    /// counted kernel rejects takes the listing back; a rejected run lists nothing; a run in
+    /// another environment, or a fault, changes no listing.
+    #[tokio::test]
+    async fn a_rejected_recheck_takes_the_listing_back_and_lists_nothing() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let pid = setup(&pool).await;
+        let pass = project_run("c1", "v4.33.1-core", v433(StepVerdict::Ok));
+        let rows = [theorem_row("Demo.t", None, "True")];
+        let v1 = record_run(&pool, pid, &pass, &rows).await;
+        assert_eq!(
+            theorem(&pool, "Demo.t").await,
+            Some(("verified".into(), v1))
+        );
+
+        // The same subject in another environment is another check: no change.
+        let other = project_run("c1", "v4.36.0-core", v433(StepVerdict::Rejected));
+        record_run(&pool, pid, &other, &rows).await;
+        assert_eq!(
+            theorem(&pool, "Demo.t").await,
+            Some(("verified".into(), v1))
+        );
+
+        // A fault is no verdict.
+        let mut fault_steps = v433(StepVerdict::Ok);
+        fault_steps[1].verdict = StepVerdict::Fault;
+        let fault = project_run("c1", "v4.33.1-core", fault_steps);
+        record_run(&pool, pid, &fault, &rows).await;
+        assert_eq!(
+            theorem(&pool, "Demo.t").await,
+            Some(("verified".into(), v1))
+        );
+
+        // The same subject and environment, now rejected by a counted kernel.
+        let fail = project_run("c1", "v4.33.1-core", v433(StepVerdict::Rejected));
+        let rows2 = [
+            theorem_row("Demo.t", None, "True"),
+            theorem_row("Demo.only_in_the_failed_run", None, "True"),
+        ];
+        let v2 = record_run(&pool, pid, &fail, &rows2).await;
+        assert_eq!(theorem(&pool, "Demo.t").await, Some(("failed".into(), v2)));
+        assert_eq!(
+            theorem(&pool, "Demo.only_in_the_failed_run").await,
+            None,
+            "a run that did not pass lists nothing"
+        );
+        let listed: i64 = sqlx::query_scalar(&format!(
+            "select count(*) from theorems where status in {}",
+            crate::read::LISTED_SQL
+        ))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(listed, 0, "a failed theorem is not listed");
+
+        // A later pass lists it again.
+        let again = project_run("c1", "v4.33.1-core", v433(StepVerdict::Ok));
+        let v3 = record_run(&pool, pid, &again, &rows).await;
+        assert_eq!(
+            theorem(&pool, "Demo.t").await,
+            Some(("verified".into(), v3))
+        );
+    }
+
+    /// A pair is listed under its target, with its polarity, the solution's statement hash and the
+    /// module the exporter named.
+    #[tokio::test]
+    async fn a_pair_lists_its_target_with_its_polarity() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let pid = setup(&pool).await;
+        for (polarity, theorem_name) in [("proof", "Cat.solution"), ("disproof", "Cat.disproof")] {
+            let mut a = crate::attestation::tests::sample();
+            a.environment.id = "v4.36.0-core".into();
+            a.claim.polarity = Some(polarity.into());
+            a.claim.theorem = Some(theorem_name.into());
+            if let Subject::Pair(p) = &mut a.subject {
+                p.target = format!("Cat.S_{polarity}.main");
+            }
+            let a = a.seal().unwrap();
+            let mut row = theorem_row(theorem_name, None, "¬∀ (n : Nat), n = 0");
+            row.module = Some("CatStatements.S_x".into());
+            record_run(&pool, pid, &a, std::slice::from_ref(&row)).await;
+            let got: (Option<String>, String, String, Option<String>) = sqlx::query_as(
+                "select t.polarity, t.kind, t.statement_sha256, d.module from theorems t
+                 join declarations d on d.id = t.latest_declaration_id where t.name = $1",
+            )
+            .bind(format!("Cat.S_{polarity}.main"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(got.0.as_deref(), Some(polarity));
+            assert_eq!(got.1, "pair");
+            assert_eq!(got.2, row.statement_sha256);
+            assert_eq!(got.3.as_deref(), Some("CatStatements.S_x"));
+        }
+    }
+
+    /// Words of a recorded theorem's docstring and statement find it, as the site searches.
+    #[tokio::test]
+    async fn docstring_and_statement_words_find_a_recorded_theorem() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let pid = setup(&pool).await;
+        let pass = project_run("c1", "v4.33.1-core", v433(StepVerdict::Ok));
+        let rows = [
+            theorem_row(
+                "Demo.add_comm'",
+                Some("Addition of natural numbers is commutative.\n\nMore words: reversed."),
+                "∀ (a b : Nat), a + b = b + a",
+            ),
+            theorem_row(
+                "Demo.double_add",
+                Some("Doubling adds."),
+                "∀ (n : Nat), 2 * n = n + n",
+            ),
+        ];
+        record_run(&pool, pid, &pass, &rows).await;
+        let find = |q: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>(
+                    "select name from theorems where search @@ to_tsquery('simple', $1) order by name",
+                )
+                .bind(q)
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(find("commutative").await, ["Demo.add_comm'"]);
+        assert_eq!(find("addition").await, ["Demo.add_comm'"]);
+        assert_eq!(find("reversed").await, ["Demo.add_comm'"]);
+        assert_eq!(find("doubling").await, ["Demo.double_add"]);
+        assert_eq!(find("adds").await, ["Demo.double_add"]);
+        assert_eq!(find("nat").await, ["Demo.add_comm'", "Demo.double_add"]);
+        assert_eq!(find("double").await, ["Demo.double_add"], "name words");
+        let title: Option<String> =
+            sqlx::query_scalar("select title from theorems where name = $1")
+                .bind("Demo.add_comm'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            title.as_deref(),
+            Some("Addition of natural numbers is commutative.")
         );
     }
 }
