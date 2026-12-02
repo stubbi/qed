@@ -54,7 +54,7 @@
             <div class="logbar">
               <label class="sr-only" for="find-{{ s.index }}">Find in the log of step {{ s.index }}</label>
               <input id="find-{{ s.index }}" type="search" placeholder="Find in log" data-find="log-{{ s.index }}" hidden>
-              <button class="small copy" type="button" data-copy="log-{{ s.index }}" hidden>Copy</button>
+              <button class="small copy" type="button" data-copy="log-{{ s.index }}" aria-label="Copy the log of step {{ s.index }}" hidden>Copy</button>
               <a class="btn small" href="{{ s.download }}" download>Download</a>
               <span class="small muted">{{ s.log_lines }} line{% if s.log_lines != 1 %}s{% endif %}{% if let Some(b) = s.full_bytes %}, {{ b }}{% endif %}</span>
             </div>
@@ -95,7 +95,7 @@
   {%- endif %}
   </div>
   <details class="more"><summary>The attestation as stored</summary>
-    <div class="copyrow mt"><span class="small dim">SHA-256 over this JSON with sorted keys, no whitespace and no <code>attestation_sha256</code> field gives <code>{{ attestation_sha256 }}</code>.</span><button class="small copy" type="button" data-copy="att" hidden>Copy</button></div>
+    <div class="copyrow mt"><span class="small dim">SHA-256 over this JSON with sorted keys, no whitespace and no <code>attestation_sha256</code> field gives <code>{{ attestation_sha256 }}</code>.</span><button class="small copy" type="button" data-copy="att" aria-label="Copy the attestation" hidden>Copy</button></div>
     <pre class="json" id="att" tabindex="0">{{ attestation_json }}</pre>
   </details>
 </section>
@@ -145,7 +145,7 @@
 
 <section class="section stack" aria-labelledby="h-repro">
   <header><h2 id="h-repro">Reproduce this run</h2></header>
-  <div><div class="copyrow"><h3>Commands</h3><button class="small copy" type="button" data-copy="repro" hidden>Copy</button></div>
+  <div><div class="copyrow"><h3>Commands</h3><button class="small copy" type="button" data-copy="repro" aria-label="Copy the commands that repeat this run" hidden>Copy</button></div>
   <pre class="cmd" tabindex="0" id="repro">{{ reproduce }}</pre></div>
 </section>
 

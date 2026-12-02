@@ -10,15 +10,16 @@
     var target = document.getElementById(b.getAttribute("data-copy"));
     if (!target || !navigator.clipboard) return;
     b.hidden = false;
-    var label = b.textContent;
+    var label = b.textContent, name = b.getAttribute("aria-label");
+    var say = function (t) { b.textContent = t; if (name) b.setAttribute("aria-label", t); };
     b.addEventListener("click", function () {
       var text = target.classList.contains("log")
         ? all(".ln > span", target).map(function (s) { return s.textContent; }).join("\n")
         : target.textContent;
       navigator.clipboard.writeText(text).then(function () {
-        b.textContent = "Copied";
-        setTimeout(function () { b.textContent = label; }, 1600);
-      }, function () { b.textContent = "Copy failed"; });
+        say("Copied");
+        setTimeout(function () { b.textContent = label; if (name) b.setAttribute("aria-label", name); }, 1600);
+      }, function () { say("Copy failed"); });
     });
   });
 

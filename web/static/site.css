@@ -118,7 +118,7 @@ main { padding: 26px 0 64px; min-height: 60vh; }
 .crumbs a { color: var(--ink-2); }
 .crumbs li { list-style: none; display: inline; }
 .crumbs ol { display: flex; flex-wrap: wrap; gap: 2px 6px; padding: 0; margin: 0; }
-.crumbs li + li::before { content: "/"; color: var(--ink-3); margin-right: 6px; }
+.crumbs li + li::before { content: "/" / ""; color: var(--ink-3); margin-right: 6px; }
 
 /* ---- controls ---- */
 input[type="search"], input[type="text"], input[type="url"], input[type="email"], select, textarea {
@@ -352,7 +352,7 @@ form.filters label { display: flex; flex-direction: column; gap: 4px; font-size:
 form.filters input, form.filters select { width: 100%; }
 .scope ol { display: flex; flex-wrap: wrap; gap: 2px 6px; padding: 0; margin: 12px 0 0; }
 .scope li { list-style: none; }
-.scope li + li::before { content: "/"; color: var(--ink-3); margin-right: 6px; }
+.scope li + li::before { content: "/" / ""; color: var(--ink-3); margin-right: 6px; }
 .browse { display: grid; gap: 0 40px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); }
 .groups { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 0; margin: 0 0 8px; }
 .groups li { list-style: none; min-width: 0; overflow-wrap: anywhere; }

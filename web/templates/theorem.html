@@ -26,7 +26,7 @@
 <div class="stack-l">
 
 <section aria-labelledby="h-statement" class="stack">
-  <div class="copyrow"><h2 id="h-statement">Lean statement</h2><button class="small copy" type="button" data-copy="stmt" hidden>Copy</button></div>
+  <div class="copyrow"><h2 id="h-statement">Lean statement</h2><button class="small copy" type="button" data-copy="stmt" aria-label="Copy the Lean statement" hidden>Copy</button></div>
   <pre class="lean" id="stmt" tabindex="0">{{ statement_html|safe }}</pre>
   <p class="claim">QED checked this Lean statement. It did not check whether the statement means what its authors, a paper or any other informal text say it means.</p>
 </section>
@@ -74,7 +74,7 @@
   <header><h2 id="h-runs">Verification runs</h2><span class="aside">{{ runs.len() }} recorded</span></header>
   <div class="tablewrap">
   <table class="stackable">
-    <thead><tr><th>Result</th><th>Kernels</th><th>Finished</th><th>Environment</th><th>Log</th><th></th></tr></thead>
+    <thead><tr><th>Result</th><th>Kernels</th><th>Finished</th><th>Environment</th><th>Log</th><th><span class="sr-only">Notes</span></th></tr></thead>
     <tbody>
     {%- for r in runs %}
       <tr>
@@ -153,24 +153,24 @@
 <section class="section stack" aria-labelledby="h-check">
   <header><h2 id="h-check">Check it yourself</h2></header>
   <p>These commands use Lean's own tools and need nothing from QED except the record at the end.</p>
-  <div><div class="copyrow"><h3>Commands</h3><button class="small copy" type="button" data-copy="check" hidden>Copy</button></div>
+  <div><div class="copyrow"><h3>Commands</h3><button class="small copy" type="button" data-copy="check" aria-label="Copy the commands that check this theorem" hidden>Copy</button></div>
   <pre class="cmd" tabindex="0" id="check">{{ check }}</pre></div>
 </section>
 
 <section class="section stack" aria-labelledby="h-cite">
   <header><h2 id="h-cite">Cite</h2></header>
-  <div><div class="copyrow"><h3>BibTeX</h3><button class="small copy" type="button" data-copy="bib" hidden>Copy</button></div>
+  <div><div class="copyrow"><h3>BibTeX</h3><button class="small copy" type="button" data-copy="bib" aria-label="Copy the BibTeX citation" hidden>Copy</button></div>
   <pre class="cmd" tabindex="0" id="bib">{{ bibtex }}</pre></div>
-  <div><div class="copyrow"><h3>Plain text</h3><button class="small copy" type="button" data-copy="plain" hidden>Copy</button></div>
+  <div><div class="copyrow"><h3>Plain text</h3><button class="small copy" type="button" data-copy="plain" aria-label="Copy the plain-text citation" hidden>Copy</button></div>
   <pre class="cmd wrapcode" tabindex="0" id="plain">{{ plain_cite }}</pre></div>
 </section>
 
 <section class="section stack" aria-labelledby="h-badge">
   <header><h2 id="h-badge">Badge</h2></header>
   <p class="badge-preview"><img src="{{ badge_url }}" alt="QED: {% if conditional %}conditional{% else %}verified{% endif %}" height="20"></p>
-  <div><div class="copyrow"><h3>Markdown</h3><button class="small copy" type="button" data-copy="bmd" hidden>Copy</button></div>
+  <div><div class="copyrow"><h3>Markdown</h3><button class="small copy" type="button" data-copy="bmd" aria-label="Copy the badge as Markdown" hidden>Copy</button></div>
   <pre class="cmd wrapcode" tabindex="0" id="bmd">{{ badge_md }}</pre></div>
-  <div><div class="copyrow"><h3>HTML</h3><button class="small copy" type="button" data-copy="bhtml" hidden>Copy</button></div>
+  <div><div class="copyrow"><h3>HTML</h3><button class="small copy" type="button" data-copy="bhtml" aria-label="Copy the badge as HTML" hidden>Copy</button></div>
   <pre class="cmd wrapcode" tabindex="0" id="bhtml">{{ badge_html }}</pre></div>
   <p class="small dim">The badge shows the theorem's current status and changes if a later run stops passing.</p>
 </section>

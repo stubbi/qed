@@ -26,7 +26,7 @@
 <section class="section stack" aria-labelledby="h-check">
   <header><h2 id="h-check">Check the log yourself</h2></header>
   <p>You need <code>curl</code>, <code>jq</code>, <code>openssl</code> 3 and <code>sha256sum</code>. Save a head you have checked. If a later head does not build on yours, the log was rewritten.</p>
-  <div><div class="copyrow"><h3>Commands</h3><button class="small copy" type="button" data-copy="logcheck" hidden>Copy</button></div>
+  <div><div class="copyrow"><h3>Commands</h3><button class="small copy" type="button" data-copy="logcheck" aria-label="Copy the commands that check the log" hidden>Copy</button></div>
   <pre class="cmd" tabindex="0" id="logcheck">{{ check }}</pre></div>
   <dl class="kv small">
   {%- for k in keys %}<dt>Key <code>{{ k.0 }}</code></dt><dd><code>{{ k.1 }}</code> (Ed25519 public key, <a href="/log/key.pem">PEM</a>)</dd>{% endfor %}
