@@ -31,8 +31,10 @@ SYFT_SHA256=ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tools="${TOOLS_DIR:-${RUNNER_TEMP:?set TOOLS_DIR or RUNNER_TEMP}/tools}"
+mkdir -p "$tools/bin"
+# Absolute, so the links to the virtual environment resolve when TOOLS_DIR is relative.
+tools="$(cd "$tools" && pwd)"
 bin="$tools/bin"
-mkdir -p "$bin"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
