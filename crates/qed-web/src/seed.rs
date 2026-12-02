@@ -173,6 +173,14 @@ fn fixture_step(
     })
 }
 
+/// Where the repository keeps a pair's statement: the module its proof imports, as a path.
+fn statement_path(r: &Value) -> Option<String> {
+    let module = r["attestation"]["subject"]["target_module"]
+        .as_str()
+        .or_else(|| r["imports"].get(0).and_then(|i| i.as_str()))?;
+    Some(format!("{}.lean", module.replace('.', "/")))
+}
+
 impl Writer {
     async fn sources(&mut self) -> anyhow::Result<()> {
         let rows: &[(&str, &str, &str, &str, &str, &str)] = &[
@@ -999,7 +1007,8 @@ impl Writer {
             states.push(state.to_string());
             payloads.push(json!({
                 "fixture": true,
-                "upstream": {"repo": PAIRS_REPO, "commit": commit, "pr": r["pr"], "merged_at": r["merged_at"]},
+                "upstream": {"repo": PAIRS_REPO, "commit": commit, "pr": r["pr"], "merged_at": r["merged_at"],
+                             "statement_path": statement_path(r), "proof_path": format!("proofs/{}.lean", r["problem"].as_str().unwrap_or_default())},
                 "problem": r["problem"], "title": r["title"], "polarity": r["polarity"],
                 "credit": {"solver": r["solver"], "agent": r["agent"], "model": r["model"]},
                 "statement": r["statement"], "statement_sha256": r["statement_sha256"], "proof_sha256": r["proof_sha256"],

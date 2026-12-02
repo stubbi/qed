@@ -44,6 +44,14 @@ pub struct Pkg {
     pub href: Option<String>,
 }
 
+/// A definition the theorem uses.
+pub struct DefView {
+    pub name: String,
+    pub kind: String,
+    pub statement: String,
+    pub href: Option<String>,
+}
+
 #[derive(Template)]
 #[template(path = "theorem.html")]
 pub struct TheoremPage {
@@ -53,6 +61,8 @@ pub struct TheoremPage {
     pub name_html: String,
     pub title: Option<String>,
     pub conditional: bool,
+    /// Kernels that declined an axiom they do not support.
+    pub declined: usize,
     pub fixture: bool,
     pub project: String,
     pub project_href: String,
@@ -82,12 +92,18 @@ pub struct TheoremPage {
     pub log_seq: Option<i64>,
     pub runs: Vec<RunRow>,
     pub module: Option<String>,
+    /// The namespace the name sits in, `Nat.Prime` for `Nat.Prime.two_le`.
+    pub namespace: Option<String>,
     pub module_field: Option<(String, String)>,
     pub source_link: Option<String>,
     pub file_line: Option<String>,
     pub deps: Vec<LinkView>,
     pub deps_other: Vec<String>,
     pub deps_other_more: usize,
+    /// Definitions it uses, from the same run, with their source at the verified commit.
+    pub definitions: Vec<DefView>,
+    /// For a pair read from a repository: its statement and proof files at the commit.
+    pub pair_files: Vec<(String, String, Option<String>)>,
     pub dependents: Vec<LinkView>,
     pub dependents_total: i64,
     pub related: Vec<LinkView>,
@@ -142,9 +158,26 @@ async fn inner(st: &Shared, project: &str, name: &str, headers: &HeaderMap) -> P
         as_markdown = found.is_some();
     }
     let Some(t) = found else {
-        return Err(PageError::not_found(
+        let filters = qed_core::read::search::Filters::default();
+        let near = qed_core::read::search::search(&st.db, name, &filters, None, 3).await?;
+        let mut links: Vec<(String, String)> = near
+            .rows
+            .iter()
+            .map(|r| {
+                (
+                    format!("{} in {}", r.name, r.project_name),
+                    util::slug_path(&r.slug),
+                )
+            })
+            .collect();
+        links.push((
+            format!("Search for {name}"),
+            format!("/search?q={}", util::q(name)),
+        ));
+        return Err(PageError::not_found_near(
             format!("QED has no theorem {name} in {project}"),
-            "Only theorems that QED verified have pages. Check the spelling of the Lean name, or search for it.",
+            "Only theorems that QED verified have pages. Check the spelling of the Lean name. These are the closest names QED has.",
+            links,
         ));
     };
     let listed = t.status == "verified" || t.status == "conditional";
@@ -236,6 +269,11 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         .filter(|a| !is_standard_axiom(a))
         .cloned()
         .collect();
+    let conditional = t.status == "conditional";
+    let declined = kernels::from_json(&kernels_json)
+        .iter()
+        .filter(|k| k.verdict == kernels::Verdict::Declined)
+        .count();
     let (dependents, dependents_total) = theorems::dependents(&st.db, &t.name, 24).await?;
     let related = theorems::related(&st.db, t.id, &t.name, t.module.as_deref(), 8).await?;
     let runs = theorems::runs(&st.db, t.project_id, &t.name, t.verification_id).await?;
@@ -291,8 +329,49 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         .filter(|u| !linked.contains(&u.as_str()) && *u != &t.name && !is_noise(u))
         .cloned()
         .collect();
+    let definitions: Vec<DefView> = match t.verification_id {
+        Some(v) => theorems::definitions(&st.db, v, &deps_other, 30)
+            .await?
+            .into_iter()
+            .map(|d| {
+                let href = match (&t.repository(), &t.commit(), &d.file, &d.module) {
+                    (Some(r), Some(c), Some(f), _) => util::source_url(r, c, f, d.line),
+                    (Some(r), Some(c), None, Some(m)) => {
+                        util::source_url(r, c, &util::module_file(m), d.line)
+                    }
+                    _ => None,
+                };
+                DefView {
+                    statement: crate::render::lean_statement(&d.kind, &d.name, &d.type_text),
+                    name: d.name,
+                    kind: d.kind,
+                    href,
+                }
+            })
+            .collect(),
+        None => vec![],
+    };
+    deps_other.retain(|n| !definitions.iter().any(|d| &d.name == n));
     let deps_other_more = deps_other.len().saturating_sub(60);
     deps_other.truncate(60);
+    let pair_files: Vec<(String, String, Option<String>)> =
+        match (&t.candidate_upstream, t.repository(), t.commit()) {
+            (Some(up), Some(r), Some(c)) => [
+                ("Statement file", "statement_path"),
+                ("Proof file", "proof_path"),
+            ]
+            .iter()
+            .filter_map(|(label, key)| {
+                let path = up.get(*key)?.as_str()?.to_string();
+                Some((
+                    label.to_string(),
+                    path.clone(),
+                    util::source_url(&r, &c, &path, None),
+                ))
+            })
+            .collect(),
+            _ => vec![],
+        };
     let packages: Vec<Pkg> = t
         .packages
         .as_ref()
@@ -359,8 +438,13 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         _ => "project".into(),
     };
     let key = format!("qed:{}:{}", t.project_slug, t.name).replace(['{', '}', ',', ' '], "");
+    let condition = if conditional {
+        format!(", conditional on {}", other_axioms.join(", "))
+    } else {
+        String::new()
+    };
     let bibtex = format!(
-        "@misc{{{key},\n  title        = {{{{{}}}}},\n  author       = {{{{{} contributors}}}},\n  howpublished = {{Lean 4 theorem in {}, {}, commit {}}},\n  note         = {{Verified by QED on {}, verification {}{}. QED checked the Lean statement only.}},\n  year         = {{{year}}},\n  url          = {{{url}}}\n}}",
+        "@misc{{{key},\n  title        = {{{{{}}}}},\n  author       = {{{{{} contributors}}}},\n  howpublished = {{Lean 4 theorem in {}, {}, commit {}}},\n  note         = {{Verified by QED on {}{}, verification {}{}. QED checked the Lean statement only.}},\n  year         = {{{year}}},\n  url          = {{{url}}}\n}}",
         render::tex(&t.name),
         render::tex(&t.project_name),
         render::tex(&t.project_name),
@@ -370,13 +454,14 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             .as_ref()
             .map(util::iso_day)
             .unwrap_or_default(),
+        render::tex(&condition),
         t.verification_id.map(|v| v.to_string()).unwrap_or_default(),
         t.log_seq
             .map(|s| format!(", log entry {s}"))
             .unwrap_or_default(),
     );
     let plain_cite = format!(
-        "{}. Lean 4 theorem in {} ({}, commit {}). Verified by QED on {}. {}",
+        "{}. Lean 4 theorem in {} ({}, commit {}). Verified by QED on {}{condition}. {}",
         t.name, t.project_name, where_text, commit_short, verified_on, url
     );
     let badge_path = format!(
@@ -385,9 +470,14 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         util::seg(&t.name)
     );
     let badge_url = st.cfg.url(&badge_path);
-    let badge_md = format!("[![Verified by QED]({badge_url})]({url})");
+    let badge_alt = if conditional {
+        "Verified by QED, conditional"
+    } else {
+        "Verified by QED"
+    };
+    let badge_md = format!("[![{badge_alt}]({badge_url})]({url})");
     let badge_html = format!(
-        "<a href=\"{url}\"><img src=\"{badge_url}\" alt=\"Verified by QED\" height=\"20\"></a>"
+        "<a href=\"{url}\"><img src=\"{badge_url}\" alt=\"{badge_alt}\" height=\"20\"></a>"
     );
     let check = check_commands(st, t, &toolchain, pair);
     let title_text = t
@@ -457,7 +547,8 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         name: t.name.clone(),
         name_html: super::name_html(&t.name),
         title: title_text,
-        conditional: t.status == "conditional",
+        conditional,
+        declined,
         fixture: t.fixture.unwrap_or(false),
         project: t.project_name.clone(),
         project_href: format!("/p/{}", util::seg(&t.project_slug)),
@@ -501,12 +592,15 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         log_seq: t.log_seq,
         runs: run_rows,
         module: t.module.clone(),
+        namespace: t.name.rsplit_once('.').map(|(ns, _)| ns.to_string()),
         module_field,
         source_link,
         file_line,
         deps,
         deps_other,
         deps_other_more,
+        definitions,
+        pair_files,
         dependents: dependents.iter().map(link_view).collect(),
         dependents_total,
         related: related.iter().map(link_view).collect(),
@@ -650,12 +744,13 @@ fn check_commands(st: &Shared, t: &TheoremDetail, toolchain: &str, pair: bool) -
             .rsplit('/')
             .next()
             .unwrap_or("project");
-        let problem = t
-            .candidate_problem
-            .clone()
-            .unwrap_or_else(|| "<problem>".into());
+        let proof = up
+            .get("proof_path")
+            .and_then(|p| p.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| "<proof file>".into());
         s.push_str(&format!(
-            "# Fetch the repository at the commit QED read\ngit clone --filter=blob:none {repo} && cd {dir}\ngit checkout {commit}\n# Check the solution against its statement with the same toolchain ({toolchain})\nlake exe cache get\nlake env lean proofs/{problem}.lean\n"
+            "# Fetch the repository at the commit QED read\ngit clone --filter=blob:none {repo} && cd {dir}\ngit checkout {commit}\n# Check the proof file against its statement with the same toolchain ({toolchain})\nlake exe cache get\nlake env lean {proof}\n"
         ));
     } else {
         s.push_str(&format!(

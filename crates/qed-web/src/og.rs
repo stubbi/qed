@@ -108,6 +108,17 @@ fn strip(x: f32, y: f32, verdicts: &[(String, &'static str)]) -> String {
                     c = cx + 33.0
                 ),
             ),
+            "dec" => (
+                "none",
+                GREY,
+                format!(
+                    r#"<polygon points="{a},{b} {c},{b} {c},{d}" fill="{GREY}"/>"#,
+                    a = cx,
+                    b = y + 52.0,
+                    c = cx + 36.0,
+                    d = y
+                ),
+            ),
             _ => ("none", LINE, String::new()),
         };
         s.push_str(&format!(r#"<rect x="{cx}" y="{y}" width="36" height="52" fill="{fill}" stroke="{stroke}" stroke-width="4"/>{extra}"#));

@@ -772,6 +772,16 @@ pub async fn theorem_json(st: &AppState, project: &str, name: &str) -> Result<Va
         "kernel_verdicts": ks.iter().map(|k| json!({"name": k.name, "verdict": k.verdict, "recorded": k.recorded, "version": k.version, "seconds": k.seconds})).collect::<Vec<_>>(),
         "environment": {"id": t.environment_id, "toolchain": t.toolchain, "packages": t.packages, "image_digest": t.image_digest, "verifier": t.verifier_version},
         "commit": t.commit(),
+        "pair_files": t.candidate_upstream.as_ref().map(|up| {
+            let at = |key: &str| -> Value {
+                match (up.get(key).and_then(|p| p.as_str()), t.repository(), t.commit()) {
+                    (Some(p), Some(r), Some(c)) => json!({"path": p, "url": util::source_url(&r, &c, p, None)}),
+                    (Some(p), _, _) => json!({"path": p}),
+                    _ => Value::Null,
+                }
+            };
+            json!({"statement": at("statement_path"), "proof": at("proof_path")})
+        }),
         "credit": t.candidate_credit.as_ref().map(|c| json!({"as_recorded_by_repository": c, "note": "The repository's own record. QED did not check it."})),
         "project_info": {"slug": t.project_slug, "name": t.project_name, "repository": t.repository(), "homepage": t.project_homepage, "licence": t.project_licence, "url": st.cfg.url(&format!("/p/{}", util::seg(&t.project_slug)))},
         "source": {"id": t.source_id, "name": t.source_name, "url": t.source_url, "licence": t.source_licence},

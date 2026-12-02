@@ -15,13 +15,17 @@
   <div class="tablewrap"><table class="stackable">
     <thead><tr><th>Tool</th><th>What it does</th></tr></thead>
     <tbody>
-      <tr><td><code>search_theorems</code></td><td data-l="Does">Search verified theorems by name, words or meaning; filter by project, field and status</td></tr>
-      <tr><td><code>get_theorem</code></td><td data-l="Does">One theorem: exact statement, kernels, axioms, environment, runs, dependencies</td></tr>
+      <tr><td><code>find_statement</code></td><td data-l="Does">Has this been proved already? Matches by type hash, then the same statement once names and notation are set aside, then close statements with a score</td></tr>
+      <tr><td><code>search_theorems</code></td><td data-l="Does">Search verified theorems by name, words or meaning, or list them newest first; filter by project, field, status and date</td></tr>
+      <tr><td><code>get_theorem</code></td><td data-l="Does">One theorem: exact statement, kernels, axioms, environment, runs, the theorems it uses and that use it</td></tr>
+      <tr><td><code>list_project_theorems</code></td><td data-l="Does">A project's theorems by date, such as what it proved since a day</td></tr>
       <tr><td><code>get_verification</code></td><td data-l="Does">One run: steps with exit codes and durations, kernels, the attestation and its log entry</td></tr>
+      <tr><td><code>get_step_log</code></td><td data-l="Does">The output of one step, a range of lines at a time</td></tr>
       <tr><td><code>get_log_head</code></td><td data-l="Does">The newest signed head, whether its signature checks out, and its Rekor entry</td></tr>
       <tr><td><code>list_sources</code></td><td data-l="Does">Where candidates come from, with counts by state</td></tr>
       <tr><td><code>submit_repository</code></td><td data-l="Does">Queue a repository at a full commit hash</td></tr>
       <tr><td><code>submit_pair</code></td><td data-l="Does">Queue a challenge and a solution</td></tr>
+      <tr><td><code>get_submission</code></td><td data-l="Does">Where a submission stands, its runs, and when to ask again</td></tr>
       <tr><td><code>check_lean</code></td><td data-l="Does">Check one Lean file with PISA. QED does not list or log the answer</td></tr>
     </tbody>
   </table></div>

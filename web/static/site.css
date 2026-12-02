@@ -80,7 +80,8 @@ small, .small { font-size: 13.5px; }
 .k.acc { background: var(--ink); border-color: var(--ink); }
 .k.rej { border-color: var(--bad); background: linear-gradient(to top right, transparent calc(50% - 1px), var(--bad) calc(50% - 1px) calc(50% + 1px), transparent calc(50% + 1px)); }
 .k.nov { border-color: var(--warn); background: linear-gradient(transparent calc(50% - 1px), var(--warn) calc(50% - 1px) calc(50% + 1px), transparent calc(50% + 1px)); }
-.k.nr { border-color: var(--line); border-style: solid; }
+.k.nr { border-color: var(--ink-3); border-style: solid; }
+.k.dec { border-color: var(--ink-3); background: linear-gradient(to top left, var(--ink-3) 50%, transparent 50%); }
 .k.run { border-color: var(--accent); }
 @media (prefers-reduced-motion: no-preference) {
   .k.run { animation: pulse 1.4s ease-in-out infinite; }
@@ -238,7 +239,7 @@ th:last-child, td:last-child { padding-right: 0; }
 .card .count { font-size: 13.5px; color: var(--ink-3); margin-top: 4px; }
 
 /* ---- theorem page ---- */
-.thead h1 { font: 400 clamp(21px, 3.2vw, 30px)/1.25 var(--mono); letter-spacing: -0.01em; overflow-wrap: anywhere; }
+.thead h1, h1.mono { font: 400 clamp(21px, 3.2vw, 30px)/1.25 var(--mono); letter-spacing: -0.01em; overflow-wrap: anywhere; }
 .thead .title { font: italic 400 19px/1.45 var(--display); color: var(--ink-2); margin-top: 6px; }
 .verdict { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; margin-top: 14px; }
 .verdict .says { font-size: 15px; }

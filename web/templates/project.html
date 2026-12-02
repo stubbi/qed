@@ -17,7 +17,7 @@
 
 <section class="section" aria-labelledby="h-find">
   <header><h2 id="h-find">Find in {{ name }}</h2><a class="aside" href="/search?project={{ slug }}">Search this project</a></header>
-  <form class="filters" method="get" action="/p/{{ slug }}">
+  <form class="filters" method="get" action="/p/{{ slug }}#theorems">
     {%- if !ns.is_empty() %}<input type="hidden" name="ns" value="{{ ns }}">{% endif %}
     {%- if !module.is_empty() %}<input type="hidden" name="module" value="{{ module }}">{% endif %}
     <label>Go to name <input type="text" name="from" value="{{ from }}" placeholder="{% if ns.is_empty() %}Nat.Prime{% else %}{{ ns }}.{% endif %}" autocomplete="off" spellcheck="false"></label>
@@ -52,12 +52,12 @@
 </div>
 {%- endif %}
 
-<section class="section" aria-labelledby="h-list">
+<section class="section" id="theorems" aria-labelledby="h-list">
   <header><h2 id="h-list">Theorems{% if let Some(l) = scope_label %} in {{ l }}{% endif %}</h2><span class="aside">by name</span></header>
   {%- if let Some(n) = list_note %}
   <p class="empty"><span class="sq" aria-hidden="true"></span>{{ n }}</p>
   {%- else if rows.is_empty() %}
-  <p class="empty"><span class="sq" aria-hidden="true"></span>{% if from.is_empty() %}No verified theorem here yet.{% else %}No verified theorem here at or after {{ from }}.{% endif %}</p>
+  <p class="empty"><span class="sq" aria-hidden="true"></span>{{ empty_note }} <a href="/p/{{ slug }}">Show every theorem of {{ name }}</a>.</p>
   {%- else %}
   {% include "parts/legend.html" %}
   <ul class="tlist">

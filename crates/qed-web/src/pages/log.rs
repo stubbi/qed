@@ -92,14 +92,11 @@ pub async fn index(State(st): State<Shared>, Query(q): Query<LogQuery>) -> Respo
              printf 'qed-log-head/v1\\n%s\\n%s' \"$(jq -r .seq head.json)\" \"$(jq -r .head head.json)\" > head.txt\n\
              jq -r .signature_base64 head.json | base64 -d > head.sig\n\
              openssl pkeyutl -verify -pubin -inkey qed-log-key.pem -rawin -in head.txt -sigfile head.sig\n\
-             # 3. Recompute every entry's hash and its link to the one before\n\
-             prev=0000000000000000000000000000000000000000000000000000000000000000\n\
-             curl -s '{o}/api/v1/log/entries?after=0&limit=1000' | jq -c '.entries[]' | while read -r e; do\n\
-             \x20 got=$(echo \"$e\" | jq -cjS '{{attestation_sha256, prev, seq}}' | sha256sum | cut -d' ' -f1)\n\
-             \x20 [ \"$got\" = \"$(echo \"$e\" | jq -r .entry_sha256)\" ] || echo \"entry $(echo \"$e\" | jq .seq): hash differs\"\n\
-             \x20 [ \"$prev\" = \"$(echo \"$e\" | jq -r .prev)\" ] || echo \"entry $(echo \"$e\" | jq .seq): broken link\"\n\
-             \x20 prev=$(echo \"$e\" | jq -r .entry_sha256)\n\
-             done\n\
+             # 3. Recompute every entry's hash from the whole log, and each entry's link to the one before\n\
+             curl -s {o}/data/log.jsonl > log.jsonl\n\
+             jq -cS '{{attestation_sha256, prev, seq}}' log.jsonl | while IFS= read -r line; do printf '%s' \"$line\" | sha256sum | cut -d' ' -f1; done > computed.txt\n\
+             jq -r .entry_sha256 log.jsonl | diff - computed.txt && echo \"every entry hash matches\"\n\
+             jq -rs '. as $e | range(1; length) | select($e[.].prev != $e[. - 1].entry_sha256) | \"entry \\($e[.].seq): broken link\"' log.jsonl\n\
              # The last entry_sha256 at the head's seq must equal the signed head."
         );
         let size = format!("{} entries{}", util::n(count), max.map(|m| format!(", newest {m}")).unwrap_or_default());

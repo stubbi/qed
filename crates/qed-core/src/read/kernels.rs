@@ -24,7 +24,11 @@ pub enum Verdict {
     Accepted,
     /// The kernel rejected a declaration.
     Rejected,
-    /// The kernel ran but gave no verdict: it could not run, ran out of memory, or declined.
+    /// The kernel declined: it does not support an axiom the declaration uses (con-leche and
+    /// con-ron decline `Lean.ofReduceBool`). A conditional theorem may have these.
+    Declined,
+    /// The kernel ran but gave no verdict: it crashed or ran out of time or memory. A theorem
+    /// with one is not listed.
     NoVerdict,
     /// The kernel was not run.
     NotRun,
@@ -37,6 +41,9 @@ impl Verdict {
             "accepted" | "accept" | "pass" | "passed" | "ok" => Verdict::Accepted,
             "rejected" | "reject" | "fail" | "failed" | "refused" => Verdict::Rejected,
             "" | "not_run" | "not run" | "skipped" | "pending" | "queued" => Verdict::NotRun,
+            "unsupported" | "declined" | "unsupported_axiom" | "declined_axiom" => {
+                Verdict::Declined
+            }
             _ => Verdict::NoVerdict,
         }
     }
@@ -45,6 +52,7 @@ impl Verdict {
         match self {
             Verdict::Accepted => "accepted",
             Verdict::Rejected => "rejected",
+            Verdict::Declined => "declined",
             Verdict::NoVerdict => "no verdict",
             Verdict::NotRun => "not run",
         }
@@ -54,6 +62,7 @@ impl Verdict {
         match self {
             Verdict::Accepted => "acc",
             Verdict::Rejected => "rej",
+            Verdict::Declined => "dec",
             Verdict::NoVerdict => "nov",
             Verdict::NotRun => "nr",
         }

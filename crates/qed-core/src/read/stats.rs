@@ -138,6 +138,30 @@ pub async fn namespace_count(
     .await
 }
 
+/// Up to `n` namespaces or modules of a project that look like `name`, closest first.
+pub async fn near(
+    pool: &PgPool,
+    project_id: Uuid,
+    name: &str,
+    modules: bool,
+    n: i64,
+) -> Result<Vec<String>, sqlx::Error> {
+    let (table, col) = if modules {
+        ("web_module_stats", "module")
+    } else {
+        ("web_namespace_stats", "namespace")
+    };
+    sqlx::query_scalar(&format!(
+        "select {col} from {table} where project_id = $1 and similarity({col}, $2) > 0.1
+         order by similarity({col}, $2) desc, theorems desc limit $3"
+    ))
+    .bind(project_id)
+    .bind(name)
+    .bind(n)
+    .fetch_all(pool)
+    .await
+}
+
 /// One level of a module tree: the next segment after a prefix, with the theorems below it,
 /// whether that exact module exists and whether it has modules below it.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow, serde::Serialize)]

@@ -330,8 +330,6 @@ pub struct TheoremDetail {
     pub candidate_kind: Option<String>,
     /// For a pair read from a repository: where it is kept (`{"repo", "commit"}`).
     pub candidate_upstream: Option<serde_json::Value>,
-    /// The repository's own id of the problem, for a pair.
-    pub candidate_problem: Option<String>,
     /// True when the pair's files were submitted to QED and are served by the API.
     pub candidate_has_files: Option<bool>,
     /// Who the repository credits for the proof, as it records it. Never checked by QED.
@@ -379,7 +377,7 @@ pub async fn detail(pool: &PgPool, slug: &str) -> Result<Option<TheoremDetail>, 
                 coalesce(e.toolchain, b.toolchain) as toolchain, e.packages, e.image_digest,
                 le.seq as log_seq,
                 c.id as candidate_id, c.kind as candidate_kind, c.payload->'upstream' as candidate_upstream,
-                c.payload->>'problem' as candidate_problem, (c.payload ? 'files') as candidate_has_files,
+                (c.payload ? 'files') as candidate_has_files,
                 c.payload->'credit' as candidate_credit
          from theorems t
          join projects p on p.id = t.project_id
@@ -484,6 +482,41 @@ pub async fn by_names(
         .bind(prefer)
         .fetch_all(pool)
         .await
+}
+
+/// A constant a theorem uses that is not a theorem: a definition, structure or instance, as the
+/// same run exported it.
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct Definition {
+    pub name: String,
+    pub kind: String,
+    pub type_text: String,
+    pub module: Option<String>,
+    pub file: Option<String>,
+    pub line: Option<i32>,
+}
+
+/// The declarations among `names` that the run `verification_id` exported and that are not
+/// theorems, by name. Reads the unique index on `declarations (verification_id, name)`.
+pub async fn definitions(
+    pool: &PgPool,
+    verification_id: Uuid,
+    names: &[String],
+    limit: i64,
+) -> Result<Vec<Definition>, sqlx::Error> {
+    if names.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "select name, kind, type_text, module, file, line from declarations
+         where verification_id = $1 and name = any($2) and kind not in ('theorem', 'lemma')
+         order by name limit $3",
+    )
+    .bind(verification_id)
+    .bind(names)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
 }
 
 /// How many dependents `dependents` counts before it stops.

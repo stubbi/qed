@@ -149,6 +149,8 @@ pub struct ProjectPage {
     pub rows: Vec<Row>,
     pub next: Option<String>,
     pub first_page: Option<String>,
+    /// What an empty list says, naming the filters.
+    pub empty_note: String,
     pub builds: Vec<BuildRow>,
     pub feed: String,
 }
@@ -194,7 +196,7 @@ pub async fn project(
         let rows = if lists { theorems::by_project(&st.db, p.id, &filter, PAGE + 1).await? } else { vec![] };
         let more = rows.len() as i64 > PAGE;
         let rows: Vec<_> = rows.into_iter().take(PAGE as usize).collect();
-        let next = if more { rows.last().map(|r| format!("{base}{}", q.scope(&[("after", &r.name)]))) } else { None };
+        let next = if more { rows.last().map(|r| format!("{base}{}#theorems", q.scope(&[("after", &r.name)]))) } else { None };
         let (nss, ns_total) = if module.is_none() {
             stats::namespaces(&st.db, p.id, ns.as_deref(), GROUPS_SHOWN as i64).await?
         } else {
@@ -257,6 +259,38 @@ pub async fn project(
             (Some(n), _) => Some(format!("namespace {n}")),
             (None, Some(m)) => Some(format!("module {m}")),
             _ => None,
+        };
+        // A namespace or module that does not exist is a 404 that names the closest ones.
+        let unknown_ns = ns.as_ref().filter(|_| rows.is_empty() && nss.is_empty() && from.is_none() && status.is_none() && q.after.is_none());
+        let unknown_module = module.as_ref().filter(|_| !is_module && groups.is_empty());
+        if let Some((name, is_mod)) = unknown_ns.map(|n| (n, false)).or(unknown_module.map(|m| (m, true))) {
+            let key = if is_mod { "module" } else { "ns" };
+            let links = stats::near(&st.db, p.id, name, is_mod, 3)
+                .await?
+                .into_iter()
+                .map(|n| (format!("{} {n}", if is_mod { "Module" } else { "Namespace" }), format!("{base}?{key}={}", util::q(&n))))
+                .chain([(format!("All of {}", p.name), base.clone())])
+                .collect();
+            return Err(PageError::not_found_near(
+                format!("{} has no {} {name} with verified theorems", p.name, if is_mod { "module" } else { "namespace" }),
+                "Check the spelling. These are the closest names in the project.",
+                links,
+            ));
+        }
+        let mut filters_said: Vec<String> = Vec::new();
+        if let Some(l) = &scope_label {
+            filters_said.push(format!("in {l}"));
+        }
+        if let Some(s) = &status {
+            filters_said.push(format!("with status {s}"));
+        }
+        if let Some(f) = &from {
+            filters_said.push(format!("at or after the name {f}"));
+        }
+        let empty_note = if filters_said.is_empty() {
+            "No verified theorem here yet.".to_string()
+        } else {
+            format!("No verified theorem of {} {}.", p.name, filters_said.join(", "))
         };
         let list_note = (!lists).then(|| {
             format!(
@@ -348,7 +382,8 @@ pub async fn project(
             from: from.unwrap_or_default(),
             list_note,
             rows: rows.iter().map(Row::from).collect(),
-            first_page: (q.after.is_some() || q.from.is_some()).then(|| format!("{base}{}", q.scope(&[]))),
+            first_page: (q.after.is_some() || q.from.is_some()).then(|| format!("{base}{}#theorems", q.scope(&[]))),
+            empty_note,
             next,
             builds: builds
                 .iter()

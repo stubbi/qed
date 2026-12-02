@@ -28,15 +28,24 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 
 | Tool | Title | `readOnlyHint` | What it does |
 | --- | --- | --- | --- |
-| `search_theorems` | Search verified theorems | true | The start of a name, words and PISA's search by meaning; `project`, `field`, `status`, `limit`, `cursor`. Each item has its verification id and non-standard axioms; at most 2,000 matches are ranked (`total_is_lower_bound`) |
-| `find_statement` | Has this been proved already? | true | A Lean statement or a type hash: exact matches by hash, then by text, then the closest statements |
-| `get_theorem` | Get a theorem | true | Statement, type hash, author's docstring, six kernels, axioms, environment, runs, dependencies |
+| `find_statement` | Has this been proved already? | true | A Lean statement or a type hash: exact matches by hash, then the same statement once the name, bound variable names and notation are set aside, then close statements with a score from 0 to 1. `parsed: false` says the text does not read as Lean |
+| `search_theorems` | Search verified theorems | true | A name (whole, its start or its last part), words, or PISA's search by meaning in `similar_in_meaning`; without `query`, newest first. `project`, `field`, `status`, `first_verified_after`, `verified_after`, `sort`, `limit`, `cursor`. At most 2,000 matches by words are ranked (`total_is_lower_bound`) |
+| `get_theorem` | Get a theorem | true | The search item and the statement, type hash, author's docstring, kernel verdicts, axioms, environment, runs, the constants it uses and the listed theorems that use it |
+| `list_project_theorems` | List a project's theorems | true | A project's theorems by first verification or last run, with the date filters |
 | `get_verification` | Get a verification run | true | Steps with status, exit code and duration; kernels; attestation; log entry; signed head; witnesses |
+| `get_step_log` | Get a step's log | true | One step's output, `max_lines` lines from `start_line`, and whether more follow |
 | `get_log_head` | Get the log head | true | Position, hash, signature, whether it checks out, Rekor entry |
 | `list_sources` | List sources | true | Sources with verified theorems and candidates by state |
 | `submit_repository` | Submit a repository | false | Queue a public repository at a full commit hash |
 | `submit_pair` | Submit a challenge and a solution | false | Queue a pair |
+| `get_submission` | Get a submission | true | State, queue position, runs, listed and unlisted theorems, and `poll_after_seconds` while it runs |
 | `check_lean` | Check a Lean file | true | PISA's check of one file. QED does not list or log the answer |
+
+Every tool returns `structuredContent` that matches its `outputSchema`, and refuses arguments it
+does not take. Every item in a list has the same fields over MCP and REST: `project`, `name`,
+`slug`, `statement`, `status`, `first_verified_at`, `last_verified_at`, `nonstandard_axioms`, and
+`verification` with its id. A failed call sets `isError` and returns `error` with `code`,
+`message`, `next` (the tool to call next) and, where QED can tell, `did_you_mean`.
 
 Every tool has `destructiveHint: false`. The submit tools are idempotent: the same repository and
 commit, or the same pair, joins the existing candidate.

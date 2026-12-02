@@ -373,7 +373,12 @@ pub struct ErrorPage {
 
 /// An error a page handler returns; rendered as the error page.
 pub enum PageError {
-    NotFound { what: String, hint: String },
+    NotFound {
+        what: String,
+        hint: String,
+        /// Places the reader may have meant, shown first.
+        links: Vec<(String, String)>,
+    },
     BadRequest(String),
     Db(sqlx::Error),
 }
@@ -389,12 +394,30 @@ impl PageError {
         PageError::NotFound {
             what: what.into(),
             hint: hint.into(),
+            links: vec![],
+        }
+    }
+
+    /// A 404 that offers the pages the reader may have meant.
+    pub fn not_found_near(
+        what: impl Into<String>,
+        hint: impl Into<String>,
+        links: Vec<(String, String)>,
+    ) -> PageError {
+        PageError::NotFound {
+            what: what.into(),
+            hint: hint.into(),
+            links,
         }
     }
 
     pub fn render(self, st: &AppState, path: &str) -> Response {
+        let mut near: Vec<(String, String)> = vec![];
         let (status, heading, message) = match self {
-            PageError::NotFound { what, hint } => (StatusCode::NOT_FOUND, what, hint),
+            PageError::NotFound { what, hint, links } => {
+                near = links;
+                (StatusCode::NOT_FOUND, what, hint)
+            }
             PageError::BadRequest(m) => (
                 StatusCode::BAD_REQUEST,
                 "The request could not be read".into(),
@@ -416,11 +439,14 @@ impl PageError {
             chrome: Chrome::new(st, "", vec![]),
             heading,
             message,
-            next: vec![
-                ("Search the registry".into(), "/search".into()),
-                ("Browse by field".into(), "/f".into()),
-                ("Status".into(), "/status".into()),
-            ],
+            next: near
+                .into_iter()
+                .chain([
+                    ("Search the registry".into(), "/search".into()),
+                    ("Browse by field".into(), "/f".into()),
+                    ("Status".into(), "/status".into()),
+                ])
+                .collect(),
         };
         html_status(&page, Some("noindex, follow"), status)
     }

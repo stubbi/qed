@@ -461,5 +461,125 @@ async fn what_the_first_review_found() {
     assert!(s.body.contains("id=\"results-status\" role=\"status\""));
     assert!(!s.body.contains("id=\"results\" aria-live"));
 
+    // UX-3: a pair links its statement and proof files at the commit.
+    let pair: String = sqlx::query_scalar(
+        "select t.slug from theorems t join projects p on p.id = t.project_id
+         where p.slug = 'open-math-agents' and t.status in ('verified', 'conditional') limit 1",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("a listed pair");
+    let page = a.get(&qed_web::util::slug_path(&pair)).await;
+    assert!(
+        page.body.contains("Statement file") && page.body.contains("Proof file"),
+        "{pair}"
+    );
+    assert!(
+        page.body.contains("/blob/"),
+        "the files link to the repository at the commit"
+    );
+    assert!(
+        !page.body.contains("&lt;proof file&gt;"),
+        "the check commands name the proof file"
+    );
+    let (pp, pn) = pair.split_once('/').expect("slug");
+    let v = json(
+        &a.get(&format!("/api/v1/theorems/{pp}/{}", qed_web::util::seg(pn)))
+            .await,
+    );
+    assert!(
+        v["pair_files"]["statement"]["url"].is_string(),
+        "{}",
+        v["pair_files"]
+    );
+
+    // UX-4, UX-5: a conditional theorem names declined kernels, its date, and carries
+    // "conditional" into the citation and the badge.
+    let c = a.get("/t/qed-dev-native/QedNative.fib_thirty").await;
+    assert!(
+        c.body.contains("declined an axiom"),
+        "declined kernels are named"
+    );
+    assert!(
+        !c.body
+            .contains("QED lists a theorem only when every kernel accepted it.")
+    );
+    assert!(c.body.contains("Verified by QED, conditional</b> on <time"));
+    assert!(
+        c.body
+            .contains("Verified by QED on 2 Dec 2026, conditional on "),
+        "citation"
+    );
+    assert!(
+        c.body
+            .contains("alt=&quot;Verified by QED, conditional&quot;")
+            || c.body.contains("Verified by QED, conditional]("),
+        "badge"
+    );
+
+    // UX-7, UX-8: project lists land on the list; unknown namespaces and modules are 404s with
+    // suggestions; empty lists name their filters.
+    let p = a.get("/p/mathlib").await;
+    assert!(p.body.contains("action=\"/p/mathlib#theorems\""));
+    assert!(
+        p.body.contains("#theorems\" rel=\"next\""),
+        "the pager lands on the list"
+    );
+    let r = a.get("/p/mathlib?ns=Nta").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert!(
+        r.body.contains("?ns=Nat"),
+        "suggests Nat: {}",
+        &r.body[..r.body.len().min(400)]
+    );
+    let r = a.get("/p/mathlib?module=Mathlib.NoSuchThing").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = a.get("/p/mathlib?ns=Nat&status=conditional").await;
+    if links(&r.body, "/t/").is_empty() {
+        assert!(
+            r.body.contains("with status conditional")
+                && r.body.contains("Show every theorem of Mathlib")
+        );
+    }
+    let r = a.get("/t/mathlib/Nat.Prime.two_lee").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert!(
+        r.body.contains("/t/mathlib/Nat.Prime.two_le"),
+        "UX-18: the theorem 404 names near names"
+    );
+
+    // AX-3: the statement lookup, a pair's files and one log entry are documented for agents.
+    let llms = a.get("/llms.txt").await.body;
+    assert!(
+        llms.find("Has this been proved already?")
+            .is_some_and(|i| i < llms.find("## Use").unwrap_or(usize::MAX))
+    );
+    let api = a.get("/api").await.body;
+    for want in [
+        "/api/v1/statements/find",
+        "/api/v1/verifications/{id}/files/{name}",
+        "/api/v1/log/entries/{seq}",
+    ] {
+        assert!(api.contains(want), "/api lacks {want}");
+    }
+    let mcp_doc = a.get("/mcp").await.body;
+    for t in tools {
+        let n = t["name"].as_str().unwrap_or("");
+        assert!(
+            mcp_doc.contains(&format!("<code>{n}</code>")),
+            "/mcp lacks {n}"
+        );
+    }
+
+    // UX-13: the published log check reads the whole log in one pass.
+    let log = a.get("/log").await.body;
+    assert!(log.contains("/data/log.jsonl") && !log.contains("limit=1000"));
+
+    // UX-14, UX-23: the unlisted heading is not small text; theorem pages link their module.
+    let unlisted = a.get("/t/qed-dev-broken/QedBroken.lt_double").await;
+    assert!(unlisted.body.contains("<h1 class=\"mono\">"));
+    let t = a.get("/t/mathlib/Nat.Prime.two_le").await;
+    assert!(t.body.contains("/p/mathlib?ns=Nat.Prime"), "namespace link");
+
     db.drop().await;
 }

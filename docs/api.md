@@ -11,10 +11,10 @@ router disagree. The examples below were run against a development server seeded
 | --- | --- |
 | `GET /api/v1/theorems` | Listed theorems. `q` searches names and words; `project`, `field`, `status` filter; `limit` (1 to 100) and `cursor` page |
 | `GET /api/v1/theorems/{project}/{name}` | One theorem: statement, type hash, docstring (the author's), axioms, six kernels, environment, runs, dependencies |
-| `GET`, `POST /api/v1/statements/find` | Whether a statement has been proved already: exact matches by type hash, then by text, then the closest |
+| `GET`, `POST /api/v1/statements/find` | Whether a statement has been proved already: exact matches by type hash, then the same statement once the name, bound variable names and notation are set aside, then close statements with a score from 0 to 1. QED compares text and does not elaborate |
 | `GET /api/v1/verifications/{id}` | One run: subject, environment, kernels, steps, attestation, log entry, signed head, witnesses |
 | `GET /api/v1/verifications/{id}/steps/{n}/log` | One step's log as text; `X-QED-Log-Truncated` says whether QED kept all of it |
-| `GET /api/v1/verifications/{id}/files/{name}` | A submitted pair's `Challenge.lean` or `Solution.lean` |
+| `GET /api/v1/verifications/{id}/files/{name}` | A submitted pair's `Challenge.lean` or `Solution.lean`. A pair read from a repository links its files at the commit in the theorem's `pair_files` |
 | `GET /api/v1/log/head` | The newest signed head, the signed message, whether the signature checks out, the Rekor entry |
 | `GET /api/v1/log/entries`, `/log/entries/{seq}` | Entries after `after`, oldest first, up to 1,000 at a time; one entry |
 | `GET /api/v1/projects`, `/projects/{slug}` | Projects with listed theorems |
