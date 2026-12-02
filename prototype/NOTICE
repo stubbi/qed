@@ -1,0 +1,29 @@
+QED Proof Registry
+Copyright 2026 the QED authors. Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Imported content
+----------------
+The registry index under site/data is derived from Left to Solve (https://lefttosolve.com,
+https://github.com/lefttosolve2/open-math-agents), Copyright 2026 Guillaume Baud and the Left to
+Solve contributors. Lean files there are published under Apache-2.0; each proof remains credited to
+the GitHub account named for it, and QED shows that account on every entry that has one. Files that
+are in the repository but not in its public feed carry no credit record, and QED says so.
+
+Left to Solve's own NOTICE states that proofs and other files merged before 29 November 2026 were
+submitted without an explicit licence line and are published under the same terms, and that an
+author who disagrees can ask Left to Solve to remove a file. QED rebuilds its index from that
+repository, so a file removed there is dropped from QED at the next import.
+
+Problem titles and texts taken from the OEIS, MathOverflow and Mathematics Stack Exchange are
+CC BY-SA 4.0 and link to their source pages. Formal statements imported from
+google-deepmind/formal-conjectures are Apache-2.0, Copyright The Formal Conjectures Authors.
+Problem descriptions from erdosproblems.com, the Open Problem Garden, arXiv papers and other
+sources remain the property of their authors; QED shows their titles with a link to the source.
+
+Model and agent names shown beside a proof are declared by its solver and are not verified. The
+vendor grouping is QED's own inference from the first model name declared.
+
+The verification procedure follows the public description in Left to Solve's VERIFY.md (pinned
+statement, axiom allow-list). The verifier code, lint policy and audit program here are original.
+
+QED is independent of Left to Solve, the Lean FRO, Palomar and every source it imports from.

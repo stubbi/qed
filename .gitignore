@@ -1,0 +1,4 @@
+/target
+*.swp
+.env
+/web/static/build

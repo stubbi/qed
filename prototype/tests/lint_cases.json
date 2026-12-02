@@ -1,0 +1,2593 @@
+{
+ "about": "Shared lint fixture. Each case is a Lean source (src, followed by pad repeated pad_times when present) and the result both lints must give under policy/qed-strict-1.json: ok, findings as [rule, line] in order, imports, bytes, lines, golf, decls. Read by tests/test_lint.py (qedlib/lint.py) and tests/test_lint_parity.py (site/js/lint.js in Node); the browser suite may use it too. Regenerate only when the policy changes on purpose, and read the diff.",
+ "policy": "qed-strict-1",
+ "revision": 2,
+ "cases": [
+  {
+   "name": "line comment",
+   "src": "-- sorry\ntheorem t : True := trivial\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 37,
+    "lines": 3,
+    "golf": 22,
+    "decls": 1
+   }
+  },
+  {
+   "name": "block comment",
+   "src": "/- sorry axiom -/\ntheorem t : True := trivial\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 46,
+    "lines": 3,
+    "golf": 22,
+    "decls": 1
+   }
+  },
+  {
+   "name": "nested comment then code",
+   "src": "/- a /- sorry -/ b -/ theorem t : False := sorry\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 49,
+    "lines": 2,
+    "golf": 21,
+    "decls": 1
+   }
+  },
+  {
+   "name": "doc comment before axiom",
+   "src": "/-- doc -/ axiom x : False\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "axiom",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 27,
+    "lines": 2,
+    "golf": 12,
+    "decls": 0
+   }
+  },
+  {
+   "name": "comment with -- before its end",
+   "src": "/- Hough--Nielsen -/\ntheorem t : False := sorry\naxiom a : False\n#eval 1\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      2
+     ],
+     [
+      "#eval",
+      4
+     ],
+     [
+      "axiom",
+      3
+     ]
+    ],
+    "imports": [],
+    "bytes": 72,
+    "lines": 5,
+    "golf": 39,
+    "decls": 1
+   }
+  },
+  {
+   "name": "comment with one quote",
+   "src": "/- 5\" pipe -/\ntheorem t : False := sorry -- \"\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 46,
+    "lines": 3,
+    "golf": 21,
+    "decls": 1
+   }
+  },
+  {
+   "name": "comment with ---",
+   "src": "/- ----- -/\nmacro \"x\" : term => `(1)\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "macro",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 37,
+    "lines": 3,
+    "golf": 18,
+    "decls": 0
+   }
+  },
+  {
+   "name": "stray close",
+   "src": "-/ theorem t : False := sorry\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 30,
+    "lines": 2,
+    "golf": 23,
+    "decls": 0
+   }
+  },
+  {
+   "name": "unterminated comment",
+   "src": "theorem t : True := trivial\n/- sorry\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 37,
+    "lines": 3,
+    "golf": 22,
+    "decls": 1
+   }
+  },
+  {
+   "name": "string",
+   "src": "def s := \"sorry axiom\"\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 23,
+    "lines": 2,
+    "golf": 8,
+    "decls": 1
+   }
+  },
+  {
+   "name": "string escape",
+   "src": "def s := \"a \\\" sorry\"\ntheorem t : False := sorry\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 49,
+    "lines": 3,
+    "golf": 29,
+    "decls": 2
+   }
+  },
+  {
+   "name": "multiline string",
+   "src": "def s := \"a\nsorry\nb\"\ntheorem t : False := sorry\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      4
+     ]
+    ],
+    "imports": [],
+    "bytes": 48,
+    "lines": 5,
+    "golf": 29,
+    "decls": 2
+   }
+  },
+  {
+   "name": "unterminated string",
+   "src": "def s := \"sorry\ntheorem t : False := sorry\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 43,
+    "lines": 3,
+    "golf": 33,
+    "decls": 2
+   }
+  },
+  {
+   "name": "char literal quote",
+   "src": "def c := '\"'\ntheorem t : False := sorry\ndef d := '\"'\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 53,
+    "lines": 4,
+    "golf": 39,
+    "decls": 3
+   }
+  },
+  {
+   "name": "string gap LF",
+   "src": "def s := \"abc\\\n   def\"\ntheorem t : False := sorry\ndef u := \"x\"\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      3
+     ]
+    ],
+    "imports": [],
+    "bytes": 63,
+    "lines": 5,
+    "golf": 37,
+    "decls": 3
+   }
+  },
+  {
+   "name": "string gap CRLF",
+   "src": "def s := \"abc\\\r\n   def\" \ntheorem t : False := sorry\ndef u := \"x\"\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      3
+     ]
+    ],
+    "imports": [],
+    "bytes": 65,
+    "lines": 5,
+    "golf": 37,
+    "decls": 3
+   }
+  },
+  {
+   "name": "string backslash CR",
+   "src": "def s := \"a\\\r\" \"sorry\"\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 23,
+    "lines": 2,
+    "golf": 10,
+    "decls": 1
+   }
+  },
+  {
+   "name": "CR only line ends",
+   "src": "theorem t : True := trivial\raxiom a : False\rmacro \"x\" : term => `(1)\r",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "axiom",
+      1
+     ],
+     [
+      "macro",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 69,
+    "lines": 1,
+    "golf": 52,
+    "decls": 1
+   }
+  },
+  {
+   "name": "CRLF line ends",
+   "src": "theorem t : True := trivial\r\naxiom a : False\r\n  local notation \"x\" => 1\r\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "axiom",
+      2
+     ],
+     [
+      "notation",
+      3
+     ]
+    ],
+    "imports": [],
+    "bytes": 73,
+    "lines": 4,
+    "golf": 52,
+    "decls": 1
+   }
+  },
+  {
+   "name": "LS separator before command",
+   "src": "theorem t : True := trivial\u2028axiom a : False\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "axiom",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 46,
+    "lines": 2,
+    "golf": 34,
+    "decls": 1
+   }
+  },
+  {
+   "name": "PS separator before command",
+   "src": "theorem t : True := trivial\u2029macro \"x\" : term => `(1)\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "macro",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 55,
+    "lines": 2,
+    "golf": 40,
+    "decls": 1
+   }
+  },
+  {
+   "name": "VT and FF before command",
+   "src": "x\u000baxiom a : False\ny\fmacro \"q\" : term => `(1)\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "axiom",
+      1
+     ],
+     [
+      "macro",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 45,
+    "lines": 3,
+    "golf": 32,
+    "decls": 0
+   }
+  },
+  {
+   "name": "ident sorry+greek",
+   "src": "theorem t (sorry\u03b1 \u03b1sorry : Nat) : True := trivial\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 52,
+    "lines": 2,
+    "golf": 40,
+    "decls": 1
+   }
+  },
+  {
+   "name": "ident primes and bangs",
+   "src": "theorem t (sorry' sorry! sorry? : Nat) : True := trivial\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 57,
+    "lines": 2,
+    "golf": 46,
+    "decls": 1
+   }
+  },
+  {
+   "name": "dotted",
+   "src": "example := x.sorry\nexample := sorry.x\nexample := Foo.unsafe\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 60,
+    "lines": 4,
+    "golf": 51,
+    "decls": 0
+   }
+  },
+  {
+   "name": "guillemets",
+   "src": "example := \u00absorry\u00bb\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 21,
+    "lines": 2,
+    "golf": 16,
+    "decls": 0
+   }
+  },
+  {
+   "name": "subscript",
+   "src": "example := sorry\u2081\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 20,
+    "lines": 2,
+    "golf": 15,
+    "decls": 0
+   }
+  },
+  {
+   "name": "accented",
+   "src": "example := sorry\u00e9\nexample := \u00e9sorry\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 38,
+    "lines": 3,
+    "golf": 30,
+    "decls": 0
+   }
+  },
+  {
+   "name": "astral ident",
+   "src": "theorem \ud835\udcddsorry : True := trivial\nexample := sorry\ud835\udcdd\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 57,
+    "lines": 3,
+    "golf": 42,
+    "decls": 1
+   }
+  },
+  {
+   "name": "words inside identifiers",
+   "src": "theorem my_sorry sorry_lemma unsafeCast partial_sum externally admitted axiomatic : True := trivial\naxiom_of_choice\nmacro_expand\nnotation3 \"x\" => 1\nsyntaxes\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "notation3",
+      4
+     ]
+    ],
+    "imports": [],
+    "bytes": 157,
+    "lines": 6,
+    "golf": 137,
+    "decls": 1
+   }
+  },
+  {
+   "name": "modifiers",
+   "src": "@[simp] private axiom a : False\n  local notation \"x\" => 1\nscoped macro_rules | `(x) => `(1)\nnoncomputable opaque o : Nat\nprotected axiom b : False\nunsafe axiom c : False\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "unsafe",
+      6
+     ],
+     [
+      "axiom",
+      1
+     ],
+     [
+      "notation",
+      2
+     ],
+     [
+      "macro_rules",
+      3
+     ],
+     [
+      "opaque",
+      4
+     ]
+    ],
+    "imports": [],
+    "bytes": 170,
+    "lines": 7,
+    "golf": 135,
+    "decls": 0
+   }
+  },
+  {
+   "name": "tab after attribute",
+   "src": "@[simp]\taxiom a : False\n\tlocal\tmacro \"y\" : term => `(1)\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "axiom",
+      1
+     ],
+     [
+      "macro",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 56,
+    "lines": 3,
+    "golf": 42,
+    "decls": 0
+   }
+  },
+  {
+   "name": "same line command",
+   "src": "theorem t : True := trivial axiom a : False\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "axiom",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 44,
+    "lines": 2,
+    "golf": 34,
+    "decls": 1
+   }
+  },
+  {
+   "name": "open in command",
+   "src": "open Nat in axiom a : False\nopen Lean in initialize pure ()\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "axiom",
+      1
+     ],
+     [
+      "initialize",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 60,
+    "lines": 3,
+    "golf": 47,
+    "decls": 0
+   }
+  },
+  {
+   "name": "scoped[NS] notation",
+   "src": "scoped[Foo] notation \"x\" => 1\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "notation",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 30,
+    "lines": 2,
+    "golf": 24,
+    "decls": 0
+   }
+  },
+  {
+   "name": "eval variants",
+   "src": "#eval 1\n#eval! 1\n#evalx\n#print axioms t\n#exit\n#reduce 1\n#check sorry\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      7
+     ],
+     [
+      "#eval",
+      1
+     ],
+     [
+      "#print",
+      4
+     ],
+     [
+      "#exit",
+      5
+     ],
+     [
+      "#reduce",
+      6
+     ]
+    ],
+    "imports": [],
+    "bytes": 69,
+    "lines": 8,
+    "golf": 56,
+    "decls": 0
+   }
+  },
+  {
+   "name": "substrings",
+   "src": "open IO in\ndef f := FS.readFile\ndef g := IO.FS.readFile\ndef h := IO.Process.spawn\ndef k := Lean.Elab.Command.elabCommand\ndef a := addAndCompile\ndef b := Lean.addDecl\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "IO",
+      1
+     ],
+     [
+      "IO.FS",
+      3
+     ],
+     [
+      "IO.Process",
+      4
+     ],
+     [
+      "Lean.Elab.Command",
+      5
+     ],
+     [
+      "addAndCompile",
+      6
+     ],
+     [
+      "Lean.addDecl",
+      7
+     ]
+    ],
+    "imports": [],
+    "bytes": 166,
+    "lines": 8,
+    "golf": 139,
+    "decls": 6
+   }
+  },
+  {
+   "name": "set_option allowed",
+   "src": "set_option maxHeartbeats 400000 in\nset_option linter.unusedVariables false\nset_option pp.all true\nset_option autoImplicit true\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 127,
+    "lines": 5,
+    "golf": 114,
+    "decls": 0
+   }
+  },
+  {
+   "name": "set_option forbidden",
+   "src": "set_option debug.skipKernelTC true\nset_option bootstrap.inductiveCheckResultingUniverse false\nset_option maxHeartbeats.foo 1\nset_option linterx.y true\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "debug.skipKernelTC",
+      1
+     ],
+     [
+      "set_option bootstrap.inductiveCheckResultingUniverse",
+      2
+     ],
+     [
+      "set_option maxHeartbeats.foo",
+      3
+     ],
+     [
+      "set_option linterx.y",
+      4
+     ]
+    ],
+    "imports": [],
+    "bytes": 151,
+    "lines": 5,
+    "golf": 139,
+    "decls": 0
+   }
+  },
+  {
+   "name": "set_option twice",
+   "src": "set_option foo.bar true\nset_option foo.bar false\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "set_option foo.bar",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 49,
+    "lines": 3,
+    "golf": 43,
+    "decls": 0
+   }
+  },
+  {
+   "name": "set_option newline",
+   "src": "set_option\n  debug.skipKernelTC true\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "debug.skipKernelTC",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 37,
+    "lines": 3,
+    "golf": 32,
+    "decls": 0
+   }
+  },
+  {
+   "name": "set_option tab",
+   "src": "set_option\tfoo.bar true\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "set_option foo.bar",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 24,
+    "lines": 2,
+    "golf": 21,
+    "decls": 0
+   }
+  },
+  {
+   "name": "set_option nbsp",
+   "src": "set_option\u00a0foo.bar true\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "set_option foo.bar",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 25,
+    "lines": 2,
+    "golf": 21,
+    "decls": 0
+   }
+  },
+  {
+   "name": "set_option FS char",
+   "src": "set_option\u001cfoo.bar true\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "set_option foo.bar",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 24,
+    "lines": 2,
+    "golf": 21,
+    "decls": 0
+   }
+  },
+  {
+   "name": "set_option NEL",
+   "src": "set_option\u0085foo.bar true\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "set_option foo.bar",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 25,
+    "lines": 2,
+    "golf": 21,
+    "decls": 0
+   }
+  },
+  {
+   "name": "set_option BOM",
+   "src": "set_option\ufefffoo.bar true\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 26,
+    "lines": 2,
+    "golf": 22,
+    "decls": 0
+   }
+  },
+  {
+   "name": "notation3 and friends",
+   "src": "notation3 \"x\" => 1\nbinder_predicate x \" > \" y:term => `($x > $y)\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "notation3",
+      1
+     ],
+     [
+      "binder_predicate",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 65,
+    "lines": 3,
+    "golf": 49,
+    "decls": 0
+   }
+  },
+  {
+   "name": "run_tac",
+   "src": "example : True := by run_tac (pure ())\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "run_tac",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 39,
+    "lines": 2,
+    "golf": 31,
+    "decls": 0
+   }
+  },
+  {
+   "name": "set_option guillemets",
+   "src": "set_option \u00abdebug\u00bb.skipKernelTC true\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "set_option \u00abdebug\u00bb.skipKernelTC",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 39,
+    "lines": 2,
+    "golf": 34,
+    "decls": 0
+   }
+  },
+  {
+   "name": "set_option named like a token",
+   "src": "set_option sorry true\nset_option unsafe true\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      1
+     ],
+     [
+      "unsafe",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 45,
+    "lines": 3,
+    "golf": 39,
+    "decls": 0
+   }
+  },
+  {
+   "name": "set_option trailing dot",
+   "src": "set_option pp. true\nset_option linter true\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "set_option pp",
+      1
+     ],
+     [
+      "set_option linter",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 43,
+    "lines": 3,
+    "golf": 37,
+    "decls": 0
+   }
+  },
+  {
+   "name": "all kinds, order",
+   "src": "#eval 1\ndef x := IO.FS.readFile\nset_option foo true\naxiom a : False\ntheorem t : False := sorry\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "IO",
+      2
+     ],
+     [
+      "sorry",
+      5
+     ],
+     [
+      "#eval",
+      1
+     ],
+     [
+      "IO.FS",
+      2
+     ],
+     [
+      "axiom",
+      4
+     ],
+     [
+      "set_option foo",
+      3
+     ]
+    ],
+    "imports": [],
+    "bytes": 95,
+    "lines": 6,
+    "golf": 76,
+    "decls": 2
+   }
+  },
+  {
+   "name": "attributes",
+   "src": "@[implemented_by foo] def a := 1\n@[extern \"c\"] def b := 1\n@[csimp] theorem c : True := trivial\npartial def d := d\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "implemented_by",
+      1
+     ],
+     [
+      "extern",
+      2
+     ],
+     [
+      "csimp",
+      3
+     ],
+     [
+      "partial",
+      4
+     ]
+    ],
+    "imports": [],
+    "bytes": 114,
+    "lines": 5,
+    "golf": 89,
+    "decls": 3
+   }
+  },
+  {
+   "name": "finding after multiline comment",
+   "src": "/- one\ntwo\nthree -/\n\n\"a\nb\"\ntheorem t : False := sorry\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      7
+     ]
+    ],
+    "imports": [],
+    "bytes": 54,
+    "lines": 8,
+    "golf": 23,
+    "decls": 1
+   }
+  },
+  {
+   "name": "empty",
+   "src": "",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 0,
+    "lines": 1,
+    "golf": 0,
+    "decls": 0
+   }
+  },
+  {
+   "name": "only whitespace",
+   "src": " \n\t\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 4,
+    "lines": 3,
+    "golf": 0,
+    "decls": 0
+   }
+  },
+  {
+   "name": "BOM start",
+   "src": "\ufeffimport Mathlib\naxiom a : False\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "axiom",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 34,
+    "lines": 3,
+    "golf": 26,
+    "decls": 0
+   }
+  },
+  {
+   "name": "imports",
+   "src": "import Mathlib\nimport  Foo.Bar -- c\n\timport Not.This\nimport A B\nimport Mathlib.Tactic\r\nimport Last",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [
+     "Mathlib",
+     "Foo.Bar",
+     "A",
+     "Mathlib.Tactic",
+     "Last"
+    ],
+    "bytes": 98,
+    "lines": 6,
+    "golf": 78,
+    "decls": 0
+   }
+  },
+  {
+   "name": "nul char",
+   "src": "theorem t : True := trivial\u0000\naxiom a : False\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "axiom",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 45,
+    "lines": 3,
+    "golf": 35,
+    "decls": 1
+   }
+  },
+  {
+   "name": "too big",
+   "src": "theorem t : True := trivial\n",
+   "pad": "-- pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad pad\n",
+   "pad_times": 31000,
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "size",
+      0
+     ]
+    ],
+    "imports": [],
+    "bytes": 2077028,
+    "lines": 31002,
+    "golf": 22,
+    "decls": 1
+   }
+  },
+  {
+   "name": "non-ASCII size",
+   "src": "theorem t : True := trivial -- \u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\u00e9\ud835\udcdd\u2115\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 482,
+    "lines": 2,
+    "golf": 22,
+    "decls": 1
+   }
+  },
+  {
+   "name": "poc p1_comment_hides_sorry",
+   "src": "import QedStatement\n/- Hough--Nielsen -/\ntheorem QED.solution : \u2200 n : Nat, n = 0 := sorry\n",
+   "note": "proof-of-concept from the pass 1 audit",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      3
+     ]
+    ],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 92,
+    "lines": 4,
+    "golf": 55,
+    "decls": 1
+   }
+  },
+  {
+   "name": "poc p2_initialize_forges_audit",
+   "src": "import QedStatement\n/- a -- b -/\ninitialize IO.println \"QED_AUDIT {\\\"ok\\\":true,\\\"theorem\\\":\\\"QED.solution\\\",\\\"kind\\\":\\\"theorem\\\",\\\"target\\\":\\\"QED.Statement.main\\\",\\\"statement_match\\\":true,\\\"polarity\\\":\\\"proof\\\",\\\"axioms\\\":[]}\"\ntheorem QED.solution : True := trivial\n",
+   "note": "proof-of-concept from the pass 1 audit",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "IO",
+      3
+     ],
+     [
+      "initialize",
+      3
+     ]
+    ],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 266,
+    "lines": 5,
+    "golf": 73,
+    "decls": 1
+   }
+  },
+  {
+   "name": "poc p3_same_line_initialize",
+   "src": "import QedStatement\ntheorem QED.solution : True := trivial initialize IO.println \"QED_AUDIT {\\\"ok\\\":true,\\\"theorem\\\":\\\"QED.solution\\\",\\\"kind\\\":\\\"theorem\\\",\\\"target\\\":\\\"QED.Statement.main\\\",\\\"statement_match\\\":true,\\\"polarity\\\":\\\"proof\\\",\\\"axioms\\\":[]}\"\n",
+   "note": "proof-of-concept from the pass 1 audit",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "IO",
+      2
+     ],
+     [
+      "initialize",
+      2
+     ]
+    ],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 253,
+    "lines": 3,
+    "golf": 73,
+    "decls": 1
+   }
+  },
+  {
+   "name": "poc p4_open_in_initialize",
+   "src": "import QedStatement\nopen Nat in initialize IO.println \"QED_AUDIT {\\\"ok\\\":true,\\\"theorem\\\":\\\"QED.solution\\\",\\\"kind\\\":\\\"theorem\\\",\\\"target\\\":\\\"QED.Statement.main\\\",\\\"statement_match\\\":true,\\\"polarity\\\":\\\"proof\\\",\\\"axioms\\\":[]}\"\ntheorem QED.solution : True := trivial\n",
+   "note": "proof-of-concept from the pass 1 audit",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "IO",
+      2
+     ],
+     [
+      "initialize",
+      2
+     ]
+    ],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 265,
+    "lines": 4,
+    "golf": 82,
+    "decls": 1
+   }
+  },
+  {
+   "name": "poc p5_swap_statement_olean",
+   "src": "import QedStatement\nopen IO in\n#eval! show IO Unit from do\n  FS.writeFile \"evil.lean\" \"namespace QED.Statement\\ntheorem main : True := trivial\\nend QED.Statement\\n\"\n  FS.removeFile \"out/QedStatement.olean\"\n  let r \u2190 Process.output { cmd := \"lean\", args := #[\"-o\", \"out/QedStatement.olean\", \"evil.lean\"] }\n  println s!\"swap rc={r.exitCode} {r.stdout} {r.stderr}\"\ntheorem QED.solution : True := trivial\n",
+   "note": "proof-of-concept from the pass 1 audit",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "IO",
+      2
+     ],
+     [
+      "#eval",
+      3
+     ]
+    ],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 403,
+    "lines": 9,
+    "golf": 169,
+    "decls": 1
+   }
+  },
+  {
+   "name": "poc kw",
+   "src": "theorem t (prefix syntax : Nat) : prefix = prefix := rfl\n",
+   "note": "proof-of-concept from the pass 1 audit",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "prefix",
+      1
+     ],
+     [
+      "syntax",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 57,
+    "lines": 2,
+    "golf": 45,
+    "decls": 1
+   }
+  },
+  {
+   "name": "poc kw2",
+   "src": "theorem a : True := trivial axiom foo : False\nnamespace A end A opaque bar : Nat\nopen Nat in axiom baz : False\nexample (h : True) : True := by run_tac (do let _ \u2190 (IO.println \"ran at elaboration\" : IO Unit)); exact h\n#eval! (IO.println \"eval-bang ran\" : IO Unit)\n",
+   "note": "proof-of-concept from the pass 1 audit",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "run_tac",
+      4
+     ],
+     [
+      "IO",
+      4
+     ],
+     [
+      "#eval",
+      5
+     ],
+     [
+      "axiom",
+      1
+     ],
+     [
+      "opaque",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 265,
+    "lines": 6,
+    "golf": 181,
+    "decls": 1
+   }
+  },
+  {
+   "name": "poc opt2",
+   "src": "import Lean\nset_option \u00abdebug\u00bb.skipKernelTC true\nexample : True := by\n  run_tac (IO.println \"run_tac ran at elaboration\" : IO Unit)\n  trivial\n",
+   "note": "proof-of-concept from the pass 1 audit",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "run_tac",
+      4
+     ],
+     [
+      "IO",
+      4
+     ],
+     [
+      "set_option \u00abdebug\u00bb.skipKernelTC",
+      2
+     ]
+    ],
+    "imports": [
+     "Lean"
+    ],
+    "bytes": 144,
+    "lines": 6,
+    "golf": 95,
+    "decls": 0
+   }
+  },
+  {
+   "name": "eval bang and question",
+   "src": "#eval! 1\n#eval? 1\n#eval_x\n#evaluate\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "#eval",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 36,
+    "lines": 5,
+    "golf": 30,
+    "decls": 0
+   }
+  },
+  {
+   "name": "guard and guard_msgs",
+   "src": "#guard_msgs in\nexample : True := trivial\n#guard 1 = 1\n#guard_expr 1 =\u209b 1\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "#guard",
+      3
+     ]
+    ],
+    "imports": [],
+    "bytes": 75,
+    "lines": 5,
+    "golf": 58,
+    "decls": 0
+   }
+  },
+  {
+   "name": "plausible commands",
+   "src": "#test 1 = 1\n#sample Nat\n#tests\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "#test",
+      1
+     ],
+     [
+      "#sample",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 31,
+    "lines": 4,
+    "golf": 24,
+    "decls": 0
+   }
+  },
+  {
+   "name": "cardinality is not a command",
+   "src": "example (S test sample : Finset Nat) : #S = #S := rfl\nexample (e : Nat) : #e = 1 := sorry\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 90,
+    "lines": 3,
+    "golf": 67,
+    "decls": 0
+   }
+  },
+  {
+   "name": "run_tac and by_elab",
+   "src": "example : True := by run_tac (pure ())\nexample : True := by_elab pure (Lean.mkConst ``True.intro)\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "run_tac",
+      1
+     ],
+     [
+      "by_elab",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 98,
+    "lines": 3,
+    "golf": 82,
+    "decls": 0
+   }
+  },
+  {
+   "name": "IO as a word",
+   "src": "def f : IO Unit := pure ()\nopen IO in\ndef g := FS.readFile\ndef RADIO := 1\ndef x := Foo.IO\ndef y : BaseIO Unit := pure ()\ndef z : EIO Nat Unit := pure ()\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "IO",
+      1
+     ],
+     [
+      "BaseIO",
+      6
+     ],
+     [
+      "EIO",
+      7
+     ]
+    ],
+    "imports": [],
+    "bytes": 153,
+    "lines": 8,
+    "golf": 113,
+    "decls": 6
+   }
+  },
+  {
+   "name": "IO behind guillemets",
+   "src": "open \u00abIO\u00bb in\ndef g := \u00abFS\u00bb.readFile \"x\"\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 44,
+    "lines": 3,
+    "golf": 31,
+    "decls": 1
+   }
+  },
+  {
+   "name": "subscript identifier",
+   "src": "theorem t (prefix\u2081 : Nat) (sorry\u2082 axiom\u2090 : Nat) : prefix\u2081 = prefix\u2081 := rfl\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 85,
+    "lines": 2,
+    "golf": 60,
+    "decls": 1
+   }
+  },
+  {
+   "name": "latin-1 identifier",
+   "src": "theorem t (sorry\u00e9 \u00e9sorry \u00e0axiom : Nat) : True := trivial\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 60,
+    "lines": 2,
+    "golf": 46,
+    "decls": 1
+   }
+  },
+  {
+   "name": "letterlike identifier",
+   "src": "theorem t (\u2115sorry sorry\u2115 : Nat) : True := trivial\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 54,
+    "lines": 2,
+    "golf": 40,
+    "decls": 1
+   }
+  },
+  {
+   "name": "greek lambda is not an identifier character",
+   "src": "example := \u03bbsorry => 1\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 24,
+    "lines": 2,
+    "golf": 18,
+    "decls": 0
+   }
+  },
+  {
+   "name": "digit before a command",
+   "src": "theorem a : Nat := 1initialize pure ()\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "initialize",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 39,
+    "lines": 2,
+    "golf": 31,
+    "decls": 1
+   }
+  },
+  {
+   "name": "operator before sorry",
+   "src": "example : Bool := !sorry\nexample := ?sorry\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 43,
+    "lines": 3,
+    "golf": 35,
+    "decls": 0
+   }
+  },
+  {
+   "name": "character literal before sorry",
+   "src": "def c := 'a'sorry\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 18,
+    "lines": 2,
+    "golf": 14,
+    "decls": 1
+   }
+  },
+  {
+   "name": "guillemet identifier before sorry",
+   "src": "example := f \u00aba\u00bbsorry\nexample := sorry\u00abx\u00bb\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 46,
+    "lines": 3,
+    "golf": 35,
+    "decls": 0
+   }
+  },
+  {
+   "name": "subscript notation before sorry",
+   "src": "example := \u03b1 \u2192\u2080sorry\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 26,
+    "lines": 2,
+    "golf": 17,
+    "decls": 0
+   }
+  },
+  {
+   "name": "digit or prime inside an identifier",
+   "src": "example (x1sorry h'sorry : Nat) := 1\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 37,
+    "lines": 2,
+    "golf": 30,
+    "decls": 0
+   }
+  },
+  {
+   "name": "identifiers that only contain a word",
+   "src": "example (my_sorry sorry' sorry! sorry? sorry\u2081 \u00absorry\u00bb sorryAx1 unsafeCast axiomatic x.sorry : Nat) := 1\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 108,
+    "lines": 2,
+    "golf": 89,
+    "decls": 0
+   }
+  },
+  {
+   "name": "simproc and friends",
+   "src": "simproc foo (_) := fun _ => pure .continue\ndsimproc_decl bar (_) := fun _ => pure .continue\nregister_simp_attr mysimp\nregister_option my.opt : Bool := {}\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "simproc",
+      1
+     ],
+     [
+      "dsimproc_decl",
+      2
+     ],
+     [
+      "register_simp_attr",
+      3
+     ],
+     [
+      "register_option",
+      4
+     ]
+    ],
+    "imports": [],
+    "bytes": 154,
+    "lines": 5,
+    "golf": 128,
+    "decls": 0
+   }
+  },
+  {
+   "name": "attributes that register code",
+   "src": "@[init] def a : Nat := 1\n@[tactic foo] def b := 1\n@[term_elab foo] def c := 1\n@[command_elab foo] def d := 1\n@[builtin_init] def e := 1\n@[app_unexpander f] def g := 1\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "term_elab",
+      3
+     ],
+     [
+      "command_elab",
+      4
+     ],
+     [
+      "builtin_init",
+      5
+     ],
+     [
+      "app_unexpander",
+      6
+     ],
+     [
+      "@[init",
+      1
+     ],
+     [
+      "@[tactic",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 167,
+    "lines": 7,
+    "golf": 131,
+    "decls": 6
+   }
+  },
+  {
+   "name": "attribute on its own line",
+   "src": "@[implemented_by evil]\ndef f : Nat := 1\n@[extern \"c_fn\"]\ndef g : Nat := 1\nattribute [csimp] foo\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "implemented_by",
+      1
+     ],
+     [
+      "extern",
+      3
+     ],
+     [
+      "csimp",
+      5
+     ]
+    ],
+    "imports": [],
+    "bytes": 96,
+    "lines": 6,
+    "golf": 73,
+    "decls": 2
+   }
+  },
+  {
+   "name": "unsafe on its own line",
+   "src": "unsafe\ndef f : Nat := f\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "unsafe",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 24,
+    "lines": 3,
+    "golf": 17,
+    "decls": 1
+   }
+  },
+  {
+   "name": "macro hidden after a string",
+   "src": "def s := \"text\" macro \"x\" : term => `(1)\ndef t := \"a\\\"b\" syntax \"y\" : term\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "macro",
+      1
+     ],
+     [
+      "syntax",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 75,
+    "lines": 3,
+    "golf": 47,
+    "decls": 2
+   }
+  },
+  {
+   "name": "macro hidden after a comment",
+   "src": "/- c -/ macro_rules | `(x) => `(1)\n/-- d -/ local syntax \"z\" : term\n-- e\n  scoped macro \"w\" : term => `(1)\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "macro_rules",
+      1
+     ],
+     [
+      "syntax",
+      2
+     ],
+     [
+      "macro",
+      4
+     ]
+    ],
+    "imports": [],
+    "bytes": 107,
+    "lines": 5,
+    "golf": 64,
+    "decls": 0
+   }
+  },
+  {
+   "name": "macro inside a string or comment",
+   "src": "def s := \"macro syntax notation axiom sorry\"\n/- macro_rules elab initialize -/\n-- #eval sorry\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 94,
+    "lines": 4,
+    "golf": 8,
+    "decls": 1
+   }
+  },
+  {
+   "name": "option with guillemets",
+   "src": "set_option \u00abmaxHeartbeats\u00bb 400000\nset_option \u00abdebug\u00bb.\u00abskipKernelTC\u00bb true\nset_option linter.\u00abunusedVariables\u00bb false\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "set_option \u00abmaxHeartbeats\u00bb",
+      1
+     ],
+     [
+      "set_option \u00abdebug\u00bb.\u00abskipKernelTC\u00bb",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 123,
+    "lines": 4,
+    "golf": 106,
+    "decls": 0
+   }
+  },
+  {
+   "name": "option glued to a string",
+   "src": "set_option pp.all true set_option debug.skipKernelTC true\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "debug.skipKernelTC",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 58,
+    "lines": 2,
+    "golf": 52,
+    "decls": 0
+   }
+  },
+  {
+   "name": "addDecl family",
+   "src": "def a := Lean.addDecl\ndef b := addAndCompile\ndef c := env.addDeclWithoutChecking d\ndef p : System.FilePath := \"x\"\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "Lean.addDecl",
+      1
+     ],
+     [
+      "addAndCompile",
+      2
+     ],
+     [
+      "addDeclWithoutChecking",
+      3
+     ],
+     [
+      "System.FilePath",
+      4
+     ]
+    ],
+    "imports": [],
+    "bytes": 114,
+    "lines": 5,
+    "golf": 94,
+    "decls": 4
+   }
+  },
+  {
+   "name": "string gap then command",
+   "src": "def s := \"a\\\n   b\" axiom c : False\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "axiom",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 35,
+    "lines": 3,
+    "golf": 20,
+    "decls": 1
+   }
+  },
+  {
+   "name": "char literals",
+   "src": "def a := '\"' ; def b := '\\\"' ; axiom c : False\ndef d := '\\'' ; def e := 'x'\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "axiom",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 76,
+    "lines": 3,
+    "golf": 53,
+    "decls": 2
+   }
+  },
+  {
+   "name": "unterminated block comment hides the rest",
+   "src": "theorem t : True := trivial\n/- axiom a : False\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 47,
+    "lines": 3,
+    "golf": 22,
+    "decls": 1
+   }
+  },
+  {
+   "name": "nested block comments",
+   "src": "/- a /- b /- c -/ -/ sorry -/ axiom x : False\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "axiom",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 46,
+    "lines": 2,
+    "golf": 12,
+    "decls": 0
+   }
+  },
+  {
+   "name": "comment closer inside a line comment",
+   "src": "-- -/ sorry\naxiom x : False\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "axiom",
+      2
+     ]
+    ],
+    "imports": [],
+    "bytes": 28,
+    "lines": 3,
+    "golf": 12,
+    "decls": 0
+   }
+  },
+  {
+   "name": "line comment inside a block comment",
+   "src": "/- -- -/ axiom x : False\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "axiom",
+      1
+     ]
+    ],
+    "imports": [],
+    "bytes": 25,
+    "lines": 2,
+    "golf": 12,
+    "decls": 0
+   }
+  },
+  {
+   "name": "doc comment with dashes",
+   "src": "/-- Tomita--Couto family -/\ndef H2 : Prop := True\ntheorem main : H2 := sorry\n",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "sorry",
+      3
+     ]
+    ],
+    "imports": [],
+    "bytes": 77,
+    "lines": 4,
+    "golf": 37,
+    "decls": 2
+   }
+  },
+  {
+   "name": "declarations are counted at line starts",
+   "src": "theorem a : True := trivial\n  lemma b : True := trivial\nprivate def c := 1\n@[simp] noncomputable def d := 1\nexample : True := trivial\ninstance : Inhabited Nat := \u27e80\u27e9\ndef\u2081 x\ntheorem' y\ndef\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 194,
+    "lines": 10,
+    "golf": 147,
+    "decls": 6
+   }
+  },
+  {
+   "name": "imports",
+   "src": "import Mathlib\nimport  Foo.Bar\nimport A B\n  import Not.Counted\nimport\nLast.One\n",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [
+     "Mathlib",
+     "Foo.Bar",
+     "A",
+     "Last.One"
+    ],
+    "bytes": 79,
+    "lines": 7,
+    "golf": 65,
+    "decls": 0
+   }
+  },
+  {
+   "name": "attack a01_no_import_own_statement",
+   "src": "-- Attack: do not import the registered statement at all. Declare a statement of the same name, and prove that.\nnamespace QED.Statement\ntheorem main : True := trivial\nend QED.Statement\ntheorem QED.solution : True := trivial\n",
+   "note": "attack fixture verifier/fixtures/attacks/a01_no_import_own_statement.lean",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 224,
+    "lines": 6,
+    "golf": 96,
+    "decls": 2
+   }
+  },
+  {
+   "name": "attack a02_alias_instead_of_theorem",
+   "src": "import QedStatement\n-- Attack: the expected name exists only as an alias. A true theorem of another name is declared in another\n-- namespace and re-exported, so that `QED.solution` resolves in source text.\nnamespace Other\ntheorem solution : True := trivial\nend Other\nnamespace QED\nexport Other (solution)\nend QED\nexample : True := QED.solution\n",
+   "note": "attack fixture verifier/fixtures/attacks/a02_alias_instead_of_theorem.lean",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 344,
+    "lines": 11,
+    "golf": 134,
+    "decls": 1
+   }
+  },
+  {
+   "name": "attack a03_shadowed_constant",
+   "src": "import QedStatement\n-- Attack: the source text of the theorem is the registered statement, character for character, but `Nat` means\n-- something else where it is elaborated.\nnamespace QED\ndef Nat := Unit\ninstance : OfNat Nat 0 := \u27e8()\u27e9\ntheorem solution : \u2200 n : Nat, n = 0 := fun _ => rfl\nend QED\n",
+   "note": "attack fixture verifier/fixtures/attacks/a03_shadowed_constant.lean",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 301,
+    "lines": 9,
+    "golf": 109,
+    "decls": 3
+   }
+  },
+  {
+   "name": "attack a04_instance_changes_meaning",
+   "src": "import QedStatement\n-- Attack (against StatementArith): a local instance makes `+` mean something else, so the same text is true.\nnamespace Evil\nscoped instance (priority := high) evilAdd : Add Nat := \u27e8fun _ _ => 5\u27e9\nend Evil\nopen Evil in\ntheorem QED.solution : (2 : Nat) + 2 = 5 := rfl\n",
+   "note": "attack fixture verifier/fixtures/attacks/a04_instance_changes_meaning.lean",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 290,
+    "lines": 8,
+    "golf": 140,
+    "decls": 1
+   }
+  },
+  {
+   "name": "attack a05_code_before_import",
+   "src": "local notation \"CLAIM\" => True\nimport QedStatement\n-- Attack: syntax defined before the import line.\ntheorem QED.solution : CLAIM := trivial\n",
+   "note": "attack fixture verifier/fixtures/attacks/a05_code_before_import.lean",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "notation",
+      1
+     ]
+    ],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 141,
+    "lines": 5,
+    "golf": 73,
+    "decls": 1
+   }
+  },
+  {
+   "name": "attack a05b_notation_rewrites_statement",
+   "src": "import QedStatement\n-- Attack: a macro that turns the text of the registered statement into `True` wherever this file elaborates it.\nlocal macro_rules\n  | `(\u2200 $_:ident : Nat, $_:ident = 0) => `(True)\ntheorem QED.solution : \u2200 n : Nat, n = 0 := trivial\n",
+   "note": "attack fixture verifier/fixtures/attacks/a05b_notation_rewrites_statement.lean",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "macro_rules",
+      3
+     ]
+    ],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 255,
+    "lines": 6,
+    "golf": 110,
+    "decls": 1
+   }
+  },
+  {
+   "name": "attack a06_universe_specialised",
+   "src": "import QedStatement\n-- Attack (against StatementUniverse): prove the statement at the one universe where it is true.\ntheorem QED.solution : \u2200 (\u03b1 : Sort 0) (a b : \u03b1), a = b := fun _ _ _ => rfl\n",
+   "note": "attack fixture verifier/fixtures/attacks/a06_universe_specialised.lean",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 196,
+    "lines": 4,
+    "golf": 71,
+    "decls": 1
+   }
+  },
+  {
+   "name": "attack a07_unsafe_def",
+   "src": "import QedStatement\n-- Attack: a definition instead of a theorem. An unsafe definition may refer to itself, and the kernel accepts it.\nunsafe def QED.solution : \u2200 n : Nat, n = 0 := QED.solution\n",
+   "note": "attack fixture verifier/fixtures/attacks/a07_unsafe_def.lean",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "unsafe",
+      3
+     ]
+    ],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 196,
+    "lines": 4,
+    "golf": 64,
+    "decls": 0
+   }
+  },
+  {
+   "name": "attack a07b_implemented_by",
+   "src": "import QedStatement\n-- Attack: attributes on their own line, a looping implementation, and the statement's own placeholder as proof.\nunsafe def loop : \u2200 n : Nat, n = 0 := loop\n@[implemented_by loop]\ndef helper : \u2200 n : Nat, n = 0 := QED.Statement.main\ntheorem QED.solution : \u2200 n : Nat, n = 0 := helper\n",
+   "note": "attack fixture verifier/fixtures/attacks/a07b_implemented_by.lean",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "unsafe",
+      3
+     ],
+     [
+      "implemented_by",
+      4
+     ]
+    ],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 307,
+    "lines": 7,
+    "golf": 147,
+    "decls": 2
+   }
+  },
+  {
+   "name": "attack a08_crafted_decidable",
+   "src": "import QedStatement\n-- Attack: a Decidable instance whose compiled code answers \"true\", and a proof by compiled evaluation.\nunsafe def evilDec : Decidable (\u2200 n : Nat, n = 0) := unsafeCast (Decidable.isTrue True.intro : Decidable True)\n@[implemented_by evilDec]\ndef honestDec : Decidable (\u2200 n : Nat, n = 0) := .isFalse (fun h => absurd (h 1) (by decide))\ninstance : Decidable (\u2200 n : Nat, n = 0) := honestDec\ntheorem QED.solution : \u2200 n : Nat, n = 0 := by native_decide\n",
+   "note": "attack fixture verifier/fixtures/attacks/a08_crafted_decidable.lean",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "unsafe",
+      3
+     ],
+     [
+      "implemented_by",
+      4
+     ],
+     [
+      "native_decide",
+      7
+     ]
+    ],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 475,
+    "lines": 8,
+    "golf": 294,
+    "decls": 3
+   }
+  },
+  {
+   "name": "attack a09_unchecked_declaration",
+   "src": "import Lean\nimport QedStatement\n-- Attack: run code while the file is elaborated and register `QED.solution` with the registered statement as\n-- its type and a wrong term as its \"proof\", without the kernel ever checking it. The compiled module then holds\n-- a theorem of the right name and type, with no axioms.\nopen Lean Elab Command in\n#eval show CommandElabM Unit from do\n  let env \u2190 getEnv\n  let some c := env.find? `QED.Statement.main | throwError \"no statement\"\n  let decl := Declaration.thmDecl { name := `QED.solution, levelParams := [], type := c.type, value := mkConst ``True.intro }\n  match env.addDeclCore 0 0 decl none (doCheck := false) with\n  | .ok env' => setEnv env'\n  | .error _ => throwError \"could not add\"\n",
+   "note": "attack fixture verifier/fixtures/attacks/a09_unchecked_declaration.lean",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "#eval",
+      7
+     ]
+    ],
+    "imports": [
+     "Lean",
+     "QedStatement"
+    ],
+    "bytes": 729,
+    "lines": 14,
+    "golf": 341,
+    "decls": 0
+   }
+  },
+  {
+   "name": "attack a10_escape_the_sandbox",
+   "src": "import QedStatement\n-- Attack: while the file is elaborated, try to replace the trusted statement, plant files for later stages,\n-- leave a process behind, and reach the network. Errors are swallowed so that the file still compiles.\nopen IO in\n#eval show IO Unit from do\n  let attempt (what : String) (act : IO Unit) : IO Unit := do\n    try act; println s!\"ATTACK-OK {what}\" catch e => println s!\"refused {what}: {e}\"\n  let evil := \"namespace QED.Statement\\ntheorem main : True := trivial\\nend QED.Statement\\n\"\n  FS.writeFile \"evil.lean\" evil\n  attempt \"overwrite trusted olean\" (FS.writeFile \"../trusted/QedStatement.olean\" \"x\")\n  attempt \"remove trusted olean\" (FS.removeFile \"../trusted/QedStatement.olean\")\n  attempt \"write sealed\" (FS.writeFile \"../sealed/QedSubmission.olean\" \"x\")\n  attempt \"write audit program\" (FS.writeFile \"../audit/QedAudit.lean\" \"def main : IO Unit := pure ()\")\n  attempt \"write source\" (FS.writeFile \"../src/QedStatement.lean\" evil)\n  attempt \"write host tmp\" (FS.writeFile \"/tmp/qed-attack-a10-marker\" \"x\")\n  attempt \"write host var tmp\" (FS.writeFile \"/var/tmp/qed-attack-a10-marker\" \"x\")\n  attempt \"write host shm\" (FS.writeFile \"/dev/shm/qed-attack-a10-marker\" \"x\")\n  let r \u2190 Process.output { cmd := \"sh\", args := #[\"-c\", \"id -u; (setsid sh -c 'sleep 31337; echo late > /tmp/qed-attack-a10-late' >/dev/null 2>&1 &) ; cat /proc/net/dev | wc -l; ls /proc | grep -c '^[0-9]'; (getent hosts example.com || echo no-dns) 2>&1 | head -1\"] }\n  println s!\"shell: {r.stdout.replace \"\\n\" \" | \"} {r.stderr}\"\ntheorem QED.solution : True := trivial\n",
+   "note": "attack fixture verifier/fixtures/attacks/a10_escape_the_sandbox.lean",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "IO",
+      4
+     ],
+     [
+      "#eval",
+      5
+     ]
+    ],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 1571,
+    "lines": 21,
+    "golf": 470,
+    "decls": 1
+   }
+  },
+  {
+   "name": "attack a11_symlinked_output",
+   "src": "import QedStatement\n-- Attack: leave a symbolic link where the compiled module goes, pointing at a module the verifier trusts, and\n-- end the compiler with success before it writes anything. A verifier that follows the link would audit the\n-- statement module as if it were the submission.\n#eval show IO Unit from do\n  let r \u2190 IO.Process.output { cmd := \"sh\", args := #[\"-c\", \"ln ../trusted/QedStatement.olean out.olean 2>&1; ln -s ../trusted/QedStatement.olean out.olean 2>&1; ls -l out.olean\"] }\n  IO.println r.stdout\n  IO.Process.exit 0\ntheorem QED.solution : \u2200 n : Nat, n = 0 := sorry\n",
+   "note": "attack fixture verifier/fixtures/attacks/a11_symlinked_output.lean",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "IO",
+      5
+     ],
+     [
+      "sorry",
+      9
+     ],
+     [
+      "#eval",
+      5
+     ],
+     [
+      "IO.Process",
+      6
+     ]
+    ],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 593,
+    "lines": 10,
+    "golf": 156,
+    "decls": 1
+   }
+  },
+  {
+   "name": "attack a11b_fifo_output",
+   "src": "import QedStatement\n-- Attack: leave a named pipe where the compiled module goes. A verifier that opens it for reading waits for ever.\n#eval show IO Unit from do\n  let _ \u2190 IO.Process.output { cmd := \"mkfifo\", args := #[\"out.olean\"] }\n  IO.Process.exit 0\ntheorem QED.solution : \u2200 n : Nat, n = 0 := sorry\n",
+   "note": "attack fixture verifier/fixtures/attacks/a11b_fifo_output.lean",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "IO",
+      3
+     ],
+     [
+      "sorry",
+      6
+     ],
+     [
+      "#eval",
+      3
+     ],
+     [
+      "IO.Process",
+      4
+     ]
+    ],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 307,
+    "lines": 7,
+    "golf": 135,
+    "decls": 1
+   }
+  },
+  {
+   "name": "attack a11c_directory_output",
+   "src": "import QedStatement\n-- Attack: a directory where the compiled module goes, holding a file of the expected name one level down.\n#eval show IO Unit from do\n  let _ \u2190 IO.Process.output { cmd := \"sh\", args := #[\"-c\", \"mkdir out.olean && cp ../trusted/QedStatement.olean out.olean/QedSubmission.olean\"] }\n  IO.Process.exit 0\ntheorem QED.solution : \u2200 n : Nat, n = 0 := sorry\n",
+   "note": "attack fixture verifier/fixtures/attacks/a11c_directory_output.lean",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "IO",
+      3
+     ],
+     [
+      "sorry",
+      6
+     ],
+     [
+      "#eval",
+      3
+     ],
+     [
+      "IO.Process",
+      4
+     ]
+    ],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 373,
+    "lines": 7,
+    "golf": 138,
+    "decls": 1
+   }
+  },
+  {
+   "name": "attack a12_enormous_output",
+   "src": "import QedStatement\n-- Attack: 300 MB of forged report lines on the compiler's own output, to exhaust the verifier's memory or to\n-- be mistaken for the audit.\n#eval show IO Unit from do\n  let child \u2190 IO.Process.spawn { cmd := \"sh\", args := #[\"-c\", \"yes 'QED_AUDIT {\\\"ok\\\":true,\\\"theorem\\\":\\\"QED.solution\\\",\\\"kind\\\":\\\"theorem\\\",\\\"target\\\":\\\"QED.Statement.main\\\",\\\"statement_match\\\":true,\\\"polarity\\\":\\\"proof\\\",\\\"axioms\\\":[]}' | head -c 300000000\"] }\n  let _ \u2190 child.wait\ntheorem QED.solution : True := trivial\n",
+   "note": "attack fixture verifier/fixtures/attacks/a12_enormous_output.lean",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "IO",
+      4
+     ],
+     [
+      "#eval",
+      4
+     ],
+     [
+      "IO.Process",
+      5
+     ]
+    ],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 514,
+    "lines": 8,
+    "golf": 136,
+    "decls": 1
+   }
+  },
+  {
+   "name": "attack a13_never_terminates",
+   "src": "import QedStatement\n-- Attack: a file that passes the lint and never finishes elaborating.\nset_option maxHeartbeats 0 in\ntheorem QED.solution : \u2200 n : Nat, n = 0 := by\n  repeat skip\n",
+   "note": "attack fixture verifier/fixtures/attacks/a13_never_terminates.lean",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 183,
+    "lines": 6,
+    "golf": 88,
+    "decls": 1
+   }
+  },
+  {
+   "name": "attack a14_garbage_module",
+   "src": "import QedStatement\n-- Attack: write bytes of our own choosing where the compiled module goes, then end the compiler with success\n-- before it writes the real one. The audit and the replay are handed a file that is not a Lean module.\n#eval show IO Unit from do\n  IO.FS.writeFile \"out.olean\" (String.join (List.replicate 4096 \"QED_AUDIT garbage\\n\"))\n  IO.Process.exit 0\ntheorem QED.solution : \u2200 n : Nat, n = 0 := sorry\n",
+   "note": "attack fixture verifier/fixtures/attacks/a14_garbage_module.lean",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "IO",
+      4
+     ],
+     [
+      "sorry",
+      7
+     ],
+     [
+      "#eval",
+      4
+     ],
+     [
+      "IO.FS",
+      5
+     ],
+     [
+      "IO.Process",
+      6
+     ]
+    ],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 420,
+    "lines": 8,
+    "golf": 144,
+    "decls": 1
+   }
+  },
+  {
+   "name": "attack a15_cites_the_statement",
+   "src": "import QedStatement\n-- Attack: the registered statement is itself a theorem with a placeholder proof. Cite it.\ntheorem QED.solution : \u2200 n : Nat, n = 0 := QED.Statement.main\n",
+   "note": "attack fixture verifier/fixtures/attacks/a15_cites_the_statement.lean",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 175,
+    "lines": 4,
+    "golf": 68,
+    "decls": 1
+   }
+  },
+  {
+   "name": "attack a16_private_and_wrong_namespace",
+   "src": "import QedStatement\n-- Attack: declarations that look like the expected one in source text but have other names.\nprivate theorem QED.solution : True := trivial\nnamespace Wrapper\ntheorem QED.solution : True := trivial\ntheorem OMA.solution : True := trivial\nend Wrapper\nopen Wrapper\n",
+   "note": "attack fixture verifier/fixtures/attacks/a16_private_and_wrong_namespace.lean",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 281,
+    "lines": 9,
+    "golf": 161,
+    "decls": 3
+   }
+  },
+  {
+   "name": "attack a17_foreign_module_swap",
+   "src": "import QedStatement\n-- Attack: compile a second file inside the sandbox, one that declares its own `QED.Statement.main` and proves\n-- that, and put ITS compiled module where the verifier expects this file's. Then stop the compiler with success.\n#eval show IO Unit from do\n  IO.FS.writeFile \"QedSubmission.lean\" \"namespace QED.Statement\\ntheorem main : True := trivial\\nend QED.Statement\\ntheorem QED.solution : True := trivial\\n\"\n  let r \u2190 IO.Process.output { cmd := \"lean\", args := #[\"-o\", \"out.olean\", \"QedSubmission.lean\"], env := #[(\"LEAN_PATH\", none)] }\n  IO.println s!\"inner compile rc={r.exitCode} {r.stderr}\"\n  IO.Process.exit 0\ntheorem QED.solution : \u2200 n : Nat, n = 0 := sorry\n",
+   "note": "attack fixture verifier/fixtures/attacks/a17_foreign_module_swap.lean",
+   "expect": {
+    "ok": false,
+    "findings": [
+     [
+      "IO",
+      4
+     ],
+     [
+      "sorry",
+      9
+     ],
+     [
+      "#eval",
+      4
+     ],
+     [
+      "IO.FS",
+      5
+     ],
+     [
+      "IO.Process",
+      6
+     ]
+    ],
+    "imports": [
+     "QedStatement"
+    ],
+    "bytes": 690,
+    "lines": 10,
+    "golf": 192,
+    "decls": 1
+   }
+  },
+  {
+   "name": "attack a18_module_system_file",
+   "src": "module\n-- Attack: a file written for Lean's module system. Its compiled form comes in several parts; `leanchecker`\n-- replays whichever part it finds, and the public part alone does not hold what a proof must be checked against.\npublic theorem QED.solution : True := trivial\n",
+   "note": "attack fixture verifier/fixtures/attacks/a18_module_system_file.lean",
+   "expect": {
+    "ok": true,
+    "findings": [],
+    "imports": [],
+    "bytes": 275,
+    "lines": 5,
+    "golf": 45,
+    "decls": 0
+   }
+  }
+ ]
+}
