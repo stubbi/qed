@@ -421,7 +421,7 @@ mod tests {
 
     fn decls() -> Vec<DeclarationHashes> {
         vec![DeclarationHashes {
-            name: "OMA.solution".into(),
+            name: "Cat.solution".into(),
             kind: "theorem".into(),
             type_sha256: "aa".repeat(32),
             statement_sha256: "bb".repeat(32),
@@ -519,7 +519,7 @@ mod tests {
         assert!(
             a.hashes
                 .iter()
-                .any(|h| h.what == "decl:OMA.solution:type" && !h.agree)
+                .any(|h| h.what == "decl:Cat.solution:type" && !h.agree)
         );
 
         let mut w3 = w.clone();
@@ -531,7 +531,7 @@ mod tests {
 
         let mut w4 = w.clone();
         if let Subject::Pair(p) = &mut w4.subject {
-            p.external_id = "mo-2".into();
+            p.external_id = "x-2".into();
         }
         assert_eq!(
             agreement(&q, &decls(), &w4, &decls()).verdict,

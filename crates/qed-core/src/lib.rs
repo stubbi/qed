@@ -6,6 +6,7 @@
 pub mod attestation;
 pub mod blob;
 pub mod canonical;
+pub mod db;
 pub mod log;
 pub mod rekor;
 pub mod run;
