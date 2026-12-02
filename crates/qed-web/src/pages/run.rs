@@ -112,6 +112,9 @@ pub struct RunPage {
     pub theorems: Vec<(String, Option<String>, String)>,
     pub theorems_more: i64,
     pub declarations: i64,
+    /// Files a witness needs to repeat the run, and a submitted pair's sources: name, address and
+    /// what it is.
+    pub files: Vec<(String, String, &'static str)>,
 }
 
 pub async fn get(State(st): State<Shared>, Path(id): Path<String>) -> Response {
@@ -179,7 +182,11 @@ pub fn head_view(st: &AppState, h: &Head) -> HeadView {
         key_id: h.key_id.clone(),
         signature: h.signature.clone(),
         valid: head_valid(st, h),
-        message_cmd: format!("printf 'qed-log-head/v1\\n{}\\n{}' > head.txt", h.seq, h.head),
+        message_cmd: format!(
+            "printf 'qed-log-head/v1\\n%s\\n%s' {} {} > head.txt",
+            h.seq,
+            crate::shell::quote(&h.head)
+        ),
         rekor_index: rekor.as_ref().map(|r| r.log_index),
         rekor_uuid: rekor.as_ref().and_then(|r| r.uuid.clone()),
         rekor_url: rekor.as_ref().map(|r| r.url.clone().unwrap_or_else(|| format!("https://search.sigstore.dev/?logIndex={}", r.log_index))),
@@ -207,11 +214,14 @@ fn step_view(s: &Step, log: Option<runs::StepLog>, vid: &Uuid) -> StepView {
         None => (None, 0, false),
     };
     let mut resources = Vec::new();
-    if let Some(c) = s.cpu_seconds {
-        resources.push(format!("CPU {}", util::duration(c)));
-    }
-    if let Some(m) = s.peak_memory_mb {
-        resources.push(format!("peak memory {:.0} MB", m));
+    // A skipped step ran nothing, so it used nothing worth showing.
+    if s.status != StepStatus::Skipped {
+        if let Some(c) = s.cpu_seconds {
+            resources.push(format!("CPU {}", util::duration(c)));
+        }
+        if let Some(m) = s.peak_memory_mb {
+            resources.push(format!("peak memory {:.0} MB", m));
+        }
     }
     StepView {
         index: s.index,
@@ -434,7 +444,7 @@ pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError
         duration: util::duration(duration),
         verifier: v.verifier_version.clone(),
         fixture: v.fixture,
-        live: views.iter().any(|s| s.class == "run"),
+        live: v.result == "running",
         strip: strip_html(&mk, true),
         marks: mk,
         steps_passed: views.iter().filter(|s| s.class == "acc").count(),
@@ -451,12 +461,25 @@ pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError
         theorems_more: (v.declarations - theorems.len() as i64).max(0),
         theorems,
         declarations: v.declarations,
+        // Only a sealed run has files: a run in progress has no record to serve them from yet.
+        files: if v.attestation_sha256.is_empty() {
+            vec![]
+        } else {
+            crate::api::run_files(st, v)
+                .into_iter()
+                .map(|f| {
+                    let path = f.url.trim_start_matches(&st.cfg.origin).to_string();
+                    (f.name, path, f.about)
+                })
+                .collect()
+        },
     })
 }
 
 fn reproduce(st: &AppState, v: &Verification) -> String {
+    use crate::shell::{comment, quote};
     let id = v.id;
-    let tc = v.toolchain.clone().unwrap_or_else(|| "<toolchain>".into());
+    let tc = comment(&v.toolchain.clone().unwrap_or_else(|| "<toolchain>".into()));
     match (&v.project_repo_url, &v.commit) {
         (Some(repo), Some(commit)) => {
             let dir = repo
@@ -467,9 +490,12 @@ fn reproduce(st: &AppState, v: &Verification) -> String {
                 .unwrap_or("project")
                 .to_string();
             format!(
-                "git clone {repo} && cd {dir} && git checkout {commit} && lake build && lake env leanchecker --fresh\n\
+                "git clone {} && cd {} && git checkout {} && lake build && lake env leanchecker --fresh\n\
                  # The run used {tc}. The record of QED's run, to compare against:\n\
                  curl -s {origin}/api/v1/verifications/{id} | jq '.steps[] | {{name, status, exit_code}}'",
+                quote(repo),
+                quote(&dir),
+                quote(commit),
                 origin = st.cfg.origin
             )
         }
@@ -553,9 +579,11 @@ pub async fn attestation_json(State(st): State<Shared>, Path(id): Path<String>) 
     }
 }
 
-/// `/v/{id}/events`: server-sent events while a run is in progress. Each event carries the
-/// steps' statuses; the stream ends with `done` once nothing is running. Finished runs answer
-/// `done` at once. Without JavaScript the page offers a link to reload it.
+/// `/v/{id}/events`: server-sent events while a run is in progress. Each `steps` event carries
+/// every step that has started so far. The stream ends with `done` once the run is no longer
+/// running: recorded (its verification's address in `url`) or abandoned. All steps can be done
+/// while the run is not: between steps, and between sealing and recording. Without JavaScript
+/// the page offers a link to reload it.
 pub async fn events(State(st): State<Shared>, Path(id): Path<String>) -> Response {
     let Ok(uuid) = Uuid::parse_str(&id) else {
         return (StatusCode::NOT_FOUND, "no such run").into_response();
@@ -566,37 +594,70 @@ pub async fn events(State(st): State<Shared>, Path(id): Path<String>) -> Respons
         .into_response()
 }
 
+/// One update of a run that a page follows: the event's name and its data.
+pub struct LiveUpdate {
+    pub event: &'static str,
+    pub data: serde_json::Value,
+}
+
+/// Where a run stands now. `done` only once the run's state is no longer `running`.
+pub async fn live_update(db: &sqlx::PgPool, id: Uuid) -> Result<LiveUpdate, sqlx::Error> {
+    let done = |data: serde_json::Value| LiveUpdate {
+        event: "done",
+        data,
+    };
+    let Some(run) = runs::run(db, id).await? else {
+        // A verification's own id, or a run that is private or unknown.
+        return Ok(match verifications::get(db, id).await? {
+            Some(v) => done(serde_json::json!({"result": v.result, "url": format!("/v/{}", v.id)})),
+            None => done(serde_json::json!({})),
+        });
+    };
+    if run.state != "running" {
+        let url = format!("/v/{}", run.verification_id.unwrap_or(run.id));
+        let result = run.result.unwrap_or_else(|| "fault".into());
+        return Ok(done(serde_json::json!({"result": result, "url": url})));
+    }
+    let steps = runs::run_steps(db, run.id).await?;
+    Ok(LiveUpdate {
+        event: "steps",
+        data: serde_json::json!({
+            "result": "running",
+            "passed": steps.iter().filter(|s| s.status == StepStatus::Passed).count(),
+            "total": steps.len(),
+            "steps": steps.iter().map(|s| serde_json::json!({
+                "index": s.index,
+                "name": s.name,
+                "status": s.status.label(),
+                "class": s.status.class(),
+                "seconds": s.seconds,
+                "duration": s.seconds.map(util::duration).unwrap_or_default(),
+            })).collect::<Vec<_>>()
+        }),
+    })
+}
+
 fn event_stream(st: Shared, id: Uuid) -> impl Stream<Item = Result<Event, Infallible>> {
     stream::unfold((st, id, 0u32, false), |(st, id, n, done)| async move {
         if done || n > 720 {
             return None;
         }
         if n > 0 {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(st.live_poll).await;
         }
-        let v = match verifications::get(&st.db, id).await.ok().flatten() {
-            Some(v) => Some(v),
-            None => verifications::unsealed_run(&st.db, id).await.ok().flatten(),
-        };
-        let Some(v) = v else {
-            return Some((
-                Ok(Event::default().event("done").data("{}")),
-                (st, id, n + 1, true),
-            ));
-        };
-        let steps = runs::steps(&st.db, v.id, &v.attestation)
-            .await
-            .unwrap_or_default();
-        let running = steps
-            .iter()
-            .any(|s| matches!(s.status, StepStatus::Running | StepStatus::Queued));
-        let data = serde_json::json!({
-            "result": v.result,
-            "steps": steps.iter().map(|s| serde_json::json!({"index": s.index, "status": s.status.label(), "class": s.status.class(), "seconds": s.seconds})).collect::<Vec<_>>()
-        });
-        let ev = Event::default()
-            .event(if running { "steps" } else { "done" })
-            .data(data.to_string());
-        Some((Ok(ev), (st, id, n + 1, !running)))
+        match live_update(&st.db, id).await {
+            Ok(u) => {
+                let ev = Event::default().event(u.event).data(u.data.to_string());
+                Some((Ok(ev), (st, id, n + 1, u.event == "done")))
+            }
+            // The database did not answer: keep the stream open and ask again.
+            Err(e) => {
+                tracing::warn!(error = %e, %id, "a live run update failed");
+                Some((
+                    Ok(Event::default().comment("retry")),
+                    (st, id, n + 1, false),
+                ))
+            }
+        }
     })
 }

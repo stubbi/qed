@@ -29,12 +29,18 @@ impl PisaError {
 }
 
 /// A request to check one Lean file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CheckRequest {
+    /// A Lean file, at most 256 kB.
+    #[schemars(length(max = 262144))]
     pub code: String,
+    /// A PISA version label, such as v4.36.0-54500a67. Leave it out for the default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// Lean's limit in seconds, 60 by default.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 300))]
     pub timeout: Option<u32>,
 }
 
@@ -55,7 +61,7 @@ pub struct SearchHit {
 }
 
 /// PISA's health, for `/status`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct PisaHealth {
     pub reachable: bool,
     pub status: Option<String>,

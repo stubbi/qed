@@ -70,8 +70,9 @@ Not done for scale:
   `statement` (the declaration as Lean checked it), `status`, `first_verified_at`,
   `last_verified_at`, `nonstandard_axioms`, kernel counts and `verification` (`id`, `url`,
   `api_url`). `get_theorem` adds fields to the same shape; every reference to another theorem
-  carries `project` and `name`. Every MCP tool has an `outputSchema` and refuses arguments it does
-  not take; the REST API refuses unknown query parameters and names the ones it takes.
+  carries `project` and `name`. Every MCP tool's input and output schemas are generated from the
+  types it reads and writes; it refuses arguments that do not fit, naming the argument and what it
+  must be. The REST API refuses unknown query parameters and names the ones it takes.
 - `search_theorems` / `GET /api/v1/theorems`: an exact name, the start of a name and the last part
   of a name are found through name indexes before the 2,000 matches by words, so a name is found
   at any registry size. Without a query, theorems come by first verification (`sort=last_verified`
@@ -81,13 +82,16 @@ Not done for scale:
   statements with a score. `parsed: false` when the text does not read as Lean.
 - `get_submission`, `list_project_theorems` and `get_step_log` let an agent follow a submission,
   list what a project proved since a day, and read a step's output, all over MCP.
+  `list_projects`, `get_project`, `list_fields`, `get_log_entries` and `get_run_file` read
+  projects, fields, the log's hash chain and a run's files.
 - Errors carry `code`, `message`, `next` and, where QED can tell, `did_you_mean`. Over MCP `next`
   names the tool to call. Project ids match in any letter case.
 
 "Is this proved, and on what evidence" takes `find_statement` (or `search_theorems`), then
 `get_theorem` and `get_verification`.
 
-Missing: a batch call for many names at once, and a field selector to shrink `get_theorem`.
+Missing: a batch call for many names at once, and a field selector to shrink `get_theorem`
+(issue #7); a project build over REST and MCP, and the status over MCP (issue #32).
 
 ## "Has this been proved already?"
 

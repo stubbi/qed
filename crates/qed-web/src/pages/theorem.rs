@@ -756,7 +756,8 @@ fn credit_text(c: &serde_json::Value) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
-fn check_commands(st: &Shared, t: &TheoremDetail, toolchain: &str, pair: bool) -> String {
+pub fn check_commands(st: &Shared, t: &TheoremDetail, toolchain: &str, pair: bool) -> String {
+    use crate::shell::{comment, quote, write_file};
     let commit = t.commit().unwrap_or_else(|| "<commit>".into());
     let repo = t.repository().unwrap_or_else(|| "<repository>".into());
     let dir = repo
@@ -767,6 +768,7 @@ fn check_commands(st: &Shared, t: &TheoremDetail, toolchain: &str, pair: bool) -
         .unwrap_or("project")
         .to_string();
     let module = t.module.clone().unwrap_or_else(|| "<Module>".into());
+    let toolchain = comment(toolchain);
     let v = t.verification_id.map(|v| v.to_string()).unwrap_or_default();
     let mut s = String::new();
     if pair && t.candidate_has_files == Some(true) {
@@ -795,36 +797,61 @@ fn check_commands(st: &Shared, t: &TheoremDetail, toolchain: &str, pair: bool) -
             .map(String::from)
             .unwrap_or_else(|| "<proof file>".into());
         s.push_str(&format!(
-            "# Fetch the repository at the commit QED read\ngit clone --filter=blob:none {repo} && cd {dir}\ngit checkout {commit}\n# Check the proof file against its statement with the same toolchain ({toolchain})\nlake exe cache get\nlake env lean {proof}\n"
+            "# Fetch the repository at the commit QED read\ngit clone --filter=blob:none {} && cd {}\ngit checkout {}\n# Check the proof file against its statement with the same toolchain ({toolchain})\nlake exe cache get\nlake env lean {}\n",
+            quote(repo),
+            quote(dir),
+            quote(commit),
+            quote(&proof)
         ));
     } else {
         s.push_str(&format!(
-            "# Fetch the project at the commit QED verified\ngit clone {repo} && cd {dir}\ngit checkout {commit}\n# Build the module with the project's own toolchain ({toolchain})\n{cache}lake build {module}\n",
+            "# Fetch the project at the commit QED verified\ngit clone {} && cd {}\ngit checkout {}\n# Build the module with the project's own toolchain ({toolchain})\n{cache}lake build {}\n",
+            quote(&repo),
+            quote(&dir),
+            quote(&commit),
+            quote(&module),
             cache = if t.project_slug == "mathlib" { "lake exe cache get\n" } else { "" }
         ));
     }
     // A pair read from a repository is checked by compiling its proof file above; the others get a
-    // separate file that prints the statement and its axioms.
+    // separate file that prints the statement and its axioms. The file is written through a quoted
+    // here-document, so nothing in a name reaches the shell.
     if !pair || t.candidate_has_files == Some(true) {
         let import = if pair {
-            "Solution".to_string()
+            Some("Solution".to_string())
         } else {
-            module.clone()
+            crate::shell::lean_name(&module)
         };
-        s.push_str(&format!(
-            "# Print the statement and the axioms it rests on\nprintf 'import {import}\\n#check @{name}\\n#print axioms {name}\\n' > Check.lean\nlake env lean Check.lean\n",
-            name = t.name
-        ));
+        match (import, crate::shell::lean_name(&t.name)) {
+            (Some(import), Some(name)) => {
+                s.push_str("# Print the statement and the axioms it rests on\n");
+                s.push_str(&write_file(
+                    "Check.lean",
+                    &[
+                        format!("import {import}"),
+                        format!("#check @{name}"),
+                        format!("#print axioms {name}"),
+                    ],
+                ));
+                s.push_str("lake env lean Check.lean\n");
+            }
+            _ => s.push_str(
+                "# This name holds a line break or a » sign, which Lean source cannot spell, so there is no Check.lean for it\n",
+            ),
+        }
     }
     if !pair {
-        s.push_str(&format!("# Replay the module's declarations through Lean's kernel\nlake env leanchecker {module}\n"));
+        s.push_str(&format!(
+            "# Replay the module's declarations through Lean's kernel\nlake env leanchecker {}\n",
+            quote(&module)
+        ));
     }
     s.push_str(&format!(
         "# Check QED's record: this prints the attestation's SHA-256\ncurl -s {origin}/api/v1/verifications/{v} | jq -cjS '.attestation | del(.attestation_sha256)' | sha256sum\n",
         origin = st.cfg.origin
     ));
     if let Some(h) = &t.attestation_sha256 {
-        s.push_str(&format!("# It should equal {h}\n"));
+        s.push_str(&format!("# It should equal {}\n", comment(h)));
     }
     s
 }

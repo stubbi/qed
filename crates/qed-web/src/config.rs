@@ -57,13 +57,20 @@ pub const DEV_LOG_KEY_ID: &str = "dev-fixture-1";
 pub const DEV_LOG_KEY_SEED: [u8; 32] = *b"qed dev fixture key, not secret!";
 
 impl Config {
+    /// The public origin, from `QED_BASE_URL`, without a trailing slash.
+    pub fn origin_from_env() -> String {
+        std::env::var("QED_BASE_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "http://127.0.0.1:8791".into())
+            .trim_end_matches('/')
+            .to_string()
+    }
+
     /// Read the configuration from the environment.
     pub fn from_env() -> anyhow::Result<Config> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        let origin = var("QED_BASE_URL")
-            .unwrap_or_else(|| "http://127.0.0.1:8791".into())
-            .trim_end_matches('/')
-            .to_string();
+        let origin = Config::origin_from_env();
         // The canonical origin is production whatever QED_ENV says: it refuses fixtures and the
         // development log key.
         let production =

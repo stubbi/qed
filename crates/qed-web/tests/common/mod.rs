@@ -119,14 +119,13 @@ pub const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
 
 /// The site on a freshly seeded database, with a repository host that answers [`TOOLCHAIN`].
 pub async fn app(pool: &PgPool) -> App {
+    app_with(pool, |_| {}).await
+}
+
+/// The seeded app, with its state changed by `f` before the router is built.
+pub async fn app_with(pool: &PgPool, f: impl FnOnce(&mut AppState)) -> App {
     seed(pool).await;
-    app_with(
-        pool,
-        Arc::new(FakeRepoFiles(qed_web::toolchain::Toolchain::Named(
-            TOOLCHAIN.into(),
-        ))),
-    )
-    .await
+    app_seeded(pool, f).await
 }
 
 /// Seed the development fixtures, once per database.
@@ -146,8 +145,9 @@ pub async fn seed(pool: &PgPool) {
         .expect("vacuum");
 }
 
-/// The site on a seeded database, with `files` as the repository host.
-pub async fn app_with(pool: &PgPool, files: Arc<dyn qed_web::toolchain::RepoFiles>) -> App {
+/// The app on a database [`seed`] already seeded, with a repository host that answers
+/// [`TOOLCHAIN`], and its state changed by `f`.
+pub async fn app_seeded(pool: &PgPool, f: impl FnOnce(&mut AppState)) -> App {
     let names: Vec<(String, String)> =
         sqlx::query_as("select name, '' from theorems where status in ('verified','conditional')")
             .fetch_all(pool)
@@ -158,7 +158,10 @@ pub async fn app_with(pool: &PgPool, files: Arc<dyn qed_web::toolchain::RepoFile
         Config::for_tests("unused"),
         Arc::new(fake_pisa::FakePisa::new(names)),
     );
-    st.repo_files = files;
+    st.repo_files = Arc::new(FakeRepoFiles(qed_web::toolchain::Toolchain::Named(
+        TOOLCHAIN.into(),
+    )));
+    f(&mut st);
     let st = Arc::new(st);
     st.set_fixtures(true);
     App {

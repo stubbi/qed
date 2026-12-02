@@ -376,6 +376,47 @@ rejected with `Const not found in challenge 'semiOutParam'`. `07f97fa` fixes it 
 the integration"); the attack corpus passes the good pair on v4.36.0, and this end-to-end run
 through the worker has not been repeated.
 
+## Round 1 fixes (experience)
+
+Branch `fix-experience`, from `60bb558`, with origin/integration merged at `d6760b8`. It fixes the
+web, API, MCP, OpenAPI, docs and people-experience findings of review round 1; the engine's
+branch fixes the rest. Each fix is its own commit.
+
+| Finding | Commit | What changed |
+| --- | --- | --- |
+| UX-3 (and UX-15) | `c0e398f` | The live run's stream ends with `done` only once the run is recorded or abandoned, with the verification's address; new steps appear; the recorded page replaces the live one in place |
+| SEO-6 | `b2f8764` | Every record value in a copied command is shell-quoted (`crate::shell`); Check.lean is written by a quoted here-document with the name spelled as Lean reads it |
+| AGT-6, COR-09, AGT-7, AGT-8, AGT-11 | `9b23df1` | Answers are types (`responses.rs`); the OpenAPI schemas and MCP's input and output schemas are generated from them; MCP refuses arguments that do not fit; new MCP reads; pairs refused with `not_supported` |
+| SEO-4 (copy) | `7974084` | No text claims six kernels for every run; About and Submit say which kernels count per Lean version |
+| SEO-5 | `62a91d6` | No page or markdown copy offers a pair sent as text |
+| AGT-10, SEO-16 | `2fef8b3` | /api, /api.md, /mcp and /mcp.md list routes and tools from the code; docs/api.md and docs/mcp.md corrected; `server-json` needs no secret |
+| UX-7 | `7c55540` | The submission page lists what a run checked and did not list, with the reason |
+| UX-8, SEO-12 | `61ed833` | A run's page offers spec.json and environment.json; /witness gives the registration form; `unknown_witness` names it |
+| UX-5 | `87941d2` | Breadcrumbs and headings wrap long names: 1,635 px of sideways scroll at 390 px before, 0 after |
+| AGT-12 | `32aeafe` | The skill matches the tools and fields served |
+| AGT-14 (Low) | `2d39861` | REST finds a project slug in any letter case |
+| AGT-8 | `487f2a4` | docs/web-status.md lists the new reads; issue #32 tracks a build read and MCP status |
+
+### Checks
+
+Postgres 16 on 127.0.0.1:55571; qed-web from this branch on 127.0.0.1:8577 seeded with `qed-seed
+--reset` (402 theorems, 16 verifications, 16 log entries, all fixtures). Builds with
+`CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0`.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` | clean |
+| `cargo clippy --all-targets --locked -- -D warnings` | clean (the whole workspace) |
+| `cargo test --locked --no-fail-fast -p qed-web` against Postgres 16 | 39 pass: 28 unit, and check_commands 1, live_run 1, openapi 2, project_names 1, review 1, site 1, submission_page 1, trust 1, visibility 1, witness 1 |
+| `tests/live_run.rs` | a run paused between steps and between sealing and recording stays `steps`; `done` with the verification's address only after recording |
+| `tests/check_commands.rs` | the copied commands run in `sh` with stand-ins for git, lake and curl, for names with `'`, `$()`, backticks, a line break and «», a hostile repository and module: each tool gets the record's value, Check.lean holds exactly three lines, nothing else runs |
+| `tests/openapi.rs` | 41 REST calls (errors included) fit their generated schemas strictly; all 17 MCP tools fit their output schemas; 10 bad MCP arguments are refused with the field, the rule and the value; every route and tool is in docs/api.md, docs/mcp.md, /api, /api.md, /mcp, /mcp.md and the skill; the 13 curl examples of docs/api.md run with jq and print the documented fields. With the old docs it fails with `Cannot iterate over number (6)` |
+| `python3 -I crates/qed-web/tests/e2e/check_site.py http://127.0.0.1:8577 <out> axe.min.js --quick` (Chrome, axe-core 4.10.3) | 0 problems in 30 page types × 390 and 1280 px × light and dark: no sideways scroll (also with a 190-character name in the breadcrumb and headings at 390 px), targets at least 24 px, focus visible, one h1, axe WCAG 2.2 A and AA 0 violations |
+| a live run in Chrome at 390 px, moved by SQL | between steps and after sealing it keeps following; a new step appears; on recording the verification's page replaces it, the address changes, focus stays on the step's summary, the live region says "The run has finished: …"; axe 0 before and after |
+| `QED_BASE_URL=https://qed.so qed-web server-json` without `QED_SECRET` | prints the record |
+| MCP over HTTP (`tools/list`, a bad `limit`, `get_log_entries`, `submit_pair`) | 17 tools; `bad_request` naming `limit`; two entries with `prev` and `entry_sha256`; `not_supported` |
+| grep of every added line and commit message for the words AGENTS.md "Writing" bans | none |
+
 ## What remains
 
 - **The Kubernetes executor** is built and tested against a fake cluster and cloud's admission

@@ -10,6 +10,6 @@
   {%- if let Some(r) = run_href %}
   <p>The record of {% if let Some(d) = run_date %}the run of {{ d }}{% else %}that run{% endif %} is at <a href="{{ r }}">{{ r }}</a>. It shows every step and its log.</p>
   {%- endif %}
-  <p class="dim">QED lists a theorem only after a run passed: a sandboxed build, an export, a replay through six kernels and an axiom check. Search engines are asked not to index this page.</p>
+  <p class="dim">QED lists a theorem only after a run passed: a sandboxed build, an export, a replay through the kernels that count for its Lean version and an axiom check. Search engines are asked not to index this page.</p>
 </div>
 {% endblock %}

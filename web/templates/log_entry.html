@@ -15,7 +15,7 @@
     <dt>Hashed text</dt><dd><code>{{ preimage }}</code></dd>
     <dt>Recomputed</dt><dd>{% if matches %}<span class="tag ok">SHA-256 of the hashed text equals the entry</span>{% else %}<span class="tag bad">SHA-256 of the hashed text differs from the entry</span>{% endif %}</dd>
   </dl>
-  <pre class="cmd" tabindex="0">printf '%s' '{{ preimage }}' | sha256sum</pre>
+  <pre class="cmd" tabindex="0">{{ preimage_cmd }}</pre>
 </section>
 <section class="section stack" aria-labelledby="h-cover">
   <header><h2 id="h-cover">Signed head that covers it</h2></header>

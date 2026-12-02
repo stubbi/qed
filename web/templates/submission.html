@@ -30,5 +30,12 @@
   <ul class="links">{% for t in listed %}<li><a href="{{ t.0 }}">{{ t.1 }}</a><span class="ts">{{ t.2 }}</span></li>{% endfor %}</ul>
 </section>
 {%- endif %}
+{%- if !not_listed.is_empty() %}
+<section class="section" aria-labelledby="h-not-listed">
+  <header><h2 id="h-not-listed">Checked, not listed</h2></header>
+  <p class="small dim">The run checked these theorems, and QED does not list them. Each one says why. Their pages are kept out of search engines.</p>
+  <ul class="links">{% for t in not_listed %}<li><a href="{{ t.0 }}">{{ t.1 }}</a><span class="ts">{{ t.2 }}: {{ t.3 }}</span></li>{% endfor %}</ul>
+</section>
+{%- endif %}
 </div>
 {% endblock %}

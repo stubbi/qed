@@ -3,7 +3,7 @@
 <div class="stack-l">
 <header class="stack">
   <h1>Submit to QED</h1>
-  <p class="prose">Send a Lean project as a repository at a commit, or send a challenge and a solution. QED queues it, builds it in a sandbox, replays it through six kernels and checks its axioms. You get a status page at once. Only what passes is listed.</p>
+  <p class="prose">Send a Lean project as a public repository at a commit. QED queues it, builds it in a sandbox, replays it through the kernels that count for its Lean version and checks its axioms. You get a status page at once. Only what passes is listed.</p>
 </header>
 
 {%- if !errors.is_empty() %}
@@ -43,7 +43,7 @@
     <h2>What QED checks</h2>
     <ul>
       <li>The project builds in a sandbox, with its own toolchain and the dependencies its Lake manifest names. The build has no network.</li>
-      <li>The compiled environment is exported, and every declaration in it is replayed through six kernels: Lean default, Lean paranoid, nanoda, lean4lean, con-leche and con-ron.</li>
+      <li>Every declaration is replayed through independent kernels. On Lean 4.36 and later, six kernels count: Lean default, Lean paranoid, nanoda, lean4lean, con-leche and con-ron. On Lean 4.33.1, Lean 4.33.1's own kernel and lean4lean count, and the Lean 4.36 kernels run as advisory kernels.</li>
       <li>Each theorem's axioms. A theorem that needs an axiom beyond <code>propext</code>, <code>Classical.choice</code> and <code>Quot.sound</code> is listed as conditional.</li>
       <li>For a pair, that the solution proves each statement of the challenge as it was written, and that the definitions those statements use are unchanged.</li>
     </ul>

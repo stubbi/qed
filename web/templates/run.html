@@ -7,12 +7,12 @@
   <div class="row">
     <span class="result {{ result_class }}" id="run-result">{% if result_class == "pass" %}<span class="sq" aria-hidden="true"></span>{% endif %}{{ result }}</span>
     {{ strip|safe }}
-    <span class="small dim">{{ steps_passed }} of {{ steps.len() }} steps passed</span>
+    <span class="small dim" id="run-steps">{{ steps_passed }} of {{ steps.len() }} steps passed</span>
     {%- if fixture %}<span class="tag fix">Development fixture</span>{% endif %}
   </div>
   {%- if let Some(r) = reason %}<p class="note bad">{{ r }}</p>{% endif %}
   {%- if live %}
-  <p class="small" id="run-live" role="status">This run is in progress. The marks below follow it. <a href="/v/{{ id }}">Reload the page</a> for the logs of finished steps.</p>
+  <p class="small" id="run-live" role="status">This run is in progress. <a href="/v/{{ id }}">Reload the page</a> to see how far it has got.</p>
   {%- endif %}
   <div class="facts">
     <div><span>Started</span><b><time datetime="{{ started_iso }}">{{ started }}</time></b></div>
@@ -29,7 +29,11 @@
 <section class="section" aria-labelledby="h-steps">
   <header><h2 id="h-steps">Steps</h2><span class="aside">Open a step to read its full log.</span></header>
   {%- if steps.is_empty() %}
+  {%- if live %}
+  <p class="empty" id="steps-empty"><span class="sq" aria-hidden="true"></span>No step has started yet.</p>
+  {%- else %}
   <p class="empty"><span class="sq" aria-hidden="true"></span>This record has no step data. Runs written before steps were recorded show only the kernels' verdicts.</p>
+  {%- endif %}
   {%- endif %}
   <ol class="steps">
   {%- for s in steps %}
@@ -125,6 +129,10 @@
 <section class="section stack" aria-labelledby="h-wit">
   <header><h2 id="h-wit">Independent runs</h2><a class="aside" href="/witness">Run a witness</a></header>
   <p>A witness repeats this run with <code>qed-verify</code> on a machine QED does not control and posts a signed result. QED compares it step by step and hash by hash with its own run.</p>
+  {%- if !files.is_empty() %}
+  <p>To repeat this run, start from these files. <a href="/witness">Run a witness</a> says what to do with them.</p>
+  <ul class="links">{% for f in files %}<li><a href="{{ f.1 }}" download>{{ f.0 }}</a><span class="ts">{{ f.2 }}</span></li>{% endfor %}</ul>
+  {%- endif %}
   {%- if witnesses.is_empty() %}
   <p class="empty"><span class="sq" aria-hidden="true"></span>No witness has posted a run for this verification yet.</p>
   {%- endif %}

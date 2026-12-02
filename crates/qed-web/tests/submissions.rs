@@ -50,7 +50,7 @@ async fn a_repository_is_checked_against_its_lean_toolchain() {
             "unreachable",
         ),
     ] {
-        let a = app_with(&pool, Arc::new(FakeRepoFiles(answer))).await;
+        let a = app_seeded(&pool, |st| st.repo_files = Arc::new(FakeRepoFiles(answer))).await;
         let (s, v) = submit(&a, "https://github.com/example-owner/old-lean").await;
         assert_eq!(s, status, "{v}");
         assert_eq!(v["error"]["fields"][0]["code"], code, "{v}");
@@ -69,11 +69,7 @@ async fn a_repository_is_checked_against_its_lean_toolchain() {
     assert_eq!(n, 0, "nothing refused is queued");
 
     // A supported toolchain is queued with it, for the worker to choose its environment.
-    let a = app_with(
-        &pool,
-        Arc::new(FakeRepoFiles(Toolchain::Named(TOOLCHAIN.into()))),
-    )
-    .await;
+    let a = app_seeded(&pool, |_| {}).await;
     let (s, v) = submit(&a, "https://github.com/example-owner/lean-demo").await;
     assert!(s.is_success(), "{s} {v}");
     let (cand, toolchain): (uuid::Uuid, Option<String>) = sqlx::query_as(

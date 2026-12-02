@@ -28,27 +28,39 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 
 | Tool | Title | `readOnlyHint` | What it does |
 | --- | --- | --- | --- |
-| `find_statement` | Has this been proved already? | true | A Lean statement or a type hash: exact matches by hash, then the same statement once the name, bound variable names and notation are set aside, then close statements with a score from 0 to 1. `parsed: false` says the text does not read as Lean |
-| `search_theorems` | Search verified theorems | true | A name (whole, its start or its last part), words, or PISA's search by meaning in `similar_in_meaning`; without `query`, newest first. `project`, `field`, `status`, `first_verified_after`, `verified_after`, `sort`, `limit`, `cursor`. At most 2,000 matches by words are ranked (`total_is_lower_bound`) |
-| `get_theorem` | Get a theorem | true | The search item and the statement, type hash, author's docstring, kernel verdicts, axioms, environment, runs, the constants it uses and the listed theorems that use it |
+| `search_theorems` | Search verified theorems | true | A name (whole, its start or its last part), words, or PISA's search by meaning in `similar_in_meaning`; without `query`, newest first. `project`, `field`, `status`, `first_verified_after`, `verified_after`, `sort`, `limit` (1 to 50), `cursor`. At most 2,000 matches by words are ranked (`total_is_lower_bound`) |
+| `find_statement` | Has this been proved already? | true | A Lean statement, a statement hash or a type hash: exact matches by hash, then the same statement once the name, bound variable names and notation are set aside, then close statements with a score from 0 to 1. `parsed: false` says the text does not read as Lean |
+| `get_theorem` | Get a theorem | true | The search item and the statement, hashes, author's docstring, each kernel's verdict and whether it counted, axioms, environment, runs, the constants it uses and the listed theorems that use it |
 | `list_project_theorems` | List a project's theorems | true | A project's theorems by first verification or last run, with the date filters |
-| `get_verification` | Get a verification run | true | Steps with status, exit code and duration; kernels; attestation; log entry; signed head; witnesses |
+| `list_projects` | List projects | true | Every project with verified theorems: slug, repository, licence, latest commit and toolchain, counts |
+| `get_project` | Get a project | true | One project, by slug in any letter case |
+| `list_fields` | List fields | true | Field and area ids with counts, for `search_theorems`'s `field` |
+| `get_verification` | Get a verification run | true | Steps with status, exit code and duration; kernels; attestation; log entry; signed head; witnesses; the run's files |
 | `get_step_log` | Get a step's log | true | One step's output, `max_lines` lines from `start_line`, and whether more follow |
+| `get_run_file` | Get a run's file | true | `spec.json` and `environment.json`, which a witness needs to repeat the run, or a submitted pair's sources |
 | `get_log_head` | Get the log head | true | Position, hash, signature, whether it checks out, Rekor entry |
-| `list_sources` | List sources | true | Sources with verified theorems and candidates by state |
+| `get_log_entries` | Get log entries | true | Log entries after a position, oldest first, with how to check each entry's hash and its link to the one before |
+| `list_sources` | List sources | true | Sources with verified theorems, projects and candidates by state |
 | `submit_repository` | Submit a repository | false | Queue a public repository at a full commit hash |
-| `submit_pair` | Submit a challenge and a solution | false | Refused with `not_supported` until the worker can derive a pair's target from two files |
-| `get_submission` | Get a submission | true | State, queue position, runs, listed and unlisted theorems, and `poll_after_seconds` while it runs |
+| `submit_pair` | Submit a challenge and a solution (refused) | false | Refused with code `not_supported` until the worker can derive a pair's target from two files; `next` says to use `submit_repository` |
+| `get_submission` | Get a submission | true | State, queue position, runs, listed theorems, theorems a run checked and did not list with the reason, and `poll_after_seconds` while it runs |
 | `check_lean` | Check a Lean file | true | PISA's check of one file. QED does not list or log the answer |
 
-Every tool returns `structuredContent` that matches its `outputSchema`, and refuses arguments it
-does not take. Every item in a list has the same fields over MCP and REST: `project`, `name`,
+Every tool checks its arguments against its `inputSchema` before it runs: an argument of the wrong
+type, outside its range, not in its list of values, missing, or unknown is refused with code
+`bad_request`. The message names the argument, what it must be and what it was; `next` lists
+every argument the tool takes. Nothing is cut to fit: a `limit` above the maximum is refused, the
+same as over REST.
+
+Every tool returns `structuredContent` that matches its `outputSchema`. Both schemas are generated
+from the Rust types the tool reads and writes (`crates/qed-web/src/mcp.rs`, `responses.rs`), and
+`crates/qed-web/tests/openapi.rs` checks every tool's answer against its schema. Every item in a list has the same fields over MCP and REST: `project`, `name`,
 `slug`, `statement`, `status`, `first_verified_at`, `last_verified_at`, `nonstandard_axioms`, and
 `verification` with its id. A failed call sets `isError` and returns `error` with `code`,
 `message`, `next` (the tool to call next) and, where QED can tell, `did_you_mean`.
 
 Every tool has `destructiveHint: false`. The submit tools are idempotent: the same repository and
-commit, or the same pair, joins the existing candidate.
+commit joins the existing candidate.
 
 The examples send two headers, the content type and the `Accept` that streamable HTTP asks for:
 
@@ -59,11 +71,19 @@ $ curl -s -X POST http://127.0.0.1:8791/mcp $HEADERS -d '{"jsonrpc":"2.0","id":2
 search_theorems	true	Search verified theorems
 find_statement	true	Has this been proved already?
 get_theorem	true	Get a theorem
+list_project_theorems	true	List a project's theorems
+list_projects	true	List projects
+get_project	true	Get a project
+list_fields	true	List fields
 get_verification	true	Get a verification run
+get_step_log	true	Get a step's log
+get_run_file	true	Get a run's file
 get_log_head	true	Get the log head
+get_log_entries	true	Get log entries
 list_sources	true	List sources
 submit_repository	false	Submit a repository
-submit_pair	false	Submit a challenge and a solution
+submit_pair	false	Submit a challenge and a solution (refused)
+get_submission	true	Get a submission
 check_lean	true	Check a Lean file
 ```
 
@@ -73,7 +93,7 @@ A tool answers with `structuredContent` (the same JSON as the REST API) and the 
 $ curl -s -X POST http://127.0.0.1:8791/mcp $HEADERS -d '{"jsonrpc":"2.0","id":3,"method":"tools/call",
     "params":{"name":"find_statement","arguments":{"statement":"theorem t : 2 ^ 10 = 1024"}}}' \
     | jq -c '.result.structuredContent | {answer, exact: [.exact[] | {name, project, match}]}'
-{"answer":"Probably. QED has verified a theorem whose statement reads the same. Compare the type hash to be sure, since the same text can elaborate differently under other imports.","exact":[{"name":"QedExamples.two_pow_ten","project":"qed-dev-examples","match":"statement_text"}]}
+{"answer":"Probably. QED has verified a theorem whose statement is the same once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside. QED compared the statements as text, so compare the type hash to be sure.","exact":[{"name":"QedExamples.two_pow_ten","project":"qed-dev-examples","match":"same_statement"}]}
 ```
 
 ## Errors
@@ -120,8 +140,10 @@ a refused HTTP request is a 429 with `Retry-After`.
 
 ## The MCP Registry
 
-`qed-web server-json` prints the record for the official MCP Registry, named `so.qed/qed`, from the
-configured origin; `/server.json` serves the same. CI publishes it with `mcp-publisher publish`.
+`qed-web server-json` prints the record for the official MCP Registry, named `so.qed/qed`, from
+`QED_BASE_URL`; `/server.json` serves the same. The command reads no other setting, so it runs
+without the database or `QED_SECRET`. No workflow publishes the record yet: publishing is a step
+for the owner, with the registry's `mcp-publisher` tool, once the domain proof is in place.
 `QED_MCP_REGISTRY_AUTH` serves the HTTP proof at `/.well-known/mcp-registry-auth` if the owner
 chooses that over the DNS record.
 
@@ -129,7 +151,7 @@ chooses that over the DNS record.
 $ QED_BASE_URL=https://qed.so qed-web server-json
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "description": "Lean 4 theorems that QED built and re-checked in six kernels, with exact statements and axioms.",
+  "description": "Lean 4 theorems that QED built and re-checked in independent kernels, with exact statements and axioms.",
   "name": "so.qed/qed",
   "remotes": [
     {

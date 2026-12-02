@@ -54,7 +54,7 @@ fn page(st: &Shared, form: SubmitForm, errors: Vec<Invalid>) -> SubmitPage {
         st,
         "/submit",
         "Submit to QED",
-        "Send QED a Lean repository at a commit, or a challenge and a solution. QED builds it in a sandbox, replays it through six kernels and checks its axioms. Only what passes is listed.",
+        "Send QED a public Lean repository at a commit. QED builds it in a sandbox, replays it through the kernels that count for its Lean version and checks its axioms. Only what passes is listed.",
     );
     SubmitPage {
         meta,
@@ -148,6 +148,8 @@ pub struct StatusPage {
     pub position: Option<i64>,
     pub runs: Vec<RunRow>,
     pub listed: Vec<(String, String, String)>,
+    /// Theorems a run checked and QED did not list: page, name, status and why.
+    pub not_listed: Vec<(String, String, String, &'static str)>,
     pub fixture: bool,
     /// The submission reached a final state.
     pub finished: bool,
@@ -176,7 +178,7 @@ pub async fn status(State(st): State<Shared>, Path(id): Path<String>) -> Respons
         let (state_word, class, explain) = match state.as_str() {
             "new" | "queued" => ("Waiting", "run", "The submission is in the queue. A worker picks it up, fetches the source and runs every step. This page shows the run once it starts."),
             "running" => ("Running", "run", "A worker is running the verification now."),
-            "verified" => ("Verified", "pass", "The run passed. The theorems it checked are listed below and on their own pages."),
+            "verified" => ("Verified", "pass", "The run passed. The theorems it got listed are below and on their own pages, and so are any it checked and did not list, with the reason."),
             "failed" => ("Did not pass", "fail", "The run finished and a step failed. Nothing from it is listed. The run's page shows the step and its log."),
             "fault" => ("No verdict", "fault", "The run stopped before it reached a verdict, for example at a time or memory limit. This says nothing about the proof."),
             "skipped" => ("Skipped", "fault", "QED did not run this submission. The reason is below."),
@@ -218,6 +220,13 @@ pub async fn status(State(st): State<Shared>, Path(id): Path<String>) -> Respons
                     let (w, c) = result_word(&r.result);
                     (format!("/v/{}", r.id), w, c, util::when(&r.finished_at), strip_html(&marks(&r.kernels), false), r.reason.clone())
                 }))
+                .collect(),
+            not_listed: listed
+                .iter()
+                .filter_map(|(slug, name, status)| {
+                    crate::api::not_listed_reason(status)
+                        .map(|why| (util::slug_path(slug), name.clone(), status.clone(), why))
+                })
                 .collect(),
             listed: listed
                 .into_iter()

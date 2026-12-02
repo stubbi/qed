@@ -53,6 +53,8 @@ pub struct ApiPage {
     pub chrome: Chrome,
     pub origin: String,
     pub example: String,
+    /// Every operation of the OpenAPI document: method, path and summary.
+    pub endpoints: Vec<(String, String, String)>,
 }
 
 pub async fn api(State(st): State<Shared>) -> Response {
@@ -79,6 +81,7 @@ pub async fn api(State(st): State<Shared>) -> Response {
             chrome: Chrome::new(&st, "api", vec![]),
             origin: st.cfg.origin.clone(),
             example,
+            endpoints: crate::openapi::summaries(&st.cfg.origin),
         },
         None,
     )
@@ -90,6 +93,21 @@ pub struct McpPage {
     pub meta: Meta,
     pub chrome: Chrome,
     pub origin: String,
+    /// Every tool: its name and what it does.
+    pub tools: Vec<(String, String)>,
+}
+
+/// Every MCP tool with its description, in the order `tools/list` gives them.
+pub fn mcp_tools() -> Vec<(String, String)> {
+    crate::mcp::tools()
+        .into_iter()
+        .map(|t| {
+            (
+                t.name.to_string(),
+                t.description.map(|d| d.to_string()).unwrap_or_default(),
+            )
+        })
+        .collect()
 }
 
 pub async fn mcp_page(st: &Shared) -> Response {
@@ -97,7 +115,7 @@ pub async fn mcp_page(st: &Shared) -> Response {
         &st.clone(),
         "/mcp",
         "MCP server",
-        "Connect an agent to QED's MCP server at /mcp over streamable HTTP. Tools search verified theorems, read verification records and the log head, submit work and check Lean through PISA.",
+        "Connect an agent to QED's MCP server at /mcp over streamable HTTP. Tools search verified theorems, answer whether a statement was proved, read projects, runs and the log, submit repositories and check Lean through PISA.",
     );
     let meta = meta.ld(serde_json::json!({"@context": "https://schema.org", "@type": "TechArticle", "name": "QED MCP server", "url": st.cfg.url("/mcp")}));
     html(
@@ -105,8 +123,17 @@ pub async fn mcp_page(st: &Shared) -> Response {
             meta,
             chrome: Chrome::new(st, "api", vec![]),
             origin: st.cfg.origin.clone(),
+            tools: mcp_tools(),
         },
         None,
+    )
+}
+
+/// Where a witness asks QED's operators to register a key: the issue form of QED's repository.
+pub fn witness_registration(cfg: &crate::config::Config) -> String {
+    format!(
+        "{}/issues/new?template=witness-key.yml",
+        cfg.repo_url.trim_end_matches('/')
     )
 }
 
@@ -116,6 +143,8 @@ pub struct WitnessPage {
     pub meta: Meta,
     pub chrome: Chrome,
     pub origin: String,
+    /// Where to ask for a key to be registered.
+    pub register: String,
 }
 
 pub async fn witness(State(st): State<Shared>) -> Response {
@@ -137,6 +166,7 @@ pub async fn witness(State(st): State<Shared>) -> Response {
                 ],
             ),
             origin: st.cfg.origin.clone(),
+            register: witness_registration(&st.cfg),
         },
         None,
     )
@@ -232,7 +262,7 @@ pub async fn data(State(st): State<Shared>) -> Response {
             .ok()
             .flatten();
     let description = format!(
-        "Every Lean theorem QED has verified, {} today, with its exact Lean statement, module, the axioms it uses, the date of its latest verification and the SHA-256 of that run's sealed attestation; and the hash-chained attestation log with {} entries. Each theorem was built in a sandbox, exported, replayed through six kernels and checked for axioms by QED. QED checks the Lean statement and nothing about its informal meaning. Each theorem keeps the licence of the project it comes from.",
+        "Every Lean theorem QED has verified, {} today, with its exact Lean statement, module, the axioms it uses, the date of its latest verification and the SHA-256 of that run's sealed attestation; and the hash-chained attestation log with {} entries. Each theorem was built in a sandbox, exported, replayed through the kernels that count for its Lean version and checked for axioms by QED. QED checks the Lean statement and nothing about its informal meaning. Each theorem keeps the licence of the project it comes from.",
         util::n(listed),
         util::n(c.log_entries)
     );
@@ -281,16 +311,34 @@ pub async fn page_markdown(
     let o = &st.cfg.origin;
     let body = match page.as_str() {
         "about.md" => format!(
-            "# About QED\n\nQED lists Lean theorems that QED verified itself. A source's own report that a proof compiles is never enough.\n\n## What a verification checks\n\n1. Sandboxed build of the project at one commit, with no network during the build.\n2. Export of the compiled environment with lean4export.\n3. Replay of every declaration through six kernels: Lean default, Lean paranoid, nanoda, lean4lean, con-leche, con-ron.\n4. Axioms of each theorem. Anything beyond propext, Classical.choice and Quot.sound makes it conditional.\n5. For a challenge and a solution, comparator checks the statements and definitions are unchanged.\n\n## What it does not check\n\nWhether a Lean statement means what its authors say in words. Docstrings are shown as the author's.\n\nMore: {o}/about\n"
+            "# About QED\n\nQED lists Lean theorems that QED verified itself. A source's own report that a proof compiles is never enough.\n\n## What a verification checks\n\n1. Sandboxed build of the project at one commit, with no network during the build.\n2. Export of the compiled environment with lean4export.\n3. Replay of every declaration through independent kernels. On Lean 4.36 and later, six kernels count: Lean default, Lean paranoid, nanoda, lean4lean, con-leche, con-ron. On Lean 4.33.1, Lean 4.33.1's own kernel and lean4lean count, and the Lean 4.36 kernels run as advisory kernels. Each theorem record's kernel_verdicts says which kernels counted.\n4. Axioms of each theorem. Anything beyond propext, Classical.choice and Quot.sound makes it conditional.\n5. For a challenge and a solution, comparator checks the statements and definitions are unchanged.\n\n## What it does not check\n\nWhether a Lean statement means what its authors say in words. Docstrings are shown as the author's.\n\nMore: {o}/about\n"
         ),
-        "api.md" => format!(
-            "# QED REST API\n\nBase: {o}/api/v1. OpenAPI 3.1: {o}/api/openapi.json. Reads need no key.\n\n- GET /api/v1/theorems?q=&project=&field=&status=&limit=&cursor=\n- GET /api/v1/theorems/{{project}}/{{name}}\n- GET /api/v1/verifications/{{id}}\n- GET /api/v1/verifications/{{id}}/steps/{{n}}/log\n- GET /api/v1/log/head\n- GET /api/v1/log/entries?after=&limit=\n- GET /api/v1/projects, /api/v1/sources, /api/v1/fields\n- POST /api/v1/submissions {{\"kind\": \"repository\", \"repository\", \"commit\"}} or {{\"kind\": \"pair\", \"challenge\", \"solution\"}}\n- GET /api/v1/submissions/{{id}}\n- POST /api/v1/check {{\"code\"}}: a PISA check that QED does not list\n- GET /api/v1/status\n\nErrors: {{\"error\": {{\"code\", \"message\", \"next\"}}}}. Limits per address: 600 reads a minute, 20 submissions an hour, 10 checks a minute, with RateLimit-* headers.\n"
-        ),
-        "mcp.md" => format!(
-            "# QED MCP server\n\nEndpoint: {o}/mcp (streamable HTTP, no sign-in).\n\nClaude Code: `claude mcp add --transport http qed {o}/mcp`\n\nTools: search_theorems, get_theorem, get_verification, get_log_head, list_sources (read-only); submit_repository, submit_pair (queue work); check_lean (a PISA check that QED does not list).\n\nResources: {o}/t/{{project}}/{{name}} as markdown.\n"
-        ),
+        "api.md" => {
+            let mut md = format!(
+                "# QED REST API\n\nBase: {o}/api/v1. OpenAPI 3.1: {o}/api/openapi.json, with the schema of every answer. Reads need no key.\n\n## Endpoints\n\n"
+            );
+            for (method, path, summary) in crate::openapi::summaries(o) {
+                md.push_str(&format!("- {method} {path}: {summary}\n"));
+            }
+            md.push_str(&format!(
+                "\nThe theorem list takes q, project, field, status, sort, first_verified_after, verified_after, limit (1 to 100) and cursor. Before proving a statement, ask GET {o}/api/v1/statements/find?statement=... whether QED has verified it.\n\nErrors: {{\"error\": {{\"code\", \"message\", \"next\"}}}}. Codes: bad_request 400, not_found 404, invalid 422 (with fields), not_supported 422, rate_limited 429, unavailable 503, internal 500. Limits per address: 600 reads a minute, 20 submissions an hour, 10 checks a minute, with RateLimit-* headers.\n"
+            ));
+            md
+        }
+        "mcp.md" => {
+            let mut md = format!(
+                "# QED MCP server\n\nEndpoint: {o}/mcp (streamable HTTP, no sign-in).\n\nClaude Code: `claude mcp add --transport http qed {o}/mcp`\n\n## Tools\n\n"
+            );
+            for (name, description) in mcp_tools() {
+                md.push_str(&format!("- {name}: {description}\n"));
+            }
+            md.push_str(&format!(
+                "\nEvery tool checks its arguments against its input schema and answers with structured content that matches its output schema. A failed call sets isError and returns error with code, message and next.\n\nResources: {o}/t/{{project}}/{{name}} as markdown.\n"
+            ));
+            md
+        }
         "submit.md" => format!(
-            "# Submit to QED\n\nA repository at a full commit hash, or a challenge and a solution. QED builds it in a sandbox, replays it through six kernels and checks its axioms; only what passes is listed.\n\n- Site: {o}/submit\n- API: POST {o}/api/v1/submissions\n- MCP: submit_repository, submit_pair\n\nQED does not check whether a statement means what anyone says it means, or whether a result is new.\n"
+            "# Submit to QED\n\nA public repository at a full commit hash. QED builds it in a sandbox, replays it through the kernels that count for its Lean version and checks its axioms. Only what passes is listed.\n\n- Site: {o}/submit\n- API: POST {o}/api/v1/submissions with {{\"kind\": \"repository\", \"repository\": URL, \"commit\": HASH}}\n- MCP: submit_repository\n- Follow it: GET {o}/api/v1/submissions/{{id}} or the MCP tool get_submission\n\nQED does not check whether a statement means what anyone says it means, or whether a result is new.\n"
         ),
         "log.md" => format!(
             "# The QED log\n\nEach verification's attestation is appended to a hash-chained log. entry_sha256 is SHA-256 of {{\"attestation_sha256\",\"prev\",\"seq\"}} as JSON with sorted keys and no whitespace. Every hour QED signs the newest entry (the head) with Ed25519 over `qed-log-head/v1\\n{{seq}}\\n{{head}}` and records it in Sigstore's Rekor.\n\n- Head: {o}/api/v1/log/head\n- Entries: {o}/api/v1/log/entries?after=0\n- Public key: {o}/log/key.pem\n- Page with commands: {o}/log\n"
@@ -305,7 +353,8 @@ pub async fn page_markdown(
             md
         }
         "witness.md" => format!(
-            "# Run a witness\n\nRepeat a QED run with qed-verify on a machine QED does not control, sign the result with your own Ed25519 key and POST it to {o}/api/v1/witness-runs. QED shows it beside its own run, step by step and hash by hash, with your name and key fingerprint. QED-operated witnesses are labelled as such.\n\nQED accepts runs signed by a registered key; any other key is refused with code unknown_witness.\n"
+            "# Run a witness\n\nRepeat a QED run with qed-verify on a machine QED does not control, sign the result with your own Ed25519 key and POST it to {o}/api/v1/witness-runs. QED shows it beside its own run, step by step and hash by hash, with your name and key fingerprint. QED-operated witnesses are labelled as such.\n\n1. `qed-verify witness keygen --out witness.key` prints your key_id and public_key.\n2. Ask QED's operators to register the key: {register}. Give the key_id, the public_key, a name and an optional URL. QED compares only runs signed by a registered key; any other key is refused with code unknown_witness.\n3. Download the run's spec.json and environment.json: GET {o}/api/v1/verifications/{{id}}/files/spec.json and .../environment.json, or the MCP tool get_run_file. Write env.json for your machine with the toolchain, packages, exporter and kernels environment.json names.\n4. `qed-verify witness run --env env.json --spec spec.json --key witness.key --out signed.json`, then POST signed.json unchanged.\n",
+            register = witness_registration(&st.cfg)
         ),
         _ => {
             return super::PageError::not_found(

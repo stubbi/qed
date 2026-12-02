@@ -315,7 +315,7 @@ pub async fn project(
             None => p.name.clone(),
         };
         let description = format!(
-            "{} verified theorems from {}{}, checked by QED with six kernels. {}",
+            "{} verified theorems from {}{}, checked by QED with independent kernels. {}",
             util::n(p.theorems),
             p.name,
             p.latest_commit.as_deref().map(|c| format!(" at commit {}", util::short(c, 8))).unwrap_or_default(),
