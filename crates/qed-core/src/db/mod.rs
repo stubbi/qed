@@ -32,9 +32,13 @@ pub async fn connect(url: &str, max: u32, statement_timeout_ms: u64) -> anyhow::
     Ok(pool)
 }
 
-/// Apply the migrations in `migrations/`.
+/// Apply the migrations in `migrations/`. A database that a later release migrated further still
+/// starts this one: migrations are additive, and a rollback runs the previous binary against the
+/// newer schema (docs/deployment.md).
 pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
-    sqlx::migrate!("../../migrations").run(pool).await?;
+    let mut m = sqlx::migrate!("../../migrations");
+    m.set_ignore_missing(true);
+    m.run(pool).await?;
     Ok(())
 }
 
@@ -132,5 +136,25 @@ pub(crate) mod testdb {
             .await
             .expect("drop the database");
         assert_eq!(failed, 0, "{failed} of 16 set-ups failed");
+    }
+
+    /// Rolling back a release runs the older binary against a schema that a newer release
+    /// migrated. The older binary must start: migrations are additive (docs/deployment.md).
+    #[tokio::test]
+    async fn a_database_migrated_by_a_later_release_still_starts() {
+        let Some(pool) = pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        sqlx::query(
+            "insert into _sqlx_migrations (version, description, success, checksum, execution_time)
+             values (99999, 'a later release', true, '\\x00', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        migrate(&pool)
+            .await
+            .expect("an unknown later migration does not stop the start");
     }
 }
