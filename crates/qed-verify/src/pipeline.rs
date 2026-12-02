@@ -522,6 +522,41 @@ fn classify_kernel(o: &Outcome, head: &[u8], _work: &Path) -> (StepVerdict, Stri
     }
 }
 
+/// `lake comparator` exits 1 for a rejection and for its own failures alike; its last `error:` line
+/// says which.
+fn classify_comparator(o: &Outcome, head: &[u8], _work: &Path) -> (StepVerdict, String) {
+    let text = String::from_utf8_lossy(head);
+    let last_error = text
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("error: "))
+        .unwrap_or("")
+        .chars()
+        .take(300)
+        .collect::<String>();
+    match o.exit_code {
+        Some(0) => (StepVerdict::Ok, String::new()),
+        Some(1) if last_error.contains("Error while interacting with") => {
+            (StepVerdict::Fault, last_error)
+        }
+        Some(1) if last_error.starts_with("error: Const not found in challenge") => (
+            StepVerdict::Fault,
+            format!(
+                "QED's export of the statement lacks a constant the comparator needs: {last_error}"
+            ),
+        ),
+        Some(1) if last_error.is_empty() => (
+            StepVerdict::Rejected,
+            "comparator rejected the solution".into(),
+        ),
+        Some(1) => (StepVerdict::Rejected, last_error),
+        other => (
+            StepVerdict::Fault,
+            format!("comparator could not run (exit {other:?}): {last_error}"),
+        ),
+    }
+}
+
 fn classify_export(o: &Outcome, head: &[u8], work: &Path) -> (StepVerdict, String) {
     match o.exit_code {
         Some(0) => (StepVerdict::Ok, String::new()),
@@ -1495,6 +1530,10 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                         config.display().to_string(),
                         "--inadvisably-no-sandbox".into(),
                     ];
+                    // The comparator writes each kernel's configuration to a temporary file
+                    // before it runs the kernel. The sandbox's /tmp belongs to root.
+                    let tmp = dir.join("tmp");
+                    mkdir(&tmp)?;
                     let mut c = ctx.base_cmd(argv, &dir);
                     c.env = vec![
                         (
@@ -1503,8 +1542,10 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                         ),
                         ("LEAN_ABORT_ON_PANIC".into(), "1".into()),
                         ("LANG".into(), "C.UTF-8".into()),
+                        ("TMPDIR".into(), tmp.display().to_string()),
                     ];
                     c.ro.extend([w.join("exports"), dir.clone()]);
+                    c.rw.push(tmp);
                     let mut outputs = BTreeMap::new();
                     outputs.insert("from".into(), json!(cmp.from));
                     outputs.insert("note".into(), json!(cmp.note));
@@ -1517,35 +1558,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                         StepKind::Compare,
                         c,
                         cmp.counts,
-                        |o, head, _| {
-                            let text = String::from_utf8_lossy(head);
-                            let last_error = text
-                                .lines()
-                                .rev()
-                                .find(|l| l.starts_with("error: "))
-                                .unwrap_or("")
-                                .to_string();
-                            match o.exit_code {
-                                Some(0) => (StepVerdict::Ok, String::new()),
-                                Some(1) if last_error.contains("Error while interacting with") => {
-                                    (StepVerdict::Fault, last_error)
-                                }
-                                Some(1) => (
-                                    StepVerdict::Rejected,
-                                    if last_error.is_empty() {
-                                        "comparator rejected the solution".into()
-                                    } else {
-                                        last_error
-                                    },
-                                ),
-                                other => (
-                                    StepVerdict::Fault,
-                                    format!(
-                                        "comparator could not run (exit {other:?}): {last_error}"
-                                    ),
-                                ),
-                            }
-                        },
+                        classify_comparator,
                         outputs,
                     )
                     .await;
@@ -1658,8 +1671,11 @@ fn exports_githash(w: &Path) -> String {
 }
 
 /// The constants `lake comparator` exports and compares besides the theorems: the permitted axioms,
-/// the quotient package and the kernel's built-in constants (`Lake/CLI/Check.lean`).
-pub const COMPARATOR_PRIMITIVES: [&str; 32] = [
+/// the quotient package and the kernel's built-in constants (`primitiveTargets` and
+/// `builtinTargets` in `Lake/CLI/Check.lean`). The comparator seeds its comparison with all of
+/// them, so one missing from the challenge's export fails every pair. The toolchain test
+/// `comparator_primitives_cover_the_toolchains_list` reads that file and checks this list.
+pub const COMPARATOR_PRIMITIVES: [&str; 33] = [
     "propext",
     "Classical.choice",
     "Quot.sound",
@@ -1691,6 +1707,7 @@ pub const COMPARATOR_PRIMITIVES: [&str; 32] = [
     "Char",
     "optParam",
     "autoParam",
+    "semiOutParam",
     "outParam",
 ];
 
@@ -2261,5 +2278,64 @@ mod tests {
             classify_kernel(&o(None, Some(9)), b"", Path::new("/")).0,
             StepVerdict::Fault
         );
+    }
+
+    /// Every constant the comparator looks up in the challenge comes from the challenge's own
+    /// declarations or from its fixed primitive list, so a missing one is a gap in QED's export of
+    /// the registered statement. That is no verdict on the solution.
+    #[test]
+    fn comparator_exit_codes() {
+        let o = |c: Option<i32>, s: Option<i32>| Outcome {
+            exit_code: c,
+            signal: s,
+            ..Default::default()
+        };
+        let run = |c, s, log: &str| classify_comparator(&o(c, s), log.as_bytes(), Path::new("/"));
+        assert_eq!(
+            run(Some(0), None, "Your solution is okay!\n").0,
+            StepVerdict::Ok
+        );
+        for missing in [
+            "error: Const not found in challenge 'semiOutParam'\n",
+            "error: Const not found in challenge: 'QED.Statement.main'\n",
+        ] {
+            let (v, reason) = run(Some(1), None, missing);
+            assert_eq!(v, StepVerdict::Fault, "{missing}");
+            assert!(reason.contains("export of the statement"), "{reason}");
+        }
+        for rejected in [
+            "error: Challenge and solution theorem statement do not match: 'QED.Statement.main'\n",
+            "error: Const does not match between challenge and target 'Nat.add'\n",
+            "error: Const not found in solution 'Foo'\n",
+            "Running Lean default kernel on solution\nerror: Lean default exited with 1\n",
+            "",
+        ] {
+            assert_eq!(
+                run(Some(1), None, rejected).0,
+                StepVerdict::Rejected,
+                "{rejected}"
+            );
+        }
+        assert_eq!(
+            run(
+                Some(1),
+                None,
+                "error: Error while interacting with nanoda kernel: x\n"
+            )
+            .0,
+            StepVerdict::Fault
+        );
+        // A line the solution's own names could shape is not the comparator's last word.
+        assert_eq!(
+            run(
+                Some(1),
+                None,
+                "error: Const not found in challenge 'x'\nerror: Lean default exited with 1\n"
+            )
+            .0,
+            StepVerdict::Rejected
+        );
+        assert_eq!(run(Some(2), None, "").0, StepVerdict::Fault);
+        assert_eq!(run(None, Some(9), "").0, StepVerdict::Fault);
     }
 }

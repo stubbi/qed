@@ -107,6 +107,12 @@ attacks (n01 to n09), and 4 plain fixtures. The corpus was not run on the v4.36 
   lean4lean was killed by the out-of-memory killer at 5.5 GB on this 8 GB machine.
 - **Batches and statements.** Declarations are written 5,000 rows per statement with `unnest`; each
   distinct statement is stored once in `statements`.
+- **Comparator.** It rejected every pair with `Const not found in challenge 'semiOutParam'`:
+  v4.36.0's comparator seeds its comparison with `semiOutParam`, which QED's list of primitives
+  lacked. Past that, it could not write the temporary file it gives each kernel, because the
+  sandbox's `/tmp` belongs to root. Both are fixed, and the good pair passes the comparator on
+  v4.36.0, where it counts, and on v4.33.1, where it is advisory. A missing constant in the
+  challenge's export is now a fault, never a rejection.
 - **unwrap/expect.** None left outside tests, except the metric definitions, which are forced at
   start-up.
 
@@ -115,13 +121,11 @@ attacks (n01 to n09), and 4 plain fixtures. The corpus was not run on the v4.36 
 1. **Mathlib, Physlib, CSLib and Reservoir end to end.** Not run here: Mathlib's build is 6.5 GB
    (8,322 modules at `0df444a3`) and this workspace has about 2 GB free. The plan for the qed-lean
    node is below.
-2. **Comparator on v4.33.1 exports** rejects with `Const not found in challenge 'semiOutParam'`.
-   It does not count there.
-3. **Gating on the replay.** The replay is recorded on the environment, but runs in an environment
+2. **Gating on the replay.** The replay is recorded on the environment, but runs in an environment
    without a passing replay are not yet marked in their attestations.
-4. **sqlx compile-time checks.** Not done: it needs `sqlx-cli` and a committed `.sqlx/` directory,
+3. **sqlx compile-time checks.** Not done: it needs `sqlx-cli` and a committed `.sqlx/` directory,
    and every query rewritten as a macro. Queries are checked by the database tests instead.
-5. **Not wired:** the Kubernetes manifests in `stubbi/cloud`, the public log mirror, a QED-operated
+4. **Not wired:** the Kubernetes manifests in `stubbi/cloud`, the public log mirror, a QED-operated
    second witness (supported by `--qed-operated`, not run), Rekor against the public instance.
 
 ## Measurement plan for the qed-lean node (cpx52: 16 vCPU, 32 GB)

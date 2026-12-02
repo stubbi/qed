@@ -127,8 +127,14 @@ QED_CLASSES=S=0,M=1 qed-worker drain
 qed-worker sign-head && qed-worker verify-log
 ```
 
-The attack corpus needs a toolchain and an environment file:
+The attack corpus needs a toolchain and an environment file. Run it once per toolchain profile;
+on v4.36.0 the comparator counts, and only there does it decide a pair:
 
 ```
 QED_TEST_ENV=/path/env-test-v4.33.1-core.json cargo test -p qed-verify --test attacks -- --test-threads=1
+QED_TEST_ENV=/path/env-test-v4.36.0-core.json cargo test -p qed-verify --test attacks -- --test-threads=1
 ```
+
+The same run checks that `COMPARATOR_PRIMITIVES` covers the list in the comparator's own source
+(`Lake/CLI/Check.lean` of the environment's comparator toolchain), so a new toolchain that adds a
+primitive fails there first.

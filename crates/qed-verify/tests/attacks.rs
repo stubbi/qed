@@ -557,6 +557,76 @@ fn good_proof_passes_with_every_counted_kernel() {
     assert!(a.evidence.exports.iter().all(|e| e.sha256.len() == 64));
 }
 
+/// The comparator accepts the good pair on every toolchain it runs on. On v4.36.0 it counts, so a
+/// comparator that cannot read QED's exports fails every pair there.
+#[test]
+fn good_proof_passes_the_comparator() {
+    let Some(a) = plain("good") else { return };
+    let Some((env, ..)) = setup() else { return };
+    let Some(cmp) = env.comparator.as_ref() else {
+        eprintln!("{} has no comparator; skipped", env.id);
+        return;
+    };
+    let step = a
+        .steps
+        .iter()
+        .find(|s| s.name == "compare:comparator")
+        .expect("a comparator step");
+    assert_eq!(step.verdict, StepVerdict::Ok, "{}", step.reason);
+    assert_eq!(step.counts, cmp.counts);
+}
+
+/// Every constant the comparator of the environment seeds its comparison with must be in both
+/// exports, or it stops with `Const not found in challenge`. The list is read from the comparator's
+/// own source, so a toolchain that adds a primitive fails here before it fails every pair.
+#[test]
+fn comparator_primitives_cover_the_toolchains_list() {
+    let Some((env, ..)) = setup() else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    let Some(cmp) = env.comparator.as_ref() else {
+        eprintln!("{} has no comparator; skipped", env.id);
+        return;
+    };
+    let src = cmp.toolchain_dir.join("src/lean/lake/Lake/CLI/Check.lean");
+    let text = read(&src);
+    let mut wanted = Vec::new();
+    for def in ["def primitiveTargets", "def builtinTargets"] {
+        let start = text
+            .find(def)
+            .unwrap_or_else(|| panic!("{def} is not in {}", src.display()));
+        let body = &text[start..];
+        let body = &body[..body.find("\ndef ").unwrap_or(body.len())];
+        for line in body.lines() {
+            let code = line.split("--").next().unwrap_or_default();
+            for part in code.split("``").skip(1) {
+                let name: String = part
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '.' || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    wanted.push(name);
+                }
+            }
+        }
+    }
+    assert!(
+        wanted.len() > 20,
+        "read only {wanted:?} from {}",
+        src.display()
+    );
+    let missing: Vec<&String> = wanted
+        .iter()
+        .filter(|n| !pipeline::COMPARATOR_PRIMITIVES.contains(&n.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{} needs {missing:?} in COMPARATOR_PRIMITIVES",
+        src.display()
+    );
+}
+
 #[test]
 fn disproof_is_recognised() {
     let Some(a) = plain("disproof") else { return };

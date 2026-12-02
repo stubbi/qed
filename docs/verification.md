@@ -214,7 +214,15 @@ in the challenge.
 
 `lake comparator` runs in addition where the profile counts it. Because it compares by name, the
 candidate declaration is moved to the end of the solution export and renamed to the target first.
-The 32 primitives it requires are added to both exports with `--also`.
+The comparator starts from a fixed list of the kernel's primitives (`primitiveTargets` and
+`builtinTargets` in its `Lake/CLI/Check.lean`) and the permitted axioms, and stops when one is
+missing from an export. All 33 are added to both exports with `--also`; a toolchain test reads the
+comparator's source and fails when the list grows. The comparator writes each kernel's
+configuration to a temporary file, so its step has a writable `TMPDIR` of its own.
+
+Every constant the comparator looks up in the challenge comes from the challenge's own declarations
+or from that list. `Const not found in challenge` is therefore a gap in QED's export of the
+statement and ends in a fault, never in a rejection of the solution.
 
 ## Kernels per toolchain
 
@@ -260,9 +268,9 @@ v4.33 and v4.36. A kernel that accepts a foreign export may still be wrong about
 - **Counted:** v4.33.1's own `leanchecker`, and `lean4lean` built for v4.33.1 (commit `61ff34d`, the
   last on that toolchain), each replaying the challenge's and the solution's own declarations on top
   of their imports' compiled modules.
-- **Advisory:** the five v4.36 export kernels that start, and `lake comparator` from v4.36. On a
-  Mathlib pair the comparator rejected with `Const not found in challenge 'semiOutParam'`: the
-  primitives it needs differ from v4.36's. It does not count here; fixing it is open.
+- **Advisory:** the five v4.36 export kernels that start, and `lake comparator` from v4.36. It
+  accepts the corpus's good pair on v4.33.1 exports. Its kernels are v4.36's, so it does not count
+  here.
 
 This is the strongest configuration measured for v4.33.1. It is recorded in every attestation
 (`environment.kernel_profile` and each step's `counts`). PISA could not help: its Lean side needs
