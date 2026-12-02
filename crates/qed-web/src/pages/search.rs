@@ -2,7 +2,7 @@
 
 use askama::Template;
 use axum::extract::{Query, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use qed_core::read::theorems::{self, RecentKey};
 use qed_core::read::{fields, registry, search, stats};
 use serde::Deserialize;
@@ -184,6 +184,11 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         } else {
             (vec![], String::new(), None)
         };
+        // One theorem with exactly the name asked for: go to it.
+        let exact: Vec<&theorems::TheoremRow> = rows.iter().filter(|r| r.name == text.trim()).collect();
+        if first_page && !statement_mode && q.partial.as_deref() != Some("1") && exact.len() == 1 {
+            return Ok(axum::response::Redirect::to(&util::slug_path(&exact[0].slug)).into_response());
+        }
         // PISA's semantic hits that QED lists and the registry search did not already return.
         let mut semantic = Vec::new();
         let mut semantic_note = None;
@@ -274,9 +279,9 @@ trait IntoParts {
 
 impl<A, B, C> IntoParts for (A, B, C)
 where
-    (A, B, C): axum::response::IntoResponse,
+    (A, B, C): IntoResponse,
 {
     fn into_response_parts(self) -> Response {
-        axum::response::IntoResponse::into_response(self)
+        IntoResponse::into_response(self)
     }
 }

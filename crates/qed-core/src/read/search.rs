@@ -90,6 +90,7 @@ struct Scored {
     id: Option<Uuid>,
     score: Option<f64>,
     total: i64,
+    words: i64,
 }
 
 /// True when `q` reads as (part of) a Lean name rather than words: one token, no spaces.
@@ -140,21 +141,9 @@ fn any_word(terms: &[String]) -> String {
         .join(" | ")
 }
 
-/// One ranked page for a `to_tsquery` expression, with how many theorems it matched (at most
-/// `MATCH_CAP`).
-async fn ranked(
-    pool: &PgPool,
-    q: &str,
-    tsq: &str,
-    filters: &Filters,
-    after: Option<SearchKey>,
-    limit: i64,
-) -> Result<(Vec<(Uuid, f64)>, i64), sqlx::Error> {
-    let mut b: QueryBuilder<Postgres> = QueryBuilder::new(format!(
-        "with m as materialized (
-            select t.id, t.name, t.search from theorems t
-            where t.status in {LISTED_SQL}"
-    ));
+/// The filters of a search as SQL on `theorems t`.
+fn push_filters(b: &mut QueryBuilder<'_, Postgres>, filters: &Filters) {
+    b.push(format!(" t.status in {LISTED_SQL}"));
     if let Some(s) = filters
         .status
         .as_ref()
@@ -170,24 +159,72 @@ async fn ranked(
     if let Some(f) = &filters.field {
         b.push(" and t.fields && ").push_bind(f.clone());
     }
-    b.push(" and (");
-    if tsq.is_empty() {
-        b.push("false");
-    } else {
-        b.push("t.search @@ to_tsquery('simple', ")
-            .push_bind(tsq.to_string())
-            .push(")");
-    }
+}
+
+/// How a search found a theorem, from the most to the least specific.
+const PIN_EXACT: i32 = 3;
+const PIN_PREFIX: i32 = 2;
+const PIN_LAST_PART: i32 = 1;
+
+/// One ranked page for a `to_tsquery` expression: the theorems found, how many were found (at
+/// most `MATCH_CAP` by words plus the name matches), and whether the words matched more.
+///
+/// For a name-like query the exact name, up to 50 names that start with it and up to 50 whose last
+/// part is it are found first through name indexes, so no number of theorems sharing its words
+/// can push them out.
+async fn ranked(
+    pool: &PgPool,
+    q: &str,
+    tsq: &str,
+    filters: &Filters,
+    after: Option<SearchKey>,
+    limit: i64,
+) -> Result<(Vec<(Uuid, f64)>, i64, bool), sqlx::Error> {
+    let mut b: QueryBuilder<Postgres> = QueryBuilder::new("with p as materialized (");
     if name_like(q) {
-        b.push(" or (t.name collate \"C\" >= ")
+        b.push(format!(
+            "(select t.id, t.name, t.search, {PIN_EXACT} as pin from theorems t where"
+        ));
+        push_filters(&mut b, filters);
+        b.push(" and t.name collate \"C\" = ")
+            .push_bind(q.to_string())
+            .push(" limit 10) union all ");
+        b.push(format!(
+            "(select t.id, t.name, t.search, {PIN_PREFIX} from theorems t where"
+        ));
+        push_filters(&mut b, filters);
+        b.push(" and t.name collate \"C\" > ")
             .push_bind(q.to_string())
             .push(" and t.name collate \"C\" < ")
             .push_bind(format!("{q}\u{10FFFF}"))
+            .push(" order by t.name collate \"C\" limit 50)");
+        if q.chars().count() >= 3 {
+            b.push(format!(
+                " union all (select t.id, t.name, t.search, {PIN_LAST_PART} from theorems t where"
+            ));
+            push_filters(&mut b, filters);
+            b.push(" and t.name like ")
+                .push_bind(format!("%.{}", like_escape(q)))
+                .push(" limit 50)");
+        }
+    } else {
+        b.push("select null::uuid as id, null::text as name, null::tsvector as search, 0 as pin where false");
+    }
+    b.push("), w as materialized (select t.id, t.name, t.search, 0 as pin from theorems t where");
+    push_filters(&mut b, filters);
+    if tsq.is_empty() {
+        b.push(" and false");
+    } else {
+        b.push(" and t.search @@ to_tsquery('simple', ")
+            .push_bind(tsq.to_string())
             .push(")");
     }
-    b.push(") limit ").push_bind(MATCH_CAP).push(
-        "), scored as (
-            select id, ((case when lower(name) = lower(",
+    b.push(" limit ").push_bind(MATCH_CAP).push(
+        "), m as (
+            select distinct on (id) id, name, search, pin from (select * from p union all select * from w) x
+            where id is not null order by id, pin desc
+         ), scored as (
+            select id, (pin * 30 + (case when lower(name) = lower(",
     );
     b.push_bind(q.to_string()).push(") then 10 else 0 end)");
     if !tsq.is_empty() {
@@ -201,8 +238,8 @@ async fn ranked(
         .push_bind(format!("%{}%", like_escape(q)))
         .push(
             " then 1 else 0 end))::float8 as score from m)
-         select s.id, s.score, c.total
-         from (select count(*) as total from m) c
+         select s.id, s.score, c.total, c.words
+         from (select (select count(*) from m) as total, (select count(*) from w) as words) c
          left join lateral (select id, score from scored",
         );
     if let Some(k) = after {
@@ -217,11 +254,12 @@ async fn ranked(
         .push(") s on true");
     let rows: Vec<Scored> = b.build_query_as().fetch_all(pool).await?;
     let total = rows.first().map(|r| r.total).unwrap_or(0);
+    let capped = rows.first().is_some_and(|r| r.words >= MATCH_CAP);
     let hits = rows
         .into_iter()
         .filter_map(|r| Some((r.id?, r.score?)))
         .collect();
-    Ok((hits, total))
+    Ok((hits, total, capped))
 }
 
 /// Search listed theorems. `q` may be words, a Lean name or the start of one. Theorems that
@@ -235,10 +273,11 @@ pub async fn search(
 ) -> Result<Results, sqlx::Error> {
     let q = q.trim();
     let terms = query_terms(q);
-    let (mut hits, mut total) = ranked(pool, q, &all_words(&terms), filters, after, limit).await?;
+    let (mut hits, mut total, mut capped) =
+        ranked(pool, q, &all_words(&terms), filters, after, limit).await?;
     let mut partial = false;
     if total == 0 && terms.len() > 1 {
-        (hits, total) = ranked(pool, q, &any_word(&terms), filters, after, limit).await?;
+        (hits, total, capped) = ranked(pool, q, &any_word(&terms), filters, after, limit).await?;
         partial = true;
     }
     let more = hits.len() as i64 > limit;
@@ -256,7 +295,7 @@ pub async fn search(
     Ok(Results {
         rows,
         total,
-        capped: total >= MATCH_CAP,
+        capped,
         partial,
         next,
     })
