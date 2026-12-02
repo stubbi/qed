@@ -113,6 +113,15 @@ pub async fn serve(addr: String) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Serve `/healthz` alone on `addr`, the port the kubelet probes.
+pub async fn serve_health(addr: String) -> anyhow::Result<()> {
+    use axum::{Router, routing::get};
+    let app = Router::new().route("/healthz", get(|| async { "ok" }));
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

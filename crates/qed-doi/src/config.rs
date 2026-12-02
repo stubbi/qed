@@ -51,7 +51,7 @@ impl DoiSettings {
             connect_timeout: Duration::from_secs(10),
         };
         let service = ServiceConfig {
-            origin: var("QED_ORIGIN").unwrap_or(defaults.origin),
+            origin: var("QED_BASE_URL").unwrap_or(defaults.origin),
             batch_size: u32::try_from(number(
                 "QED_DOI_BATCH_SIZE",
                 var("QED_DOI_BATCH_SIZE"),
@@ -75,7 +75,7 @@ impl DoiSettings {
             && !service.origin.starts_with("http://127.0.0.1")
         {
             return Err(DoiError::Config(format!(
-                "QED_ORIGIN is {}; DOIs need the https origin they resolve to.",
+                "QED_BASE_URL is {}; DOIs need the https origin they resolve to.",
                 service.origin
             )));
         }

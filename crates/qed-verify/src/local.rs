@@ -34,6 +34,17 @@ pub struct Command {
     pub timeout: Duration,
     /// Largest file the process may write, in bytes.
     pub max_file_bytes: u64,
+    pub stage: Stage,
+}
+
+/// What a command does, for the cluster: the Kubernetes executor labels each step pod
+/// `qed.so/step` with it, and stubbi/cloud's admission and network policies key on that label.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Stage {
+    Fetch,
+    Build,
+    #[default]
+    Replay,
 }
 
 /// How a process ended.

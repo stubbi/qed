@@ -80,7 +80,11 @@ mod tests {
             build_version(tag_unix_secs("main-20270101000500-c").unwrap_or(0), "c"),
             "2027.1.10005+c"
         );
-        for bad in ["20261202153000-7d16c6d", "main-2026120215300-x", "main-20261302153000-x"] {
+        for bad in [
+            "20261202153000-7d16c6d",
+            "main-2026120215300-x",
+            "main-20261302153000-x",
+        ] {
             assert_eq!(tag_unix_secs(bad), None, "{bad}");
         }
         for days in [-1, 0, 59, 60, 365, 10_957, 20_789, 146_097] {

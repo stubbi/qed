@@ -9,7 +9,11 @@ pub struct Config {
     pub origin: String,
     /// The canonical host, taken from `origin`.
     pub host: String,
+    /// The public listener (`QED_HTTP`).
     pub bind: SocketAddr,
+    /// The listener for `/metrics` and `/internal/*` (`QED_METRICS`). Unset, both are served on
+    /// `bind`, which is for development only: the ingress routes every path of `bind`.
+    pub metrics_bind: Option<SocketAddr>,
     pub database_url: String,
     pub production: bool,
     /// The PISA server inside the cluster; `None` uses the built-in fake.
@@ -39,18 +43,37 @@ impl Config {
     /// Read the configuration from the environment.
     pub fn from_env() -> anyhow::Result<Config> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        let production = var("QED_ENV").map(|v| v == "production").unwrap_or(false);
-        let origin = var("QED_ORIGIN")
+        let origin = var("QED_BASE_URL")
             .unwrap_or_else(|| "http://127.0.0.1:8791".into())
             .trim_end_matches('/')
             .to_string();
+        // The canonical origin is production whatever QED_ENV says: it refuses fixtures and the
+        // development log key.
+        let production =
+            var("QED_ENV").is_some_and(|v| v == "production") || origin == "https://qed.so";
         let host = url::Url::parse(&origin)?
             .host_str()
             .unwrap_or("qed.so")
             .to_string();
-        let bind: SocketAddr = var("QED_BIND")
+        let bind: SocketAddr = var("QED_HTTP")
             .unwrap_or_else(|| "127.0.0.1:8791".into())
             .parse()?;
+        let metrics_bind: Option<SocketAddr> = var("QED_METRICS").map(|v| v.parse()).transpose()?;
+        // QED_SECRET (1Password item qed-app) is the one secret the site gets; the salt for client
+        // addresses and the token for /internal/* are derived from it unless set on their own.
+        let secret = var("QED_SECRET");
+        let derived = |purpose: &str| {
+            secret.as_ref().map(|s| {
+                use sha2::{Digest, Sha256};
+                hex::encode(Sha256::digest(format!("qed/{purpose}/v1\n{s}").as_bytes()))
+            })
+        };
+        let ip_salt = var("QED_IP_SALT").or_else(|| derived("ip-salt"));
+        if production && ip_salt.is_none() {
+            anyhow::bail!(
+                "QED_ENV is production and neither QED_SECRET nor QED_IP_SALT is set; set QED_SECRET from the 1Password item qed-app"
+            );
+        }
         let database_url =
             var("DATABASE_URL").unwrap_or_else(|| "postgres://qed@127.0.0.1:5434/qed_web".into());
         let mut log_keys = Vec::new();
@@ -80,6 +103,7 @@ impl Config {
             origin,
             host,
             bind,
+            metrics_bind,
             database_url,
             production,
             pisa_url: var("QED_PISA_URL"),
@@ -88,12 +112,12 @@ impl Config {
             indexnow_enabled: var("QED_INDEXNOW_ENABLED")
                 .map(|v| v == "1" || v == "true")
                 .unwrap_or(false),
-            internal_token: var("QED_INTERNAL_TOKEN"),
+            internal_token: var("QED_INTERNAL_TOKEN").or_else(|| derived("internal-token")),
             redirect_hosts,
             trust_proxy: var("QED_TRUST_PROXY")
                 .map(|v| v == "1" || v == "true")
                 .unwrap_or(production),
-            ip_salt: var("QED_IP_SALT").unwrap_or_else(|| "qed-dev-salt".into()),
+            ip_salt: ip_salt.unwrap_or_else(|| "qed-dev-salt".into()),
             repo_url: var("QED_REPO_URL").unwrap_or_else(|| "https://github.com/stubbi/qed".into()),
         })
     }
@@ -105,6 +129,7 @@ impl Config {
             origin: "https://qed.so".into(),
             host: "qed.so".into(),
             bind: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            metrics_bind: None,
             database_url: database_url.into(),
             production: false,
             pisa_url: None,

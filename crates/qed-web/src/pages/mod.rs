@@ -3,6 +3,7 @@
 
 pub mod browse;
 pub mod docs;
+pub mod doi;
 pub mod home;
 pub mod log;
 pub mod run;

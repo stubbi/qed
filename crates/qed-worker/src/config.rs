@@ -24,8 +24,9 @@ pub struct Config {
     pub environments_dir: PathBuf,
     pub default_environment: Option<String>,
     pub blobs: Blobs,
-    /// Base64 of the log key's 32-byte seed (`QED_LOG_KEY`). Without it the worker signs nothing.
-    pub log_key: Option<String>,
+    /// The log signing key, from `QED_LOG_SIGNING_KEY_FILE` (PKCS#8 PEM, as stubbi/cloud mounts
+    /// it) or `QED_LOG_KEY` (base64 of the 32-byte seed). Without either the worker signs nothing.
+    pub log_key: Option<LogKey>,
     /// `https://rekor.sigstore.dev`, `memory` (local runs), or unset (no anchoring).
     pub rekor: Option<String>,
     /// `local` or `kube`.
@@ -36,12 +37,21 @@ pub struct Config {
     pub classes: BTreeMap<String, usize>,
     pub lease_secs: i64,
     pub head_interval_secs: u64,
+    /// `/healthz`, for the kubelet (`QED_HTTP`).
+    pub http_addr: Option<String>,
+    /// `/metrics` and `/healthz` (`QED_METRICS`).
     pub metrics_addr: Option<String>,
     pub keep_exports_up_to: u64,
     pub pisa_url: Option<String>,
     pub namespace: String,
     pub verify_image: String,
     pub runtime_class: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum LogKey {
+    PemFile(PathBuf),
+    SeedBase64(String),
 }
 
 fn var(name: &str) -> Option<String> {
@@ -67,12 +77,13 @@ pub fn parse_classes(s: &str) -> anyhow::Result<BTreeMap<String, usize>> {
 
 impl Config {
     pub fn from_env() -> anyhow::Result<Config> {
-        let blobs = match var("QED_BLOB_BUCKET") {
+        // The artifacts bucket; credentials come from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+        let blobs = match var("QED_ARTIFACTS_BUCKET") {
             Some(bucket) => Blobs::S3 {
                 bucket,
-                region: var("QED_BLOB_REGION").unwrap_or_else(|| "fsn1".into()),
-                endpoint: var("QED_BLOB_ENDPOINT"),
-                prefix: var("QED_BLOB_PREFIX").unwrap_or_default(),
+                region: var("QED_ARTIFACTS_REGION").unwrap_or_else(|| "nbg1".into()),
+                endpoint: var("QED_ARTIFACTS_ENDPOINT"),
+                prefix: var("QED_ARTIFACTS_PREFIX").unwrap_or_default(),
             },
             None => Blobs::Local(PathBuf::from(
                 var("QED_BLOB_DIR").unwrap_or_else(|| "/var/lib/qed/blobs".into()),
@@ -88,9 +99,19 @@ impl Config {
             ),
             default_environment: var("QED_DEFAULT_ENVIRONMENT"),
             blobs,
-            log_key: var("QED_LOG_KEY"),
+            log_key: var("QED_LOG_SIGNING_KEY_FILE")
+                .map(|p| LogKey::PemFile(PathBuf::from(p)))
+                .or_else(|| var("QED_LOG_KEY").map(LogKey::SeedBase64)),
             rekor: var("QED_REKOR_URL"),
-            executor: var("QED_EXECUTOR").unwrap_or_else(|| "local".into()),
+            // Inside a cluster the steps run as pods; a local sandbox there would run submitted
+            // code in the worker's own pod.
+            executor: var("QED_EXECUTOR").unwrap_or_else(|| {
+                if var("KUBERNETES_SERVICE_HOST").is_some() {
+                    "kube".into()
+                } else {
+                    "local".into()
+                }
+            }),
             sandbox: var("QED_SANDBOX").unwrap_or_else(|| "bwrap".into()),
             work_root: PathBuf::from(var("QED_WORK_ROOT").unwrap_or_else(|| "/var/tmp".into())),
             classes: parse_classes(
@@ -104,15 +125,16 @@ impl Config {
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(3600),
-            metrics_addr: var("QED_METRICS_ADDR"),
+            http_addr: var("QED_HTTP"),
+            metrics_addr: var("QED_METRICS"),
             keep_exports_up_to: var("QED_KEEP_EXPORTS_UP_TO")
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(256 << 20),
-            pisa_url: var("PISA_URL"),
-            namespace: var("QED_NAMESPACE").unwrap_or_else(|| "qed-verify".into()),
+            pisa_url: var("QED_PISA_URL"),
+            namespace: var("QED_VERIFY_NAMESPACE").unwrap_or_else(|| "qed-verify".into()),
             verify_image: var("QED_VERIFY_IMAGE").unwrap_or_default(),
-            runtime_class: var("QED_RUNTIME_CLASS").unwrap_or_else(|| "gvisor-lean".into()),
+            runtime_class: var("QED_VERIFY_RUNTIME_CLASS").unwrap_or_else(|| "gvisor-qed".into()),
         })
     }
 }

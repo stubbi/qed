@@ -127,7 +127,10 @@ fn init_tracing() {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     if let Some("--version" | "-V") = std::env::args().nth(1).as_deref() {
-        println!("{}", qed_core::build::BuildInfo::current().line("qed-worker"));
+        println!(
+            "{}",
+            qed_core::build::BuildInfo::current().line("qed-worker")
+        );
         return Ok(());
     }
     init_tracing();
@@ -147,6 +150,13 @@ async fn main() -> anyhow::Result<()> {
         println!("migrated");
         return Ok(());
     }
+    if let Cmd::Serve = cli.cmd {
+        // One worker runs at a time (stubbi/cloud replaces it, never doubles it), so it applies
+        // the migrations before it takes jobs; nothing else in the cluster does.
+        let pool = qed_core::db::connect(&config.database_url, 2, 600_000).await?;
+        qed_core::db::migrate(&pool).await?;
+        pool.close().await;
+    }
     let app = Arc::new(app::App::new(config).await?);
     match cli.cmd {
         Cmd::Serve | Cmd::Drain => {
@@ -155,6 +165,13 @@ async fn main() -> anyhow::Result<()> {
                 tokio::spawn(async move {
                     if let Err(e) = metrics::serve(addr).await {
                         tracing::error!(error = %e, "metrics endpoint stopped");
+                    }
+                });
+            }
+            if let Some(addr) = app.config.http_addr.clone() {
+                tokio::spawn(async move {
+                    if let Err(e) = metrics::serve_health(addr).await {
+                        tracing::error!(error = %e, "health endpoint stopped");
                     }
                 });
             }

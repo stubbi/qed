@@ -175,19 +175,24 @@ scripts/dev.sh seed        # build, write the development fixtures, serve on 127
 | Variable | Default | What |
 | --- | --- | --- |
 | `DATABASE_URL` | `postgres://qed@127.0.0.1:5434/qed_web` | |
-| `QED_ORIGIN` | `http://127.0.0.1:8791` | Canonical origin; `https://qed.so` in production |
-| `QED_BIND` | `127.0.0.1:8791` | |
-| `QED_ENV` | | `production` refuses fixtures, logs JSON, trusts `X-Forwarded-For` |
+| `QED_BASE_URL` | `http://127.0.0.1:8791` | Canonical origin; `https://qed.so` in production, which also turns on production mode |
+| `QED_HTTP` | `127.0.0.1:8791` | The public listener |
+| `QED_METRICS` | | A second listener for `/metrics` and `/internal/*`; when set, the public listener does not serve them |
+| `QED_ENV` | | `production` refuses fixtures and the development log key, logs JSON, trusts `X-Forwarded-For` |
+| `QED_SECRET` | | From the 1Password item `qed-app`. The salt for client addresses and the `/internal/*` token are derived from it; production refuses to start without it or `QED_IP_SALT` |
+| `QED_IMAGE_WEB`, `QED_IMAGE_WORKER`, `QED_IMAGE_VERIFY` | | The image references `GET /api/v1/version` reports (docs/deployment.md) |
+| `QED_ARTIFACTS_BUCKET`, `QED_ARTIFACTS_ENDPOINT`, `QED_ARTIFACTS_REGION` | | The bucket that holds step logs; credentials from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Unset, logs are read from `QED_BLOB_DIR` |
 | `QED_PISA_URL` | | The PISA server; unset uses the fake |
 | `QED_LOG_KEYS` | | `key_id:hex` of each public key that signs heads |
 | `QED_INDEXNOW_KEY`, `QED_INDEXNOW_ENABLED` | | IndexNow key file and pings |
-| `QED_INTERNAL_TOKEN` | | Bearer token for `/internal/*` |
+| `QED_INTERNAL_TOKEN` | derived from `QED_SECRET` | Bearer token for `/internal/*` |
 | `QED_REDIRECT_HOSTS` | `qed.show,www.qed.show,www.qed.so` | Hosts answered with a 301 to the origin |
 | `QED_AI_TRAINING` | | `disallow` adds training crawlers to robots.txt |
 | `QED_MCP_REGISTRY_AUTH` | | The line served at `/.well-known/mcp-registry-auth` |
-| `QED_IP_SALT` | | Salt for the hashed address stored with a submission |
+| `QED_IP_SALT` | derived from `QED_SECRET` | Salt for the hashed address stored with a submission |
 
-The ingress must not route `/internal/*` or `/metrics`.
+With `QED_METRICS` set, `/internal/*` and `/metrics` are served only on that listener, which the
+ingress does not route.
 
 ## Development fixtures
 

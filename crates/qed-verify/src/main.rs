@@ -151,7 +151,10 @@ async fn run(
 
 fn main() -> anyhow::Result<()> {
     if let Some("--version" | "-V") = std::env::args().nth(1).as_deref() {
-        println!("{}", qed_core::build::BuildInfo::current().line("qed-verify"));
+        println!(
+            "{}",
+            qed_core::build::BuildInfo::current().line("qed-verify")
+        );
         return Ok(());
     }
     let cli = Cli::parse();
@@ -215,6 +218,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 network: false,
                 timeout: std::time::Duration::from_secs(3600),
                 max_file_bytes: 8 << 30,
+                stage: qed_verify::local::Stage::Replay,
             };
             let o = qed_verify::local::run(sandbox, &cmd, &mut |b| {
                 eprint!("{}", String::from_utf8_lossy(b))

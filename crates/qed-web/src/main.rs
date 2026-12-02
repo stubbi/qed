@@ -43,7 +43,7 @@ async fn main() -> anyhow::Result<()> {
     }
     // The fake PISA searches the names of listed theorems; the real one has its own index.
     let names: Vec<(String, String)> = if cfg.pisa_url.is_none() {
-        sqlx::query_as("select t.name, coalesce(d.type_text, '') from theorems t left join declarations d on d.id = t.latest_declaration_id where t.status in ('verified', 'conditional') limit 50000")
+        sqlx::query_as("select t.name, coalesce(d.type_text, '') from theorems t left join declarations d on d.id = t.latest_declaration_id where t.status in ('verified', 'conditional') and t.visibility = 'public' limit 50000")
             .fetch_all(&db)
             .await
             .unwrap_or_default()
@@ -52,9 +52,20 @@ async fn main() -> anyhow::Result<()> {
     };
     let pisa = pisa::from_config(cfg.pisa_url.as_deref(), names);
     let bind = cfg.bind;
+    let metrics_bind = cfg.metrics_bind;
     let st = Arc::new(AppState::new(db, cfg, pisa));
     st.set_fixtures(fixtures);
     tokio::spawn(refresh_summaries(st.clone()));
+    if let Some(addr) = metrics_bind {
+        let internal = qed_web::internal_app(st.clone());
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        tracing::info!(%addr, "qed-web metrics and internal hooks listening");
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, internal).await {
+                tracing::error!(error = %e, "the metrics listener stopped");
+            }
+        });
+    }
     let app = qed_web::app(st);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(%bind, fixtures, "qed-web listening");

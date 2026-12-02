@@ -2,10 +2,12 @@
 //!
 //! The worker starts one orchestrator pod per run (`qed-worker execute`), which mounts the run's
 //! volume at `/work` and runs the pipeline; every untrusted step is a pod of its own on the same
-//! node, made here: the verify image, RuntimeClass `gvisor-lean`, user 65534, no privilege, no
+//! node, made here: the verify image, RuntimeClass `gvisor-qed`, user 65534, no privilege, no
 //! capabilities, a read-only root, no service account token, its slice of the run's volume (read
-//! only unless the step writes there), a network only for the fetch step, a deadline. The pod's
-//! exit code, read from the API server, is the step's exit code. See `docs/operations.md`.
+//! only unless the step writes there), a network only for the fetch step, a deadline. The label
+//! `qed.so/step` (`fetch`, `build` or `replay`) is what stubbi/cloud's admission and network
+//! policies key on. The pod's exit code, read from the API server, is the step's exit code. See
+//! `docs/operations.md`.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,7 +16,7 @@ use async_trait::async_trait;
 use futures::{AsyncBufReadExt, TryStreamExt};
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, DeleteParams, LogParams, PostParams};
-use qed_verify::local::{Command, Outcome};
+use qed_verify::local::{Command, Outcome, Stage};
 use qed_verify::pipeline::Executor;
 use serde_json::json;
 
@@ -107,11 +109,17 @@ pub fn pod_spec(s: &PodSettings, name: &str, cmd: &Command) -> anyhow::Result<Po
         .iter()
         .map(|(k, v)| json!({"name": k, "value": v}))
         .collect();
+    // Only a step with network is `fetch`: that label is what lets a pod reach the git hosts.
+    let step = match (cmd.network, cmd.stage) {
+        (true, _) => "fetch",
+        (false, Stage::Build) => "build",
+        (false, _) => "replay",
+    };
     let mut spec = json!({
         "apiVersion": "v1",
         "kind": "Pod",
         "metadata": {"name": name, "namespace": s.namespace,
-            "labels": {"app.kubernetes.io/name": "qed-verify-step", "qed.so/network": if cmd.network { "fetch" } else { "none" }}},
+            "labels": {"app.kubernetes.io/name": "qed-verify-step", "qed.so/step": step}},
         "spec": {
             "restartPolicy": "Never",
             "runtimeClassName": s.runtime_class,
@@ -271,7 +279,7 @@ mod tests {
         PodSettings {
             namespace: "qed-verify".into(),
             image: "ghcr.io/stubbi/qed-verify@sha256:00".into(),
-            runtime_class: "gvisor-lean".into(),
+            runtime_class: "gvisor-qed".into(),
             node: Some("node-1".into()),
             claim: "run-1".into(),
             work_root: PathBuf::from("/work"),
@@ -299,16 +307,17 @@ mod tests {
             network: false,
             timeout: Duration::from_secs(1800),
             max_file_bytes: 0,
+            stage: Stage::Build,
         };
         let p = serde_json::to_value(pod_spec(&settings(), "qed-step-x", &cmd).unwrap()).unwrap();
         let c = &p["spec"]["containers"][0];
-        assert_eq!(p["spec"]["runtimeClassName"], "gvisor-lean");
+        assert_eq!(p["spec"]["runtimeClassName"], "gvisor-qed");
         assert_eq!(p["spec"]["automountServiceAccountToken"], false);
         assert_eq!(p["spec"]["securityContext"]["runAsUser"], 65534);
         assert_eq!(c["securityContext"]["readOnlyRootFilesystem"], true);
         assert_eq!(c["securityContext"]["allowPrivilegeEscalation"], false);
         assert_eq!(c["securityContext"]["capabilities"]["drop"][0], "ALL");
-        assert_eq!(p["metadata"]["labels"]["qed.so/network"], "none");
+        assert_eq!(p["metadata"]["labels"]["qed.so/step"], "build");
         assert_eq!(p["spec"]["nodeName"], "node-1");
         let mounts = c["volumeMounts"].as_array().unwrap();
         let sealed = mounts
@@ -341,7 +350,14 @@ mod tests {
             ..Default::default()
         };
         let p = serde_json::to_value(pod_spec(&settings(), "s", &cmd).unwrap()).unwrap();
-        assert_eq!(p["metadata"]["labels"]["qed.so/network"], "fetch");
+        assert_eq!(p["metadata"]["labels"]["qed.so/step"], "fetch");
+        let replay = Command {
+            network: false,
+            stage: Stage::Replay,
+            ..cmd
+        };
+        let p = serde_json::to_value(pod_spec(&settings(), "s", &replay).unwrap()).unwrap();
+        assert_eq!(p["metadata"]["labels"]["qed.so/step"], "replay");
         assert_eq!(p["spec"]["containers"][0]["command"][0], "/bin/sh");
         assert_eq!(p["spec"]["activeDeadlineSeconds"], 60);
     }

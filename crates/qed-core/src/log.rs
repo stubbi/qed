@@ -129,6 +129,16 @@ impl LogSigner {
         })
     }
 
+    /// From a PKCS#8 PEM private key, the form stubbi/cloud mounts from 1Password
+    /// (`openssl genpkey -algorithm ed25519`).
+    pub fn from_pkcs8_pem(pem: &str) -> anyhow::Result<LogSigner> {
+        use ed25519_dalek::pkcs8::DecodePrivateKey;
+        let key = SigningKey::from_pkcs8_pem(pem).map_err(|e| {
+            anyhow::anyhow!("the log signing key is not an Ed25519 PKCS#8 PEM key: {e}")
+        })?;
+        Ok(LogSigner { key })
+    }
+
     pub fn generate() -> LogSigner {
         LogSigner {
             key: SigningKey::generate(&mut rand_core::OsRng),

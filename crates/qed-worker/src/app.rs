@@ -11,7 +11,7 @@ use qed_verify::local::Sandbox;
 use qed_verify::pipeline::{Executor, LocalExecutor};
 use sqlx::PgPool;
 
-use crate::config::{Blobs, Config, Environments};
+use crate::config::{Blobs, Config, Environments, LogKey};
 
 pub struct App {
     pub pool: PgPool,
@@ -59,11 +59,16 @@ impl App {
             "kube" => Arc::new(crate::kube::KubeExecutor::new(&config).await?),
             other => anyhow::bail!("unknown QED_EXECUTOR {other:?}; use local or kube"),
         };
-        let signer = config
-            .log_key
-            .as_deref()
-            .map(LogSigner::from_seed_base64)
-            .transpose()?;
+        let signer = match &config.log_key {
+            None => None,
+            Some(LogKey::SeedBase64(seed)) => Some(LogSigner::from_seed_base64(seed)?),
+            Some(LogKey::PemFile(path)) => {
+                let pem = std::fs::read_to_string(path).map_err(|e| {
+                    anyhow::anyhow!("QED_LOG_SIGNING_KEY_FILE {}: {e}", path.display())
+                })?;
+                Some(LogSigner::from_pkcs8_pem(&pem)?)
+            }
+        };
         let rekor: Option<Arc<dyn TransparencyLog>> = match config.rekor.as_deref() {
             None => None,
             Some("memory") => Some(Arc::new(MemoryLog::default())),

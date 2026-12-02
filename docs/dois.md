@@ -145,7 +145,7 @@ a foreign key, a trigger or a write to another table, or if the crate's SQL name
 | `QED_DATACITE_REPOSITORY_ID` | none | `QAPM.QED` |
 | `QED_DATACITE_PASSWORD` | none | From `qed-datacite` |
 | `QED_DOI_PREFIX` | none | `10.82995` |
-| `QED_ORIGIN` | `https://qed.so` | DOIs resolve to `{origin}/doi/{doi}` |
+| `QED_BASE_URL` | `https://qed.so` | DOIs resolve to `{origin}/doi/{doi}` |
 | `QED_DOI_BATCH_SIZE` | `100` | DOIs per batch |
 | `QED_DOI_MAX_ATTEMPTS` | `8` | Attempts without an answer before `failed` |
 | `QED_DOI_TIMEOUT_SECS` | `30` | Per request; connecting has 10 s |

@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use crate::analysis::{self, Described, Finding, Listed, PairVerdict};
 use crate::env::{Environment, KernelInput, Reference};
 use crate::export::{Export, Kind, Limits, STANDARD_AXIOMS};
-use crate::local::{self, Command, Outcome, Sandbox};
+use crate::local::{self, Command, Outcome, Sandbox, Stage};
 use crate::spec::{
     PairSpec, PairStyle, ProjectSpec, SUBMISSION, check_challenge_module, module_path,
 };
@@ -258,11 +258,16 @@ impl<'a> Recorder<'a> {
         &mut self,
         name: &str,
         kind: StepKind,
-        cmd: Command,
+        mut cmd: Command,
         counts: bool,
         classify: impl FnOnce(&Outcome, &[u8], &Path) -> (StepVerdict, String),
         mut outputs: BTreeMap<String, Value>,
     ) -> (Outcome, u32) {
+        cmd.stage = match kind {
+            StepKind::Fetch => Stage::Fetch,
+            StepKind::Build => Stage::Build,
+            _ => Stage::Replay,
+        };
         let idx = self.next_idx();
         let mut command = cmd.argv.clone();
         if let Some(p) = &cmd.stdout_to {
@@ -545,6 +550,7 @@ impl<'a> Context<'a> {
             network: false,
             timeout: Duration::from_secs(self.env.step_timeout_secs),
             max_file_bytes: 8 << 30,
+            stage: Stage::Replay,
         }
     }
 

@@ -138,11 +138,16 @@ pub fn app(st: Shared) -> Router {
         .route("/og/p/{file}", get(og::project))
         .route("/badge/{project}/{*name}", get(badge))
         .route("/static/{*path}", get(static_file))
-        .route("/internal/indexnow", post(seo::indexnow_hook))
         .route("/healthz", get(healthz))
-        .route("/metrics", get(metrics::metrics))
         .route("/api/openapi.json", get(api::openapi))
+        .route("/api/v1/version", get(version))
+        .route("/doi/{*doi}", get(pages::doi::resolve))
         .nest("/api/v1", api)
+        .merge(if st.cfg.metrics_bind.is_none() {
+            internal_routes()
+        } else {
+            Router::new()
+        })
         .fallback(fallback)
         .route_layer(middleware::from_fn_with_state(st.clone(), metrics::record))
         .layer(middleware::from_fn(security_headers))
@@ -154,6 +159,43 @@ pub fn app(st: Shared) -> Router {
         )
         .layer(middleware::from_fn_with_state(st.clone(), canonical_host))
         .with_state(st)
+}
+
+/// `/metrics` and the hooks under `/internal/`. With `QED_METRICS` set they are served only on that
+/// listener ([`internal_app`]), which the ingress does not route.
+fn internal_routes() -> Router<Shared> {
+    Router::new()
+        .route("/internal/indexnow", post(seo::indexnow_hook))
+        .route("/metrics", get(metrics::metrics))
+}
+
+/// The application on the `QED_METRICS` listener.
+pub fn internal_app(st: Shared) -> Router {
+    internal_routes()
+        .route("/healthz", get(healthz))
+        .with_state(st)
+}
+
+/// `GET /api/v1/version`: what this binary was built from and the images the deployment runs
+/// (docs/deployment.md). The production check compares `commit` with main's latest release.
+async fn version() -> Response {
+    let images: std::collections::BTreeMap<String, String> = [
+        ("web", "QED_IMAGE_WEB"),
+        ("worker", "QED_IMAGE_WORKER"),
+        ("verify", "QED_IMAGE_VERIFY"),
+    ]
+    .into_iter()
+    .filter_map(|(role, var)| {
+        std::env::var(var)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|image| (role.to_string(), image))
+    })
+    .collect();
+    let mut r = axum::Json(qed_core::build::BuildInfo::current().document(&images)).into_response();
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
 }
 
 /// Pages at the root with one segment that are not routes of their own: markdown copies of the

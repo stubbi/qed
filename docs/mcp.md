@@ -126,7 +126,7 @@ configured origin; `/server.json` serves the same. CI publishes it with `mcp-pub
 chooses that over the DNS record.
 
 ```console
-$ QED_ORIGIN=https://qed.so qed-web server-json
+$ QED_BASE_URL=https://qed.so qed-web server-json
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "description": "Lean 4 theorems that QED built and re-checked in six kernels, with exact statements and axioms.",
