@@ -102,9 +102,19 @@ impl ApiError {
             .map(|f| f.next.clone())
             .collect::<Vec<_>>()
             .join(" ");
+        // A host that did not answer is no fault of the request: try again.
+        let unreachable = fields.iter().any(|f| f.code == "unreachable");
         ApiError {
-            status: StatusCode::UNPROCESSABLE_ENTITY,
-            code: "invalid",
+            status: if unreachable {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            },
+            code: if unreachable {
+                "unavailable"
+            } else {
+                "invalid"
+            },
             message,
             next,
             fields,
@@ -1157,6 +1167,7 @@ pub async fn create_submission(
         Some("repository") => {
             submit::repository(
                 &st.db,
+                st.repo_files.as_ref(),
                 b.repository.as_deref().unwrap_or(""),
                 b.commit.as_deref().unwrap_or(""),
                 via,
@@ -1319,6 +1330,12 @@ pub async fn check(
         }
         Err(e) => {
             let mut a = match e.kind.as_str() {
+                "not_available" => ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "not_available",
+                    format!("{} QED did not check this file.", e.message),
+                    "To have QED verify Lean code, submit a repository and commit with POST /api/v1/submissions (MCP: submit_repository).",
+                ),
                 "capacity" => ApiError::new(
                     StatusCode::TOO_MANY_REQUESTS,
                     "rate_limited",

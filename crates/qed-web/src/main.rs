@@ -41,16 +41,12 @@ async fn main() -> anyhow::Result<()> {
             "refusing to start: QED_ENV is production and the database holds development fixtures written by qed-seed"
         );
     }
-    // The fake PISA searches the names of listed theorems; the real one has its own index.
-    let names: Vec<(String, String)> = if cfg.pisa_url.is_none() {
-        sqlx::query_as("select t.name, coalesce(d.type_text, '') from theorems t left join declarations d on d.id = t.latest_declaration_id where t.status in ('verified', 'conditional') and t.visibility = 'public' limit 50000")
-            .fetch_all(&db)
-            .await
-            .unwrap_or_default()
-    } else {
-        vec![]
-    };
-    let pisa = pisa::from_config(cfg.pisa_url.as_deref(), names);
+    if cfg.pisa_url.is_none() {
+        tracing::warn!(
+            "QED_PISA_URL is not set: /api/v1/check and check_lean answer not_available"
+        );
+    }
+    let pisa = pisa::from_config(cfg.pisa_url.as_deref());
     let bind = cfg.bind;
     let metrics_bind = cfg.metrics_bind;
     let blobs: Option<Arc<dyn qed_core::blob::BlobStore>> = match &cfg.blobs {

@@ -14,6 +14,7 @@ use crate::metrics::Metrics;
 use crate::og::OgCache;
 use crate::pisa::Pisa;
 use crate::ratelimit::RateLimiter;
+use crate::toolchain::{HttpRepoFiles, RepoFiles};
 
 /// Everything a handler needs.
 pub struct AppState {
@@ -21,6 +22,8 @@ pub struct AppState {
     pub cfg: Config,
     pub assets: Assets,
     pub pisa: Arc<dyn Pisa>,
+    /// Reads a submitted repository's `lean-toolchain` at its commit.
+    pub repo_files: Arc<dyn RepoFiles>,
     pub limiter: RateLimiter,
     pub og: OgCache,
     pub metrics: Metrics,
@@ -43,6 +46,7 @@ impl AppState {
             cfg,
             assets: Assets::load(),
             pisa,
+            repo_files: Arc::new(HttpRepoFiles::default()),
             limiter: RateLimiter::default(),
             og: OgCache::default(),
             metrics: Metrics::default(),

@@ -11,7 +11,6 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use qed_web::config::Config;
-use qed_web::pisa::FakePisa;
 use qed_web::state::AppState;
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -105,7 +104,33 @@ impl App {
     }
 }
 
+/// A repository host that answers every `lean-toolchain` read with `0`.
+pub struct FakeRepoFiles(pub qed_web::toolchain::Toolchain);
+
+#[async_trait::async_trait]
+impl qed_web::toolchain::RepoFiles for FakeRepoFiles {
+    async fn lean_toolchain(&self, _repo: &str, _commit: &str) -> qed_web::toolchain::Toolchain {
+        self.0.clone()
+    }
+}
+
+/// The toolchain the fake host answers by default; the seed has an environment for it.
+pub const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
+
+/// The site on a freshly seeded database, with a repository host that answers [`TOOLCHAIN`].
 pub async fn app(pool: &PgPool) -> App {
+    seed(pool).await;
+    app_with(
+        pool,
+        Arc::new(FakeRepoFiles(qed_web::toolchain::Toolchain::Named(
+            TOOLCHAIN.into(),
+        ))),
+    )
+    .await
+}
+
+/// Seed the development fixtures, once per database.
+pub async fn seed(pool: &PgPool) {
     qed_web::seed::run(
         pool,
         &qed_web::seed::Options {
@@ -119,16 +144,22 @@ pub async fn app(pool: &PgPool) -> App {
         .execute(pool)
         .await
         .expect("vacuum");
+}
+
+/// The site on a seeded database, with `files` as the repository host.
+pub async fn app_with(pool: &PgPool, files: Arc<dyn qed_web::toolchain::RepoFiles>) -> App {
     let names: Vec<(String, String)> =
         sqlx::query_as("select name, '' from theorems where status in ('verified','conditional')")
             .fetch_all(pool)
             .await
             .expect("names");
-    let st = Arc::new(AppState::new(
+    let mut st = AppState::new(
         pool.clone(),
         Config::for_tests("unused"),
-        Arc::new(FakePisa::new(names)),
-    ));
+        Arc::new(fake_pisa::FakePisa::new(names)),
+    );
+    st.repo_files = files;
+    let st = Arc::new(st);
     st.set_fixtures(true);
     App {
         router: qed_web::app(st),
@@ -222,3 +253,9 @@ pub fn check_head(path: &str, r: &Resp, indexable: bool) {
         "{path} has an inline style, which the CSP forbids"
     );
 }
+
+// The fake PISA that only tests may use; it names these types as `super::…`.
+#[allow(unused_imports)]
+pub use qed_web::pisa::{CheckRequest, Pisa, PisaError, PisaHealth, SearchHit};
+#[path = "../../src/fake_pisa.rs"]
+pub mod fake_pisa;

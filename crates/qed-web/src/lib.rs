@@ -23,6 +23,7 @@ pub mod seed;
 pub mod seo;
 pub mod state;
 pub mod submit;
+pub mod toolchain;
 pub mod util;
 
 use std::time::Duration;

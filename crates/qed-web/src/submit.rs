@@ -11,6 +11,7 @@ use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::toolchain::{RepoFiles, Toolchain};
 use crate::util::sha256_hex;
 
 /// Hosts QED fetches repositories from.
@@ -179,6 +180,26 @@ async fn insert(
     .fetch_optional(&mut *tx)
     .await?;
     let (candidate_id, state, existing) = match found {
+        // A submission that was skipped or ended in a fault is tried again, with the payload of
+        // this submission (its toolchain, say); a verdict stands.
+        Some((id, state)) if state == "skipped" || state == "fault" => {
+            sqlx::query(
+                "update candidates set payload = $2, state = 'queued', reason = null, updated_at = now() where id = $1",
+            )
+            .bind(id)
+            .bind(&payload)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "insert into jobs (kind, payload, priority, idempotency_key, cost_class)
+                 values ('verify', $1, 100, $2, 'L')",
+            )
+            .bind(serde_json::json!({"candidate": id.to_string(), "via": via.as_str()}))
+            .bind(format!("verify:{id}:resubmission:{}", Uuid::new_v4()))
+            .execute(&mut *tx)
+            .await?;
+            (id, "queued".to_string(), true)
+        }
         Some((id, state)) => (id, state, true),
         None => {
             // The repository's own project, found by host, owner and repository; a submission
@@ -239,9 +260,53 @@ pub fn ip_hash(salt: &str, ip: &str) -> String {
     sha256_hex(format!("{salt}\n{ip}").as_bytes())
 }
 
-/// Submit a repository at a commit.
+/// The toolchains QED has environments for, as the worker registered them.
+pub async fn supported_toolchains(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("select distinct toolchain from environments order by toolchain")
+        .fetch_all(pool)
+        .await
+}
+
+/// Why the repository's toolchain cannot be checked, or `None` when it can.
+fn toolchain_problem(found: &Toolchain, supported: &[String], commit: &str) -> Option<Invalid> {
+    let list = if supported.is_empty() {
+        "none yet".to_string()
+    } else {
+        supported.join(", ")
+    };
+    match found {
+        Toolchain::Named(t) if supported.iter().any(|s| s == t) => None,
+        Toolchain::Named(t) => Some(Invalid {
+            field: "repository",
+            code: "unsupported_toolchain",
+            message: format!(
+                "The repository asks for {t} in lean-toolchain. QED checks these toolchains now: {list}."
+            ),
+            next: "Move the project to one of these toolchains, commit, and submit the new commit."
+                .into(),
+        }),
+        Toolchain::Missing => Some(Invalid {
+            field: "repository",
+            code: "no_toolchain",
+            message: format!(
+                "QED found no lean-toolchain file in this repository at commit {commit}."
+            ),
+            next: "Check that the repository is public and has this commit, and that lean-toolchain sits at its root and names a Lean release, such as leanprover/lean4:v4.36.0.".into(),
+        }),
+        Toolchain::Unreachable(_) => Some(Invalid {
+            field: "repository",
+            code: "unreachable",
+            message: "QED could not reach the repository's host to read lean-toolchain.".into(),
+            next: "Send the submission again in a minute.".into(),
+        }),
+    }
+}
+
+/// Submit a repository at a commit. Its `lean-toolchain` at the commit decides whether QED can
+/// check it, and the worker chooses the environment from it.
 pub async fn repository(
     pool: &PgPool,
+    files: &dyn RepoFiles,
     repo: &str,
     commit: &str,
     via: Via,
@@ -267,9 +332,20 @@ pub async fn repository(
             }]));
         }
     };
+    let found = files.lean_toolchain(&r, &c).await;
+    if let Toolchain::Unreachable(why) = &found {
+        tracing::warn!(repository = %r, error = %why, "reading lean-toolchain failed");
+    }
+    let supported = supported_toolchains(pool).await?;
+    if let Some(problem) = toolchain_problem(&found, &supported, &c) {
+        return Ok(Err(vec![problem]));
+    }
+    let Toolchain::Named(toolchain) = found else {
+        return Ok(Err(vec![]));
+    };
     let external_id = format!("{r}@{c}");
     let payload = serde_json::json!({
-        "repo": r, "commit": c,
+        "repo": r, "commit": c, "toolchain": toolchain,
         "spec": {"kind": "project", "source": "submissions", "external_id": external_id, "repo": r, "commit": c},
     });
     insert(
@@ -323,6 +399,33 @@ mod tests {
         assert!(normalise_repo("https://user:pw@github.com/a/b").is_err());
         assert!(normalise_repo("https://github.com/a").is_err());
         assert!(normalise_repo("https://github.com/a/b?x=1").is_err());
+    }
+
+    #[test]
+    fn toolchains_qed_cannot_check_are_refused() {
+        let have = vec!["leanprover/lean4:v4.36.0".to_string()];
+        let c = "0".repeat(40);
+        assert!(toolchain_problem(&Toolchain::Named(have[0].clone()), &have, &c).is_none());
+        let p = toolchain_problem(
+            &Toolchain::Named("leanprover/lean4:v4.20.0".into()),
+            &have,
+            &c,
+        )
+        .unwrap();
+        assert_eq!(p.code, "unsupported_toolchain");
+        assert!(p.message.contains("v4.20.0") && p.message.contains("v4.36.0"));
+        assert_eq!(
+            toolchain_problem(&Toolchain::Missing, &have, &c)
+                .unwrap()
+                .code,
+            "no_toolchain"
+        );
+        assert_eq!(
+            toolchain_problem(&Toolchain::Unreachable("x".into()), &have, &c)
+                .unwrap()
+                .code,
+            "unreachable"
+        );
     }
 
     #[test]

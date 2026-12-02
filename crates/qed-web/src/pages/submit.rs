@@ -100,6 +100,7 @@ pub async fn post(
     } else {
         submit::repository(
             &st.db,
+            st.repo_files.as_ref(),
             f.repository.as_deref().unwrap_or(""),
             f.commit.as_deref().unwrap_or(""),
             Via::Web,

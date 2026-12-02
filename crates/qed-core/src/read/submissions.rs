@@ -77,7 +77,7 @@ pub async fn listed_theorems(
 pub async fn queue_position(pool: &PgPool, candidate_id: Uuid) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "with mine as (select priority, run_after from jobs
-                       where state = 'queued' and payload->>'candidate_id' = $1::text
+                       where state = 'queued' and payload->>'candidate' = $1::text
                        order by priority, run_after limit 1)
          select (select count(*) from jobs j, mine
                  where j.state = 'queued' and (j.priority, j.run_after) < (mine.priority, mine.run_after)) + 1
