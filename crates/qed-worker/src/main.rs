@@ -390,7 +390,7 @@ async fn main() -> anyhow::Result<()> {
                         &serde_json::json!({"id": id, "agreement": agreement})
                     )?
                 ),
-                Err(e) => anyhow::bail!("{}: {e}", e.code()),
+                Err(e) => anyhow::bail!("{e}"),
             }
         }
         Cmd::Migrate | Cmd::Keygen => {}
