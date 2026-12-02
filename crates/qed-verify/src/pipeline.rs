@@ -644,6 +644,88 @@ async fn keep_export(ctx: &Context<'_>, path: &Path, bytes: u64) -> bool {
     bytes <= ctx.keep_exports_up_to && ctx.blobs.put_file(path).await.is_ok()
 }
 
+pub const ENV_REPLAY_SCHEMA: &str = "qed.environment-replay/v1";
+
+/// One replay of an environment's own library by every counting kernel. A run in this environment
+/// re-checks its own declarations; the library's declarations are checked here, once, and the
+/// environment row keeps the result.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct EnvReplay {
+    pub schema: String,
+    pub environment: String,
+    pub toolchain: String,
+    pub packages: BTreeMap<String, String>,
+    pub roots: Vec<String>,
+    pub result: RunResult,
+    pub started_at: String,
+    pub finished_at: String,
+    pub steps: Vec<StepRecord>,
+}
+
+/// Replay every module under `roots` (module kernels take each root as a prefix) and, when the
+/// profile has export kernels, one export of every declaration under them.
+pub async fn run_env_replay(ctx: &Context<'_>, roots: &[String]) -> anyhow::Result<EnvReplay> {
+    let started = now();
+    let mut rec = Recorder::new(ctx);
+    let w = &ctx.work;
+    for d in ["exports", "scratch"] {
+        mkdir(&w.join(d))?;
+    }
+    let lp = ctx.env.lean_path_with(&[]);
+    let needs_export = ctx
+        .env
+        .kernels
+        .iter()
+        .any(|k| k.counts && k.input == KernelInput::Export);
+    let export = w.join("exports/environment.ndjson");
+    if needs_export {
+        let mut argv = vec![ctx.env.exporter.display().to_string(), "--all".into()];
+        argv.extend(roots.iter().cloned());
+        let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
+        c.env = ctx.lean_env(&lp);
+        c.stdout_to = Some(export.clone());
+        c.rw.push(w.join("exports"));
+        rec.exec(
+            "export:environment",
+            StepKind::Export,
+            c,
+            true,
+            classify_export,
+            BTreeMap::new(),
+        )
+        .await;
+    }
+    // A library may declare its own axioms; which declarations rest on them is not this check's
+    // question, so the usual ones are permitted.
+    let axioms: Vec<String> = STANDARD_AXIOMS
+        .iter()
+        .chain(["sorryAx", "Lean.ofReduceBool", "Lean.trustCompiler"].iter())
+        .map(|a| a.to_string())
+        .collect();
+    kernels(
+        &mut rec,
+        ctx,
+        needs_export.then_some(export.as_path()),
+        roots,
+        &lp,
+        &w.join("scratch"),
+        &axioms,
+    )
+    .await;
+    let steps = rec.steps;
+    Ok(EnvReplay {
+        schema: ENV_REPLAY_SCHEMA.into(),
+        environment: ctx.env.id.clone(),
+        toolchain: ctx.env.toolchain.clone(),
+        packages: ctx.env.packages.clone(),
+        roots: roots.to_vec(),
+        result: RunResult::of_steps(&steps),
+        started_at: started,
+        finished_at: now(),
+        steps,
+    })
+}
+
 /// The export without the declarations that rest on axioms other than the standard three, for
 /// kernels that decline such axioms (con-leche exits 2 on a project's own axiom, and on `sorryAx`
 /// too, measured on v4.36.0). Written to `scratch` when anything is left out.
@@ -1630,6 +1712,9 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     mkdir(&wtmp)?;
     c.cwd = wtmp.clone();
     c.rw.push(wtmp.clone());
+    if remote {
+        fetch_network_env(&mut c, &wtmp)?;
+    }
     let (o, idx) = rec
         .exec(
             "fetch:source",
@@ -1659,11 +1744,10 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             .find(|l| l.len() == 40)
             .unwrap_or_default()
             .to_string();
-        toolchain_file = std::fs::read_to_string(fetched.join("lean-toolchain"))
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        manifest_sha256 = std::fs::read(fetched.join("lake-manifest.json"))
+        toolchain_file = local::read_capped(&fetched.join("lean-toolchain"), 4096)
+            .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+            .unwrap_or_default();
+        manifest_sha256 = local::read_capped(&fetched.join("lake-manifest.json"), 1 << 20)
             .map(|b| qed_core::sha256_hex(&b))
             .unwrap_or_default();
         let s = &mut rec.steps[idx as usize];
@@ -1681,10 +1765,103 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
                 "the project asks for {toolchain_file}; this environment is {}",
                 ctx.env.toolchain
             );
-        } else if has_dependencies(&fetched) {
-            s.verdict = StepVerdict::Fault;
-            s.reason = "the project requires packages; dependency fetch runs in the fetch pod in production (docs/verification.md) and is not wired into local runs".into();
         }
+    }
+    // 1b. Dependencies, at the manifest's revisions: the environment's own build of a package when
+    // it has the same revision, otherwise fetched with network access (git hosts and the Mathlib
+    // cache only, by NetworkPolicy in production) and built by Lake in the next step. An
+    // environment package is mounted read-only and mirrored as a tree of real directories and
+    // links to its files (`cp -as`), because Lake writes small trace files next to a package's
+    // compiled modules even when it has nothing to build.
+    let deps = if rec.decided() {
+        Vec::new()
+    } else {
+        manifest_packages(&fetched)
+    };
+    let gitconfig = wtmp.join("gitconfig");
+    let mut dep_libs: Vec<PathBuf> = Vec::new();
+    if !deps.is_empty() {
+        // The packages belong to other users; git must accept them. Only the sandbox reads this.
+        std::fs::write(&gitconfig, "[safe]\n\tdirectory = *\n")?;
+        let provided: Vec<(String, PathBuf)> = deps
+            .iter()
+            .filter(|d| ctx.env.packages.get(&d.name) == Some(&d.rev))
+            .filter_map(|d| {
+                ctx.env
+                    .packages_dir
+                    .as_ref()
+                    .map(|p| (d.name.clone(), p.join(&d.name)))
+            })
+            .filter(|(_, p)| p.is_dir())
+            .collect();
+        let fetch_mathlib = deps.iter().any(|d| d.name == "mathlib")
+            && !provided.iter().any(|(n, _)| n == "mathlib");
+        let mut argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "set -e; mkdir -p .lake/packages; for l in \"$@\"; do cp -as \"${l#*=}\" \".lake/packages/${l%%=*}\"; done; \
+             lake env true; if [ \"$QED_MATHLIB_CACHE\" = 1 ]; then lake exe cache get; fi"
+                .into(),
+            "fetch-dependencies".into(),
+        ];
+        argv.extend(provided.iter().map(|(n, p)| format!("{n}={}", p.display())));
+        let mut c = ctx.base_cmd(argv, &fetched);
+        c.env = ctx.lean_env(&ctx.env.lean_path_with(&[]));
+        c.env
+            .push(("GIT_CONFIG_GLOBAL".into(), gitconfig.display().to_string()));
+        c.env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
+        c.env.push((
+            "QED_MATHLIB_CACHE".into(),
+            if fetch_mathlib { "1" } else { "0" }.into(),
+        ));
+        fetch_network_env(&mut c, &wtmp)?;
+        c.network = true;
+        c.rw.push(fetched.clone());
+        c.ro.push(wtmp.clone());
+        if let Some(p) = &ctx.env.packages_dir {
+            c.ro.push(p.clone());
+        }
+        let mut outputs = BTreeMap::new();
+        outputs.insert(
+            "packages".into(),
+            json!(
+                deps.iter()
+                    .map(|d| json!({"name": d.name, "rev": d.rev, "url": d.url}))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        outputs.insert(
+            "from_environment".into(),
+            json!(provided.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()),
+        );
+        outputs.insert("mathlib_cache".into(), json!(fetch_mathlib));
+        rec.exec(
+            "fetch:dependencies",
+            StepKind::Fetch,
+            c,
+            true,
+            |o, head, work| match o.exit_code {
+                Some(0) => (StepVerdict::Ok, String::new()),
+                _ => (
+                    StepVerdict::Fault,
+                    format!(
+                        "the dependencies could not be fetched: {}",
+                        first_error(head, work)
+                    ),
+                ),
+            },
+            outputs,
+        )
+        .await;
+        dep_libs = deps
+            .iter()
+            .map(|d| {
+                fetched
+                    .join(".lake/packages")
+                    .join(&d.name)
+                    .join(".lake/build/lib/lean")
+            })
+            .collect();
     }
     // 2. Build with Lake, without a network.
     if rec.decided() {
@@ -1704,6 +1881,14 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             &fetched,
         );
         c.env = ctx.lean_env(&ctx.env.lean_path_with(&[]));
+        if !deps.is_empty() {
+            c.env
+                .push(("GIT_CONFIG_GLOBAL".into(), gitconfig.display().to_string()));
+            c.ro.push(wtmp.clone());
+            if let Some(p) = &ctx.env.packages_dir {
+                c.ro.push(p.clone());
+            }
+        }
         c.rw.push(fetched.clone());
         rec.exec(
             "build:project",
@@ -1734,7 +1919,9 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     };
     let export = w.join("exports/project.ndjson");
     let describe = w.join("exports/describe.jsonl");
-    let lp = ctx.env.lean_path_with(std::slice::from_ref(&build_lib));
+    let mut libs = vec![build_lib.clone()];
+    libs.extend(dep_libs.iter().filter(|p| p.is_dir()).cloned());
+    let lp = ctx.env.lean_path_with(&libs);
     for (name, out, extra) in [
         ("export:project", &export, vec![]),
         (
@@ -1919,12 +2106,62 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     })
 }
 
-fn has_dependencies(project: &Path) -> bool {
-    std::fs::read_to_string(project.join("lake-manifest.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v["packages"].as_array().map(|a| !a.is_empty()))
-        .unwrap_or(false)
+/// A package the project's manifest pins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Package {
+    name: String,
+    rev: String,
+    url: String,
+}
+
+/// The packages `lake-manifest.json` pins, read with a size cap. The manifest is untrusted: what is
+/// read here only decides which of the environment's packages to mount; Lake does the fetching in
+/// the sandbox. Names are restricted so that they stay single path segments.
+fn manifest_packages(project: &Path) -> Vec<Package> {
+    let Ok(bytes) = local::read_capped(&project.join("lake-manifest.json"), 1 << 20) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    v["packages"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| {
+                    let name = p["name"].as_str()?;
+                    let ok = !name.is_empty()
+                        && name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                    ok.then(|| Package {
+                        name: name.to_string(),
+                        rev: p["rev"].as_str().unwrap_or_default().to_string(),
+                        url: p["url"].as_str().unwrap_or_default().to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// For local runs behind an HTTP proxy: `QED_FETCH_PROXY` is passed to fetch steps, and the CA
+/// bundle at `QED_FETCH_CA` is copied next to them. In production fetch pods reach the allowed hosts
+/// directly, and neither is set.
+fn fetch_network_env(c: &mut Command, dir: &Path) -> anyhow::Result<()> {
+    if let Ok(proxy) = std::env::var("QED_FETCH_PROXY") {
+        for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+            c.env.push((k.into(), proxy.clone()));
+        }
+    }
+    if let Ok(ca) = std::env::var("QED_FETCH_CA") {
+        let dest = dir.join("ca.crt");
+        std::fs::copy(&ca, &dest)?;
+        for k in ["GIT_SSL_CAINFO", "SSL_CERT_FILE", "CURL_CA_BUNDLE"] {
+            c.env.push((k.into(), dest.display().to_string()));
+        }
+    }
+    Ok(())
 }
 
 /// Module names of the `.olean` files a build wrote, read from the directory listing alone.

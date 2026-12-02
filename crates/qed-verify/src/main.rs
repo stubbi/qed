@@ -48,6 +48,22 @@ struct RunArgs {
 enum Cmd {
     /// Verify a candidate (pair or project) and write its attestation.
     Run(RunArgs),
+    /// Replay an environment's own library (every module under the given roots) with every
+    /// counting kernel, once, and write the result for the environment's record.
+    EnvReplay {
+        #[arg(long)]
+        env: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Module roots to replay; each is a prefix (`Mathlib` covers every `Mathlib.*` module).
+        /// The environment's roots by default.
+        #[arg(long = "root")]
+        roots: Vec<String>,
+        #[arg(long, default_value = "qed-blobs")]
+        blobs: PathBuf,
+        #[arg(long, default_value = "bwrap")]
+        sandbox: String,
+    },
     /// Build the reference table of a toolchain's own constants: every constant of `Init`, which every
     /// module that is not a `prelude` file imports, so that no other module can declare one of its names.
     Reference {
@@ -160,6 +176,57 @@ fn main() -> anyhow::Result<()> {
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
     match cli.cmd {
         Cmd::Measure { .. } => unreachable!("handled before the runtime starts"),
+        Cmd::EnvReplay {
+            env,
+            out,
+            roots,
+            blobs,
+            sandbox,
+        } => {
+            let env = Environment::load(&env)?;
+            let (reference, reference_sha256) = Reference::load(&env.reference)?;
+            let executor = LocalExecutor::new(sandbox_of(&sandbox)?);
+            let blobs = LocalBlobStore::new(&blobs);
+            let run_id = uuid::Uuid::new_v4().to_string();
+            let work = PathBuf::from("/var/tmp").join(format!("qed-run-{run_id}"));
+            std::fs::create_dir_all(&work)?;
+            std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+            let ctx = Context {
+                env: &env,
+                reference: &reference,
+                reference_sha256,
+                executor: &executor,
+                blobs: &blobs,
+                observer: &PrintObserver,
+                work: work.clone(),
+                run_id,
+                runner: "qed".into(),
+                operated_by: "qed".into(),
+                keep_exports_up_to: 0,
+                limits: Limits::default(),
+            };
+            let roots = if roots.is_empty() {
+                env.roots.clone()
+            } else {
+                roots
+            };
+            let r = pipeline::run_env_replay(&ctx, &roots).await;
+            let _ = std::fs::remove_dir_all(&work);
+            let r = r?;
+            std::fs::write(&out, serde_json::to_vec_pretty(&r)?)?;
+            println!(
+                "{} {}",
+                r.result.as_str(),
+                qed_core::canonical::sha256_of_serializable(&r)?
+            );
+            if r.result != qed_core::run::RunResult::Pass {
+                std::process::exit(if r.result == qed_core::run::RunResult::Fail {
+                    1
+                } else {
+                    3
+                });
+            }
+        }
         Cmd::Run(args) => {
             let out = run(&args, "qed", "qed").await?;
             let a = &out.attestation;

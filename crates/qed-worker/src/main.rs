@@ -93,6 +93,8 @@ enum Cmd {
         #[arg(long)]
         local: bool,
     },
+    /// Store an environment replay (from `qed-verify env-replay`) on its environment's record.
+    RecordEnvReplay { file: PathBuf },
     /// Sign the log head now (and anchor it, if Rekor is configured).
     SignHead,
     /// Re-check every link of the log and the latest signed head.
@@ -327,6 +329,37 @@ async fn main() -> anyhow::Result<()> {
             }
             let n = sweep::enqueue_verify(&app.pool, &ids, "submit", 50).await?;
             println!("enqueued {n}");
+        }
+        Cmd::RecordEnvReplay { file } => {
+            let bytes = std::fs::read(&file)?;
+            let r: qed_verify::pipeline::EnvReplay = serde_json::from_slice(&bytes)?;
+            anyhow::ensure!(
+                r.schema == qed_verify::pipeline::ENV_REPLAY_SCHEMA,
+                "unknown schema {:?}; expected {}",
+                r.schema,
+                qed_verify::pipeline::ENV_REPLAY_SCHEMA
+            );
+            anyhow::ensure!(
+                r.result == qed_core::run::RunResult::of_steps(&r.steps),
+                "the replay's result does not follow from its steps"
+            );
+            let sha256 = qed_core::canonical::sha256_of_serializable(&r)?;
+            app.blobs.put(qed_core::canonical::to_vec_of(&r)?).await?;
+            let summary = serde_json::json!({"sha256": sha256, "result": r.result.as_str(), "roots": r.roots,
+                "started_at": r.started_at, "finished_at": r.finished_at,
+                "steps": r.steps.iter().map(|s| serde_json::json!({"name": s.name, "verdict": s.verdict, "wall_ms": s.wall_ms,
+                    "cpu_ms": s.cpu_ms, "peak_memory_bytes": s.peak_memory_bytes, "log": s.log.as_ref().map(|l| l.sha256.clone())})).collect::<Vec<_>>()});
+            anyhow::ensure!(
+                qed_core::db::registry::set_environment_replay(&app.pool, &r.environment, &summary)
+                    .await?,
+                "environment {} is not recorded yet; run one verification in it first",
+                r.environment
+            );
+            println!(
+                "recorded {} replay {sha256} for {}",
+                r.result.as_str(),
+                r.environment
+            );
         }
         Cmd::SignHead => {
             let s = signer::sign_and_anchor(&app).await?;
