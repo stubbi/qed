@@ -177,7 +177,7 @@
     <dt>Source</dt><dd><a href="{{ source_href }}">{{ source }}</a></dd>
     <dt>Licence</dt><dd>{{ project_licence }}</dd>
     {%- if let Some(r) = repo_url %}<dt>Repository</dt><dd><a href="{{ r }}">{{ r }}</a></dd>{% endif %}
-    {%- if let Some(c) = commit %}<dt>Commit</dt><dd>{% if let Some(h) = commit_href %}<a href="{{ h }}"><code>{{ c }}</code></a>{% else %}<code>{{ c }}</code>{% endif %}</dd>{% endif %}
+    {%- if let Some(c) = commit %}<dt>Commit</dt><dd>{% if let Some(h) = commit_href %}<a href="{{ h }}" title="{{ c }}"><code>{{ commit_short }}</code></a>{% else %}<code title="{{ c }}">{{ commit_short }}</code>{% endif %}</dd>{% endif %}
   </dl>
   <p class="small dim mt">The proof is the work of the project's authors. QED only checked it.</p>
 </section>
@@ -186,7 +186,7 @@
   <dl class="kv">
     <dt>Toolchain</dt><dd><code>{{ toolchain }}</code></dd>
     {%- for p in packages %}
-    <dt>{{ p.name }}</dt><dd>{% if let Some(h) = p.href %}<a href="{{ h }}"><code>{{ p.rev }}</code></a>{% else %}<code>{{ p.rev }}</code>{% endif %}</dd>
+    <dt>{{ p.name }}</dt><dd>{% if let Some(h) = p.href %}<a href="{{ h }}" title="{{ p.rev }}"><code>{{ p.short }}</code></a>{% else %}<code title="{{ p.rev }}">{{ p.short }}</code>{% endif %}</dd>
     {%- endfor %}
     {%- if !environment_id.is_empty() %}<dt>Environment</dt><dd><code>{{ environment_id }}</code></dd>{% endif %}
     {%- if let Some(d) = image_digest %}<dt>Image</dt><dd><code>{{ d }}</code></dd>{% endif %}

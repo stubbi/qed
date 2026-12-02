@@ -914,8 +914,9 @@ impl Writer {
                     .await?;
                 continue;
             }
-            if result == "fail" {
-                // A failed build produces no declarations; the theorem is recorded as failed.
+            if result != "pass" {
+                // A failed or faulted run lists nothing; the theorem is recorded as not listed.
+                let status = if result == "fail" { "failed" } else { "pending" };
                 let d = self
                     .declaration(v, name, Some(module), None, ty, &axs, Some(doc), &[])
                     .await?;
@@ -927,7 +928,7 @@ impl Writer {
                     &fields,
                     d,
                     v,
-                    "failed",
+                    status,
                     None,
                     None,
                     Some(doc),
@@ -1010,6 +1011,11 @@ impl Writer {
             let Some(a) = r["attestation"].as_object() else {
                 continue;
             };
+            // Steps of reductions state a hypothesis as a definition; the fixtures list only
+            // proofs of a problem's main statement.
+            if !a.get("subject").and_then(|x| x["target"].as_str()).unwrap_or("").ends_with(".main") {
+                continue;
+            }
             let key = r["key"].as_str().unwrap_or_default();
             let cand = by_ext.get(key).copied();
             let a = Value::Object(a.clone());

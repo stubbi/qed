@@ -190,7 +190,12 @@ th:last-child, td:last-child { padding-right: 0; }
 .tlist { list-style: none; padding: 0; margin: 0; }
 .tlist > li { border-bottom: 1px solid var(--rule); padding: 11px 0 12px; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 12px; }
 .tlist > li:first-child { border-top: 1px solid var(--ink); }
-.tlist .strip { margin-top: 5px; grid-row: span 3; }
+.tlist .strip { margin-top: 5px; grid-row: span 4; }
+.tlist .tt { font: italic 400 15.5px/1.4 var(--display); color: var(--ink-2); }
+@media (max-width: 640px) {
+  .tlist > li { grid-template-columns: minmax(0, 1fr); }
+  .tlist .strip { grid-row: auto; margin: 0 0 4px; }
+}
 .tlist .tn { font: 400 15px/1.4 var(--mono); overflow-wrap: anywhere; }
 .tlist .tn a { text-decoration: none; color: var(--ink); }
 .tlist .tn a:hover { text-decoration: underline; }
@@ -210,7 +215,7 @@ th:last-child, td:last-child { padding-right: 0; }
 
 /* ---- home ---- */
 .hero { padding: 6px 0 8px; }
-.hero h1 { max-width: 20ch; }
+.hero h1 { max-width: 27ch; }
 .bigsearch { display: flex; max-width: 680px; margin-top: 18px; }
 .bigsearch input { flex: 1 1 auto; min-width: 0; font-size: 17px; padding: 12px 14px; min-height: 50px; border-radius: 4px 0 0 4px; }
 .bigsearch button { border-radius: 0 4px 4px 0; min-height: 50px; padding: 0 18px; }
@@ -250,7 +255,7 @@ pre.cmd { font: 400 13.5px/1.6 var(--mono); background: var(--code-bg); border: 
 .doc .who { font: 600 12.5px/1.2 var(--body); letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-3); display: block; margin-bottom: 6px; }
 .kernels { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 14px; }
 @media (min-width: 640px) { .kernels { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-@media (min-width: 1040px) { .kernels { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
+@media (min-width: 1500px) { .kernels { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
 .kernels li { padding: 10px 0 10px; border-top: 1px solid var(--rule); display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 10px; align-items: start; }
 .kernels .k { width: 15px; height: 22px; border: 2px solid var(--line); grid-row: span 3; margin-top: 2px; }
 .kernels b { font-weight: 600; font-size: 14.5px; }

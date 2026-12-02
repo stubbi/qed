@@ -40,6 +40,7 @@ pub struct LinkView {
 pub struct Pkg {
     pub name: String,
     pub rev: String,
+    pub short: String,
     pub href: Option<String>,
 }
 
@@ -75,6 +76,7 @@ pub struct TheoremPage {
     pub verifier_version: String,
     pub packages: Vec<Pkg>,
     pub commit: Option<String>,
+    pub commit_short: String,
     pub commit_href: Option<String>,
     pub run_href: Option<String>,
     pub log_seq: Option<i64>,
@@ -306,6 +308,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
                     Pkg {
                         href: url.and_then(|u| util::commit_url(&u, &rev)),
                         name: k.clone(),
+                        short: util::short(&rev, 12),
                         rev,
                     }
                 })
@@ -484,6 +487,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             (Some(r), Some(c)) => util::commit_url(r, c),
             _ => None,
         },
+        commit_short: commit.as_deref().map(|c| util::short(c, 12)).unwrap_or_default(),
         commit,
         run_href: t.verification_id.map(|v| format!("/v/{v}")),
         log_seq: t.log_seq,

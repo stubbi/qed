@@ -37,6 +37,8 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     let started = std::time::Instant::now();
     let s = seed::run(&pool, &opts).await?;
+    // Fresh statistics and visibility maps, so the first page loads use the indexes.
+    sqlx::query("vacuum analyze").execute(&pool).await?;
     println!(
         "seeded {} theorems, {} verifications, {} candidates, {} log entries in {:.1} s. All verdicts are development fixtures.",
         s.theorems,
