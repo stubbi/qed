@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::{Discovery, Found, ProjectInfo, SourceAdapter, SourceInfo};
 
-/// A project candidate for `repo` at `commit`.
+/// A project candidate for `repo` (an https URL) at `commit`.
 pub fn project_candidate(
     source: &str,
     repo: &str,
@@ -18,6 +18,33 @@ pub fn project_candidate(
         repo.starts_with("https://") && !repo.contains(char::is_whitespace),
         "a repository is an https URL; got {repo:?}"
     );
+    candidate(source, repo, commit, provenance)
+}
+
+/// A project candidate for a repository on this machine, for local runs: the operator chose the
+/// path, and the fetch step mounts it read-only.
+pub fn local_project_candidate(
+    source: &str,
+    repo: &std::path::Path,
+    commit: &str,
+    provenance: Value,
+) -> anyhow::Result<Found> {
+    anyhow::ensure!(
+        repo.is_absolute(),
+        "a local repository is an absolute path; got {}",
+        repo.display()
+    );
+    let repo = repo
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("the path is not UTF-8"))?;
+    anyhow::ensure!(
+        !repo.contains(char::is_whitespace),
+        "the path has white space: {repo:?}"
+    );
+    candidate(source, repo, commit, provenance)
+}
+
+fn candidate(source: &str, repo: &str, commit: &str, provenance: Value) -> anyhow::Result<Found> {
     anyhow::ensure!(
         commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
         "a commit is 40 hex digits; got {commit:?}"

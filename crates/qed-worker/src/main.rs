@@ -89,6 +89,9 @@ enum Cmd {
         environment: Option<String>,
         #[arg(long, default_value = "S")]
         cost_class: String,
+        /// The repository is a path on this machine (local runs only).
+        #[arg(long)]
+        local: bool,
     },
     /// Sign the log head now (and anchor it, if Rekor is configured).
     SignHead,
@@ -289,13 +292,19 @@ async fn main() -> anyhow::Result<()> {
             commit,
             environment,
             cost_class,
+            local,
         } => {
-            let mut f = ingest::git_repo::project_candidate(
-                &source_id,
-                &repo,
-                &commit,
-                serde_json::json!({"repository": repo, "commit": commit}),
-            )?;
+            let provenance = serde_json::json!({"repository": repo, "commit": commit});
+            let mut f = if local {
+                ingest::git_repo::local_project_candidate(
+                    &source_id,
+                    std::path::Path::new(&repo),
+                    &commit,
+                    provenance,
+                )?
+            } else {
+                ingest::git_repo::project_candidate(&source_id, &repo, &commit, provenance)?
+            };
             f.environment = environment;
             let adapter = Single(source_id, f);
             let ids = ingest::store(

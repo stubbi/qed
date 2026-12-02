@@ -314,6 +314,20 @@ async fn upsert_theorem(
     .bind(visibility)
     .execute(&mut **tx)
     .await?;
+    // The title is the docstring's first paragraph, shown as the author's words. Search covers the
+    // name's parts and the title.
+    sqlx::query(
+        "update theorems t
+         set title = nullif(split_part(trim(coalesce(d.docstring, '')), E'\n\n', 1), ''),
+             search = setweight(to_tsvector('simple', replace(t.name, '.', ' ')), 'A')
+                   || setweight(to_tsvector('english', split_part(trim(coalesce(d.docstring, '')), E'\n\n', 1)), 'B')
+         from declarations d
+         where t.project_id = $1 and t.name = $2 and d.id = t.latest_declaration_id",
+    )
+    .bind(project_id)
+    .bind(name)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
