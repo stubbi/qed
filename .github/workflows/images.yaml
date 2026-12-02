@@ -210,8 +210,8 @@ jobs:
           repositories: cloud
           permission-contents: write
 
-      # The dispatch is a wake-up, not a credential: stubbi/cloud pins a digest only after cosign
-      # verified that this workflow signed it on main.
+      # The dispatch carries no trust: stubbi/cloud pins a digest only after cosign verified that
+      # this workflow signed it on main.
       - name: Send image-published for each image
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
