@@ -184,6 +184,7 @@ eight; five are fixed by moving to kube 5.2 (with k8s-openapi 0.29) and object_s
 | `cargo fmt --all --check` | clean |
 | `cargo clippy --all-targets -- -D warnings` | clean |
 | `cargo test --all` against Postgres 16, one crate at a time | 29 test binaries, 257 tests pass; the 49 attacks skip without `QED_TEST_ENV` |
+| the attack corpus, `QED_TEST_ENV` = the v4.33.1 core environment, one test at a time | 49 of 49 end non-pass with the reason each test names (408 s) |
 | `cargo deny check` (cargo-deny 0.18.9, advisory database of 2 Dec 2026, offline) | licences, bans, sources ok; advisories: the three above |
 | pipeline tests (`scripts/tests`) | 87 pass |
 | mutation check (`scripts/tests/mutate.py`) | 37 of 37 caught |
