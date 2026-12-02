@@ -111,6 +111,7 @@ name = "qed-verify"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "qed-core",
  "serde",
  "serde_json",
 ]
@@ -120,6 +121,7 @@ name = "qed-web"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "qed-core",
  "serde",
  "serde_json",
 ]
@@ -129,6 +131,7 @@ name = "qed-worker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "qed-core",
  "serde",
  "serde_json",
 ]

@@ -1,5 +1,7 @@
 //! Domain types, database access, hashing and the attestation log shared by every QED service.
 
+pub mod build;
+
 use sha2::{Digest, Sha256};
 
 /// Hex SHA-256 of bytes.
