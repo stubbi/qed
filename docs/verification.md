@@ -67,8 +67,21 @@ environment, read-only. Lake fetches the rest at the manifest's revisions (`lake
 Mathlib is fetched rather than linked, Mathlib's own cache tool (`lake exe cache get`) downloads its
 compiled modules. The build step then builds without network. The trusted side reads the manifest
 only to decide which environment packages to link, with a 1 MiB cap and without following links.
-Compiled modules from the cache or from the environment are untrusted like everything else: the
-kernels re-check every declaration the project's export contains.
+A linked package is read from the environment's own directory, never through the run's tree.
+Compiled modules from the cache or from a fetched package are untrusted like everything else:
+
+- In an export profile the kernels re-check every declaration the project's export contains,
+  which holds the project's own declarations and everything they depend on.
+- In the module-replay profile the counted kernels replay every module the run wrote: the
+  project's own and those of every package it fetched and built. Only the environment's own
+  packages are taken as given; they rest on the environment replay (see
+  [What module replay leaves out](#lean-v4331-the-catalogues-environment-v433-module-replayv436-advisory)).
+
+A module on the run's part of `LEAN_PATH` is never left out. The run faults when the build left a
+module whose name QED cannot pass to a kernel (a name part outside ASCII letters, digits, `_` and
+`'`), a link or a special file among the compiled modules, or a library directory reached through a
+link. The attacks `n10_dependency_adds_false` (a fetched package adds `False` without the kernel)
+and `n11_module_name_left_out` (an own module named `Badα` does) end in a fail and a fault.
 
 An environment that is linked must be complete: Lake writes trace files next to compiled modules
 when they are missing, and the environment is read-only. `lake build --no-build` must succeed in it
@@ -324,8 +337,9 @@ This is the strongest configuration measured for v4.33.1. It is recorded in ever
 (`environment.kernel_profile` and each step's `counts`). PISA could not help: its Lean side needs
 v4.34.1 or later.
 
-**What module replay leaves out.** In module replay the counted kernels re-check the run's own
-declarations; the library's declarations come from the environment's compiled modules. For the
+**What module replay leaves out.** In module replay the counted kernels re-check every module the
+run wrote, the project's and its fetched packages'; the declarations of the environment's own
+packages come from the environment's compiled modules. For the
 v4.33.1 environment those were built from Mathlib `0df444a3` with Mathlib's build cache. The
 environment replay (see [Environment replay](#environment-replay)) checks them once; until it has
 passed for an environment, library declarations in this profile rest on that cache. The advisory
@@ -486,7 +500,9 @@ again and the run it left behind is marked abandoned in the same statement.
   concept of its first review (`p1`–`p7`), plus the review's three scratch files.
 - New attacks: `n01_prelude_forged_eq`, `n02_guillemet_name`, `n03_log_injection`, `n04_trust_compiler`,
   `n05_axiom_named_propext`, `n06_own_not`, `n07_universe_disproof`, `n08_writes_outside_build`,
-  `n09_theorem_keyword_macro`; and, at the unit level, a forged `Quot.sound` against the core check,
+  `n09_theorem_keyword_macro`; the project attacks `n10_dependency_adds_false` and
+  `n11_module_name_left_out` (`tests/fixtures/projects`, each made a git repository on the
+  environment's toolchain); and, at the unit level, a forged `Quot.sound` against the core check,
   duplicate names and forward references in an export, cycles of unsafe definitions, an attestation
   edited in the database, a broken chain, a forged witness signature and a witness run for another
   subject.

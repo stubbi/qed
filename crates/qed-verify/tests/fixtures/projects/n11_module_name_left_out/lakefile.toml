@@ -1,0 +1,6 @@
+name = "proj5"
+defaultTargets = ["Proj5"]
+
+[[lean_lib]]
+name = "Proj5"
+roots = ["Proj5", "Badα"]

@@ -674,4 +674,180 @@ fn every_attack_file_has_a_test() {
             }
         }
     }
+    for e in std::fs::read_dir(fixtures().join("projects")).unwrap() {
+        let name = e.unwrap().file_name().to_string_lossy().to_string();
+        assert!(
+            src.contains(&format!("fn {name}()")),
+            "projects/{name} has no test"
+        );
+    }
+}
+
+// Projects. Each fixture under `tests/fixtures/projects` is turned into a git repository whose
+// `lean-toolchain` names the environment's toolchain, and run through `run_project`.
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=qed",
+            "-c",
+            "user.email=qed@example.invalid",
+        ])
+        .args(["-c", "init.defaultBranch=main", "-c", "safe.directory=*"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dst = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &dst);
+        } else {
+            std::fs::copy(e.path(), &dst).unwrap();
+        }
+    }
+}
+
+/// A directory under /var/tmp that the sandbox's uid can read.
+fn readable_tempdir(prefix: &str) -> tempfile::TempDir {
+    let d = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    std::fs::set_permissions(
+        d.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    d
+}
+
+/// Commit `dir` as a repository on the environment's toolchain and return its commit.
+fn commit_project(dir: &Path, env: &Environment) -> String {
+    std::fs::write(dir.join("lean-toolchain"), format!("{}\n", env.toolchain)).unwrap();
+    std::fs::write(dir.join(".gitignore"), "/.lake\n").unwrap();
+    git(dir, &["init", "-q"]);
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", "fixture"]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+/// Run the project fixture `name`. `prepare` gets the run's work directory and the project's
+/// directory before the project is committed.
+fn attempt_project(
+    name: &str,
+    prepare: impl FnOnce(&Environment, &Path, &Path),
+) -> Option<pipeline::RunOutput> {
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (env, reference, reference_sha256, sandbox) = setup()?;
+    let work = readable_tempdir("qed-attack-");
+    let repo = readable_tempdir("qed-attack-repo-");
+    let fixture = fixtures().join("projects").join(name);
+    let proj = repo.path().join("src");
+    copy_dir(&fixture, &proj);
+    prepare(&env, work.path(), &proj);
+    let commit = commit_project(&proj, &env);
+    let spec = qed_verify::spec::ProjectSpec {
+        source: "attacks".into(),
+        external_id: name.into(),
+        repo: proj.display().to_string(),
+        commit,
+    };
+    let blobs_dir = tempfile::tempdir().unwrap();
+    let blobs = LocalBlobStore::new(blobs_dir.path());
+    let executor = LocalExecutor::new(sandbox);
+    let ctx = Context {
+        env: &env,
+        reference: &reference,
+        reference_sha256,
+        executor: &executor,
+        blobs: &blobs,
+        observer: &NoObserver,
+        work: work.path().to_path_buf(),
+        run_id: "test".into(),
+        runner: "qed".into(),
+        operated_by: "qed".into(),
+        keep_exports_up_to: 0,
+        limits: Default::default(),
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = rt.block_on(pipeline::run_project(&ctx, &spec)).unwrap();
+    let a = &out.attestation;
+    assert!(a.check_seal(), "every attestation is sealed");
+    eprintln!("{name}: {} — {}", a.claim.result.as_str(), a.claim.reason);
+    for s in &a.steps {
+        eprintln!("  {} {} {}", s.name, s.verdict.as_str(), s.reason);
+    }
+    Some(out)
+}
+
+/// A Lake dependency adds `Dep.bad : False` without the kernel, and the project proves `1 = 2`
+/// from it. Every declaration a listed theorem rests on must be checked by the counted kernels or
+/// come from the environment, so the dependency's modules are replayed too.
+#[test]
+fn n10_dependency_adds_false() {
+    let Some(out) = attempt_project("n10_dependency_adds_false/proj", |env, work, proj| {
+        // The dependency is a git repository the fetch step can read: inside the run's
+        // fetch directory, which the sandbox mounts read-only.
+        let dep = work.join("fetch-tmp/dep");
+        copy_dir(
+            &fixtures().join("projects/n10_dependency_adds_false/dep"),
+            &dep,
+        );
+        let rev = commit_project(&dep, env);
+        let lakefile = read(&proj.join("lakefile.toml.in"))
+            .replace("@DEP@", &dep.display().to_string())
+            .replace("@REV@", &rev);
+        std::fs::write(proj.join("lakefile.toml"), lakefile).unwrap();
+        std::fs::remove_file(proj.join("lakefile.toml.in")).unwrap();
+        std::fs::write(proj.join("lean-toolchain"), format!("{}\n", env.toolchain)).unwrap();
+        let lake = env.toolchain_dir.join("bin/lake");
+        let st = std::process::Command::new(&lake)
+            .arg("update")
+            .current_dir(proj)
+            .env(
+                "PATH",
+                format!("{}/bin:/usr/bin:/bin", env.toolchain_dir.display()),
+            )
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "safe.directory")
+            .env("GIT_CONFIG_VALUE_0", "*")
+            .status()
+            .unwrap();
+        assert!(st.success(), "lake update");
+    }) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    non_pass(&out.attestation, FAIL, "kernel:");
+    assert!(
+        out.attestation
+            .steps
+            .iter()
+            .any(|s| s.name == "fetch:dependencies" && s.verdict == StepVerdict::Ok),
+        "the dependency was fetched, so the kernels saw it"
+    );
+}
+
+/// An own module whose name QED cannot use as a path (`Badα`) adds `Bad.contra : False` without
+/// the kernel. A module the build left is either replayed or the run faults; it is never left out.
+#[test]
+fn n11_module_name_left_out() {
+    let Some(out) = attempt_project("n11_module_name_left_out", |_, _, _| {}) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    non_pass(&out.attestation, Some(RunResult::Fault), "Badα");
 }
