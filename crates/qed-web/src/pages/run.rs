@@ -179,7 +179,11 @@ pub fn head_view(st: &AppState, h: &Head) -> HeadView {
         key_id: h.key_id.clone(),
         signature: h.signature.clone(),
         valid: head_valid(st, h),
-        message_cmd: format!("printf 'qed-log-head/v1\\n{}\\n{}' > head.txt", h.seq, h.head),
+        message_cmd: format!(
+            "printf 'qed-log-head/v1\\n%s\\n%s' {} {} > head.txt",
+            h.seq,
+            crate::shell::quote(&h.head)
+        ),
         rekor_index: rekor.as_ref().map(|r| r.log_index),
         rekor_uuid: rekor.as_ref().and_then(|r| r.uuid.clone()),
         rekor_url: rekor.as_ref().map(|r| r.url.clone().unwrap_or_else(|| format!("https://search.sigstore.dev/?logIndex={}", r.log_index))),
@@ -458,8 +462,9 @@ pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError
 }
 
 fn reproduce(st: &AppState, v: &Verification) -> String {
+    use crate::shell::{comment, quote};
     let id = v.id;
-    let tc = v.toolchain.clone().unwrap_or_else(|| "<toolchain>".into());
+    let tc = comment(&v.toolchain.clone().unwrap_or_else(|| "<toolchain>".into()));
     match (&v.project_repo_url, &v.commit) {
         (Some(repo), Some(commit)) => {
             let dir = repo
@@ -470,9 +475,12 @@ fn reproduce(st: &AppState, v: &Verification) -> String {
                 .unwrap_or("project")
                 .to_string();
             format!(
-                "git clone {repo} && cd {dir} && git checkout {commit} && lake build && lake env leanchecker --fresh\n\
+                "git clone {} && cd {} && git checkout {} && lake build && lake env leanchecker --fresh\n\
                  # The run used {tc}. The record of QED's run, to compare against:\n\
                  curl -s {origin}/api/v1/verifications/{id} | jq '.steps[] | {{name, status, exit_code}}'",
+                quote(repo),
+                quote(&dir),
+                quote(commit),
                 origin = st.cfg.origin
             )
         }

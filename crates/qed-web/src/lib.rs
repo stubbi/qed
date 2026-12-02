@@ -21,6 +21,7 @@ pub mod ratelimit;
 pub mod render;
 pub mod seed;
 pub mod seo;
+pub mod shell;
 pub mod state;
 pub mod submit;
 pub mod util;
