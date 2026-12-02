@@ -23,8 +23,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
 qed-core = { path = "crates/qed-core" }
-# Engine (trust core): signing, transparency log, object storage, Kubernetes, CLI.
 qed-verify = { path = "crates/qed-verify" }
+qed-doi = { path = "crates/qed-doi" }
+qed-review = { path = "crates/qed-review" }
 async-trait = "0.1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
@@ -39,6 +40,21 @@ tempfile = "3"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
 prometheus = { version = "0.14", default-features = false }
 rand = "0.8"
+getrandom = "0.3"
+libc = "0.2"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "compression-br", "cors", "trace", "set-header", "timeout", "catch-panic"] }
+askama = "0.16"
+rust-embed = "8"
+rmcp = { version = "3.12", default-features = false, features = ["server", "base64", "transport-streamable-http-server", "schemars"] }
+schemars = "1"
+resvg = "0.50"
+tokio-stream = "0.1"
+percent-encoding = "2"
+httpdate = "1"
+mime_guess = "2"
+url = "2"
+http-body-util = "0.1"
 
 [profile.release]
 lto = "thin"

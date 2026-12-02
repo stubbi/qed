@@ -7,10 +7,10 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-async-trait = "0.1"
+async-trait.workspace = true
 chrono.workspace = true
-getrandom = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+getrandom.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
@@ -19,5 +19,5 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+axum.workspace = true
 tokio.workspace = true
