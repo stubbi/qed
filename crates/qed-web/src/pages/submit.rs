@@ -54,7 +54,7 @@ fn page(st: &Shared, form: SubmitForm, errors: Vec<Invalid>) -> SubmitPage {
         st,
         "/submit",
         "Submit to QED",
-        "Send QED a Lean repository at a commit, or a challenge and a solution. QED builds it in a sandbox, replays it through six kernels and checks its axioms. Only what passes is listed.",
+        "Send QED a public Lean repository at a commit. QED builds it in a sandbox, replays it through the kernels that count for its Lean version and checks its axioms. Only what passes is listed.",
     );
     SubmitPage {
         meta,

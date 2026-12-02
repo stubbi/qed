@@ -287,7 +287,7 @@ pub async fn llms(State(st): State<Shared>) -> Response {
          - [Search]({o}/search?q=prime): find theorems by Lean name, words or meaning\n\
          - [REST API]({o}/api.md): search theorems, read statements, axioms and verifications; OpenAPI at {o}/api/openapi.json\n\
          - [MCP server]({o}/mcp.md): the same tools for agents, at {o}/mcp\n\
-         - [Submit]({o}/submit.md): a repository and commit, or a challenge and a solution\n\n\
+         - [Submit]({o}/submit.md): a public repository at a commit\n\n\
          ## Evidence\n\n\
          - [Log]({o}/log.md): the hash-chained attestation log and its signed head\n\
          - [Run a witness]({o}/witness.md): repeat QED's runs and post signed results\n\
