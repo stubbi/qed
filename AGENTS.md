@@ -12,13 +12,20 @@ A source's own claim that something compiles is never enough to list it.
 
 QED is meant to become core infrastructure for science in the age of machine-made proofs: the
 place where people and agents find out what has been proved in Lean, under which assumptions,
-checked by what, and when. Everything else in this file serves that.
+checked by what, and when. It must be the biggest collection of verified proofs on the planet and
+the place everyone goes for them. Nothing less. Everything else in this file serves that.
+
+Biggest means every theorem in every Lean project we can build: Mathlib, Physlib, CSLib, every
+package in Reservoir, every public repository and submission, each declaration with its own page.
+Design every table, query, queue, list and sitemap for millions of declarations and thousands of
+projects, and show the size honestly: every count on the site comes from a query.
 
 We judge our work by whether a first-time visitor comes back and tells others. A mathematician who
 arrives on a theorem page from a search understands it in one read, trusts what it says because the
 evidence is right there, and cites it. An agent that calls the MCP server once finds it the most
 dependable tool it has: fast, precise, honest errors. Treat every page, error message and API
-response as someone's first impression of QED.
+response as someone's first impression of QED. The UX for people and the experience for agents
+have to be the best there is, at that size.
 
 ## Principles
 
@@ -128,6 +135,12 @@ in a row.
   keyboard only.
 - SEO: every public page has a canonical URL, a title that names the thing, a meta description, and
   structured data; nothing unverified is indexable.
+- Other registries, catalogues and the projects that motivated QED are internal context. They may
+  appear in internal research docs (`docs/sources.md`, `docs/distribution.md`, `docs/product.md`),
+  never on the site, in the API or MCP, in metadata, the README or marketing. No comparisons, no
+  "based on" or "inspired by". Provenance is a fact and stays: every entry links its repository,
+  commit and licence, the same way for every source. Before the repository goes public, the
+  internal docs move out of it.
 - Commit subjects: imperative, under 72 characters, scoped (`feat(web): …`, `fix(verify): …`).
 
 ## Writing
