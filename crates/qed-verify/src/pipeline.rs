@@ -1822,21 +1822,20 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         manifest_packages(&fetched)
     };
     let gitconfig = wtmp.join("gitconfig");
-    let mut dep_libs: Vec<PathBuf> = Vec::new();
+    let provided: Vec<(String, PathBuf)> = deps
+        .iter()
+        .filter(|d| ctx.env.packages.get(&d.name) == Some(&d.rev))
+        .filter_map(|d| {
+            ctx.env
+                .packages_dir
+                .as_ref()
+                .map(|p| (d.name.clone(), p.join(&d.name)))
+        })
+        .filter(|(_, p)| p.is_dir())
+        .collect();
     if !deps.is_empty() {
         // The packages belong to other users; git must accept them. Only the sandbox reads this.
         std::fs::write(&gitconfig, "[safe]\n\tdirectory = *\n")?;
-        let provided: Vec<(String, PathBuf)> = deps
-            .iter()
-            .filter(|d| ctx.env.packages.get(&d.name) == Some(&d.rev))
-            .filter_map(|d| {
-                ctx.env
-                    .packages_dir
-                    .as_ref()
-                    .map(|p| (d.name.clone(), p.join(&d.name)))
-            })
-            .filter(|(_, p)| p.is_dir())
-            .collect();
         let fetch_mathlib = deps.iter().any(|d| d.name == "mathlib")
             && !provided.iter().any(|(n, _)| n == "mathlib");
         let mut argv = vec![
@@ -1896,17 +1895,19 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             outputs,
         )
         .await;
-        dep_libs = deps
-            .iter()
-            .map(|d| {
-                fetched
-                    .join(".lake/packages")
-                    .join(&d.name)
-                    .join(".lake/build/lib/lean")
-            })
-            .collect();
     }
+    // A package the environment provides is read from the environment's own directory, never
+    // through the run's tree, which the fetch step could change. Every other package is the
+    // run's own, and is checked like the project (`replayed_modules`).
+    let lib_of = |p: &Path| p.join(".lake/build/lib/lean");
+    let env_libs: Vec<PathBuf> = provided.iter().map(|(_, p)| lib_of(p)).collect();
+    let run_libs: Vec<PathBuf> = deps
+        .iter()
+        .filter(|d| !provided.iter().any(|(n, _)| n == &d.name))
+        .map(|d| lib_of(&fetched.join(".lake/packages").join(&d.name)))
+        .collect();
     // 2. Build with Lake, without a network.
+    let mut build_idx = None;
     if rec.decided() {
         rec.skip(
             "build:project",
@@ -1933,7 +1934,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             }
         }
         c.rw.push(fetched.clone());
-        rec.exec(
+        let (_, idx) = rec.exec(
             "build:project",
             StepKind::Build,
             c,
@@ -1959,18 +1960,37 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             BTreeMap::new(),
         )
         .await;
+        build_idx = Some(idx);
     }
     // 3. Export every module the build produced, and describe them for display.
     let build_lib = fetched.join(".lake/build/lib/lean");
-    let modules = if rec.decided() {
-        vec![]
-    } else {
-        built_modules(&build_lib).unwrap_or_default()
-    };
+    let replays_modules = ctx
+        .env
+        .kernels
+        .iter()
+        .any(|k| k.input == KernelInput::Module);
+    let mut modules = Vec::new();
+    let mut replay = Vec::new();
+    let mut libs = vec![build_lib.clone()];
+    if !rec.decided() {
+        match replayed_modules(&fetched, &build_lib, &run_libs, replays_modules) {
+            Ok(m) => {
+                modules = m.own;
+                replay = m.replay;
+                libs.extend(m.libs);
+            }
+            Err(why) => {
+                if let Some(i) = build_idx {
+                    let s = &mut rec.steps[i as usize];
+                    s.verdict = StepVerdict::Fault;
+                    s.reason = why;
+                }
+            }
+        }
+    }
+    libs.extend(env_libs.iter().filter(|p| p.is_dir()).cloned());
     let export = w.join("exports/project.ndjson");
     let describe = w.join("exports/describe.jsonl");
-    let mut libs = vec![build_lib.clone()];
-    libs.extend(dep_libs.iter().filter(|p| p.is_dir()).cloned());
     let lp = ctx.env.lean_path_with(&libs);
     for (name, out, extra) in [
         ("export:project", &export, vec![]),
@@ -2071,12 +2091,13 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         reference_constants = rc;
         declared_axioms = ax;
     }
-    // 5. Kernels.
+    // 5. Kernels. A module kernel replays every module the run wrote, the project's and its
+    // fetched packages', so that nothing a listed theorem rests on is taken from the run unchecked.
     kernels(
         &mut rec,
         ctx,
         Some(&export),
-        &modules,
+        &replay,
         &lp,
         &w.join("scratch"),
         &declared_axioms,
@@ -2214,28 +2235,125 @@ fn fetch_network_env(c: &mut Command, dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Module names of the `.olean` files a build wrote, read from the directory listing alone.
-fn built_modules(lib: &Path) -> anyhow::Result<Vec<String>> {
+/// The modules a project run wrote, read from directory listings alone.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RunModules {
+    /// The project's own modules: exported, described and listed.
+    own: Vec<String>,
+    /// What module kernels replay: the project's modules and, when the profile has module kernels,
+    /// every module of every package the run fetched and built.
+    replay: Vec<String>,
+    /// The package libraries to put on `LEAN_PATH` after the project's.
+    libs: Vec<PathBuf>,
+}
+
+/// The project's modules and the modules of the packages it built itself (`run_libs`, under
+/// `root`). An error is a fault with its reason: a library that is a link, a link or a special file
+/// inside one, or a module whose name QED cannot pass on. Nothing on `LEAN_PATH` under the run is
+/// ever left out of the replay.
+fn replayed_modules(
+    root: &Path,
+    build_lib: &Path,
+    run_libs: &[PathBuf],
+    with_packages: bool,
+) -> Result<RunModules, String> {
+    let own = library_modules(root, build_lib)?.unwrap_or_default();
+    let mut replay = own.clone();
+    let mut libs = Vec::new();
+    for lib in run_libs {
+        let Some(m) = library_modules(root, lib)? else {
+            continue;
+        };
+        libs.push(lib.clone());
+        if with_packages {
+            replay.extend(m);
+        }
+    }
+    replay.sort();
+    replay.dedup();
+    Ok(RunModules { own, replay, libs })
+}
+
+/// Module names of the `.olean` files under `lib`, which must be a directory inside `root` reached
+/// without a link. `None` when it does not exist. The names come from paths alone: every part must
+/// be a plain module name part, so that the name QED passes to a kernel is the module Lean loads.
+fn library_modules(root: &Path, lib: &Path) -> Result<Option<Vec<String>>, String> {
+    let rel = lib
+        .strip_prefix(root)
+        .map_err(|_| format!("{} is outside the run", lib.display()))?;
+    let mut cur = root.to_path_buf();
+    for part in rel.components() {
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Err(_) => return Ok(None),
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(format!(
+                    "{} is a link; a library on the module path must be the run's own directory",
+                    shown(root, &cur)
+                ));
+            }
+            Ok(m) if !m.is_dir() => return Ok(None),
+            Ok(_) => {}
+        }
+    }
     let mut out = Vec::new();
     let mut stack = vec![lib.to_path_buf()];
     while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d)? {
-            let e = e?;
-            let ft = e.file_type()?;
+        let entries = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", shown(root, &d)))?;
+        for e in entries {
+            let e = e.map_err(|e| format!("{}: {e}", shown(root, &d)))?;
             let p = e.path();
+            let ft = e
+                .file_type()
+                .map_err(|e| format!("{}: {e}", shown(root, &p)))?;
+            if ft.is_symlink() {
+                return Err(format!(
+                    "the build left a link on the module path: {}",
+                    shown(root, &p)
+                ));
+            }
             if ft.is_dir() {
                 stack.push(p);
-            } else if ft.is_file() && p.extension().is_some_and(|x| x == "olean") {
-                let rel = p.strip_prefix(lib)?.with_extension("");
-                let m = rel.to_string_lossy().replace('/', ".");
-                if module_path(&m).is_ok() {
-                    out.push(m);
-                }
+                continue;
             }
+            if p.extension().is_none_or(|x| x != "olean") {
+                continue;
+            }
+            if !ft.is_file() {
+                return Err(format!(
+                    "the build left a module that is not a file: {}",
+                    shown(root, &p)
+                ));
+            }
+            let rel = p.strip_prefix(lib).map_err(|e| e.to_string())?;
+            let stem = rel.with_extension("");
+            let parts: Vec<String> = stem
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                .collect();
+            let name = parts.join(".");
+            if parts
+                .iter()
+                .any(|part| part.contains('.') || module_path(part).is_err())
+            {
+                return Err(format!(
+                    "the build left a module QED cannot name for its kernels, {name} ({}); \
+                     QED checks modules whose name parts are ASCII letters, digits, _ and '",
+                    shown(root, &p)
+                ));
+            }
+            out.push(name);
         }
     }
     out.sort();
-    Ok(out)
+    Ok(Some(out))
+}
+
+/// A path for a reason: relative to the run's source when it is inside it.
+fn shown(root: &Path, p: &Path) -> String {
+    p.strip_prefix(root)
+        .map(|r| r.display().to_string())
+        .unwrap_or_else(|_| p.display().to_string())
 }
 
 #[cfg(test)]
@@ -2252,6 +2370,61 @@ mod tests {
         );
         assert_eq!(first_error(b"nothing\nlast line\n", w), "last line");
         assert_eq!(first_error(b"", w), "no output");
+    }
+
+    fn olean(dir: &Path, rel: &str) {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"olean").unwrap();
+    }
+
+    /// Every module on the run's part of `LEAN_PATH` is replayed or the run faults: a name QED
+    /// cannot pass on, a link and a package library that is a link are faults, never left out.
+    #[test]
+    fn every_module_the_run_wrote_is_replayed_or_the_run_faults() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("src");
+        let lib = root.join(".lake/build/lib/lean");
+        let dep = root.join(".lake/packages/dep/.lake/build/lib/lean");
+        olean(&lib, "Proj.olean");
+        olean(&lib, "Proj/Sub.olean");
+        std::fs::write(lib.join("Proj.ilean"), b"x").unwrap();
+        olean(&dep, "Dep.olean");
+        let missing = root.join(".lake/packages/gone/.lake/build/lib/lean");
+        let m = replayed_modules(&root, &lib, &[dep.clone(), missing.clone()], true).unwrap();
+        assert_eq!(m.own, ["Proj", "Proj.Sub"]);
+        assert_eq!(m.replay, ["Dep", "Proj", "Proj.Sub"]);
+        assert_eq!(m.libs, std::slice::from_ref(&dep));
+        let m = replayed_modules(&root, &lib, std::slice::from_ref(&dep), false).unwrap();
+        assert_eq!(
+            m.replay,
+            ["Proj", "Proj.Sub"],
+            "an export profile replays no package"
+        );
+
+        olean(&lib, "Badα.olean");
+        let e = replayed_modules(&root, &lib, &[], true).unwrap_err();
+        assert!(e.contains("Badα"), "{e}");
+        std::fs::remove_file(lib.join("Badα.olean")).unwrap();
+        olean(&lib, "A.B/C.olean");
+        assert!(
+            replayed_modules(&root, &lib, &[], true).is_err(),
+            "a dotted directory"
+        );
+        std::fs::remove_dir_all(lib.join("A.B")).unwrap();
+
+        std::os::unix::fs::symlink(t.path().join("elsewhere.olean"), lib.join("Link.olean"))
+            .unwrap();
+        let e = replayed_modules(&root, &lib, &[], true).unwrap_err();
+        assert!(e.contains("link"), "{e}");
+        std::fs::remove_file(lib.join("Link.olean")).unwrap();
+
+        let fake = root.join(".lake/packages/fake");
+        std::fs::create_dir_all(root.join(".lake/packages")).unwrap();
+        std::os::unix::fs::symlink(t.path(), &fake).unwrap();
+        let e =
+            replayed_modules(&root, &lib, &[fake.join(".lake/build/lib/lean")], true).unwrap_err();
+        assert!(e.contains("is a link"), "{e}");
     }
 
     #[test]

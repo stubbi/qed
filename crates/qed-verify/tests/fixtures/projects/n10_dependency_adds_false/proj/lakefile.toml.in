@@ -1,0 +1,10 @@
+name = "proj"
+defaultTargets = ["Proj"]
+
+[[require]]
+name = "dep"
+git = "@DEP@"
+rev = "@REV@"
+
+[[lean_lib]]
+name = "Proj"
