@@ -123,6 +123,25 @@ Every change is reviewed by someone who did not write it, a person or a fresh ag
 file. A Medium or higher finding sends the change back. A change merges after two clean review rounds
 in a row.
 
+## Keep improving
+
+There is always something that can be improved. Finding it is part of every task.
+
+- **Improvement passes never stop.** One fresh reviewer at a time takes the next focus in this
+  rotation, on what is in `main` and live: the experience for people on every device; the experience
+  for agents doing real tasks over MCP and the API; code quality and architecture; performance at
+  millions of declarations; security and the trust boundary; search engines, words and voice;
+  accessibility in depth; and other platforms (registries, Lean search tools, Mathlib's docs,
+  Reservoir, arXiv, Wikipedia, GitHub, Hugging Face, crates.io) for what they do better.
+- **Findings become issues** in stubbi/qed, labelled `improvement` with a severity and the evidence
+  (page, command, screenshot, file and line). Medium and higher are fixed in small pull requests that
+  go through the review rounds; Low ones wait in the backlog and are picked up with nearby work.
+- **Nothing we built gets worse.** A quality worth keeping (a page budget, a query plan, an
+  accessible name, a guarantee of the log) gets a test that fails when it is lost, in the same
+  pull request that adds it.
+- **Measure before and after.** A change made to improve something states the number or the
+  screenshot from before and after.
+
 ## Rules
 
 - `main` is production. Changes land through pull requests with green checks. Images are built from
