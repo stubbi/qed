@@ -19,7 +19,7 @@
 //! values, as Lean's `collectAxioms` computes them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -646,33 +646,24 @@ impl Export {
         s.finalize().into()
     }
 
-    /// The export `raw` (the bytes this export was parsed from) without the declarations that rest on
-    /// an axiom outside `permitted`. Such a declaration's dependents rest on it too, and an inductive
-    /// block shares its axioms, so leaving out their lines leaves a closed export. Name, level and
-    /// expression lines all stay. Returns the bytes and the number of declarations left out.
-    pub fn restricted_to(&self, raw: &[u8], permitted: &[&str]) -> (Vec<u8>, usize) {
+    /// The lines of the declarations that rest on an axiom outside `permitted`, and how many
+    /// declarations that is. Such a declaration's dependents rest on it too, and an inductive block
+    /// shares its axioms, so leaving out these lines ([`copy_without_lines`]) leaves a closed
+    /// export. Name, level and expression lines all stay.
+    pub fn resting_outside(&self, permitted: &[&str]) -> (BTreeSet<u64>, usize) {
         let a = self.a();
-        let mut drop_lines: BTreeSet<u64> = BTreeSet::new();
-        let mut dropped = 0;
+        let mut lines: BTreeSet<u64> = BTreeSet::new();
+        let mut declarations = 0;
         for (i, c) in self.consts.iter().enumerate() {
             if a.axioms[i]
                 .iter()
                 .any(|&j| !permitted.contains(&self.consts[j].name.as_str()))
             {
-                drop_lines.insert(c.line);
-                dropped += 1;
+                lines.insert(c.line);
+                declarations += 1;
             }
         }
-        if dropped == 0 {
-            return (raw.to_vec(), 0);
-        }
-        let mut out = Vec::with_capacity(raw.len());
-        for (k, line) in raw.split_inclusive(|&b| b == b'\n').enumerate() {
-            if !drop_lines.contains(&(k as u64 + 1)) {
-                out.extend_from_slice(line);
-            }
-        }
-        (out, dropped)
+        (lines, declarations)
     }
 
     /// The axioms declaration `i` depends on, sorted by name.
@@ -1227,6 +1218,50 @@ fn join_name(pre: &str, part: &str) -> String {
     }
 }
 
+/// Copy an export from `raw` to `out` without the lines numbered in `drop`, one bounded line at a
+/// time, so an export of any size the limits admit is never held whole. Returns the SHA-256 of
+/// what was read and of what was written.
+pub fn copy_without_lines<R: Read, W: Write>(
+    raw: R,
+    mut out: W,
+    drop: &BTreeSet<u64>,
+    limits: Limits,
+) -> Result<(String, String), ExportError> {
+    let mut reader = BufReader::with_capacity(1 << 20, raw);
+    let mut read = Sha256::new();
+    let mut written = Sha256::new();
+    let mut buf = Vec::new();
+    let mut line = 0u64;
+    let mut total = 0u64;
+    loop {
+        buf.clear();
+        let n = read_line_bounded(&mut reader, &mut buf, limits.max_line_bytes).map_err(
+            |e| match e {
+                LineError::TooLong => ExportError::LineTooLong(line + 1),
+                LineError::Io(e) => ExportError::Io(e),
+            },
+        )?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > limits.max_bytes {
+            return Err(ExportError::TooLarge(limits.max_bytes));
+        }
+        line += 1;
+        read.update(&buf);
+        if !drop.contains(&line) {
+            written.update(&buf);
+            out.write_all(&buf)?;
+        }
+    }
+    out.flush()?;
+    Ok((
+        hex::encode(read.finalize()),
+        hex::encode(written.finalize()),
+    ))
+}
+
 enum LineError {
     TooLong,
     Io(std::io::Error),
@@ -1305,11 +1340,19 @@ mod tests {
     #[test]
     fn a_restricted_export_leaves_out_what_rests_on_other_axioms() {
         let e = Export::parse(SMALL.as_bytes(), Limits::default()).unwrap();
-        let (same, n) = e.restricted_to(SMALL.as_bytes(), &["P", "p"]);
-        assert_eq!((same.as_slice(), n), (SMALL.as_bytes(), 0));
+        let (lines, n) = e.resting_outside(&["P", "p"]);
+        assert!(lines.is_empty());
+        assert_eq!(n, 0);
         // Without `p`: the axiom and the theorem that uses it go; `P` and every other line stay.
-        let (bytes, n) = e.restricted_to(SMALL.as_bytes(), &["P"]);
+        let (lines, n) = e.resting_outside(&["P"]);
         assert_eq!(n, 2);
+        // The copy streams from a reader, and reports what it read, so a caller can tell that the
+        // file it copied is the one it parsed.
+        let mut bytes = Vec::new();
+        let (read, written) =
+            copy_without_lines(SMALL.as_bytes(), &mut bytes, &lines, Limits::default()).unwrap();
+        assert_eq!(read, e.sha256);
+        assert_eq!(written, hex::encode(Sha256::digest(&bytes)));
         let r = Export::parse(bytes.as_slice(), Limits::default()).unwrap();
         let names: Vec<&str> = r.consts.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["P"]);

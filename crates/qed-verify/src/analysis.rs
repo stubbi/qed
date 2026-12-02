@@ -316,7 +316,7 @@ fn is_prop_sort(e: &Export, c: &crate::export::Const) -> bool {
 /// export ([`crate::pretty`]).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Described {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bounded_parts")]
     pub parts: Vec<serde_json::Value>,
     #[serde(default)]
     pub module: String,
@@ -324,12 +324,89 @@ pub struct Described {
     pub line: u64,
     #[serde(default)]
     pub doc: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bounded_binders")]
     pub binders: Option<Vec<(String, String)>>,
+}
+
+/// A name's parts, refused past [`MAX_NAME_PARTS`] before more are read.
+fn bounded_parts<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<serde_json::Value>, D::Error> {
+    struct Parts;
+    impl<'de> serde::de::Visitor<'de> for Parts {
+        type Value = Vec<serde_json::Value>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "a list of name parts")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut s: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(v) = s.next_element::<serde_json::Value>()? {
+                if out.len() == MAX_NAME_PARTS {
+                    return Err(serde::de::Error::custom(format!(
+                        "a name with more than {MAX_NAME_PARTS} parts"
+                    )));
+                }
+                out.push(v);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(Parts)
+}
+
+/// A type's binders, each name cut to [`MAX_BINDER_NAME`] characters as it is read; past
+/// [`MAX_BINDERS`] the rest are skipped unread and the type keeps none.
+fn bounded_binders<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<(String, String)>>, D::Error> {
+    struct Binders;
+    impl<'de> serde::de::Visitor<'de> for Binders {
+        type Value = Option<Vec<(String, String)>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "a list of binders or null")
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_seq(self)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut s: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some((mut name, kind)) = s.next_element::<(String, String)>()? {
+                if out.len() == MAX_BINDERS {
+                    while s.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    return Ok(None);
+                }
+                if let Some((i, _)) = name.char_indices().nth(MAX_BINDER_NAME) {
+                    name.truncate(i);
+                    name.shrink_to_fit();
+                }
+                out.push((name, kind));
+            }
+            Ok(Some(out))
+        }
+    }
+    d.deserialize_option(Binders)
 }
 
 /// Longest line of a describe file QED reads.
 const MAX_DESCRIBE_LINE: usize = 8 << 20;
+/// Largest describe file QED reads.
+const MAX_DESCRIBE_BYTES: u64 = 64 << 20;
+/// Most parts a declaration's name may have.
+const MAX_NAME_PARTS: usize = 256;
+/// Longest binder name QED keeps, in characters.
+const MAX_BINDER_NAME: usize = 256;
 /// Longest docstring QED keeps; a longer one is cut at a character boundary and marked.
 pub const MAX_DOC_BYTES: usize = 16 << 10;
 /// Most binders QED takes for one type.
@@ -350,7 +427,7 @@ impl Described {
         b.iter()
             .map(|(n, k)| {
                 Some(crate::pretty::Binder {
-                    name: n.chars().take(256).collect(),
+                    name: n.chars().take(MAX_BINDER_NAME).collect(),
                     kind: crate::pretty::binder_kind(k)?,
                 })
             })
@@ -362,6 +439,12 @@ impl Described {
 /// cut to [`MAX_DOC_BYTES`], without following a link. A line that does not parse is an error: the
 /// file says which declarations the run lists, so it is read whole or not at all.
 pub fn read_described(path: &std::path::Path) -> Result<Vec<Described>, String> {
+    read_described_within(path, MAX_DESCRIBE_BYTES)
+}
+
+/// [`read_described`] for a file of at most `max_bytes`. What it keeps of each line is bounded too:
+/// a docstring is cut, binder names are cut, and a type with more binders than QED takes keeps none.
+fn read_described_within(path: &std::path::Path, max_bytes: u64) -> Result<Vec<Described>, String> {
     use std::io::{BufRead, Read};
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
@@ -376,6 +459,7 @@ pub fn read_described(path: &std::path::Path) -> Result<Vec<Described>, String> 
     let mut out = Vec::new();
     let mut buf = Vec::new();
     let mut line = 0u64;
+    let mut total = 0u64;
     loop {
         buf.clear();
         let n = std::io::Read::by_ref(&mut r)
@@ -386,6 +470,13 @@ pub fn read_described(path: &std::path::Path) -> Result<Vec<Described>, String> 
             break;
         }
         line += 1;
+        total += n as u64;
+        if total > max_bytes {
+            return Err(format!(
+                "the declaration list is larger than {} MiB",
+                max_bytes >> 20
+            ));
+        }
         if n > MAX_DESCRIBE_LINE {
             return Err(format!(
                 "line {line} of the declaration list is longer than {MAX_DESCRIBE_LINE} bytes"
@@ -415,6 +506,7 @@ pub fn cut_doc(doc: &mut String) {
     }
     doc.truncate(end);
     doc.push_str("\n\n[QED shows the first 16 KiB of this docstring.]");
+    doc.shrink_to_fit();
 }
 
 /// One declaration QED lists from a run.
@@ -591,6 +683,30 @@ mod tests {
         assert_eq!(
             d[1].name().as_deref(),
             Some("Edge.«théorème de l'addition».1")
+        );
+        // What the worker keeps of a line is bounded, whatever the line holds.
+        let many = vec![r#"["a","default"]"#; MAX_BINDERS + 1].join(",");
+        let long = "n".repeat(10_000);
+        let deep = vec!["1"; MAX_NAME_PARTS + 1].join(",");
+        std::fs::write(
+            &p,
+            format!(
+                "{{\"parts\":[\"A\"],\"binders\":[{many}]}}\n{{\"parts\":[\"B\"],\"binders\":[[\"{long}\",\"default\"]]}}\n"
+            ),
+        )
+        .unwrap();
+        let d = read_described(&p).unwrap();
+        assert_eq!(d[0].binders, None);
+        assert_eq!(d[1].own_binders().unwrap()[0].name.chars().count(), 256);
+        assert!(d[1].binders.as_ref().unwrap()[0].0.len() <= 256 * 4);
+        std::fs::write(&p, format!("{{\"parts\":[{deep}]}}\n")).unwrap();
+        assert!(read_described(&p).unwrap_err().contains("parts"));
+        std::fs::write(&p, "{\"parts\":[\"A\"]}\n".repeat(100)).unwrap();
+        assert_eq!(read_described_within(&p, 2000).unwrap().len(), 100);
+        assert!(
+            read_described_within(&p, 1000)
+                .unwrap_err()
+                .contains("larger")
         );
         std::fs::write(&p, "not json\n").unwrap();
         assert!(read_described(&p).is_err());

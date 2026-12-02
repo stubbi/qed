@@ -669,7 +669,7 @@ impl<'a> Context<'a> {
 }
 
 /// Parse an export a step wrote, as a regular file only.
-fn read_export(path: &Path, limits: Limits) -> Result<Export, String> {
+fn open_export(path: &Path) -> Result<std::fs::File, String> {
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
         .read(true)
@@ -680,7 +680,11 @@ fn read_export(path: &Path, limits: Limits) -> Result<Export, String> {
     if !md.file_type().is_file() {
         return Err("the export is not a regular file".into());
     }
-    Export::parse(f, limits).map_err(|e| format!("the export cannot be read: {e}"))
+    Ok(f)
+}
+
+fn read_export(path: &Path, limits: Limits) -> Result<Export, String> {
+    Export::parse(open_export(path)?, limits).map_err(|e| format!("the export cannot be read: {e}"))
 }
 
 fn export_ref(role: &str, e: &Export, stored: bool) -> ExportRef {
@@ -788,15 +792,29 @@ fn restrict(
     scratch: &Path,
     limits: Limits,
 ) -> Result<(PathBuf, usize, String), String> {
-    let raw = std::fs::read(export).map_err(|e| e.to_string())?;
-    let parsed = Export::parse(raw.as_slice(), limits).map_err(|e| e.to_string())?;
-    let (bytes, left_out) = parsed.restricted_to(&raw, &STANDARD_AXIOMS);
+    use std::io::{Seek, SeekFrom};
+    let mut f = open_export(export)?;
+    let parsed = Export::parse(&mut f, limits).map_err(|e| e.to_string())?;
+    let (lines, left_out) = parsed.resting_outside(&STANDARD_AXIOMS);
+    let parsed_sha256 = parsed.sha256.clone();
+    drop(parsed);
     if left_out == 0 {
-        return Ok((export.to_path_buf(), 0, parsed.sha256.clone()));
+        return Ok((export.to_path_buf(), 0, parsed_sha256));
     }
+    f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     let path = scratch.join("restricted.ndjson");
-    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
-    Ok((path, left_out, qed_core::sha256_hex(&bytes)))
+    let out = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+    let (read, written) = crate::export::copy_without_lines(
+        f,
+        std::io::BufWriter::with_capacity(1 << 20, out),
+        &lines,
+        limits,
+    )
+    .map_err(|e| e.to_string())?;
+    if read != parsed_sha256 {
+        return Err("the export changed while QED read it".into());
+    }
+    Ok((path, left_out, written))
 }
 
 /// Kernel steps for the exports and modules of a run. `axioms` are the axioms the kernels take as
@@ -2445,6 +2463,53 @@ mod tests {
         );
         assert_eq!(first_error(b"nothing\nlast line\n", w), "last line");
         assert_eq!(first_error(b"", w), "no output");
+    }
+
+    const EXPORT: &str = r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.33.1"}}}
+{"in":1,"str":{"pre":0,"str":"P"}}
+{"in":2,"str":{"pre":0,"str":"p"}}
+{"in":3,"str":{"pre":0,"str":"cheat"}}
+{"in":4,"str":{"pre":0,"str":"t"}}
+{"il":1,"succ":0}
+{"ie":0,"sort":0}
+"#;
+    const AXIOMS: &str = r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}
+{"ie":1,"const":{"name":1,"us":[]}}
+{"axiom":{"name":2,"levelParams":[],"type":1,"isUnsafe":false}}
+{"ie":2,"const":{"name":2,"us":[]}}
+{"thm":{"name":4,"levelParams":[],"type":1,"value":2,"all":[4]}}
+"#;
+
+    /// The export the standard-axiom kernels check is written from the file a line at a time,
+    /// never held whole, and it is the export QED parsed.
+    #[test]
+    fn a_restricted_export_is_written_from_the_file() {
+        let t = tempfile::tempdir().unwrap();
+        let scratch = t.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let plain = t.path().join("plain.ndjson");
+        std::fs::write(&plain, EXPORT).unwrap();
+        let (path, n, sha) = restrict(&plain, &scratch, Limits::default()).unwrap();
+        assert_eq!((path.as_path(), n), (plain.as_path(), 0));
+        assert_eq!(sha, qed_core::sha256_hex(EXPORT.as_bytes()));
+
+        let full = t.path().join("full.ndjson");
+        std::fs::write(&full, format!("{EXPORT}{AXIOMS}")).unwrap();
+        let (path, n, sha) = restrict(&full, &scratch, Limits::default()).unwrap();
+        // `P` is no standard axiom either, so all three declarations go; expression lines stay.
+        assert_eq!(n, 3);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(sha, qed_core::sha256_hex(&bytes));
+        let kept: String = AXIOMS
+            .lines()
+            .filter(|l| l.starts_with(r#"{"ie""#))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(String::from_utf8(bytes).unwrap(), format!("{EXPORT}{kept}"));
+
+        let link = t.path().join("link.ndjson");
+        std::os::unix::fs::symlink(&full, &link).unwrap();
+        assert!(restrict(&link, &scratch, Limits::default()).is_err());
     }
 
     fn olean(dir: &Path, rel: &str) {
