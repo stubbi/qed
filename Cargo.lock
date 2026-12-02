@@ -2472,7 +2472,6 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "ed25519-dalek",
- "futures",
  "hex",
  "object_store",
  "rand_core 0.6.4",
@@ -2545,7 +2544,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
 ]
 
@@ -2568,7 +2566,6 @@ dependencies = [
  "percent-encoding",
  "qed-core",
  "qed-doi",
- "qed-review",
  "reqwest 0.12.28",
  "resvg",
  "rmcp",

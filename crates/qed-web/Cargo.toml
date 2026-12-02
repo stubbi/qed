@@ -30,7 +30,6 @@ mime_guess.workspace = true
 percent-encoding.workspace = true
 qed-core.workspace = true
 qed-doi.workspace = true
-qed-review.workspace = true
 reqwest.workspace = true
 resvg.workspace = true
 rmcp.workspace = true
