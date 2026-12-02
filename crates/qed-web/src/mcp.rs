@@ -560,7 +560,7 @@ impl ServerHandler for QedMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().build())
             .with_server_info(
-                Implementation::new("qed", env!("CARGO_PKG_VERSION"))
+                Implementation::new("qed", crate::VERSION)
                     .with_title("QED")
                     .with_description("Lean theorems verified by QED: exact statements, kernel verdicts, axioms and the signed log."),
             )
@@ -723,7 +723,7 @@ pub fn server_json(origin: &str) -> Value {
         "name": "so.qed/qed",
         "title": "QED",
         "description": "Lean 4 theorems that QED built and re-checked in six kernels, with exact statements and axioms.",
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::VERSION,
         "websiteUrl": origin,
         "remotes": [{"type": "streamable-http", "url": format!("{origin}/mcp")}]
     })

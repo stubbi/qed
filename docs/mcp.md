@@ -129,7 +129,12 @@ $ QED_ORIGIN=https://qed.so qed-web server-json
     }
   ],
   "title": "QED",
-  "version": "0.1.0",
+  "version": "2026.12.21553+7d16c6d",
   "websiteUrl": "https://qed.so"
 }
 ```
+
+`version` comes from the commit the binary was built from, `YEAR.MONTH.DHHMM+sha` in UTC
+(`crates/qed-web/build.rs`). It is valid semver, it grows with every commit, and the MCP Registry
+gets a new version for every publish. A build from a source archive without git sets
+`QED_BUILD_COMMIT_TIME` (Unix seconds) and `QED_BUILD_COMMIT`.

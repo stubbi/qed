@@ -1,6 +1,12 @@
 //! qed-web: the site, the REST API, the MCP server, sitemaps, feeds and badges.
 #![recursion_limit = "512"]
 
+/// The version of this build, `YYYY.M.DHHMM+sha` from the commit (see build.rs).
+pub const VERSION: &str = env!("QED_VERSION");
+
+#[cfg(test)]
+mod build_version;
+
 pub mod api;
 pub mod assets;
 pub mod config;
