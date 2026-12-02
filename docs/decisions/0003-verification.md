@@ -1,4 +1,4 @@
-# 0001 Verification runs in QED's own sandboxed jobs
+# 0003: Verification runs in QED's own sandboxed jobs
 
 Status: proposed, 2 Dec 2026.
 
@@ -42,5 +42,5 @@ built-ins.
   compiled modules until an environment replay is built. Attestations say which profile applied.
 - Running every check ourselves costs compute. Cost classes keep large jobs from blocking small ones;
   XL jobs are parked until a worker takes them.
-- AGENTS.md's "Checking" row and the PISA lines of `docs/architecture.md` should be updated to match
-  this record. That is outside the engine's files and is left to the lead.
+- AGENTS.md's "Checking" row and the PISA lines of `docs/architecture.md` match this record since
+  #1.

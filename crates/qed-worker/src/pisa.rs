@@ -1,6 +1,6 @@
 //! PISA, called over HTTP: a fast elaboration check of submitted code, and `lake comparator`
 //! acceptance of a pair kept as PISA snapshots. QED records what PISA answers as a cross-check
-//! labelled as QED-operated; it never decides a verdict (docs/decisions/0001-verification.md says
+//! labelled as QED-operated; it never decides a verdict (docs/decisions/0003-verification.md says
 //! why). Every call has a timeout; the fake serves the tests.
 
 use std::time::Duration;

@@ -2,7 +2,7 @@
 
 Status: 2 Dec 2026. This describes what `qed-verify` and `qed-worker` do on branch `engine`, what
 was measured on this machine, and what is not built yet. The decision record is
-[decisions/0001-verification.md](decisions/0001-verification.md). Operations are in
+[decisions/0003-verification.md](decisions/0003-verification.md). Operations are in
 [operations.md](operations.md).
 
 ## The trust boundary

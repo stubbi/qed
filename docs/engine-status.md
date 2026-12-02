@@ -113,8 +113,8 @@ attacks (n01 to n09), and 4 plain fixtures. The corpus was not run on the v4.36 
 
 ## Open decisions
 
-- AGENTS.md names PISA for checks and comparator acceptance; ADR 0001 records why every verdict comes
-  from `qed-verify` instead. AGENTS.md and `docs/architecture.md` need the lead's update.
+- Settled: ADR 0003 records why every verdict comes from `qed-verify`; AGENTS.md's Checking row and
+  `docs/architecture.md` say the same since #1.
 - Whether a project with `sorry` or its own axioms should be listed when two of six kernels check it
   only in part (today: yes, with the left-out count in each step).
 - Whether to run the v4.33.1 catalogue on v4.36 after porting the statements, which would give six
