@@ -169,13 +169,80 @@ Where cloud's manifests and the app disagree and cloud's choice is the one to ch
 
 Licences, bans and sources pass. With the advisory database of 2 Dec 2026, `advisories` reported
 eight; five are fixed by moving to kube 5.2 (with k8s-openapi 0.29) and object_store 0.14 and by
-`pin-project-lite` 0.2.19 (the yanked 0.2.18). Three remain, each needing a decision:
+`pin-project-lite` 0.2.19 (the yanked 0.2.18). RUSTSEC-2026-0620 (curve25519-dalek 4.1.3, through
+ed25519-dalek 2) is fixed by ed25519-dalek 3.0.0 with curve25519-dalek 5.1.0; see "Fixes after the
+integration". Two remain, each needing a decision; cargo-deny 0.22.2 does not fail on them, since
+neither crate is a direct dependency:
 
 | Advisory | Crate | Where from | Note |
 | --- | --- | --- | --- |
-| RUSTSEC-2026-0620 | curve25519-dalek 4.1.3 | ed25519-dalek 2 | The AVX-512 backend of 4.x is selected only in nightly builds; CI and the images use stable. Fixed by ed25519-dalek 3 (curve25519-dalek 5) |
 | RUSTSEC-2026-0542 | humantime 2.4.0 (unmaintained) | object_store 0.14.2, the newest | Same cause as chrono (#29) |
 | RUSTSEC-2026-0374 | basic-toml 0.1.10 (unmaintained) | askama_derive 0.16.1, at compile time | No release of askama drops it |
+
+## Fixes after the integration
+
+Each fix is a commit of its own on this branch, pushed when it passed. Rust 1.100.1 throughout
+(`rust-toolchain.toml`), Postgres 16 under `/tmp` for the database tests.
+
+### CI
+
+CI does run on this pull request; the runs API's `branch=integration` filter lagged, and the
+repository-wide list shows each run within a minute of its push. Run 46939049891 on `3d1c291`
+failed in two jobs:
+
+| Job | Cause | Fix |
+| --- | --- | --- |
+| rust | clippy 1.100.1: `unreachable expression` at `crates/qed-web/src/lib.rs:245` (an empty match on `Infallible`); local builds used 1.97.0 | `47b640b`: an irrefutable `let Ok(r)`. `b491a7a`: `rust-toolchain.toml` pins 1.100.1 with rustfmt and clippy; `test_local_builds_use_the_compiler_ci_uses` fails when it differs from ci.yaml's `RUST_VERSION`, with a mutation for it |
+| pipeline | hadolint on `deploy/verify/Dockerfile`: DL3008 (:20, :47), SC2086 and DL4006 (:25), DL3003 (:36) | `624cdf6`: packages pinned to the versions of the base digest's snapshot (`20261123T000000Z`), apt reads that snapshot, the build stops when `DEBIAN_SNAPSHOT` is not the base's; bash with `-euo pipefail`; quoted expansions; `WORKDIR` for lean4lean |
+
+`722d2b5` makes `scripts/install-ci-tools.sh` work with a relative `TOOLS_DIR`, as AGENTS.md's
+command uses it. Run 46942980096 on `624cdf6`: pipeline, image (web) and image (worker) pass; rust
+passes fmt, clippy and tests and fails only at `cargo deny`, on RUSTSEC-2026-0620 (fix 5 below).
+
+| Command | Result |
+| --- | --- |
+| `cargo clippy --all-targets --locked -- -D warnings` (1.100.1) | clean |
+| `hadolint deploy/*/Dockerfile` (2.14.0, as CI installs it) | clean |
+| `shellcheck scripts/*.sh scripts/tests/fakes/curl`; `actionlint` | clean |
+| pipeline tests; `scripts/tests/mutate.py` | 88 pass; 38 of 38 mutations caught |
+| the verify image's apt steps, in a root filesystem of the pinned amd64 layer (`bwrap`), apt over HTTPS through the session proxy for this test only | the sources rewrite gives two snapshot entries; a wrong `DEBIAN_SNAPSHOT` stops the stage; both `apt-get install` lines install exactly the pinned versions from the signed snapshot |
+| `cargo test -p <crate> --locked` for each crate (1.100.1, Postgres 16) | 257 pass |
+
+### 1. Pairs on v4.36.0 failed at `lake comparator` (`07f97fa`)
+
+The comparator seeds its comparison with the kernel's primitives (`primitiveTargets` in v4.36.0's
+`Lake/CLI/Check.lean`, lines 474 to 507, read by `compareAt` in `Lake/Check/Compare.lean`).
+QED's `--also` list (`COMPARATOR_PRIMITIVES`) lacked `semiOutParam`, so the challenge export never
+had it and every pair failed. On v4.33.1 the same error was hidden: the comparator is advisory
+there. Past that, the comparator stopped with `permission denied (error code: 13)` when it wrote
+each kernel's configuration to a temporary file, because the sandbox's `/tmp` belongs to root; the
+step now has a writable `TMPDIR` of its own. `Const not found in challenge` is now a fault: every
+name the comparator looks up in the challenge comes from the challenge itself or from that list.
+
+| Command | Result |
+| --- | --- |
+| `QED_TEST_ENV=…/env-test-v4.36.0-core.json cargo test -p qed-verify --test attacks -- --test-threads=1`, before the fix | `good_proof_passes_with_every_counted_kernel` fails: `compare:comparator: error: Const not found in challenge 'semiOutParam'` |
+| the same with the fix | 51 of 51 in 377 s: the 49 of the corpus, `good_proof_passes_the_comparator`, `comparator_primitives_cover_the_toolchains_list` |
+| `QED_TEST_ENV=…/env-test-v4.33.1-core.json`, the same command | 51 of 51 in 324 s; the advisory comparator now accepts the good pair too |
+| `cargo test -p qed-verify --lib` | 18 pass, `comparator_exit_codes` among them |
+
+### 5. RUSTSEC-2026-0620: ed25519-dalek 3
+
+ed25519-dalek 3.0.0 with curve25519-dalek 5.1.0 replaces 2.2.0 and 4.1.3. The advisory covers
+curve25519-dalek 1.1.0 to 5.0.0. Keys are made from a 32-byte seed from `rand_core`'s `OsRng`
+(ed25519-dalek 3 takes `rand_core` 0.10), and Ed25519ph takes ed25519-dalek's own `Sha512`.
+`a_head_signed_with_ed25519_dalek_2_still_verifies` holds a key, a head, its signature, its
+Ed25519ph signature and a message signature made with 2.2.0 and checked with OpenSSL 3
+(`openssl pkeyutl -verify -rawin`). With 3.0.0 the old head verifies, the key has the same id,
+PEM and base64 form, and signing gives the same bytes.
+
+| Command | Result |
+| --- | --- |
+| `cargo test -p qed-core --lib log::` on 2.2.0, before the change | 8 pass, the new test among them |
+| `cargo test -p qed-core --lib` on 3.0.0 | 60 pass |
+| `cargo clippy --all-targets --locked -- -D warnings` | clean |
+| `cargo deny --locked check` (cargo-deny 0.22.2, advisory database of 2 Dec 2026), `deny.toml` unchanged | advisories, bans, licences, sources ok |
+| `cargo test -p <crate> --locked` for each crate, Postgres 16 | qed-core 60, qed-verify 69, qed-worker 20, qed-doi 45, qed-review 41, qed-web 26: 261 pass |
 
 ## Checks
 
@@ -209,12 +276,12 @@ drain` with one job at a time; `sign-head`, `verify-log`; then qed-web on its ow
 - `GET /api/v1/version` answers; `/metrics` answers on the metrics port and 404 on the public port.
 
 The pair on v4.36.0 failed: every kernel accepted, and `lake comparator`, which counts on v4.36.0,
-rejected with `Const not found in challenge 'semiOutParam'` (see "What remains").
+rejected with `Const not found in challenge 'semiOutParam'`. `07f97fa` fixes it (see "Fixes after
+the integration"); the attack corpus passes the good pair on v4.36.0, and this end-to-end run
+through the worker has not been repeated.
 
 ## What remains
 
-- **Pairs on v4.36.0 fail** at the comparator (above). The engine lists this error for v4.33.1,
-  where the comparator is advisory; on v4.36.0 it decides, so every pair there fails. Engine work.
 - **A repository's project name** (engine `ingest::git_repo::project_of`) is its last path
   segment, and `upsert_project` updates on that slug: a submitted `https://github.com/anyone/mathlib`
   would list its theorems under `/p/mathlib` with Mathlib's repository URL. The site's own
@@ -225,11 +292,9 @@ rejected with `Const not found in challenge 'semiOutParam'` (see "What remains")
   pipeline as docs/deployment.md describes.
 - **Pair submissions** from the site, the API and MCP are refused until the worker can derive a
   pair's target from two files.
-- **The three advisories** above.
-- **CI on this pull request** did not start: the repository's only runs are cd's, the last at 15:42
-  UTC. The integrated workspace has not been through GitHub's CI, so neither the cargo cache
-  (restored by `Cargo.lock`'s hash, written only by a push to `main`, which has not happened yet)
-  nor a CI duration could be measured.
+- **The two unmaintained advisories** above.
+- **The cargo cache in CI** is restored by `Cargo.lock`'s hash and written only by a push to
+  `main`, which has not happened yet, so CI builds from scratch.
 - Engine-side items the integration did not touch: `theorems.first_verified_at` is set when an
   `incomplete` theorem is first recorded, so a theorem that later passes shows its earlier date;
   a witness run may be compared with a private verification of the same subject.
