@@ -18,6 +18,10 @@ WORKFLOWS = {p.name: yaml.safe_load(p.read_text()) for p in sorted(WORKFLOW_DIR.
 IDENTITY = "https://github.com/stubbi/qed/.github/workflows/images.yaml@refs/heads/main"
 # stubbi/cloud scripts/image-handoff.json, the identity of each qed image.
 CLOUD_IDENTITY = r"^https://github\.com/stubbi/qed/\.github/workflows/images\.yaml@refs/heads/main$"
+# Images whose Dockerfile is in deploy/ but which nothing publishes yet, each with the section of
+# docs/deployment.md that says what joining the pipeline takes. Every check below that applies to
+# published images applies to them once they leave this list.
+NOT_PUBLISHED = {"verify": "## qed-verify, the second step"}
 PIN = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
 SECRET = re.compile(r"secrets\s*(?:\.\s*([A-Za-z0-9_]+)|\[\s*['\"]([A-Za-z0-9_]+)['\"]\s*\])|toJSON\(\s*secrets\s*\)|secrets:\s*inherit")
@@ -273,7 +277,7 @@ class Publishing(unittest.TestCase):
             self.assertIn('"${expected[@]}"', verify)
 
     def test_every_image_is_built_by_ci_and_published(self):
-        dockerfiles = {p.parent.name for p in (ROOT / "deploy").glob("*/Dockerfile")}
+        dockerfiles = {p.parent.name for p in (ROOT / "deploy").glob("*/Dockerfile")} - set(NOT_PUBLISHED)
         self.assertEqual(set(self.workflow["env"]["IMAGES"].split()), dockerfiles)
         self.assertEqual(set(WORKFLOWS["ci.yaml"]["jobs"]["image"]["strategy"]["matrix"]["image"]), dockerfiles)
         smoke = (ROOT / "scripts" / "smoke-image.sh").read_text()
@@ -281,8 +285,20 @@ class Publishing(unittest.TestCase):
             self.assertRegex(smoke, rf"\n{name}\) binaries=", name)
 
 
+    def test_an_image_held_back_ships_nowhere_and_says_why(self):
+        smoke = (ROOT / "scripts" / "smoke-image.sh").read_text()
+        deployment = (ROOT / "docs" / "deployment.md").read_text()
+        matrix = set(WORKFLOWS["ci.yaml"]["jobs"]["image"]["strategy"]["matrix"]["image"])
+        for name, section in NOT_PUBLISHED.items():
+            self.assertTrue((ROOT / "deploy" / name / "Dockerfile").is_file(), name)
+            self.assertNotIn(name, self.workflow["env"]["IMAGES"].split(), name)
+            self.assertNotIn(name, matrix, name)
+            self.assertNotRegex(smoke, rf"\n{name}\) binaries=", name)
+            self.assertIn(f"\n{section}\n", deployment, name)
+
+
 class Dockerfiles(unittest.TestCase):
-    files = sorted((ROOT / "deploy").glob("*/Dockerfile"))
+    files = sorted(p for p in (ROOT / "deploy").glob("*/Dockerfile") if p.parent.name not in NOT_PUBLISHED)
 
     def test_bases_are_pinned_by_digest(self):
         for path in self.files:

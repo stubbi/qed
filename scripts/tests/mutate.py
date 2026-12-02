@@ -25,6 +25,9 @@ FEWER = '\'["rust", "pipeline", "image (web)"]\''
 
 # (what it weakens, file, text, replacement, test module that must fail)
 MUTATIONS = [
+    # Images
+    ("the verifier image is published before it passes the image checks", IMAGES,
+     "  IMAGES: web worker\n", "  IMAGES: web worker verify\n", "test_pipeline"),
     # Production secrets
     ("the hand-off reads the dispatch key outside environment production", IMAGES,
      "    environment: production\n", "", "test_pipeline"),
@@ -112,6 +115,8 @@ def copy():
     scratch = Path(tempfile.mkdtemp(prefix="qed-mutate-"))
     for part in (".github", "scripts", "deploy"):
         shutil.copytree(ROOT / part, scratch / part, ignore=shutil.ignore_patterns("__pycache__"))
+    (scratch / "docs").mkdir()
+    shutil.copy(ROOT / "docs" / "deployment.md", scratch / "docs" / "deployment.md")
     return scratch
 
 
