@@ -7,7 +7,11 @@
 | `qed-verify-env-<id>` | built `FROM qed-verify` | step pods of one environment | `qed-verify` plus the library's compiled modules |
 
 Every base image is pinned by the digest of its multi-platform index. The Lean release tarballs are
-checked against their SHA-256; lean4export and lean4lean are cloned at pinned commits.
+checked against their SHA-256; lean4export and lean4lean are cloned at pinned commits. Debian
+packages are pinned by version, and apt reads them from the snapshot.debian.org time the Debian base
+was built from (`DEBIAN_SNAPSHOT`), so a pinned version stays available after Debian replaces it.
+The build stops when `DEBIAN_SNAPSHOT` is not the one the base image names; move the digest, the
+snapshot and the versions together.
 
 The verify image is public: step pods pull it without a pull secret, and anyone can run the same
 image to reproduce a run.
