@@ -83,7 +83,7 @@ departs from this section needs an ADR in `docs/decisions/`.
 | Services | Rust stable, tokio, axum, sqlx with compile-time checked queries, tracing |
 | Data | PostgreSQL (CloudNativePG in production). One database until a measurement needs a second store |
 | Pages | HTML rendered on the server from compile-time checked templates; no client framework; one stylesheet; a few small scripts |
-| Checking | PISA for Lean checks and comparator acceptance; `qed-verify` for whole projects; gVisor and bubblewrap sandboxes |
+| Checking | `qed-verify` Jobs, one pod per check under gVisor, for every verdict; `lake comparator` for pairs; PISA only after its sandbox is qualified |
 | Evidence | SHA-256, canonical JSON (RFC 8785), Ed25519 signatures, the public Sigstore Rekor log |
 | Infrastructure | Kubernetes from GitOps in `stubbi/cloud` (Flux, OpenTofu); nothing is changed by hand |
 
