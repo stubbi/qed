@@ -42,10 +42,10 @@ the challenge's module and declares the expected theorem.
 | 2 | `export:challenge` | `qed-export` writes the challenge's environment as NDJSON | none |
 | 3 | `build:solution` | Compiles the solution; refuses a `module` header; seals the `.olean` | none |
 | 4 | `export:solution` | Exports the solution's environment | none |
-| 5 | `analyze` | Trusted: parses both exports, checks the core, checks the statement, the axioms and the names | — |
+| 5 | `analyze` | Trusted: parses both exports, checks the core, checks the statement, the axioms and the names | n/a |
 | 6.. | `kernel:<name>` | One step per kernel of the environment's profile | none |
 | n-1 | `compare:comparator` | `lake comparator` on the two exports, where the profile has it | none |
-| n | `seal` | Writes the attestation | — |
+| n | `seal` | Writes the attestation | n/a |
 
 ### A project at a commit
 
@@ -55,14 +55,15 @@ the challenge's module and declares the expected theorem.
 | 1 | `build:project` | `lake build` | none |
 | 2 | `export:project` | Exports every module the build produced | none |
 | 3 | `describe:project` | `qed-export --describe`: names, positions, docstrings, pretty-printed types (display only) | none |
-| 4 | `analyze` | Core check, the list of declarations, axioms per declaration | — |
+| 4 | `analyze` | Core check, the list of declarations, axioms per declaration | n/a |
 | 5.. | `kernel:<name>` | One step per kernel | none |
-| n | `seal` | Writes the attestation | — |
+| n | `seal` | Writes the attestation | n/a |
 
 A project whose `lake-manifest.json` lists packages ends in a fault at `fetch:source` today: the
 dependency fetch step (Lake materialising the manifest's packages with network access to the git
 hosts, then the build without network) is designed but not built. See
-[engine-status.md](engine-status.md).
+[engine-status.md](engine-status.md). Each repository's theorems are listed under a project named
+after its last path segment; a library's release tags share the library's project.
 
 ### Step verdicts and the run's result
 
@@ -205,6 +206,14 @@ All six kernels that Lean bundles, each on the export, each in its own step, all
 `nanoda` rejects by panicking (101) and `lean4lean` by aborting, so for those two any exit other than
 0 is a fault unless the kernel's own message says it rejected a declaration.
 
+Axioms, measured on a project: `nanoda` takes only the axioms named in its configuration and panics on
+a declaration that uses any other, so a project run names every axiom the project declares (which
+axioms a declaration rests on is the analysis's finding, never a kernel's). `con-leche` and `con-ron`
+decline (exit 2) any export with an axiom outside the standard three, `sorryAx` included. They check
+the export without the declarations that rest on such axioms (`standard_axioms_only` in the
+environment file), and the step records how many it left out (`left_out`) and the SHA-256 of what it
+checked. A verified theorem is checked by all six; a conditional or incomplete one by four.
+
 ### Lean v4.33.1 (the catalogue's environment): `v4.33-module-replay+v4.36-advisory`
 
 The v4.36 kernels cannot give a sound verdict on a v4.33.1 export, measured on the full v4.33.1
@@ -227,7 +236,9 @@ v4.33 and v4.36. A kernel that accepts a foreign export may still be wrong about
 - **Counted:** v4.33.1's own `leanchecker`, and `lean4lean` built for v4.33.1 (commit `61ff34d`, the
   last on that toolchain), each replaying the challenge's and the solution's own declarations on top
   of their imports' compiled modules.
-- **Advisory:** the five v4.36 export kernels that start, and `lake comparator` from v4.36.
+- **Advisory:** the five v4.36 export kernels that start, and `lake comparator` from v4.36. On a
+  Mathlib pair the comparator rejected with `Const not found in challenge 'semiOutParam'`: the
+  primitives it needs differ from v4.36's. It does not count here; fixing it is open.
 
 This is the strongest configuration measured for v4.33.1. It is recorded in every attestation
 (`environment.kernel_profile` and each step's `counts`). PISA could not help: its Lean side needs
