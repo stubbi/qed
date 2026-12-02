@@ -79,6 +79,11 @@ pub struct Environment {
     /// Package name to git revision.
     #[serde(default)]
     pub packages: BTreeMap<String, String>,
+    /// Where the environment's built packages are, one directory per package (a Lake
+    /// `.lake/packages`). A project that pins a package at the revision the environment has uses it
+    /// from here instead of fetching and building it again.
+    #[serde(default)]
+    pub packages_dir: Option<PathBuf>,
     /// Module roots the environment provides (`Init`, `Mathlib`, …): a candidate that imports
     /// anything else cannot be checked here.
     #[serde(default)]

@@ -52,6 +52,7 @@ the challenge's module and declares the expected theorem.
 | # | Step | What it does | Network |
 | --- | --- | --- | --- |
 | 0 | `fetch:source` | `git clone` and checkout of the commit, in the sandbox | git host only |
+| 0b | `fetch:dependencies` | Packages at the manifest's revisions: linked from the environment, or fetched by Lake; Mathlib's cache tool when Mathlib is fetched | git hosts, Mathlib cache |
 | 1 | `build:project` | `lake build` | none |
 | 2 | `export:project` | Exports every module the build produced | none |
 | 3 | `describe:project` | `qed-export --describe`: names, positions, docstrings, pretty-printed types (display only) | none |
@@ -59,11 +60,32 @@ the challenge's module and declares the expected theorem.
 | 5.. | `kernel:<name>` | One step per kernel | none |
 | n | `seal` | Writes the attestation | n/a |
 
-A project whose `lake-manifest.json` lists packages ends in a fault at `fetch:source` today: the
-dependency fetch step (Lake materialising the manifest's packages with network access to the git
-hosts, then the build without network) is designed but not built. See
-[engine-status.md](engine-status.md). Each repository's theorems are listed under a project named
-after its last path segment; a library's release tags share the library's project.
+**Dependencies.** When `lake-manifest.json` pins packages, a `fetch:dependencies` step runs after
+`fetch:source`, in the sandbox, with network (the git hosts and the Mathlib cache host only, by
+NetworkPolicy in production). A package the environment has at the same revision is linked from the
+environment, read-only. Lake fetches the rest at the manifest's revisions (`lake env true`), and when
+Mathlib is fetched rather than linked, Mathlib's own cache tool (`lake exe cache get`) downloads its
+compiled modules. The build step then builds without network. The trusted side reads the manifest
+only to decide which environment packages to link, with a 1 MiB cap and without following links.
+Compiled modules from the cache or from the environment are untrusted like everything else: the
+kernels re-check every declaration the project's export contains.
+
+An environment that is linked must be complete: Lake writes trace files next to compiled modules
+when they are missing, and the environment is read-only. `lake build --no-build` must succeed in it
+when its image is built. A build that tries to write there ends in a fault, never in a rejection.
+
+Each repository's theorems are listed under a project named after its last path segment; a
+library's release tags share the library's project.
+
+### Environment replay
+
+In the module-replay profile a run re-checks its own declarations on top of the environment's
+compiled modules. `qed-verify env-replay` checks those modules once per environment: every counting
+kernel replays every module under the environment's roots (`leanchecker Mathlib` replays each
+`Mathlib.*` module on top of its imports), and, when the profile has export kernels, one export of
+every declaration under the roots goes through each of them. `qed-worker record-env-replay` stores
+the result (its SHA-256, result, roots and each step) on the environment's row in
+`environments.profile`, and the full record in the blob store.
 
 ### Step verdicts and the run's result
 
@@ -247,11 +269,11 @@ v4.34.1 or later.
 
 **What module replay leaves out.** In module replay the counted kernels re-check the run's own
 declarations; the library's declarations come from the environment's compiled modules. For the
-v4.33.1 environment those were built from Mathlib `0df444a3` with Mathlib's build cache. Until the
-environment replay runs (every module of the environment replayed once by the counted kernels, its
-result recorded on the environment row), library declarations in this profile rest on that cache.
-The advisory export kernels re-check the full closure of each pair (about 1,200 declarations for a
-typical statement) in every run. The environment replay is not built yet.
+v4.33.1 environment those were built from Mathlib `0df444a3` with Mathlib's build cache. The
+environment replay (see [Environment replay](#environment-replay)) checks them once; until it has
+passed for an environment, library declarations in this profile rest on that cache. The advisory
+export kernels re-check the full closure of each pair (about 1,200 declarations for a typical
+statement) in every run.
 
 ## Mathlib cache safety
 

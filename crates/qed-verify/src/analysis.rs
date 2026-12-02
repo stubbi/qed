@@ -129,14 +129,21 @@ pub fn check_pair(
     // The first candidate that states the target; otherwise the first one, to report on.
     let mut pick = None;
     for c in &own {
-        let ci = solution.index_of(c).expect("declared");
+        let Some(ci) = solution.index_of(c) else {
+            continue;
+        };
         let ty = solution.type_hash(&solution.consts[ci]);
         if proofs.contains(&ty) || disproofs.contains(&ty) {
             pick = Some(ci);
             break;
         }
     }
-    let ci = pick.unwrap_or_else(|| solution.index_of(own[0]).expect("declared"));
+    let Some(ci) = pick.or_else(|| solution.index_of(own[0])) else {
+        return Err(Finding::Fault(format!(
+            "{} is listed but not in the export",
+            own[0]
+        )));
+    };
     let c = &solution.consts[ci];
     if c.kind != Kind::Thm {
         return Err(Finding::Rejected(format!(

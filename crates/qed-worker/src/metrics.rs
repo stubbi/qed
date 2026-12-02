@@ -68,6 +68,16 @@ static HEAD: LazyLock<IntGauge> = LazyLock::new(|| {
     )
 });
 
+/// Define every metric. Called once at start-up, so that a bad definition stops the worker there
+/// rather than at its first run.
+pub fn init() {
+    LazyLock::force(&RUNS);
+    LazyLock::force(&RUN_SECONDS);
+    LazyLock::force(&STEP_SECONDS);
+    LazyLock::force(&JOBS);
+    LazyLock::force(&HEAD);
+}
+
 pub fn run_finished(result: &str, secs: f64) {
     RUNS.with_label_values(&[result]).inc();
     RUN_SECONDS.with_label_values(&[result]).observe(secs);

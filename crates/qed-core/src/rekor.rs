@@ -22,7 +22,7 @@ pub const PUBLIC_GOOD: &str = "https://rekor.sigstore.dev";
 pub fn hashedrekord_for_head(signer: &LogSigner, head: &SignedHead) -> anyhow::Result<Value> {
     let message = head_message(head.seq, &head.head);
     let sig = signer.sign_prehashed(message.as_bytes())?;
-    let key: PublishedKey = publish_key(&signer.verifying_key());
+    let key: PublishedKey = publish_key(&signer.verifying_key())?;
     Ok(json!({
         "apiVersion": "0.0.1",
         "kind": "hashedrekord",
@@ -175,7 +175,10 @@ pub fn parse_entry_response(url: &str, v: &Value) -> anyhow::Result<AnchoredEntr
         "Rekor's answer has {} entries, not one",
         obj.len()
     );
-    let (uuid, e) = obj.iter().next().expect("one entry");
+    let (uuid, e) = obj
+        .iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Rekor's answer has no entry"))?;
     let proof: InclusionProof =
         serde_json::from_value(e["verification"]["inclusionProof"].clone())?;
     Ok(AnchoredEntry {

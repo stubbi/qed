@@ -22,18 +22,22 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sha2::{Digest, Sha256, Sha512};
-
-use crate::canonical;
 
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 pub const HEAD_DOMAIN: &str = "qed-log-head/v1";
 
 /// The digest of log entry `seq`.
 pub fn entry_sha256(seq: u64, prev: &str, attestation_sha256: &str) -> String {
-    let v = json!({"seq": seq, "prev": prev, "attestation_sha256": attestation_sha256});
-    canonical::sha256_of(&v).expect("integers and strings only")
+    // The canonical JSON of {attestation_sha256, prev, seq}: keys in order, strings escaped as
+    // RFC 8785 does for these (hex digests), an integer. Written out so it cannot fail.
+    let s = |v: &str| serde_json::Value::String(v.to_string()).to_string();
+    let text = format!(
+        "{{\"attestation_sha256\":{},\"prev\":{},\"seq\":{seq}}}",
+        s(attestation_sha256),
+        s(prev)
+    );
+    crate::sha256_hex(text.as_bytes())
 }
 
 /// The exact bytes a head signature covers.
@@ -206,16 +210,16 @@ pub struct PublishedKey {
     pub public_key_pem: String,
 }
 
-pub fn publish_key(key: &VerifyingKey) -> PublishedKey {
+pub fn publish_key(key: &VerifyingKey) -> anyhow::Result<PublishedKey> {
     use ed25519_dalek::pkcs8::EncodePublicKey;
-    PublishedKey {
+    Ok(PublishedKey {
         key_id: key_id(key),
         algorithm: "ed25519".into(),
         public_key: B64.encode(key.as_bytes()),
         public_key_pem: key
             .to_public_key_pem(ed25519_dalek::pkcs8::spki::der::pem::LineEnding::LF)
-            .expect("an ed25519 key always encodes"),
-    }
+            .map_err(|e| anyhow::anyhow!("the public key does not encode as PEM: {e}"))?,
+    })
 }
 
 pub fn parse_public_key(b64: &str) -> anyhow::Result<VerifyingKey> {
@@ -229,6 +233,8 @@ pub fn parse_public_key(b64: &str) -> anyhow::Result<VerifyingKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canonical;
+    use serde_json::json;
 
     fn chain(n: usize) -> Vec<Entry> {
         let mut out: Vec<Entry> = Vec::new();
@@ -287,7 +293,7 @@ mod tests {
     #[test]
     fn the_published_key_parses_back() {
         let s = LogSigner::generate();
-        let p = publish_key(&s.verifying_key());
+        let p = publish_key(&s.verifying_key()).unwrap();
         assert!(p.public_key_pem.starts_with("-----BEGIN PUBLIC KEY-----"));
         assert_eq!(parse_public_key(&p.public_key).unwrap(), s.verifying_key());
     }

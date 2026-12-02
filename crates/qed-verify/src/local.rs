@@ -144,6 +144,22 @@ pub fn measuring_shim() -> Option<PathBuf> {
     sibling.is_file().then_some(sibling)
 }
 
+/// Read at most `cap` bytes of a regular file written by untrusted code, without following a link.
+pub fn read_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut out = Vec::new();
+    f.take(cap).read_to_end(&mut out)?;
+    Ok(out)
+}
+
 /// The bubblewrap command line for `cmd`.
 pub fn bwrap_argv(cmd: &Command) -> Vec<String> {
     let mut a: Vec<String> = [

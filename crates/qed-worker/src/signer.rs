@@ -12,7 +12,7 @@ pub async fn sign_and_anchor(app: &App) -> anyhow::Result<Option<u64>> {
     let Some(signer) = &app.signer else {
         return Ok(None);
     };
-    dblog::publish_key(&app.pool, &publish_key(&signer.verifying_key())).await?;
+    dblog::publish_key(&app.pool, &publish_key(&signer.verifying_key())?).await?;
     let entries = record::all_entries(&app.pool).await?;
     let Some(head) =
         verify_chain(&entries).map_err(|e| anyhow::anyhow!("the log does not verify: {e}"))?

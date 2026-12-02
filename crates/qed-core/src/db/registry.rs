@@ -79,6 +79,23 @@ pub async fn upsert_environment(pool: &PgPool, e: &EnvironmentRow<'_>) -> anyhow
     Ok(())
 }
 
+/// Store the result of an environment replay (its digest, result and roots) on the environment's
+/// row. Returns false when no such environment is recorded yet.
+pub async fn set_environment_replay(
+    pool: &PgPool,
+    id: &str,
+    replay: &Value,
+) -> anyhow::Result<bool> {
+    let r = sqlx::query(
+        "update environments set profile = jsonb_set(profile, '{replay}', $2) where id = $1",
+    )
+    .bind(id)
+    .bind(replay)
+    .execute(pool)
+    .await?;
+    Ok(r.rows_affected() == 1)
+}
+
 /// What an adapter found: a candidate and what its source says about it.
 #[derive(Debug, Clone)]
 pub struct NewCandidate {

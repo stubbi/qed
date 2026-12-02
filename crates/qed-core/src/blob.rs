@@ -65,7 +65,9 @@ impl BlobStore for LocalBlobStore {
         if tokio::fs::try_exists(&path).await? {
             return Ok(sha);
         }
-        let dir = path.parent().expect("has a parent");
+        let dir = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("{} has no parent directory", path.display()))?;
         tokio::fs::create_dir_all(dir).await?;
         let tmp = dir.join(format!(".{sha}.{}", uuid::Uuid::new_v4()));
         tokio::fs::write(&tmp, &bytes).await?;
