@@ -9,6 +9,7 @@ use sqlx::PgPool;
 
 use crate::assets::Assets;
 use crate::config::Config;
+use crate::metrics::Metrics;
 use crate::og::OgCache;
 use crate::pisa::Pisa;
 use crate::ratelimit::RateLimiter;
@@ -21,6 +22,7 @@ pub struct AppState {
     pub pisa: Arc<dyn Pisa>,
     pub limiter: RateLimiter,
     pub og: OgCache,
+    pub metrics: Metrics,
     counts: Mutex<Option<(Instant, Counts)>>,
     fixtures: AtomicBool,
 }
@@ -36,6 +38,7 @@ impl AppState {
             pisa,
             limiter: RateLimiter::default(),
             og: OgCache::default(),
+            metrics: Metrics::default(),
             counts: Mutex::new(None),
             fixtures: AtomicBool::new(false),
         }

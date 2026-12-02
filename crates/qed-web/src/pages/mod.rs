@@ -242,7 +242,14 @@ impl Row {
             name_html: name_html(&r.name),
             name: r.name.clone(),
             title: r.title.clone(),
-            statement: util::clip(r.type_text.as_deref().unwrap_or("").trim_start_matches(':').trim_start(), 220),
+            statement: util::clip(
+                r.type_text
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim_start_matches(':')
+                    .trim_start(),
+                220,
+            ),
             project: r.project_name.clone(),
             project_href: format!("/p/{}", util::seg(&r.project_slug)),
             date: util::day_opt(&r.last_verified_at),

@@ -91,7 +91,7 @@ impl HttpPisa {
             .connect_timeout(Duration::from_secs(5))
             .user_agent("qed-web")
             .build()
-            .expect("reqwest client");
+            .unwrap_or_else(|_| reqwest::Client::new());
         HttpPisa {
             base: base.trim_end_matches('/').to_string(),
             client,

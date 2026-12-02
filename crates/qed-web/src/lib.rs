@@ -5,6 +5,7 @@ pub mod api;
 pub mod assets;
 pub mod config;
 pub mod mcp;
+pub mod metrics;
 pub mod net;
 pub mod og;
 pub mod openapi;
@@ -26,11 +27,12 @@ use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use tower::ServiceExt;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 
 use crate::state::Shared;
 
@@ -127,11 +129,18 @@ pub fn app(st: Shared) -> Router {
         .route("/static/{*path}", get(static_file))
         .route("/internal/indexnow", post(seo::indexnow_hook))
         .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics::metrics))
         .route("/api/openapi.json", get(api::openapi))
         .nest("/api/v1", api)
         .fallback(fallback)
+        .route_layer(middleware::from_fn_with_state(st.clone(), metrics::record))
         .layer(middleware::from_fn(security_headers))
         .layer(CompressionLayer::new())
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(DefaultMakeSpan::new().level(tracing::Level::INFO))
+                .on_response(DefaultOnResponse::new().level(tracing::Level::INFO)),
+        )
         .layer(middleware::from_fn_with_state(st.clone(), canonical_host))
         .with_state(st)
 }
@@ -268,7 +277,16 @@ async fn canonical_host(State(st): State<Shared>, req: Request, next: Next) -> R
             .path_and_query()
             .map(|p| p.as_str())
             .unwrap_or("/");
-        return Redirect::permanent(&format!("{}{pq}", st.cfg.origin)).into_response();
+        let to = format!("{}{pq}", st.cfg.origin);
+        let mut r = StatusCode::MOVED_PERMANENTLY.into_response();
+        if let Ok(v) = HeaderValue::from_str(&to) {
+            r.headers_mut().insert(header::LOCATION, v);
+        }
+        r.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=86400"),
+        );
+        return r;
     }
     next.run(req).await
 }

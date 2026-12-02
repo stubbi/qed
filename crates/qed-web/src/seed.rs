@@ -916,7 +916,11 @@ impl Writer {
             }
             if result != "pass" {
                 // A failed or faulted run lists nothing; the theorem is recorded as not listed.
-                let status = if result == "fail" { "failed" } else { "pending" };
+                let status = if result == "fail" {
+                    "failed"
+                } else {
+                    "pending"
+                };
                 let d = self
                     .declaration(v, name, Some(module), None, ty, &axs, Some(doc), &[])
                     .await?;
@@ -1013,7 +1017,12 @@ impl Writer {
             };
             // Steps of reductions state a hypothesis as a definition; the fixtures list only
             // proofs of a problem's main statement.
-            if !a.get("subject").and_then(|x| x["target"].as_str()).unwrap_or("").ends_with(".main") {
+            if !a
+                .get("subject")
+                .and_then(|x| x["target"].as_str())
+                .unwrap_or("")
+                .ends_with(".main")
+            {
                 continue;
             }
             let key = r["key"].as_str().unwrap_or_default();

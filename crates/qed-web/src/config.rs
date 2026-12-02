@@ -104,7 +104,7 @@ impl Config {
         Config {
             origin: "https://qed.so".into(),
             host: "qed.so".into(),
-            bind: "127.0.0.1:0".parse().expect("addr"),
+            bind: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
             database_url: database_url.into(),
             production: false,
             pisa_url: None,

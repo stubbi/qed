@@ -223,7 +223,7 @@ pub async fn status(State(st): State<Shared>, Path(id): Path<String>) -> Respons
             fixture,
         };
         let mut resp = html(&page, Some("noindex, nofollow"));
-        resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().expect("header"));
+        resp.headers_mut().insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
         Ok(resp)
     }
     .await;

@@ -200,7 +200,7 @@ pub async fn status(State(st): State<Shared>) -> Response {
             log_size: util::n(n),
         };
         let mut resp = html(&page, Some("noindex, follow"));
-        resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, "no-cache".parse().expect("header"));
+        resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
         Ok(resp)
     }
     .await;

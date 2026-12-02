@@ -487,7 +487,10 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             (Some(r), Some(c)) => util::commit_url(r, c),
             _ => None,
         },
-        commit_short: commit.as_deref().map(|c| util::short(c, 12)).unwrap_or_default(),
+        commit_short: commit
+            .as_deref()
+            .map(|c| util::short(c, 12))
+            .unwrap_or_default(),
         commit,
         run_href: t.verification_id.map(|v| format!("/v/{v}")),
         log_seq: t.log_seq,
