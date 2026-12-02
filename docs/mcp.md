@@ -145,5 +145,5 @@ $ QED_ORIGIN=https://qed.so qed-web server-json
 
 `version` comes from the commit the binary was built from, `YEAR.MONTH.DHHMM+sha` in UTC
 (`crates/qed-web/build.rs`). It is valid semver, it grows with every commit, and the MCP Registry
-gets a new version for every publish. A build from a source archive without git sets
-`QED_BUILD_COMMIT_TIME` (Unix seconds) and `QED_BUILD_COMMIT`.
+gets a new version for every publish. An image build has no git history: it takes the commit from
+`QED_COMMIT` and the time from the image tag in `QED_TAG` (`docs/deployment.md`).
