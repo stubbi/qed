@@ -65,8 +65,9 @@ impl SubmitError {
     }
 }
 
-/// Verify a signed witness run, compare it with QED's latest run of the same subject, and store
-/// both. This is what `POST /api/v1/witness-runs` calls.
+/// Verify a signed witness run, compare it with QED's latest public run of the same subject, and
+/// store both. This is what `POST /api/v1/witness-runs` calls. A private run is never compared:
+/// the comparison would show its verdicts and hashes.
 pub async fn submit(
     pool: &PgPool,
     sub: &SignedWitnessRun,
@@ -78,7 +79,8 @@ pub async fn submit(
     let digest = payload_sha256(&sub.payload).map_err(|e| anyhow::anyhow!(e))?;
     let qed = sqlx::query(
         "select v.id, v.attestation from verifications v
-         where v.subject_sha256 = $1 and v.runner = 'qed' order by v.finished_at desc limit 1",
+         where v.subject_sha256 = $1 and v.runner = 'qed' and v.visibility = 'public'
+         order by v.finished_at desc limit 1",
     )
     .bind(&sub.payload.subject_sha256)
     .fetch_optional(pool)
@@ -153,4 +155,97 @@ pub async fn declarations_of(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attestation::tests::sample;
+    use crate::log::key_id;
+    use crate::witness::{SCHEMA, WitnessRun, declarations_sha256, generate_key, sign};
+    use base64::Engine;
+
+    /// A witness's signed run of the sample subject.
+    fn signed_run(key: &ed25519_dalek::SigningKey, at: &str) -> (SignedWitnessRun, Witness) {
+        let kid = key_id(&key.verifying_key());
+        let mut a = sample();
+        a.run.runner = kid.clone();
+        a.run.operated_by = "witness".into();
+        a.evidence.declarations.sha256 = declarations_sha256(&[]).unwrap();
+        let a = a.seal().unwrap();
+        let payload = WitnessRun {
+            schema: SCHEMA.into(),
+            witness: kid.clone(),
+            subject_sha256: a.subject.digest().unwrap(),
+            attestation: a,
+            declarations: vec![],
+            submitted_at: at.into(),
+        };
+        let w = Witness {
+            key_id: kid,
+            display_name: "Ada".into(),
+            url: None,
+            public_key: base64::engine::general_purpose::STANDARD
+                .encode(key.verifying_key().as_bytes()),
+            operated_by_qed: false,
+        };
+        (sign(key, payload).unwrap(), w)
+    }
+
+    async fn qed_verification(pool: &PgPool, subject: &str, visibility: &str) -> Uuid {
+        let mut a = sample();
+        a.run.run_id = Uuid::new_v4().to_string();
+        let a = a.seal().unwrap();
+        sqlx::query_scalar(
+            "insert into verifications (verifier_version, started_at, finished_at, result, attestation, attestation_sha256,
+                                        runner, subject_sha256, visibility)
+             values ('test', now(), now(), 'pass', $1, $2, 'qed', $3, $4) returning id",
+        )
+        .bind(serde_json::to_value(&a).unwrap())
+        .bind(&a.attestation_sha256)
+        .bind(subject)
+        .bind(visibility)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// A private run is logged by its hashes only. Comparing a witness's run with it would show
+    /// the witness, and whoever reads the comparison, the private run's verdicts and hashes.
+    #[tokio::test]
+    async fn a_witness_run_is_never_compared_with_a_private_verification() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let key = generate_key();
+        let (first, w) = signed_run(&key, "2026-12-02T12:00:00Z");
+        register(&pool, &w).await.unwrap();
+        let subject = first.payload.subject_sha256.clone();
+        qed_verification(&pool, &subject, "private").await;
+
+        let (id, agreement) = submit(&pool, &first).await.unwrap();
+        assert!(agreement.is_none(), "compared with a private run");
+        let (vid, verdict): (Option<Uuid>, String) =
+            sqlx::query_as("select verification_id, agreement from witness_runs where id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((vid, verdict.as_str()), (None, "no_qed_run"));
+
+        // A public run of the same subject is the one compared, even when a private one is newer.
+        let public = qed_verification(&pool, &subject, "public").await;
+        qed_verification(&pool, &subject, "private").await;
+        let (second, _) = signed_run(&key, "2026-12-02T13:00:00Z");
+        let (id, agreement) = submit(&pool, &second).await.unwrap();
+        assert!(agreement.is_some());
+        let vid: Option<Uuid> =
+            sqlx::query_scalar("select verification_id from witness_runs where id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(vid, Some(public));
+    }
 }

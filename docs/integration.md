@@ -229,6 +229,14 @@ failed in two jobs:
 `722d2b5` makes `scripts/install-ci-tools.sh` work with a relative `TOOLS_DIR`, as AGENTS.md's
 command uses it. Run 46942980096 on `624cdf6`: pipeline, image (web) and image (worker) pass; rust
 passes fmt, clippy and tests and fails only at `cargo deny`, on RUSTSEC-2026-0620 (fix 5 below).
+Run 46948852955 on `1b79051` passed every job. Run 46954650435 on `7a70a61` failed in rust:
+since that commit a database test fails instead of skipping when its set-up fails, which exposed
+a race. Test schemas of one database set up in parallel each ran `create extension if not exists
+pg_trgm`, and two of those collide on `pg_extension`'s unique index. `9caf2bd` serializes it with
+the advisory lock qed-doi's and qed-review's tests already take;
+`many_test_schemas_set_up_at_once_on_a_new_database` sets up 16 schemas at once on a new database
+and failed on each of three runs without the lock, and passed five of five with it. Run
+46958835094 on `9caf2bd` passed every job.
 
 | Command | Result |
 | --- | --- |
@@ -288,6 +296,21 @@ under "Changes for stubbi/cloud".
 | `QED_TEST_ENV=…/env-test-v4.36.0-core.json cargo test -p qed-worker --lib the_good_pair` | passes: 14 steps, 11 as Jobs, 27 Jobs in all; the six kernels and the comparator accept |
 | the same with `env-test-v4.33.1-core.json` | passes: 15 steps, 12 as Jobs, 27 Jobs in all |
 | `QED_RENDER_PODS_TO=/tmp/qed-pods cargo test -p qed-worker --lib render_pods`, then in a scratch copy of cloud-qed (`25d8ca6`, branch `qed-held`) at `/tmp/qed-admission`: `PODS=/tmp/qed-pods node --test scripts/qed-pods.test.mjs` | 5 of 5: the seven rendered pods (fetch, build, replay, collect) are admitted by `qed-verify-sandboxed` as cel-go evaluates it; six broken variants of each are refused; each meets Pod Security `restricted`; the Role covers every verb the executor uses |
+
+### 4. `first_verified_at` and witness comparisons
+
+`theorems.first_verified_at` is set by the first run that lists a theorem verified or conditional;
+an incomplete or unchecked run never sets it, and no later run moves it. Rows written before this
+change are not repaired: nothing records which run first listed them, and production has none. A
+witness run is compared with QED's latest public run of the subject only; with only a private run
+it is recorded as `no_qed_run`, with no verification and no agreement.
+
+| Command | Result |
+| --- | --- |
+| `cargo test -p qed-core --lib first_verified`, before the change | fails: `incomplete is not verified` (the date was set) |
+| the same after it | passes: incomplete and unchecked leave it empty, verified sets it, later incomplete and conditional runs keep it, conditional first sets it |
+| `cargo test -p qed-core --lib never_compared`, before the change | fails: `compared with a private run` |
+| the same after it | passes: `no_qed_run` with a private run only; with a public run and a newer private one, the public one is compared |
 
 ### 5. RUSTSEC-2026-0620: ed25519-dalek 3 (`18a66fa`)
 
@@ -359,8 +382,5 @@ through the worker has not been repeated.
 - **The two unmaintained advisories** above.
 - **The cargo cache in CI** is restored by `Cargo.lock`'s hash and written only by a push to
   `main`, which has not happened yet, so CI builds from scratch.
-- Engine-side items the integration did not touch: `theorems.first_verified_at` is set when an
-  `incomplete` theorem is first recorded, so a theorem that later passes shows its earlier date;
-  a witness run may be compared with a private verification of the same subject.
 - Migration `0001`'s comments name a catalogue; the file cannot change without changing its
   checksum, so the comment stays until the repository goes public.

@@ -434,9 +434,10 @@ no hosted runner and no witness repository.
 3. The run is submitted to `POST /api/v1/witness-runs` (the site exposes it; `qed-worker
    submit-witness-run` does the same against the database). The server verifies the signature, that
    the attestation's seal holds, that the subject digest matches, and refuses duplicates.
-4. It is compared with QED's latest run on the same subject: per step verdict and per hash (each
-   export, the declaration digest, each declaration's type and statement hash). The result is
-   `agree`, `partial`, `disagree`, `different_subject` or `no_qed_run`.
+4. It is compared with QED's latest public run on the same subject: per step verdict and per hash
+   (each export, the declaration digest, each declaration's type and statement hash). The result is
+   `agree`, `partial`, `disagree`, `different_subject` or `no_qed_run`. A private run is never
+   compared; with only a private run the result is `no_qed_run`.
 
 QED may run a second witness on separate infrastructure; it is registered with `operated_by_qed`
 and labelled QED-operated wherever it is shown.
