@@ -20,7 +20,7 @@ engine.
   `qed.so`, and one switch (`QED_AI_TRAINING=disallow`) for AI training crawlers.
 - REST API `/api/v1` with an OpenAPI 3.1 document at `/api/openapi.json`, JSON errors with
   `code`, `message` and `next`, keyset cursors, rate limits with `RateLimit-*` headers, CORS for
-  GET. MCP at `/mcp` (streamable HTTP, stateless) with nine annotated tools, resources for theorem
+  GET. MCP at `/mcp` (streamable HTTP, stateless) with twelve annotated tools, each with an output schema, resources for theorem
   pages, and a generated `server.json` for `so.qed/qed`.
 - PISA behind a trait, with a fake that says it is one in every answer.
 - Design: the QED wordmark and square, the six-square kernel strip, light and dark themes,
@@ -66,19 +66,73 @@ Not done for scale:
 
 ## Agent experience
 
-- `search_theorems` / `GET /api/v1/theorems`: each item has the slug (stable id), statement,
-  status, non-standard axioms, kernel count and the id of the verification behind it. Cursors are
-  keyset positions, so they stay valid while theorems are added. `total_is_lower_bound` and
-  `matched` say how complete the answer is.
-- `find_statement` / `/api/v1/statements/find`: exact matches by type hash, then by statement text,
-  then the closest verified statements. With `get_theorem` (statement, axioms, kernels, the listed
-  theorems it uses, up to 50 that use it, its runs) and `get_verification` (steps, logs, attestation,
-  log entry, signed head), "is this proved, and on what evidence" takes two or three calls.
-- Every error names what went wrong and what to do next. MCP tool errors set `isError` and carry the
-  same `{code, message, next}`.
+- Every theorem has one shape over REST and MCP: `project`, `name`, `slug` (the stable id),
+  `statement` (the declaration as Lean checked it), `status`, `first_verified_at`,
+  `last_verified_at`, `nonstandard_axioms`, kernel counts and `verification` (`id`, `url`,
+  `api_url`). `get_theorem` adds fields to the same shape; every reference to another theorem
+  carries `project` and `name`. Every MCP tool has an `outputSchema` and refuses arguments it does
+  not take; the REST API refuses unknown query parameters and names the ones it takes.
+- `search_theorems` / `GET /api/v1/theorems`: an exact name, the start of a name and the last part
+  of a name are found through name indexes before the 2,000 matches by words, so a name is found
+  at any registry size. Without a query, theorems come by first verification (`sort=last_verified`
+  for latest runs), with `first_verified_after` and `verified_after`. Results by meaning come in
+  `similar_in_meaning`, with the same filters.
+- `find_statement` / `/api/v1/statements/find`: by type hash, then by shape (below), then close
+  statements with a score. `parsed: false` when the text does not read as Lean.
+- `get_submission`, `list_project_theorems` and `get_step_log` let an agent follow a submission,
+  list what a project proved since a day, and read a step's output, all over MCP.
+- Errors carry `code`, `message`, `next` and, where QED can tell, `did_you_mean`. Over MCP `next`
+  names the tool to call. Project ids match in any letter case.
 
-Missing: a batch call for many names at once, and a field selector to shrink `get_theorem` (it is
-9 kB for a Mathlib theorem with its uses).
+"Is this proved, and on what evidence" takes `find_statement` (or `search_theorems`), then
+`get_theorem` and `get_verification`.
+
+Missing: a batch call for many names at once, and a field selector to shrink `get_theorem`.
+
+## "Has this been proved already?"
+
+Today QED compares text. A statement's shape (`crates/qed-core/src/read/statement.rs`) drops
+`theorem name` and the proof, names bound variables and universes by position, writes `∀ x : T,`
+and `(x : T)` alike, turns an unused hypothesis into an implication, spells `Nat`, `Int`, `Rat`,
+`Real` and `Complex` as `ℕ`, `ℤ`, `ℚ`, `ℝ`, `ℂ`, and writes `x.Prime` as `Nat.Prime x` when
+`x : ℕ`. Candidates come from the index on the normalised text and from up to 2,000 theorems that
+share the statement's words. Equal shapes answer "Probably"; no match answers "No match. QED
+compared the statement as text, so this does not mean it is unproved."
+
+The exact path needs Lean. Design for the engine (not built):
+
+1. `POST /api/v1/statements/elaborate` with `{statement, imports, toolchain?}` creates a job and
+   answers `202` with `{job_id, poll_url, poll_after_seconds}`; MCP `find_statement` gets
+   `elaborate: true` and returns the same job id.
+2. The worker runs `qed-verify elaborate` in the sandbox, in the environment of the newest
+   verified release of the named imports' project: it writes the statement as
+   `theorem _qed_query : <statement> := sorry`, builds it, exports the constant, and hashes the
+   exported type exactly as `declarations.type_sha256` is computed. No proof runs; the sorry is
+   expected and recorded.
+3. The job record holds `{state, type_sha256, environment_id, messages}`. Errors from Lean are
+   returned as messages, not verdicts.
+4. `GET /api/v1/statements/elaborate/{job_id}` answers with the job and, when done, the matches by
+   `type_sha256`. These are exact for that environment, and the answer names the environment.
+5. Limits: the check limit (10 a minute per client), a 60 s timeout, results cached by
+   `(sha256(statement), imports, environment_id)`.
+
+The engine's draft adds `statement_sha256` to `declarations` and `theorems`. If it is the hash of
+the exported type it can serve step 4 directly; the web reads `type_sha256` today.
+
+## What the engine needs to record
+
+For "Definitions it uses" and source links on every declaration page:
+
+- `declarations` rows for every constant a theorem's statement uses, definitions included, from
+  the same run, with `kind`, `type_text`, `module`, `file`, `line` (the web reads these already;
+  the seed has only theorems).
+- `uses` split into the constants the statement uses and those only the proof uses, each with its
+  project (`[{project, name}]`), so that a reference to `Nat.Prime` from a Physlib theorem links to
+  Mathlib's page.
+- The definition's source text at the commit, or its start and end line, so the page can show it
+  without a trip to the repository.
+- For pairs read from a repository: `statement_path` and `proof_path` in the candidate's
+  `upstream` (the seed writes them). Submitted pairs keep their files in `payload.files`.
 
 ## Page weights and times
 
@@ -124,6 +178,29 @@ submit and status at 1280 and 390 px.
    `github.com/lefttosolve2/open-math-agents`, which is provenance.
 6. `deny.toml` at the workspace root and `scripts/dev-db.sh`, `scripts/dev.sh` are mine; take them
    or move them.
+
+## Follow-up (review round 1, Low findings not fixed here)
+
+- UX-16: the "more constants" list is folded by design; its summary now says to open it. If the
+  finding meant more, it stays open.
+- UX-19: code breaks inside words in narrow table columns on `/mcp` and `/data` at 1280 px.
+- UX-21: `/witness` is linked while `POST /api/v1/witness-runs` answers 503 until the engine
+  defines the witness format.
+- UX-22: a pair's run page has no real reproduce command; the theorem page has one.
+- UX-24: "Used by" shows 50 (the count goes to 1,000), a project page shows 10 builds, and the
+  namespace list has no entry for theorems at the top level.
+- UX-25: preview images and MCP resources still show the stored type; raw ISO times in places;
+  raw LaTeX in authors' titles.
+- UX-26: logs do not wrap at 390 px (they scroll in their box).
+- UX-27: an empty `/search` shows only the form.
+- AX-9: MCP responses carry no rate-limit headers (the MCP transport has no place for them); the
+  limit is per address and the error says when to try again.
+
+## Citations and DOIs
+
+ADR 0002 (branch `docs-product-direction`): when theorems get DOIs, theorem pages carry the DOI in
+JSON-LD `identifier` and in Dublin Core `DC.identifier`, and offer BibTeX, RIS and CSL-JSON. They
+carry no `citation_*` tags. Today pages have BibTeX and plain text, no DOI and no `citation_*` tags.
 
 ## Standards not met, and why
 
