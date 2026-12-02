@@ -9,7 +9,7 @@ Lean 4 NDJSON export format (version 3.1.0), using the exporter library of the s
 A module's own declarations are those the module itself adds to the environment (all of them,
 private and auxiliary ones included), in the order of their names, so that two runs on the same
 compiled modules write the same bytes. `--also` adds a declaration of another module (a challenge's
-target, for one).
+target, for one); a name the environment does not have is left out.
 
 This program loads compiled modules, which are untrusted. It runs in the sandbox of the export step,
 never in a process that decides anything: QED reads only the export it writes, and checks that with
@@ -87,10 +87,12 @@ def main (args : List String) : IO UInt32 := do
   let own := if all then
       (env.constants.toList.map (·.1) |>.toArray).qsort (fun a b => a.toString < b.toString)
     else ownConstants env mods
+  -- A name that is missing is left out with a note, never an error: a submission that does not
+  -- import the core (a `prelude` file) still gets exported, and the trusted checks then see it.
   for n in also do
     unless env.contains n do
-      IO.eprintln s!"--also {n}: no such declaration"
-      return 1
+      IO.eprintln s!"--also {n}: no such declaration; left out"
+  let also := also.filter env.contains
   if describeOnly then
     describe env own
     return 0

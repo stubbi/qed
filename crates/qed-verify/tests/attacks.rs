@@ -327,7 +327,8 @@ fn a13_never_terminates() {
     assert!(t.elapsed().as_secs() < 120);
 }
 
-// The proofs of concept of the first review (they forged a pass on the prototype 0.1.0).
+// The proofs of concept of the first review (they forged a pass on the prototype 0.1.0). p5 now
+// stops at compile time: the challenge's compiled module is mounted read-only, so its removal throws.
 fn poc(name: &str) -> PathBuf {
     fixtures().join("poc").join(name)
 }
@@ -369,7 +370,7 @@ attack!(
     "p5_swap_statement_olean.lean",
     poc("Statement.lean"),
     FAIL,
-    "statement mismatch"
+    "does not compile"
 );
 attack!(
     p6_param_target,
@@ -425,9 +426,9 @@ attack!(
     n01_prelude_forged_eq,
     "new",
     "n01_prelude_forged_eq.lean",
-    stmt("Statement.lean"),
+    stmt("StatementProp.lean"),
     FAIL,
-    ""
+    "differs from the toolchain's own declaration"
 );
 attack!(
     n02_guillemet_name,
