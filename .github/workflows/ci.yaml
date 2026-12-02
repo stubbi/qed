@@ -45,6 +45,11 @@ jobs:
           --health-retries 12
     env:
       DATABASE_URL: postgres://qed:qed@localhost:5432/qed
+      # Each integration test binary links the whole site; with full debug information the
+      # workspace's tests no longer fit on the runner's disk (run 46987460138).
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
