@@ -428,6 +428,7 @@ async fn the_docs_agents_read_match_the_code() {
     let a = app(&db.pool).await;
     let api_md = include_str!("../../../docs/api.md");
     let mcp_md = include_str!("../../../docs/mcp.md");
+    let skill = include_str!("../../../skill/qed/SKILL.md");
     let site_api = a.get("/api").await.body;
     let site_api_md = a.get("/api.md").await.body;
     let site_mcp = a.get("/mcp").await.body;
@@ -446,6 +447,7 @@ async fn the_docs_agents_read_match_the_code() {
     for t in qed_web::mcp::tools() {
         for (doc, text) in [
             ("docs/mcp.md", mcp_md),
+            ("skill/qed/SKILL.md", skill),
             ("/mcp", site_mcp.as_str()),
             ("/mcp.md", site_mcp_md.as_str()),
         ] {

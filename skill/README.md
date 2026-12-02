@@ -24,9 +24,9 @@ from `qed-web server-json` (see the site's `docs/mcp.md`); this directory adds n
 
 1. Keep `qed/` self-contained: no scripts, no network calls of its own. Its only dependency is
    the MCP server, so an audit reads one Markdown file.
-2. Before each release, check every tool name in `SKILL.md` against the server's `tools/list`.
-   Tools and fields marked "planned" stay marked until the site serves them; today these are the
-   `doi` and `model_reviews` fields of `get_theorem`.
+2. Before each release, check every tool name in `SKILL.md` against the server's `tools/list`;
+   `crates/qed-web/tests/openapi.rs` fails when `SKILL.md` leaves a tool out. Mark a tool or field
+   "planned" until the site serves it; none is planned today.
 3. Release the directory as a zip with the site's version, and list it in the skill directories
    the owner chooses. Each listing links `https://qed.so` and the MCP server's registry name
    `so.qed/qed`.
