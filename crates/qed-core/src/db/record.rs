@@ -363,14 +363,17 @@ async fn upsert_theorem(
     statement_sha256: &str,
     visibility: &str,
 ) -> anyhow::Result<()> {
+    // first_verified_at is the first run that listed the theorem: verified or conditional. An
+    // incomplete or unchecked run never sets it, and no later run moves it.
     sqlx::query(
         "insert into theorems (project_id, name, slug, status, kind, polarity, latest_declaration_id, latest_verification_id,
                                statement_sha256, first_verified_at, last_verified_at, visibility)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, now(), now(), $10)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9,
+                 case when $4 in ('verified', 'conditional') then now() end, now(), $10)
          on conflict (project_id, name) do update set status = excluded.status, kind = excluded.kind, polarity = excluded.polarity,
              latest_declaration_id = excluded.latest_declaration_id, latest_verification_id = excluded.latest_verification_id,
              statement_sha256 = excluded.statement_sha256, last_verified_at = now(),
-             first_verified_at = coalesce(theorems.first_verified_at, now())",
+             first_verified_at = coalesce(theorems.first_verified_at, excluded.first_verified_at)",
     )
     .bind(project_id)
     .bind(name)
@@ -526,6 +529,98 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n, 2);
+    }
+
+    /// A theorem is first verified when a run first lists it verified or conditional. Runs that
+    /// list it incomplete or unchecked do not set the date, and later runs never move it.
+    #[tokio::test]
+    async fn first_verified_at_is_the_first_verified_or_conditional_run() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        sqlx::query("insert into sources (id, name, kind) values ('s', 's', 'library')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let pid: Uuid = sqlx::query_scalar(
+            "insert into projects (slug, source_id, name) values ('p', 's', 'p') returning id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let vid: Uuid = sqlx::query_scalar("insert into verifications (verifier_version, started_at, finished_at, result, attestation, attestation_sha256)
+             values ('test', now(), now(), 'pass', '{}', 'x') returning id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let row = DeclarationRow {
+            name: "X.t".into(),
+            kind: "theorem".into(),
+            module: Some("X".into()),
+            line: Some(1),
+            type_text: "True".into(),
+            type_sha256: "ab".repeat(32),
+            statement_sha256: "cd".repeat(32),
+            value_sha256: None,
+            axioms: vec![],
+            docstring: None,
+            uses: vec![],
+        };
+        let mut tx = pool.begin().await.unwrap();
+        let did = insert_declarations(&mut tx, vid, std::slice::from_ref(&row), &[None])
+            .await
+            .unwrap()[0];
+        tx.commit().await.unwrap();
+        let first = |name: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+                    "select first_verified_at from theorems where project_id = $1 and name = $2",
+                )
+                .bind(pid)
+                .bind(name)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let list = |name: &'static str, status: &'static str| {
+            let pool = pool.clone();
+            async move {
+                let mut tx = pool.begin().await.unwrap();
+                upsert_theorem(
+                    &mut tx,
+                    pid,
+                    "p",
+                    name,
+                    "declaration",
+                    None,
+                    status,
+                    did,
+                    vid,
+                    &"cd".repeat(32),
+                    "public",
+                )
+                .await
+                .unwrap();
+                tx.commit().await.unwrap();
+            }
+        };
+        list("X.t", "incomplete").await;
+        assert_eq!(first("X.t").await, None, "incomplete is not verified");
+        list("X.t", "unchecked").await;
+        assert_eq!(first("X.t").await, None, "unchecked is not verified");
+        list("X.t", "verified").await;
+        let at = first("X.t").await.expect("verified now");
+        list("X.t", "incomplete").await;
+        list("X.t", "conditional").await;
+        assert_eq!(first("X.t").await, Some(at), "the first date stays");
+        list("X.c", "conditional").await;
+        assert!(
+            first("X.c").await.is_some(),
+            "conditional is listed, so it counts"
+        );
     }
 
     #[tokio::test]
