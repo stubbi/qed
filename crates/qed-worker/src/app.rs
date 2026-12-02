@@ -18,6 +18,9 @@ pub struct App {
     pub config: Config,
     pub environments: Environments,
     pub executor: Arc<dyn Executor>,
+    /// The Kubernetes executor, when steps run as Jobs: the housekeeping loop reaps what dead runs
+    /// left in the cluster.
+    pub kube: Option<Arc<crate::kube::KubeExecutor>>,
     pub blobs: Arc<dyn BlobStore>,
     pub signer: Option<LogSigner>,
     pub rekor: Option<Arc<dyn TransparencyLog>>,
@@ -41,6 +44,7 @@ impl App {
                 prefix,
             )?),
         };
+        let mut kube = None;
         let executor: Arc<dyn Executor> = match config.executor.as_str() {
             "local" => {
                 let sandbox = match config.sandbox.as_str() {
@@ -56,7 +60,11 @@ impl App {
                 };
                 Arc::new(LocalExecutor::new(sandbox))
             }
-            "kube" => Arc::new(crate::kube::KubeExecutor::new(&config).await?),
+            "kube" => {
+                let k = Arc::new(crate::kube::KubeExecutor::new(&config).await?);
+                kube = Some(k.clone());
+                k
+            }
             other => anyhow::bail!("unknown QED_EXECUTOR {other:?}; use local or kube"),
         };
         let signer = match &config.log_key {
@@ -79,6 +87,7 @@ impl App {
             config,
             environments,
             executor,
+            kube,
             blobs,
             signer,
             rekor,
@@ -154,9 +163,22 @@ pub async fn job_loop(
 }
 
 /// Release expired leases and sign the log head, every `interval`.
+/// Delete the Jobs and volumes of runs that are not running any more, ten minutes after they were
+/// made: what a worker that stopped mid-run left behind. A run's own end deletes them first.
+async fn reap(app: &App, k: &crate::kube::KubeExecutor) -> anyhow::Result<usize> {
+    let running: std::collections::HashSet<String> =
+        sqlx::query_scalar("select id::text from runs where state = 'running'")
+            .fetch_all(&app.pool)
+            .await?
+            .into_iter()
+            .collect();
+    k.reap(&running, Duration::from_secs(600)).await
+}
+
 pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool>) {
     let mut last_sign =
         std::time::Instant::now() - Duration::from_secs(app.config.head_interval_secs);
+    let mut last_reap = std::time::Instant::now() - Duration::from_secs(300);
     loop {
         if *stop.borrow() {
             break;
@@ -174,6 +196,20 @@ pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool
         }
         if let Err(e) = crate::metrics::refresh(&app.pool).await {
             tracing::warn!(error = %e, "refreshing metrics failed");
+        }
+        if let Some(k) = &app.kube
+            && last_reap.elapsed() >= Duration::from_secs(300)
+        {
+            last_reap = std::time::Instant::now();
+            match reap(&app, k).await {
+                Ok(n) if n > 0 => {
+                    tracing::info!(removed = n, "removed Jobs and volumes of runs that ended")
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "reaping Jobs and volumes failed")
+                }
+            }
         }
         tokio::time::sleep(Duration::from_secs(15)).await;
     }

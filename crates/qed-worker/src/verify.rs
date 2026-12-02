@@ -189,6 +189,7 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         Spec::Project(p) => pipeline::run_project(&ctx, p).await,
     };
     hb.abort();
+    app.executor.finish(&work).await;
     let _ = std::fs::remove_dir_all(&work);
     let out = match out {
         Ok(o) => o,

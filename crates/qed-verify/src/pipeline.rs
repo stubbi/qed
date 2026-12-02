@@ -39,6 +39,9 @@ pub trait Executor: Send + Sync {
         cmd: Command,
         log: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     ) -> anyhow::Result<Outcome>;
+    /// Release what the executor holds for the run in `work` (its volume, its staged files). Called
+    /// once the run ended, whatever its result.
+    async fn finish(&self, _work: &Path) {}
     /// How steps are isolated, for the record.
     fn sandbox(&self) -> String;
     /// The image the steps run in, by digest, or `local:<sha256 of qed-verify>`.

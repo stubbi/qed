@@ -143,11 +143,40 @@ not say.
 
 Where cloud's manifests and the app disagree and cloud's choice is the one to change:
 
-1. **Step pods and RBAC.** The engine's `KubeExecutor` creates Pods; cloud's Role in `qed-verify`
-   allows creating Jobs and only reading Pods. The executor also pins step pods to the
-   orchestrator's node with `nodeName` and a shared PersistentVolumeClaim, while `gvisor-qed`
-   schedules them on the QED Lean pool, and nothing implements the `collect` step that cloud's
-   policies expect. This needs one design between the engine and cloud (see "What remains").
+1. **Verification Jobs** (`docs/verification.md`, "Kubernetes"). The worker creates one Job per
+   step and `collect` Jobs that move files through the artifacts bucket by pre-signed URLs. The
+   Role in `qed-verify` needs no change: the executor uses Jobs and claims (create, get, list,
+   delete), pods (get, list), `pods/log` (get) and events (list). The admission policy needs no
+   change. What cloud changes:
+   - `networkpolicy-verify.yaml`, `qed-verify-collect`: no ingress. Egress to kube-dns for the
+     name `nbg1.your-objectstorage.com` (port 53, UDP and TCP), and `toFQDNs`
+     `nbg1.your-objectstorage.com` on 443. `fetch`, `build` and `replay` stay as they are.
+   - `networkpolicy-qed.yaml`, `qed-worker`: the egress to `qed-verify` on 8080 goes; the worker
+     reaches nothing in `qed-verify` (it already reaches the API server and the bucket host).
+   - `worker.yaml`: a volume `work` (`emptyDir`, `sizeLimit: 20Gi`) mounted at
+     `/var/lib/qed/work`, with `QED_WORK_ROOT=/var/lib/qed/work` and an `ephemeral-storage`
+     request and limit to match. The work root may not be under `/tmp`: a step's own `/tmp` is an
+     `emptyDir`, and the run's mounts must not sit inside it. `QED_EXECUTOR=kube` is the default
+     in a cluster. Optional, with these defaults: `QED_VERIFY_POOL=sciencehub.sh/pool=qed-lean`,
+     `QED_VERIFY_PRIORITY_CLASS=qed`, `QED_VERIFY_VOLUME_SIZE=20Gi`, `QED_VERIFY_STORAGE_CLASS`
+     (the cluster's default class when unset), `QED_STEP_MEMORY=14Gi` (the LimitRange allows
+     16Gi), `QED_STEP_CPU=1`, `QED_VERIFY_MAX_OUTPUT_BYTES=4294967296`.
+   - `QED_VERIFY_IMAGE` and the ConfigMap `qed-verify-image`: `ghcr.io/stubbi/qed-verify` by
+     digest, from this repository's `deploy/verify/Dockerfile` (`/usr/local/bin/qed-verify` with
+     `collect`, and `/bin/sh` for steps that write their standard output to a file). It is not
+     published yet (`NOT_PUBLISHED` in `scripts/tests/test_pipeline.py`). Environment images
+     (`qed-verify-env-<id>`) are other images: the policy's parameter must become a list before
+     they run.
+   - The bucket `qed-so-artifacts` keeps expiring `tmp/` after seven days; staged files live under
+     `tmp/runs/<run id>/`.
+   - `README.md`, "Verification Jobs": `collect` reaches the bucket host only and runs only
+     `qed-verify collect`; the TODO about the step split goes.
+   - Quotas: one claim per running run (8 and 200Gi allow eight runs at 20Gi), one step Job at a
+     time per run, `collect` pods at 250m CPU and 512Mi, with an `emptyDir` and an
+     `ephemeral-storage` limit of 4,608Mi each. No change needed.
+   - A test for cloud: `scripts/cloud/qed-pods.test.mjs` here runs the pods this executor makes
+     through `scripts/admission.mjs` and Pod Security `restricted` (see "Fixes after the
+     integration", 3).
 2. **`QED_ENV=production`** on qed-web: the app now treats `https://qed.so` as production, but the
    setting also turns on JSON logs.
 3. **Metric names.** Cloud's `qed-rules.yaml` expects `qed_queue_jobs{state}`,
@@ -244,6 +273,22 @@ either form. The pattern is the owner-scoped one of GitHub, Hugging Face and Res
 | `cargo test -p qed-web --test project_names` | passes: the API's submissions of `anyone/mathlib` and `leanprover/community-mathlib4` get projects of their own, `/p/mathlib` is byte for byte the same page, and `LeanProver-Community/Mathlib4.git` lands in `mathlib` |
 | `cargo test -p qed-core` (`project::`, `db::registry::`), Postgres 16 | 8 new pass, among them the migration's backfill against `RepoId` and a database that applied 0101 to 0202 before 0004 |
 
+### 3. The Kubernetes executor
+
+One Job per step in `qed-verify` on a volume per run; `collect` Jobs move files through the
+artifacts bucket with pre-signed URLs for exactly the objects involved, valid for 15 minutes; the
+exit code from the container status; deletion, a TTL and a reaper for cleanup; a recorded fault for
+every failure. The design is in `docs/verification.md`, "Kubernetes"; the cluster's side is change 1
+under "Changes for stubbi/cloud".
+
+| Command | Result |
+| --- | --- |
+| `cargo test -p qed-verify --lib` (`transfer::`, `collect::`) | 8 new pass: a tree crosses as it is without following links, paths outside the allowed ones and forged archives are refused for their own reasons, limits hold on both sides, a diff applies, a step's output is placed, a plan or archive that is not the named one is refused |
+| `cargo test -p qed-worker --lib kube` | 13 pass: the Job specs (pool, toleration, token, volumes, labels, deadlines, TTL), the status-to-outcome mapping, and against the fake cluster: inputs in and outputs back, read-only inputs stay unchanged, nothing beside a step's output is writable, outputs over the limit fault the step, a failed step keeps its exit code, finishing deletes the volume and staged files, the reaper removes only what ended runs left |
+| `QED_TEST_ENV=…/env-test-v4.36.0-core.json cargo test -p qed-worker --lib the_good_pair` | passes: 14 steps, 11 as Jobs, 27 Jobs in all; the six kernels and the comparator accept |
+| the same with `env-test-v4.33.1-core.json` | passes: 15 steps, 12 as Jobs, 27 Jobs in all |
+| `QED_RENDER_PODS_TO=/tmp/qed-pods cargo test -p qed-worker --lib render_pods`, then in a scratch copy of cloud-qed (`25d8ca6`, branch `qed-held`) at `/tmp/qed-admission`: `PODS=/tmp/qed-pods node --test scripts/qed-pods.test.mjs` | 5 of 5: the seven rendered pods (fetch, build, replay, collect) are admitted by `qed-verify-sandboxed` as cel-go evaluates it; six broken variants of each are refused; each meets Pod Security `restricted`; the Role covers every verb the executor uses |
+
 ### 5. RUSTSEC-2026-0620: ed25519-dalek 3 (`18a66fa`)
 
 ed25519-dalek 3.0.0 with curve25519-dalek 5.1.0 replaces 2.2.0 and 4.1.3. The advisory covers
@@ -300,8 +345,13 @@ through the worker has not been repeated.
 
 ## What remains
 
-- **The Kubernetes executor** cannot run under cloud's policies (cloud change 1). Until one design
-  exists, the cluster cannot verify anything.
+- **The Kubernetes executor** is built and tested against a fake cluster and cloud's admission
+  policy; no Job has run on a cluster. It needs cloud change 1 and a published verify image. A
+  project's build directory is copied back to the worker whole; projects whose dependencies and
+  outputs exceed `QED_VERIFY_MAX_OUTPUT_BYTES` fault until their environment provides them. The
+  worker's memory (512Mi) has not been measured with a project's exports. The `tools` hashes of an
+  attestation are read from the worker's own disk, where the toolchains are not; the worker image
+  or the environment files need them.
 - **The verifier image** is in `NOT_PUBLISHED` (scripts/tests/test_pipeline.py) until it joins the
   pipeline as docs/deployment.md describes.
 - **Pair submissions** from the site, the API and MCP are refused until the worker can derive a

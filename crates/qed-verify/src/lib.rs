@@ -5,8 +5,10 @@
 //! and seals the attestation; [`local`] runs one step on this machine in a bubblewrap sandbox.
 
 pub mod analysis;
+pub mod collect;
 pub mod env;
 pub mod export;
 pub mod local;
 pub mod pipeline;
 pub mod spec;
+pub mod transfer;

@@ -17,7 +17,7 @@
 | Witness protocol: keys, signed runs, verification, agreement | `crates/qed-core/src/witness.rs`, `db/witness.rs`, `qed-verify witness` | built, run once locally |
 | Migration `0002_engine.sql`; queue, registry, runs, recording, log check, lookup by hash | `migrations/`, `crates/qed-core/src/db/` | built, tested against Postgres 16 |
 | Worker: job loops per cost class, leases, backoff, fault retries, head signing, sweeps, metrics | `crates/qed-worker/src/` | built, run locally |
-| Kubernetes executor (one pod per step) | `crates/qed-worker/src/kube.rs` | built, pod spec unit tested; never run on a cluster |
+| Kubernetes executor (one Job per step on the run's volume, files moved by `collect` Jobs over pre-signed URLs) | `crates/qed-worker/src/kube/`, `crates/qed-verify/src/{transfer,collect}.rs` | built; specs unit tested; the good pair passes through a fake cluster in bubblewrap on both toolchains; pods pass stubbi/cloud's admission policy; never run on a cluster |
 | Ingest: statement catalogue, release tags, generic repository, Reservoir index, comparator configs | `crates/qed-worker/src/ingest/` | catalogue run on 30 pairs; others unit tested only |
 | PISA client behind a port, off by default, never a verdict source | `crates/qed-worker/src/pisa.rs` | built with a fake; not deployed |
 | Images | `deploy/worker`, `deploy/verify` | written with pinned digests; not built (no container runtime here) |

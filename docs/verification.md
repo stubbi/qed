@@ -135,23 +135,70 @@ in `/home`, `/root` or files that uid 65534 cannot read.
 
 ### Kubernetes (production)
 
-`qed-worker` runs one orchestrator per run. Each step is its own pod (`KubeExecutor`):
+The worker runs the pipeline for a run in its own process, on a work directory of its own
+(`QED_WORK_ROOT/qed-run-<id>`), as it does locally. Every step that runs a command is a Job in
+namespace `qed-verify` (`KubeExecutor`, `crates/qed-worker/src/kube/`). The trusted steps
+(`fetch:inputs`, `analyze`, `seal`) run in the worker and are recorded as `trusted`.
 
-- RuntimeClass `gvisor-qed`; uid and gid 65534; `runAsNonRoot`; `readOnlyRootFilesystem`; all
-  capabilities dropped; seccomp `RuntimeDefault`; `allowPrivilegeEscalation: false`;
-- `automountServiceAccountToken: false`, no secrets, no environment from secrets, no pull secret
-  (the verifier image is public);
-- the run's work volume at `/work`, scheduled on the orchestrator's node (`nodeName`);
-- an `emptyDir` for `/tmp` with a `sizeLimit` (4 GiB), and `ephemeral-storage` requests (1 GiB)
-  and limits (8 GiB); CPU and memory requests and limits per cost class;
-- label `qed.so/step`: `fetch` for a step with network, `build` for a build, `replay` for the rest;
-  NetworkPolicies in `stubbi/cloud` deny all egress except from `fetch` pods, which reach only the
-  git hosts and the Mathlib cache;
-- `activeDeadlineSeconds` per step; `restartPolicy: Never`; the exit code is read from the pod's
-  container status.
+**The run's volume.** Each run has a PersistentVolumeClaim, `qed-run-<id>`, made at its first
+step. It holds the same relative paths as the run's work directory. A step's Job mounts exactly
+the paths the step reads (read-only) and writes, each at the same absolute path as in the worker,
+by `subPath`. Paths outside the work directory (toolchains, environments) are the image's own. A
+step whose standard output goes to a file writes it to its own directory on the volume
+(`.qed/steps/<n>`, mounted at `/qed-step`), so it cannot write next to the file. Its working
+directory must be one of its mounts.
 
-The pod specs are unit tested (`crates/qed-worker/src/kube.rs`). No pod was started on a cluster in
-this work.
+**Every Job.** RuntimeClass `gvisor-qed`; the QED Lean pool's node selector and toleration
+(`sciencehub.sh/pool=qed-lean`, `QED_VERIFY_POOL`); priority class `qed`;
+`automountServiceAccountToken: false`; no Secret, no environment from a Secret, no pull secret;
+only the run's claim and an `emptyDir` at `/tmp`; the pinned verifier image (`QED_VERIFY_IMAGE`);
+uid and gid 65534, `runAsNonRoot`, `fsGroup` 65534, seccomp `RuntimeDefault`,
+`readOnlyRootFilesystem`, no privilege escalation, all capabilities dropped; memory requested at
+its limit; `restartPolicy: Never`, `backoffLimit: 0`; the pod's `activeDeadlineSeconds` is the
+step's time limit and the Job's is ten minutes longer, for scheduling and the image;
+`ttlSecondsAfterFinished` 600. Label `qed.so/step`: `fetch` for the step with network, `build`,
+`replay`, or `collect`; label `qed.so/run`: the run's id.
+
+**Moving files without a credential.** Before a step, the worker compares what it has under the
+step's mounts with what it last put on the volume. When anything differs, it writes an archive of
+the difference (`qed-archive/v1`, `crates/qed-verify/src/transfer.rs`), stores it in the artifacts
+bucket under `tmp/runs/<id>/` with its own key, and starts a `collect` Job. After a step that may
+write, a second `collect` Job packs exactly the paths the step could write and uploads them. A
+`collect` Job runs only `qed-verify collect`, with one argument that matters: a pre-signed GET URL
+of a plan the worker wrote, and the plan's SHA-256. The plan holds further pre-signed URLs, each
+for one object and one method, valid for 15 minutes: the archive to fetch (with its SHA-256 and
+size), or one PUT URL per 64 MiB chunk of the outputs and one for their index. A Job therefore
+holds nothing that outlasts its run or reaches another object. The worker downloads the chunks
+with its own key, checks the archive against the index, and unpacks it only into the paths the
+step could write. Unpacking never follows a link, refuses `..`, absolute paths and paths outside
+those, checks every file's SHA-256, and makes no FIFO, socket or device. Outputs are capped at
+`QED_VERIFY_MAX_OUTPUT_BYTES` (4 GiB) and each file at the step's own limit.
+
+**What the trusted side reads.** The exit code or signal comes from the container's status in the
+API server, never from the step. The log is the pod's log, read through the API server and stored
+and shown as before. The worker hashes and parses the files it got back itself, with the bounds it
+uses locally. A `collect` Job's own result is its exit code; its log is only a fault's reason.
+
+**Failures.** Every one ends in a recorded state. A Job the cluster refuses (the admission policy,
+the quota: its `FailedCreate` event), a container that cannot start, a pod past its deadline, a
+`collect` that fails, and outputs over the limit become a fault of the step with the reason, never
+a pass or a fail. A step that exits non-zero keeps its exit code even when its outputs cannot be
+copied back. The worker deletes each Job when it has read it, the run's volume and its staged
+objects when the run ends (`Executor::finish`), and every five minutes the Jobs and volumes of runs
+that are not running and are older than ten minutes (`KubeExecutor::reap`). The bucket expires
+`tmp/` after seven days.
+
+**Cost.** Each step that runs a command is one Job; a step that needs inputs or writes outputs adds
+one or two `collect` Jobs. The corpus's good pair: 27 Jobs for 11 steps on v4.36.0, 27 for 12 on
+v4.33.1. A project's build copies its build directory back to the worker; a project whose
+dependencies and build outputs exceed the cap faults until its environment provides them.
+
+**Tested.** The Job specs are unit tested (`kube/spec.rs`). The executor runs against a fake cluster
+that runs each Job as its pod spec says, in bubblewrap with the volume's sub-paths bound where the
+spec mounts them, and `collect` with its own code over URLs that each allow one method on one key
+(`kube/tests.rs`). The corpus's good pair passes through the whole pipeline that way on both
+toolchains. The pods the executor makes pass stubbi/cloud's admission policy, evaluated with its
+CEL harness (`docs/integration.md`). No Job has run on a cluster yet.
 
 ## Exports
 
@@ -317,8 +364,8 @@ For a pair, only the three standard axioms pass at all, so a listed pair is veri
 | Limit | Local | Kubernetes |
 | --- | --- | --- |
 | Time per step | `step_timeout_secs` of the environment (1,800 s); process group killed | `activeDeadlineSeconds` |
-| Memory | none (see above) | pod limit per cost class |
-| Disk | file size rlimit | `ephemeral-storage` limit, `emptyDir.sizeLimit` |
+| Memory | none (see above) | pod limit (`QED_STEP_MEMORY`, requested at the limit) |
+| Disk | file size rlimit | `ephemeral-storage` limit, `emptyDir.sizeLimit`, the run's volume (`QED_VERIFY_VOLUME_SIZE`), outputs copied back up to `QED_VERIFY_MAX_OUTPUT_BYTES` |
 | Log | 4 MiB head + 1 MiB tail | same |
 | Export | bounded line length and file size in the parser | same |
 
@@ -414,7 +461,7 @@ What it does not say: that a formal statement means what its authors say in pros
 ## PISA
 
 PISA is not a verdict source, and it is not deployed at launch. Every verdict, pairs and comparator
-included, comes from a `qed-verify` run that QED operates, one pod per step, with no service account
+included, comes from a `qed-verify` run that QED operates, one Job per step, with no service account
 token and no secrets. The PISA client (`crates/qed-worker/src/pisa.rs`) sits behind a port with a
 fake, is off unless `PISA_URL` is set, and nothing that decides a verdict calls it. It may later
 serve proof search or quick feedback that is labelled as such. Reasons: it would add a second

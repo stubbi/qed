@@ -18,6 +18,7 @@ futures.workspace = true
 hex.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true
+object_store.workspace = true
 prometheus.workspace = true
 qed-core.workspace = true
 qed-doi.workspace = true

@@ -87,6 +87,22 @@ enum Cmd {
     /// Witness tools: make a key, or run a candidate and sign the result.
     #[command(subcommand)]
     Witness(WitnessCmd),
+    /// Move a run's files into or out of its volume, as a plan from the worker says (what a
+    /// `collect` Job runs; docs/verification.md, "Kubernetes").
+    #[command(hide = true)]
+    Collect {
+        /// Pre-signed URL of the plan.
+        #[arg(long)]
+        plan: String,
+        #[arg(long)]
+        plan_sha256: String,
+        /// The run's volume.
+        #[arg(long)]
+        root: PathBuf,
+        /// Where temporary files go.
+        #[arg(long, default_value = "/tmp")]
+        scratch: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -183,6 +199,17 @@ fn main() -> anyhow::Result<()> {
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
     match cli.cmd {
         Cmd::Measure { .. } => unreachable!("handled before the runtime starts"),
+        Cmd::Collect {
+            plan,
+            plan_sha256,
+            root,
+            scratch,
+        } => {
+            let http = qed_verify::collect::ReqwestHttp::new()?;
+            let done =
+                qed_verify::collect::run(&http, &plan, &plan_sha256, &root, &scratch).await?;
+            println!("{done}");
+        }
         Cmd::EnvReplay {
             env,
             out,

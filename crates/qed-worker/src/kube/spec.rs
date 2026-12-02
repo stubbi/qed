@@ -1,0 +1,504 @@
+//! The Kubernetes objects of a run: its volume, one Job per step, and the `collect` Jobs that move
+//! its files. Each fits stubbi/cloud's rules for namespace `qed-verify` (deploy/apps/qed/verify.yaml):
+//! RuntimeClass `gvisor-qed` on the QED Lean pool, no service account token, no Secret, only
+//! emptyDir and claimed volumes, the pinned verifier image, and a `qed.so/step` label.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use k8s_openapi::api::batch::v1::Job;
+use k8s_openapi::api::core::v1::PersistentVolumeClaim;
+use qed_verify::local::{Command, Stage};
+use qed_verify::transfer::rel_under;
+use serde_json::{Value, json};
+
+/// Where the verifier image has `qed-verify` (deploy/verify/Dockerfile).
+pub const VERIFY_BIN: &str = "/usr/local/bin/qed-verify";
+/// Where a `collect` Job mounts the run's volume.
+pub const VOLUME_MOUNT: &str = "/volume";
+/// Where a step whose standard output goes to a file writes it; the step's own directory on the
+/// volume (`.qed/steps/<n>`), and nothing else of the volume it does not mount.
+pub const STEP_OUT: &str = "/qed-step";
+
+#[derive(Debug, Clone)]
+pub struct JobSettings {
+    pub namespace: String,
+    /// The verifier image by digest, as the admission policy's parameter names it.
+    pub image: String,
+    pub runtime_class: String,
+    /// Label and value of the QED Lean pool: its node selector and its taint.
+    pub pool: (String, String),
+    pub priority_class: Option<String>,
+    /// The worker's work root: a run's directory is `<work_root>/qed-run-<id>`, and its volume
+    /// holds what is under it at the same relative paths.
+    pub work_root: PathBuf,
+    pub volume_size: String,
+    pub storage_class: Option<String>,
+    pub step_memory: String,
+    pub step_cpu: String,
+    /// Finished Jobs go away after this even when the worker is gone.
+    pub ttl_after_finished: Duration,
+    /// How long a pre-signed URL is valid.
+    pub url_ttl: Duration,
+    pub collect_timeout: Duration,
+    /// The most a step's outputs may weigh, packed.
+    pub max_output_bytes: u64,
+    pub chunk_bytes: u64,
+}
+
+fn labels(run: &str, step: &str) -> Value {
+    json!({
+        "app.kubernetes.io/name": "qed-verify-step",
+        "app.kubernetes.io/part-of": "qed",
+        "qed.so/run": run,
+        "qed.so/step": step,
+    })
+}
+
+/// The `qed.so/step` label of a step: `fetch` for a step with network (the only label the network
+/// policies let out), `build` for a build, `replay` for the rest.
+pub fn step_label(cmd: &Command) -> &'static str {
+    match (cmd.network, cmd.stage) {
+        (true, _) => "fetch",
+        (false, Stage::Build) => "build",
+        (false, _) => "replay",
+    }
+}
+
+/// The run's volume.
+pub fn volume(s: &JobSettings, name: &str, run: &str) -> anyhow::Result<PersistentVolumeClaim> {
+    let mut v = json!({
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {"name": name, "namespace": s.namespace, "labels": {
+            "app.kubernetes.io/name": "qed-verify-run", "app.kubernetes.io/part-of": "qed", "qed.so/run": run}},
+        "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": s.volume_size}}},
+    });
+    if let Some(c) = &s.storage_class {
+        v["spec"]["storageClassName"] = json!(c);
+    }
+    Ok(serde_json::from_value(v)?)
+}
+
+fn pod_spec(
+    s: &JobSettings,
+    deadline: Duration,
+    container: Value,
+    claim: &str,
+    tmp: &str,
+) -> Value {
+    let (key, value) = &s.pool;
+    let mut spec = json!({
+        "restartPolicy": "Never",
+        "runtimeClassName": s.runtime_class,
+        "automountServiceAccountToken": false,
+        "enableServiceLinks": false,
+        "nodeSelector": {key: value},
+        "tolerations": [{"key": key, "operator": "Equal", "value": value, "effect": "NoSchedule"}],
+        "activeDeadlineSeconds": deadline.as_secs().max(60),
+        "terminationGracePeriodSeconds": 5,
+        "securityContext": {"runAsUser": 65534, "runAsGroup": 65534, "runAsNonRoot": true,
+            "fsGroup": 65534, "fsGroupChangePolicy": "OnRootMismatch",
+            "seccompProfile": {"type": "RuntimeDefault"}},
+        "containers": [container],
+        "volumes": [
+            {"name": "run", "persistentVolumeClaim": {"claimName": claim}},
+            {"name": "tmp", "emptyDir": {"sizeLimit": tmp}},
+        ],
+    });
+    if let Some(p) = &s.priority_class {
+        spec["priorityClassName"] = json!(p);
+    }
+    spec
+}
+
+fn container_security() -> Value {
+    json!({"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "privileged": false,
+        "runAsNonRoot": true, "capabilities": {"drop": ["ALL"]}, "seccompProfile": {"type": "RuntimeDefault"}})
+}
+
+fn job(
+    s: &JobSettings,
+    name: &str,
+    run: &str,
+    step: &str,
+    deadline: Duration,
+    pod: Value,
+) -> anyhow::Result<Job> {
+    let l = labels(run, step);
+    Ok(serde_json::from_value(json!({
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {"name": name, "namespace": s.namespace, "labels": l},
+        "spec": {
+            "backoffLimit": 0,
+            // The pod's own deadline starts when it is placed; this one also covers the wait for
+            // a node and the image.
+            "activeDeadlineSeconds": deadline.as_secs().max(60) + 600,
+            "ttlSecondsAfterFinished": s.ttl_after_finished.as_secs(),
+            "template": {"metadata": {"labels": l}, "spec": pod},
+        },
+    }))?)
+}
+
+/// A mount of the run's volume in a step: its path in the container, the path on the volume
+/// (empty for the whole volume), and whether the step may write there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount {
+    pub path: PathBuf,
+    pub sub: String,
+    pub writable: bool,
+}
+
+/// The run directory of a command: `<work_root>/<first component>` of its working directory or of
+/// the first path it mounts under the work root.
+pub fn run_dir(work_root: &Path, cmd: &Command) -> Option<PathBuf> {
+    std::iter::once(&cmd.cwd)
+        .chain(cmd.rw.iter())
+        .chain(cmd.ro.iter())
+        .chain(cmd.stdout_to.iter())
+        .find_map(|p| {
+            let first = p.strip_prefix(work_root).ok()?.components().next()?;
+            Some(work_root.join(first))
+        })
+}
+
+/// The step's mounts of the run's volume, parents first; a path both read and written is written.
+/// Paths outside the run's directory are the image's own (toolchains, environments).
+pub fn mounts(dir: &Path, cmd: &Command) -> anyhow::Result<Vec<Mount>> {
+    let mut out: Vec<Mount> = Vec::new();
+    for (p, writable) in cmd
+        .rw
+        .iter()
+        .map(|p| (p, true))
+        .chain(cmd.ro.iter().map(|p| (p, false)))
+    {
+        if out.iter().any(|m| &m.path == p) {
+            continue;
+        }
+        let sub = if p == dir {
+            String::new()
+        } else if p.starts_with(dir) {
+            rel_under(dir, p).ok_or_else(|| {
+                anyhow::anyhow!("{} is not a plain path under the run", p.display())
+            })?
+        } else {
+            continue;
+        };
+        out.push(Mount {
+            path: p.clone(),
+            sub,
+            writable,
+        });
+    }
+    out.sort_by_key(|m| m.path.components().count());
+    if cmd.cwd.starts_with(dir) && !out.iter().any(|m| cmd.cwd.starts_with(&m.path)) {
+        anyhow::bail!(
+            "the step's working directory {} is not one of its mounts",
+            cmd.cwd.display()
+        );
+    }
+    Ok(out)
+}
+
+/// The Job of one step.
+pub fn step_job(
+    s: &JobSettings,
+    name: &str,
+    run: &str,
+    claim: &str,
+    dir: &Path,
+    seq: u32,
+    cmd: &Command,
+) -> anyhow::Result<Job> {
+    let mut volume_mounts: Vec<Value> = mounts(dir, cmd)?
+        .iter()
+        .map(|m| {
+            let mut v = json!({"name": "run", "mountPath": m.path.display().to_string(), "readOnly": !m.writable});
+            if !m.sub.is_empty() {
+                v["subPath"] = json!(m.sub);
+            }
+            v
+        })
+        .collect();
+    volume_mounts.push(json!({"name": "tmp", "mountPath": "/tmp"}));
+    let mut argv = cmd.argv.clone();
+    if cmd.stdout_to.is_some() {
+        volume_mounts.push(json!({"name": "run", "mountPath": STEP_OUT, "subPath": step_dir(seq), "readOnly": false}));
+        let mut wrapped = vec![
+            "/bin/sh".to_string(),
+            "-c".into(),
+            format!("exec \"$@\" > {STEP_OUT}/stdout"),
+            "step".into(),
+        ];
+        wrapped.extend(argv);
+        argv = wrapped;
+    }
+    let mut env: Vec<Value> = cmd
+        .env
+        .iter()
+        .map(|(k, v)| json!({"name": k, "value": v}))
+        .collect();
+    if !cmd.env.iter().any(|(k, _)| k == "HOME") {
+        env.push(json!({"name": "HOME", "value": "/tmp"}));
+    }
+    let container = json!({
+        "name": "step",
+        "image": s.image,
+        "imagePullPolicy": "IfNotPresent",
+        "command": argv,
+        "workingDir": cmd.cwd.display().to_string(),
+        "env": env,
+        "resources": {"requests": {"cpu": s.step_cpu, "memory": s.step_memory, "ephemeral-storage": "1Gi"},
+                      "limits": {"memory": s.step_memory, "ephemeral-storage": "8Gi"}},
+        "securityContext": container_security(),
+        "volumeMounts": volume_mounts,
+    });
+    let pod = pod_spec(s, cmd.timeout, container, claim, "4Gi");
+    job(s, name, run, step_label(cmd), cmd.timeout, pod)
+}
+
+/// The step's own directory on the volume.
+pub fn step_dir(seq: u32) -> String {
+    format!(".qed/steps/{seq}")
+}
+
+/// A `collect` Job: `qed-verify collect` with the plan at `plan_url`, the whole volume mounted.
+pub fn collect_job(
+    s: &JobSettings,
+    name: &str,
+    run: &str,
+    claim: &str,
+    plan_url: &str,
+    plan_sha256: &str,
+) -> anyhow::Result<Job> {
+    let scratch = format!("{}Mi", (s.max_output_bytes >> 20) + 512);
+    let container = json!({
+        "name": "collect",
+        "image": s.image,
+        "imagePullPolicy": "IfNotPresent",
+        "command": [VERIFY_BIN, "collect", "--plan", plan_url, "--plan-sha256", plan_sha256,
+            "--root", VOLUME_MOUNT, "--scratch", "/tmp"],
+        "workingDir": "/tmp",
+        "env": [{"name": "HOME", "value": "/tmp"}],
+        "resources": {"requests": {"cpu": "250m", "memory": "512Mi", "ephemeral-storage": "1Gi"},
+                      "limits": {"memory": "512Mi", "ephemeral-storage": scratch}},
+        "securityContext": container_security(),
+        "volumeMounts": [
+            {"name": "run", "mountPath": VOLUME_MOUNT, "readOnly": false},
+            {"name": "tmp", "mountPath": "/tmp"},
+        ],
+    });
+    let pod = pod_spec(s, s.collect_timeout, container, claim, &scratch);
+    job(s, name, run, "collect", s.collect_timeout, pod)
+}
+
+/// Settings as stubbi/cloud would give them, for tests.
+#[cfg(test)]
+pub(crate) fn test_settings(work_root: &Path) -> JobSettings {
+    JobSettings {
+        namespace: "qed-verify".into(),
+        image: "ghcr.io/stubbi/qed-verify@sha256:00".into(),
+        runtime_class: "gvisor-qed".into(),
+        pool: ("sciencehub.sh/pool".into(), "qed-lean".into()),
+        priority_class: Some("qed".into()),
+        work_root: work_root.to_path_buf(),
+        volume_size: "20Gi".into(),
+        storage_class: None,
+        step_memory: "14Gi".into(),
+        step_cpu: "1".into(),
+        ttl_after_finished: Duration::from_secs(600),
+        url_ttl: Duration::from_secs(900),
+        collect_timeout: Duration::from_secs(900),
+        max_output_bytes: 4 << 30,
+        chunk_bytes: 64 << 20,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> JobSettings {
+        test_settings(Path::new("/var/lib/qed/work"))
+    }
+
+    fn build_cmd(dir: &Path) -> Command {
+        Command {
+            argv: vec![
+                "/opt/lean/bin/lean".into(),
+                "-o".into(),
+                dir.join("build/solution/out.olean").display().to_string(),
+            ],
+            env: vec![(
+                "LEAN_PATH".into(),
+                dir.join("sealed/challenge").display().to_string(),
+            )],
+            cwd: dir.join("build/solution"),
+            ro: vec![
+                dir.join("sealed/challenge"),
+                PathBuf::from("/opt/lean"),
+                dir.join("in/solution"),
+            ],
+            rw: vec![dir.join("build/solution")],
+            stdout_to: None,
+            network: false,
+            timeout: Duration::from_secs(1800),
+            max_file_bytes: 0,
+            stage: Stage::Build,
+        }
+    }
+
+    #[test]
+    fn a_step_job_is_locked_down_and_placed_on_the_qed_pool() {
+        let s = settings();
+        let dir = s.work_root.join("qed-run-1");
+        let cmd = build_cmd(&dir);
+        assert_eq!(run_dir(&s.work_root, &cmd), Some(dir.clone()));
+        let j = serde_json::to_value(
+            step_job(&s, "qed-x-001-step", "1", "qed-run-1", &dir, 1, &cmd).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(j["spec"]["backoffLimit"], 0);
+        assert_eq!(j["spec"]["ttlSecondsAfterFinished"], 600);
+        assert_eq!(j["spec"]["activeDeadlineSeconds"], 2400);
+        let p = &j["spec"]["template"]["spec"];
+        let c = &p["containers"][0];
+        assert_eq!(p["runtimeClassName"], "gvisor-qed");
+        assert_eq!(p["automountServiceAccountToken"], false);
+        assert_eq!(p["nodeSelector"]["sciencehub.sh/pool"], "qed-lean");
+        assert_eq!(
+            p["tolerations"][0],
+            json!({"key": "sciencehub.sh/pool", "operator": "Equal", "value": "qed-lean", "effect": "NoSchedule"})
+        );
+        assert_eq!(p["activeDeadlineSeconds"], 1800);
+        assert_eq!(p["restartPolicy"], "Never");
+        assert_eq!(p["securityContext"]["runAsUser"], 65534);
+        assert_eq!(c["securityContext"]["readOnlyRootFilesystem"], true);
+        assert_eq!(c["securityContext"]["capabilities"]["drop"][0], "ALL");
+        assert_eq!(
+            c["resources"]["requests"]["memory"],
+            c["resources"]["limits"]["memory"]
+        );
+        assert_eq!(
+            j["spec"]["template"]["metadata"]["labels"]["qed.so/step"],
+            "build"
+        );
+        assert_eq!(
+            j["spec"]["template"]["metadata"]["labels"]["qed.so/run"],
+            "1"
+        );
+        assert!(c.get("envFrom").is_none());
+        for v in p["volumes"].as_array().unwrap() {
+            assert!(
+                v.get("persistentVolumeClaim").is_some() || v.get("emptyDir").is_some(),
+                "{v}"
+            );
+        }
+        let mounts = c["volumeMounts"].as_array().unwrap();
+        let find = |p: &str| mounts.iter().find(|m| m["mountPath"] == p).cloned();
+        assert_eq!(
+            find(&dir.join("sealed/challenge").display().to_string()).unwrap()["readOnly"],
+            true
+        );
+        assert_eq!(
+            find(&dir.join("build/solution").display().to_string()).unwrap()["subPath"],
+            "build/solution"
+        );
+        assert_eq!(
+            find(&dir.join("build/solution").display().to_string()).unwrap()["readOnly"],
+            false
+        );
+        assert!(
+            find("/opt/lean").is_none(),
+            "the image's own paths are not mounted"
+        );
+        assert!(find(STEP_OUT).is_none());
+    }
+
+    #[test]
+    fn standard_output_goes_to_the_steps_own_directory() {
+        let s = settings();
+        let dir = s.work_root.join("qed-run-1");
+        let cmd = Command {
+            argv: vec!["qed-export".into(), "M".into()],
+            cwd: PathBuf::from("/tmp"),
+            ro: vec![dir.join("sealed/challenge")],
+            stdout_to: Some(dir.join("exports/challenge.ndjson")),
+            timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let j = serde_json::to_value(step_job(&s, "n", "1", "c", &dir, 7, &cmd).unwrap()).unwrap();
+        let c = &j["spec"]["template"]["spec"]["containers"][0];
+        assert_eq!(c["command"][0], "/bin/sh");
+        assert_eq!(c["command"][2], "exec \"$@\" > /qed-step/stdout");
+        let mounts = c["volumeMounts"].as_array().unwrap();
+        assert!(mounts.iter().any(|m| m["mountPath"] == STEP_OUT
+            && m["subPath"] == ".qed/steps/7"
+            && m["readOnly"] == false));
+        assert!(
+            !mounts
+                .iter()
+                .any(|m| m["mountPath"].as_str().unwrap().ends_with("/exports")),
+            "the exports are not writable"
+        );
+        assert_eq!(
+            j["spec"]["template"]["metadata"]["labels"]["qed.so/step"],
+            "replay"
+        );
+        let fetch = Command {
+            network: true,
+            ..cmd
+        };
+        let j =
+            serde_json::to_value(step_job(&s, "n", "1", "c", &dir, 8, &fetch).unwrap()).unwrap();
+        assert_eq!(
+            j["spec"]["template"]["metadata"]["labels"]["qed.so/step"],
+            "fetch"
+        );
+    }
+
+    #[test]
+    fn a_working_directory_outside_the_mounts_is_refused() {
+        let s = settings();
+        let dir = s.work_root.join("qed-run-1");
+        let cmd = Command {
+            cwd: dir.join("nowhere"),
+            ro: vec![dir.join("in")],
+            ..Default::default()
+        };
+        assert!(mounts(&dir, &cmd).is_err());
+    }
+
+    #[test]
+    fn a_collect_job_runs_only_the_verifier_on_the_whole_volume() {
+        let s = settings();
+        let j = serde_json::to_value(
+            collect_job(
+                &s,
+                "n",
+                "1",
+                "qed-run-1",
+                "https://h/plan?X-Amz-Signature=s",
+                &"a".repeat(64),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let p = &j["spec"]["template"]["spec"];
+        let c = &p["containers"][0];
+        assert_eq!(c["command"][0], VERIFY_BIN);
+        assert_eq!(c["command"][1], "collect");
+        assert_eq!(c["image"], s.image);
+        assert_eq!(
+            j["spec"]["template"]["metadata"]["labels"]["qed.so/step"],
+            "collect"
+        );
+        assert_eq!(p["automountServiceAccountToken"], false);
+        assert_eq!(c["volumeMounts"][0]["mountPath"], VOLUME_MOUNT);
+        assert!(c["volumeMounts"][0].get("subPath").is_none());
+        let v = serde_json::to_value(volume(&s, "qed-run-1", "1").unwrap()).unwrap();
+        assert_eq!(v["spec"]["resources"]["requests"]["storage"], "20Gi");
+        assert_eq!(v["metadata"]["labels"]["qed.so/run"], "1");
+    }
+}
