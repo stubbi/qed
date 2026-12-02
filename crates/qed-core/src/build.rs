@@ -1,7 +1,8 @@
-//! What the running binary was built from. The image build (`deploy/Containerfile`) sets
-//! `QED_COMMIT` and `QED_TAG` at compile time; any other build reports itself as a development
-//! build. `GET /api/v1/version` serves [`BuildInfo::document`], and the production check compares
-//! its `commit` with the commit of main's latest image (`docs/deployment.md`).
+//! What the running binary was built from. The image build (`deploy/<image>/Dockerfile`, through
+//! `scripts/build-image.sh`) sets `QED_COMMIT` and `QED_TAG` at compile time; any other build
+//! reports itself as a development build. `GET /api/v1/version` serves [`BuildInfo::document`],
+//! and the production check compares its `commit` with the commit of main's latest release
+//! (`docs/deployment.md`).
 
 use std::collections::BTreeMap;
 
