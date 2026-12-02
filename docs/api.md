@@ -1,30 +1,37 @@
 # REST API
 
 Everything the site shows is JSON under `https://qed.so/api/v1`. Reads need no key. The OpenAPI 3.1
-document is served at `/api/openapi.json`; `crates/qed-web/tests/site.rs` fails when it and the
-router disagree. The examples below were run against a development server seeded with
-`qed-seed`, so their verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
+document is served at `/api/openapi.json`. Its schemas are generated from the types the handlers
+serialize (`crates/qed-web/src/responses.rs`). `crates/qed-web/tests/site.rs` fails when the
+document and the router disagree, and `crates/qed-web/tests/openapi.rs` fails when an answer of a
+seeded server does not fit its schema, or when an example below stops running or prints other
+fields. The examples were run against a development server seeded with `qed-seed`, so their
+verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 
 ## Endpoints
 
 | Request | Returns |
 | --- | --- |
-| `GET /api/v1/theorems` | Listed theorems. `q` searches names and words; `project`, `field`, `status` filter; `limit` (1 to 100) and `cursor` page |
-| `GET /api/v1/theorems/{project}/{name}` | One theorem: statement, type hash, docstring (the author's), axioms, six kernels, environment, runs, dependencies |
-| `GET`, `POST /api/v1/statements/find` | Whether a statement has been proved already: exact matches by type hash, then the same statement once the name, bound variable names and notation are set aside, then close statements with a score from 0 to 1. QED compares text and does not elaborate |
-| `GET /api/v1/verifications/{id}` | One run: subject, environment, kernels, steps, attestation, log entry, signed head, witnesses |
+| `GET /api/v1/theorems` | Listed theorems. `q` searches names and words; `project`, `field`, `status` filter; `sort`, `first_verified_after` and `verified_after` order and narrow a list; `limit` (1 to 100) and `cursor` page |
+| `GET /api/v1/theorems/{project}/{name}` | One theorem: statement, type and statement hashes, docstring (the author's), axioms, each kernel's verdict and whether it counted, environment, runs, dependencies |
+| `GET /api/v1/statements/find`, `POST /api/v1/statements/find` | Whether a statement has been proved already: exact matches by statement hash and type hash, then the same statement once the name, bound variable names and notation are set aside, then close statements with a score from 0 to 1. QED compares text and does not elaborate. `limit` is 1 to 50 |
+| `GET /api/v1/verifications/{id}` | One run: subject, environment, kernels, steps, attestation, log entry, signed head, witnesses, and its `files` |
 | `GET /api/v1/verifications/{id}/steps/{n}/log` | One step's log as text; `X-QED-Log-Truncated` says whether QED kept all of it |
-| `GET /api/v1/verifications/{id}/files/{name}` | A submitted pair's `Challenge.lean` or `Solution.lean`. A pair read from a repository links its files at the commit in the theorem's `pair_files` |
+| `GET /api/v1/verifications/{id}/files/{name}` | A file of a run: `spec.json` (what the run checked) and `environment.json` (the toolchain, packages, images and kernels it used), which a witness needs, or a submitted pair's `Challenge.lean` and `Solution.lean`. A pair read from a repository links its files at the commit in the theorem's `pair_files` |
 | `GET /api/v1/log/head` | The newest signed head, the signed message, whether the signature checks out, the Rekor entry |
-| `GET /api/v1/log/entries`, `/log/entries/{seq}` | Entries after `after`, oldest first, up to 1,000 at a time; one entry |
-| `GET /api/v1/projects`, `/projects/{slug}` | Projects with listed theorems |
-| `GET /api/v1/sources`, `/sources/{id}` | Sources with candidates by state |
+| `GET /api/v1/log/entries` | Entries after `after`, oldest first, up to 1,000 at a time |
+| `GET /api/v1/log/entries/{seq}` | One entry with its attestation hash and the hash of the entry before it |
+| `GET /api/v1/projects` | Projects with listed theorems |
+| `GET /api/v1/projects/{slug}` | One project |
+| `GET /api/v1/sources` | Sources with candidates by state |
+| `GET /api/v1/sources/{id}` | One source |
 | `GET /api/v1/fields` | Field and area ids with counts |
-| `POST /api/v1/submissions` | Queue a repository at a commit, or a challenge and a solution |
-| `GET /api/v1/submissions/{id}` | Where a submission stands, its runs and what it listed |
+| `POST /api/v1/submissions` | Queue a public repository at a commit. A challenge and a solution sent as text are refused with `not_supported` |
+| `GET /api/v1/submissions/{id}` | Where a submission stands, its runs, what it listed, and what a run checked but did not list, with the reason |
 | `POST /api/v1/check` | One Lean file checked by PISA. QED does not list or log the result |
-| `POST /api/v1/witness-runs` | A signed witness run (`qed.witness-run/v1`). `201` with the agreement; `422 unknown_witness` or `refused`; `409 duplicate` |
+| `POST /api/v1/witness-runs` | A signed witness run (`qed.witness-run/v1`). `201` with the agreement; `422 unknown_witness` (the error's `next` says how to register a key) or `refused`; `409 duplicate` |
 | `GET /api/v1/status` | Database, PISA, queue, workers, candidates and the log head |
+| `GET /api/v1/version` | The version and commit the server was built from, and the images the deployment runs |
 
 Theorem pages and project pages also come as markdown: add `.md`, or send `Accept: text/markdown`.
 The whole registry is at `/data/theorems.jsonl` and the log at `/data/log.jsonl`.
@@ -33,11 +40,11 @@ The whole registry is at `/data/theorems.jsonl` and the log at `/data/log.jsonl`
 
 ```console
 $ curl -s 'http://127.0.0.1:8791/api/v1/theorems?q=infinitely+many+primes&limit=2' \
-    | jq -c '{total, matched, next_cursor, items: [.items[] | {name, project, status, kernels_accepted, verification}]}'
+    | jq -c '{total, matched, next_cursor, items: [.items[] | {name, project, status, kernels_accepted, verification: .verification.id}]}'
 {"total":44,"matched":"some words","next_cursor":"czoxLjU3Mjg0MzQ3NzEyOTkzNjJfMDMwM2Y5OTEtZGU2Yy00M2ZkLWFjY2EtYWMwNmM1ODRjNWQx","items":[{"name":"Nat.exists_infinite_primes","project":"mathlib","status":"verified","kernels_accepted":6,"verification":"52817ea8-2f97-4fb7-a263-4d0211ee0a0a"},{"name":"Nat.not_bddAbove_setOf_prime","project":"mathlib","status":"verified","kernels_accepted":6,"verification":"52817ea8-2f97-4fb7-a263-4d0211ee0a0a"}]}
 
 $ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_primes \
-    | jq '{name, status, statement, axioms, kernels: [.kernels[] | "\(.name): \(.verdict)"], verified_at}'
+    | jq '{name, status, statement, axioms, kernels: [.kernel_verdicts[] | "\(.name): \(.verdict)\(if .counts then "" else " (advisory)" end)"], last_verified_at}'
 {
   "name": "Nat.exists_infinite_primes",
   "status": "verified",
@@ -55,9 +62,13 @@ $ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_prim
     "con-leche: accepted",
     "con-ron: accepted"
   ],
-  "verified_at": "2026-12-01T22:40:00Z"
+  "last_verified_at": "2026-12-01T22:40:00Z"
 }
 ```
+
+`kernel_verdicts` has one item per kernel of the run, with `counts: false` for an advisory kernel.
+Which kernels count depends on the Lean version: all six on Lean 4.36 and later; Lean 4.33.1's own
+kernel and lean4lean on Lean 4.33.1, where the Lean 4.36 kernels run as advisory kernels.
 
 Every theorem record carries `status` and the date of the run behind it, and a `note` that QED checked
 the Lean statement and nothing about its informal meaning.
@@ -68,20 +79,21 @@ the Lean statement and nothing about its informal meaning.
 $ curl -s -X POST http://127.0.0.1:8791/api/v1/statements/find -H 'content-type: application/json' \
     -d '{"statement": "theorem t (n : ℕ) : ∃ p, n ≤ p ∧ Nat.Prime p"}' \
     | jq -c '{answer, exact: [.exact[] | {name, match}], similar: [.similar[:2][] | .name]}'
-{"answer":"Probably. QED has verified a theorem whose statement reads the same. Compare the type hash to be sure, since the same text can elaborate differently under other imports.","exact":[{"name":"Nat.exists_infinite_primes","match":"statement_text"}],"similar":["Nat.Prime.two_le","Nat.Prime.one_lt"]}
+{"answer":"Probably. QED has verified a theorem whose statement is the same once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside. QED compared the statements as text, so compare the type hash to be sure.","exact":[{"name":"Nat.exists_infinite_primes","match":"same_statement"}],"similar":["Nat.Prime.two_le","Nat.Prime.one_lt"]}
 ```
 
-`type_sha256` instead of `statement` looks up the exported type's hash directly; a match there is
-`"match": "type_sha256"` and the answer starts with "Yes". The site asks the same at
+`statement_sha256` or `type_sha256` instead of `statement` looks up a hash directly; a match there
+is `"match": "statement_sha256"` or `"match": "type_sha256"`, and the answer starts with "Yes". A
+`limit` outside 1 to 50 is refused with `bad_request`. The site asks the same at
 `/search?mode=statement`, and the MCP tool is `find_statement`.
 
 ## A run and its logs
 
 `$ID` is a verification id, here the run of the `qed-dev-examples` fixture. Every list item carries
-one as `verification`.
+one as `verification.id`.
 
 ```console
-$ ID=$(curl -s 'http://127.0.0.1:8791/api/v1/theorems?project=qed-dev-examples&limit=1' | jq -r '.items[0].verification')
+$ ID=$(curl -s 'http://127.0.0.1:8791/api/v1/theorems?project=qed-dev-examples&limit=1' | jq -r '.items[0].verification.id')
 $ curl -s http://127.0.0.1:8791/api/v1/verifications/$ID \
     | jq -c '{result, steps: [.steps[] | {index, name, status, exit_code, seconds}][4:7]}'
 {"result":"pass","steps":[{"index":5,"name":"Kernel: Lean default","status":"passed","exit_code":0,"seconds":0.696},{"index":6,"name":"Kernel: Lean paranoid","status":"passed","exit_code":0,"seconds":104.527},{"index":7,"name":"Kernel: nanoda","status":"passed","exit_code":0,"seconds":64.786}]}
@@ -131,15 +143,17 @@ $ curl -s -X POST http://127.0.0.1:8791/api/v1/submissions -H 'content-type: app
 ```
 
 The answer is `202 Accepted`. The same repository and commit sent again gives
-`"already_submitted": true` and a new submission id for the same candidate. A pair is
-`{"kind": "pair", "challenge": "…", "solution": "…"}`, each file at most 256 kB. QED sends no email: follow a
-submission with `GET /api/v1/submissions/{id}` or the MCP tool `get_submission`.
+`"already_submitted": true` and a new submission id for the same candidate. QED does not run a
+challenge and a solution sent as text: `{"kind": "pair", …}` is refused with `422` and code
+`not_supported`. Push both files to a public repository and submit that. QED sends no email: follow
+a submission with `GET /api/v1/submissions/{id}` or the MCP tool `get_submission`. Its `not_listed`
+names each theorem a run checked and did not list, with the reason.
 
 ## Errors
 
 Every error is JSON with a code, a message and what to do next. The status matches the code:
-`bad_request` 400, `not_found` 404, `invalid` 422, `rate_limited` 429, `unavailable` 503,
-`internal` 500. The first example below shows only the status line and the rate limit headers.
+`bad_request` 400, `not_found` 404, `invalid` 422, `not_supported` 422, `rate_limited` 429,
+`unavailable` 503, `internal` 500. The first example below shows only the status line and the rate limit headers.
 
 ```console
 $ curl -s -i http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.no_such
@@ -167,8 +181,8 @@ $ curl -s -X POST http://127.0.0.1:8791/api/v1/submissions -H 'content-type: app
   match. Without `q`, theorems come newest first and `total` is the project's, the field's or the
   registry's count when only one of those applies, else `null`. The log uses `after` and
   `next_after`.
-- Each list item carries its `verification` id, `verification_api_url` and `nonstandard_axioms`, so
-  that one search call says what is proved, under which axioms, and where the evidence is.
+- Each list item carries `verification` (its `id`, `url` and `api_url`) and `nonstandard_axioms`,
+  so that one search call says what is proved, under which axioms, and where the evidence is.
 - Per client address: 600 reads a minute, 20 submissions an hour, 10 Lean checks a minute, 120
   witness runs an hour. Every response carries `RateLimit-Limit`, `RateLimit-Remaining` and
   `RateLimit-Reset`; a 429 adds `Retry-After`. Each server process counts on its own, so with two

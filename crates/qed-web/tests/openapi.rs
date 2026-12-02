@@ -1,11 +1,13 @@
 //! The OpenAPI document and the MCP output schemas describe what QED sends. Every operation is
 //! called on a seeded server and its answer is checked against the schema the document generates
-//! for it, strictly: a field the API sends without describing it fails. Needs `DATABASE_URL`;
-//! without it the test prints a note and passes.
+//! for it, strictly: a field the API sends without describing it fails. The docs agents read name
+//! every route and tool, and the examples in docs/api.md run and print what they say. Needs
+//! `DATABASE_URL`; without it the test prints a note and passes.
 
 mod common;
 
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 
 use axum::http::StatusCode;
 use common::*;
@@ -380,5 +382,208 @@ async fn answers_match_the_generated_schemas() {
             "{tool} {args}: {e}"
         );
     }
+    db.drop().await;
+}
+
+/// The shape of a JSON value: its object keys at every level, the first element of an array.
+fn shape(v: &Value) -> Value {
+    match v {
+        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), shape(x))).collect()),
+        Value::Array(a) => match a.first() {
+            Some(x) => Value::Array(vec![shape(x)]),
+            None => Value::Array(vec![]),
+        },
+        _ => Value::Null,
+    }
+}
+
+/// Keys the documented output has that the real one lacks, or the other way round.
+fn shape_differs(doc: &Value, real: &Value, path: &str, out: &mut Vec<String>) {
+    match (doc, real) {
+        (Value::Object(a), Value::Object(b)) => {
+            for k in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
+                match (a.get(k), b.get(k)) {
+                    (Some(x), Some(y)) => shape_differs(x, y, &format!("{path}.{k}"), out),
+                    (Some(_), None) => out.push(format!("{path}.{k} is documented but not sent")),
+                    (None, Some(_)) => out.push(format!("{path}.{k} is sent but not documented")),
+                    (None, None) => {}
+                }
+            }
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            if let (Some(x), Some(y)) = (a.first(), b.first()) {
+                shape_differs(x, y, &format!("{path}[]"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn the_docs_agents_read_match_the_code() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let api_md = include_str!("../../../docs/api.md");
+    let mcp_md = include_str!("../../../docs/mcp.md");
+    let site_api = a.get("/api").await.body;
+    let site_api_md = a.get("/api.md").await.body;
+    let site_mcp = a.get("/mcp").await.body;
+    let site_mcp_md = a.get("/mcp.md").await.body;
+    let submit_md = a.get("/submit.md").await.body;
+    let llms = a.get("/llms.txt").await.body;
+    for (_, path) in qed_web::openapi::PATHS {
+        for (doc, text) in [
+            ("docs/api.md", api_md),
+            ("/api", site_api.as_str()),
+            ("/api.md", site_api_md.as_str()),
+        ] {
+            assert!(text.contains(path), "{doc} does not name {path}");
+        }
+    }
+    for t in qed_web::mcp::tools() {
+        for (doc, text) in [
+            ("docs/mcp.md", mcp_md),
+            ("/mcp", site_mcp.as_str()),
+            ("/mcp.md", site_mcp_md.as_str()),
+        ] {
+            assert!(
+                text.contains(t.name.as_ref()),
+                "{doc} does not name the tool {}",
+                t.name
+            );
+        }
+    }
+    // Nothing the agents read offers a pair pasted as text, or claims six kernels for every run.
+    for (doc, text) in [
+        ("llms.txt", llms.as_str()),
+        ("/submit.md", submit_md.as_str()),
+        ("/api.md", site_api_md.as_str()),
+        ("/api", site_api.as_str()),
+        ("docs/api.md", api_md),
+    ] {
+        assert!(
+            !text.contains("challenge and a solution")
+                || text.contains("not_supported")
+                || text.contains("refuse"),
+            "{doc} offers a challenge and a solution"
+        );
+        assert!(!text.contains("six kernels"), "{doc} claims six kernels");
+    }
+
+    // The examples in docs/api.md run against this server and print what the doc shows.
+    if std::process::Command::new("jq")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        panic!("jq is not installed; the docs/api.md examples need it");
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let router = a.router.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let base = format!("http://{addr}");
+    let mut blocks = Vec::new();
+    let mut rest = api_md;
+    while let Some(i) = rest.find("```console\n") {
+        let after = &rest[i + 11..];
+        let end = after.find("\n```").expect("a closed block");
+        blocks.push(&after[..end]);
+        rest = &after[end..];
+    }
+    assert!(
+        blocks.len() >= 5,
+        "docs/api.md has {} console blocks",
+        blocks.len()
+    );
+    let mut failures = Vec::new();
+    for block in blocks {
+        // Commands start with "$ curl" and go on while a line ends with "\"; the lines after a
+        // command up to the next one are its documented output.
+        let mut cmds: Vec<(String, String)> = Vec::new();
+        let mut cont = false;
+        for line in block.lines() {
+            // A step's log may itself print "$ …"; the examples are curl calls.
+            if let Some(c) = line
+                .strip_prefix("$ ")
+                .filter(|c| c.starts_with("curl ") || c.contains("=$(curl "))
+            {
+                cmds.push((c.to_string(), String::new()));
+                cont = c.ends_with('\\');
+            } else if cont {
+                let last = cmds.last_mut().expect("a command");
+                last.0.push('\n');
+                last.0.push_str(line);
+                cont = line.ends_with('\\');
+            } else if let Some(last) = cmds.last_mut() {
+                last.1.push_str(line);
+                last.1.push('\n');
+            }
+        }
+        let mut script = String::from("set -u\n");
+        for (c, _) in &cmds {
+            let c = c.replace("http://127.0.0.1:8791", &base);
+            script.push_str(&format!(
+                "{{\n{c}\n}} 2>&1; printf '\\n@@QED-EXIT %s@@\\n' $?\n"
+            ));
+        }
+        let out = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .output()
+                .expect("sh runs")
+        })
+        .await
+        .expect("join");
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let parts: Vec<&str> = text.split("@@QED-EXIT ").collect();
+        for (i, (cmd, documented)) in cmds.iter().enumerate() {
+            let real = parts[i]
+                .rsplit_once("@@\n")
+                .map(|(_, r)| r)
+                .unwrap_or(parts[i]);
+            let code = parts
+                .get(i + 1)
+                .and_then(|p| p.split("@@").next())
+                .unwrap_or("?");
+            let first = cmd.lines().next().unwrap_or("");
+            if code != "0" || real.contains("jq: error") {
+                failures.push(format!("`{first}` exited {code}:\n{real}"));
+                continue;
+            }
+            if let (Ok(d), Ok(r)) = (
+                serde_json::from_str::<Value>(documented.trim()),
+                serde_json::from_str::<Value>(real.trim()),
+            ) {
+                let mut diff = Vec::new();
+                shape_differs(&shape(&d), &shape(&r), "", &mut diff);
+                if !diff.is_empty() {
+                    failures.push(format!("`{first}`: {}", diff.join("; ")));
+                }
+            } else if let (Ok(_), Err(_)) = (
+                serde_json::from_str::<Value>(documented.trim()),
+                serde_json::from_str::<Value>(real.trim()),
+            ) {
+                failures.push(format!("`{first}` documents JSON and printed:\n{real}"));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "docs/api.md examples:\n{}",
+        failures.join("\n\n")
+    );
     db.drop().await;
 }

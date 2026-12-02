@@ -53,6 +53,8 @@ pub struct ApiPage {
     pub chrome: Chrome,
     pub origin: String,
     pub example: String,
+    /// Every operation of the OpenAPI document: method, path and summary.
+    pub endpoints: Vec<(String, String, String)>,
 }
 
 pub async fn api(State(st): State<Shared>) -> Response {
@@ -79,6 +81,7 @@ pub async fn api(State(st): State<Shared>) -> Response {
             chrome: Chrome::new(&st, "api", vec![]),
             origin: st.cfg.origin.clone(),
             example,
+            endpoints: crate::openapi::summaries(&st.cfg.origin),
         },
         None,
     )
@@ -307,12 +310,30 @@ pub async fn page_markdown(
         "about.md" => format!(
             "# About QED\n\nQED lists Lean theorems that QED verified itself. A source's own report that a proof compiles is never enough.\n\n## What a verification checks\n\n1. Sandboxed build of the project at one commit, with no network during the build.\n2. Export of the compiled environment with lean4export.\n3. Replay of every declaration through independent kernels. On Lean 4.36 and later, six kernels count: Lean default, Lean paranoid, nanoda, lean4lean, con-leche, con-ron. On Lean 4.33.1, Lean 4.33.1's own kernel and lean4lean count, and the Lean 4.36 kernels run as advisory kernels. Each theorem record's kernel_verdicts says which kernels counted.\n4. Axioms of each theorem. Anything beyond propext, Classical.choice and Quot.sound makes it conditional.\n5. For a challenge and a solution, comparator checks the statements and definitions are unchanged.\n\n## What it does not check\n\nWhether a Lean statement means what its authors say in words. Docstrings are shown as the author's.\n\nMore: {o}/about\n"
         ),
-        "api.md" => format!(
-            "# QED REST API\n\nBase: {o}/api/v1. OpenAPI 3.1: {o}/api/openapi.json. Reads need no key.\n\n- GET /api/v1/theorems?q=&project=&field=&status=&limit=&cursor=\n- GET /api/v1/theorems/{{project}}/{{name}}\n- GET /api/v1/verifications/{{id}}\n- GET /api/v1/verifications/{{id}}/steps/{{n}}/log\n- GET /api/v1/log/head\n- GET /api/v1/log/entries?after=&limit=\n- GET /api/v1/projects, /api/v1/sources, /api/v1/fields\n- POST /api/v1/submissions {{\"kind\": \"repository\", \"repository\", \"commit\"}} or {{\"kind\": \"pair\", \"challenge\", \"solution\"}}\n- GET /api/v1/submissions/{{id}}\n- POST /api/v1/check {{\"code\"}}: a PISA check that QED does not list\n- GET /api/v1/status\n\nErrors: {{\"error\": {{\"code\", \"message\", \"next\"}}}}. Limits per address: 600 reads a minute, 20 submissions an hour, 10 checks a minute, with RateLimit-* headers.\n"
-        ),
-        "mcp.md" => format!(
-            "# QED MCP server\n\nEndpoint: {o}/mcp (streamable HTTP, no sign-in).\n\nClaude Code: `claude mcp add --transport http qed {o}/mcp`\n\nTools: search_theorems, get_theorem, get_verification, get_log_head, list_sources (read-only); submit_repository, submit_pair (queue work); check_lean (a PISA check that QED does not list).\n\nResources: {o}/t/{{project}}/{{name}} as markdown.\n"
-        ),
+        "api.md" => {
+            let mut md = format!(
+                "# QED REST API\n\nBase: {o}/api/v1. OpenAPI 3.1: {o}/api/openapi.json, with the schema of every answer. Reads need no key.\n\n## Endpoints\n\n"
+            );
+            for (method, path, summary) in crate::openapi::summaries(o) {
+                md.push_str(&format!("- {method} {path}: {summary}\n"));
+            }
+            md.push_str(&format!(
+                "\nThe theorem list takes q, project, field, status, sort, first_verified_after, verified_after, limit (1 to 100) and cursor. Before proving a statement, ask GET {o}/api/v1/statements/find?statement=... whether QED has verified it.\n\nErrors: {{\"error\": {{\"code\", \"message\", \"next\"}}}}. Codes: bad_request 400, not_found 404, invalid 422 (with fields), not_supported 422, rate_limited 429, unavailable 503, internal 500. Limits per address: 600 reads a minute, 20 submissions an hour, 10 checks a minute, with RateLimit-* headers.\n"
+            ));
+            md
+        }
+        "mcp.md" => {
+            let mut md = format!(
+                "# QED MCP server\n\nEndpoint: {o}/mcp (streamable HTTP, no sign-in).\n\nClaude Code: `claude mcp add --transport http qed {o}/mcp`\n\n## Tools\n\n"
+            );
+            for (name, description) in mcp_tools() {
+                md.push_str(&format!("- {name}: {description}\n"));
+            }
+            md.push_str(&format!(
+                "\nEvery tool checks its arguments against its input schema and answers with structured content that matches its output schema. A failed call sets isError and returns error with code, message and next.\n\nResources: {o}/t/{{project}}/{{name}} as markdown.\n"
+            ));
+            md
+        }
         "submit.md" => format!(
             "# Submit to QED\n\nA public repository at a full commit hash. QED builds it in a sandbox, replays it through the kernels that count for its Lean version and checks its axioms. Only what passes is listed.\n\n- Site: {o}/submit\n- API: POST {o}/api/v1/submissions with {{\"kind\": \"repository\", \"repository\": URL, \"commit\": HASH}}\n- MCP: submit_repository\n- Follow it: GET {o}/api/v1/submissions/{{id}} or the MCP tool get_submission\n\nQED does not check whether a statement means what anyone says it means, or whether a result is new.\n"
         ),

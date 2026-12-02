@@ -11,6 +11,15 @@ async fn main() -> anyhow::Result<()> {
         println!("{}", qed_core::build::BuildInfo::current().line("qed-web"));
         return Ok(());
     }
+    // The MCP Registry record needs only the origin: no database, and no secret.
+    if std::env::args().nth(1).as_deref() == Some("server-json") {
+        let origin = Config::origin_from_env();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&qed_web::mcp::server_json(&origin))?
+        );
+        return Ok(());
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -18,13 +27,6 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let cfg = Config::from_env()?;
-    if std::env::args().nth(1).as_deref() == Some("server-json") {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&qed_web::mcp::server_json(&cfg.origin))?
-        );
-        return Ok(());
-    }
     let db = sqlx::postgres::PgPoolOptions::new()
         .max_connections(16)
         .acquire_timeout(std::time::Duration::from_secs(5))
