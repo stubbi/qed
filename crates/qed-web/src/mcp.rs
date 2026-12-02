@@ -57,7 +57,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "search_theorems",
-            "Search Lean theorems that QED verified, by Lean name (whole or part), by words in the statement or docstring. Returns names, statements, status and links. Only verified and conditional theorems exist here.",
+            "Search Lean theorems that QED verified, by the start of a Lean name or by words in names, statements and docstrings. Each result has its statement, status, non-standard axioms and the id of the verification behind it. QED ranks at most 2,000 matches; total_is_lower_bound says when more match, and next_cursor gives the next page.",
             schema(json!({"type": "object", "properties": {
                 "query": {"type": "string", "description": "Words, a Lean name or part of one, e.g. \"Nat.Prime.two_le\" or \"infinitely many primes\""},
                 "project": {"type": "string", "description": "A project slug, e.g. mathlib"},
@@ -238,7 +238,7 @@ impl QedMcp {
                     }
                 }
                 Ok(
-                    json!({"items": items, "total": r.total, "total_is_lower_bound": r.capped, "next_cursor": r.next_cursor,
+                    json!({"items": items, "total": r.total, "total_is_lower_bound": r.capped, "matched": if r.partial { "some words" } else { "every word" }, "next_cursor": r.next_cursor,
                           "note": "Only theorems QED verified are listed. QED checked each Lean statement and nothing about its informal meaning."}),
                 )
             }

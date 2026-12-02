@@ -22,6 +22,7 @@
     <div><b>{{ projects }}</b><span>projects</span></div>
     <div><b>{{ runs }}</b><span>verification runs, {{ log_entries }} in the log</span></div>
   </div>
+  {%- if !counted_at.is_empty() %}<p class="small dim">Counted at {{ counted_at }}. QED counts again every few minutes.</p>{% endif %}
 </section>
 
 <section class="section" aria-labelledby="h-latest">

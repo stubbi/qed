@@ -139,6 +139,7 @@ pub struct ProjectPage {
     pub namespaces: Vec<Group>,
     pub namespaces_more: String,
     pub modules: Vec<Group>,
+    pub modules_in: Option<String>,
     pub modules_more: String,
     pub ns: String,
     pub module: String,
@@ -216,7 +217,13 @@ pub async fn project(
         } else {
             String::new()
         };
-        let groups = if ns.is_none() { stats::module_groups(&st.db, p.id, module.as_deref()).await? } else { vec![] };
+        let mut group_prefix = module.clone();
+        let mut groups = if ns.is_none() { stats::module_groups(&st.db, p.id, module.as_deref()).await? } else { vec![] };
+        // Most projects keep every module under one root (`Mathlib`); show the level below it.
+        if module.is_none() && groups.len() == 1 && groups[0].children && !groups[0].is_module {
+            group_prefix = Some(groups[0].module.clone());
+            groups = stats::module_groups(&st.db, p.id, group_prefix.as_deref()).await?;
+        }
         let modules_more = if groups.len() > GROUPS_SHOWN {
             format!("The first {GROUPS_SHOWN} of {} groups by name. Choose a group to see the modules in it.", util::n(groups.len() as i64))
         } else {
@@ -226,7 +233,7 @@ pub async fn project(
             .iter()
             .take(GROUPS_SHOWN)
             .map(|g| Group {
-                label: match &module {
+                label: match &group_prefix {
                     Some(m) => g.module.strip_prefix(&format!("{m}.")).unwrap_or(&g.module).to_string(),
                     None => g.module.clone(),
                 },
@@ -234,7 +241,7 @@ pub async fn project(
                 count: util::n(g.theorems),
             })
             .collect();
-        let mut scope = vec![(p.name.clone(), base.clone())];
+        let mut scope = vec![(format!("All of {}", p.name), base.clone())];
         if let Some(full) = ns.clone().or(module.clone()) {
             let key = if ns.is_some() { "ns" } else { "module" };
             let mut acc = String::new();
@@ -333,6 +340,7 @@ pub async fn project(
             namespaces,
             namespaces_more,
             modules,
+            modules_in: group_prefix,
             modules_more,
             ns: ns.unwrap_or_default(),
             module: module.unwrap_or_default(),

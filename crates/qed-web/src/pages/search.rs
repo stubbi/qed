@@ -146,6 +146,8 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
             let r = search::search(&st.db, &text, &filters, after.as_deref().and_then(search::SearchKey::decode), PAGE).await?;
             let count = if r.capped {
                 format!("More than {} verified theorems match. Add a word, or choose a project or a field, to narrow them.", util::n(search::MATCH_CAP))
+            } else if r.partial && r.total > 0 {
+                format!("No verified theorem matches every word. {} match some of them.", util::n(r.total))
             } else if r.total == 0 && first_page {
                 "No verified theorem matches.".to_string()
             } else {

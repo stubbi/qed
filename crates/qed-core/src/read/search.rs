@@ -31,6 +31,8 @@ pub struct Results {
     pub total: i64,
     /// True when more theorems match than were ranked.
     pub capped: bool,
+    /// True when no theorem matched every word, and these match some of them.
+    pub partial: bool,
     /// Where the next page starts, when there is one.
     pub next: Option<SearchKey>,
 }
@@ -85,8 +87,8 @@ pub const SEARCH_VECTOR_SQL: &str = "setweight(to_tsvector('simple', $1), 'A') |
 
 #[derive(FromRow)]
 struct Scored {
-    id: Uuid,
-    score: f64,
+    id: Option<Uuid>,
+    score: Option<f64>,
     total: i64,
 }
 
@@ -95,16 +97,59 @@ fn name_like(q: &str) -> bool {
     !q.is_empty() && !q.contains(char::is_whitespace)
 }
 
-/// Search listed theorems. `q` may be words, a Lean name or the start of one.
-pub async fn search(
+/// The words of a query as `to_tsquery` terms: lower case, letters and digits only.
+fn query_terms(q: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in words(q).split_whitespace() {
+        let t: String = w
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if !t.is_empty() && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Every word, each as the start of a word: `'two':* & 'le':*`.
+fn all_words(terms: &[String]) -> String {
+    terms
+        .iter()
+        .map(|t| format!("'{t}':*"))
+        .collect::<Vec<_>>()
+        .join(" & ")
+}
+
+/// Any word, each cut to its first part so that `primes` finds `prime` and `infinitely` finds
+/// `infinite`: `'prime':* | 'infinit':*`.
+fn any_word(terms: &[String]) -> String {
+    terms
+        .iter()
+        .map(|t| {
+            let n = t.chars().count();
+            let keep = if n <= 4 {
+                n
+            } else {
+                (n * 7).div_ceil(10).max(4)
+            };
+            format!("'{}':*", t.chars().take(keep).collect::<String>())
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// One ranked page for a `to_tsquery` expression, with how many theorems it matched (at most
+/// `MATCH_CAP`).
+async fn ranked(
     pool: &PgPool,
     q: &str,
+    tsq: &str,
     filters: &Filters,
     after: Option<SearchKey>,
     limit: i64,
-) -> Result<Results, sqlx::Error> {
-    let q = q.trim();
-    let tsq = words(q);
+) -> Result<(Vec<(Uuid, f64)>, i64), sqlx::Error> {
     let mut b: QueryBuilder<Postgres> = QueryBuilder::new(format!(
         "with m as materialized (
             select t.id, t.name, t.search from theorems t
@@ -125,9 +170,14 @@ pub async fn search(
     if let Some(f) = &filters.field {
         b.push(" and t.fields && ").push_bind(f.clone());
     }
-    b.push(" and (t.search @@ plainto_tsquery('simple', ")
-        .push_bind(tsq.clone())
-        .push(")");
+    b.push(" and (");
+    if tsq.is_empty() {
+        b.push("false");
+    } else {
+        b.push("t.search @@ to_tsquery('simple', ")
+            .push_bind(tsq.to_string())
+            .push(")");
+    }
     if name_like(q) {
         b.push(" or (t.name collate \"C\" >= ")
             .push_bind(q.to_string())
@@ -139,16 +189,21 @@ pub async fn search(
         "), scored as (
             select id, ((case when lower(name) = lower(",
     );
-    b.push_bind(q.to_string())
-        .push(") then 10 else 0 end) + ts_rank(search, plainto_tsquery('simple', ")
-        .push_bind(tsq)
-        .push(")) * 4 + similarity(name, ")
+    b.push_bind(q.to_string()).push(") then 10 else 0 end)");
+    if !tsq.is_empty() {
+        b.push(" + ts_rank(search, to_tsquery('simple', ")
+            .push_bind(tsq.to_string())
+            .push(")) * 4");
+    }
+    b.push(" + similarity(name, ")
         .push_bind(q.to_string())
         .push(") * 2 + (case when name ilike ")
         .push_bind(format!("%{}%", like_escape(q)))
         .push(
             " then 1 else 0 end))::float8 as score from m)
-         select id, score, (select count(*) from m) as total from scored",
+         select s.id, s.score, c.total
+         from (select count(*) as total from m) c
+         left join lateral (select id, score from scored",
         );
     if let Some(k) = after {
         b.push(" where (score, id) < (")
@@ -158,25 +213,51 @@ pub async fn search(
             .push(")");
     }
     b.push(" order by score desc, id desc limit ")
-        .push_bind(limit + 1);
-    let scored: Vec<Scored> = b.build_query_as().fetch_all(pool).await?;
-    let total = scored.first().map(|s| s.total).unwrap_or(0);
-    let more = scored.len() as i64 > limit;
-    let page: Vec<&Scored> = scored.iter().take(limit as usize).collect();
+        .push_bind(limit + 1)
+        .push(") s on true");
+    let rows: Vec<Scored> = b.build_query_as().fetch_all(pool).await?;
+    let total = rows.first().map(|r| r.total).unwrap_or(0);
+    let hits = rows
+        .into_iter()
+        .filter_map(|r| Some((r.id?, r.score?)))
+        .collect();
+    Ok((hits, total))
+}
+
+/// Search listed theorems. `q` may be words, a Lean name or the start of one. Theorems that
+/// match every word come first; when none does, theorems that match some of the words.
+pub async fn search(
+    pool: &PgPool,
+    q: &str,
+    filters: &Filters,
+    after: Option<SearchKey>,
+    limit: i64,
+) -> Result<Results, sqlx::Error> {
+    let q = q.trim();
+    let terms = query_terms(q);
+    let (mut hits, mut total) = ranked(pool, q, &all_words(&terms), filters, after, limit).await?;
+    let mut partial = false;
+    if total == 0 && terms.len() > 1 {
+        (hits, total) = ranked(pool, q, &any_word(&terms), filters, after, limit).await?;
+        partial = true;
+    }
+    let more = hits.len() as i64 > limit;
+    hits.truncate(limit as usize);
     let next = if more {
-        page.last().map(|s| SearchKey {
-            score: s.score,
-            id: s.id,
+        hits.last().map(|(id, score)| SearchKey {
+            score: *score,
+            id: *id,
         })
     } else {
         None
     };
-    let ids: Vec<Uuid> = page.iter().map(|s| s.id).collect();
+    let ids: Vec<Uuid> = hits.iter().map(|(id, _)| *id).collect();
     let rows = rows_in_order(pool, &ids).await?;
     Ok(Results {
         rows,
         total,
         capped: total >= MATCH_CAP,
+        partial,
         next,
     })
 }
@@ -219,6 +300,18 @@ pub async fn by_exact_names(
 #[cfg(test)]
 mod tests {
     use super::words;
+
+    #[test]
+    fn query_terms_and_expressions() {
+        let t = super::query_terms("infinitely many primes, Nat.Prime!");
+        assert_eq!(t, vec!["infinitely", "many", "primes", "nat", "prime"]);
+        assert_eq!(super::all_words(&t[..2]), "'infinitely':* & 'many':*");
+        assert_eq!(
+            super::any_word(&t[..3]),
+            "'infinit':* | 'many':* | 'prime':*"
+        );
+        assert!(super::query_terms("≤ → ∀").is_empty());
+    }
 
     #[test]
     fn search_keys_round_trip() {

@@ -32,6 +32,9 @@ pages = {
     "search-empty": "/search", "run": run, "log": "/log", "log-entry": "/log/1", "submit": "/submit",
     "submission": "/submit/00000000-0000-4000-8000-000000000001", "about": "/about", "api": "/api",
     "mcp": "/mcp", "status": "/status", "data": "/data", "witness": "/witness", "not-found": "/no/such/page",
+    "project-namespace": "/p/mathlib?ns=Nat", "project-modules": "/p/mathlib?module=Mathlib",
+    "theorem-pair": first("/p/open-math-agents", "/t/"),
+    "statement": "/search?mode=statement&statement=theorem+t+(p+%3A+%E2%84%95)+(hp+%3A+p.Prime)+%3A+2+%E2%89%A4+p",
 }
 widths = [390, 1280] if quick else [320, 390, 768, 1280, 1920]
 themes = ["light", "dark"]

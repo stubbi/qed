@@ -33,8 +33,8 @@ The whole registry is at `/data/theorems.jsonl` and the log at `/data/log.jsonl`
 
 ```console
 $ curl -s 'http://127.0.0.1:8791/api/v1/theorems?q=infinitely+many+primes&limit=2' \
-    | jq -c '{total, next_cursor, items: [.items[] | {name, project, status, kernels_accepted}]}'
-{"total":1,"next_cursor":null,"items":[{"name":"Nat.exists_infinite_primes","project":"mathlib","status":"verified","kernels_accepted":6}]}
+    | jq -c '{total, matched, next_cursor, items: [.items[] | {name, project, status, kernels_accepted, verification}]}'
+{"total":44,"matched":"some words","next_cursor":"czoxLjU3Mjg0MzQ3NzEyOTkzNjJfMDMwM2Y5OTEtZGU2Yy00M2ZkLWFjY2EtYWMwNmM1ODRjNWQx","items":[{"name":"Nat.exists_infinite_primes","project":"mathlib","status":"verified","kernels_accepted":6,"verification":"52817ea8-2f97-4fb7-a263-4d0211ee0a0a"},{"name":"Nat.not_bddAbove_setOf_prime","project":"mathlib","status":"verified","kernels_accepted":6,"verification":"52817ea8-2f97-4fb7-a263-4d0211ee0a0a"}]}
 
 $ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_primes \
     | jq '{name, status, statement, axioms, kernels: [.kernels[] | "\(.name): \(.verdict)"], verified_at}'
@@ -42,9 +42,19 @@ $ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_prim
   "name": "Nat.exists_infinite_primes",
   "status": "verified",
   "statement": "theorem Nat.exists_infinite_primes (n : ℕ) : ∃ p, n ≤ p ∧ Nat.Prime p",
-  "axioms": ["propext", "Classical.choice", "Quot.sound"],
-  "kernels": ["Lean default: accepted", "Lean paranoid: accepted", "nanoda: accepted",
-              "lean4lean: accepted", "con-leche: accepted", "con-ron: accepted"],
+  "axioms": [
+    "propext",
+    "Classical.choice",
+    "Quot.sound"
+  ],
+  "kernels": [
+    "Lean default: accepted",
+    "Lean paranoid: accepted",
+    "nanoda: accepted",
+    "lean4lean: accepted",
+    "con-leche: accepted",
+    "con-ron: accepted"
+  ],
   "verified_at": "2026-12-01T22:40:00Z"
 }
 ```
@@ -58,7 +68,7 @@ the Lean statement and nothing about its informal meaning.
 $ curl -s -X POST http://127.0.0.1:8791/api/v1/statements/find -H 'content-type: application/json' \
     -d '{"statement": "theorem t (n : ℕ) : ∃ p, n ≤ p ∧ Nat.Prime p"}' \
     | jq -c '{answer, exact: [.exact[] | {name, match}], similar: [.similar[:2][] | .name]}'
-{"answer":"Probably. QED has verified a theorem whose statement reads the same. Compare the type hash to be sure, since the same text can elaborate differently under other imports.","exact":[{"name":"Nat.exists_infinite_primes","match":"statement_text"}],"similar":["Nat.Prime.one_lt","Nat.Prime.two_le"]}
+{"answer":"Probably. QED has verified a theorem whose statement reads the same. Compare the type hash to be sure, since the same text can elaborate differently under other imports.","exact":[{"name":"Nat.exists_infinite_primes","match":"statement_text"}],"similar":["Nat.Prime.two_le","Nat.Prime.one_lt"]}
 ```
 
 `type_sha256` instead of `statement` looks up the exported type's hash directly; a match there is
@@ -67,7 +77,11 @@ $ curl -s -X POST http://127.0.0.1:8791/api/v1/statements/find -H 'content-type:
 
 ## A run and its logs
 
+`$ID` is a verification id, here the run of the `qed-dev-examples` fixture. Every list item carries
+one as `verification`.
+
 ```console
+$ ID=$(curl -s 'http://127.0.0.1:8791/api/v1/theorems?project=qed-dev-examples&limit=1' | jq -r '.items[0].verification')
 $ curl -s http://127.0.0.1:8791/api/v1/verifications/$ID \
     | jq -c '{result, steps: [.steps[] | {index, name, status, exit_code, seconds}][4:7]}'
 {"result":"pass","steps":[{"index":5,"name":"Kernel: Lean default","status":"passed","exit_code":0,"seconds":0.696},{"index":6,"name":"Kernel: Lean paranoid","status":"passed","exit_code":0,"seconds":104.527},{"index":7,"name":"Kernel: nanoda","status":"passed","exit_code":0,"seconds":64.786}]}
@@ -85,9 +99,9 @@ field. With `jq` that is:
 
 ```console
 $ curl -s http://127.0.0.1:8791/api/v1/verifications/$ID | jq -cjS '.attestation | del(.attestation_sha256)' | sha256sum
-4d25ca147e166627ac8131ae9a31e4920bf8c6d5856328b55d5a1ce5b7b4ca57  -
+89cba2afe562e7dd1fe2ee03ef29ecc333f5454935d9272fe51993847796f5a2  -
 $ curl -s http://127.0.0.1:8791/api/v1/verifications/$ID | jq -r .attestation_sha256
-4d25ca147e166627ac8131ae9a31e4920bf8c6d5856328b55d5a1ce5b7b4ca57
+89cba2afe562e7dd1fe2ee03ef29ecc333f5454935d9272fe51993847796f5a2
 ```
 
 ## The log
@@ -98,7 +112,7 @@ $ curl -s http://127.0.0.1:8791/api/v1/log/head | jq '{seq, key_id, signature_va
   "seq": 16,
   "key_id": "dev-fixture-1",
   "signature_valid": true,
-  "signed_message": "qed-log-head/v1\n16\n52b19dee317c0bb24de2ba5a1fccbf02ac206ea27a4c38dd22cbd12ddaa92763",
+  "signed_message": "qed-log-head/v1\n16\n5f4283d1c85cdc6a21b62107e815b11a5a265633222d72c9e1ade580ed370f75",
   "rekor": null
 }
 ```
@@ -113,7 +127,7 @@ SHA-256 of `{"attestation_sha256":…,"prev":…,"seq":…}` with sorted keys an
 $ curl -s -X POST http://127.0.0.1:8791/api/v1/submissions -H 'content-type: application/json' \
     -d '{"kind":"repository","repository":"https://github.com/example/lean-proofs","commit":"0123456789abcdef0123456789abcdef01234567"}' \
     | jq -c '{state, already_submitted, status_url}'
-{"state":"new","already_submitted":false,"status_url":"http://127.0.0.1:8791/submit/b9661c27-d7b1-4e9a-b2f0-eca7c28ecd2b"}
+{"state":"new","already_submitted":false,"status_url":"http://127.0.0.1:8791/submit/9962d771-e07e-4b8a-ac2f-771fed5be785"}
 ```
 
 The answer is `202 Accepted`. The same repository and commit sent again gives
@@ -125,28 +139,36 @@ optional and never shown.
 
 Every error is JSON with a code, a message and what to do next. The status matches the code:
 `bad_request` 400, `not_found` 404, `invalid` 422, `rate_limited` 429, `unavailable` 503,
-`internal` 500.
+`internal` 500. The first example below shows only the status line and the rate limit headers.
 
 ```console
 $ curl -s -i http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.no_such
 HTTP/1.1 404 Not Found
 ratelimit-limit: 600
-ratelimit-remaining: 596
-ratelimit-reset: 45
+ratelimit-remaining: 592
+ratelimit-reset: 51
+
 {"error":{"code":"not_found","message":"QED has no theorem Nat.no_such in mathlib.","next":"Search with GET /api/v1/theorems?q=Nat.no_such. Only verified theorems have records."}}
 
 $ curl -s -X POST http://127.0.0.1:8791/api/v1/submissions -H 'content-type: application/json' \
-    -d '{"kind":"repository","repository":"http://example.org/x","commit":"main"}' | jq '.error.fields[] | {field, message}'
-{"field": "repository", "message": "The repository URL must start with https://."}
-{"field": "commit", "message": "The commit must be a full hash of 40 hexadecimal digits (or 64 for SHA-256 repositories)."}
+    -d '{"kind":"repository","repository":"http://example.org/x","commit":"main"}' | jq -c '.error.fields[] | {field, message}'
+{"field":"repository","message":"The repository URL must start with https://."}
+{"field":"commit","message":"The commit must be a full hash of 40 hexadecimal digits (or 64 for SHA-256 repositories)."}
 ```
 
 `invalid` lists each field in `error.fields` with its own code, message and next step.
 
 ## Paging, limits and browsers
 
-- Lists return `items`, `total` and `next_cursor`; send the cursor back as `cursor`. The log uses
-  `after` and `next_after`.
+- Lists return `items`, `total`, `total_is_lower_bound`, `order` and `next_cursor`; send the cursor
+  back as `cursor` with the same `q` and filters. A cursor is a keyset position (a search score and
+  id, or a date and id), so it stays valid while theorems are added and a deep page costs the same
+  as the first. With `q`, QED ranks at most 2,000 matches; `total_is_lower_bound` is true when more
+  match. Without `q`, theorems come newest first and `total` is the project's, the field's or the
+  registry's count when only one of those applies, else `null`. The log uses `after` and
+  `next_after`.
+- Each list item carries its `verification` id, `verification_api_url` and `nonstandard_axioms`, so
+  that one search call says what is proved, under which axioms, and where the evidence is.
 - Per client address: 600 reads a minute, 20 submissions an hour, 10 Lean checks a minute, 120
   witness runs an hour. Every response carries `RateLimit-Limit`, `RateLimit-Remaining` and
   `RateLimit-Reset`; a 429 adds `Retry-After`. Each server process counts on its own, so with two

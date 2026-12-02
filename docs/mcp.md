@@ -28,7 +28,7 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 
 | Tool | Title | `readOnlyHint` | What it does |
 | --- | --- | --- | --- |
-| `search_theorems` | Search verified theorems | true | Names, words and PISA's search by meaning; `project`, `field`, `status`, `limit`, `cursor` |
+| `search_theorems` | Search verified theorems | true | The start of a name, words and PISA's search by meaning; `project`, `field`, `status`, `limit`, `cursor`. Each item has its verification id and non-standard axioms; at most 2,000 matches are ranked (`total_is_lower_bound`) |
 | `find_statement` | Has this been proved already? | true | A Lean statement or a type hash: exact matches by hash, then by text, then the closest statements |
 | `get_theorem` | Get a theorem | true | Statement, type hash, author's docstring, six kernels, axioms, environment, runs, dependencies |
 | `get_verification` | Get a verification run | true | Steps with status, exit code and duration; kernels; attestation; log entry; signed head; witnesses |
@@ -41,7 +41,10 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 Every tool has `destructiveHint: false`. The submit tools are idempotent: the same repository and
 commit, or the same pair, joins the existing candidate.
 
+The examples send two headers, the content type and the `Accept` that streamable HTTP asks for:
+
 ```console
+$ HEADERS="-H content-type:application/json -H accept:application/json,text/event-stream"
 $ curl -s -X POST http://127.0.0.1:8791/mcp $HEADERS -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
     | jq -r '.result.tools[] | "\(.name)\t\(.annotations.readOnlyHint)\t\(.title)"'
 search_theorems	true	Search verified theorems

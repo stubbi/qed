@@ -208,6 +208,8 @@ pub struct TheoremPage {
     pub total: Option<i64>,
     /// True when more theorems match the words than QED ranked.
     pub capped: bool,
+    /// True when no theorem matched every word, and these match some of them.
+    pub partial: bool,
     pub next_cursor: Option<String>,
 }
 
@@ -235,6 +237,7 @@ pub async fn theorem_page(
         return Ok(TheoremPage {
             total: Some(r.total),
             capped: r.capped,
+            partial: r.partial,
             next_cursor: r.next.map(|k| cursor_encode('s', &k.encode())),
             rows: r.rows,
         });
@@ -285,6 +288,7 @@ pub async fn theorem_page(
         rows,
         total,
         capped: false,
+        partial: false,
     })
 }
 
@@ -313,6 +317,11 @@ pub struct TheoremItem {
     pub verified_at: Option<String>,
     pub kernels_accepted: usize,
     pub kernels: usize,
+    /// Axioms beyond propext, Classical.choice and Quot.sound; empty for a verified theorem.
+    pub nonstandard_axioms: Vec<String>,
+    /// The run behind the status: its record and its sealed attestation.
+    pub verification: Option<String>,
+    pub verification_api_url: Option<String>,
 }
 
 pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
@@ -334,6 +343,17 @@ pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
         verified_at: r.last_verified_at.as_ref().map(util::rfc3339),
         kernels_accepted: acc,
         kernels: ks.len(),
+        nonstandard_axioms: r
+            .axioms
+            .iter()
+            .flatten()
+            .filter(|a| !read::is_standard_axiom(a))
+            .cloned()
+            .collect(),
+        verification: r.verification_id.map(|v| v.to_string()),
+        verification_api_url: r
+            .verification_id
+            .map(|v| st.cfg.url(&format!("/api/v1/verifications/{v}"))),
     }
 }
 
@@ -382,6 +402,7 @@ pub async fn list_theorems(State(st): State<Shared>, Query(q): Query<ListQuery>)
         "items": page.rows.iter().map(|x| item(&st, x)).collect::<Vec<_>>(),
         "total": page.total,
         "total_is_lower_bound": page.capped,
+        "matched": (!text.trim().is_empty()).then_some(if page.partial { "some words" } else { "every word" }),
         "order": if text.trim().is_empty() { "newest" } else { "relevance" },
         "next_cursor": page.next_cursor,
     }))

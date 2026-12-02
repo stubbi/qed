@@ -8,7 +8,8 @@ research behind these choices is in [distribution.md](distribution.md).
 Only listed theorems and the pages that describe the registry. Everything else carries
 `noindex, follow` in a meta tag and in the `X-Robots-Tag` header: verification runs (`/v/…`), log
 entries (`/log/{seq}`), builds, submission status pages, theorems that failed or have no passing run,
-search results, deeper pages of a project list (`?after=`), sources and fields with nothing listed,
+search results, later pages and filtered views of a project or field (`?after=`, `?from=`,
+`?status=`), module groups that are not modules, sources and fields with nothing listed,
 `/status`, and error pages. Robots.txt allows every crawler, so that they can read the `noindex`.
 `crates/qed-web/tests/site.rs` checks both lists on every run, checks that no listed page links to
 an unlisted theorem, and that the sitemaps hold exactly the listed theorems.
@@ -17,7 +18,7 @@ an unlisted theorem, and that the sitemaps hold exactly the listed theorems.
 
 - `<title>` names the thing: `Nat.exists_infinite_primes · Mathlib · QED`.
 - `<link rel="canonical">` on the configured origin, `https://qed.so` in production. Query strings
-  that only filter or page are not canonical, except `?ns=` on a project and `?page=` on a field.
+  that only filter or page are not canonical, except `?ns=` and `?module=` on a project.
 - A meta description from real content: the theorem's name, project, date of the run and the start
   of its Lean statement; a project's count and commit.
 - Open Graph and Twitter card tags with a generated 1200 × 630 image (below).
@@ -42,8 +43,10 @@ Runs and log entries carry no type of their own: they are evidence for a theorem
 ## Sitemaps
 
 `/sitemap.xml` is a sitemap index: `/sitemaps/pages.xml` (home, lists, projects, sources and fields
-with listed theorems, docs pages) and `/sitemaps/theorems-{n}.xml`, 50,000 theorems each, ordered by
-id so that a theorem stays in the same file. Every theorem URL has a `lastmod` from its last run.
+with listed theorems, docs pages) and `/sitemaps/theorems-{n}.xml`. Each shard is a range of listed
+theorem ids that held 45,000 theorems when the shards were cut, so a theorem stays in the same file
+and a shard can take new theorems before it reaches the limit of 50,000. The cut is cached for ten
+minutes so that the index and its shards agree. Every theorem URL has a `lastmod` from its last run.
 
 ## Feeds
 

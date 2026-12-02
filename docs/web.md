@@ -13,11 +13,11 @@ thing, breadcrumbs say where it sits, and it links back to search.
 | --- | --- | --- |
 | `/` | Search first, what QED is in one paragraph, counts from the database, recently verified theorems, fields, sources | yes |
 | `/t/{project}/{Lean.Name}` | A theorem. `.md` or `Accept: text/markdown` gives markdown | listed theorems only |
-| `/p`, `/p/{project}` | Projects; one project with its namespaces and theorems by name (`?ns=`, `?after=`) | yes; `?after=` pages no |
+| `/p`, `/p/{project}` | Projects; one project with its namespaces, modules and theorems by name. `?ns=Nat.Prime` or `?module=Mathlib.Data.Nat` narrows it, `?status=` filters, `?from=` jumps to a name, `?after=` continues | the project, a namespace and a module yes; `?status=`, `?from=`, `?after=` and module groups no |
 | `/p/{project}/b/{commit}` | One build of a project and its runs | no |
 | `/p/{project}/feed.xml` | Atom feed of the project's verifications | |
 | `/s`, `/s/{source}` | Sources, and one source with its candidates by state | yes; a source with no listed theorem no |
-| `/f`, `/f/{field}` | Fields; mathematics by area from module paths, physics, computer science | yes; an empty field no |
+| `/f`, `/f/{field}` | Fields; mathematics by area from module paths, physics, computer science, newest first (`?after=` continues) | the first page of a field with theorems |
 | `/search` | Search by name or words; `?mode=statement` asks whether a statement has been proved already | the empty form only |
 | `/v/{id}` | A verification run, shown like a CI run | no |
 | `/v/{id}/steps/{n}/log.txt`, `/v/{id}/attestation.json`, `/v/{id}/events` | A step's log, the attestation, server-sent events while a run is in progress | no |
@@ -119,6 +119,51 @@ Pages are rendered on the server from compile-time checked Askama templates in `
 Responses are compressed (Brotli or gzip). Assets have content-hashed names and a year's cache.
 The site test fails when the theorem, home, project, search or log page is over 50 kB compressed,
 or when the theorem lookup stops using an index.
+
+## At millions of theorems
+
+Every list is built so that its cost does not grow with the registry.
+
+- Lists page by keyset: a page continues after the last row's sort key (a name, a date and id, a
+  search score and id), never by `OFFSET`. `no_query_pages_by_offset` in
+  `crates/qed-core/src/read/mod.rs` fails on an `OFFSET` in any read query.
+- Counts come from summary views in `migrations/0103_web_scale.sql`: theorems per project, field,
+  namespace (to depth 4) and module, candidates per source and state, and registry totals. qed-web
+  refreshes them concurrently at start and every `QED_STATS_REFRESH_SECS` (300); an advisory lock
+  lets one replica do it. Pages say when they were counted, and `/metrics` exports
+  `qed_summary_age_seconds`.
+- Search finds at most 2,000 matches through the GIN index on `theorems.search` and the byte-order
+  index on names (`web_theorems_name_c`), ranks only those, and says so when more match.
+- A project page lists by name from `web_theorems_project_name`, by namespace as a range of that
+  index, and by module through `web_declarations_module`. It shows the 60 largest namespaces and
+  the modules one level down, with a form to jump to any name.
+- Sitemap shards are id ranges of 45,000 listed theorems, cut from `web_theorems_listed_id` and
+  cached for ten minutes.
+- "Used by" counts up to 1,000. "Has this been proved already?" finds exact text through
+  `web_declarations_statement_key` and close statements among at most 2,000 that share its words.
+- The site test checks that each of these queries can be served by its index.
+
+Measured on 2 Dec 2026 with 600,600 listed theorems in one project (the seed's Mathlib theorems
+copied 1,560 times, 1.9 GB of Postgres 16), a debug build, warm cache, each route twice:
+
+| Route | Time | Size |
+| --- | --- | --- |
+| `/` | 13 ms | 19 kB |
+| `/p/mathlib` | 53 ms | 49 kB |
+| `/p/mathlib?ns=Nat` | 34 ms | 43 kB |
+| `/p/mathlib?module=Mathlib` | 37 ms | 11 kB |
+| `/f/mathematics` and a later page | 16 to 19 ms | 44 kB |
+| `/t/mathlib/Nat.Prime.two_le` (used by 1,000 or more) | 58 ms | 25 kB |
+| `/search?q=add` (32,782 matches, capped) | 67 ms | 30 kB |
+| `/search?mode=statement&statement=…` | 66 ms | 12 kB |
+| `/api/v1/theorems?q=add` | 45 ms | 15 kB |
+| `/api/v1/statements/find?statement=…` | 71 ms | 6 kB |
+| `/sitemaps/theorems-7.xml` (45,000 URLs) | 705 ms | 5.8 MB |
+
+Before these changes the same database gave 3.2 s for `/`, 2.7 s for `/p/mathlib?ns=Nat`, 6.4 s
+for a name search and 22 s for a statement lookup. Refreshing the summary views took 6 s in all
+(namespaces 1.8 s, modules 1.6 s). PISA was unreachable for the measurement, so its search is not
+in these times.
 
 ## Running it
 
