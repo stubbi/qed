@@ -1,5 +1,6 @@
 """End-to-end checks of the site in Chrome: every page type at 320, 390, 768, 1280 and 1920 px, in
-light and dark. For each it checks that the page does not scroll sideways, that controls are at
+light and dark. For each it checks that the page does not scroll sideways, also once a 190-character
+Lean name fills its breadcrumb and headings at 320 and 390 px, that controls are at
 least 24 px tall and wide, that focus is visible, that there is one h1, and runs axe-core
 (WCAG 2.2 A and AA rules). Screenshots go to OUTDIR.
 
@@ -50,6 +51,15 @@ CHECK = """() => {
   return res;
 }"""
 
+# Lean names can be hundreds of characters without a break. Put one into the breadcrumb and every
+# heading: the page must still not scroll sideways (WCAG 1.4.10).
+LONG = "Edge.Algebra.Order.Lattice.Complete.Supremum.Distributive.Infinite.Frame.theorem_" + "a" * 110
+STRETCH = """(long) => {
+  const set = (sel) => document.querySelectorAll(sel).forEach(e => { e.textContent = long; });
+  set('.crumbs li:last-child span'); set('.section > header h2'); set('main h1');
+  return document.documentElement.scrollWidth - window.innerWidth;
+}"""
+
 FOCUS = """() => {
   const el = document.activeElement; if (!el || el === document.body) return 'none';
   const s = getComputedStyle(el);
@@ -80,11 +90,15 @@ with sync_playwright() as p:
                     f = page.evaluate(FOCUS)
                     if f != "ok":
                         failures.append(f"{name} {w} {theme}: focus {f}")
-                if w == 1280 or (w == 390 and theme == "dark"):
+                if w in (390, 1280):
                     page.add_script_tag(content=axe)
                     res = page.evaluate("""async () => { const r = await axe.run(document, {runOnly: {type: 'tag', values: ['wcag2a','wcag2aa','wcag21a','wcag21aa','wcag22aa']}}); return r.violations.map(v => v.id + ' (' + v.impact + '): ' + v.nodes.slice(0,3).map(n => n.target.join(' ')).join(' | ')); }""")
                     for v in res:
                         failures.append(f"{name} {w} {theme}: axe {v}")
+                if w <= 390:
+                    wide = page.evaluate(STRETCH, LONG)
+                    if wide > 0:
+                        failures.append(f"{name} {w} {theme}: a long Lean name makes it scroll sideways by {wide} px")
             ctx.close()
     b.close()
 
