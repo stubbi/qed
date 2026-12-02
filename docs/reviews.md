@@ -115,7 +115,7 @@ A review that does not fit waits in state `waiting_budget` until the first day o
 (UTC), with the reason on the request, for example:
 
 ```text
-budget_exhausted: the review budget for December 2026 is $150; $149.91 is spent and $0 is held by
+budget_exhausted: the review budget for December 2026 is $100; $99.91 is spent and $0 is held by
 running reviews; this review needs up to $0.179024. It waits until 1 January 2027.
 ```
 
@@ -181,25 +181,40 @@ written only by `qed-review`.
 ## Configuration
 
 Reviews are off unless `QED_REVIEWS_ENABLED=true`. Then every variable without a default is
-required.
+required. The owner approved these starting values on 2 Dec 2026: a budget of $100 a month,
+`claude-opus-5-5` from Anthropic, and an OpenAI model picked from OpenAI's pricing page when reviews
+are turned on. At $0.05 a review, $100 pays for at most 2,000 Anthropic reviews a month, fewer with
+the OpenAI review beside each.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `QED_REVIEWS_ENABLED` | `false` | |
-| `QED_REVIEW_MONTHLY_BUDGET_USD` | none | Such as `150` |
+| `QED_REVIEW_MONTHLY_BUDGET_USD` | none | `100` is the starting production value |
 | `QED_ANTHROPIC_API_KEY`, `QED_OPENAI_API_KEY` | none | From `qed-anthropic` and `qed-openai` |
-| `QED_ANTHROPIC_MODEL`, `QED_OPENAI_MODEL` | none | Model ids, such as `claude-opus-5-5` |
-| `QED_ANTHROPIC_PRICE`, `QED_OPENAI_PRICE` | none | USD per million input and output tokens, such as `4:20` |
+| `QED_ANTHROPIC_MODEL` | none | `claude-opus-5-5` in production |
+| `QED_OPENAI_MODEL` | none | Chosen when reviews are turned on, from OpenAI's pricing page of that day. Required; the code has no default |
+| `QED_ANTHROPIC_PRICE`, `QED_OPENAI_PRICE` | none | USD per million input and output tokens: `4:20` for `claude-opus-5-5` on 2 Dec 2026; OpenAI's from the same page as its model |
 | `QED_ANTHROPIC_ENDPOINT`, `QED_OPENAI_ENDPOINT` | the providers' API hosts | Only `http://127.0.0.1` is accepted besides them, for tests |
 | `QED_REVIEW_TIMEOUT_SECS` | `300` | Per call, at most 1,500 |
 | `QED_REVIEW_MAX_OUTPUT_TOKENS` | `8000` | Also the output part of the hold |
 | `QED_REVIEW_BATCH_SIZE` | `10` | Requests per run |
 | `QED_REVIEW_MAX_ATTEMPTS` | `3` | |
 
+## Turning reviews on
+
+1. The owner creates the 1Password items `qed-anthropic` and `qed-openai`.
+2. The OpenAI model and its price are read from OpenAI's pricing page on the day and written into
+   the worker's configuration with the Anthropic ones.
+3. The worker wiring is merged and deployed with reviews off.
+4. `stubbi/cloud` gives the worker egress to `api.anthropic.com` and `api.openai.com`, and maps the
+   keys and settings, with `QED_REVIEW_MONTHLY_BUDGET_USD=100`.
+5. One review of a known theorem with a budget of a few dollars; its record, cost and agreement are
+   read before `QED_REVIEWS_ENABLED=true` stays on.
+
 ## Not verified
 
 - No call has reached Anthropic or OpenAI from this code. The tests use a local HTTP server built
   from the providers' API references (read on 2 Dec 2026). The first check is one review of a
   known theorem with real keys and a small budget.
-- Whether the OpenAI model the owner picks accepts the schema with `strict: true` as written.
-- OpenAI's price is not in this repository; it is set from OpenAI's price list with the model.
+- Whether the OpenAI model picked at enablement accepts the schema with `strict: true` as written.
+  Step 5 above checks it.

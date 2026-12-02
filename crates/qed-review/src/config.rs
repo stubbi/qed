@@ -145,7 +145,7 @@ mod tests {
 
     const FULL: &[(&str, &str)] = &[
         ("QED_REVIEWS_ENABLED", "true"),
-        ("QED_REVIEW_MONTHLY_BUDGET_USD", "150"),
+        ("QED_REVIEW_MONTHLY_BUDGET_USD", "100"),
         ("QED_ANTHROPIC_API_KEY", "sk-ant-test"),
         ("QED_ANTHROPIC_MODEL", "claude-opus-5-5"),
         ("QED_ANTHROPIC_PRICE", "4:20"),
@@ -170,7 +170,7 @@ mod tests {
     #[test]
     fn enabled_needs_a_budget_both_providers_and_their_prices() {
         let settings = ReviewSettings::from_lookup(lookup(FULL)).unwrap().unwrap();
-        assert_eq!(settings.service.monthly_budget_micro_usd, 150_000_000);
+        assert_eq!(settings.service.monthly_budget_micro_usd, 100_000_000);
         assert_eq!(settings.anthropic.endpoint, ANTHROPIC_ENDPOINT);
         assert_eq!(settings.anthropic.timeout, Duration::from_secs(300));
         assert!(settings.prices.get("openai", "gpt-test").is_ok());

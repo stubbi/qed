@@ -31,7 +31,9 @@ A DOI names QED's verification record of one entry:
 
 A re-check of the same subject keeps the DOI. A changed statement is a new subject and gets a new
 DOI. Only `verified` and `conditional` entries get one: `DoiService::reserve` and
-`datacite_attributes` refuse `failed`, `pending` and `incomplete` with code `not_verified`.
+`datacite_attributes` refuse `failed`, `pending` and `incomplete` with code `not_verified`. A
+`conditional` entry's metadata names its axioms beyond the standard three (owner decision of
+2 Dec 2026).
 
 ## The metadata
 
@@ -48,6 +50,7 @@ full record of a Mathlib theorem and checks every value against DataCite Metadat
 | `version` | the commit, for a project version |
 | `descriptions` | `Abstract`: what QED checked, the date, extra axioms of a conditional entry, and that QED checked the Lean statement and nothing about its informal meaning. `TechnicalInfo`: the Lean statement |
 | `subjects` | the entry's field ids |
+| `rightsList` | CC0 1.0 (`CC0-1.0`, SPDX) for QED's record metadata. The record describes a verification; the work keeps its own licence, which its repository at the commit states |
 | `relatedIdentifiers` | the source at the commit (`URL`, `IsDerivedFrom`); papers (`DOI`, `IsSupplementTo`; arXiv papers as `10.48550/arXiv.<id>`); other works (`References`); for a theorem, its project version's DOI (`IsPartOf`) |
 | `relatedItems` | the work at the commit with its authors as the source names them (`Software`, `IsDerivedFrom`) |
 
@@ -152,10 +155,28 @@ a foreign key, a trigger or a write to another table, or if the crate's SQL name
 Mathlib alone has 193,558 theorem and lemma declarations ([sources.md](sources.md)). Turning DOIs
 on registers about that many in the first days, and every Lean release adds the new and changed
 statements. ADR 0002 asks Aqora to tell DataCite the volume before QED registers more than 100,000
-a year, so that notice comes before `QED_DOI_ENABLED` is set in production.
+a year, so that notice is a step of the checklist below.
 
 At 200,000 DOIs in one month, a new draw hits a taken suffix with probability 0.6%, and `reserve`
 draws again. Sixteen taken draws in a row end in `suffix_space_crowded`.
+
+## Turning DOIs on
+
+Production minting is off by default: `QED_DOI_ENABLED` is `false`, and the endpoint defaults to
+DataCite's test system. Each step is done and recorded before the next.
+
+1. The owner creates the 1Password item `qed-datacite` with the repository id `QAPM.QED` and its
+   password.
+2. The worker wiring and the site's `/doi/{doi}` route are merged and deployed with DOIs off.
+3. `stubbi/cloud` gives the worker egress to `api.datacite.org` and maps `qed-datacite` to its
+   environment, still with `QED_DOI_ENABLED=false`.
+4. One registration against DataCite's test system. That system has its own accounts, so this
+   step needs a test repository there; the production password does not work on it. Check that
+   the DOI's metadata reads as intended and that `{origin}/doi/{doi}` redirects to the record.
+5. Aqora tells DataCite the expected volume (Mathlib alone about 194,000 theorem declarations)
+   before production minting is switched on.
+6. A `stubbi/cloud` pull request sets `QED_DOI_ENABLED=true`,
+   `QED_DATACITE_ENDPOINT=https://api.datacite.org` and `QED_DOI_PREFIX=10.82995` for the worker.
 
 ## Not verified
 

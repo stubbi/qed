@@ -23,7 +23,7 @@ pub use memory::{MemoryRegistrar, Scripted};
 pub use pg::PgDoiStore;
 pub use record::{
     Agent, Attributes, Author, EntryKind, EntryRecord, EntryRef, EntryStatus, Mapped, NameKind,
-    Paper, Reference, Work, datacite_attributes, landing_url,
+    Paper, RECORD_RIGHTS, Reference, Rights, Work, datacite_attributes, landing_url,
 };
 pub use registrar::{DoiRegistrar, Registration};
 pub use service::{BatchReport, DoiService, EntrySource, ServiceConfig};

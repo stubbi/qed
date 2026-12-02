@@ -235,6 +235,13 @@ fn theorem_record_is_exactly_this() {
                 }
             ],
             "subjects": [{"subject": "mathematics/number-theory"}],
+            "rightsList": [{
+                "rights": "Creative Commons Zero v1.0 Universal",
+                "rightsUri": "https://creativecommons.org/publicdomain/zero/1.0/legalcode",
+                "rightsIdentifier": "CC0-1.0",
+                "rightsIdentifierScheme": "SPDX",
+                "schemeUri": "https://spdx.org/licenses/"
+            }],
             "relatedIdentifiers": [
                 {"relatedIdentifier": url, "relatedIdentifierType": "URL", "relationType": "IsDerivedFrom", "resourceTypeGeneral": "Software"},
                 {"relatedIdentifier": "10.48550/arXiv.2308.07915", "relatedIdentifierType": "DOI", "relationType": "IsSupplementTo", "resourceTypeGeneral": "Preprint"},
@@ -290,6 +297,10 @@ fn a_project_version_is_versioned_by_its_commit() {
         "QED verification of Mathlib at fc4f59e577fe"
     );
     assert_eq!(v["version"], COMMIT);
+    assert_eq!(
+        v["rightsList"][0]["rightsIdentifier"], "CC0-1.0",
+        "every record, not only theorems"
+    );
     assert!(v.get("subjects").is_none());
     assert_eq!(
         v["descriptions"].as_array().unwrap().len(),

@@ -17,6 +17,16 @@ pub const PUBLISHER: &str = "QED";
 pub const RESOURCE_TYPE_GENERAL: &str = "Dataset";
 pub const RESOURCE_TYPE: &str = "Lean 4 verification record";
 
+/// QED's record metadata is CC0 1.0. It describes a verification; the work keeps its own licence,
+/// which its repository at the commit states.
+pub const RECORD_RIGHTS: Rights = Rights {
+    rights: "Creative Commons Zero v1.0 Universal",
+    rights_uri: "https://creativecommons.org/publicdomain/zero/1.0/legalcode",
+    rights_identifier: "CC0-1.0",
+    rights_identifier_scheme: "SPDX",
+    scheme_uri: "https://spdx.org/licenses/",
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryKind {
@@ -191,6 +201,7 @@ pub struct Attributes {
     pub descriptions: Vec<Description>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub subjects: Vec<Subject>,
+    pub rights_list: Vec<Rights>,
     pub related_identifiers: Vec<RelatedIdentifier>,
     pub related_items: Vec<RelatedItem>,
 }
@@ -237,6 +248,16 @@ pub struct Description {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Subject {
     pub subject: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rights {
+    pub rights: &'static str,
+    pub rights_uri: &'static str,
+    pub rights_identifier: &'static str,
+    pub rights_identifier_scheme: &'static str,
+    pub scheme_uri: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -506,6 +527,7 @@ pub fn datacite_attributes(
             .filter(|f| !f.trim().is_empty())
             .map(|f| Subject { subject: f.clone() })
             .collect(),
+        rights_list: vec![RECORD_RIGHTS],
         related_identifiers: related,
         related_items: vec![work],
     };
