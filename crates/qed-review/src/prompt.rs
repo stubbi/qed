@@ -61,6 +61,7 @@ pub struct ReviewInputs {
 impl ReviewInputs {
     /// SHA-256 of the inputs as canonical JSON (RFC 8785).
     pub fn sha256(&self) -> String {
+        // Strings and lists of strings always serialize; the fallback is never taken.
         let value = serde_json::to_value(self).unwrap_or(Value::Null);
         hex::encode(Sha256::digest(canonical_json(&value).as_bytes()))
     }
