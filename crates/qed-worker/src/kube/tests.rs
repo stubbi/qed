@@ -639,3 +639,16 @@ async fn the_good_pair_passes_when_every_step_is_a_job() {
     );
     s.exec.finish(&s.dir).await;
 }
+
+/// The tail of a failed collect becomes a step's public reason: the query strings of the
+/// pre-signed URLs in it are left out.
+#[test]
+fn a_reason_never_carries_a_signed_url() {
+    let tail = "error: GET failed for url (https://s3.example/b/plan.json?X-Amz-Credential=KEY&X-Amz-Signature=SECRET) / \
+                retry \"http://h/x?sig=SECRET\" / plain https://h/a and ?not-a-url";
+    let r = without_query_strings(tail);
+    assert!(!r.contains("SECRET") && !r.contains("KEY"), "{r}");
+    assert!(r.contains("(https://s3.example/b/plan.json?…)"), "{r}");
+    assert!(r.contains("\"http://h/x?…\""), "{r}");
+    assert!(r.contains("plain https://h/a and ?not-a-url"), "{r}");
+}

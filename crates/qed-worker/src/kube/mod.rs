@@ -207,7 +207,7 @@ impl KubeExecutor {
         Ok(Err(match (o.timed_out, &o.sandbox_error, o.exit_code) {
             (true, ..) => "it did not finish in time".to_string(),
             (_, Some(e), _) => e.clone(),
-            (_, _, c) => format!("exit {c:?}: {tail}"),
+            (_, _, c) => format!("exit {c:?}: {}", without_query_strings(&tail)),
         }))
     }
 
@@ -534,6 +534,35 @@ impl Executor for KubeExecutor {
     fn host(&self) -> String {
         "kubernetes".into()
     }
+}
+
+/// `text` with the query string of every http(s) URL in it replaced by `?…`: the collect step's
+/// URLs are pre-signed, and their query strings are credentials.
+fn without_query_strings(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest
+        .find("http://")
+        .into_iter()
+        .chain(rest.find("https://"))
+        .min()
+    {
+        out.push_str(&rest[..start]);
+        let url = &rest[start..];
+        let end = url
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '>' | ']'))
+            .unwrap_or(url.len());
+        match url[..end].find('?') {
+            Some(q) => {
+                out.push_str(&url[..=q]);
+                out.push('…');
+            }
+            None => out.push_str(&url[..end]),
+        }
+        rest = &url[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]

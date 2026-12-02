@@ -114,7 +114,7 @@ impl Http for ReqwestHttp {
                 }
                 Ok(r) => anyhow::bail!("GET answered {}", r.status()),
                 Err(e) => {
-                    last = Some(e.into());
+                    last = Some(e.without_url().into());
                     continue;
                 }
             };
@@ -136,7 +136,7 @@ impl Http for ReqwestHttp {
             }
             match failed {
                 None => return Ok(n),
-                Some(e) => last = Some(e.into()),
+                Some(e) => last = Some(e.without_url().into()),
             }
         }
         Err(last.unwrap_or_else(|| anyhow::anyhow!("GET failed")))
@@ -154,7 +154,7 @@ impl Http for ReqwestHttp {
                     last = Some(anyhow::anyhow!("PUT answered {}", r.status()))
                 }
                 Ok(r) => anyhow::bail!("PUT answered {}", r.status()),
-                Err(e) => last = Some(e.into()),
+                Err(e) => last = Some(e.without_url().into()),
             }
         }
         Err(last.unwrap_or_else(|| anyhow::anyhow!("PUT failed")))
@@ -289,6 +289,20 @@ mod tests {
         async fn put(&self, url: &str, body: Vec<u8>) -> anyhow::Result<()> {
             self.0.lock().unwrap().insert(url.into(), body);
             Ok(())
+        }
+    }
+
+    /// A pre-signed URL carries its credential and signature in the query string; a failed request
+    /// must not write it into an error, which becomes a step's public reason.
+    #[tokio::test]
+    async fn a_failed_request_does_not_show_its_signed_url() {
+        let http = ReqwestHttp::new().unwrap();
+        let url = "https://127.0.0.1:9/qed/obj?X-Amz-Credential=KEY&X-Amz-Signature=SECRET";
+        let mut f = tempfile::tempfile().unwrap();
+        let (got, put) = tokio::join!(http.get(url, &mut f, 1 << 20), http.put(url, b"x".to_vec()));
+        for e in [got.unwrap_err(), put.unwrap_err()] {
+            let text = format!("{e:#}");
+            assert!(!text.contains("SECRET") && !text.contains("KEY"), "{text}");
         }
     }
 
