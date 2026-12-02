@@ -6,6 +6,11 @@ all-features = false
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # 2 Dec 2026: chrono is unmaintained and no version is patched. The workspace and sqlx use it
+    # for every timestamp; issue #29 evaluates moving to jiff or time. Only this advisory is ignored.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no patched version; replacement tracked in stubbi/qed#29 (2 Dec 2026)" },
+]
 
 [licenses]
 version = 2

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/qed-core", "crates/qed-web", "crates/qed-worker", "crates/qed-verify"]
+members = ["crates/qed-core", "crates/qed-web", "crates/qed-worker", "crates/qed-verify", "crates/qed-doi", "crates/qed-review"]
 
 [workspace.package]
 version = "0.1.0"
