@@ -147,7 +147,9 @@ fn any_word(terms: &[String]) -> String {
 
 /// The filters of a search as SQL on `theorems t`.
 fn push_filters(b: &mut QueryBuilder<'_, Postgres>, filters: &Filters) {
-    b.push(format!(" t.status in {LISTED_SQL}"));
+    b.push(format!(
+        " t.status in {LISTED_SQL} and t.visibility = 'public'"
+    ));
     if let Some(s) = filters
         .status
         .as_ref()
@@ -156,9 +158,11 @@ fn push_filters(b: &mut QueryBuilder<'_, Postgres>, filters: &Filters) {
         b.push(" and t.status = ").push_bind(s.clone());
     }
     if let Some(p) = &filters.project {
-        b.push(" and t.project_id = (select id from projects where slug = ")
-            .push_bind(p.clone())
-            .push(")");
+        b.push(
+            " and t.project_id = (select id from projects where visibility = 'public' and slug = ",
+        )
+        .push_bind(p.clone())
+        .push(")");
     }
     if let Some(f) = &filters.field {
         b.push(" and t.fields && ").push_bind(f.clone());
@@ -330,7 +334,9 @@ pub async fn by_exact_names(
     if names.is_empty() {
         return Ok(vec![]);
     }
-    let sql = format!("{ROW_SELECT} where t.name = any($1) and t.status = any($2)");
+    let sql = format!(
+        "{ROW_SELECT} where t.name = any($1) and t.status = any($2) and t.visibility = 'public'"
+    );
     let listed: Vec<String> = LISTED.iter().map(|s| s.to_string()).collect();
     let mut rows: Vec<TheoremRow> = sqlx::query_as(&sql)
         .bind(names)
@@ -453,7 +459,7 @@ pub async fn find_statement(
     if let Some(h) = type_sha256.filter(|h| is_sha256(h)) {
         let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
             "select t.id from theorems t join declarations d on d.id = t.latest_declaration_id
-             where d.type_sha256 = $1 and t.status in {LISTED_SQL}
+             where d.type_sha256 = $1 and t.status in {LISTED_SQL} and t.visibility = 'public'
              order by t.first_verified_at desc limit $2"
         ))
         .bind(h.to_ascii_lowercase())
@@ -475,7 +481,7 @@ pub async fn find_statement(
     let mut exact: Vec<Uuid> = sqlx::query_scalar(&format!(
         "select t.id from declarations d join theorems t on t.latest_declaration_id = d.id
          where md5(regexp_replace(trim(leading ': ' from trim(d.type_text)), '\\s+', ' ', 'g')) = md5($1)
-           and t.status in {LISTED_SQL}
+           and t.status in {LISTED_SQL} and t.visibility = 'public'
          limit $2"
     ))
     .bind(&bare)
@@ -501,7 +507,7 @@ pub async fn find_statement(
         let found: Vec<(Uuid, String)> = sqlx::query_as(&format!(
             "select t.id, coalesce(d.type_text, '') from theorems t
              join declarations d on d.id = t.latest_declaration_id
-             where t.status in {LISTED_SQL} and t.search @@ to_tsquery('simple', $1)
+             where t.status in {LISTED_SQL} and t.visibility = 'public' and t.search @@ to_tsquery('simple', $1)
              limit {MATCH_CAP}"
         ))
         .bind(&tsq)

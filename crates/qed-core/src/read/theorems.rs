@@ -36,7 +36,7 @@ pub(crate) const ROW_SELECT: &str = "
            d.type_text, d.kind, d.module, d.axioms,
            v.kernels, v.id as verification_id
     from theorems t
-    join projects p on p.id = t.project_id
+    join projects p on p.id = t.project_id and p.visibility = 'public'
     left join declarations d on d.id = t.latest_declaration_id
     left join verifications v on v.id = t.latest_verification_id";
 
@@ -133,8 +133,9 @@ pub async fn recent_page(
     limit: i64,
 ) -> Result<Vec<TheoremRow>, sqlx::Error> {
     let col = sort.column();
-    let mut q: QueryBuilder<Postgres> =
-        QueryBuilder::new(format!("{ROW_SELECT} where t.status in {LISTED_SQL}"));
+    let mut q: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+        "{ROW_SELECT} where t.status in {LISTED_SQL} and t.visibility = 'public'"
+    ));
     if let Some(p) = filter.project {
         q.push(" and t.project_id = ").push_bind(p);
     }
@@ -211,7 +212,7 @@ pub async fn by_project(
     limit: i64,
 ) -> Result<Vec<TheoremRow>, sqlx::Error> {
     let mut q: QueryBuilder<Postgres> = QueryBuilder::new(format!(
-        "{ROW_SELECT} where t.status in {LISTED_SQL} and t.project_id = "
+        "{ROW_SELECT} where t.status in {LISTED_SQL} and t.visibility = 'public' and t.project_id = "
     ));
     q.push_bind(project_id);
     if let Some(s) = &filter.status {
@@ -250,7 +251,7 @@ pub struct SitemapRow {
 pub async fn sitemap_bounds(pool: &PgPool, size: i64) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar(&format!(
         "select id from (
-            select id, row_number() over (order by id) as n from theorems where status in {LISTED_SQL}
+            select id, row_number() over (order by id) as n from theorems where status in {LISTED_SQL} and visibility = 'public'
          ) x where n % $1 = 1 order by id"
     ))
     .bind(size.max(1))
@@ -267,7 +268,7 @@ pub async fn sitemap_shard(
     limit: i64,
 ) -> Result<Vec<SitemapRow>, sqlx::Error> {
     let mut q: QueryBuilder<Postgres> = QueryBuilder::new(format!(
-        "select id, slug, last_verified_at from theorems where status in {LISTED_SQL} and id >= "
+        "select id, slug, last_verified_at from theorems where status in {LISTED_SQL} and visibility = 'public' and id >= "
     ));
     q.push_bind(from);
     if let Some(to) = to {
@@ -380,7 +381,7 @@ pub async fn detail(pool: &PgPool, slug: &str) -> Result<Option<TheoremDetail>, 
                 (c.payload ? 'files') as candidate_has_files,
                 c.payload->'credit' as candidate_credit
          from theorems t
-         join projects p on p.id = t.project_id
+         join projects p on p.id = t.project_id and p.visibility = 'public'
          join sources s on s.id = p.source_id
          left join declarations d on d.id = t.latest_declaration_id
          left join verifications v on v.id = t.latest_verification_id
@@ -388,7 +389,7 @@ pub async fn detail(pool: &PgPool, slug: &str) -> Result<Option<TheoremDetail>, 
          left join environments e on e.id = coalesce(v.environment_id, b.environment_id)
          left join log_entries le on le.verification_id = v.id
          left join candidates c on c.id = v.candidate_id
-         where t.slug = $1",
+         where t.slug = $1 and t.visibility = 'public'",
     )
     .bind(slug)
     .fetch_optional(pool)
@@ -432,11 +433,11 @@ pub async fn runs(
          left join environments e on e.id = coalesce(v.environment_id, b.environment_id)
          left join log_entries le on le.verification_id = v.id
          left join declarations d on d.verification_id = v.id and d.name = $2
-         where v.id = $3
+         where v.visibility = 'public' and (v.id = $3
             or exists (select 1 from declarations d2
                        where d2.verification_id = v.id and d2.name = $2
                          and (b.project_id = $1
-                              or exists (select 1 from candidates c where c.id = v.candidate_id and c.project_id = $1)))
+                              or exists (select 1 from candidates c where c.id = v.candidate_id and c.project_id = $1))))
          order by v.finished_at desc
          limit 50",
     )
@@ -458,7 +459,7 @@ pub struct TheoremLink {
 }
 
 const LINK_SELECT: &str = "select t.slug, t.name, p.slug as project_slug, t.status, d.type_text
-    from theorems t join projects p on p.id = t.project_id
+    from theorems t join projects p on p.id = t.project_id and p.visibility = 'public'
     left join declarations d on d.id = t.latest_declaration_id";
 
 /// Listed theorems with any of these names, those in `prefer` first. One per name.
@@ -472,9 +473,9 @@ pub async fn by_names(
     }
     let sql =
         "select distinct on (t.name) t.slug, t.name, p.slug as project_slug, t.status, d.type_text
-         from theorems t join projects p on p.id = t.project_id
+         from theorems t join projects p on p.id = t.project_id and p.visibility = 'public'
          left join declarations d on d.id = t.latest_declaration_id
-         where t.name = any($1) and t.status = any($2)
+         where t.name = any($1) and t.status = any($2) and t.visibility = 'public'
          order by t.name, (t.project_id = $3) desc, t.slug";
     sqlx::query_as(sql)
         .bind(names)
@@ -532,7 +533,7 @@ pub async fn dependents(
 ) -> Result<(Vec<TheoremLink>, i64), sqlx::Error> {
     let found = format!(
         "select t.id from theorems t join declarations d on d.id = t.latest_declaration_id
-         where d.uses @> array[$1]::text[] and t.status in {LISTED_SQL} and t.name <> $1
+         where d.uses @> array[$1]::text[] and t.status in {LISTED_SQL} and t.visibility = 'public' and t.name <> $1
          limit {DEPENDENTS_CAP}"
     );
     let rows = sqlx::query_as(&format!(
@@ -561,7 +562,7 @@ pub async fn related(
     let mut out: Vec<TheoremLink> = Vec::new();
     if let Some(module) = module {
         let sql = format!(
-            "{LINK_SELECT} where d.module = $1 and t.id <> $2 and t.status in {LISTED_SQL}
+            "{LINK_SELECT} where d.module = $1 and t.id <> $2 and t.status in {LISTED_SQL} and t.visibility = 'public'
              order by similarity(t.name, $3) desc, t.name limit $4"
         );
         out = sqlx::query_as(&sql)
@@ -578,12 +579,12 @@ pub async fn related(
     {
         let want = limit - out.len() as i64;
         let sql = format!(
-            "(select * from ({LINK_SELECT} where t.status in {LISTED_SQL} and t.name collate \"C\" > $1
+            "(select * from ({LINK_SELECT} where t.status in {LISTED_SQL} and t.visibility = 'public' and t.name collate \"C\" > $1
                and t.name collate \"C\" < $2 and t.id <> $3
                and ($5::text is null or d.module is distinct from $5)
              order by t.name collate \"C\" desc limit $4) a)
              union all
-             (select * from ({LINK_SELECT} where t.status in {LISTED_SQL} and t.name collate \"C\" > $2
+             (select * from ({LINK_SELECT} where t.status in {LISTED_SQL} and t.visibility = 'public' and t.name collate \"C\" > $2
                and t.name collate \"C\" < $6 and t.id <> $3
                and ($5::text is null or d.module is distinct from $5)
              order by t.name collate \"C\" limit $4) b)"
