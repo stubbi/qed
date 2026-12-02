@@ -195,6 +195,18 @@ Where cloud's manifests and the app disagree and cloud's choice is the one to ch
    `qed-openai`.
 7. **Memory.** qed-web renders preview images with resvg and is limited to 256 MiB; nothing has
    measured its peak.
+8. **qed-web reads `lean-toolchain` at submission** (round 1, `de9b1da`): egress on 443 to
+   `raw.githubusercontent.com`, `gitlab.com`, `codeberg.org`, `git.sr.ht` and `bitbucket.org`, and
+   kube-dns for those names. It follows up to three redirects; a host it cannot reach makes a
+   submission answer 503 `unavailable`, never a guess.
+9. **Environment files and images need the round 1 `qed-export`** (`e4cfeae`): the export step
+   runs `qed-export --describe-out`, which the earlier exporter does not have, so every
+   environment's `export` tool and the verify image must be rebuilt from
+   `deploy/lean/qed-export/`. The export bytes are unchanged on v4.33.1 and v4.36.0.
+10. **Sweeps** (`9a096cc`): optional `QED_SWEEP_SAMPLE_SECS` (86400) and `QED_SWEEP_SAMPLE_SIZE`
+    (20) on qed-worker. No new egress.
+11. **Witness machines** (`81c02e6`): a local fetch step needs `slirp4netns` beside bubblewrap;
+    without it every project run faults at `fetch:source`.
 
 ## cargo deny
 
@@ -417,13 +429,74 @@ Postgres 16 on 127.0.0.1:55571; qed-web from this branch on 127.0.0.1:8577 seede
 | MCP over HTTP (`tools/list`, a bad `limit`, `get_log_entries`, `submit_pair`) | 17 tools; `bad_request` naming `limit`; two entries with `prev` and `entry_sha256`; `not_supported` |
 | grep of every added line and commit message for the words AGENTS.md "Writing" bans | none |
 
+## Round 1 fixes (soundness and data)
+
+Branch `integration`, from `60bb558`; `fix-experience` is merged in `23fee70`. These commits fix
+the soundness, engine and data findings of review round 1 and the people findings UX-1, UX-2,
+UX-4, UX-6, UX-9 and UX-11. Each fix is its own commit, its test written first; where a test was
+added after the code, it was shown to fail with the fix taken out (the "mutation" column).
+
+| Finding | Commit | What changed | Shown by |
+| --- | --- | --- | --- |
+| SEC-01 (Critical) | `d6760b8` | Module kernels replay every module the run wrote, the project's and every fetched package's; a module QED cannot name, a link or a special file faults the run | `n10_dependency_adds_false` and `n11_module_name_left_out` passed on v4.33.1 before (`1 = 2` listed as verified) and end in a fail and a fault after, on both toolchains |
+| COR-04 | `5c140ef` | The migrator ignores applied versions it does not know, so a rolled-back release starts | a test inserts version 99999 and migrates; mutation fails it |
+| COR-06, COR-05 (queue) | `ed361f8` | A failed job abandons its run and requeues or faults its candidate; a released lease does the same; `enqueue_new` says whether the job is new | jobs tests; mutation fails them |
+| COR-01, AGT-2/UX-4, COR-12 | `579af8c` | A failed QED re-check of the same subject in the same environment takes the listing back; the search vector is the site's (`simple`; name, title, docstring, statement); record() tests with a project | mutations M2, M3, COR-01 and the stemmed vector each fail a test |
+| SEO-3/AGT-1/UX-1, COR-11/SEC-05, UX-9, SEC-03 (docstrings), SEO-2/COR-08/UX-2 | `e4cfeae` | QED prints statements from the export with core notation and the declaration's binders; the export step writes the describe lines (no pretty printer, no extensions); names from parts, `«»` names listed; a pair shows the challenge's statement, or the solution's negation for a disproof | `tests/statements.rs`: 27 theorems read as Lean prints them, on both toolchains; export bytes equal the old exporter's |
+| COR-02/AGT-3, COR-05, COR-06, COR-10 | `9a096cc` | Environments by toolchain; skipped toolchains named; errors abandon the run; sweeps scheduled | worker tests |
+| COR-03, COR-02/AGT-3 (site), AGT-5/UX-6 | `de9b1da` | No fake checker outside tests (503 `not_available`); `lean-toolchain` read at submission; queue position | qed-web tests `checker`, `submissions` |
+| SEO-1 (Critical), COR-07/AGT-9/SEO-4 (data) | `95d0c66` | A disproof says so on every surface (`polarity`); counts count counted kernels only, advisory ones apart | qed-web `disproof` test over page, API, MCP, badge, feed, preview; `advisory_kernels_are_not_counted` |
+| AGT-4/UX-11 | `7ff0aca` | Signature in base64; one PEM per key; the /log commands work as written | `tests/log_check.rs` runs the commands verbatim with curl, jq and openssl |
+| COR-13 | `10e628c` | A DOI resolves to its own statement after the theorem changed | `tests/trust.rs` |
+| SEC-02 | `81c02e6` | Local fetch steps get their own network namespace through slirp4netns, without the host's loopback; dev Postgres on a Unix socket only | `a_fetch_step_never_reaches_the_hosts_loopback` |
+| SEC-03 | `1757249` | Describe lines bounded as they parse; `restrict` streams | peak memory below; `a_restricted_export_is_written_from_the_file` |
+| SEC-05 (second line) | `64516b4` | A project lists only declarations of the modules it built | unit test fails without the check |
+| SEC-06 (Low) | `2fb814a` | No pre-signed URL in a failed collect's reason | tests fail without the fix |
+| COR-14, COR-17 (part), docs | this commit | docs/verification.md and docs/architecture.md say what the code does | |
+| CI | `bb316b1` | Tests build with line tables only, so the runner keeps disk | CI |
+
+### Peak memory of the describe file (SEC-03)
+
+The process's VmHWM around `read_described`, without the 64 MiB file cap, on files built like
+attack D:
+
+| File | Before | After |
+| --- | --- | --- |
+| 120 docstrings of 1 MB (114 MiB) | 122 MiB | 10 MiB |
+| 31 lines of 500,000 binders (236 MiB) | 67 MiB | 20 MiB |
+| 32 lines of 4,000 binders with 1,900-character names (233 MiB) | 258 MiB | 57 MiB |
+| one line of 4 million name parts (7 MiB) | 115 MiB more | refused at part 257, no new peak |
+
+With the cap, a describe file over 64 MiB faults the run.
+
+### Checks
+
+Rust 1.100.1; Postgres 16 on 127.0.0.1:55517; Lean environments from `deploy/lean/` with the
+round 1 `qed-export` (v4.33.1 module replay, v4.36.0 six kernels). Builds with
+`CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only`.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` | clean |
+| `cargo clippy --all-targets --locked -- -D warnings` | clean (the whole workspace) |
+| `cargo test --locked --workspace --no-fail-fast` against Postgres 16, at `2fb814a` | 364 pass, 0 fail, in 42 binaries: qed-core 80, qed-doi 45, qed-review 41, qed-verify 33 (and `attacks` and `statements`, which skip without `QED_TEST_ENV`), qed-web 33 and 14 test binaries, qed-worker 31 and `project_names` 4. Each qed-web test binary also runs `fake_pisa`'s two tests |
+| the attack corpus, `QED_TEST_ENV` = v4.33.1 core, at `1757249` | 53 of 53 in 230 s |
+| the attack corpus, `QED_TEST_ENV` = v4.36.0 core, at `1757249` | 53 of 53 in 396 s |
+| the corpus at `d6760b8` (SEC-01) and at `e4cfeae` (new exporter) | 53 of 53 on both toolchains each time |
+| `n10`, `n11` and `tests/statements.rs` at `64516b4`, both toolchains | pass |
+| `a_fetch_step_never_reaches_the_hosts_loopback` (bubblewrap 0.9.0, slirp4netns 1.2.1) | a fetch step has its own `tap0`; 127.0.0.1 and 10.0.2.2 of a listener on the host's loopback are refused; with `HTTPS_PROXY` on the host's loopback it is rewritten to 10.0.2.2 and reached, and the log says so |
+| `scripts/dev-db.sh` | `listen_addresses` is empty; a TCP connection is refused |
+| `python3 -I crates/qed-web/tests/e2e/check_site.py http://127.0.0.1:55531 <out> axe.min.js --quick` (Chrome, axe-core 4.10.3, `qed-seed --reset`: 402 theorems, 16 verifications) at `2fb814a` | 0 problems in 30 page types × 390 and 1280 px × light and dark |
+| CI on the pushed heads | `81c02e6` and `2fb814a`: success (runs 46991858962, 46995446889); earlier heads were cancelled by newer pushes; later heads in PR #30's `## Status` |
+
 ## What remains
 
 - **The Kubernetes executor** is built and tested against a fake cluster and cloud's admission
   policy; no Job has run on a cluster. It needs cloud change 1 and a published verify image. A
   project's build directory is copied back to the worker whole; projects whose dependencies and
   outputs exceed `QED_VERIFY_MAX_OUTPUT_BYTES` fault until their environment provides them. The
-  worker's memory (512Mi) has not been measured with a project's exports. The `tools` hashes of an
+  worker's memory (512Mi) has not been measured with a project's exports; the describe file is
+  bounded (round 1, SEC-03), the parsed export is not. The `tools` hashes of an
   attestation are read from the worker's own disk, where the toolchains are not; the worker image
   or the environment files need them.
 - **The verifier image** is in `NOT_PUBLISHED` (scripts/tests/test_pipeline.py) until it joins the

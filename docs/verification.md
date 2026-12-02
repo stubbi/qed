@@ -13,13 +13,20 @@ code. So the build runs in a sandbox and its output is treated as data.
 
 The trusted side reads exactly three things:
 
-1. the NDJSON export of the compiled environment, parsed by `qed-verify` with bounded sizes;
+1. the NDJSON export of the compiled environment, and the describe lines the same export step
+   writes, parsed by `qed-verify` with bounded sizes;
 2. the exit code (or signal) of each kernel and of `lake comparator`;
 3. hashes it computes itself over files it sealed.
 
-It never reads a verdict, a declaration list or a summary that untrusted code produced. Logs are
-stored and shown, never parsed for a verdict. The attack `n03_log_injection` prints a passing run's
-log while it compiles; it still fails.
+It never reads a verdict or a summary that untrusted code produced. The describe lines decide which
+of the export's theorems a project run lists, and the module, position, docstring and binder names
+shown with each; kinds, hashes, axioms, statement text and verdicts come from the export and the
+kernels ([Listing](#listing)). Logs are stored and shown, and three steps read their own log for
+something that can never make a pass: `compare:comparator` reads the comparator's last `error:`
+line to tell a fault from a rejection, `build:project` makes a failure that wrote to a read-only
+file system a fault, and `fetch:source` reads the commit it checked out, which must equal the one
+asked for. The attack `n03_log_injection` prints a passing run's log while it compiles; it still
+fails.
 
 Every verdict comes from a `qed-verify` run that QED operates. PISA is not a verdict source (see
 [PISA](#pisa)).
@@ -39,9 +46,9 @@ the challenge's module and declares the expected theorem.
 | --- | --- | --- | --- |
 | 0 | `fetch:inputs` | Writes the challenge and solution files into the run's work directory | none |
 | 1 | `build:challenge:<module>` | `lean -o` for each challenge module in import order | none |
-| 2 | `export:challenge` | `qed-export` writes the challenge's environment as NDJSON | none |
+| 2 | `export:challenge` | `qed-export` writes the challenge's environment as NDJSON, and the describe lines of its declarations | none |
 | 3 | `build:solution` | Compiles the solution; refuses a `module` header; seals the `.olean` | none |
-| 4 | `export:solution` | Exports the solution's environment | none |
+| 4 | `export:solution` | Exports the solution's environment and describes its declarations | none |
 | 5 | `analyze` | Trusted: parses both exports, checks the core, checks the statement, the axioms and the names | n/a |
 | 6.. | `kernel:<name>` | One step per kernel of the environment's profile | none |
 | n-1 | `compare:comparator` | `lake comparator` on the two exports, where the profile has it | none |
@@ -54,10 +61,9 @@ the challenge's module and declares the expected theorem.
 | 0 | `fetch:source` | `git clone` and checkout of the commit, in the sandbox | git host only |
 | 0b | `fetch:dependencies` | Packages at the manifest's revisions: linked from the environment, or fetched by Lake; Mathlib's cache tool when Mathlib is fetched | git hosts, Mathlib cache |
 | 1 | `build:project` | `lake build` | none |
-| 2 | `export:project` | Exports every module the build produced | none |
-| 3 | `describe:project` | `qed-export --describe`: names, positions, docstrings, pretty-printed types (display only) | none |
-| 4 | `analyze` | Core check, the list of declarations, axioms per declaration | n/a |
-| 5.. | `kernel:<name>` | One step per kernel | none |
+| 2 | `export:project` | Exports every module the build produced, and writes a describe line for each of their declarations | none |
+| 3 | `analyze` | Core check, the list of declarations, axioms per declaration | n/a |
+| 4.. | `kernel:<name>` | One step per kernel | none |
 | n | `seal` | Writes the attestation | n/a |
 
 **Dependencies.** When `lake-manifest.json` pins packages, a `fetch:dependencies` step runs after
@@ -231,9 +237,24 @@ CEL harness (`docs/integration.md`). No Job has run on a cluster yet.
 `qed-export` is a small Lean program built against each toolchain (`deploy/lean/`). From v4.36 it
 uses the `LeanExport` library that Lean bundles; for older toolchains it uses `lean4export` at the
 tag that matches (v4.33.0 for v4.33.1). It writes the module's own constants and their closure in
-format 3.1.0. `--also <names>` adds constants (the comparator's primitives); `--describe` writes
-display data as JSON lines (name, module, kind, position, docstring, pretty-printed type), which is
-shown but never hashed or trusted.
+format 3.1.0. `--also <names>` adds constants (the comparator's primitives). `--describe-out FILE`
+writes one JSON line for each of the modules' own declarations in the same step: the name and its
+parts, module, kind, position, docstring, and the names and binder info of the type's own binders.
+The exporter imports the modules and reads their environment; it imports no pretty printer and
+runs no extension or initializer a module registered, so the project's code does not run in this
+step. The describe lines are display data: a name counts only when it is a constant of the export,
+and nothing in them is hashed.
+
+**Statement text.** The Lean statement a page shows is printed by QED from the export
+(`crates/qed-verify/src/pretty.rs`), never by Lean's delaborator, which a project can extend: a
+notation, delaborator or unexpander in the project could otherwise make the text say something the
+hashed type does not. The printer knows core notation (arithmetic, comparisons, logic, `∀`, `∃`,
+`fun`, `let`, `→`), elides implicit arguments by the head constant's type, and takes binder names
+from the declaration's own describe line, because the export shares expressions up to
+alpha-equivalence and so can carry another declaration's binder names. It knows no library
+notation: such a statement is shown with the constants' names (`HasSum f a`, `Finset.sum s f`). The
+text is cut at 16 KiB. The statement fixtures (`crates/qed-verify/tests/statements.rs`, 27
+theorems) check the printed text on both toolchains.
 
 The parser (`crates/qed-verify/src/export.rs`) bounds line length and file size, requires sequential
 indices, requires every reference to point to an earlier entry, and refuses duplicate names.
@@ -258,7 +279,7 @@ All hashes are SHA-256 over a tagged binary encoding of the export's expressions
 | `local_hash` | The declaration's own content, with references by name only | The core check |
 
 Statement identity is the hash of the exported type and the closures it depends on, never the
-display text. The text from `--describe` is shown beside the hash.
+display text. The text QED prints from the export is shown beside the hash.
 
 ## The core check
 
@@ -308,8 +329,9 @@ kernels run, and their verdicts are in the attestation, but they do not decide.
 All six kernels that Lean bundles, each on the export, each in its own step, all counted:
 `leanchecker --from-export` (Lean's kernel), `leanchecker-paranoid`, `lean4lean --import`, `nanoda`,
 `con-leche`, `con-ron`; and `lake comparator` for pairs, counted. A kernel rejects with exit code 1;
-`nanoda` rejects by panicking (101) and `lean4lean` by aborting, so for those two any exit other than
-0 is a fault unless the kernel's own message says it rejected a declaration.
+`nanoda` rejects by panicking (101) and `lean4lean` by aborting (134). QED cannot tell those from a
+crash without reading the log, so for those two any exit other than 0 is a fault: a run they reject
+ends in a fault, never in a pass.
 
 Axioms, measured on a project: `nanoda` takes only the axioms named in its configuration and panics on
 a declaration that uses any other, so a project run names every axiom the project declares (which
@@ -386,6 +408,18 @@ declined it (`declarations.kernels`), and the page and API show exactly that.
 
 For a pair, only the three standard axioms pass at all, so a listed pair is verified.
 
+The declarations a project run lists are the theorems and definitions of its describe lines whose
+names are constants of the export, without auxiliary declarations: a name with a part that starts
+with `_`, a last part such as `match_1`, `proof_2`, `eq_1`, `rec` or `casesOn`, or, except for
+theorems, a `«…»` part. Names are built from their parts the way the export parser builds them, so a name with
+non-ASCII or escaped parts (`Stmt.«théorème de l'addition»`) lists, searches and links as the export
+writes it. A docstring is cut at 16 KiB; the title is its first paragraph.
+
+**Disproofs.** A pair whose solution proves `Not` of the challenge's target is listed under the
+challenge's name as a disproof. Every surface says so: the page, title, preview card, badge
+("disproved"), feeds and the API and MCP (`polarity: "disproof"`). The statement shown is the
+solution's theorem, the negation, never the challenge's statement.
+
 ## Limits
 
 | Limit | Local | Kubernetes |
@@ -394,14 +428,29 @@ For a pair, only the three standard axioms pass at all, so a listed pair is veri
 | Memory | none (see above) | pod limit (`QED_STEP_MEMORY`, requested at the limit) |
 | Disk | file size rlimit | `ephemeral-storage` limit, `emptyDir.sizeLimit`, the run's volume (`QED_VERIFY_VOLUME_SIZE`), outputs copied back up to `QED_VERIFY_MAX_OUTPUT_BYTES` |
 | Log | 4 MiB head + 1 MiB tail | same |
-| Export | bounded line length and file size in the parser | same |
+| Export | bounded line length and file size in the parser; the export the standard-axiom kernels check is written from the file a line at a time | same |
+| Describe lines | 64 MiB per file, 8 MiB per line, 256 name parts; docstrings cut at 16 KiB, binder names at 256 characters, and a type with more than 4,096 binders shows none | same |
 
 ## Re-verification
 
-A sweep job queues a verify job for every candidate whose latest run used an environment that is
-no longer current, or a random sample of verified candidates (`sweep.rs`). Each sweep has its own
-idempotency key, so a sweep that runs twice queues each candidate once. A new run never edits an
-earlier one; the theorem page shows the latest.
+Housekeeping in every worker queues the sweeps that are due (`sweep.rs`): once per environment
+the worker has, a sweep that re-verifies in that environment every verified or failed candidate
+whose latest QED run used another environment of the same toolchain; and every
+`QED_SWEEP_SAMPLE_SECS` (a day by default), a sample of `QED_SWEEP_SAMPLE_SIZE` (20) verified
+candidates, each in its own toolchain's environment. Idempotency keys make each sweep happen once
+however many workers run, and queue each candidate once per sweep.
+
+A run chooses its environment by the candidate's toolchain (`lean-toolchain`, or the toolchain its
+submission recorded); a candidate whose toolchain no environment serves is skipped with a reason
+that names the toolchains QED has.
+
+A new run never edits an earlier one. What it changes is the listing:
+
+- a passing run lists what it passed, as any run does;
+- a failed QED run of the same subject (commit or pair) in the same environment takes back every
+  theorem whose latest verification was a pass of that subject there: the theorem shows `failed`,
+  points at the new run, and leaves the sitemap, search and feeds;
+- a fault, or a run in another environment, changes no listing.
 
 ## Attestations
 
@@ -491,7 +540,7 @@ What it does not say: that a formal statement means what its authors say in pros
 PISA is not a verdict source, and it is not deployed at launch. Every verdict, pairs and comparator
 included, comes from a `qed-verify` run that QED operates, one Job per step, with no service account
 token and no secrets. The PISA client (`crates/qed-worker/src/pisa.rs`) sits behind a port with a
-fake, is off unless `PISA_URL` is set, and nothing that decides a verdict calls it. It may later
+fake, is off unless `QED_PISA_URL` is set, and nothing that decides a verdict calls it. It may later
 serve proof search or quick feedback that is labelled as such. Reasons: it would add a second
 trusted code path, its sandbox is not ours to audit, and its Lean side does not serve v4.33.1.
 

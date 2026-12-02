@@ -15,7 +15,9 @@ Status: draft of 2 Dec 2026. Decisions in `docs/decisions/`.
 | Verification | One run of the verifier on a build or a pair, with every kernel's verdict | `/v/{id}` |
 | Log entry | The sealed attestation of a verification, chained to the one before | `/log/{seq}` |
 
-A theorem is listed when its latest verification passed. Its page shows that verification, the
+A theorem is listed when its latest verification passed. A failed QED re-check of the same commit
+or pair in the same environment takes the listing back; a fault, or a run in another environment,
+changes nothing (`docs/verification.md`, "Re-verification"). Its page shows that verification, the
 earlier ones, and the environment each ran in.
 
 ## What a verification checks
@@ -27,14 +29,19 @@ earlier ones, and the environment each ran in.
    build prints or writes is trusted.
 2. **Export.** `lean4export` writes the compiled environment of each module. The export is the object
    every later step reads.
-3. **Kernel replay.** Every kernel QED runs re-checks every declaration of the export, each in its own
-   sandbox: Lean's kernel, Lean's kernel in paranoid mode, nanoda, lean4lean, con-leche and con-ron
-   (the five external kernels Lean bundles from v4.36, per PISA's acceptance docs). A declaration
-   passes only if all of them accept. A kernel that cannot run is a fault, never a pass.
+3. **Kernel replay.** From Lean v4.36 every kernel QED runs re-checks every declaration of the
+   export, each in its own sandbox: Lean's kernel, Lean's kernel in paranoid mode, nanoda,
+   lean4lean, con-leche and con-ron (the five external kernels Lean bundles from v4.36, per PISA's
+   acceptance docs). On v4.33.1 two kernels count, Lean's checker and lean4lean, replaying every
+   module the run wrote; the v4.36 kernels run beside them and are shown as advisory. A declaration
+   is verified when every counted kernel accepted it; a conditional one rests on axioms some
+   kernels decline (`docs/verification.md`, "Kernels per toolchain" and "Listing"). A kernel that
+   cannot run is a fault, never a pass.
 4. **Axioms.** For each theorem, the transitive set of axioms. Only `propext`, `Classical.choice` and
    `Quot.sound` count as proved; anything else is listed and the theorem is marked conditional.
-5. **Pairs.** For a challenge and a solution, `lake comparator` with the six kernels: the solution
-   proves each challenge theorem with the same statement, and the definitions those statements use are
+5. **Pairs.** For a challenge and a solution, QED's own statement check, and `lake comparator`
+   where the toolchain's profile counts it: the solution proves each challenge theorem with the
+   same statement (or its negation, a disproof), and the definitions those statements use are
    unchanged.
 
 The worker trusts only what it reads from the export and the kernels' exit codes, and records the
@@ -54,7 +61,8 @@ image digests of every component.
 
 - `qed-web`: SSR pages, `/api/v1`, `/mcp`, sitemaps, Atom feeds, SVG badges, Open Graph images.
 - `qed-worker`: ingest adapters on schedules, the job queue in Postgres (`FOR UPDATE SKIP LOCKED`),
-  verification orchestration, sweeps on new Lean releases, signing the log head every hour.
+  verification orchestration, re-verification sweeps (once per new environment, and a daily
+  sample), signing the log head every hour.
 - `qed-verify` jobs: every check, from a single pair to a whole project. One pod per check on the
   `qed-lean` nodes under gVisor, with no service-account token and no secrets. Every verdict comes
   from one of these jobs.
