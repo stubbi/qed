@@ -172,8 +172,8 @@ Open before it can ship:
 ## Owner steps
 
 Commands assume `gh` signed in as the owner. Done already: the labels `ship`, `conflict` and
-`merge-commit`; the merge train App `sciencehub-merge-train` (App ID 5277131) installed on
-`stubbi/qed`; the repository variable `MERGE_TRAIN_APP_ID`. The rest, in this order:
+`merge-commit`. The merge train runs with an App of its own, installed on `stubbi/qed` and on
+nothing else (step 3). The rest, in this order:
 
 1. **Environment `production`.** Settings → Environments → New environment → `production` →
    Deployment branches and tags: Selected branches and tags → add the branch rule `main`. Or:
@@ -198,22 +198,30 @@ Commands assume `gh` signed in as the owner. Done already: the labels `ship`, `c
    ```
    stubbi/sciencehub can use the same App with a key of its own in its own `production`
    environment, in place of the merge train App it uses for its dispatch today.
-3. **Environment `merge-train` and the train's key.** Create environment `merge-train` with the
-   branch rule `main`, as in step 1 (replace `production` with `merge-train`). The App needs
-   Contents: Read and write, Pull requests: Read and write, Issues: Read and write and Actions:
-   Read. Generate a new private key for it (a new key leaves the other repositories' keys valid),
-   then:
+3. **A merge train App for `stubbi/qed` only, in environment `merge-train`.** Create environment
+   `merge-train` with the branch rule `main`, as in step 1 (replace `production` with
+   `merge-train`). Then github.com → Settings → Developer settings → GitHub Apps → New GitHub App.
+   Name it, for example, `qed merge train`. Untick Webhook → Active. Repository permissions:
+   Contents: Read and write, Pull requests: Read and write, Issues: Read and write, Actions: Read;
+   nothing else. Where can it be installed: Only on this account. Create it, then Install App →
+   Only select repositories → `stubbi/qed` alone. Generate a private key, then:
    ```sh
+   gh variable set MERGE_TRAIN_APP_ID --repo stubbi/qed --env merge-train --body <App ID from the App's page>
    gh secret set MERGE_TRAIN_APP_PRIVATE_KEY --repo stubbi/qed --env merge-train < ~/Downloads/<app>.private-key.pem
    rm ~/Downloads/<app>.private-key.pem
+   gh variable delete MERGE_TRAIN_APP_ID --repo stubbi/qed
    ```
-   Keep the key out of the repository's secrets: there every branch's workflow could read it.
-   The App is installed on `stubbi/cloud` and `stubbi/sciencehub` too, where its key is a
-   repository secret (stubbi/cloud review, finding S6). Any workflow on any branch of those
-   repositories can therefore mint a token for `stubbi/qed`, open a pull request here and label
-   it `ship`; the train merges it once CI passes. A merge train App installed on `stubbi/qed`
-   alone closes that. Until then, the key in this repository's `merge-train` environment can be
-   used only by `main`.
+   The last command removes the repository variable that named the shared App; the environment's
+   variable takes its place. Finally remove `stubbi/qed` from the shared App
+   `sciencehub-merge-train` (App ID 5277131): its settings → Install App → the account →
+   Configure → Repository access → remove `stubbi/qed` → Save. That App is installed on
+   `stubbi/cloud` and `stubbi/sciencehub` too, where its key is a repository secret (stubbi/cloud
+   review, finding S6), so while it reaches `stubbi/qed` any workflow on any branch of those
+   repositories can open a pull request here and label it `ship`. Keep the new key out of the
+   repository's secrets: there every branch's workflow could read it. Check:
+   `gh api repos/stubbi/qed/installation --jq .app_slug` names the new App, and
+   `gh api repos/stubbi/qed/environments/merge-train/variables --jq '.variables[].name'` prints
+   `MERGE_TRAIN_APP_ID`.
 4. **Actions settings.** Settings → Actions → General:
    - Actions permissions: "Allow stubbi, and select non-stubbi, actions and reusable workflows",
      with `actions/checkout@*`, `actions/cache/restore@*`, `actions/cache/save@*` and

@@ -36,8 +36,9 @@ jobs:
       (github.event_name != 'pull_request_target' || github.event.label.name == 'ship')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    # Admits main only and holds the merge train App's key (docs/deployment.md, "Owner steps"), so
-    # a workflow on another branch cannot mint its token. The token is scoped to this repository.
+    # Admits main only and holds the ID and key of the merge train App, which is installed on
+    # stubbi/qed alone (docs/deployment.md, "Owner steps"), so a workflow on another branch or in
+    # another repository cannot mint its token. The token is scoped to this repository.
     environment: merge-train
     permissions:
       contents: read
