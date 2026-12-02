@@ -1143,6 +1143,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "qed-review"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "qed-verify"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,37 @@
+{
+  "type": "object",
+  "properties": {
+    "faithful": {"type": "string", "enum": ["yes", "no", "unclear"]},
+    "summary": {"type": "string"},
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["extra_hypothesis", "missing_hypothesis", "different_definition", "notation", "different_conclusion", "different_object", "other"]
+          },
+          "explanation": {"type": "string"},
+          "quotes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "source": {"type": "string", "enum": ["statement", "definitions", "notation", "prose"]},
+                "text": {"type": "string"}
+              },
+              "required": ["source", "text"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": ["kind", "explanation", "quotes"],
+        "additionalProperties": false
+      }
+    },
+    "confidence": {"type": "string", "enum": ["low", "medium", "high"]}
+  },
+  "required": ["faithful", "summary", "issues", "confidence"],
+  "additionalProperties": false
+}
