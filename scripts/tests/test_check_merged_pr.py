@@ -197,6 +197,16 @@ class Gate(unittest.TestCase):
         self.s.state["jobs"]["5"] = jobs(conclusion="failure")
         self.assertRefuses(self.gate())
 
+    def test_refuses_ci_on_the_merge_that_did_not_succeed_whatever_its_jobs_say(self):
+        self.behind()
+        for conclusion in ("cancelled", "timed_out", "action_required"):
+            with self.subTest(conclusion=conclusion):
+                self.s.state["runs"] = self.s.state["runs"][:1] + [
+                    workflow_run(5, "CI", self.merge, "push", "2026-12-02T10:01:00Z", conclusion=conclusion)
+                ]
+                self.s.state["jobs"]["5"] = jobs()
+                self.assertRefuses(self.gate())
+
     def test_refuses_ci_on_the_merge_that_skipped_a_required_job(self):
         self.behind()
         self.s.state["runs"].append(workflow_run(5, "CI", self.merge, "push", "2026-12-02T10:01:00Z"))

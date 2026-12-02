@@ -98,7 +98,7 @@ jobs:
   pipeline:
     name: pipeline
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -120,13 +120,17 @@ jobs:
         run: zizmor --format plain .github/workflows
 
       - name: Lint the shell scripts
-        run: shellcheck scripts/*.sh
+        run: shellcheck scripts/*.sh scripts/tests/fakes/curl
 
       - name: Lint the Dockerfiles
         run: hadolint deploy/*/Dockerfile
 
       - name: Test the pipeline
         run: python-ci -m unittest discover --start-directory scripts/tests --top-level-directory scripts/tests --verbose
+
+      # Weakens the pipeline one way at a time in a scratch copy; fails when a test does not notice.
+      - name: Check that the tests catch each weakening
+        run: python-ci scripts/tests/mutate.py
 
   # Builds each image the Images workflow publishes, with the same script, from the merge of the
   # pull request, and checks it without pushing it anywhere.
