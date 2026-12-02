@@ -455,6 +455,7 @@ async fn the_site_the_api_and_mcp() {
         .skip(1)
         .filter_map(|s| s.trim_start().strip_prefix('"')?.split('"').next())
         .map(|p| format!("/api/v1{}", p.replace("{*name}", "{name}")))
+        .chain(["/api/v1/version".to_string()])
         .collect();
     assert_eq!(
         routed, documented,

@@ -90,6 +90,21 @@ pub struct McpPage {
     pub meta: Meta,
     pub chrome: Chrome,
     pub origin: String,
+    /// Every tool: its name and what it does.
+    pub tools: Vec<(String, String)>,
+}
+
+/// Every MCP tool with its description, in the order `tools/list` gives them.
+pub fn mcp_tools() -> Vec<(String, String)> {
+    crate::mcp::tools()
+        .into_iter()
+        .map(|t| {
+            (
+                t.name.to_string(),
+                t.description.map(|d| d.to_string()).unwrap_or_default(),
+            )
+        })
+        .collect()
 }
 
 pub async fn mcp_page(st: &Shared) -> Response {
@@ -97,7 +112,7 @@ pub async fn mcp_page(st: &Shared) -> Response {
         &st.clone(),
         "/mcp",
         "MCP server",
-        "Connect an agent to QED's MCP server at /mcp over streamable HTTP. Tools search verified theorems, read verification records and the log head, submit work and check Lean through PISA.",
+        "Connect an agent to QED's MCP server at /mcp over streamable HTTP. Tools search verified theorems, answer whether a statement was proved, read projects, runs and the log, submit repositories and check Lean through PISA.",
     );
     let meta = meta.ld(serde_json::json!({"@context": "https://schema.org", "@type": "TechArticle", "name": "QED MCP server", "url": st.cfg.url("/mcp")}));
     html(
@@ -105,8 +120,17 @@ pub async fn mcp_page(st: &Shared) -> Response {
             meta,
             chrome: Chrome::new(st, "api", vec![]),
             origin: st.cfg.origin.clone(),
+            tools: mcp_tools(),
         },
         None,
+    )
+}
+
+/// Where a witness asks QED's operators to register a key: the issue form of QED's repository.
+pub fn witness_registration(cfg: &crate::config::Config) -> String {
+    format!(
+        "{}/issues/new?template=witness-key.yml",
+        cfg.repo_url.trim_end_matches('/')
     )
 }
 

@@ -1,0 +1,712 @@
+//! The JSON bodies of the REST API and the MCP tools, as types. Handlers serialize these, and the
+//! OpenAPI document (`crate::openapi`) and the MCP output schemas (`crate::mcp`) are generated
+//! from them, so a field cannot be sent without being described. `tests/openapi.rs` checks real
+//! answers of a seeded server against the generated schemas.
+
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::Serialize;
+use serde_json::Value;
+use uuid::Uuid;
+
+pub use crate::api::{TheoremItem, TheoremRef, VerificationRef};
+
+/// The kernel verdicts QED records, as `qed_core::read::kernels::Verdict` serializes them.
+#[derive(JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub enum Verdict {
+    /// The kernel checked the declarations and accepted them.
+    Accepted,
+    /// The kernel rejected a declaration.
+    Rejected,
+    /// The kernel does not support an axiom the declaration uses, such as `Lean.ofReduceBool`.
+    Declined,
+    /// The kernel ran and gave no verdict: a crash, or a time or memory limit.
+    NoVerdict,
+    /// The kernel was not run.
+    NotRun,
+}
+
+/// A step's outcome, as `qed_core::read::runs::StepStatus` serializes it.
+#[derive(JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub enum StepStatus {
+    Passed,
+    Failed,
+    Fault,
+    Running,
+    Queued,
+    Skipped,
+}
+
+/// A page of theorems: a search, a list or a project's theorems.
+#[derive(Serialize, JsonSchema)]
+pub struct TheoremList {
+    pub items: Vec<TheoremItem>,
+    /// Matches ranked (at most 2,000) for a search; the project's or field's count for a list;
+    /// null when QED cannot count cheaply.
+    pub total: Option<i64>,
+    /// True when more theorems match than were ranked. Add a word or a filter.
+    pub total_is_lower_bound: bool,
+    #[schemars(extend("enum" = ["relevance", "first_verified", "last_verified"]))]
+    pub order: &'static str,
+    /// `some words` when no theorem matched every word of the query; null without a query.
+    #[schemars(extend("enum" = ["every word", "some words", null]))]
+    pub matched: Option<&'static str>,
+    /// Pass back as `cursor`, with the same query and filters, for the next page. A cursor is a
+    /// keyset position and stays valid as theorems are added.
+    pub next_cursor: Option<String>,
+    /// With a query, on the first page: theorems PISA's search by meaning finds, with the same
+    /// filters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub similar_in_meaning: Option<Vec<MatchedItem>>,
+    /// MCP only: what the listing means.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
+}
+
+/// A theorem that matched a statement or a query, and how.
+#[derive(Serialize, JsonSchema)]
+pub struct MatchedItem {
+    #[serde(flatten)]
+    pub item: TheoremItem,
+    /// How it matched.
+    #[serde(rename = "match")]
+    #[schemars(extend("enum" = ["statement_sha256", "type_sha256", "same_statement", "similar_statement", "similar_in_meaning"]))]
+    pub how: &'static str,
+    /// Text similarity from 0 to 1, for `similar_statement`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+}
+
+/// What "has this been proved already?" answers.
+#[derive(Serialize, JsonSchema)]
+pub struct StatementMatches {
+    /// One sentence: Yes, Probably, No match, or why the input could not be compared.
+    pub answer: String,
+    /// False when the input does not read as a Lean statement.
+    pub parsed: bool,
+    pub exact: Vec<MatchedItem>,
+    pub similar: Vec<MatchedItem>,
+    pub note: &'static str,
+}
+
+/// One kernel's verdict.
+#[derive(Serialize, JsonSchema)]
+pub struct KernelVerdict {
+    pub name: String,
+    #[schemars(with = "Verdict")]
+    pub verdict: qed_core::read::kernels::Verdict,
+    /// The word as recorded, such as `out_of_memory`.
+    pub recorded: String,
+    pub version: Option<String>,
+    pub seconds: Option<f64>,
+    /// Why it ended as it did, in the engine's words.
+    pub reason: Option<String>,
+    /// False for an advisory kernel: its verdict is recorded and did not decide the result.
+    pub counts: bool,
+}
+
+impl KernelVerdict {
+    pub fn of(k: &qed_core::read::kernels::KernelResult) -> KernelVerdict {
+        KernelVerdict {
+            name: k.name.clone(),
+            verdict: k.verdict,
+            recorded: k.recorded.clone(),
+            version: k.version.clone(),
+            seconds: k.seconds,
+            reason: k.reason.clone(),
+            counts: k.counts,
+        }
+    }
+}
+
+/// A kernel's verdict in a list of runs.
+#[derive(Serialize, JsonSchema)]
+pub struct KernelBrief {
+    pub name: String,
+    #[schemars(with = "Verdict")]
+    pub verdict: qed_core::read::kernels::Verdict,
+    pub counts: bool,
+}
+
+/// The run behind a theorem's status.
+#[derive(Serialize, JsonSchema)]
+pub struct VerificationSummary {
+    #[schemars(with = "String", extend("format" = "uuid"))]
+    pub id: Uuid,
+    pub url: String,
+    pub api_url: String,
+    pub result: Option<String>,
+    pub finished_at: Option<String>,
+    pub attestation_sha256: Option<String>,
+    pub log_seq: Option<i64>,
+    /// True for a development fixture.
+    pub fixture: bool,
+}
+
+/// Where a run ran.
+#[derive(Serialize, JsonSchema)]
+pub struct Environment {
+    pub id: Option<String>,
+    pub toolchain: Option<String>,
+    /// The packages the environment provides, by name and revision.
+    pub packages: Option<Value>,
+    pub image_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verifier: Option<String>,
+}
+
+/// A file of a pair in its repository.
+#[derive(Serialize, JsonSchema)]
+pub struct PairFile {
+    pub path: String,
+    pub url: Option<String>,
+}
+
+/// The statement and proof files of a pair read from a repository.
+#[derive(Serialize, JsonSchema)]
+pub struct PairFiles {
+    pub statement: Option<PairFile>,
+    pub proof: Option<PairFile>,
+}
+
+/// Who a repository credits for a pair, as it records it.
+#[derive(Serialize, JsonSchema)]
+pub struct Credit {
+    pub as_recorded_by_repository: Value,
+    pub note: &'static str,
+}
+
+/// The project a theorem belongs to.
+#[derive(Serialize, JsonSchema)]
+pub struct ProjectInfo {
+    pub slug: String,
+    pub name: String,
+    pub repository: Option<String>,
+    pub homepage: Option<String>,
+    pub licence: Option<String>,
+    pub url: String,
+}
+
+/// The source a project comes from.
+#[derive(Serialize, JsonSchema)]
+pub struct SourceInfo {
+    pub id: String,
+    pub name: String,
+    pub url: Option<String>,
+    pub licence: Option<String>,
+}
+
+/// Listed theorems that use this one.
+#[derive(Serialize, JsonSchema)]
+pub struct UsedBy {
+    pub total: i64,
+    pub total_is_lower_bound: bool,
+    pub items: Vec<TheoremRef>,
+}
+
+/// One run of a theorem.
+#[derive(Serialize, JsonSchema)]
+pub struct TheoremRun {
+    pub verification: VerificationRef,
+    pub result: String,
+    pub finished_at: String,
+    pub toolchain: Option<String>,
+    pub environment: Option<String>,
+    pub log_seq: Option<i64>,
+    pub fixture: bool,
+    pub kernels: Vec<KernelBrief>,
+}
+
+/// One model's opinion of whether the Lean statement matches its authors' description.
+#[derive(Serialize, JsonSchema)]
+pub struct ModelReview {
+    pub provider: String,
+    pub model: String,
+    pub model_version: String,
+    pub prompt_version: String,
+    pub date: String,
+    #[schemars(extend("enum" = ["yes", "no", "unclear"]))]
+    pub faithful: String,
+    pub says: &'static str,
+    pub summary: String,
+    pub issues: Value,
+}
+
+/// Model reviews: opinions beside the status, never part of it (ADR 0001).
+#[derive(Serialize, JsonSchema)]
+pub struct ModelReviews {
+    pub note: &'static str,
+    /// Whether the reviews agree; null with fewer than two providers.
+    pub agree: Option<bool>,
+    pub items: Vec<ModelReview>,
+}
+
+/// One theorem with everything QED knows about it.
+#[derive(Serialize, JsonSchema)]
+pub struct TheoremRecord {
+    pub project: String,
+    pub name: String,
+    /// `{project}/{name}`: the stable id of the theorem.
+    pub slug: String,
+    pub url: String,
+    pub api_url: String,
+    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked"]))]
+    pub status: String,
+    /// The declaration as Lean checked it.
+    pub statement: String,
+    pub module: Option<String>,
+    pub first_verified_at: Option<String>,
+    pub last_verified_at: Option<String>,
+    /// Kernels that accepted it, of `kernels`.
+    pub kernels_accepted: usize,
+    /// How many kernels ran; `kernel_verdicts` has each one.
+    pub kernels: usize,
+    pub nonstandard_axioms: Vec<String>,
+    pub verification: Option<VerificationSummary>,
+    pub listed: bool,
+    pub note: &'static str,
+    /// The record's DOI once registered.
+    pub doi: Option<String>,
+    pub doi_url: Option<String>,
+    pub model_reviews: ModelReviews,
+    pub kind: String,
+    pub type_sha256: Option<String>,
+    pub statement_sha256: Option<String>,
+    /// The author's title.
+    pub title: Option<String>,
+    /// The author's docstring.
+    pub docstring: Option<String>,
+    pub docstring_is_authors: bool,
+    pub file: Option<String>,
+    pub line: Option<i32>,
+    pub source_url: Option<String>,
+    pub axioms: Vec<String>,
+    pub kernel_verdicts: Vec<KernelVerdict>,
+    pub environment: Environment,
+    pub commit: Option<String>,
+    pub pair_files: Option<PairFiles>,
+    pub credit: Option<Credit>,
+    pub project_info: ProjectInfo,
+    pub source: SourceInfo,
+    /// Every constant the statement and proof use.
+    pub uses: Vec<String>,
+    pub uses_listed: Vec<TheoremRef>,
+    pub used_by: UsedBy,
+    pub runs: Vec<TheoremRun>,
+    /// The SVG badge of the theorem's status.
+    pub badge: String,
+}
+
+/// What a run checked.
+#[derive(Serialize, JsonSchema)]
+pub struct Subject {
+    pub project: Option<String>,
+    pub commit: Option<String>,
+    pub candidate: Option<String>,
+    pub kind: String,
+}
+
+/// One step of a run.
+#[derive(Serialize, JsonSchema)]
+pub struct Step {
+    pub index: usize,
+    pub key: String,
+    pub name: String,
+    #[schemars(with = "StepStatus")]
+    pub status: qed_core::read::runs::StepStatus,
+    pub exit_code: Option<i64>,
+    pub seconds: Option<f64>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub image_digest: Option<String>,
+    pub command: Option<String>,
+    pub outputs: BTreeMap<String, String>,
+    pub log_truncated: bool,
+    pub log_sha256: Option<String>,
+    pub log_url: String,
+}
+
+/// Where a run sits in the log.
+#[derive(Serialize, JsonSchema)]
+pub struct LogPosition {
+    pub seq: Option<i64>,
+    pub entry_sha256: Option<String>,
+    pub prev: Option<String>,
+}
+
+/// A witness run compared with QED's.
+#[derive(Serialize, JsonSchema)]
+pub struct WitnessSummary {
+    pub name: String,
+    pub key_fingerprint: Option<String>,
+    pub signature_valid: Option<bool>,
+    pub qed_operated: bool,
+    pub result: Option<String>,
+    /// `agree`, `partial`, `disagree`, `different_subject` or `no_qed_run`.
+    pub agreement: Option<String>,
+}
+
+/// One verification run.
+#[derive(Serialize, JsonSchema)]
+pub struct VerificationRecord {
+    #[schemars(with = "String", extend("format" = "uuid"))]
+    pub id: Uuid,
+    pub url: String,
+    #[schemars(extend("enum" = ["pass", "fail", "fault"]))]
+    pub result: String,
+    pub reason: Option<String>,
+    pub fixture: bool,
+    pub started_at: String,
+    pub finished_at: String,
+    pub verifier: String,
+    pub subject: Subject,
+    pub environment: Environment,
+    pub kernels: Vec<KernelVerdict>,
+    pub steps: Vec<Step>,
+    /// Declarations the run recorded.
+    pub declarations: i64,
+    pub attestation_sha256: String,
+    pub attestation: Value,
+    pub log: LogPosition,
+    pub head: Option<LogHead>,
+    pub witnesses: Vec<WitnessSummary>,
+    /// Files QED keeps for this run: `spec.json` and `env.json` for a witness, and a submitted
+    /// pair's `Challenge.lean` and `Solution.lean`.
+    pub files: Vec<RunFile>,
+}
+
+/// A file QED serves for a run.
+#[derive(Serialize, JsonSchema)]
+pub struct RunFile {
+    pub name: String,
+    pub url: String,
+    pub about: &'static str,
+}
+
+/// A head's entry in Sigstore's Rekor.
+#[derive(Serialize, JsonSchema)]
+pub struct Rekor {
+    pub log_index: i64,
+    pub uuid: Option<String>,
+    pub integrated_time: Option<i64>,
+    pub url: String,
+}
+
+/// A signed head of the log.
+#[derive(Serialize, JsonSchema)]
+pub struct LogHead {
+    pub seq: i64,
+    pub head: String,
+    pub key_id: String,
+    /// The Ed25519 signature over `signed_message`, as the worker stored it.
+    pub signature: String,
+    /// The signature in base64, for `base64 -d`.
+    pub signature_base64: String,
+    pub signed_message: String,
+    /// Whether the signature checks out against the key; null when this server does not know it.
+    pub signature_valid: Option<bool>,
+    pub created_at: Option<String>,
+    pub rekor: Option<Rekor>,
+    pub public_key_url: String,
+}
+
+/// One entry of the log.
+#[derive(Serialize, JsonSchema)]
+pub struct LogEntry {
+    pub seq: i64,
+    pub prev: String,
+    pub attestation_sha256: String,
+    pub entry_sha256: String,
+    /// Null for a private run: the log holds its hashes only.
+    #[schemars(with = "Option<String>", extend("format" = "uuid"))]
+    pub verification_id: Option<Uuid>,
+    pub result: String,
+    pub logged_at: String,
+    pub fixture: bool,
+}
+
+/// Entries of the log, oldest first.
+#[derive(Serialize, JsonSchema)]
+pub struct LogEntryPage {
+    pub entries: Vec<LogEntry>,
+    /// Pass as `after` for the next page; null at the end.
+    pub next_after: Option<i64>,
+    /// How `entry_sha256` is computed.
+    pub hash: &'static str,
+}
+
+/// Candidates of a source by state.
+#[derive(Serialize, JsonSchema)]
+pub struct CandidateCounts {
+    pub total: i64,
+    pub waiting: i64,
+    pub verified: i64,
+    pub not_passed: i64,
+}
+
+/// A source QED reads candidates from.
+#[derive(Serialize, JsonSchema)]
+pub struct Source {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub url: Option<String>,
+    pub licence: Option<String>,
+    pub description: Option<String>,
+    pub verified_theorems: i64,
+    pub projects: i64,
+    pub candidates: CandidateCounts,
+    pub last_verified_at: Option<String>,
+    pub page: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct SourceList {
+    pub items: Vec<Source>,
+}
+
+/// A project with verified theorems.
+#[derive(Serialize, JsonSchema)]
+pub struct Project {
+    pub slug: String,
+    pub name: String,
+    /// The id of its source.
+    pub source: String,
+    pub repository: Option<String>,
+    pub homepage: Option<String>,
+    pub licence: Option<String>,
+    pub description: Option<String>,
+    pub verified_theorems: i64,
+    pub conditional: i64,
+    pub latest_commit: Option<String>,
+    pub latest_toolchain: Option<String>,
+    pub last_verified_at: Option<String>,
+    pub page: String,
+    /// Its theorems over the API.
+    pub theorems_url: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ProjectList {
+    pub items: Vec<Project>,
+}
+
+/// A field or an area within one.
+#[derive(Serialize, JsonSchema)]
+pub struct Field {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub parent: Option<&'static str>,
+    pub verified_theorems: i64,
+    pub page: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct FieldList {
+    pub items: Vec<Field>,
+}
+
+/// A submission QED queued, or found already queued.
+#[derive(Serialize, JsonSchema)]
+pub struct SubmissionCreated {
+    #[schemars(with = "String", extend("format" = "uuid"))]
+    pub submission_id: Uuid,
+    #[schemars(with = "String", extend("format" = "uuid"))]
+    pub candidate_id: Uuid,
+    pub state: String,
+    pub already_submitted: bool,
+    pub status_url: String,
+    pub api_url: String,
+    pub next: &'static str,
+}
+
+/// A run of a submission.
+#[derive(Serialize, JsonSchema)]
+pub struct SubmissionRun {
+    pub verification: VerificationRef,
+    pub result: String,
+    pub reason: Option<String>,
+    pub finished_at: String,
+}
+
+/// A theorem a submission's run checked, with its status.
+#[derive(Serialize, JsonSchema)]
+pub struct CheckedTheorem {
+    #[serde(flatten)]
+    pub theorem: TheoremRef,
+    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked"]))]
+    pub status: String,
+    /// Why it is not listed; null when it is.
+    pub reason: Option<&'static str>,
+}
+
+/// Where a submission stands.
+#[derive(Serialize, JsonSchema)]
+pub struct Submission {
+    #[schemars(with = "String", extend("format" = "uuid"))]
+    pub id: Uuid,
+    pub via: String,
+    pub created_at: String,
+    pub kind: Option<String>,
+    pub state: Option<String>,
+    pub reason: Option<String>,
+    /// True once QED has a result; stop polling then.
+    pub finished: bool,
+    /// Its place in the queue while it waits.
+    pub queue_position: Option<i64>,
+    /// When not finished: ask again after this many seconds.
+    pub poll_after_seconds: Option<i64>,
+    pub runs: Vec<SubmissionRun>,
+    pub listed: Vec<CheckedTheorem>,
+    pub not_listed: Vec<CheckedTheorem>,
+    pub status_url: String,
+}
+
+/// PISA's check result, with QED's note.
+#[derive(Serialize, JsonSchema)]
+pub struct CheckAnswer {
+    #[serde(flatten)]
+    pub result: serde_json::Map<String, Value>,
+    pub note: &'static str,
+}
+
+/// A witness run QED stored and compared.
+#[derive(Serialize, JsonSchema)]
+pub struct WitnessPosted {
+    #[schemars(with = "String", extend("format" = "uuid"))]
+    pub id: Uuid,
+    /// `agree`, `partial`, `disagree`, `different_subject` or `no_qed_run`.
+    pub agreement: Option<String>,
+    pub compared_with: Option<VerificationRef>,
+    pub detail: Value,
+}
+
+/// A step's log, a window of its lines (MCP `get_step_log`).
+#[derive(Serialize, JsonSchema)]
+pub struct StepLogPage {
+    pub verification: VerificationRef,
+    pub step: u64,
+    pub start_line: usize,
+    pub lines: usize,
+    pub lines_total: usize,
+    /// True when lines follow the window.
+    pub more: bool,
+    /// True when QED kept only part of the log when it sealed the run.
+    pub cut_when_stored: bool,
+    pub text: String,
+}
+
+/// A file of a run, as text (MCP `get_run_file`).
+#[derive(Serialize, JsonSchema)]
+pub struct RunFileText {
+    pub verification: VerificationRef,
+    pub name: String,
+    pub text: String,
+}
+
+/// Counts the home page shows, as `qed_core::read::registry::Counts` serializes them.
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+pub struct Counts {
+    pub verified: i64,
+    pub conditional: i64,
+    pub projects: i64,
+    pub sources: i64,
+    pub verifications: i64,
+    pub log_entries: i64,
+    pub pending_candidates: i64,
+    pub has_fixtures: bool,
+    pub counted_at: Option<String>,
+}
+
+/// Jobs by kind and state.
+#[derive(Serialize, JsonSchema)]
+pub struct JobCount {
+    pub kind: String,
+    pub state: String,
+    pub count: i64,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct Queue {
+    pub jobs: Vec<JobCount>,
+    pub oldest_queued: Option<String>,
+    pub failed_last_day: i64,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct Worker {
+    pub name: String,
+    pub last_locked_at: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct StateCount {
+    pub state: String,
+    pub count: i64,
+}
+
+/// The state of the database, PISA, the queue and the log.
+#[derive(Serialize, JsonSchema)]
+pub struct Status {
+    pub database: &'static str,
+    pub pisa: crate::pisa::PisaHealth,
+    #[schemars(with = "Counts")]
+    pub counts: qed_core::read::registry::Counts,
+    pub queue: Queue,
+    pub workers: Vec<Worker>,
+    pub candidates: Vec<StateCount>,
+    pub last_verification_at: Option<String>,
+    pub verifications_last_day: i64,
+    pub log_head: Option<LogHead>,
+    pub fixtures: bool,
+}
+
+/// What went wrong with one field of a request.
+#[derive(Serialize, JsonSchema)]
+pub struct FieldError {
+    pub field: String,
+    pub code: String,
+    pub message: String,
+    pub next: String,
+}
+
+/// An error.
+#[derive(Serialize, JsonSchema)]
+pub struct ErrorDetail {
+    #[schemars(extend("enum" = ["bad_request", "not_found", "invalid", "not_supported", "rate_limited", "unavailable", "internal", "unknown_witness", "refused", "duplicate"]))]
+    pub code: String,
+    /// What went wrong.
+    pub message: String,
+    /// What to do next.
+    pub next: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<FieldError>>,
+    /// Up to three names, slugs or parameters the caller may have meant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub did_you_mean: Option<Vec<Value>>,
+}
+
+/// Every error: `{"error": {"code", "message", "next"}}`.
+#[derive(Serialize, JsonSchema)]
+pub struct ErrorBody {
+    pub error: ErrorDetail,
+}
+
+/// What this server was built from (`GET /api/v1/version`).
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+pub struct Version {
+    pub version: String,
+    pub commit: Option<String>,
+    /// When the release was built, from its tag.
+    pub built_at: Option<String>,
+    pub tag: Option<String>,
+    /// The images the deployment runs, by role.
+    pub images: BTreeMap<String, String>,
+}

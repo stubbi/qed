@@ -11,6 +11,7 @@ use qed_core::read::{
     self, fields, kernels, log as qlog, registry, runs, search, stats, submissions, theorems,
     verifications,
 };
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -19,6 +20,7 @@ use crate::net::{Peer, client_ip};
 use crate::pages::run::head_valid;
 use crate::pisa::CheckRequest;
 use crate::ratelimit::{self, Decision};
+use crate::responses as r;
 use crate::state::{AppState, Shared};
 use crate::submit::{self, Invalid, Via};
 use crate::util;
@@ -173,7 +175,7 @@ impl IntoResponse for ApiError {
 
 type ApiResult = Result<Response, ApiError>;
 
-fn ok(v: Value) -> ApiResult {
+fn ok(v: impl Serialize) -> ApiResult {
     let mut r = Json(v).into_response();
     r.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -509,18 +511,24 @@ fn bad_cursor() -> ApiError {
 }
 
 /// The JSON of a page, the same over REST and MCP.
-pub fn page_json(st: &AppState, page: &TheoremPage) -> Value {
-    json!({
-        "items": page.rows.iter().map(|x| item(st, x)).collect::<Vec<_>>(),
-        "total": page.total,
-        "total_is_lower_bound": page.capped,
-        "order": match page.sort {
+pub fn page_json(st: &AppState, page: &TheoremPage) -> r::TheoremList {
+    r::TheoremList {
+        items: page.rows.iter().map(|x| item(st, x)).collect(),
+        total: page.total,
+        total_is_lower_bound: page.capped,
+        order: match page.sort {
             None => "relevance",
             Some(s) => s.as_str(),
         },
-        "matched": page.sort.is_none().then_some(if page.partial { "some words" } else { "every word" }),
-        "next_cursor": page.next_cursor,
-    })
+        matched: page.sort.is_none().then_some(if page.partial {
+            "some words"
+        } else {
+            "every word"
+        }),
+        next_cursor: page.next_cursor.clone(),
+        similar_in_meaning: None,
+        note: None,
+    }
 }
 
 fn limit_of(l: Option<i64>, default: i64) -> Result<i64, ApiError> {
@@ -534,9 +542,8 @@ fn limit_of(l: Option<i64>, default: i64) -> Result<i64, ApiError> {
     }
 }
 
-/// A theorem in a list.
 /// A theorem as every list, search and lookup over REST and MCP returns it.
-#[derive(Serialize)]
+#[derive(Serialize, JsonSchema)]
 pub struct TheoremItem {
     pub project: String,
     pub name: String,
@@ -544,6 +551,7 @@ pub struct TheoremItem {
     pub slug: String,
     pub url: String,
     pub api_url: String,
+    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked"]))]
     pub status: String,
     /// The declaration as Lean checked it: `theorem Name binders : type`.
     pub statement: String,
@@ -561,15 +569,16 @@ pub struct TheoremItem {
 }
 
 /// A run another record points to.
-#[derive(Serialize)]
+#[derive(Serialize, JsonSchema)]
 pub struct VerificationRef {
+    #[schemars(with = "String", extend("format" = "uuid"))]
     pub id: Uuid,
     pub url: String,
     pub api_url: String,
 }
 
 /// A theorem another record points to.
-#[derive(Serialize)]
+#[derive(Serialize, JsonSchema)]
 pub struct TheoremRef {
     pub project: String,
     pub name: String,
@@ -642,7 +651,7 @@ pub async fn list_theorems(
     let mut out = page_json(&st, &page);
     let text = q.q.clone().unwrap_or_default();
     if q.cursor.is_none() && text.trim().len() >= 3 {
-        out["similar_in_meaning"] = json!(similar_in_meaning(&st, &text, &q, &page.rows).await?);
+        out.similar_in_meaning = Some(similar_in_meaning(&st, &text, &q, &page.rows).await?);
     }
     ok(out)
 }
@@ -654,7 +663,7 @@ pub async fn similar_in_meaning(
     q: &str,
     req: &ListRequest,
     shown: &[theorems::TheoremRow],
-) -> Result<Vec<Value>, ApiError> {
+) -> Result<Vec<r::MatchedItem>, ApiError> {
     let Ok(hits) = st.pisa.search(q, 10).await else {
         return Ok(vec![]);
     };
@@ -680,16 +689,20 @@ pub async fn similar_in_meaning(
         })
         .filter(|r| status.is_none_or(|s| r.status == s))
         .take(5)
-        .map(|r| {
-            let mut v = json!(item(st, r));
-            v["match"] = json!("similar in meaning (PISA search)");
-            v
+        .map(|x| r::MatchedItem {
+            item: item(st, x),
+            how: "similar_in_meaning",
+            score: None,
         })
         .collect())
 }
 
 /// The full JSON of a theorem, shared with MCP.
-pub async fn theorem_json(st: &AppState, project: &str, name: &str) -> Result<Value, ApiError> {
+pub async fn theorem_json(
+    st: &AppState,
+    project: &str,
+    name: &str,
+) -> Result<r::TheoremRecord, ApiError> {
     let p = resolve_project(st, project).await?;
     let Some(t) = theorems::detail(&st.db, &format!("{}/{name}", p.slug)).await? else {
         let near = nearby(st, Some(&p.slug), name).await?;
@@ -717,37 +730,6 @@ pub async fn theorem_json(st: &AppState, project: &str, name: &str) -> Result<Va
     let axioms = t.axioms.clone().unwrap_or_default();
     let kind = t.kind.clone().unwrap_or_else(|| "theorem".into());
     let at = theorem_ref(st, &t.project_slug, &t.name);
-    let mut v = json!(TheoremItem {
-        project: at.project,
-        name: at.name,
-        slug: t.slug.clone(),
-        url: at.url,
-        api_url: at.api_url,
-        status: t.status.clone(),
-        statement: crate::render::lean_statement(
-            &kind,
-            &t.name,
-            t.type_text.as_deref().unwrap_or("")
-        ),
-        module: t.module.clone(),
-        first_verified_at: t.first_verified_at.as_ref().map(util::rfc3339),
-        last_verified_at: t.last_verified_at.as_ref().map(util::rfc3339),
-        kernels_accepted: acc,
-        kernels: ks.len(),
-        nonstandard_axioms: axioms
-            .iter()
-            .filter(|a| !read::is_standard_axiom(a))
-            .cloned()
-            .collect(),
-        verification: t.verification_id.map(|id| verification_ref(st, id)),
-    });
-    if let Some(id) = t.verification_id {
-        v["verification"] = json!({
-            "id": id, "url": st.cfg.url(&format!("/v/{id}")), "api_url": st.cfg.url(&format!("/api/v1/verifications/{id}")),
-            "result": t.verification_result, "finished_at": t.finished_at.as_ref().map(util::rfc3339),
-            "attestation_sha256": t.attestation_sha256, "log_seq": t.log_seq, "fixture": t.fixture.unwrap_or(false)
-        });
-    }
     let (doi, reviews) = match &t.statement_sha256 {
         Some(h) if listed => (
             read::trust::theorem_doi(&st.db, t.id, h).await?,
@@ -768,70 +750,171 @@ pub async fn theorem_json(st: &AppState, project: &str, name: &str) -> Result<Va
         }
         _ => "QED has not finished a run of this theorem, so it is not listed.",
     };
-    let more = json!({
-        "listed": listed,
-        "note": note,
-        "doi": doi,
-        "doi_url": doi.as_ref().map(|d| format!("https://doi.org/{d}")),
-        "model_reviews": model_reviews_json(&reviews),
-        "kind": kind,
-        "type_sha256": t.type_sha256,
-        "statement_sha256": t.statement_sha256,
-        "title": t.title,
-        "docstring": t.docstring,
-        "docstring_is_authors": true,
-        "file": t.file.clone().or_else(|| t.module.as_deref().map(util::module_file)),
-        "line": t.line,
-        "source_url": match (&t.repository(), &t.commit(), &t.module) {
-            (Some(r), Some(c), Some(m)) => util::source_url(r, c, &t.file.clone().unwrap_or_else(|| util::module_file(m)), t.line),
+    let pair_file = |up: &Value, key: &str| -> Option<r::PairFile> {
+        let p = up.get(key).and_then(|p| p.as_str())?;
+        Some(r::PairFile {
+            path: p.to_string(),
+            url: match (t.repository(), t.commit()) {
+                (Some(repo), Some(c)) => util::source_url(&repo, &c, p, None),
+                _ => None,
+            },
+        })
+    };
+    Ok(r::TheoremRecord {
+        project: at.project,
+        name: at.name,
+        slug: t.slug.clone(),
+        url: at.url,
+        api_url: at.api_url,
+        status: t.status.clone(),
+        statement: crate::render::lean_statement(
+            &kind,
+            &t.name,
+            t.type_text.as_deref().unwrap_or(""),
+        ),
+        module: t.module.clone(),
+        first_verified_at: t.first_verified_at.as_ref().map(util::rfc3339),
+        last_verified_at: t.last_verified_at.as_ref().map(util::rfc3339),
+        kernels_accepted: acc,
+        kernels: ks.len(),
+        nonstandard_axioms: axioms
+            .iter()
+            .filter(|a| !read::is_standard_axiom(a))
+            .cloned()
+            .collect(),
+        verification: t.verification_id.map(|id| r::VerificationSummary {
+            id,
+            url: st.cfg.url(&format!("/v/{id}")),
+            api_url: st.cfg.url(&format!("/api/v1/verifications/{id}")),
+            result: t.verification_result.clone(),
+            finished_at: t.finished_at.as_ref().map(util::rfc3339),
+            attestation_sha256: t.attestation_sha256.clone(),
+            log_seq: t.log_seq,
+            fixture: t.fixture.unwrap_or(false),
+        }),
+        listed,
+        note,
+        doi_url: doi.as_ref().map(|d| format!("https://doi.org/{d}")),
+        doi,
+        model_reviews: model_reviews_json(&reviews),
+        kind,
+        type_sha256: t.type_sha256.clone(),
+        statement_sha256: t.statement_sha256.clone(),
+        title: t.title.clone(),
+        docstring: t.docstring.clone(),
+        docstring_is_authors: true,
+        file: t
+            .file
+            .clone()
+            .or_else(|| t.module.as_deref().map(util::module_file)),
+        line: t.line,
+        source_url: match (&t.repository(), &t.commit(), &t.module) {
+            (Some(r), Some(c), Some(m)) => util::source_url(
+                r,
+                c,
+                &t.file.clone().unwrap_or_else(|| util::module_file(m)),
+                t.line,
+            ),
             _ => None,
         },
-        "axioms": axioms,
-        "kernel_verdicts": ks.iter().map(|k| json!({"name": k.name, "verdict": k.verdict, "recorded": k.recorded, "version": k.version, "seconds": k.seconds})).collect::<Vec<_>>(),
-        "environment": {"id": t.environment_id, "toolchain": t.toolchain, "packages": t.packages, "image_digest": t.image_digest, "verifier": t.verifier_version},
-        "commit": t.commit(),
-        "pair_files": t.candidate_upstream.as_ref().map(|up| {
-            let at = |key: &str| -> Value {
-                match (up.get(key).and_then(|p| p.as_str()), t.repository(), t.commit()) {
-                    (Some(p), Some(r), Some(c)) => json!({"path": p, "url": util::source_url(&r, &c, p, None)}),
-                    (Some(p), _, _) => json!({"path": p}),
-                    _ => Value::Null,
-                }
-            };
-            json!({"statement": at("statement_path"), "proof": at("proof_path")})
+        axioms,
+        kernel_verdicts: ks.iter().map(r::KernelVerdict::of).collect(),
+        environment: r::Environment {
+            id: t.environment_id.clone(),
+            toolchain: t.toolchain.clone(),
+            packages: t.packages.clone(),
+            image_digest: t.image_digest.clone(),
+            verifier: t.verifier_version.clone(),
+        },
+        commit: t.commit(),
+        pair_files: t.candidate_upstream.as_ref().map(|up| r::PairFiles {
+            statement: pair_file(up, "statement_path"),
+            proof: pair_file(up, "proof_path"),
         }),
-        "credit": t.candidate_credit.as_ref().map(|c| json!({"as_recorded_by_repository": c, "note": "The repository's own record. QED did not check it."})),
-        "project_info": {"slug": t.project_slug, "name": t.project_name, "repository": t.repository(), "homepage": t.project_homepage, "licence": t.project_licence, "url": st.cfg.url(&format!("/p/{}", util::seg(&t.project_slug)))},
-        "source": {"id": t.source_id, "name": t.source_name, "url": t.source_url, "licence": t.source_licence},
-        "uses": uses,
-        "uses_listed": deps.iter().filter(|d| d.name != t.name).map(|d| theorem_ref(st, &d.project_slug, &d.name)).collect::<Vec<_>>(),
-        "used_by": {"total": dep_total, "total_is_lower_bound": dep_total >= theorems::DEPENDENTS_CAP,
-                    "items": dependents.iter().map(|d| theorem_ref(st, &d.project_slug, &d.name)).collect::<Vec<_>>()},
-        "runs": runs.iter().map(|r| json!({
-            "verification": verification_ref(st, r.verification_id), "result": r.result, "finished_at": util::rfc3339(&r.finished_at),
-            "toolchain": r.toolchain, "environment": r.environment_id, "log_seq": r.log_seq, "fixture": r.fixture,
-            "kernels": kernels::from_json(&r.kernels).iter().map(|k| json!({"name": k.name, "verdict": k.verdict})).collect::<Vec<_>>()
-        })).collect::<Vec<_>>(),
-        "badge": st.cfg.url(&format!("/badge/{}/{}.svg", util::seg(&t.project_slug), util::seg(&t.name))),
-    });
-    if let (Some(o), Some(m)) = (v.as_object_mut(), more.as_object()) {
-        o.extend(m.clone());
-    }
-    Ok(v)
+        credit: t.candidate_credit.as_ref().map(|c| r::Credit {
+            as_recorded_by_repository: c.clone(),
+            note: "The repository's own record. QED did not check it.",
+        }),
+        project_info: r::ProjectInfo {
+            slug: t.project_slug.clone(),
+            name: t.project_name.clone(),
+            repository: t.repository(),
+            homepage: t.project_homepage.clone(),
+            licence: t.project_licence.clone(),
+            url: st.cfg.url(&format!("/p/{}", util::seg(&t.project_slug))),
+        },
+        source: r::SourceInfo {
+            id: t.source_id.clone(),
+            name: t.source_name.clone(),
+            url: t.source_url.clone(),
+            licence: t.source_licence.clone(),
+        },
+        uses_listed: deps
+            .iter()
+            .filter(|d| d.name != t.name)
+            .map(|d| theorem_ref(st, &d.project_slug, &d.name))
+            .collect(),
+        uses,
+        used_by: r::UsedBy {
+            total: dep_total,
+            total_is_lower_bound: dep_total >= theorems::DEPENDENTS_CAP,
+            items: dependents
+                .iter()
+                .map(|d| theorem_ref(st, &d.project_slug, &d.name))
+                .collect(),
+        },
+        runs: runs
+            .iter()
+            .map(|x| r::TheoremRun {
+                verification: verification_ref(st, x.verification_id),
+                result: x.result.clone(),
+                finished_at: util::rfc3339(&x.finished_at),
+                toolchain: x.toolchain.clone(),
+                environment: x.environment_id.clone(),
+                log_seq: x.log_seq,
+                fixture: x.fixture,
+                kernels: kernels::from_json(&x.kernels)
+                    .iter()
+                    .map(|k| r::KernelBrief {
+                        name: k.name.clone(),
+                        verdict: k.verdict,
+                        counts: k.counts,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        badge: st.cfg.url(&format!(
+            "/badge/{}/{}.svg",
+            util::seg(&t.project_slug),
+            util::seg(&t.name)
+        )),
+    })
 }
 
 /// Model reviews as theorem records carry them: beside `status`, never part of it (ADR 0001).
-pub fn model_reviews_json(reviews: &[read::trust::ModelReview]) -> Value {
-    json!({
-        "note": "Opinions of language models on whether the Lean statement matches its authors' description. They are not checks: the status does not depend on them, and QED does not vouch for them.",
-        "agree": read::trust::agree(reviews),
-        "items": reviews.iter().map(|r| json!({
-            "provider": r.provider, "model": r.model, "model_version": r.model_version,
-            "prompt_version": r.prompt_version, "date": util::rfc3339(&r.completed_at),
-            "faithful": r.faithful, "says": r.says(), "summary": r.summary(),
-            "issues": r.output.get("issues").cloned().unwrap_or(Value::Array(vec![])),
-        })).collect::<Vec<_>>(),
-    })
+pub fn model_reviews_json(reviews: &[read::trust::ModelReview]) -> r::ModelReviews {
+    r::ModelReviews {
+        note: "Opinions of language models on whether the Lean statement matches its authors' description. They are not checks: the status does not depend on them, and QED does not vouch for them.",
+        agree: read::trust::agree(reviews),
+        items: reviews
+            .iter()
+            .map(|x| r::ModelReview {
+                provider: x.provider.clone(),
+                model: x.model.clone(),
+                model_version: x.model_version.clone(),
+                prompt_version: x.prompt_version.clone(),
+                date: util::rfc3339(&x.completed_at),
+                faithful: x.faithful.clone(),
+                says: x.says(),
+                summary: x.summary(),
+                issues: x
+                    .output
+                    .get("issues")
+                    .cloned()
+                    .unwrap_or(Value::Array(vec![])),
+            })
+            .collect(),
+    }
 }
 
 /// Up to three listed theorems whose names are close to `name`, as references.
@@ -860,21 +943,8 @@ pub async fn get_theorem(
 }
 
 /// The full JSON of a verification, shared with MCP.
-pub async fn verification_json(st: &AppState, id: &str) -> Result<Value, ApiError> {
-    let uuid = Uuid::parse_str(id).map_err(|_| {
-        ApiError::bad_request(
-            format!("{id} is not a verification id."),
-            "Verification ids are UUIDs. A theorem's record names its verification.",
-        )
-        .mcp("Pass the verification.id that get_theorem or search_theorems returned.")
-    })?;
-    let Some(v) = verifications::get(&st.db, uuid).await? else {
-        return Err(ApiError::not_found(
-            format!("QED has no verification {id}."),
-            "GET /api/v1/log/entries lists every sealed verification.",
-        )
-        .mcp("Call get_theorem; its verification.id names the run behind the theorem."));
-    };
+pub async fn verification_json(st: &AppState, id: &str) -> Result<r::VerificationRecord, ApiError> {
+    let v = sealed_verification(st, id).await?;
     let steps = runs::steps(&st.db, v.id, &v.attestation).await?;
     let head = match v.log_seq {
         Some(s) => qlog::head_covering(&st.db, s).await?,
@@ -882,43 +952,189 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<Value, ApiErro
     };
     let witnesses = runs::witnesses(&st.db, v.id).await?;
     let ks = kernels::from_json(&v.kernels);
-    Ok(json!({
-        "id": v.id,
-        "url": st.cfg.url(&format!("/v/{}", v.id)),
-        "result": v.result,
-        "reason": v.reason,
-        "fixture": v.fixture,
-        "started_at": util::rfc3339(&v.started_at),
-        "finished_at": util::rfc3339(&v.finished_at),
-        "verifier": v.verifier_version,
-        "subject": {"project": v.project_slug, "commit": v.commit, "candidate": v.candidate_external_id, "kind": v.candidate_kind.clone().unwrap_or_else(|| if v.build_id.is_some() {"build".into()} else {"pair".into()})},
-        "environment": {"id": v.environment_id, "toolchain": v.toolchain, "packages": v.packages, "image_digest": v.image_digest},
-        "kernels": ks.iter().map(|k| json!({"name": k.name, "verdict": k.verdict, "recorded": k.recorded, "version": k.version, "seconds": k.seconds, "reason": k.reason})).collect::<Vec<_>>(),
-        "steps": steps.iter().map(|s| json!({
-            "index": s.index, "key": s.key, "name": s.name, "status": s.status, "exit_code": s.exit_code,
-            "seconds": s.seconds, "started_at": s.started_at, "finished_at": s.finished_at, "image_digest": s.image_digest,
-            "command": s.command, "outputs": s.outputs.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
-            "log_truncated": s.log_truncated, "log_sha256": s.log_sha256,
-            "log_url": st.cfg.url(&format!("/api/v1/verifications/{}/steps/{}/log", v.id, s.index))
-        })).collect::<Vec<_>>(),
-        "declarations": v.declarations,
-        "attestation_sha256": v.attestation_sha256,
-        "attestation": v.attestation,
-        "log": {"seq": v.log_seq, "entry_sha256": v.entry_sha256, "prev": v.prev},
-        "head": head.as_ref().map(|h| head_json(st, h)),
-        "witnesses": witnesses.iter().map(|w| json!({"name": w.witness_name, "key_fingerprint": w.key_fingerprint, "signature_valid": w.signature_valid, "qed_operated": w.qed_operated, "result": w.result})).collect::<Vec<_>>(),
-    }))
+    Ok(r::VerificationRecord {
+        id: v.id,
+        url: st.cfg.url(&format!("/v/{}", v.id)),
+        result: v.result.clone(),
+        reason: v.reason.clone(),
+        fixture: v.fixture,
+        started_at: util::rfc3339(&v.started_at),
+        finished_at: util::rfc3339(&v.finished_at),
+        verifier: v.verifier_version.clone(),
+        subject: r::Subject {
+            project: v.project_slug.clone(),
+            commit: v.commit.clone(),
+            candidate: v.candidate_external_id.clone(),
+            kind: v.candidate_kind.clone().unwrap_or_else(|| {
+                if v.build_id.is_some() {
+                    "build".into()
+                } else {
+                    "pair".into()
+                }
+            }),
+        },
+        environment: r::Environment {
+            id: v.environment_id.clone(),
+            toolchain: v.toolchain.clone(),
+            packages: v.packages.clone(),
+            image_digest: v.image_digest.clone(),
+            verifier: None,
+        },
+        kernels: ks.iter().map(r::KernelVerdict::of).collect(),
+        steps: steps
+            .iter()
+            .map(|s| r::Step {
+                index: s.index,
+                key: s.key.clone(),
+                name: s.name.clone(),
+                status: s.status,
+                exit_code: s.exit_code,
+                seconds: s.seconds,
+                started_at: s.started_at.clone(),
+                finished_at: s.finished_at.clone(),
+                image_digest: s.image_digest.clone(),
+                command: s.command.clone(),
+                outputs: s.outputs.iter().cloned().collect(),
+                log_truncated: s.log_truncated,
+                log_sha256: s.log_sha256.clone(),
+                log_url: st.cfg.url(&format!(
+                    "/api/v1/verifications/{}/steps/{}/log",
+                    v.id, s.index
+                )),
+            })
+            .collect(),
+        declarations: v.declarations,
+        attestation_sha256: v.attestation_sha256.clone(),
+        attestation: v.attestation.clone(),
+        log: r::LogPosition {
+            seq: v.log_seq,
+            entry_sha256: v.entry_sha256.clone(),
+            prev: v.prev.clone(),
+        },
+        head: head.as_ref().map(|h| head_json(st, h)),
+        witnesses: witnesses
+            .iter()
+            .map(|w| r::WitnessSummary {
+                name: w.witness_name.clone(),
+                key_fingerprint: w.key_fingerprint.clone(),
+                signature_valid: w.signature_valid,
+                qed_operated: w.qed_operated,
+                result: w.result.clone(),
+                agreement: w.agreement.clone(),
+            })
+            .collect(),
+        files: run_files(st, &v),
+    })
 }
 
-pub fn head_json(st: &AppState, h: &qlog::Head) -> Value {
-    json!({
-        "seq": h.seq, "head": h.head, "key_id": h.key_id, "signature": h.signature,
-        "signature_base64": hex::decode(&h.signature).map(|b| base64::engine::general_purpose::STANDARD.encode(b)).unwrap_or_default(),
-        "signed_message": h.message(), "signature_valid": head_valid(st, h), "created_at": h.created_at,
-        "rekor": h.rekor.as_ref().map(|r| json!({"log_index": r.log_index, "uuid": r.uuid, "integrated_time": r.integrated_time,
-            "url": r.url.clone().unwrap_or_else(|| format!("https://search.sigstore.dev/?logIndex={}", r.log_index))})),
-        "public_key_url": st.cfg.url("/log/key.pem"),
+/// A public, sealed verification by id, with errors for people and agents.
+async fn sealed_verification(
+    st: &AppState,
+    id: &str,
+) -> Result<verifications::Verification, ApiError> {
+    let uuid = Uuid::parse_str(id).map_err(|_| {
+        ApiError::bad_request(
+            format!("{id} is not a verification id."),
+            "Verification ids are UUIDs. A theorem's record names its verification.",
+        )
+        .mcp("Pass the verification.id that get_theorem or search_theorems returned.")
+    })?;
+    verifications::get(&st.db, uuid).await?.ok_or_else(|| {
+        ApiError::not_found(
+            format!("QED has no verification {id}."),
+            "GET /api/v1/log/entries lists every sealed verification.",
+        )
+        .mcp("Call get_theorem; its verification.id names the run behind the theorem.")
     })
+}
+
+/// The files QED serves for a run: what a witness needs to repeat it, and a submitted pair's
+/// sources.
+pub fn run_files(st: &AppState, v: &verifications::Verification) -> Vec<r::RunFile> {
+    let url = |name: &str| {
+        st.cfg
+            .url(&format!("/api/v1/verifications/{}/files/{name}", v.id))
+    };
+    let mut out = Vec::new();
+    if spec_of(v).is_some() {
+        out.push(r::RunFile {
+            name: "spec.json".into(),
+            url: url("spec.json"),
+            about: "What the run checked, exactly as QED's worker read it: qed-verify witness run --spec spec.json.",
+        });
+    }
+    if environment_of(v).is_some() {
+        out.push(r::RunFile {
+            name: "environment.json".into(),
+            url: url("environment.json"),
+            about: "The environment the run used: toolchain, packages, images, tools and kernels with their versions. Your env.json names where these are on your machine.",
+        });
+    }
+    if let Some(files) = v
+        .candidate_payload
+        .as_ref()
+        .and_then(|p| p.get("files"))
+        .and_then(|f| f.as_object())
+    {
+        for name in files.keys() {
+            out.push(r::RunFile {
+                name: name.clone(),
+                url: url(name),
+                about: "A file of the submitted pair.",
+            });
+        }
+    }
+    out
+}
+
+/// The spec a run checked, as the worker read it from the candidate.
+fn spec_of(v: &verifications::Verification) -> Option<Value> {
+    v.candidate_payload
+        .as_ref()
+        .and_then(|p| p.get("spec"))
+        .filter(|s| s.is_object())
+        .cloned()
+}
+
+/// The environment a run used: what its attestation records, with the kernels QED configured.
+fn environment_of(v: &verifications::Verification) -> Option<Value> {
+    let env = v.attestation.get("environment").filter(|e| e.is_object())?;
+    let mut env = env.clone();
+    if let Some(o) = env.as_object_mut() {
+        o.insert(
+            "kernels".into(),
+            v.env_kernels.clone().unwrap_or(Value::Array(vec![])),
+        );
+        o.insert(
+            "note".into(),
+            json!("The environment of a QED run, for a witness. qed-verify reads an env.json that names where the toolchain, packages, exporter and kernels are on the machine that runs it. Use the same versions as these, or run inside the verify image in images."),
+        );
+    }
+    Some(env)
+}
+
+pub fn head_json(st: &AppState, h: &qlog::Head) -> r::LogHead {
+    r::LogHead {
+        seq: h.seq,
+        head: h.head.clone(),
+        key_id: h.key_id.clone(),
+        signature: h.signature.clone(),
+        signature_base64: hex::decode(&h.signature)
+            .map(|b| base64::engine::general_purpose::STANDARD.encode(b))
+            .unwrap_or_default(),
+        signed_message: h.message(),
+        signature_valid: head_valid(st, h),
+        created_at: h.created_at.clone(),
+        rekor: h.rekor.as_ref().map(|x| r::Rekor {
+            log_index: x.log_index,
+            uuid: x.uuid.clone(),
+            integrated_time: x.integrated_time,
+            url: x.url.clone().unwrap_or_else(|| {
+                format!("https://search.sigstore.dev/?logIndex={}", x.log_index)
+            }),
+        }),
+        public_key_url: st.cfg.url("/log/key.pem"),
+    }
 }
 
 /// `GET /api/v1/verifications/{id}`
@@ -973,38 +1189,63 @@ pub async fn get_step_log(
     Ok(r)
 }
 
-/// `GET /api/v1/verifications/{id}/files/{name}`: a pair's challenge or solution.
+/// `GET /api/v1/verifications/{id}/files/{name}`: what a witness needs to repeat a run
+/// (`spec.json`, `environment.json`), or a submitted pair's challenge or solution.
 pub async fn get_file(
     State(st): State<Shared>,
     Path((id, name)): Path<(String, String)>,
 ) -> ApiResult {
-    let uuid = Uuid::parse_str(&id).map_err(|_| {
-        ApiError::bad_request(
-            format!("{id} is not a verification id."),
-            "Verification ids are UUIDs.",
-        )
-    })?;
-    let Some(v) = verifications::get(&st.db, uuid).await? else {
-        return Err(ApiError::not_found(
-            format!("QED has no verification {id}."),
-            "GET /api/v1/log/entries lists every sealed verification.",
-        ));
+    let (text, json) = run_file(&st, &id, &name).await?;
+    let kind = if json {
+        "application/json"
+    } else {
+        "text/plain; charset=utf-8"
     };
-    let files = v
-        .candidate_payload
-        .as_ref()
-        .and_then(|p| p.get("files"))
-        .and_then(|f| f.as_object());
-    match files.and_then(|f| f.get(&name)).and_then(|x| x.as_str()) {
-        Some(text) => Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text.to_string()).into_response()),
-        None => Err(ApiError::not_found(
-            format!("Verification {id} has no file {name}."),
-            match files {
-                Some(f) => format!("Its files are: {}.", f.keys().cloned().collect::<Vec<_>>().join(", ")),
-                None => "Only pairs submitted to QED keep their files here. A build's files are in its repository at the verified commit.".into(),
-            },
-        )),
+    let mut r = ([(header::CONTENT_TYPE, kind)], text).into_response();
+    if let Ok(v) = HeaderValue::from_str(&format!("inline; filename=\"{name}\"")) {
+        r.headers_mut().insert(header::CONTENT_DISPOSITION, v);
     }
+    Ok(r)
+}
+
+/// A file of a run as text, and whether it is JSON. Shared with MCP.
+pub async fn run_file(st: &AppState, id: &str, name: &str) -> Result<(String, bool), ApiError> {
+    let v = sealed_verification(st, id).await?;
+    let json_file = |value: Option<Value>| {
+        value.map(|x| {
+            (
+                serde_json::to_string_pretty(&x).unwrap_or_default() + "\n",
+                true,
+            )
+        })
+    };
+    let found = match name {
+        "spec.json" => json_file(spec_of(&v)),
+        "environment.json" => json_file(environment_of(&v)),
+        _ => v
+            .candidate_payload
+            .as_ref()
+            .and_then(|p| p.get("files"))
+            .and_then(|f| f.get(name))
+            .and_then(|x| x.as_str())
+            .map(|t| (t.to_string(), false)),
+    };
+    found.ok_or_else(|| {
+        let names: Vec<String> = run_files(st, &v).into_iter().map(|f| f.name).collect();
+        ApiError::not_found(
+            format!("Verification {id} has no file {name}."),
+            if names.is_empty() {
+                "This run keeps no files. A build's sources are in its repository at the verified commit.".to_string()
+            } else {
+                format!("Its files are: {}.", names.join(", "))
+            },
+        )
+        .mcp(if names.is_empty() {
+            "get_verification lists a run's files in files.".to_string()
+        } else {
+            format!("Call get_run_file with one of: {}.", names.join(", "))
+        })
+    })
 }
 
 /// `GET /api/v1/log/head`
@@ -1039,21 +1280,37 @@ pub async fn log_entries(
             ));
         }
     };
-    let after = q.after.unwrap_or(0);
+    ok(entries_json(&st, q.after.unwrap_or(0), limit).await?)
+}
+
+/// Log entries after a position, oldest first. Shared with MCP.
+pub async fn entries_json(
+    st: &AppState,
+    after: i64,
+    limit: i64,
+) -> Result<r::LogEntryPage, ApiError> {
     let es = qlog::entries_after(&st.db, after, limit).await?;
     let next = (es.len() as i64 == limit)
         .then(|| es.last().map(|e| e.seq))
         .flatten();
-    ok(json!({
-        "entries": es.iter().map(entry_json).collect::<Vec<_>>(),
-        "next_after": next,
-        "hash": "entry_sha256 = SHA-256 of the JSON {\"attestation_sha256\":…,\"prev\":…,\"seq\":…} with sorted keys and no whitespace",
-    }))
+    Ok(r::LogEntryPage {
+        entries: es.iter().map(entry_json).collect(),
+        next_after: next,
+        hash: "entry_sha256 = SHA-256 of the JSON {\"attestation_sha256\":…,\"prev\":…,\"seq\":…} with sorted keys and no whitespace. Each entry's prev is the entry_sha256 of the entry before it.",
+    })
 }
 
-fn entry_json(e: &qlog::Entry) -> Value {
-    json!({"seq": e.seq, "prev": e.prev, "attestation_sha256": e.attestation_sha256, "entry_sha256": e.entry_sha256,
-           "verification_id": e.verification_id, "result": e.result, "logged_at": util::rfc3339(&e.created_at), "fixture": e.fixture})
+pub fn entry_json(e: &qlog::Entry) -> r::LogEntry {
+    r::LogEntry {
+        seq: e.seq,
+        prev: e.prev.clone(),
+        attestation_sha256: e.attestation_sha256.clone(),
+        entry_sha256: e.entry_sha256.clone(),
+        verification_id: e.verification_id,
+        result: e.result.clone(),
+        logged_at: util::rfc3339(&e.created_at),
+        fixture: e.fixture,
+    }
 }
 
 /// `GET /api/v1/log/entries/{seq}`
@@ -1069,22 +1326,38 @@ pub async fn log_entry(State(st): State<Shared>, Path(seq): Path<i64>) -> ApiRes
 
 /// `GET /api/v1/sources`
 pub async fn list_sources(State(st): State<Shared>) -> ApiResult {
-    ok(json!({"items": sources_json(&st).await?}))
+    ok(sources_json(&st).await?)
 }
 
-pub async fn sources_json(st: &AppState) -> Result<Vec<Value>, ApiError> {
-    Ok(registry::sources(&st.db)
-        .await?
-        .iter()
-        .map(|s| source_json(st, s))
-        .collect())
+pub async fn sources_json(st: &AppState) -> Result<r::SourceList, ApiError> {
+    Ok(r::SourceList {
+        items: registry::sources(&st.db)
+            .await?
+            .iter()
+            .map(|s| source_json(st, s))
+            .collect(),
+    })
 }
 
-fn source_json(st: &AppState, s: &registry::Source) -> Value {
-    json!({"id": s.id, "name": s.name, "kind": s.kind, "url": s.url, "licence": s.licence, "description": s.description,
-           "verified_theorems": s.theorems, "projects": s.projects,
-           "candidates": {"total": s.candidates, "waiting": s.candidates_pending, "verified": s.candidates_verified, "not_passed": s.candidates_failed},
-           "last_verified_at": s.last_verified_at.as_ref().map(util::rfc3339), "page": st.cfg.url(&format!("/s/{}", util::seg(&s.id)))})
+fn source_json(st: &AppState, s: &registry::Source) -> r::Source {
+    r::Source {
+        id: s.id.clone(),
+        name: s.name.clone(),
+        kind: s.kind.clone(),
+        url: s.url.clone(),
+        licence: s.licence.clone(),
+        description: s.description.clone(),
+        verified_theorems: s.theorems,
+        projects: s.projects,
+        candidates: r::CandidateCounts {
+            total: s.candidates,
+            waiting: s.candidates_pending,
+            verified: s.candidates_verified,
+            not_passed: s.candidates_failed,
+        },
+        last_verified_at: s.last_verified_at.as_ref().map(util::rfc3339),
+        page: st.cfg.url(&format!("/s/{}", util::seg(&s.id))),
+    }
 }
 
 /// `GET /api/v1/sources/{id}`
@@ -1098,17 +1371,38 @@ pub async fn get_source(State(st): State<Shared>, Path(id): Path<String>) -> Api
     }
 }
 
-fn project_json(st: &AppState, p: &registry::Project) -> Value {
-    json!({"slug": p.slug, "name": p.name, "source": p.source_id, "repository": p.repo_url, "homepage": p.homepage, "licence": p.licence,
-           "description": p.description, "verified_theorems": p.theorems, "conditional": p.conditional,
-           "latest_commit": p.latest_commit, "latest_toolchain": p.latest_toolchain,
-           "last_verified_at": p.last_verified_at.as_ref().map(util::rfc3339), "page": st.cfg.url(&format!("/p/{}", util::seg(&p.slug)))})
+pub fn project_json(st: &AppState, p: &registry::Project) -> r::Project {
+    r::Project {
+        slug: p.slug.clone(),
+        name: p.name.clone(),
+        source: p.source_id.clone(),
+        repository: p.repo_url.clone(),
+        homepage: p.homepage.clone(),
+        licence: p.licence.clone(),
+        description: p.description.clone(),
+        verified_theorems: p.theorems,
+        conditional: p.conditional,
+        latest_commit: p.latest_commit.clone(),
+        latest_toolchain: p.latest_toolchain.clone(),
+        last_verified_at: p.last_verified_at.as_ref().map(util::rfc3339),
+        page: st.cfg.url(&format!("/p/{}", util::seg(&p.slug))),
+        theorems_url: st
+            .cfg
+            .url(&format!("/api/v1/theorems?project={}", util::q(&p.slug))),
+    }
+}
+
+/// Every project with verified theorems. Shared with MCP.
+pub async fn projects_json(st: &AppState) -> Result<r::ProjectList, ApiError> {
+    let ps = registry::projects(&st.db, None).await?;
+    Ok(r::ProjectList {
+        items: ps.iter().map(|p| project_json(st, p)).collect(),
+    })
 }
 
 /// `GET /api/v1/projects`
 pub async fn list_projects(State(st): State<Shared>) -> ApiResult {
-    let ps = registry::projects(&st.db, None).await?;
-    ok(json!({"items": ps.iter().map(|p| project_json(&st, p)).collect::<Vec<_>>()}))
+    ok(projects_json(&st).await?)
 }
 
 /// `GET /api/v1/projects/{slug}`
@@ -1122,22 +1416,44 @@ pub async fn get_project(State(st): State<Shared>, Path(slug): Path<String>) -> 
     }
 }
 
-/// `GET /api/v1/fields`
-pub async fn list_fields(State(st): State<Shared>) -> ApiResult {
+/// Every field and area with its count. Shared with MCP.
+pub async fn fields_json(st: &AppState) -> Result<r::FieldList, ApiError> {
     let fc = registry::field_counts(&st.db).await?;
     let count = |id: &str| -> i64 { qed_core::read::stats::count_in(&fc, id) };
-    ok(
-        json!({"items": fields::FIELDS.iter().map(|f| json!({"id": f.id, "name": f.name, "parent": if f.is_top() { None } else { Some(f.top()) }, "verified_theorems": count(f.id), "page": st.cfg.url(&format!("/f/{}", f.id))})).collect::<Vec<_>>()}),
-    )
+    Ok(r::FieldList {
+        items: fields::FIELDS
+            .iter()
+            .map(|f| r::Field {
+                id: f.id,
+                name: f.name,
+                parent: if f.is_top() { None } else { Some(f.top()) },
+                verified_theorems: count(f.id),
+                page: st.cfg.url(&format!("/f/{}", f.id)),
+            })
+            .collect(),
+    })
 }
 
-/// The body of `POST /api/v1/submissions`.
-#[derive(Deserialize)]
+/// `GET /api/v1/fields`
+pub async fn list_fields(State(st): State<Shared>) -> ApiResult {
+    ok(fields_json(&st).await?)
+}
+
+/// The body of `POST /api/v1/submissions`: a public repository at a full commit hash.
+#[derive(Deserialize, JsonSchema)]
 pub struct SubmissionBody {
+    #[schemars(required, extend("enum" = ["repository"]))]
     pub kind: Option<String>,
+    /// An https URL on github.com, gitlab.com, codeberg.org, git.sr.ht or bitbucket.org.
+    #[schemars(required, extend("format" = "uri"))]
     pub repository: Option<String>,
+    /// The full commit hash: 40 hexadecimal digits.
+    #[schemars(required)]
     pub commit: Option<String>,
+    /// Pasted pairs are refused with code `not_supported`; these fields are read only to say so.
+    #[schemars(skip)]
     pub challenge: Option<String>,
+    #[schemars(skip)]
     pub solution: Option<String>,
 }
 
@@ -1147,7 +1463,19 @@ pub async fn create_submission(
     ip: &str,
     b: SubmissionBody,
     via: Via,
-) -> Result<(Value, Decision), ApiError> {
+) -> Result<(r::SubmissionCreated, Decision), ApiError> {
+    // The worker checks a pair from a spec that names the target theorem and its modules; two
+    // pasted files do not say which theorem is the target. Refused before it counts as a
+    // submission.
+    if b.kind.as_deref() == Some("pair") {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "not_supported",
+            "QED does not run a challenge and a solution sent as text.",
+            "Push both files to a public repository and submit the repository with its commit.",
+        )
+        .mcp("Push both files to a public repository, then call submit_repository with its URL and commit."));
+    }
     let d = st.limiter.hit(ratelimit::SUBMIT, ip);
     if !d.allowed {
         return Err(ApiError::limited(&d, "submissions an hour"));
@@ -1164,31 +1492,29 @@ pub async fn create_submission(
             )
             .await?
         }
-        Some("pair") => submit::pair(
-            b.challenge.as_deref().unwrap_or(""),
-            b.solution.as_deref().unwrap_or(""),
-        ),
         other => {
             return Err(ApiError::bad_request(
                 format!(
-                    "kind must be repository or pair, not {}.",
+                    "kind must be repository, not {}.",
                     other.unwrap_or("missing")
                 ),
-                "Send {\"kind\": \"repository\", \"repository\": URL, \"commit\": HASH} or {\"kind\": \"pair\", \"challenge\": TEXT, \"solution\": TEXT}.",
+                "Send {\"kind\": \"repository\", \"repository\": URL, \"commit\": HASH}.",
             ));
         }
     };
     let c = r.map_err(ApiError::invalid)?;
     Ok((
-        json!({
-            "submission_id": c.submission_id,
-            "candidate_id": c.candidate_id,
-            "state": c.state,
-            "already_submitted": c.existing,
-            "status_url": st.cfg.url(&format!("/submit/{}", c.submission_id)),
-            "api_url": st.cfg.url(&format!("/api/v1/submissions/{}", c.submission_id)),
-            "next": "QED verifies submissions in queue order. Follow this one with GET api_url or the MCP tool get_submission, or open status_url.",
-        }),
+        r::SubmissionCreated {
+            submission_id: c.submission_id,
+            candidate_id: c.candidate_id,
+            state: c.state,
+            already_submitted: c.existing,
+            status_url: st.cfg.url(&format!("/submit/{}", c.submission_id)),
+            api_url: st
+                .cfg
+                .url(&format!("/api/v1/submissions/{}", c.submission_id)),
+            next: "QED verifies submissions in queue order. Follow this one with GET api_url or the MCP tool get_submission, or open status_url.",
+        },
         d,
     ))
 }
@@ -1208,31 +1534,43 @@ pub async fn post_submission(
     })?;
     let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
     let (v, d) = create_submission(&st, &ip, b, Via::Api).await?;
-    let mut r = (StatusCode::ACCEPTED, Json(v)).into_response();
+    let mut resp = (StatusCode::ACCEPTED, Json(v)).into_response();
     for (k, val) in d.headers() {
         if let Ok(val) = HeaderValue::from_str(&val) {
-            r.headers_mut().insert(k, val);
+            resp.headers_mut().insert(k, val);
         }
     }
-    Ok(r)
+    Ok(resp)
 }
 
-/// `GET /api/v1/submissions/{id}`
-/// Where a submission stands. Shared with MCP.
-pub async fn submission_json(st: &AppState, id: &str) -> Result<Value, ApiError> {
+/// Why a theorem a run checked is not listed, in one sentence; `None` when it is listed.
+pub fn not_listed_reason(status: &str) -> Option<&'static str> {
+    match status {
+        "verified" | "conditional" => None,
+        "failed" => Some("A kernel rejected it, or a step of the run failed. The run says which."),
+        "incomplete" => Some("The proof uses sorry."),
+        "unchecked" => Some(
+            "Fewer kernels accepted it than QED's listing rule needs. The run shows each kernel's verdict.",
+        ),
+        _ => Some("QED has not finished a run that judges it."),
+    }
+}
+
+/// Where a submission stands. Shared with MCP and the submission page.
+pub async fn submission_json(st: &AppState, id: &str) -> Result<r::Submission, ApiError> {
     let uuid = Uuid::parse_str(id).map_err(|_| {
         ApiError::bad_request(
             format!("{id} is not a submission id."),
             "Use the submission_id QED returned.",
         )
-        .mcp("Pass the submission_id that submit_repository or submit_pair returned.")
+        .mcp("Pass the submission_id that submit_repository returned.")
     })?;
     let Some(s) = submissions::get(&st.db, uuid).await? else {
         return Err(ApiError::not_found(
             format!("QED has no submission {id}."),
             "Use the submission_id QED returned when you submitted.",
         )
-        .mcp("Pass the submission_id that submit_repository or submit_pair returned."));
+        .mcp("Pass the submission_id that submit_repository returned."));
     };
     let runs = match s.candidate_id {
         Some(c) => submissions::runs(&st.db, c).await?,
@@ -1247,29 +1585,41 @@ pub async fn submission_json(st: &AppState, id: &str) -> Result<Value, ApiError>
         s.state.as_deref(),
         Some("verified" | "failed" | "fault" | "skipped")
     );
+    let checked = |(slug, name, status): &(String, String, String)| {
+        let project = slug.split_once('/').map(|(p, _)| p).unwrap_or("");
+        r::CheckedTheorem {
+            theorem: theorem_ref(st, project, name),
+            status: status.clone(),
+            reason: not_listed_reason(status),
+        }
+    };
     let (listed, not_listed): (Vec<_>, Vec<_>) = theorems
         .iter()
-        .partition(|(_, _, status)| read::LISTED.contains(&status.as_str()));
-    let refs = |v: &[&(String, String, String)]| -> Vec<Value> {
-        v.iter()
-            .map(|(slug, name, status)| {
-                let project = slug.split_once('/').map(|(p, _)| p).unwrap_or("");
-                let mut r = json!(theorem_ref(st, project, name));
-                r["status"] = json!(status);
-                r
+        .map(checked)
+        .partition(|t| t.reason.is_none());
+    Ok(r::Submission {
+        id: s.id,
+        via: s.via.clone(),
+        created_at: util::rfc3339(&s.created_at),
+        kind: s.kind.clone(),
+        state: s.state.clone(),
+        reason: s.reason.clone(),
+        finished,
+        queue_position: position,
+        poll_after_seconds: (!finished).then_some(30),
+        runs: runs
+            .iter()
+            .map(|x| r::SubmissionRun {
+                verification: verification_ref(st, x.id),
+                result: x.result.clone(),
+                reason: x.reason.clone(),
+                finished_at: util::rfc3339(&x.finished_at),
             })
-            .collect()
-    };
-    Ok(json!({
-        "id": s.id, "via": s.via, "created_at": util::rfc3339(&s.created_at), "kind": s.kind, "state": s.state, "reason": s.reason,
-        "finished": finished,
-        "queue_position": position,
-        "poll_after_seconds": (!finished).then_some(30),
-        "runs": runs.iter().map(|r| json!({"verification": verification_ref(st, r.id), "result": r.result, "reason": r.reason, "finished_at": util::rfc3339(&r.finished_at)})).collect::<Vec<_>>(),
-        "listed": refs(&listed),
-        "not_listed": refs(&not_listed),
-        "status_url": st.cfg.url(&format!("/submit/{}", s.id)),
-    }))
+            .collect(),
+        listed,
+        not_listed,
+        status_url: st.cfg.url(&format!("/submit/{}", s.id)),
+    })
 }
 
 /// `GET /api/v1/submissions/{id}`
@@ -1285,7 +1635,7 @@ pub async fn check(
     st: &AppState,
     ip: &str,
     req: CheckRequest,
-) -> Result<(Value, Decision), ApiError> {
+) -> Result<(r::CheckAnswer, Decision), ApiError> {
     let d = st.limiter.hit(ratelimit::CHECK, ip);
     if !d.allowed {
         return Err(ApiError::limited(&d, "Lean checks a minute"));
@@ -1313,9 +1663,19 @@ pub async fn check(
         ));
     }
     match st.pisa.check(req).await {
-        Ok(mut v) => {
-            v["note"] = json!("PISA checked this file. QED does not list or log the result.");
-            Ok((v, d))
+        Ok(v) => {
+            let mut result = match v {
+                Value::Object(o) => o,
+                other => serde_json::Map::from_iter([("result".to_string(), other)]),
+            };
+            result.remove("note");
+            Ok((
+                r::CheckAnswer {
+                    result,
+                    note: "PISA checked this file. QED does not list or log the result.",
+                },
+                d,
+            ))
         }
         Err(e) => {
             let mut a = match e.kind.as_str() {
@@ -1357,15 +1717,15 @@ pub async fn post_check(
     })?;
     let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
     let (v, d) = check(&st, &ip, req).await?;
-    let mut r = Json(v).into_response();
+    let mut resp = Json(v).into_response();
     for (k, val) in d.headers() {
         if let Ok(val) = HeaderValue::from_str(&val) {
-            r.headers_mut().insert(k, val);
+            resp.headers_mut().insert(k, val);
         }
     }
-    r.headers_mut()
+    resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(r)
+    Ok(resp)
 }
 
 /// `POST /api/v1/witness-runs`: accepted only once the engine's table exists.
@@ -1394,21 +1754,27 @@ pub async fn post_witness(
                     .bind(id)
                     .fetch_one(&st.db)
                     .await?;
-            let mut r = Json(json!({
-                "id": id,
-                "agreement": agreement.as_ref().map(|a| a.verdict).map(|v| serde_json::to_value(v).unwrap_or_default()),
-                "compared_with": verification.map(|v| verification_ref(&st, v)),
-                "detail": agreement,
-            }))
+            let mut resp = Json(r::WitnessPosted {
+                id,
+                agreement: agreement
+                    .as_ref()
+                    .and_then(|a| serde_json::to_value(a.verdict).ok())
+                    .and_then(|v| v.as_str().map(String::from)),
+                compared_with: verification.map(|v| verification_ref(&st, v)),
+                detail: serde_json::to_value(&agreement).unwrap_or_default(),
+            })
             .into_response();
-            *r.status_mut() = StatusCode::CREATED;
-            Ok(r)
+            *resp.status_mut() = StatusCode::CREATED;
+            Ok(resp)
         }
         Err(e @ SubmitError::UnknownWitness(_)) => Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             e.code(),
             e.to_string(),
-            "Register the witness's public key first; /witness says how.",
+            format!(
+                "Ask QED's operators to register the key: {}. Send the key_id and public_key that `qed-verify witness keygen` printed, a name and an optional URL. Then send this file again.",
+                crate::pages::docs::witness_registration(&st.cfg)
+            ),
         )),
         Err(e @ SubmitError::Refused(_)) => Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1438,26 +1804,48 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
     let c = st.counts().await?;
     let pisa = st.pisa.health().await;
     let head = qlog::latest_head(&st.db).await?;
-    let mut r = Json(json!({
-        "database": "ok",
-        "pisa": pisa,
-        "counts": c,
-        "queue": {
-            "jobs": q.jobs.iter().map(|(k, s, n)| json!({"kind": k, "state": s, "count": n})).collect::<Vec<_>>(),
-            "oldest_queued": q.oldest_queued.as_ref().map(util::rfc3339),
-            "failed_last_day": q.failed_last_day,
+    let mut resp = Json(r::Status {
+        database: "ok",
+        pisa,
+        counts: c,
+        queue: r::Queue {
+            jobs: q
+                .jobs
+                .iter()
+                .map(|(k, s, n)| r::JobCount {
+                    kind: k.clone(),
+                    state: s.clone(),
+                    count: *n,
+                })
+                .collect(),
+            oldest_queued: q.oldest_queued.as_ref().map(util::rfc3339),
+            failed_last_day: q.failed_last_day,
         },
-        "workers": q.workers.iter().map(|(w, t)| json!({"name": w, "last_locked_at": util::rfc3339(t)})).collect::<Vec<_>>(),
-        "candidates": q.candidates.iter().map(|(s, n)| json!({"state": s, "count": n})).collect::<Vec<_>>(),
-        "last_verification_at": q.last_verification.as_ref().map(util::rfc3339),
-        "verifications_last_day": q.verifications_last_day,
-        "log_head": head.as_ref().map(|h| head_json(&st, h)),
-        "fixtures": st.has_fixtures(),
-    }))
+        workers: q
+            .workers
+            .iter()
+            .map(|(w, t)| r::Worker {
+                name: w.clone(),
+                last_locked_at: util::rfc3339(t),
+            })
+            .collect(),
+        candidates: q
+            .candidates
+            .iter()
+            .map(|(s, n)| r::StateCount {
+                state: s.clone(),
+                count: *n,
+            })
+            .collect(),
+        last_verification_at: q.last_verification.as_ref().map(util::rfc3339),
+        verifications_last_day: q.verifications_last_day,
+        log_head: head.as_ref().map(|h| head_json(&st, h)),
+        fixtures: st.has_fixtures(),
+    })
     .into_response();
-    r.headers_mut()
+    resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    Ok(r)
+    Ok(resp)
 }
 
 /// `GET /api/openapi.json`
@@ -1471,17 +1859,28 @@ pub async fn openapi(State(st): State<Shared>) -> Response {
     r
 }
 
-/// The body of `POST /api/v1/statements/find`.
-#[derive(Deserialize, Default)]
+/// The body of `POST /api/v1/statements/find`: a statement, or one of its hashes.
+#[derive(Deserialize, Default, JsonSchema)]
 pub struct FindBody {
+    /// A Lean statement, with or without `theorem name`, such as `theorem t (n : ℕ) : n + 0 = n`.
+    #[schemars(length(max = 20000))]
     pub statement: Option<String>,
+    /// SHA-256 of the exported type, 64 hexadecimal digits, as theorem records give it.
+    #[schemars(regex(pattern = r"^[0-9a-fA-F]{64}$"))]
     pub type_sha256: Option<String>,
+    /// SHA-256 of the statement: its type and every definition it uses, as theorem records give it.
+    #[schemars(regex(pattern = r"^[0-9a-fA-F]{64}$"))]
     pub statement_sha256: Option<String>,
+    /// Similar statements to return: 1 to 50, 10 by default.
+    #[schemars(range(min = 1, max = 50))]
     pub limit: Option<i64>,
 }
 
 /// "Has this been proved already?" Shared with MCP and the search page.
-pub async fn find_statement_json(st: &AppState, b: &FindBody) -> Result<Value, ApiError> {
+pub async fn find_statement_json(
+    st: &AppState,
+    b: &FindBody,
+) -> Result<r::StatementMatches, ApiError> {
     let statement = b
         .statement
         .as_deref()
@@ -1525,7 +1924,16 @@ pub async fn find_statement_json(st: &AppState, b: &FindBody) -> Result<Value, A
             "Send only the statement, without its proof.",
         ));
     }
-    let limit = b.limit.unwrap_or(10).clamp(1, 50);
+    let limit = match b.limit {
+        None => 10,
+        Some(n) if (1..=50).contains(&n) => n,
+        Some(n) => {
+            return Err(ApiError::bad_request(
+                format!("limit {n} is out of range."),
+                "Use a limit from 1 to 50, or leave it out for 10.",
+            ));
+        }
+    };
     let m = search::find_statement(&st.db, statement, hash, statement_hash, limit).await?;
     Ok(statement_answer(st, &m))
 }
@@ -1546,36 +1954,35 @@ pub fn answer_text(m: &search::StatementMatches) -> String {
     }
 }
 
-fn statement_answer(st: &AppState, m: &search::StatementMatches) -> Value {
-    let exact: Vec<Value> = m
+fn statement_answer(st: &AppState, m: &search::StatementMatches) -> r::StatementMatches {
+    let exact = m
         .by_statement
         .iter()
-        .map(|r| (r, "statement_sha256"))
-        .chain(m.by_hash.iter().map(|r| (r, "type_sha256")))
-        .chain(m.by_shape.iter().map(|r| (r, "same_statement")))
-        .map(|(r, how)| {
-            let mut v = json!(item(st, r));
-            v["match"] = json!(how);
-            v
+        .map(|x| (x, "statement_sha256"))
+        .chain(m.by_hash.iter().map(|x| (x, "type_sha256")))
+        .chain(m.by_shape.iter().map(|x| (x, "same_statement")))
+        .map(|(x, how)| r::MatchedItem {
+            item: item(st, x),
+            how,
+            score: None,
         })
         .collect();
-    let similar: Vec<Value> = m
+    let similar = m
         .similar
         .iter()
-        .map(|(r, score)| {
-            let mut v = json!(item(st, r));
-            v["match"] = json!("similar_statement");
-            v["score"] = json!((score * 100.0).round() / 100.0);
-            v
+        .map(|(x, score)| r::MatchedItem {
+            item: item(st, x),
+            how: "similar_statement",
+            score: Some((score * 100.0).round() / 100.0),
         })
         .collect();
-    json!({
-        "answer": answer_text(m),
-        "parsed": m.problem.is_none(),
-        "exact": exact,
-        "similar": similar,
-        "note": "QED matches by the statement's SHA-256 (the type and every definition it uses), then by the exported type's SHA-256, then by the statement's text once the theorem name, the names of bound variables and notation such as Nat for ℕ are set aside, then by text similarity with a score from 0 to 1. QED does not elaborate the statement. Only theorems QED verified are searched.",
-    })
+    r::StatementMatches {
+        answer: answer_text(m),
+        parsed: m.problem.is_none(),
+        exact,
+        similar,
+        note: "QED matches by the statement's SHA-256 (the type and every definition it uses), then by the exported type's SHA-256, then by the statement's text once the theorem name, the names of bound variables and notation such as Nat for ℕ are set aside, then by text similarity with a score from 0 to 1. QED does not elaborate the statement. Only theorems QED verified are searched.",
+    }
 }
 
 /// `POST /api/v1/statements/find`

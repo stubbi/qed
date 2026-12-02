@@ -19,6 +19,8 @@ pub mod pages;
 pub mod pisa;
 pub mod ratelimit;
 pub mod render;
+pub mod responses;
+pub mod schema_check;
 pub mod seed;
 pub mod seo;
 pub mod shell;
