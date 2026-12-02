@@ -71,7 +71,7 @@ async fn inner(st: &Shared, headers: &HeaderMap) -> PageResult {
         .collect();
     let listed = c.verified + c.conditional;
     let description = format!(
-        "QED lists {} Lean theorems that it verified itself, each with its exact statement, six kernel verdicts, \
+        "QED lists {} Lean theorems that it verified itself, each with its exact statement, each kernel's verdict, \
          its axioms and a sealed record in a public, signed log.",
         util::n(listed)
     );
@@ -144,7 +144,7 @@ pub async fn markdown_get(State(st): State<Shared>) -> Response {
 async fn home_markdown(st: &Shared, latest: &[theorems::TheoremRow], listed: i64) -> Response {
     let mut md = format!(
         "# QED\n\nQED lists Lean theorems that QED verified itself: a sandboxed build, an export of the compiled \
-         environment, a replay through six kernels and an axiom check. {} theorems are listed.\n\n\
+         environment, a replay through the kernels that count for its Lean version and an axiom check. {} theorems are listed.\n\n\
          QED checks the Lean statement shown on each page. It does not check whether a statement means what its \
          authors say about it in prose.\n\n\
          - Search: {}/search?q=...\n- REST API: {}/api (OpenAPI at {}/api/openapi.json)\n- MCP server: {}/mcp\n\

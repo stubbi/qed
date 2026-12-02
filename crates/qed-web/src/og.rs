@@ -166,7 +166,7 @@ pub fn site_svg() -> String {
         .map(|(n, _)| (n.to_string(), "acc"))
         .collect();
     frame(&format!(
-        r#"{wm}<text x="80" y="300" font-family="STIX Two Text" font-weight="600" font-size="62" fill="{INK}">Lean decides what is proved.</text><text x="80" y="378" font-family="STIX Two Text" font-weight="600" font-size="62" fill="{INK}">QED keeps the evidence.</text>{st}<text x="80" y="590" font-family="IBM Plex Sans" font-size="24" fill="{GREY}">Lean theorems verified by QED, each replayed through six kernels</text>"#,
+        r#"{wm}<text x="80" y="300" font-family="STIX Two Text" font-weight="600" font-size="62" fill="{INK}">Lean decides what is proved.</text><text x="80" y="378" font-family="STIX Two Text" font-weight="600" font-size="62" fill="{INK}">QED keeps the evidence.</text>{st}<text x="80" y="590" font-family="IBM Plex Sans" font-size="24" fill="{GREY}">Lean theorems verified by QED, each replayed through independent kernels</text>"#,
         wm = wordmark(80.0, 150.0, 76.0),
         st = strip(80.0, 430.0, &all)
     ))
@@ -214,7 +214,7 @@ pub fn theorem_svg(
 /// A project's card.
 pub fn project_svg(name: &str, count: &str, commit: &str) -> String {
     frame(&format!(
-        r#"{wm}<text x="80" y="290" font-family="STIX Two Text" font-weight="600" font-size="80" fill="{INK}">{n}</text><text x="80" y="370" font-family="IBM Plex Sans" font-size="34" fill="{INK}">{c} verified theorems</text><text x="80" y="420" font-family="IBM Plex Sans" font-size="26" fill="{GREY}">{commit}</text><text x="80" y="600" font-family="IBM Plex Sans" font-size="26" fill="{GREY}">Each replayed through six kernels by QED · qed.so</text>"#,
+        r#"{wm}<text x="80" y="290" font-family="STIX Two Text" font-weight="600" font-size="80" fill="{INK}">{n}</text><text x="80" y="370" font-family="IBM Plex Sans" font-size="34" fill="{INK}">{c} verified theorems</text><text x="80" y="420" font-family="IBM Plex Sans" font-size="26" fill="{GREY}">{commit}</text><text x="80" y="600" font-family="IBM Plex Sans" font-size="26" fill="{GREY}">Each replayed through independent kernels by QED · qed.so</text>"#,
         wm = wordmark(80.0, 130.0, 60.0),
         n = esc(name),
         c = esc(count),
