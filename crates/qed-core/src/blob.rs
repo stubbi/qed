@@ -130,6 +130,9 @@ impl S3BlobStore {
     }
 }
 
+// `put`, `get` and `head` live on object_store's extension trait since 0.13.
+use object_store::ObjectStoreExt as _;
+
 #[async_trait]
 impl BlobStore for S3BlobStore {
     async fn put(&self, bytes: Vec<u8>) -> anyhow::Result<String> {
