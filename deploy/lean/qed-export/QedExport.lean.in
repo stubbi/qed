@@ -2,25 +2,29 @@
 qed-export: write the declarations of some modules, and everything they depend on, in the
 Lean 4 NDJSON export format (version 3.1.0), using the exporter library of the same toolchain.
 
-  qed-export [--also NAME]... MODULE...           the export, on standard output
-  qed-export --describe [--also NAME]... MODULE... one JSON line per own declaration, for display
-  qed-export --all MODULE...                       every declaration of the environment (a reference)
+  qed-export [--describe-out FILE] [--also NAME]... MODULE...   the export, on standard output
+  qed-export --all MODULE...                                     every declaration of the environment
 
 A module's own declarations are those the module itself adds to the environment (all of them,
 private and auxiliary ones included), in the order of their names, so that two runs on the same
 compiled modules write the same bytes. `--also` adds a declaration of another module (a challenge's
 target, for one); a name the environment does not have is left out.
 
+`--describe-out FILE` also writes one JSON line per own declaration to FILE: its name's parts, its
+module, its source position, its docstring, and the names and kinds of the binders of its type in
+pre-order. QED lists a run's declarations from these lines and prints their statements itself, from
+the export, with these binder names (the export shares expressions up to alpha-equivalence, so its
+own binder names can be another declaration's).
+
 This program loads compiled modules, which are untrusted. It runs in the sandbox of the export step,
-never in a process that decides anything: QED reads only the export it writes, and checks that with
-its own code and with the kernels. `--describe` runs Lean's pretty printer, which can run code the
-modules registered, so it is a separate invocation whose output is display text only.
+never in a process that decides anything, and it runs no code the modules registered: modules are
+imported without their environment extensions, and nothing is pretty-printed. QED checks the export
+with its own code and with the kernels.
 
 This file is a template: `@IMPORTS@` and `@OPEN@` are filled in per toolchain by deploy/lean/build.sh.
 -/
 @IMPORTS@
 import Lean.DocString
-import Lean.PrettyPrinter
 open Lean @OPEN@
 
 def kindOf : ConstantInfo → String
@@ -36,52 +40,73 @@ def ownConstants (env : Environment) (mods : Array Name) : Array Name := Id.run 
         out := out.push n
   return out.qsort (fun a b => a.toString < b.toString)
 
-def describe (env : Environment) (names : Array Name) : IO Unit := do
-  let opts : Options := ({} : Options).setBool `pp.fullNames true
-  let ctx : Core.Context := { fileName := "<qed-export>", fileMap := default, maxHeartbeats := 0, options := opts }
+/-- A name's parts, strings and numbers, as Lean stores them (no escaping). -/
+def nameParts (n : Name) : Json :=
+  Json.arr <| n.components.toArray.map fun c => match c with
+    | .str _ s => Json.str s
+    | .num _ k => Json.num k
+    | .anonymous => Json.null
+
+def binderInfoStr : BinderInfo → String
+  | .default => "default" | .implicit => "implicit" | .strictImplicit => "strictImplicit"
+  | .instImplicit => "instImplicit"
+
+/-- The binders of `e` in pre-order (a binder, then its type, then its body), at most 4096, within a
+budget of nodes; `none` when either runs out. -/
+partial def binders (e : Expr) : StateM (Array Json × Nat) Unit := do
+  let (acc, fuel) ← get
+  if fuel == 0 || acc.size ≥ 4096 then
+    set (acc, 0)
+    return
+  set (acc, fuel - 1)
+  let push (n : Name) (bi : BinderInfo) : StateM (Array Json × Nat) Unit :=
+    modify fun (a, f) => (a.push (Json.arr #[Json.str n.toString, Json.str (binderInfoStr bi)]), f)
+  match e with
+  | .forallE n t b bi => push n bi; binders t; binders b
+  | .lam n t b bi => push n bi; binders t; binders b
+  | .letE n t v b _ => push n .default; binders t; binders v; binders b
+  | .app f a => binders f; binders a
+  | .mdata _ x => binders x
+  | .proj _ _ x => binders x
+  | _ => pure ()
+
+def describe (env : Environment) (names : Array Name) (h : IO.FS.Handle) : IO Unit := do
+  let ctx : Core.Context := { fileName := "<qed-export>", fileMap := default, maxHeartbeats := 0 }
   for n in names do
     let some ci := env.find? n | continue
-    let modIdx := env.getModuleIdxFor? n
-    let modName := match modIdx with
+    let modName := match env.getModuleIdxFor? n with
       | some i => env.header.moduleNames[i.toNat]!.toString
       | none => ""
     let doc ← (findDocString? env n : IO (Option String))
-    let act : CoreM (Option DeclarationRanges × String × Bool) := do
-      let r ← findDeclarationRanges? n
-      let pp ← try
-          let f ← (Meta.ppExpr ci.type).run'
-          pure (toString f)
-        catch _ => pure ""
-      let inst ← try (Meta.isInstance n) catch _ => pure false
-      pure (r, pp, inst)
-    let (r, pp, inst) ← (do
-        let (x, _) ← act.toIO ctx { env := env }
-        pure x) <|> pure (none, "", false)
+    let r ← (do
+        let (x, _) ← (findDeclarationRanges? n : CoreM _).toIO ctx { env := env }
+        pure x) <|> pure none
     let (line, col, endLine) := match r with
       | some rs => (rs.range.pos.line, rs.range.pos.column, rs.range.endPos.line)
       | none => (0, 0, 0)
-    IO.println <| Json.compress <| Json.mkObj [
-      ("name", toString n), ("module", modName), ("kind", kindOf ci), ("instance", inst),
+    let ((), (bs, fuel)) := (binders ci.type).run (#[], 100000)
+    h.putStrLn <| Json.compress <| Json.mkObj [
+      ("name", toString n), ("parts", nameParts n), ("module", modName), ("kind", kindOf ci),
       ("line", line), ("column", col), ("end_line", endLine),
       ("doc", match doc with | some d => Json.str d | none => Json.null),
-      ("type", pp)]
+      ("binders", if fuel == 0 then Json.null else Json.arr bs)]
 
 def main (args : List String) : IO UInt32 := do
   initSearchPath (← findSysroot)
-  let rec parse (args : List String) (describeOnly all : Bool) (also mods : Array Name) :
-      Except String (Bool × Bool × Array Name × Array Name) :=
+  let rec parse (args : List String) (describeOut : Option String) (all : Bool) (also mods : Array Name) :
+      Except String (Option String × Bool × Array Name × Array Name) :=
     match args with
-    | [] => .ok (describeOnly, all, also, mods)
-    | "--describe" :: rest => parse rest true all also mods
-    | "--all" :: rest => parse rest describeOnly true also mods
-    | "--also" :: n :: rest => parse rest describeOnly all (also.push n.toName) mods
+    | [] => .ok (describeOut, all, also, mods)
+    | "--describe-out" :: f :: rest => parse rest (some f) all also mods
+    | "--all" :: rest => parse rest describeOut true also mods
+    | "--also" :: n :: rest => parse rest describeOut all (also.push n.toName) mods
     | a :: rest =>
-      if a.startsWith "--" then .error s!"unknown option {a}" else parse rest describeOnly all also (mods.push a.toName)
-  let (describeOnly, all, also, mods) ← match parse args false false #[] #[] with
+      if a.startsWith "--" then .error s!"unknown option {a}" else parse rest describeOut all also (mods.push a.toName)
+  let (describeOut, all, also, mods) ← match parse args none false #[] #[] with
     | .ok r => pure r
     | .error e => do IO.eprintln e; return 2
   if mods.isEmpty then
-    IO.eprintln "usage: qed-export [--describe] [--also NAME]... MODULE..."
+    IO.eprintln "usage: qed-export [--describe-out FILE] [--also NAME]... MODULE..."
     return 2
   let env ← importModules (mods.map fun m => { module := m }) {}
   let own := if all then
@@ -93,9 +118,8 @@ def main (args : List String) : IO UInt32 := do
     unless env.contains n do
       IO.eprintln s!"--also {n}: no such declaration; left out"
   let also := also.filter env.contains
-  if describeOnly then
-    describe env own
-    return 0
+  if let some f := describeOut then
+    IO.FS.withFile f .write fun h => describe env own h
   M.run env do
     initState env []
     dumpMetadata

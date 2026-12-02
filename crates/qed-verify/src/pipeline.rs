@@ -1219,8 +1219,13 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
             }
         }
     }
-    // 3. Export the challenge.
+    // 3. Export the challenge. The export step also writes each own declaration's position,
+    // docstring and binders, for the statement QED shows.
     let ch_export = w.join("exports/challenge.ndjson");
+    let described_dir = w.join("exports/describe");
+    mkdir(&described_dir)?;
+    let ch_described = described_dir.join("challenge.jsonl");
+    let sol_described = described_dir.join("solution.jsonl");
     let mods: Vec<String> = spec.challenge.iter().map(|f| f.module.clone()).collect();
     let mut prims: Vec<String> = Vec::new();
     for p in COMPARATOR_PRIMITIVES {
@@ -1235,12 +1240,17 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         )
         .await;
     } else {
-        let mut argv = vec![ctx.env.exporter.display().to_string()];
+        let mut argv = vec![
+            ctx.env.exporter.display().to_string(),
+            "--describe-out".into(),
+            ch_described.display().to_string(),
+        ];
         argv.extend(prims.iter().cloned());
         argv.extend(mods.iter().cloned());
         let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
         c.env = ctx.lean_env(&ctx.env.lean_path_with(std::slice::from_ref(&sealed_c)));
         c.ro.push(sealed_c.clone());
+        c.rw.push(described_dir.clone());
         c.stdout_to = Some(ch_export.clone());
         rec.exec(
             "export:challenge",
@@ -1344,12 +1354,17 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         )
         .await;
     } else {
-        let mut argv = vec![ctx.env.exporter.display().to_string()];
+        let mut argv = vec![
+            ctx.env.exporter.display().to_string(),
+            "--describe-out".into(),
+            sol_described.display().to_string(),
+        ];
         argv.extend(prims.iter().cloned());
         argv.push(SUBMISSION.into());
         let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
         c.env = ctx.lean_env(&sol_lp);
         c.ro.extend([sealed_c.clone(), sealed_s.clone()]);
+        c.rw.push(described_dir.clone());
         c.stdout_to = Some(sol_export.clone());
         rec.exec(
             "export:solution",
@@ -1363,6 +1378,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
     }
     // 6. QED's own analysis of the two exports.
     let mut pair: Option<PairVerdict> = None;
+    let mut statement: Option<PairStatement> = None;
     let mut exports: Vec<ExportRef> = Vec::new();
     let mut reference_constants = 0u64;
     if rec.decided() {
@@ -1394,6 +1410,11 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         let style = spec.style;
         let names = spec.theorem_names.clone();
         let reference = ctx.reference;
+        // Display data only: a describe file that cannot be read leaves the statement without the
+        // declaration's own binder names.
+        let ch_desc = analysis::read_described(&ch_described).unwrap_or_default();
+        let sol_desc = analysis::read_described(&sol_described).unwrap_or_default();
+        let mut shown = None;
         let mut pv = None;
         let mut rc = 0;
         let mut ex = Vec::new();
@@ -1442,6 +1463,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                     );
                     out.insert("type_sha256".into(), json!(v.type_sha256));
                     out.insert("statement_sha256".into(), json!(v.statement_sha256));
+                    shown = Some(pair_statement(&ce, &se, &ch_desc, &sol_desc, &target, &v));
                     pv = Some(v);
                     (StepVerdict::Ok, String::new(), out)
                 }
@@ -1451,6 +1473,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         })
         .await;
         pair = pv;
+        statement = shown;
         reference_constants = rc;
         exports = ex;
     }
@@ -1570,22 +1593,28 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         }
     }
     // 9. Seal.
+    // The theorem a pair lists is the solution's, as Lean checked it, and its statement is the
+    // challenge's: the target's own for a proof, its negation for a disproof (docs/verification.md,
+    // "Disproofs").
     let declarations: Vec<Listed> = match &pair {
-        Some(p) => vec![Listed {
-            hashes: DeclarationHashes {
-                name: p.theorem.clone(),
-                kind: "theorem".into(),
-                type_sha256: p.type_sha256.clone(),
-                statement_sha256: p.statement_sha256.clone(),
-                axioms: p.axioms.clone(),
-            },
-            value_sha256: None,
-            module: SUBMISSION.into(),
-            line: 0,
-            type_text: String::new(),
-            doc: None,
-            uses: vec![spec.target.clone()],
-        }],
+        Some(p) => {
+            let st = statement.unwrap_or_default();
+            vec![Listed {
+                hashes: DeclarationHashes {
+                    name: p.theorem.clone(),
+                    kind: "theorem".into(),
+                    type_sha256: p.type_sha256.clone(),
+                    statement_sha256: p.statement_sha256.clone(),
+                    axioms: p.axioms.clone(),
+                },
+                value_sha256: None,
+                module: spec.target_module.clone(),
+                line: st.line,
+                type_text: st.text,
+                doc: st.doc,
+                uses: vec![spec.target.clone()],
+            }]
+        }
         None => vec![],
     };
     let hashes: Vec<DeclarationHashes> = declarations.iter().map(|d| d.hashes.clone()).collect();
@@ -1651,6 +1680,50 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         declarations,
         pair,
     })
+}
+
+/// What a pair's theorem page shows of its statement.
+#[derive(Debug, Default)]
+struct PairStatement {
+    text: String,
+    line: u64,
+    doc: Option<String>,
+}
+
+/// A proof shows the target as the challenge states it, with the challenge's binder names, line and
+/// docstring. A disproof shows the solution's theorem, the target's negation, with no docstring:
+/// the challenge's would describe the claim it refutes.
+fn pair_statement(
+    ce: &Export,
+    se: &Export,
+    ch_desc: &[Described],
+    sol_desc: &[Described],
+    target: &str,
+    v: &PairVerdict,
+) -> PairStatement {
+    let find = |d: &[Described], name: &str| {
+        d.iter()
+            .find(|x| x.name().as_deref() == Some(name))
+            .cloned()
+    };
+    let (x, name, desc) = if v.polarity == "disproof" {
+        (se, v.theorem.as_str(), find(sol_desc, &v.theorem))
+    } else {
+        (ce, target, find(ch_desc, target))
+    };
+    let Some(i) = x.index_of(name) else {
+        return PairStatement::default();
+    };
+    let binders = desc.as_ref().and_then(|d| d.own_binders());
+    PairStatement {
+        text: crate::pretty::type_text(x, i, binders.as_deref()),
+        line: desc.as_ref().map(|d| d.line).unwrap_or(0),
+        doc: if v.polarity == "disproof" {
+            None
+        } else {
+            desc.and_then(|d| d.doc)
+        },
+    }
 }
 
 fn exports_githash(w: &Path) -> String {
@@ -1990,41 +2063,43 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     }
     libs.extend(env_libs.iter().filter(|p| p.is_dir()).cloned());
     let export = w.join("exports/project.ndjson");
-    let describe = w.join("exports/describe.jsonl");
+    // The export step also names the project's own declarations, with their positions,
+    // docstrings and binders (`--describe-out`); it runs no code the modules registered.
+    let described_dir = w.join("exports/describe");
+    let describe = described_dir.join("project.jsonl");
     let lp = ctx.env.lean_path_with(&libs);
-    for (name, out, extra) in [
-        ("export:project", &export, vec![]),
-        (
-            "describe:project",
-            &describe,
-            vec!["--describe".to_string()],
-        ),
-    ] {
-        if rec.decided() || modules.is_empty() {
-            let why = if modules.is_empty() && !rec.decided() {
-                "the build produced no module"
-            } else {
-                "an earlier step decided the run"
-            };
-            if modules.is_empty() && !rec.decided() {
-                rec.trusted(name, StepKind::Export, vec![], |_| {
-                    (StepVerdict::Fault, why.into(), BTreeMap::new())
-                })
-                .await;
-            } else {
-                rec.skip(name, StepKind::Export, true, why).await;
-            }
-            continue;
-        }
-        let mut argv = vec![ctx.env.exporter.display().to_string()];
-        argv.extend(extra);
+    if rec.decided() {
+        rec.skip(
+            "export:project",
+            StepKind::Export,
+            true,
+            "an earlier step decided the run",
+        )
+        .await;
+    } else if modules.is_empty() {
+        rec.trusted("export:project", StepKind::Export, vec![], |_| {
+            (
+                StepVerdict::Fault,
+                "the build produced no module".into(),
+                BTreeMap::new(),
+            )
+        })
+        .await;
+    } else {
+        mkdir(&described_dir)?;
+        let mut argv = vec![
+            ctx.env.exporter.display().to_string(),
+            "--describe-out".into(),
+            describe.display().to_string(),
+        ];
         argv.extend(modules.iter().cloned());
         let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
         c.env = ctx.lean_env(&lp);
         c.ro.push(fetched.clone());
-        c.stdout_to = Some(out.clone());
+        c.rw.push(described_dir.clone());
+        c.stdout_to = Some(export.clone());
         rec.exec(
-            name,
+            "export:project",
             StepKind::Export,
             c,
             true,
@@ -2052,11 +2127,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             Ok(e) => keep_export(ctx, &export, e.bytes).await,
             Err(_) => false,
         };
-        let described: Vec<Described> = std::fs::read_to_string(&describe)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect();
+        let described = analysis::read_described(&describe);
         let reference = ctx.reference;
         let mut l2 = Vec::new();
         let mut ex = Vec::new();
@@ -2075,7 +2146,11 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
                 Err(Finding::Rejected(m)) | Err(Finding::Fault(m)) => return (StepVerdict::Rejected, m, out),
             }
             ax = pe.consts.iter().filter(|c| c.kind == Kind::Axiom).map(|c| c.name.clone()).collect();
-            l2 = analysis::list(&pe, &described);
+            let listed = described.and_then(|d| analysis::list(&pe, &d));
+            l2 = match listed {
+                Ok(l) => l,
+                Err(e) => return (StepVerdict::Fault, e, out),
+            };
             let summary = analysis::summary(&l2);
             log.extend_from_slice(
                 format!("project export {} ({} bytes, {} declarations)\n{rc} constants identical to the toolchain's own\nlisted {}: {:?}\n", pe.sha256, pe.bytes, pe.consts.len(), l2.len(), summary).as_bytes(),

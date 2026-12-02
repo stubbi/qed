@@ -10,5 +10,6 @@ pub mod env;
 pub mod export;
 pub mod local;
 pub mod pipeline;
+pub mod pretty;
 pub mod spec;
 pub mod transfer;

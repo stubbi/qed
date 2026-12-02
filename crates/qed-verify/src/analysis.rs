@@ -309,22 +309,112 @@ fn is_prop_sort(e: &Export, c: &crate::export::Const) -> bool {
     e.type_hash(c) == prop
 }
 
-/// Display data a project's export step wrote beside the export (`qed-export --describe`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// What the export step wrote beside the export for one own declaration
+/// (`qed-export --describe-out`): its name's parts, its module, its position, its docstring and the
+/// binders of its type. The export step runs no code the modules registered; QED still treats these
+/// lines as data: a name must be a constant of the export, and the statement text comes from the
+/// export ([`crate::pretty`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Described {
-    pub name: String,
+    #[serde(default)]
+    pub parts: Vec<serde_json::Value>,
     #[serde(default)]
     pub module: String,
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default)]
-    pub instance: bool,
     #[serde(default)]
     pub line: u64,
     #[serde(default)]
     pub doc: Option<String>,
-    #[serde(default, rename = "type")]
-    pub type_text: String,
+    #[serde(default)]
+    pub binders: Option<Vec<(String, String)>>,
+}
+
+/// Longest line of a describe file QED reads.
+const MAX_DESCRIBE_LINE: usize = 8 << 20;
+/// Longest docstring QED keeps; a longer one is cut at a character boundary and marked.
+pub const MAX_DOC_BYTES: usize = 16 << 10;
+/// Most binders QED takes for one type.
+const MAX_BINDERS: usize = 4096;
+
+impl Described {
+    /// The declaration's name as the export parser writes it, from its parts.
+    pub fn name(&self) -> Option<String> {
+        crate::export::name_from_parts(&self.parts)
+    }
+
+    /// The type's own binders, when the exporter wrote them all and they read as binders.
+    pub fn own_binders(&self) -> Option<Vec<crate::pretty::Binder>> {
+        let b = self.binders.as_ref()?;
+        if b.len() > MAX_BINDERS {
+            return None;
+        }
+        b.iter()
+            .map(|(n, k)| {
+                Some(crate::pretty::Binder {
+                    name: n.chars().take(256).collect(),
+                    kind: crate::pretty::binder_kind(k)?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Read a describe file the export step wrote: line by line, each line bounded, every docstring
+/// cut to [`MAX_DOC_BYTES`], without following a link. A line that does not parse is an error: the
+/// file says which declarations the run lists, so it is read whole or not at all.
+pub fn read_described(path: &std::path::Path) -> Result<Vec<Described>, String> {
+    use std::io::{BufRead, Read};
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("the declaration list is missing or is a link: {e}"))?;
+    if !f.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("the declaration list is not a regular file".into());
+    }
+    let mut r = std::io::BufReader::with_capacity(1 << 20, f);
+    let mut out = Vec::new();
+    let mut buf = Vec::new();
+    let mut line = 0u64;
+    loop {
+        buf.clear();
+        let n = std::io::Read::by_ref(&mut r)
+            .take(MAX_DESCRIBE_LINE as u64 + 1)
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        line += 1;
+        if n > MAX_DESCRIBE_LINE {
+            return Err(format!(
+                "line {line} of the declaration list is longer than {MAX_DESCRIBE_LINE} bytes"
+            ));
+        }
+        if buf.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let mut d: Described = serde_json::from_slice(&buf)
+            .map_err(|e| format!("line {line} of the declaration list does not parse: {e}"))?;
+        if let Some(doc) = d.doc.as_mut() {
+            cut_doc(doc);
+        }
+        out.push(d);
+    }
+    Ok(out)
+}
+
+/// Cut a docstring to [`MAX_DOC_BYTES`] at a character boundary, and say so.
+pub fn cut_doc(doc: &mut String) {
+    if doc.len() <= MAX_DOC_BYTES {
+        return;
+    }
+    let mut end = MAX_DOC_BYTES;
+    while !doc.is_char_boundary(end) {
+        end -= 1;
+    }
+    doc.truncate(end);
+    doc.push_str("\n\n[QED shows the first 16 KiB of this docstring.]");
 }
 
 /// One declaration QED lists from a run.
@@ -339,12 +429,14 @@ pub struct Listed {
     pub uses: Vec<String>,
 }
 
-/// Names Lean generates for its own bookkeeping, which are checked but not listed.
-pub fn is_auxiliary(name: &str) -> bool {
+/// Names Lean generates for its own bookkeeping, which are checked but not listed. A part quoted
+/// with « » is Lean's own (`«term_+_»`, `«_aux…»`) unless it names a theorem: a person may call a
+/// theorem `«théorème de l'addition»`.
+pub fn is_auxiliary(name: &str, kind: Kind) -> bool {
     let last = name.rsplit('.').next().unwrap_or(name);
-    name.split('.')
-        .any(|p| p.starts_with('_') || p.starts_with('«'))
-        || last.starts_with("eq_")
+    name.split('.').any(|p| {
+        p.starts_with('_') || p.starts_with("«_") || (p.starts_with('«') && kind != Kind::Thm)
+    }) || last.starts_with("eq_")
         || last.starts_with("match_")
         || last.starts_with("proof_")
         || matches!(
@@ -368,28 +460,31 @@ pub fn is_auxiliary(name: &str) -> bool {
         )
 }
 
-/// The declarations a project run lists: those of the project's own modules (from the describe
-/// sidecar, matched by name to the export), without Lean's auxiliary ones.
-pub fn list(export: &Export, described: &[Described]) -> Vec<Listed> {
+/// The declarations a project run lists: the own declarations the export step named (its describe
+/// lines), each found in the export by name, without Lean's auxiliary ones. Kinds, hashes and axioms
+/// come from the export, the statement text from [`crate::pretty`]. A named declaration the export
+/// does not contain is an error: the two files come from one process.
+pub fn list(export: &Export, described: &[Described]) -> Result<Vec<Listed>, String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for d in described {
-        if is_auxiliary(&d.name) || !seen.insert(d.name.clone()) {
-            continue;
-        }
-        let Some(i) = export.index_of(&d.name) else {
-            continue;
+        let Some(name) = d.name() else {
+            return Err("the declaration list names a declaration without a name".into());
+        };
+        let Some(i) = export.index_of(&name) else {
+            return Err(format!(
+                "the declaration list names {name}, which the export does not contain"
+            ));
         };
         let c = &export.consts[i];
-        let kind = if d.instance && c.kind == Kind::Def {
-            "instance"
-        } else {
-            c.kind.as_str()
-        };
+        if is_auxiliary(&name, c.kind) || !seen.insert(name) {
+            continue;
+        }
+        let binders = d.own_binders();
         out.push(Listed {
             hashes: DeclarationHashes {
                 name: c.name.clone(),
-                kind: kind.to_string(),
+                kind: c.kind.as_str().to_string(),
                 type_sha256: hx(&export.type_hash(c)),
                 statement_sha256: hx(&export.statement_hash(i)),
                 axioms: export.axioms(i),
@@ -397,13 +492,13 @@ pub fn list(export: &Export, described: &[Described]) -> Vec<Listed> {
             value_sha256: export.value_hash(c).map(|h| hx(&h)),
             module: d.module.clone(),
             line: d.line,
-            type_text: d.type_text.clone(),
+            type_text: crate::pretty::type_text(export, i, binders.as_deref()),
             doc: d.doc.clone(),
             uses: export.uses(i),
         });
     }
     out.sort_by(|a, b| a.hashes.name.cmp(&b.hashes.name));
-    out
+    Ok(out)
 }
 
 /// Status of a listed theorem from its axioms.
@@ -444,12 +539,66 @@ mod tests {
             "T.casesOn",
             "f._proof_1",
             "S.mk.injEq",
+            "Foo.«_aux_Foo___macroRules_term_+_1»",
         ] {
-            assert!(is_auxiliary(aux), "{aux}");
+            assert!(is_auxiliary(aux, Kind::Thm), "{aux}");
         }
-        for real in ["Nat.add_comm", "Cat.solution", "Foo.matches"] {
-            assert!(!is_auxiliary(real), "{real}");
+        assert!(is_auxiliary("Foo.«term_+_»", Kind::Def));
+        for real in [
+            "Nat.add_comm",
+            "Cat.solution",
+            "Foo.matches",
+            "Edge.«théorème de l'addition»",
+        ] {
+            assert!(!is_auxiliary(real, Kind::Thm), "{real}");
         }
+    }
+
+    #[test]
+    fn long_docstrings_are_cut_at_a_character() {
+        let mut d = "é".repeat(MAX_DOC_BYTES);
+        cut_doc(&mut d);
+        assert!(d.len() < MAX_DOC_BYTES + 64);
+        assert!(d.ends_with("[QED shows the first 16 KiB of this docstring.]"));
+        let mut short = "short".to_string();
+        cut_doc(&mut short);
+        assert_eq!(short, "short");
+    }
+
+    #[test]
+    fn a_describe_file_is_read_with_bounds() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("d.jsonl");
+        let big = "x".repeat(MAX_DOC_BYTES * 4);
+        std::fs::write(
+            &p,
+            format!(
+                "{{\"parts\":[\"A\",\"b\"],\"module\":\"A\",\"line\":3,\"doc\":\"{big}\",\"binders\":[[\"n\",\"default\"]]}}\n\n{{\"parts\":[\"Edge\",\"théorème de l'addition\",1]}}\n"
+            ),
+        )
+        .unwrap();
+        let d = read_described(&p).unwrap();
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0].name().as_deref(), Some("A.b"));
+        assert!(d[0].doc.as_ref().unwrap().len() < MAX_DOC_BYTES + 64);
+        assert_eq!(
+            d[0].own_binders().unwrap(),
+            vec![crate::pretty::Binder {
+                name: "n".into(),
+                kind: 0
+            }]
+        );
+        assert_eq!(
+            d[1].name().as_deref(),
+            Some("Edge.«théorème de l'addition».1")
+        );
+        std::fs::write(&p, "not json\n").unwrap();
+        assert!(read_described(&p).is_err());
+        std::fs::write(&p, "x".repeat(MAX_DESCRIBE_LINE + 2)).unwrap();
+        assert!(read_described(&p).unwrap_err().contains("longer"));
+        let link = t.path().join("link.jsonl");
+        std::os::unix::fs::symlink(&p, &link).unwrap();
+        assert!(read_described(&link).is_err());
     }
 
     #[test]

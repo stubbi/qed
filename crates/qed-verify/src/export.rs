@@ -92,16 +92,44 @@ impl Kind {
     }
 }
 
-/// What the reference walk needs of an expression: the constants it names and its children.
-/// Everything else about it is in its hash.
-#[derive(Debug, Clone, Copy)]
-enum Expr {
-    Leaf,
+/// An expression of the export, by the indices of its parts: what the reference walk and
+/// [`crate::pretty`] read. Binder kinds and names are kept for display only; hashes leave them out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Expr {
+    BVar(u32),
+    /// A level index.
+    Sort(u32),
+    /// A name index. Universe arguments are in the hash only.
     Const(u32),
-    Two(u32, u32),
-    Three(u32, u32, u32),
-    Proj(u32, u32),
-    One(u32),
+    App(u32, u32),
+    /// `lam` or `forallE`: binder kind (0 default, 1 implicit, 2 strict implicit, 3 instance), name,
+    /// type and body.
+    Binder {
+        lam: bool,
+        bi: u8,
+        name: u32,
+        ty: u32,
+        body: u32,
+    },
+    /// Type, value and body; the name is in [`Export::let_names`], to keep this enum small.
+    Let(u32, u32, u32),
+    /// The structure's name, the field index (from 0), the structure value.
+    Proj(u32, u32, u32),
+    /// An index into [`Export::literals`].
+    NatLit(u32),
+    StrLit(u32),
+    MData(u32),
+}
+
+/// A universe level of the export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Level {
+    Zero,
+    Succ(u32),
+    Max(u32, u32),
+    IMax(u32, u32),
+    /// A name index.
+    Param(u32),
 }
 
 /// One constant of the export.
@@ -129,8 +157,10 @@ pub struct Const {
 pub struct Export {
     pub meta: Meta,
     names: Vec<String>,
-    levels: usize,
+    levels: Vec<Level>,
     exprs: Vec<Expr>,
+    literals: Vec<String>,
+    let_names: HashMap<u32, u32>,
     expr_hash: Vec<Hash>,
     pub consts: Vec<Const>,
     by_name: HashMap<String, usize>,
@@ -220,7 +250,10 @@ impl Export {
         let mut p = Parser { line: 0 };
         let mut names: Vec<String> = vec![String::new()];
         let mut level_hash: Vec<Hash> = vec![h(&[&[0x10]])];
+        let mut levels: Vec<Level> = vec![Level::Zero];
         let mut exprs: Vec<Expr> = Vec::new();
+        let mut literals: Vec<String> = Vec::new();
+        let mut let_names: HashMap<u32, u32> = HashMap::new();
         let mut expr_hash: Vec<Hash> = Vec::new();
         let mut consts: Vec<Const> = Vec::new();
         let mut by_name: HashMap<String, usize> = HashMap::new();
@@ -327,9 +360,9 @@ impl Export {
                     ));
                 }
                 let n = level_hash.len();
-                let hash = if let Some(x) = obj.get("succ") {
+                let (hash, level) = if let Some(x) = obj.get("succ") {
                     let a = p.idx(x, n, "level")?;
-                    h(&[&[0x11], &level_hash[a as usize]])
+                    (h(&[&[0x11], &level_hash[a as usize]]), Level::Succ(a))
                 } else if let Some(x) = obj.get("max").or_else(|| obj.get("imax")) {
                     let is_max = obj.contains_key("max");
                     let (Some(a), Some(b)) = (x.get(0), x.get(1)) else {
@@ -337,14 +370,26 @@ impl Export {
                     };
                     let (a, b) = (p.idx(a, n, "level")?, p.idx(b, n, "level")?);
                     let tag: u8 = if is_max { 0x12 } else { 0x13 };
-                    h(&[&[tag], &level_hash[a as usize], &level_hash[b as usize]])
+                    let level = if is_max {
+                        Level::Max(a, b)
+                    } else {
+                        Level::IMax(a, b)
+                    };
+                    (
+                        h(&[&[tag], &level_hash[a as usize], &level_hash[b as usize]]),
+                        level,
+                    )
                 } else if let Some(x) = obj.get("param") {
                     let nm = p.idx(x, names.len(), "level parameter name")?;
-                    h(&[&[0x14], &lp(names[nm as usize].as_bytes())])
+                    (
+                        h(&[&[0x14], &lp(names[nm as usize].as_bytes())]),
+                        Level::Param(nm),
+                    )
                 } else {
                     return p.err("unknown level entry");
                 };
                 level_hash.push(hash);
+                levels.push(level);
                 continue;
             }
             if let Some(i) = obj.get("ie") {
@@ -356,7 +401,13 @@ impl Export {
                     ));
                 }
                 let n = exprs.len();
-                let (e, hash) = parse_expr(&p, obj, n, &names, &level_hash, &expr_hash)?;
+                let (e, hash) =
+                    parse_expr(&p, obj, n, &names, &level_hash, &expr_hash, &mut literals)?;
+                if matches!(e, Expr::Let(..))
+                    && let Some(nm) = obj.get("letE").map(|x| &x["name"])
+                {
+                    let_names.insert(n as u32, p.idx(nm, names.len(), "let name")?);
+                }
                 exprs.push(e);
                 expr_hash.push(hash);
                 continue;
@@ -501,8 +552,10 @@ impl Export {
         let mut e = Export {
             meta,
             names,
-            levels: level_hash.len(),
+            levels,
             exprs,
+            literals,
+            let_names,
             expr_hash,
             consts,
             by_name,
@@ -514,6 +567,36 @@ impl Export {
         e.analyze()
             .map_err(|msg| ExportError::Malformed { line: 0, msg })?;
         Ok(e)
+    }
+
+    pub(crate) fn expr(&self, e: u32) -> &Expr {
+        &self.exprs[e as usize]
+    }
+
+    pub(crate) fn level(&self, l: u32) -> &Level {
+        &self.levels[l as usize]
+    }
+
+    pub(crate) fn name_str(&self, n: u32) -> &str {
+        &self.names[n as usize]
+    }
+
+    pub(crate) fn let_name(&self, e: u32) -> Option<u32> {
+        self.let_names.get(&e).copied()
+    }
+
+    pub(crate) fn literal(&self, k: u32) -> &str {
+        &self.literals[k as usize]
+    }
+
+    /// The root expression of constant `i`'s type.
+    pub(crate) fn type_root(&self, i: usize) -> u32 {
+        self.consts[i].ty
+    }
+
+    /// The type of the constant called `name`, when the export declares it.
+    pub(crate) fn const_type_by_name(&self, name: &str) -> Option<u32> {
+        self.by_name.get(name).map(|&i| self.consts[i].ty)
     }
 
     pub fn find(&self, name: &str) -> Option<&Const> {
@@ -650,7 +733,7 @@ impl Export {
                 continue;
             }
             match &self.exprs[e as usize] {
-                Expr::Leaf => {}
+                Expr::BVar(_) | Expr::Sort(_) | Expr::NatLit(_) | Expr::StrLit(_) => {}
                 Expr::Const(n) => {
                     let name = &self.names[*n as usize];
                     let Some(&j) = self.by_name.get(name) else {
@@ -663,16 +746,16 @@ impl Export {
                         out.insert(j);
                     }
                 }
-                Expr::Two(a, b) => {
+                Expr::App(a, b) | Expr::Binder { ty: a, body: b, .. } => {
                     stack.push(*a);
                     stack.push(*b);
                 }
-                Expr::Three(a, b, c) => {
+                Expr::Let(a, b, c) => {
                     stack.push(*a);
                     stack.push(*b);
                     stack.push(*c);
                 }
-                Expr::Proj(t, s) => {
+                Expr::Proj(t, _, s) => {
                     let name = &self.names[*t as usize];
                     let Some(&j) = self.by_name.get(name) else {
                         return Err(format!(
@@ -685,7 +768,7 @@ impl Export {
                     }
                     stack.push(*s);
                 }
-                Expr::One(x) => stack.push(*x),
+                Expr::MData(x) => stack.push(*x),
             }
         }
         Ok(out.into_iter().collect())
@@ -911,7 +994,7 @@ impl Export {
     }
 
     pub fn levels_count(&self) -> usize {
-        self.levels
+        self.levels.len()
     }
 
     /// The local hash of every constant, by name, for a reference file.
@@ -984,16 +1067,20 @@ fn parse_expr(
     names: &[String],
     level_hash: &[Hash],
     expr_hash: &[Hash],
+    literals: &mut Vec<String>,
 ) -> Result<(Expr, Hash), ExportError> {
     let name_at =
         |v: &Value, what: &str| -> Result<u32, ExportError> { p.idx(v, names.len(), what) };
     if let Some(x) = obj.get("bvar") {
         let k = p.u(x, "bvar")?;
-        return Ok((Expr::Leaf, h(&[&[0x20], &k.to_be_bytes()])));
+        let Ok(i) = u32::try_from(k) else {
+            return p.err("bvar index too large");
+        };
+        return Ok((Expr::BVar(i), h(&[&[0x20], &k.to_be_bytes()])));
     }
     if let Some(x) = obj.get("sort") {
         let l = p.idx(x, level_hash.len(), "sort level")?;
-        return Ok((Expr::Leaf, h(&[&[0x21], &level_hash[l as usize]])));
+        return Ok((Expr::Sort(l), h(&[&[0x21], &level_hash[l as usize]])));
     }
     if let Some(x) = obj.get("const") {
         let nm = name_at(&x["name"], "constant name")?;
@@ -1014,23 +1101,30 @@ fn parse_expr(
         let f = p.idx(&x["fn"], n, "app fn")?;
         let a = p.idx(&x["arg"], n, "app arg")?;
         return Ok((
-            Expr::Two(f, a),
+            Expr::App(f, a),
             h(&[&[0x23], &expr_hash[f as usize], &expr_hash[a as usize]]),
         ));
     }
     for (key, tag) in [("lam", 0x24u8), ("forallE", 0x25u8)] {
         if let Some(x) = obj.get(key) {
-            name_at(&x["name"], "binder name")?;
+            let name = name_at(&x["name"], "binder name")?;
             let ty = p.idx(&x["type"], n, "binder type")?;
             let body = p.idx(&x["body"], n, "binder body")?;
             // The binder kind is checked but not hashed: the exporter shares expressions up to
             // `Expr.eqv`, which ignores binder kinds, so the kind an export shows for a binder
             // depends on the order declarations were written in (measured). The kernel ignores it too.
-            if x["binderInfo"].as_str().and_then(bi_byte).is_none() {
+            let Some(bi) = x["binderInfo"].as_str().and_then(bi_byte) else {
                 return p.err("unknown binderInfo");
-            }
+            };
             let hash = h(&[&[tag], &expr_hash[ty as usize], &expr_hash[body as usize]]);
-            return Ok((Expr::Two(ty, body), hash));
+            let e = Expr::Binder {
+                lam: key == "lam",
+                bi,
+                name,
+                ty,
+                body,
+            };
+            return Ok((e, hash));
         }
     }
     if let Some(x) = obj.get("letE") {
@@ -1044,11 +1138,14 @@ fn parse_expr(
             &expr_hash[v as usize],
             &expr_hash[b as usize],
         ]);
-        return Ok((Expr::Three(ty, v, b), hash));
+        return Ok((Expr::Let(ty, v, b), hash));
     }
     if let Some(x) = obj.get("proj") {
         let t = name_at(&x["typeName"], "projection type")?;
         let i = p.u(&x["idx"], "projection index")?;
+        let Ok(field) = u32::try_from(i) else {
+            return p.err("projection index too large");
+        };
         let s = p.idx(&x["struct"], n, "projection struct")?;
         let hash = h(&[
             &[0x27],
@@ -1056,7 +1153,7 @@ fn parse_expr(
             &i.to_be_bytes(),
             &expr_hash[s as usize],
         ]);
-        return Ok((Expr::Proj(t, s), hash));
+        return Ok((Expr::Proj(t, field, s), hash));
     }
     if let Some(x) = obj.get("natVal") {
         let Some(s) = x.as_str() else {
@@ -1067,19 +1164,41 @@ fn parse_expr(
         }
         let norm = s.trim_start_matches('0');
         let norm = if norm.is_empty() { "0" } else { norm };
-        return Ok((Expr::Leaf, h(&[&[0x28], &lp(norm.as_bytes())])));
+        literals.push(norm.to_string());
+        let k = (literals.len() - 1) as u32;
+        return Ok((Expr::NatLit(k), h(&[&[0x28], &lp(norm.as_bytes())])));
     }
     if let Some(x) = obj.get("strVal") {
         let Some(s) = x.as_str() else {
             return p.err("strVal is not a string");
         };
-        return Ok((Expr::Leaf, h(&[&[0x29], &lp(s.as_bytes())])));
+        literals.push(s.to_string());
+        let k = (literals.len() - 1) as u32;
+        return Ok((Expr::StrLit(k), h(&[&[0x29], &lp(s.as_bytes())])));
     }
     if let Some(x) = obj.get("mdata") {
         let e = p.idx(&x["expr"], n, "mdata expr")?;
-        return Ok((Expr::One(e), expr_hash[e as usize]));
+        return Ok((Expr::MData(e), expr_hash[e as usize]));
     }
     p.err("unknown expression entry")
+}
+
+/// A name from its parts (strings and numbers, as the exporter writes them), spelled as this
+/// parser spells the export's names.
+pub(crate) fn name_from_parts(parts: &[Value]) -> Option<String> {
+    if parts.is_empty() {
+        return None;
+    }
+    let mut name = String::new();
+    for p in parts {
+        let part = match p {
+            Value::String(s) => escape_part(s),
+            Value::Number(n) => n.as_u64()?.to_string(),
+            _ => return None,
+        };
+        name = join_name(&name, &part);
+    }
+    Some(name)
 }
 
 /// Lean's printing of a name part: parts that are not plain identifiers are quoted with « ».
