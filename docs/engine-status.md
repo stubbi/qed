@@ -82,34 +82,78 @@ with the reason its test names; the good proof, the disproof and the hostile sta
 proof pass. 26 prototype attacks, 7 proofs of concept and 3 scratch files of the first review, 9 new
 attacks (n01 to n09), and 4 plain fixtures. The corpus was not run on the v4.36 profile.
 
+## Since the first report
+
+- **Listing.** Each declaration is judged on its own (`crates/qed-core/src/listing.rs`, migration
+  0003): verified, conditional (declining kernels recorded as declined), incomplete (sorryAx, never
+  listed), unchecked. `declarations.kernels` says which counting kernels accepted or declined it.
+  Environment files name each kernel's family and the toolchain's own checker.
+- **Dependencies.** `fetch:dependencies` fetches manifest packages in the sandbox with network, or
+  links the environment's package at the same revision. Measured here: a project that pins
+  `plausible` at `b7eb330` on v4.33.1 passes; the fetch (a GitHub clone through the proxy) took 1 s,
+  the build of plausible and the project 22 s (758 MB peak), the two counting kernels 1.4 s each.
+- **Environment sharing, measured with the v4.33.1 Mathlib environment.** A project that pins
+  Mathlib `0df444a3` linked all nine packages from `/home/claude/qed-env` in 12.7 s. Its build then
+  stopped because Lake tried to write a missing `.olean.hash` file into the read-only environment.
+  This environment was assembled from Mathlib's cache and lacks some trace files. A second attempt
+  mirrored the packages as trees of links. Lake judged their URLs changed, cloned all nine again
+  from GitHub (179 s, about 1.3 GB), and compiled the 594 modules the project imports from source
+  in 722 s (879 s CPU, 1.5 GB peak). That path was dropped: it downloads what the environment
+  already has, and the links alone cost 500 MB of blocks for Mathlib. Environment images must be
+  complete (`lake build --no-build` succeeds), and a build that writes into the environment now
+  faults instead of failing.
+- **Environment replay.** `qed-verify env-replay` and `qed-worker record-env-replay`. On the
+  `Mathlib.Logic` slice (57 modules): v4.33.1 `leanchecker` passed in 38 s (52 s CPU, 2.6 GB peak);
+  lean4lean was killed by the out-of-memory killer at 5.5 GB on this 8 GB machine.
+- **Batches and statements.** Declarations are written 5,000 rows per statement with `unnest`; each
+  distinct statement is stored once in `statements`.
+- **unwrap/expect.** None left outside tests, except the metric definitions, which are forced at
+  start-up.
+
 ## Remaining
 
-1. **Project dependencies.** A project whose manifest lists packages faults at `fetch:source`. The
-   dependency fetch step (Lake materialising the manifest with network to the git hosts, then the
-   Mathlib cache) is designed, not built. Until it is, Mathlib, Physlib and CSLib releases and
-   Reservoir packages are ingested but cannot pass.
-2. **Environment replay** for the module-replay profile (every library module of the environment
-   replayed once by the counted kernels). Until then, v4.33.1 library declarations rest on the
-   environment's compiled modules.
-3. **Comparator on v4.33.1 exports** rejects with `Const not found in challenge 'semiOutParam'` (seen
-   on `oeis-a373561`). It is advisory there. The primitives passed with `--also` need the core
-   constants the solution's closure uses.
-4. **Scale.** Declarations are inserted row by row; batch inserts (`unnest`) and statement
-   deduplication by hash are not done. XL parking exists; nothing runs XL.
+1. **Mathlib, Physlib, CSLib and Reservoir end to end.** Not run here: Mathlib's build is 6.5 GB
+   (8,322 modules at `0df444a3`) and this workspace has about 2 GB free. The plan for the qed-lean
+   node is below.
+2. **Comparator on v4.33.1 exports** rejects with `Const not found in challenge 'semiOutParam'`.
+   It does not count there.
+3. **Gating on the replay.** The replay is recorded on the environment, but runs in an environment
+   without a passing replay are not yet marked in their attestations.
+4. **sqlx compile-time checks.** Not done: it needs `sqlx-cli` and a committed `.sqlx/` directory,
+   and every query rewritten as a macro. Queries are checked by the database tests instead.
 5. **Not wired:** the Kubernetes manifests in `stubbi/cloud`, the public log mirror, a QED-operated
    second witness (supported by `--qed-operated`, not run), Rekor against the public instance.
+
+## Measurement plan for the qed-lean node (cpx52: 16 vCPU, 32 GB)
+
+Each item records wall time, CPU time, peak memory and disk, from the step records.
+
+1. **Environment image for Mathlib at one release tag** (the latest `v4.X.0`): `lake exe cache get`,
+   then `lake build --no-build` must succeed. Record the download size, the unpacked size (6.5 GB at
+   `0df444a3`) and the time.
+2. **Environment replay**, one root at a time to bound memory: `env-replay --root Mathlib.Logic`,
+   then the larger subtrees (`Mathlib.Algebra`, `Mathlib.Analysis`, …) and finally `--root Mathlib`.
+   Here `leanchecker` used 0.9 s CPU per module on `Mathlib.Logic` and peaked at 2.6 GB. Linear
+   scaling would give about 2 CPU hours for Mathlib, but deeper modules import far more, so expect
+   several times that. lean4lean needed more than 5.5 GB on 57 modules. If one root does not fit in
+   32 GB, the replay runs per subtree with fewer Lean threads (`LEAN_NUM_THREADS`).
+3. **Mathlib as a project** at the tag: `export:project` of every Mathlib module (expected tens of
+   GB of NDJSON; the export is streamed to disk and must fit in the pod's `ephemeral-storage`), then
+   each export kernel. If one export does not fit, export and check per subtree; the listing then
+   names the subtree each declaration was checked in.
+4. **Physlib and CSLib** at their release tags, each in an environment that has their pinned Mathlib
+   (or the shared one when the revisions match). **One Reservoir package** with a Batteries
+   dependency.
+5. If any of these does not fit the node, the answer is a dedicated node with 64 GB and 300 GB of
+   local disk for XL jobs (cost class XL, parked until such a worker exists).
 
 ## Standards not met yet
 
 - `cargo deny check`: not run; `cargo-deny` is not installed here and there is no `deny.toml`.
-- sqlx compile-time checked queries: queries are checked at run time by tests against Postgres.
-  Compile-time checking needs `cargo sqlx prepare` and a committed `.sqlx/`.
 - Observability is partial: JSON logs and Prometheus metrics exist; no OpenTelemetry traces.
 - Property tests: canonical JSON and the export parser have unit tests, no property tests yet.
 - Images: not built, so no SBOM or signature exists yet.
-- 23 `unwrap` or `expect` calls remain outside tests in the engine crates. Each sits on an
-  invariant checked nearby (a mutex lock, a name looked up just after it was found, a metric
-  definition), but the standard asks for errors instead. Not done.
+- sqlx queries are checked at run time by the database tests, not at compile time.
 
 ## Open decisions
 

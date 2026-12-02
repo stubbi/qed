@@ -1786,9 +1786,10 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     // 1b. Dependencies, at the manifest's revisions: the environment's own build of a package when
     // it has the same revision, otherwise fetched with network access (git hosts and the Mathlib
     // cache only, by NetworkPolicy in production) and built by Lake in the next step. An
-    // environment package is mounted read-only and mirrored as a tree of real directories and
-    // links to its files (`cp -as`), because Lake writes small trace files next to a package's
-    // compiled modules even when it has nothing to build.
+    // environment package is linked read-only. Lake writes trace files next to a package's compiled
+    // modules when they are missing, so an environment must be complete (`lake build --no-build`
+    // succeeds in it); otherwise the build faults on the read-only file system. Mirroring the build
+    // tree as links instead costs a 4 KiB block per link (500 MB for Mathlib, measured).
     let deps = if rec.decided() {
         Vec::new()
     } else {
@@ -1815,7 +1816,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         let mut argv = vec![
             "/bin/sh".into(),
             "-c".into(),
-            "set -e; mkdir -p .lake/packages; for l in \"$@\"; do cp -as \"${l#*=}\" \".lake/packages/${l%%=*}\"; done; \
+            "set -e; mkdir -p .lake/packages; for l in \"$@\"; do ln -sfn \"${l#*=}\" \".lake/packages/${l%%=*}\"; done; \
              lake env true; if [ \"$QED_MATHLIB_CACHE\" = 1 ]; then lake exe cache get; fi"
                 .into(),
             "fetch-dependencies".into(),
@@ -1913,6 +1914,13 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             true,
             |o, head, work| match (o.exit_code, o.signal) {
                 (Some(0), _) => (StepVerdict::Ok, String::new()),
+                // Writing into the environment's read-only packages is QED's fault, never the
+                // project's. A project can print this text too; that only turns its failure into
+                // a fault, which is no verdict.
+                (Some(_), None) if String::from_utf8_lossy(head).contains("read-only file system") => (
+                    StepVerdict::Fault,
+                    "the build tried to write into the environment's packages; the environment is not complete".into(),
+                ),
                 (Some(_), None) => (
                     StepVerdict::Rejected,
                     format!("the project does not build: {}", first_error(head, work)),
