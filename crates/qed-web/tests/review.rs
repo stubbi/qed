@@ -376,5 +376,90 @@ async fn what_the_first_review_found() {
         .expect("submit_repository");
     assert!(sr["inputSchema"]["properties"].get("contact").is_none());
 
+    // AX-1: the same theorem written another way is found; nonsense is named; no match is honest.
+    for text in [
+        "theorem foo (m : ℕ) : ∃ q, m ≤ q ∧ Nat.Prime q",
+        "theorem t (n : Nat) : ∃ p, n ≤ p ∧ Nat.Prime p",
+        "∀ n : ℕ, ∃ p, n ≤ p ∧ Nat.Prime p",
+    ] {
+        let v = tool(&a, "find_statement", serde_json::json!({"statement": text})).await;
+        let sc = &v["structuredContent"];
+        assert!(
+            sc["exact"]
+                .as_array()
+                .is_some_and(|e| e.iter().any(|x| x["name"] == "Nat.exists_infinite_primes")),
+            "{text}: {sc}"
+        );
+        assert!(
+            sc["answer"]
+                .as_str()
+                .is_some_and(|x| x.starts_with("Probably")),
+            "{sc}"
+        );
+    }
+    let v = tool(
+        &a,
+        "find_statement",
+        serde_json::json!({"statement": "hello world"}),
+    )
+    .await;
+    let sc = &v["structuredContent"];
+    assert_eq!(sc["parsed"], false, "{sc}");
+    assert!(
+        sc["similar"].as_array().is_some_and(|s| s.is_empty()),
+        "{sc}"
+    );
+    let v = tool(
+        &a,
+        "find_statement",
+        serde_json::json!({"statement": "theorem t (n : ℕ) : n * 7 = 7 * n + 0 * n"}),
+    )
+    .await;
+    let sc = &v["structuredContent"];
+    if sc["exact"].as_array().is_some_and(|e| e.is_empty()) {
+        assert_eq!(
+            sc["answer"],
+            "No match. QED compared the statement as text, so this does not mean it is unproved."
+        );
+    }
+    let v = tool(&a, "find_statement", serde_json::json!({"statement": "theorem t (n : ℕ) : ∃ p, n < p ∧ Nat.Prime p", "limit": 3})).await;
+    for x in v["structuredContent"]["similar"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let s = x["score"].as_f64().expect("score");
+        assert!((0.5..=1.0).contains(&s), "{x}");
+    }
+    assert!(
+        v["structuredContent"]["similar"]
+            .as_array()
+            .is_some_and(|s| s.len() <= 3),
+        "AX-9: limit caps similar"
+    );
+    let r = a.get("/search?mode=statement&statement=theorem+foo+%28m+%3A+%E2%84%95%29+%3A+%E2%88%83+q%2C+m+%E2%89%A4+q+%E2%88%A7+Nat.Prime+q").await;
+    assert!(
+        r.body.contains("Nat.exists_infinite_primes"),
+        "the site finds it too"
+    );
+    assert!(
+        !a.get("/search?mode=statement")
+            .await
+            .body
+            .contains("the same type first")
+    );
+
+    // UX-9, UX-10, UX-11: a run in progress is followed without a timed refresh; log lines are
+    // not tab stops; search as you type announces only a count.
+    let run = a.get(&format!("/v/{vid}")).await;
+    assert!(!run.body.contains("http-equiv=\"refresh\""));
+    assert!(
+        !run.body.contains("<a href=\"#step-")
+            || run.body.contains("tabindex=\"-1\" aria-label=\"Line")
+    );
+    let s = a.get("/search?q=prime").await;
+    assert!(s.body.contains("id=\"results-status\" role=\"status\""));
+    assert!(!s.body.contains("id=\"results\" aria-live"));
+
     db.drop().await;
 }

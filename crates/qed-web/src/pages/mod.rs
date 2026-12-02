@@ -33,7 +33,6 @@ pub struct Meta {
     pub markdown: Option<String>,
     pub feed: Option<(String, String)>,
     /// Seconds after which a page without JavaScript reloads (runs in progress).
-    pub refresh: Option<u32>,
     org: serde_json::Value,
 }
 
@@ -58,7 +57,6 @@ impl Meta {
             json_ld: "{}".into(),
             markdown: None,
             feed: None,
-            refresh: None,
             org: serde_json::json!({
                 "@type": "Organization",
                 "@id": st.cfg.url("/#org"),
@@ -228,6 +226,8 @@ pub struct Row {
     pub date_iso: String,
     /// The latest run, when it was on a later day.
     pub rerun: Option<(String, String)>,
+    /// One more fact for this list, such as a similarity score.
+    pub extra: Option<String>,
     pub conditional: bool,
     pub strip: String,
 }
@@ -273,6 +273,7 @@ impl Row {
                 _ => None,
             },
             conditional: r.status == "conditional",
+            extra: None,
             strip: strip_html(&marks, false),
         }
     }

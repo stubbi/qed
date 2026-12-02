@@ -17,6 +17,7 @@ pub mod log;
 pub mod registry;
 pub mod runs;
 pub mod search;
+pub mod statement;
 pub mod stats;
 pub mod submissions;
 pub mod theorems;
@@ -108,6 +109,7 @@ mod tests {
             ("registry.rs", include_str!("registry.rs")),
             ("runs.rs", include_str!("runs.rs")),
             ("search.rs", include_str!("search.rs")),
+            ("statement.rs", include_str!("statement.rs")),
             ("stats.rs", include_str!("stats.rs")),
             ("submissions.rs", include_str!("submissions.rs")),
             ("theorems.rs", include_str!("theorems.rs")),

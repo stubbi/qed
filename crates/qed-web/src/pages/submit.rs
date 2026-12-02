@@ -152,6 +152,8 @@ pub struct StatusPage {
     pub runs: Vec<RunRow>,
     pub listed: Vec<(String, String, String)>,
     pub fixture: bool,
+    /// The submission reached a final state.
+    pub finished: bool,
 }
 
 pub async fn status(State(st): State<Shared>, Path(id): Path<String>) -> Response {
@@ -201,6 +203,7 @@ pub async fn status(State(st): State<Shared>, Path(id): Path<String>) -> Respons
             when: util::when(&s.created_at),
             kind: if s.kind.as_deref() == Some("pair") { "Challenge and solution".into() } else { "Repository at a commit".into() },
             what,
+            finished: matches!(state.as_str(), "verified" | "failed" | "fault" | "skipped"),
             state: state_word.into(),
             state_class: class,
             explain: explain.into(),
@@ -215,6 +218,7 @@ pub async fn status(State(st): State<Shared>, Path(id): Path<String>) -> Respons
                 .collect(),
             listed: listed
                 .into_iter()
+                .filter(|(_, _, status)| qed_core::read::LISTED.contains(&status.as_str()))
                 .map(|(slug, name, status)| (util::slug_path(&slug), name, status))
                 .collect(),
             fixture,

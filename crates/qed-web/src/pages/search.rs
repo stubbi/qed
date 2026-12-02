@@ -52,41 +52,18 @@ async fn find(st: &Shared, text: &str) -> Result<Found, sqlx::Error> {
         .iter()
         .map(|r| (Row::from(r), "same type"))
         .collect();
-    exact.extend(
-        m.by_text
-            .iter()
-            .map(|r| (Row::from(r), "same statement text")),
-    );
-    let mut similar: Vec<Row> = m.similar.iter().map(Row::from).collect();
-    if let Ok(hits) = st.pisa.search(text, 8).await {
-        let seen: Vec<String> = m
-            .by_hash
-            .iter()
-            .chain(&m.by_text)
-            .chain(&m.similar)
-            .map(|r| r.name.clone())
-            .collect();
-        let names: Vec<String> = hits
-            .into_iter()
-            .map(|h| h.name)
-            .filter(|n| !seen.contains(n))
-            .collect();
-        similar.extend(
-            search::by_exact_names(&st.db, &names)
-                .await?
-                .iter()
-                .map(Row::from),
-        );
-    }
-    let answer = if !m.by_hash.is_empty() {
-        "Yes. QED has verified a theorem with exactly this type."
-    } else if !m.by_text.is_empty() {
-        "Probably. QED has verified a theorem whose statement reads the same. The same text can elaborate differently under other imports, so compare the type on its page."
-    } else {
-        "QED has not verified this statement. The closest verified statements follow."
-    };
+    exact.extend(m.by_shape.iter().map(|r| (Row::from(r), "same statement")));
+    let similar: Vec<Row> = m
+        .similar
+        .iter()
+        .map(|(r, score)| {
+            let mut row = Row::from(r);
+            row.extra = Some(format!("score {score:.2}"));
+            row
+        })
+        .collect();
     Ok(Found {
-        answer: answer.into(),
+        answer: crate::api::answer_text(&m),
         exact,
         similar,
     })

@@ -69,6 +69,8 @@
           if (html === null) return;
           region.innerHTML = html;
           history.replaceState(null, "", "/search?" + qs);
+          var count = $(".count", region), status = document.getElementById("results-status");
+          if (status) status.textContent = count ? count.textContent : "";
         })
         .catch(function () {});
     };
@@ -80,15 +82,31 @@
   var runEl = $("[data-live-run]");
   if (runEl && window.EventSource) {
     var es = new EventSource(runEl.getAttribute("data-live-run"));
+    var said = $("#run-live");
     var apply = function (e) {
       var data = JSON.parse(e.data || "{}");
       (data.steps || []).forEach(function (s) {
         var li = document.getElementById("step-" + s.index);
-        var k = li && $(".k", li);
+        if (!li) return;
+        var k = $(".k", li), st = $(".sstatus", li), name = $(".sname", li);
+        if (st && st.textContent !== s.status) {
+          st.textContent = s.status;
+          if (said && name) said.textContent = name.textContent + ": " + s.status + ".";
+        }
         if (k) k.className = "k " + s["class"];
       });
     };
     es.addEventListener("steps", apply);
-    es.addEventListener("done", function (e) { apply(e); es.close(); location.reload(); });
+    es.addEventListener("done", function (e) {
+      apply(e);
+      es.close();
+      if (said) {
+        said.textContent = "The run has finished. ";
+        var a = document.createElement("a");
+        a.href = location.pathname;
+        a.textContent = "Reload the page for its result and logs.";
+        said.appendChild(a);
+      }
+    });
   }
 })();

@@ -166,13 +166,14 @@ fn inline(s: &str) -> String {
 }
 
 /// A log as numbered lines with anchors `step-{n}-L{line}`, ANSI SGR colours turned into
-/// classes, and every other control sequence dropped.
+/// classes, and every other control sequence dropped. The line links are out of the tab order
+/// (`tabindex="-1"`): a log of thousands of lines would otherwise be thousands of tab stops.
 pub fn log_lines(step: usize, text: &str) -> String {
     let mut out = String::new();
     for (i, line) in text.lines().enumerate() {
         let no = i + 1;
         out.push_str(&format!(
-            "<span class=\"ln\" id=\"step-{step}-L{no}\"><a href=\"#step-{step}-L{no}\" aria-label=\"Line {no}\">{no}</a><span>{}</span></span>",
+            "<span class=\"ln\" id=\"step-{step}-L{no}\"><a href=\"#step-{step}-L{no}\" tabindex=\"-1\" aria-label=\"Line {no}\">{no}</a><span>{}</span></span>",
             ansi(line)
         ));
     }

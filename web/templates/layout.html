@@ -6,9 +6,6 @@
 <title>{{ meta.title }}</title>
 <meta name="description" content="{{ meta.description }}">
 <link rel="canonical" href="{{ meta.canonical }}">
-{%- if let Some(r) = meta.refresh %}
-<noscript><meta http-equiv="refresh" content="{{ r }}"></noscript>
-{%- endif %}
 {%- if let Some(robots) = meta.robots %}
 <meta name="robots" content="{{ robots }}">
 {%- endif %}

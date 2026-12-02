@@ -391,13 +391,19 @@ mod tests {
 /// What `find_statement` found for a statement.
 #[derive(Debug, Clone, Default)]
 pub struct StatementMatches {
+    /// Why the text does not read as a Lean statement; nothing was compared then.
+    pub problem: Option<String>,
     /// Listed theorems whose exported type has exactly this SHA-256.
     pub by_hash: Vec<TheoremRow>,
-    /// Listed theorems whose statement text is the same once whitespace and the name are removed.
-    pub by_text: Vec<TheoremRow>,
-    /// The closest listed statements by text similarity, best first.
-    pub similar: Vec<TheoremRow>,
+    /// Listed theorems whose statement has the same shape (`statement::shape`): the same text
+    /// once the name, bound variable names and notation are set aside.
+    pub by_shape: Vec<TheoremRow>,
+    /// Close listed statements with their similarity from 0 to 1, best first.
+    pub similar: Vec<(TheoremRow, f64)>,
 }
+
+/// The least similarity a close statement needs to be shown.
+pub const SIMILAR_AT_LEAST: f64 = 0.5;
 
 /// The statement part of a Lean declaration, without `theorem Name` and with whitespace collapsed:
 /// `theorem foo (n : ℕ) : n = n := by simp` gives `(n : ℕ) : n = n`.
@@ -431,81 +437,106 @@ pub fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// "Has this been proved already?": exact matches by type hash, then by statement text, then
-/// the closest statements.
+/// "Has this been proved already?": exact matches by type hash, then theorems whose statement
+/// has the same shape, then close statements with a score. At most `limit` of each.
+///
+/// Candidates come from two indexes: `web_declarations_statement_key` for the same text, and the
+/// GIN index on `theorems.search` for theorems that share the statement's words (at most
+/// `MATCH_CAP`). Shapes are computed for those candidates only.
 pub async fn find_statement(
     pool: &PgPool,
     statement: Option<&str>,
     type_sha256: Option<&str>,
     limit: i64,
 ) -> Result<StatementMatches, sqlx::Error> {
-    let listed: Vec<String> = LISTED.iter().map(|s| s.to_string()).collect();
     let mut m = StatementMatches::default();
     if let Some(h) = type_sha256.filter(|h| is_sha256(h)) {
-        let ids: Vec<Uuid> = sqlx::query_scalar(
+        let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
             "select t.id from theorems t join declarations d on d.id = t.latest_declaration_id
-             where d.type_sha256 = $1 and t.status = any($2) order by t.last_verified_at desc limit 50",
-        )
+             where d.type_sha256 = $1 and t.status in {LISTED_SQL}
+             order by t.first_verified_at desc limit $2"
+        ))
         .bind(h.to_ascii_lowercase())
-        .bind(&listed)
+        .bind(limit)
         .fetch_all(pool)
         .await?;
         m.by_hash = rows_in_order(pool, &ids).await?;
     }
-    let Some(text) = statement.map(statement_key).filter(|t| !t.is_empty()) else {
+    let Some(raw) = statement else {
         return Ok(m);
     };
+    if let Some(p) = super::statement::problem(raw) {
+        m.problem = Some(p);
+        return Ok(m);
+    }
+    let text = statement_key(raw);
     let bare = text.trim_start_matches(':').trim().to_string();
-    // The expression of the index `web_declarations_statement_key`.
-    let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
+    let wanted = super::statement::shape(raw);
+    let mut exact: Vec<Uuid> = sqlx::query_scalar(&format!(
         "select t.id from declarations d join theorems t on t.latest_declaration_id = d.id
          where md5(regexp_replace(trim(leading ': ' from trim(d.type_text)), '\\s+', ' ', 'g')) = md5($1)
            and t.status in {LISTED_SQL}
-         limit 50"
+         limit $2"
     ))
     .bind(&bare)
+    .bind(limit)
     .fetch_all(pool)
     .await?;
     let known: Vec<Uuid> = m.by_hash.iter().map(|r| r.id).collect();
-    m.by_text = rows_in_order(
-        pool,
-        &ids.into_iter()
-            .filter(|i| !known.contains(i))
-            .collect::<Vec<_>>(),
-    )
-    .await?;
-    let mut exclude: Vec<Uuid> = known;
-    exclude.extend(m.by_text.iter().map(|r| r.id));
-    // Closest statements: theorems that share the statement's distinctive words (the GIN index
-    // `theorems_search`, at most MATCH_CAP of them), ranked by trigram similarity of the text.
-    let tokens = statement_tokens(&bare);
+    exact.retain(|i| !known.contains(i));
+    let mut close: Vec<(Uuid, f64)> = Vec::new();
+    let words = match &wanted {
+        Some(w) => super::statement::words(w),
+        None => statement_tokens(&bare),
+    };
     for joiner in [" & ", " | "] {
-        if tokens.is_empty() || m.similar.len() as i64 >= limit {
+        if words.is_empty() || exact.len() as i64 >= limit && close.len() as i64 >= limit {
             break;
         }
-        let tsq = tokens
+        let tsq = words
             .iter()
             .map(|t| format!("'{t}'"))
             .collect::<Vec<_>>()
             .join(joiner);
-        let mut skip = exclude.clone();
-        skip.extend(m.similar.iter().map(|r| r.id));
-        let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
-            "with c as materialized (
-                select t.id, d.type_text from theorems t join declarations d on d.id = t.latest_declaration_id
-                where t.status in {LISTED_SQL} and t.search @@ to_tsquery('simple', $1)
-                  and not (t.id = any($2))
-                limit {MATCH_CAP})
-             select id from c order by similarity(type_text, $3) desc, id limit $4"
+        let found: Vec<(Uuid, String)> = sqlx::query_as(&format!(
+            "select t.id, coalesce(d.type_text, '') from theorems t
+             join declarations d on d.id = t.latest_declaration_id
+             where t.status in {LISTED_SQL} and t.search @@ to_tsquery('simple', $1)
+             limit {MATCH_CAP}"
         ))
         .bind(&tsq)
-        .bind(&skip)
-        .bind(&bare)
-        .bind(limit - m.similar.len() as i64)
         .fetch_all(pool)
         .await?;
-        m.similar.extend(rows_in_order(pool, &ids).await?);
+        for (id, ty) in found {
+            if known.contains(&id) || exact.contains(&id) || close.iter().any(|(c, _)| *c == id) {
+                continue;
+            }
+            let theirs = super::statement::shape(&ty);
+            match (&wanted, &theirs) {
+                (Some(a), Some(b)) if a == b => exact.push(id),
+                (Some(a), Some(b)) => {
+                    let s = super::statement::similarity(a, b);
+                    if s >= SIMILAR_AT_LEAST {
+                        close.push((id, s));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
+    exact.truncate(limit as usize);
+    m.by_shape = rows_in_order(pool, &exact).await?;
+    close.sort_by(|a, b| b.1.total_cmp(&a.1));
+    close.truncate(limit as usize);
+    let ids: Vec<Uuid> = close.iter().map(|(i, _)| *i).collect();
+    let rows = rows_in_order(pool, &ids).await?;
+    m.similar = rows
+        .into_iter()
+        .filter_map(|r| {
+            let s = close.iter().find(|(i, _)| *i == r.id)?.1;
+            Some((r, s))
+        })
+        .collect();
     Ok(m)
 }
 

@@ -377,9 +377,6 @@ pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError
     )
     .noindex();
     meta.og_type = "article";
-    if views.iter().any(|s| s.class == "run") {
-        meta.refresh = Some(10);
-    }
     let crumbs = vec![
         ("QED".to_string(), "/".to_string()),
         ("Log".to_string(), "/log".to_string()),
@@ -524,7 +521,7 @@ pub async fn attestation_json(State(st): State<Shared>, Path(id): Path<String>) 
 
 /// `/v/{id}/events`: server-sent events while a run is in progress. Each event carries the
 /// steps' statuses; the stream ends with `done` once nothing is running. Finished runs answer
-/// `done` at once. Pages without JavaScript refresh instead.
+/// `done` at once. Without JavaScript the page offers a link to reload it.
 pub async fn events(State(st): State<Shared>, Path(id): Path<String>) -> Response {
     let Ok(uuid) = Uuid::parse_str(&id) else {
         return (StatusCode::NOT_FOUND, "no such run").into_response();

@@ -12,5 +12,6 @@
     <span>Verified <time datetime="{{ row.date_iso }}">{{ row.date }}</time></span>
     {%- if let Some(r) = row.rerun %}<span>last run <time datetime="{{ r.1 }}">{{ r.0 }}</time></span>{% endif %}
     {%- if row.conditional %}<span class="tag cond">conditional</span>{% endif %}
+    {%- if let Some(e) = row.extra %}<span>{{ e }}</span>{% endif %}
   </div>
 </li>

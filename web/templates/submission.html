@@ -4,14 +4,14 @@
 <header class="stack">
   <p class="eyebrow">Submission <code>{{ id }}</code></p>
   <h1>{{ what }}</h1>
-  <p class="row"><span class="result {{ state_class }}"><span class="sq" aria-hidden="true"></span>{{ state }}</span>{% if fixture %}<span class="tag fix">Development fixture</span>{% endif %}</p>
+  <p class="row"><span class="result {{ state_class }}">{% if state_class == "pass" %}<span class="sq" aria-hidden="true"></span>{% endif %}{{ state }}</span>{% if fixture %}<span class="tag fix">Development fixture</span>{% endif %}</p>
   <p class="prose">{{ explain }}{% if let Some(p) = position %} It is number {{ p }} in the queue.{% endif %}</p>
   {%- if let Some(r) = reason %}<p class="note bad">{{ r }}</p>{% endif %}
   <dl class="kv small">
     <dt>Kind</dt><dd>{{ kind }}</dd>
     <dt>Sent</dt><dd>{{ when }}, through {{ via }}</dd>
   </dl>
-  <p class="small dim">Keep this page's address to come back to it. Search engines are asked not to index it.</p>
+  <p class="small dim">Keep this page's address to come back to it. Search engines are asked not to index it.{% if !finished %} This page does not change by itself: <a href="/submit/{{ id }}">reload it</a> to see new runs.{% endif %}</p>
 </header>
 <section class="section" aria-labelledby="h-runs">
   <header><h2 id="h-runs">Runs</h2></header>

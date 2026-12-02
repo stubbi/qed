@@ -5,12 +5,15 @@
   <p class="eyebrow">Verification run <code>{{ id }}</code></p>
   <h1 id="h-run">{{ subject }}</h1>
   <div class="row">
-    <span class="result {{ result_class }}" id="run-result"><span class="sq" aria-hidden="true"></span>{{ result }}</span>
+    <span class="result {{ result_class }}" id="run-result">{% if result_class == "pass" %}<span class="sq" aria-hidden="true"></span>{% endif %}{{ result }}</span>
     {{ strip|safe }}
     <span class="small dim">{{ steps_passed }} of {{ steps.len() }} steps passed</span>
     {%- if fixture %}<span class="tag fix">Development fixture</span>{% endif %}
   </div>
   {%- if let Some(r) = reason %}<p class="note bad">{{ r }}</p>{% endif %}
+  {%- if live %}
+  <p class="small" id="run-live" role="status">This run is in progress. The marks below follow it. <a href="/v/{{ id }}">Reload the page</a> for the logs of finished steps.</p>
+  {%- endif %}
   <div class="facts">
     <div><span>Started</span><b><time datetime="{{ started_iso }}">{{ started }}</time></b></div>
     <div><span>Duration</span><b>{{ duration }}</b></div>
@@ -34,9 +37,9 @@
       <details{% if s.open %} open{% endif %}>
         <summary>
           <i class="k {{ s.class }}" aria-hidden="true"></i>
-          <span class="sname">{{ s.index }}. {{ s.name }} <span class="sr-only">: {{ s.status }}</span></span>
+          <span class="sname">{{ s.index }}. {{ s.name }}</span>
           <span class="sdur">{{ s.duration }}</span>
-          <span class="smeta"><span>{{ s.status }}</span>{% if let Some(c) = s.exit_code %}<span>exit code {{ c }}</span>{% endif %}{% if !s.resources.is_empty() %}<span>{{ s.resources }}</span>{% endif %}</span>
+          <span class="smeta"><span class="sstatus">{{ s.status }}</span>{% if let Some(c) = s.exit_code %}<span>exit code {{ c }}</span>{% endif %}{% if !s.resources.is_empty() %}<span>{{ s.resources }}</span>{% endif %}</span>
         </summary>
         <div class="stepbody stack">
           <dl class="kv small">

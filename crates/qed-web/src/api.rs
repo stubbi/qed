@@ -1445,60 +1445,52 @@ pub async fn find_statement_json(st: &AppState, b: &FindBody) -> Result<Value, A
     }
     let limit = b.limit.unwrap_or(10).clamp(1, 50);
     let m = search::find_statement(&st.db, statement, hash, limit).await?;
-    let mut similar: Vec<Value> = m
-        .similar
-        .iter()
-        .map(|r| {
-            let mut v = serde_json::to_value(item(st, r)).unwrap_or_default();
-            v["match"] = json!("similar text");
-            v
-        })
-        .collect();
-    if let Some(text) = statement
-        && let Ok(hits) = st.pisa.search(text, 8).await
-    {
-        let seen: Vec<&str> = m
-            .by_hash
-            .iter()
-            .chain(&m.by_text)
-            .chain(&m.similar)
-            .map(|r| r.name.as_str())
-            .collect();
-        let names: Vec<String> = hits
-            .into_iter()
-            .map(|h| h.name)
-            .filter(|n| !seen.contains(&n.as_str()))
-            .collect();
-        for r in search::by_exact_names(&st.db, &names).await? {
-            let mut v = serde_json::to_value(item(st, &r)).unwrap_or_default();
-            v["match"] = json!("similar meaning (PISA search)");
-            similar.push(v);
-        }
+    Ok(statement_answer(st, &m))
+}
+
+/// What "has this been proved already?" answers, the same on the site, over REST and over MCP.
+pub fn answer_text(m: &search::StatementMatches) -> String {
+    if let Some(p) = &m.problem {
+        return format!("This does not read as a Lean statement: {p} QED compared nothing.");
     }
+    if !m.by_hash.is_empty() {
+        "Yes. QED has verified a theorem with exactly this type.".into()
+    } else if !m.by_shape.is_empty() {
+        "Probably. QED has verified a theorem whose statement is the same once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside. QED compared the statements as text, so compare the type hash to be sure.".into()
+    } else {
+        "No match. QED compared the statement as text, so this does not mean it is unproved.".into()
+    }
+}
+
+fn statement_answer(st: &AppState, m: &search::StatementMatches) -> Value {
     let exact: Vec<Value> = m
         .by_hash
         .iter()
         .map(|r| (r, "type_sha256"))
-        .chain(m.by_text.iter().map(|r| (r, "statement_text")))
+        .chain(m.by_shape.iter().map(|r| (r, "same_statement")))
         .map(|(r, how)| {
-            let mut v = serde_json::to_value(item(st, r)).unwrap_or_default();
+            let mut v = json!(item(st, r));
             v["match"] = json!(how);
             v
         })
         .collect();
-    let answer = if !m.by_hash.is_empty() {
-        "Yes. QED has verified a theorem with exactly this type."
-    } else if !m.by_text.is_empty() {
-        "Probably. QED has verified a theorem whose statement reads the same. Compare the type hash to be sure, since the same text can elaborate differently under other imports."
-    } else {
-        "QED has not verified this statement. The closest verified statements are listed."
-    };
-    Ok(json!({
-        "answer": answer,
+    let similar: Vec<Value> = m
+        .similar
+        .iter()
+        .map(|(r, score)| {
+            let mut v = json!(item(st, r));
+            v["match"] = json!("similar_statement");
+            v["score"] = json!((score * 100.0).round() / 100.0);
+            v
+        })
+        .collect();
+    json!({
+        "answer": answer_text(m),
+        "parsed": m.problem.is_none(),
         "exact": exact,
         "similar": similar,
-        "note": "Matches are by the exported type's SHA-256 first, then by statement text with whitespace and the name removed, then by text similarity and PISA search. Only theorems QED verified are searched.",
-    }))
+        "note": "QED matches by the exported type's SHA-256, then by the statement's text once the theorem name, the names of bound variables and notation such as Nat for ℕ are set aside, then by text similarity with a score from 0 to 1. QED does not elaborate the statement. Only theorems QED verified are searched.",
+    })
 }
 
 /// `POST /api/v1/statements/find`
