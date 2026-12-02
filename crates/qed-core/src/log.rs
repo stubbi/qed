@@ -22,7 +22,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256};
 
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 pub const HEAD_DOMAIN: &str = "qed-log-head/v1";
@@ -100,6 +100,23 @@ pub fn verify_chain(entries: &[Entry]) -> Result<Option<Entry>, ChainError> {
     Ok(prev.cloned())
 }
 
+/// A signing key from the operating system's random source. The seed comes from `rand_core`'s
+/// `OsRng`, so the key does not depend on which `rand_core` the signature library uses.
+pub fn random_signing_key() -> SigningKey {
+    let mut seed = [0u8; 32];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut seed);
+    SigningKey::from_bytes(&seed)
+}
+
+/// The SHA-512 state Ed25519ph signs and verifies (RFC 8032), in the digest type of the signature
+/// library.
+pub fn ed25519ph_prehash(message: &[u8]) -> ed25519_dalek::Sha512 {
+    use ed25519_dalek::Digest as _;
+    let mut h = ed25519_dalek::Sha512::new();
+    h.update(message);
+    h
+}
+
 /// The id QED publishes for a public key.
 pub fn key_id(key: &VerifyingKey) -> String {
     let h = hex::encode(Sha256::digest(key.as_bytes()));
@@ -145,7 +162,7 @@ impl LogSigner {
 
     pub fn generate() -> LogSigner {
         LogSigner {
-            key: SigningKey::generate(&mut rand_core::OsRng),
+            key: random_signing_key(),
         }
     }
 
@@ -173,9 +190,7 @@ impl LogSigner {
 
     /// Ed25519ph over SHA-512 of `message`, for Rekor's `hashedrekord`.
     pub fn sign_prehashed(&self, message: &[u8]) -> anyhow::Result<Signature> {
-        let mut h = Sha512::new();
-        h.update(message);
-        Ok(self.key.sign_prehashed(h, None)?)
+        Ok(self.key.sign_prehashed(ed25519ph_prehash(message), None)?)
     }
 
     /// Any message, for other QED records signed with this key (witness keys sign with their own).
@@ -303,10 +318,73 @@ mod tests {
         let s = LogSigner::generate();
         let msg = head_message(1, GENESIS);
         let sig = s.sign_prehashed(msg.as_bytes()).unwrap();
-        let mut h = Sha512::new();
-        h.update(msg.as_bytes());
-        assert!(s.verifying_key().verify_prehashed(h, None, &sig).is_ok());
+        assert!(
+            s.verifying_key()
+                .verify_prehashed(ed25519ph_prehash(msg.as_bytes()), None, &sig)
+                .is_ok()
+        );
         // and it is not a plain signature over the message
         assert!(s.verifying_key().verify(msg.as_bytes(), &sig).is_err());
+    }
+
+    /// A key, a head and its signatures made with ed25519-dalek 2.2.0, and checked with OpenSSL
+    /// (`openssl pkeyutl -verify -rawin`). Heads signed before a change of the signing library must
+    /// still verify, and the same key must keep its id, its published form and its signatures.
+    #[test]
+    fn a_head_signed_with_ed25519_dalek_2_still_verifies() {
+        const PRIVATE_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIHFlZCBsb2cga2V5IGZpeHR1cmUsIGRhbGVrIDIuMi4w\n-----END PRIVATE KEY-----\n";
+        const PUBLIC_KEY: &str = "2khmXWxpGWhrccEXEhHgjx2o70ADL6IRrcdduiBkaG4=";
+        const PUBLIC_KEY_PEM: &str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA2khmXWxpGWhrccEXEhHgjx2o70ADL6IRrcdduiBkaG4=\n-----END PUBLIC KEY-----\n";
+        const KEY_ID: &str = "ed25519:7b1a8e5ee338a8d9";
+        const HEAD: &str = "8452607dbf40809e2d4ed9b6859e280325cc7cbd8d6e6dfd8696c3d2b9235f16";
+        const SIGNATURE: &str = "nFjaS/QszJdMcdDDbuFeZrvTiV3ilMx/3SE/o5ixx3+RUduDs6g3ZYcF8NskycJhd//VE4aXJmdM+5cOb4//DQ==";
+        const PREHASHED: &str = "9i7GGK3JkeXmqYAYyJr4Tfy7B/ygQRSqA7pdrhpmCC4WkC7oOzHcoBfXdfXU1MP9OSlwfBV8KpXTjS1a6OMwDQ==";
+        const WITNESS_MESSAGE_SIGNATURE: &str = "KE0Jvx2CkZgrBsq9i66s83WxTL6tmt5brpJTTSIXgim+Xv+nsuFz+vW5ssjLFUgvQ4tOWq/bkAPftQlXxOlNBA==";
+
+        let old = SignedHead {
+            seq: 42,
+            head: HEAD.into(),
+            key_id: KEY_ID.into(),
+            signature: SIGNATURE.into(),
+        };
+        let published = parse_public_key(PUBLIC_KEY).unwrap();
+        assert!(verify_head(&published, &old));
+        let mut tampered = old.clone();
+        tampered.seq = 43;
+        assert!(!verify_head(&published, &tampered));
+
+        let s = LogSigner::from_pkcs8_pem(PRIVATE_KEY_PEM).unwrap();
+        assert_eq!(
+            s.seed_base64(),
+            B64.encode(b"qed log key fixture, dalek 2.2.0")
+        );
+        assert_eq!(s.key_id(), KEY_ID);
+        assert_eq!(
+            publish_key(&s.verifying_key()).unwrap(),
+            PublishedKey {
+                key_id: KEY_ID.into(),
+                algorithm: "ed25519".into(),
+                public_key: PUBLIC_KEY.into(),
+                public_key_pem: PUBLIC_KEY_PEM.into(),
+            }
+        );
+        assert_eq!(s.sign_head(42, HEAD), old);
+        let msg = head_message(42, HEAD);
+        let ph = s.sign_prehashed(msg.as_bytes()).unwrap();
+        assert_eq!(B64.encode(ph.to_bytes()), PREHASHED);
+        let old_ph = Signature::from_slice(&B64.decode(PREHASHED).unwrap()).unwrap();
+        assert!(
+            published
+                .verify_prehashed(ed25519ph_prehash(msg.as_bytes()), None, &old_ph)
+                .is_ok()
+        );
+        let witness = b"qed-witness-run/v1\nfixture";
+        assert_eq!(
+            B64.encode(s.sign(witness).to_bytes()),
+            WITNESS_MESSAGE_SIGNATURE
+        );
+        let old_witness =
+            Signature::from_slice(&B64.decode(WITNESS_MESSAGE_SIGNATURE).unwrap()).unwrap();
+        assert!(published.verify_strict(witness, &old_witness).is_ok());
     }
 }

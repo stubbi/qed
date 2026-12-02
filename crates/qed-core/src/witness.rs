@@ -401,7 +401,7 @@ pub fn agreement(
 
 /// A random witness key, as `qed-verify witness keygen` makes one.
 pub fn generate_key() -> SigningKey {
-    SigningKey::generate(&mut rand_core::OsRng)
+    crate::log::random_signing_key()
 }
 
 /// The digest of a payload's subject, as a witness computes it before running.
