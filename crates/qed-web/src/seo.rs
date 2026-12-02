@@ -198,7 +198,7 @@ fn atom(
 ) -> String {
     let updated = rows
         .first()
-        .and_then(|r| r.last_verified_at)
+        .and_then(|r| r.first_verified_at)
         .map(|t| util::rfc3339(&t))
         .unwrap_or_else(|| "2026-01-01T00:00:00Z".into());
     let mut s = format!(
@@ -211,14 +211,12 @@ fn atom(
     );
     for r in rows {
         let url = st.cfg.url(&util::slug_path(&r.slug));
+        // One entry per theorem, dated by its first verification: a feed of new results.
         let when = r
-            .last_verified_at
+            .first_verified_at
             .map(|t| util::rfc3339(&t))
             .unwrap_or_else(|| updated.clone());
-        let id = format!(
-            "{url}#run-{}",
-            r.verification_id.map(|v| v.to_string()).unwrap_or_default()
-        );
+        let id = url.clone();
         let status = if r.status == "conditional" {
             "Verified, conditional"
         } else {
@@ -229,24 +227,18 @@ fn atom(
             xml(&format!("{} ({})", r.name, r.project_name)),
             xml(&id),
             xml(&url),
-            xml(&format!("{status} by QED on {}. Lean statement: {}", util::day_opt(&r.last_verified_at), util::clip(r.type_text.as_deref().unwrap_or(""), 300)))
+            xml(&format!("{status} by QED on {}. Lean statement: {}", util::day_opt(&r.first_verified_at), util::clip(crate::pages::list_statement(r.type_text.as_deref().unwrap_or("")), 300)))
         ));
     }
     s.push_str("</feed>\n");
     s
 }
 
-/// `/feed.xml`: recently verified theorems.
+/// `/feed.xml`: the theorems QED verified most recently for the first time.
 pub async fn feed(State(st): State<Shared>) -> Response {
     match theorems::recent(&st.db, None, 50).await {
         Ok(rows) => text(
-            atom(
-                &st,
-                "QED: recently verified theorems",
-                "/feed.xml",
-                "/",
-                &rows,
-            ),
+            atom(&st, "QED: newly verified theorems", "/feed.xml", "/", &rows),
             "application/atom+xml; charset=utf-8",
             600,
         ),
@@ -254,7 +246,7 @@ pub async fn feed(State(st): State<Shared>) -> Response {
     }
 }
 
-/// `/p/{slug}/feed.xml`: one project's recently verified theorems.
+/// `/p/{slug}/feed.xml`: one project's newly verified theorems.
 pub async fn project_feed(State(st): State<Shared>, Path(slug): Path<String>) -> Response {
     let Ok(Some(p)) = registry::project(&st.db, &slug).await else {
         return (StatusCode::NOT_FOUND, "no such project").into_response();
@@ -300,7 +292,7 @@ pub async fn llms(State(st): State<Shared>) -> Response {
          - [Sources]({o}/s.md): where candidates come from and their licences\n\
          - [About]({o}/about.md): what a verification checks and what it does not\n\n\
          ## Optional\n\n\
-         - [Recently verified]({o}/index.md): the newest listed theorems\n\
+         - [Newly verified]({o}/index.md): the theorems QED verified most recently for the first time\n\
          - [Data]({o}/data): the export of every listed theorem as JSON lines\n\
          - [Sitemap]({o}/sitemap.xml)\n",
         util::n(listed)

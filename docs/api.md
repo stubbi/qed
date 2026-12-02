@@ -132,8 +132,8 @@ $ curl -s -X POST http://127.0.0.1:8791/api/v1/submissions -H 'content-type: app
 
 The answer is `202 Accepted`. The same repository and commit sent again gives
 `"already_submitted": true` and a new submission id for the same candidate. A pair is
-`{"kind": "pair", "challenge": "…", "solution": "…"}`, each file at most 256 kB. `contact` is
-optional and never shown.
+`{"kind": "pair", "challenge": "…", "solution": "…"}`, each file at most 256 kB. QED sends no email: follow a
+submission with `GET /api/v1/submissions/{id}` or the MCP tool `get_submission`.
 
 ## Errors
 

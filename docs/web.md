@@ -11,7 +11,7 @@ thing, breadcrumbs say where it sits, and it links back to search.
 
 | Address | Page | Indexed |
 | --- | --- | --- |
-| `/` | Search first, what QED is in one paragraph, counts from the database, recently verified theorems, fields, sources | yes |
+| `/` | Search first, what QED is in one paragraph, counts from the database, newly verified theorems (by first verification), fields, sources | yes |
 | `/t/{project}/{Lean.Name}` | A theorem. `.md` or `Accept: text/markdown` gives markdown | listed theorems only |
 | `/p`, `/p/{project}` | Projects; one project with its namespaces, modules and theorems by name. `?ns=Nat.Prime` or `?module=Mathlib.Data.Nat` narrows it, `?status=` filters, `?from=` jumps to a name, `?after=` continues | the project, a namespace and a module yes; `?status=`, `?from=`, `?after=` and module groups no |
 | `/p/{project}/b/{commit}` | One build of a project and its runs | no |

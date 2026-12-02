@@ -21,6 +21,10 @@ pub struct Filters {
     pub project: Option<String>,
     pub field: Option<Vec<String>>,
     pub status: Option<String>,
+    /// First verified at or after this time.
+    pub first_verified_after: Option<chrono::DateTime<chrono::Utc>>,
+    /// Last run at or after this time.
+    pub verified_after: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// A page of search results.
@@ -158,6 +162,12 @@ fn push_filters(b: &mut QueryBuilder<'_, Postgres>, filters: &Filters) {
     }
     if let Some(f) = &filters.field {
         b.push(" and t.fields && ").push_bind(f.clone());
+    }
+    if let Some(d) = filters.first_verified_after {
+        b.push(" and t.first_verified_at >= ").push_bind(d);
+    }
+    if let Some(d) = filters.verified_after {
+        b.push(" and t.last_verified_at >= ").push_bind(d);
     }
 }
 

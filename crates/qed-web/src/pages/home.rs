@@ -148,7 +148,7 @@ async fn home_markdown(st: &Shared, latest: &[theorems::TheoremRow], listed: i64
          QED checks the Lean statement shown on each page. It does not check whether a statement means what its \
          authors say about it in prose.\n\n\
          - Search: {}/search?q=...\n- REST API: {}/api (OpenAPI at {}/api/openapi.json)\n- MCP server: {}/mcp\n\
-         - The log and its signed head: {}/log\n\n## Recently verified\n\n",
+         - The log and its signed head: {}/log\n\n## Newly verified\n\n",
         util::n(listed),
         st.cfg.origin,
         st.cfg.origin,
@@ -163,7 +163,7 @@ async fn home_markdown(st: &Shared, latest: &[theorems::TheoremRow], listed: i64
             st.cfg.origin,
             util::slug_path(&r.slug),
             r.project_name,
-            util::day_opt(&r.last_verified_at),
+            util::day_opt(&r.first_verified_at),
             if r.status == "conditional" {
                 ", conditional"
             } else {

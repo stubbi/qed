@@ -2,7 +2,7 @@
 //! `{"error": {"code", "message", "next"}}` with a status that matches the code.
 
 use axum::Json;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{MatchedPath, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -31,6 +31,17 @@ pub struct ApiError {
     pub message: String,
     pub next: String,
     pub fields: Vec<Invalid>,
+    /// Hints that only some errors carry, boxed to keep the error small.
+    pub hints: Option<Box<Hints>>,
+}
+
+/// What to do next over MCP, when it differs from `next`, and up to three things the caller may
+/// have meant: names, slugs or parameters.
+#[derive(Debug, Default)]
+pub struct Hints {
+    pub next_mcp: Option<String>,
+    pub did_you_mean: Vec<Value>,
+    /// Response headers, such as the rate limit or `Retry-After`.
     pub headers: Vec<(&'static str, String)>,
 }
 
@@ -47,8 +58,32 @@ impl ApiError {
             message: message.into(),
             next: next.into(),
             fields: vec![],
-            headers: vec![],
+            hints: None,
         }
+    }
+    /// The next step for an agent on MCP: which tool to call.
+    pub fn mcp(mut self, next: impl Into<String>) -> ApiError {
+        self.hints.get_or_insert_default().next_mcp = Some(next.into());
+        self
+    }
+    pub fn suggest(mut self, items: Vec<Value>) -> ApiError {
+        self.hints.get_or_insert_default().did_you_mean = items.into_iter().take(3).collect();
+        self
+    }
+    pub fn header(&mut self, name: &'static str, value: String) {
+        self.hints
+            .get_or_insert_default()
+            .headers
+            .push((name, value));
+    }
+    pub fn next_mcp(&self) -> Option<&str> {
+        self.hints.as_ref().and_then(|h| h.next_mcp.as_deref())
+    }
+    pub fn did_you_mean(&self) -> &[Value] {
+        self.hints
+            .as_ref()
+            .map(|h| h.did_you_mean.as_slice())
+            .unwrap_or(&[])
     }
     pub fn not_found(message: impl Into<String>, next: impl Into<String>) -> ApiError {
         ApiError::new(StatusCode::NOT_FOUND, "not_found", message, next)
@@ -73,7 +108,7 @@ impl ApiError {
             message,
             next,
             fields,
-            headers: vec![],
+            hints: None,
         }
     }
     pub fn limited(d: &Decision, what: &str) -> ApiError {
@@ -89,7 +124,7 @@ impl ApiError {
                 d.reset.max(1)
             ),
         );
-        e.headers = d.headers();
+        e.hints.get_or_insert_default().headers = d.headers();
         e
     }
     pub fn unavailable(message: impl Into<String>, next: impl Into<String>) -> ApiError {
@@ -109,7 +144,7 @@ impl From<sqlx::Error> for ApiError {
             "The registry database did not answer.",
             "Send the request again in a minute. GET /api/v1/status says whether the database is up.",
         );
-        a.headers.push(("retry-after", "60".into()));
+        a.header("retry-after", "60".into());
         a
     }
 }
@@ -121,8 +156,11 @@ impl IntoResponse for ApiError {
         if !self.fields.is_empty() {
             body["error"]["fields"] = json!(self.fields.iter().map(|f| json!({"field": f.field, "code": f.code, "message": f.message, "next": f.next})).collect::<Vec<_>>());
         }
+        if !self.did_you_mean().is_empty() {
+            body["error"]["did_you_mean"] = json!(self.did_you_mean());
+        }
         let mut resp = (self.status, Json(body)).into_response();
-        for (k, v) in self.headers {
+        for (k, v) in self.hints.map(|h| h.headers).unwrap_or_default() {
             if let Ok(v) = HeaderValue::from_str(&v) {
                 resp.headers_mut().insert(k, v);
             }
@@ -168,6 +206,68 @@ pub async fn read_limits(
     next.run(req).await
 }
 
+/// The query parameters each endpoint takes. Any other parameter is refused, so that a typo such
+/// as `since=` does not silently return everything.
+const PARAMS: &[(&str, &[&str])] = &[
+    ("/theorems", LIST_PARAMS),
+    ("/statements/find", &["statement", "type_sha256", "limit"]),
+    ("/log/entries", &["after", "limit"]),
+];
+
+/// Refuse query parameters an endpoint does not take, naming the ones it does.
+pub async fn known_params(path: MatchedPath, req: Request, next: Next) -> Response {
+    let route = path.as_str().trim_start_matches("/api/v1");
+    let allowed: &[&str] = PARAMS
+        .iter()
+        .find(|(p, _)| *p == route)
+        .map(|(_, a)| *a)
+        .unwrap_or(&[]);
+    if let Some(query) = req.uri().query() {
+        for (k, _) in url::form_urlencoded::parse(query.as_bytes()) {
+            if !allowed.contains(&k.as_ref()) {
+                let next_step = if allowed.is_empty() {
+                    format!("{} takes no query parameters.", path.as_str())
+                } else {
+                    format!("{} takes: {}.", path.as_str(), allowed.join(", "))
+                };
+                let near: Vec<Value> = allowed
+                    .iter()
+                    .filter(|a| a.contains(k.as_ref()) || k.contains(*a))
+                    .map(|a| Value::String(a.to_string()))
+                    .collect();
+                return ApiError::bad_request(format!("Unknown parameter {k}."), next_step)
+                    .suggest(near)
+                    .into_response();
+            }
+        }
+    }
+    next.run(req).await
+}
+
+/// `Query` whose errors are the API's JSON errors.
+pub struct ApiQuery<T>(pub T);
+
+impl<T, S> axum::extract::FromRequestParts<S> for ApiQuery<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(v)) => Ok(ApiQuery(v)),
+            Err(e) => Err(ApiError::bad_request(
+                format!("The query string does not parse: {}.", e.body_text()),
+                "Check the types: limit is a number, dates are 2026-12-01 or RFC 3339.",
+            )),
+        }
+    }
+}
+
 /// The API's fallback: a JSON 404 that lists where to look.
 pub async fn not_found() -> ApiError {
     ApiError::not_found(
@@ -180,7 +280,8 @@ fn cursor_encode(kind: char, key: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("{kind}:{key}"))
 }
 
-/// The key inside a cursor of `kind`: `s` for ranked search results, `r` for newest-first lists.
+/// The key inside a cursor of `kind`: `s` for ranked search results, `n` for lists by first
+/// verification, `r` for lists by last run.
 fn cursor_decode(c: Option<&str>, kind: char) -> Result<Option<String>, ApiError> {
     let Some(c) = c.filter(|c| !c.is_empty()) else {
         return Ok(None);
@@ -210,78 +311,182 @@ pub struct TheoremPage {
     pub capped: bool,
     /// True when no theorem matched every word, and these match some of them.
     pub partial: bool,
+    pub sort: Option<theorems::Sort>,
     pub next_cursor: Option<String>,
 }
 
-/// Ranked matches for `q`, or with no `q` the newest verified theorems, filtered. Both page by
-/// keyset cursor.
+/// What a caller asked for, as the REST API and the MCP tools receive it.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ListRequest {
+    pub q: Option<String>,
+    pub project: Option<String>,
+    pub field: Option<String>,
+    pub status: Option<String>,
+    pub sort: Option<String>,
+    pub first_verified_after: Option<String>,
+    pub verified_after: Option<String>,
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
+}
+
+/// The parameters `GET /api/v1/theorems` takes.
+pub const LIST_PARAMS: &[&str] = &[
+    "q",
+    "project",
+    "field",
+    "status",
+    "sort",
+    "first_verified_after",
+    "verified_after",
+    "limit",
+    "cursor",
+];
+
+fn some(v: &Option<String>) -> Option<&str> {
+    v.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// A date as `2026-12-01` (midnight UTC) or RFC 3339.
+pub fn parse_date(name: &str, v: &str) -> Result<chrono::DateTime<chrono::Utc>, ApiError> {
+    if let Ok(d) = chrono::DateTime::parse_from_rfc3339(v) {
+        return Ok(d.with_timezone(&chrono::Utc));
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d")
+        && let Some(t) = d.and_hms_opt(0, 0, 0)
+    {
+        return Ok(t.and_utc());
+    }
+    Err(ApiError::bad_request(
+        format!("{name} {v} is not a date."),
+        format!("Give {name} as a day, 2026-12-01, or a time in RFC 3339, 2026-12-01T09:00:00Z."),
+    ))
+}
+
+/// The project a caller named, in any letter case, or a 404 that suggests near slugs.
+pub async fn resolve_project(st: &AppState, slug: &str) -> Result<registry::Project, ApiError> {
+    if let Some(p) = registry::project_any_case(&st.db, slug).await? {
+        return Ok(p);
+    }
+    let near = registry::project_suggestions(&st.db, slug, 3).await?;
+    let hint = match near.first() {
+        Some(n) => format!("Did you mean {n}? "),
+        None => String::new(),
+    };
+    Err(ApiError::not_found(
+        format!("QED has no project {slug}."),
+        format!("{hint}GET /api/v1/projects lists every project with verified theorems."),
+    )
+    .mcp(format!(
+        "{hint}Call search_theorems without a project to search them all."
+    ))
+    .suggest(near.into_iter().map(Value::String).collect()))
+}
+
+/// Ranked matches for `q`, or with no `q` the newest verified theorems (by first verification,
+/// or by last run with `sort=last_verified`), filtered. Both page by keyset cursor.
 pub async fn theorem_page(
     st: &AppState,
-    q: &str,
-    filters: &search::Filters,
-    field: Option<&str>,
-    limit: i64,
-    cursor: Option<&str>,
+    req: &ListRequest,
+    default_limit: i64,
 ) -> Result<TheoremPage, ApiError> {
-    if !q.trim().is_empty() {
+    let limit = limit_of(req.limit, default_limit)?;
+    let q = some(&req.q).unwrap_or("").to_string();
+    if let Some(s) = some(&req.status)
+        && !read::LISTED.contains(&s)
+    {
+        return Err(ApiError::bad_request(
+            format!("status {s} is not listed."),
+            "Use verified or conditional. Theorems that are pending or failed are not listed; a submission's status is at GET /api/v1/submissions/{id}.",
+        ));
+    }
+    let field = some(&req.field);
+    if let Some(f) = field
+        && fields::field(f).is_none()
+    {
+        return Err(ApiError::bad_request(
+            format!("There is no field {f}."),
+            "Field ids look like mathematics/number-theory. GET /api/v1/fields lists them.",
+        ));
+    }
+    let sort = match some(&req.sort) {
+        None => None,
+        Some(s) => Some(theorems::Sort::parse(s).ok_or_else(|| {
+            ApiError::bad_request(
+                format!("sort {s} is not known."),
+                "Use first_verified (new results first, the default without q) or last_verified (latest runs first).",
+            )
+        })?),
+    };
+    let first_verified_after = some(&req.first_verified_after)
+        .map(|v| parse_date("first_verified_after", v))
+        .transpose()?;
+    let verified_after = some(&req.verified_after)
+        .map(|v| parse_date("verified_after", v))
+        .transpose()?;
+    let project = match some(&req.project) {
+        Some(slug) => Some(resolve_project(st, slug).await?),
+        None => None,
+    };
+    let cursor = some(&req.cursor);
+    if !q.is_empty() && sort.is_none() {
+        let filters = search::Filters {
+            project: project.as_ref().map(|p| p.slug.clone()),
+            field: field.map(fields::matching_ids),
+            status: some(&req.status).map(String::from),
+            first_verified_after,
+            verified_after,
+        };
         let after = match cursor_decode(cursor, 's')? {
-            Some(k) => Some(search::SearchKey::decode(&k).ok_or_else(|| {
-                ApiError::bad_request(
-                    "The cursor is not one QED gave out.",
-                    "Pass back next_cursor exactly, or leave cursor out to start again.",
-                )
-            })?),
+            Some(k) => Some(search::SearchKey::decode(&k).ok_or_else(bad_cursor)?),
             None => None,
         };
-        let r = search::search(&st.db, q, filters, after, limit).await?;
+        let r = search::search(&st.db, &q, &filters, after, limit).await?;
         return Ok(TheoremPage {
             total: Some(r.total),
             capped: r.capped,
             partial: r.partial,
+            sort: None,
             next_cursor: r.next.map(|k| cursor_encode('s', &k.encode())),
             rows: r.rows,
         });
     }
-    let after = match cursor_decode(cursor, 'r')? {
-        Some(k) => Some(theorems::RecentKey::decode(&k).ok_or_else(|| {
-            ApiError::bad_request(
-                "The cursor is not one QED gave out.",
-                "Pass back next_cursor exactly, or leave cursor out to start again.",
-            )
-        })?),
+    if !q.is_empty() {
+        return Err(ApiError::bad_request(
+            "sort applies to lists without q.",
+            "Leave out sort to rank matches for q, or leave out q to list theorems by date.",
+        ));
+    }
+    let sort = sort.unwrap_or_default();
+    let kind = match sort {
+        theorems::Sort::FirstVerified => 'n',
+        theorems::Sort::LastVerified => 'r',
+    };
+    let after = match cursor_decode(cursor, kind)? {
+        Some(k) => Some(theorems::RecentKey::decode(&k).ok_or_else(bad_cursor)?),
         None => None,
     };
-    let project = match &filters.project {
-        Some(slug) => Some(registry::project(&st.db, slug).await?.ok_or_else(|| {
-            ApiError::not_found(
-                format!("QED has no project {slug}."),
-                "GET /api/v1/projects lists every project with verified theorems.",
-            )
-        })?),
-        None => None,
+    let filter = theorems::RecentFilter {
+        project: project.as_ref().map(|p| p.id),
+        fields: field.map(fields::matching_ids),
+        status: some(&req.status).map(String::from),
+        first_verified_after,
+        verified_after,
     };
-    let rows = theorems::recent_page(
-        &st.db,
-        project.as_ref().map(|p| p.id),
-        filters.field.as_deref(),
-        filters.status.as_deref(),
-        after,
-        limit + 1,
-    )
-    .await?;
+    let rows = theorems::recent_page(&st.db, &filter, sort, after, limit + 1).await?;
     let more = rows.len() as i64 > limit;
     let rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
-    let total = match (&project, field, &filters.status) {
-        (Some(p), None, None) => Some(p.theorems),
-        (None, Some(f), None) => Some(stats::field(&st.db, f).await?),
-        (None, None, None) => st.counts().await.ok().map(|c| c.verified + c.conditional),
+    let dated = first_verified_after.is_some() || verified_after.is_some();
+    let total = match (&project, field, some(&req.status), dated) {
+        (Some(p), None, None, false) => Some(p.theorems),
+        (None, Some(f), None, false) => Some(stats::field(&st.db, f).await?),
+        (None, None, None, false) => st.counts().await.ok().map(|c| c.verified + c.conditional),
         _ => None,
     };
     Ok(TheoremPage {
         next_cursor: if more {
             rows.last()
-                .and_then(theorems::RecentKey::of)
-                .map(|k| cursor_encode('r', &k.encode()))
+                .and_then(|r| theorems::RecentKey::of(r, sort))
+                .map(|k| cursor_encode(kind, &k.encode()))
         } else {
             None
         },
@@ -289,6 +494,29 @@ pub async fn theorem_page(
         total,
         capped: false,
         partial: false,
+        sort: Some(sort),
+    })
+}
+
+fn bad_cursor() -> ApiError {
+    ApiError::bad_request(
+        "The cursor is not one QED gave out.",
+        "Pass back next_cursor exactly, or leave cursor out to start again.",
+    )
+}
+
+/// The JSON of a page, the same over REST and MCP.
+pub fn page_json(st: &AppState, page: &TheoremPage) -> Value {
+    json!({
+        "items": page.rows.iter().map(|x| item(st, x)).collect::<Vec<_>>(),
+        "total": page.total,
+        "total_is_lower_bound": page.capped,
+        "order": match page.sort {
+            None => "relevance",
+            Some(s) => s.as_str(),
+        },
+        "matched": page.sort.is_none().then_some(if page.partial { "some words" } else { "every word" }),
+        "next_cursor": page.next_cursor,
     })
 }
 
@@ -304,43 +532,91 @@ fn limit_of(l: Option<i64>, default: i64) -> Result<i64, ApiError> {
 }
 
 /// A theorem in a list.
+/// A theorem as every list, search and lookup over REST and MCP returns it.
 #[derive(Serialize)]
 pub struct TheoremItem {
-    pub name: String,
     pub project: String,
+    pub name: String,
+    /// `{project}/{name}`: the stable id of the theorem.
     pub slug: String,
     pub url: String,
     pub api_url: String,
     pub status: String,
-    pub statement: Option<String>,
+    /// The declaration as Lean checked it: `theorem Name binders : type`.
+    pub statement: String,
     pub module: Option<String>,
-    pub verified_at: Option<String>,
+    /// When QED first verified it.
+    pub first_verified_at: Option<String>,
+    /// When QED last ran it.
+    pub last_verified_at: Option<String>,
     pub kernels_accepted: usize,
     pub kernels: usize,
     /// Axioms beyond propext, Classical.choice and Quot.sound; empty for a verified theorem.
     pub nonstandard_axioms: Vec<String>,
-    /// The run behind the status: its record and its sealed attestation.
-    pub verification: Option<String>,
-    pub verification_api_url: Option<String>,
+    /// The run behind the status.
+    pub verification: Option<VerificationRef>,
 }
 
-pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
-    let ks = kernels::from_json(r.kernels.as_ref().unwrap_or(&Value::Null));
-    let (acc, _, _) = kernels::summary(&ks);
-    let path = util::slug_path(&r.slug);
-    TheoremItem {
-        name: r.name.clone(),
-        project: r.project_slug.clone(),
-        slug: r.slug.clone(),
+/// A run another record points to.
+#[derive(Serialize)]
+pub struct VerificationRef {
+    pub id: Uuid,
+    pub url: String,
+    pub api_url: String,
+}
+
+/// A theorem another record points to.
+#[derive(Serialize)]
+pub struct TheoremRef {
+    pub project: String,
+    pub name: String,
+    pub slug: String,
+    pub url: String,
+    pub api_url: String,
+}
+
+pub fn verification_ref(st: &AppState, id: Uuid) -> VerificationRef {
+    VerificationRef {
+        id,
+        url: st.cfg.url(&format!("/v/{id}")),
+        api_url: st.cfg.url(&format!("/api/v1/verifications/{id}")),
+    }
+}
+
+/// A reference from a slug, `{project}/{name}`.
+pub fn theorem_ref(st: &AppState, project: &str, name: &str) -> TheoremRef {
+    let path = util::theorem_path(project, name);
+    TheoremRef {
+        project: project.to_string(),
+        name: name.to_string(),
+        slug: format!("{project}/{name}"),
         url: st.cfg.url(&path),
         api_url: st.cfg.url(&format!(
             "/api/v1/theorems{}",
             path.trim_start_matches("/t")
         )),
+    }
+}
+
+pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
+    let ks = kernels::from_json(r.kernels.as_ref().unwrap_or(&Value::Null));
+    let (acc, _, _) = kernels::summary(&ks);
+    let at = theorem_ref(st, &r.project_slug, &r.name);
+    TheoremItem {
+        project: at.project,
+        name: at.name,
+        slug: r.slug.clone(),
+        url: at.url,
+        api_url: at.api_url,
         status: r.status.clone(),
-        statement: r.type_text.clone(),
+        statement: crate::render::lean_statement(
+            r.kind.as_deref().unwrap_or("theorem"),
+            &r.name,
+            r.type_text.as_deref().unwrap_or(""),
+        ),
         module: r.module.clone(),
-        verified_at: r.last_verified_at.as_ref().map(util::rfc3339),
+        first_verified_at: r.first_verified_at.as_ref().map(util::rfc3339),
+        last_verified_at: r.last_verified_at.as_ref().map(util::rfc3339),
         kernels_accepted: acc,
         kernels: ks.len(),
         nonstandard_axioms: r
@@ -350,100 +626,142 @@ pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
             .filter(|a| !read::is_standard_axiom(a))
             .cloned()
             .collect(),
-        verification: r.verification_id.map(|v| v.to_string()),
-        verification_api_url: r
-            .verification_id
-            .map(|v| st.cfg.url(&format!("/api/v1/verifications/{v}"))),
+        verification: r.verification_id.map(|v| verification_ref(st, v)),
     }
-}
-
-#[derive(Deserialize, Default)]
-pub struct ListQuery {
-    pub q: Option<String>,
-    pub project: Option<String>,
-    pub field: Option<String>,
-    pub status: Option<String>,
-    pub limit: Option<i64>,
-    pub cursor: Option<String>,
 }
 
 /// `GET /api/v1/theorems`
-pub async fn list_theorems(State(st): State<Shared>, Query(q): Query<ListQuery>) -> ApiResult {
-    let limit = limit_of(q.limit, 20)?;
-    if let Some(s) = q.status.as_deref().filter(|s| !s.is_empty())
-        && !read::LISTED.contains(&s)
-    {
-        return Err(ApiError::bad_request(
-            format!("status {s} is not listed."),
-            "Use verified or conditional. Theorems that are pending or failed are not listed; a submission's status is at GET /api/v1/submissions/{id}.",
-        ));
-    }
-    if let Some(f) = q.field.as_deref().filter(|f| !f.is_empty())
-        && fields::field(f).is_none()
-    {
-        return Err(ApiError::bad_request(
-            format!("There is no field {f}."),
-            "GET /api/v1/fields lists the field ids.",
-        ));
-    }
-    let filters = search::Filters {
-        project: q.project.clone().filter(|p| !p.is_empty()),
-        field: q
-            .field
-            .clone()
-            .filter(|f| !f.is_empty())
-            .map(|f| fields::matching_ids(&f)),
-        status: q.status.clone().filter(|s| !s.is_empty()),
-    };
+pub async fn list_theorems(
+    State(st): State<Shared>,
+    ApiQuery(q): ApiQuery<ListRequest>,
+) -> ApiResult {
+    let page = theorem_page(&st, &q, 20).await?;
+    let mut out = page_json(&st, &page);
     let text = q.q.clone().unwrap_or_default();
-    let field = q.field.as_deref().filter(|f| !f.is_empty());
-    let page = theorem_page(&st, &text, &filters, field, limit, q.cursor.as_deref()).await?;
-    ok(json!({
-        "items": page.rows.iter().map(|x| item(&st, x)).collect::<Vec<_>>(),
-        "total": page.total,
-        "total_is_lower_bound": page.capped,
-        "matched": (!text.trim().is_empty()).then_some(if page.partial { "some words" } else { "every word" }),
-        "order": if text.trim().is_empty() { "newest" } else { "relevance" },
-        "next_cursor": page.next_cursor,
-    }))
+    if q.cursor.is_none() && text.trim().len() >= 3 {
+        out["similar_in_meaning"] = json!(similar_in_meaning(&st, &text, &q, &page.rows).await?);
+    }
+    ok(out)
+}
+
+/// Theorems PISA's search by meaning finds for `q` that the ranked page does not already hold,
+/// with the same project, field and status filters. Empty when PISA does not answer.
+pub async fn similar_in_meaning(
+    st: &AppState,
+    q: &str,
+    req: &ListRequest,
+    shown: &[theorems::TheoremRow],
+) -> Result<Vec<Value>, ApiError> {
+    let Ok(hits) = st.pisa.search(q, 10).await else {
+        return Ok(vec![]);
+    };
+    let names: Vec<String> = hits
+        .into_iter()
+        .map(|h| h.name)
+        .filter(|n| !shown.iter().any(|x| &x.name == n))
+        .collect();
+    let project = match some(&req.project) {
+        Some(p) => Some(resolve_project(st, p).await?.slug),
+        None => None,
+    };
+    let fields = some(&req.field).map(fields::matching_ids);
+    let status = some(&req.status);
+    Ok(search::by_exact_names(&st.db, &names)
+        .await?
+        .iter()
+        .filter(|r| project.as_ref().is_none_or(|p| &r.project_slug == p))
+        .filter(|r| {
+            fields
+                .as_ref()
+                .is_none_or(|f| r.fields.iter().any(|x| f.contains(x)))
+        })
+        .filter(|r| status.is_none_or(|s| r.status == s))
+        .take(5)
+        .map(|r| {
+            let mut v = json!(item(st, r));
+            v["match"] = json!("similar in meaning (PISA search)");
+            v
+        })
+        .collect())
 }
 
 /// The full JSON of a theorem, shared with MCP.
 pub async fn theorem_json(st: &AppState, project: &str, name: &str) -> Result<Value, ApiError> {
-    let Some(t) = theorems::detail(&st.db, &format!("{project}/{name}")).await? else {
+    let p = resolve_project(st, project).await?;
+    let Some(t) = theorems::detail(&st.db, &format!("{}/{name}", p.slug)).await? else {
+        let near = nearby(st, Some(&p.slug), name).await?;
+        let hint = match near.first() {
+            Some(n) => format!("Did you mean {}? ", n["name"].as_str().unwrap_or("")),
+            None => String::new(),
+        };
         return Err(ApiError::not_found(
-            format!("QED has no theorem {name} in {project}."),
+            format!("QED has no theorem {name} in {}.", p.slug),
             format!(
-                "Search with GET /api/v1/theorems?q={}. Only verified theorems have records.",
+                "{hint}Search with GET /api/v1/theorems?q={}. QED keeps a record of every theorem it has run, listed or not.",
                 util::q(name)
             ),
-        ));
+        )
+        .mcp(format!("{hint}Call search_theorems with query \"{name}\"."))
+        .suggest(near));
     };
-    let path = util::theorem_path(&t.project_slug, &t.name);
     let listed = read::LISTED.contains(&t.status.as_str());
     let ks = kernels::from_json(t.kernels.as_ref().unwrap_or(&Value::Null));
+    let (acc, _, _) = kernels::summary(&ks);
     let uses = t.uses.clone().unwrap_or_default();
     let deps = theorems::by_names(&st.db, &uses, t.project_id).await?;
     let (dependents, dep_total) = theorems::dependents(&st.db, &t.name, 50).await?;
     let runs = theorems::runs(&st.db, t.project_id, &t.name, t.verification_id).await?;
     let axioms = t.axioms.clone().unwrap_or_default();
     let kind = t.kind.clone().unwrap_or_else(|| "theorem".into());
-    Ok(json!({
-        "name": t.name,
-        "project": t.project_slug,
-        "slug": t.slug,
-        "url": st.cfg.url(&path),
+    let at = theorem_ref(st, &t.project_slug, &t.name);
+    let mut v = json!(TheoremItem {
+        project: at.project,
+        name: at.name,
+        slug: t.slug.clone(),
+        url: at.url,
+        api_url: at.api_url,
+        status: t.status.clone(),
+        statement: crate::render::lean_statement(
+            &kind,
+            &t.name,
+            t.type_text.as_deref().unwrap_or("")
+        ),
+        module: t.module.clone(),
+        first_verified_at: t.first_verified_at.as_ref().map(util::rfc3339),
+        last_verified_at: t.last_verified_at.as_ref().map(util::rfc3339),
+        kernels_accepted: acc,
+        kernels: ks.len(),
+        nonstandard_axioms: axioms
+            .iter()
+            .filter(|a| !read::is_standard_axiom(a))
+            .cloned()
+            .collect(),
+        verification: t.verification_id.map(|id| verification_ref(st, id)),
+    });
+    if let Some(id) = t.verification_id {
+        v["verification"] = json!({
+            "id": id, "url": st.cfg.url(&format!("/v/{id}")), "api_url": st.cfg.url(&format!("/api/v1/verifications/{id}")),
+            "result": t.verification_result, "finished_at": t.finished_at.as_ref().map(util::rfc3339),
+            "attestation_sha256": t.attestation_sha256, "log_seq": t.log_seq, "fixture": t.fixture.unwrap_or(false)
+        });
+    }
+    let note = match t.status.as_str() {
+        "verified" | "conditional" => {
+            "QED checked this Lean statement. It did not check whether the statement means what its authors or any informal text say."
+        }
+        "failed" => {
+            "QED's latest run of this theorem did not pass, so it is not listed. The run says which step failed."
+        }
+        _ => "QED has not finished a run of this theorem, so it is not listed.",
+    };
+    let more = json!({
         "listed": listed,
-        "status": t.status,
-        "note": "QED checked this Lean statement. It did not check whether the statement means what its authors or any informal text say.",
-        "statement": crate::render::lean_statement(&kind, &t.name, t.type_text.as_deref().unwrap_or("")),
-        "type": t.type_text,
-        "type_sha256": t.type_sha256,
+        "note": note,
         "kind": kind,
+        "type_sha256": t.type_sha256,
         "title": t.title,
         "docstring": t.docstring,
         "docstring_is_authors": true,
-        "module": t.module,
         "file": t.file.clone().or_else(|| t.module.as_deref().map(util::module_file)),
         "line": t.line,
         "source_url": match (&t.repository(), &t.commit(), &t.module) {
@@ -451,30 +769,44 @@ pub async fn theorem_json(st: &AppState, project: &str, name: &str) -> Result<Va
             _ => None,
         },
         "axioms": axioms,
-        "nonstandard_axioms": axioms.iter().filter(|a| !read::is_standard_axiom(a)).collect::<Vec<_>>(),
-        "kernels": ks.iter().map(|k| json!({"name": k.name, "verdict": k.verdict, "recorded": k.recorded, "version": k.version, "seconds": k.seconds})).collect::<Vec<_>>(),
-        "verified_at": t.last_verified_at.as_ref().map(util::rfc3339),
-        "first_verified_at": t.first_verified_at.as_ref().map(util::rfc3339),
-        "verification": t.verification_id.map(|v| json!({
-            "id": v, "url": st.cfg.url(&format!("/v/{v}")), "api_url": st.cfg.url(&format!("/api/v1/verifications/{v}")),
-            "result": t.verification_result, "finished_at": t.finished_at.as_ref().map(util::rfc3339),
-            "attestation_sha256": t.attestation_sha256, "log_seq": t.log_seq, "fixture": t.fixture.unwrap_or(false)
-        })),
+        "kernel_verdicts": ks.iter().map(|k| json!({"name": k.name, "verdict": k.verdict, "recorded": k.recorded, "version": k.version, "seconds": k.seconds})).collect::<Vec<_>>(),
         "environment": {"id": t.environment_id, "toolchain": t.toolchain, "packages": t.packages, "image_digest": t.image_digest, "verifier": t.verifier_version},
         "commit": t.commit(),
         "credit": t.candidate_credit.as_ref().map(|c| json!({"as_recorded_by_repository": c, "note": "The repository's own record. QED did not check it."})),
-        "project_info": {"name": t.project_name, "repository": t.repository(), "homepage": t.project_homepage, "licence": t.project_licence, "url": st.cfg.url(&format!("/p/{}", util::seg(&t.project_slug)))},
+        "project_info": {"slug": t.project_slug, "name": t.project_name, "repository": t.repository(), "homepage": t.project_homepage, "licence": t.project_licence, "url": st.cfg.url(&format!("/p/{}", util::seg(&t.project_slug)))},
         "source": {"id": t.source_id, "name": t.source_name, "url": t.source_url, "licence": t.source_licence},
-        "uses_listed": deps.iter().filter(|d| d.name != t.name).map(|d| json!({"name": d.name, "url": st.cfg.url(&util::slug_path(&d.slug))})).collect::<Vec<_>>(),
         "uses": uses,
-        "used_by": {"total": dep_total, "items": dependents.iter().map(|d| json!({"name": d.name, "url": st.cfg.url(&util::slug_path(&d.slug))})).collect::<Vec<_>>()},
+        "uses_listed": deps.iter().filter(|d| d.name != t.name).map(|d| theorem_ref(st, &d.project_slug, &d.name)).collect::<Vec<_>>(),
+        "used_by": {"total": dep_total, "total_is_lower_bound": dep_total >= theorems::DEPENDENTS_CAP,
+                    "items": dependents.iter().map(|d| theorem_ref(st, &d.project_slug, &d.name)).collect::<Vec<_>>()},
         "runs": runs.iter().map(|r| json!({
-            "id": r.verification_id, "result": r.result, "finished_at": util::rfc3339(&r.finished_at),
+            "verification": verification_ref(st, r.verification_id), "result": r.result, "finished_at": util::rfc3339(&r.finished_at),
             "toolchain": r.toolchain, "environment": r.environment_id, "log_seq": r.log_seq, "fixture": r.fixture,
             "kernels": kernels::from_json(&r.kernels).iter().map(|k| json!({"name": k.name, "verdict": k.verdict})).collect::<Vec<_>>()
         })).collect::<Vec<_>>(),
         "badge": st.cfg.url(&format!("/badge/{}/{}.svg", util::seg(&t.project_slug), util::seg(&t.name))),
-    }))
+    });
+    if let (Some(o), Some(m)) = (v.as_object_mut(), more.as_object()) {
+        o.extend(m.clone());
+    }
+    Ok(v)
+}
+
+/// Up to three listed theorems whose names are close to `name`, as references.
+pub async fn nearby(
+    st: &AppState,
+    project: Option<&str>,
+    name: &str,
+) -> Result<Vec<Value>, ApiError> {
+    let filters = search::Filters {
+        project: project.map(String::from),
+        ..Default::default()
+    };
+    let r = search::search(&st.db, name, &filters, None, 3).await?;
+    Ok(r.rows
+        .iter()
+        .map(|x| json!(theorem_ref(st, &x.project_slug, &x.name)))
+        .collect())
 }
 
 /// `GET /api/v1/theorems/{project}/{name}`
@@ -492,12 +824,14 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<Value, ApiErro
             format!("{id} is not a verification id."),
             "Verification ids are UUIDs. A theorem's record names its verification.",
         )
+        .mcp("Pass the verification.id that get_theorem or search_theorems returned.")
     })?;
     let Some(v) = verifications::get(&st.db, uuid).await? else {
         return Err(ApiError::not_found(
             format!("QED has no verification {id}."),
             "GET /api/v1/log/entries lists every sealed verification.",
-        ));
+        )
+        .mcp("Call get_theorem; its verification.id names the run behind the theorem."));
     };
     let steps = runs::steps(&st.db, v.id, &v.attestation).await?;
     let head = match v.log_seq {
@@ -550,22 +884,21 @@ pub async fn get_verification(State(st): State<Shared>, Path(id): Path<String>) 
     ok(verification_json(&st, &id).await?)
 }
 
-/// `GET /api/v1/verifications/{id}/steps/{n}/log`
-pub async fn get_step_log(
-    State(st): State<Shared>,
-    Path((id, n)): Path<(String, usize)>,
-) -> ApiResult {
-    let uuid = Uuid::parse_str(&id).map_err(|_| {
+/// One step's log as text, and whether it was cut. Shared with MCP.
+pub async fn step_log_text(st: &AppState, id: &str, n: usize) -> Result<(String, bool), ApiError> {
+    let uuid = Uuid::parse_str(id).map_err(|_| {
         ApiError::bad_request(
             format!("{id} is not a verification id."),
             "Verification ids are UUIDs.",
         )
+        .mcp("Pass the verification.id that get_theorem or search_theorems returned.")
     })?;
     let Some(v) = verifications::get(&st.db, uuid).await? else {
         return Err(ApiError::not_found(
             format!("QED has no verification {id}."),
             "GET /api/v1/log/entries lists every sealed verification.",
-        ));
+        )
+        .mcp("Call get_theorem; its verification.id names the run behind the theorem."));
     };
     let steps = runs::steps(&st.db, v.id, &v.attestation).await?;
     let Some(s) = steps.iter().find(|s| s.index == n) else {
@@ -578,16 +911,22 @@ pub async fn get_step_log(
         return Err(ApiError::not_found(
             format!("Step {n} kept no log."),
             "The step list in GET /api/v1/verifications/{id} says which steps have logs.",
-        ));
+        )
+        .mcp("Call get_verification; its steps say which ones kept a log."));
     };
-    let mut r = (
-        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-        crate::render::strip_ansi(&log.text),
-    )
-        .into_response();
+    Ok((crate::render::strip_ansi(&log.text), log.truncated))
+}
+
+/// `GET /api/v1/verifications/{id}/steps/{n}/log`
+pub async fn get_step_log(
+    State(st): State<Shared>,
+    Path((id, n)): Path<(String, usize)>,
+) -> ApiResult {
+    let (text, truncated) = step_log_text(&st, &id, n).await?;
+    let mut r = ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response();
     r.headers_mut().insert(
         "x-qed-log-truncated",
-        HeaderValue::from_static(if log.truncated { "true" } else { "false" }),
+        HeaderValue::from_static(if truncated { "true" } else { "false" }),
     );
     Ok(r)
 }
@@ -644,7 +983,10 @@ pub struct EntriesQuery {
 }
 
 /// `GET /api/v1/log/entries`
-pub async fn log_entries(State(st): State<Shared>, Query(q): Query<EntriesQuery>) -> ApiResult {
+pub async fn log_entries(
+    State(st): State<Shared>,
+    ApiQuery(q): ApiQuery<EntriesQuery>,
+) -> ApiResult {
     let limit = match q.limit {
         None => 100,
         Some(n) if (1..=1000).contains(&n) => n,
@@ -755,7 +1097,6 @@ pub struct SubmissionBody {
     pub commit: Option<String>,
     pub challenge: Option<String>,
     pub solution: Option<String>,
-    pub contact: Option<String>,
 }
 
 /// Submit through the API or MCP, with the submission limit.
@@ -776,7 +1117,6 @@ pub async fn create_submission(
                 &st.db,
                 b.repository.as_deref().unwrap_or(""),
                 b.commit.as_deref().unwrap_or(""),
-                b.contact.as_deref(),
                 via,
                 &hash,
             )
@@ -787,7 +1127,6 @@ pub async fn create_submission(
                 &st.db,
                 b.challenge.as_deref().unwrap_or(""),
                 b.solution.as_deref().unwrap_or(""),
-                b.contact.as_deref(),
                 via,
                 &hash,
             )
@@ -812,7 +1151,7 @@ pub async fn create_submission(
             "already_submitted": c.existing,
             "status_url": st.cfg.url(&format!("/submit/{}", c.submission_id)),
             "api_url": st.cfg.url(&format!("/api/v1/submissions/{}", c.submission_id)),
-            "next": "QED verifies submissions in queue order. Poll the api_url, or open status_url, to see the run when it starts.",
+            "next": "QED verifies submissions in queue order. Follow this one with GET api_url or the MCP tool get_submission, or open status_url.",
         }),
         d,
     ))
@@ -843,36 +1182,63 @@ pub async fn post_submission(
 }
 
 /// `GET /api/v1/submissions/{id}`
-pub async fn get_submission(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult {
-    let uuid = Uuid::parse_str(&id).map_err(|_| {
+/// Where a submission stands. Shared with MCP.
+pub async fn submission_json(st: &AppState, id: &str) -> Result<Value, ApiError> {
+    let uuid = Uuid::parse_str(id).map_err(|_| {
         ApiError::bad_request(
             format!("{id} is not a submission id."),
             "Use the submission_id QED returned.",
         )
+        .mcp("Pass the submission_id that submit_repository or submit_pair returned.")
     })?;
     let Some(s) = submissions::get(&st.db, uuid).await? else {
         return Err(ApiError::not_found(
             format!("QED has no submission {id}."),
             "Use the submission_id QED returned when you submitted.",
-        ));
+        )
+        .mcp("Pass the submission_id that submit_repository or submit_pair returned."));
     };
     let runs = match s.candidate_id {
         Some(c) => submissions::runs(&st.db, c).await?,
         None => vec![],
     };
-    let listed = match s.candidate_id {
+    let theorems = match s.candidate_id {
         Some(c) => submissions::listed_theorems(&st.db, c).await?,
         None => vec![],
     };
     let position = submissions::queue_position(&st.db, s.candidate_id.unwrap_or_default()).await?;
-    let mut r = Json(json!({
+    let finished = matches!(
+        s.state.as_deref(),
+        Some("verified" | "failed" | "fault" | "skipped")
+    );
+    let (listed, not_listed): (Vec<_>, Vec<_>) = theorems
+        .iter()
+        .partition(|(_, _, status)| read::LISTED.contains(&status.as_str()));
+    let refs = |v: &[&(String, String, String)]| -> Vec<Value> {
+        v.iter()
+            .map(|(slug, name, status)| {
+                let project = slug.split_once('/').map(|(p, _)| p).unwrap_or("");
+                let mut r = json!(theorem_ref(st, project, name));
+                r["status"] = json!(status);
+                r
+            })
+            .collect()
+    };
+    Ok(json!({
         "id": s.id, "via": s.via, "created_at": util::rfc3339(&s.created_at), "kind": s.kind, "state": s.state, "reason": s.reason,
+        "finished": finished,
         "queue_position": position,
-        "runs": runs.iter().map(|r| json!({"id": r.id, "result": r.result, "reason": r.reason, "finished_at": util::rfc3339(&r.finished_at), "url": st.cfg.url(&format!("/v/{}", r.id))})).collect::<Vec<_>>(),
-        "listed": listed.iter().map(|(slug, name, status)| json!({"name": name, "status": status, "url": st.cfg.url(&util::slug_path(slug))})).collect::<Vec<_>>(),
+        "poll_after_seconds": (!finished).then_some(30),
+        "runs": runs.iter().map(|r| json!({"verification": verification_ref(st, r.id), "result": r.result, "reason": r.reason, "finished_at": util::rfc3339(&r.finished_at)})).collect::<Vec<_>>(),
+        "listed": refs(&listed),
+        "not_listed": refs(&not_listed),
         "status_url": st.cfg.url(&format!("/submit/{}", s.id)),
     }))
-    .into_response();
+}
+
+/// `GET /api/v1/submissions/{id}`
+pub async fn get_submission(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult {
+    let mut r = Json(submission_json(&st, &id).await?).into_response();
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(r)
@@ -933,7 +1299,7 @@ pub async fn check(
                 ),
             };
             if let Some(r) = e.retry_after {
-                a.headers.push(("retry-after", r.to_string()));
+                a.header("retry-after", r.to_string());
             }
             Err(a)
         }
@@ -989,7 +1355,7 @@ pub async fn post_witness(
             "This server does not accept witness runs yet.",
             "The witness format and its storage are being added. See /witness for the protocol, and try again after the next release.",
         );
-        e.headers.push(("retry-after", "86400".into()));
+        e.header("retry-after", "86400".into());
         return Err(e);
     }
     Err(ApiError::unavailable(
@@ -1148,6 +1514,9 @@ pub async fn post_find_statement(
 }
 
 /// `GET /api/v1/statements/find?statement=…` or `?type_sha256=…`
-pub async fn get_find_statement(State(st): State<Shared>, Query(b): Query<FindBody>) -> ApiResult {
+pub async fn get_find_statement(
+    State(st): State<Shared>,
+    ApiQuery(b): ApiQuery<FindBody>,
+) -> ApiResult {
     ok(find_statement_json(&st, &b).await?)
 }

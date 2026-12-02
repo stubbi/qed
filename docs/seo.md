@@ -50,7 +50,7 @@ minutes so that the index and its shards agree. Every theorem URL has a `lastmod
 
 ## Feeds
 
-`/feed.xml` lists the 50 most recently verified theorems; `/p/{project}/feed.xml` does the same for
+`/feed.xml` lists the 50 theorems QED verified most recently for the first time, one entry per theorem; `/p/{project}/feed.xml` does the same for
 one project. Each entry's id includes the run, so a re-verification is a new entry.
 
 ## Open Graph images

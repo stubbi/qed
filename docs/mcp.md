@@ -82,7 +82,7 @@ $ curl -s -X POST http://127.0.0.1:8791/mcp $HEADERS -d '{"jsonrpc":"2.0","id":4
 ## Resources
 
 Each listed theorem is a resource at its page address, returned as markdown. `resources/list` gives
-the 50 most recently verified; the template `https://qed.so/t/{project}/{name}` covers the rest.
+the 50 theorems QED verified most recently for the first time; the template `https://qed.so/t/{project}/{name}` covers the rest.
 
 ```console
 $ curl -s -X POST http://127.0.0.1:8791/mcp $HEADERS -d '{"jsonrpc":"2.0","id":5,"method":"resources/read",

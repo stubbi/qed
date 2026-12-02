@@ -25,7 +25,6 @@ pub struct SubmitForm {
     pub commit: Option<String>,
     pub challenge: Option<String>,
     pub solution: Option<String>,
-    pub contact: Option<String>,
 }
 
 #[derive(Template)]
@@ -98,7 +97,6 @@ pub async fn post(
             &st.db,
             f.challenge.as_deref().unwrap_or(""),
             f.solution.as_deref().unwrap_or(""),
-            f.contact.as_deref(),
             Via::Web,
             &hash,
         )
@@ -108,7 +106,6 @@ pub async fn post(
             &st.db,
             f.repository.as_deref().unwrap_or(""),
             f.commit.as_deref().unwrap_or(""),
-            f.contact.as_deref(),
             Via::Web,
             &hash,
         )

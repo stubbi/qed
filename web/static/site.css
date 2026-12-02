@@ -192,6 +192,7 @@ th:last-child, td:last-child { padding-right: 0; }
 .tlist > li:first-child { border-top: 1px solid var(--ink); }
 .tlist .strip { margin-top: 5px; grid-row: span 4; }
 .tlist .tt { font: italic 400 15.5px/1.4 var(--display); color: var(--ink-2); }
+.tlist .tt .who { font: 400 12.5px/1.2 var(--body); font-style: normal; color: var(--ink-3); }
 @media (max-width: 640px) {
   .tlist > li { grid-template-columns: minmax(0, 1fr); }
   .tlist .strip { grid-row: auto; margin: 0 0 4px; }

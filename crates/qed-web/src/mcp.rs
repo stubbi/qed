@@ -52,26 +52,81 @@ fn writes(title: &str) -> ToolAnnotations {
         .open_world(true)
 }
 
+/// JSON Schema of a theorem as every tool returns it (`api::TheoremItem`).
+fn item_schema() -> Value {
+    json!({"type": "object", "properties": {
+        "project": {"type": "string"}, "name": {"type": "string"},
+        "slug": {"type": "string", "description": "{project}/{name}, the stable id"},
+        "url": {"type": "string"}, "api_url": {"type": "string"},
+        "status": {"type": "string", "enum": ["verified", "conditional", "failed", "pending", "incomplete"]},
+        "statement": {"type": "string", "description": "The declaration as Lean checked it"},
+        "module": {"type": ["string", "null"]},
+        "first_verified_at": {"type": ["string", "null"], "format": "date-time"},
+        "last_verified_at": {"type": ["string", "null"], "format": "date-time"},
+        "kernels_accepted": {"type": "integer"}, "kernels": {"type": "integer"},
+        "nonstandard_axioms": {"type": "array", "items": {"type": "string"}},
+        "verification": {"type": ["object", "null"], "properties": {
+            "id": {"type": "string"}, "url": {"type": "string"}, "api_url": {"type": "string"}}}
+    }})
+}
+
+fn ref_schema() -> Value {
+    json!({"type": "object", "properties": {
+        "project": {"type": "string"}, "name": {"type": "string"}, "slug": {"type": "string"},
+        "url": {"type": "string"}, "api_url": {"type": "string"}}})
+}
+
+/// Every output schema allows an `error` object, which a failed call returns with `isError`.
+fn output(properties: Value) -> Arc<serde_json::Map<String, Value>> {
+    let mut props = properties.as_object().cloned().unwrap_or_default();
+    props.insert(
+        "error".into(),
+        json!({"type": "object", "properties": {
+            "code": {"type": "string"}, "message": {"type": "string"}, "next": {"type": "string"},
+            "did_you_mean": {"type": "array"}}}),
+    );
+    schema(json!({"type": "object", "properties": props}))
+}
+
+fn page_output() -> Arc<serde_json::Map<String, Value>> {
+    output(json!({
+        "items": {"type": "array", "items": item_schema()},
+        "total": {"type": ["integer", "null"]},
+        "total_is_lower_bound": {"type": "boolean"},
+        "order": {"type": "string", "enum": ["relevance", "first_verified", "last_verified"]},
+        "matched": {"type": ["string", "null"], "enum": ["every word", "some words", null]},
+        "next_cursor": {"type": ["string", "null"]},
+        "similar_in_meaning": {"type": "array", "items": item_schema()},
+        "note": {"type": "string"}
+    }))
+}
+
+const DATE: &str = "A day, 2026-12-01, or a time in RFC 3339";
+
 /// The tools, in the order clients show them.
 pub fn tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "search_theorems",
-            "Search Lean theorems that QED verified, by the start of a Lean name or by words in names, statements and docstrings. Each result has its statement, status, non-standard axioms and the id of the verification behind it. QED ranks at most 2,000 matches; total_is_lower_bound says when more match, and next_cursor gives the next page.",
+            "Search Lean theorems that QED verified, by a Lean name (whole, its start or its last part) or by words in names, statements and docstrings. Without a query, theorems come newest first. Each result has its statement, status, dates, non-standard axioms and the verification behind it. QED ranks at most 2,000 matches by words; total_is_lower_bound says when more match, and next_cursor gives the next page.",
             schema(json!({"type": "object", "properties": {
                 "query": {"type": "string", "description": "Words, a Lean name or part of one, e.g. \"Nat.Prime.two_le\" or \"infinitely many primes\""},
                 "project": {"type": "string", "description": "A project slug, e.g. mathlib"},
                 "field": {"type": "string", "description": "A field id, e.g. mathematics/number-theory"},
                 "status": {"type": "string", "enum": ["verified", "conditional"]},
+                "first_verified_after": {"type": "string", "description": DATE},
+                "verified_after": {"type": "string", "description": DATE},
+                "sort": {"type": "string", "enum": ["first_verified", "last_verified"], "description": "Only without a query: new results first (the default) or latest runs first"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
-                "cursor": {"type": "string", "description": "next_cursor from a previous call"}
-            }, "required": ["query"]})),
+                "cursor": {"type": "string", "description": "next_cursor from a previous call with the same arguments"}
+            }})),
         )
         .with_title("Search verified theorems")
+        .with_raw_output_schema(page_output())
         .with_annotations(read_only("Search verified theorems")),
         Tool::new(
             "find_statement",
-            "Has this been proved already? Give a Lean statement (or the SHA-256 of its exported type) and get exact matches among the theorems QED verified, by type hash first, then by statement text, then the closest verified statements. Call this before spending compute on a statement.",
+            "Has this been proved already? Give a Lean statement (or the SHA-256 of its exported type). QED looks for the same type hash, then for the same statement once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside, then for close statements with a score. QED compares statements as text and does not elaborate them, so no match does not mean unproved. Call this before spending compute on a statement.",
             schema(json!({"type": "object", "properties": {
                 "statement": {"type": "string", "description": "A Lean statement, e.g. \"theorem t (n : ℕ) : n + 0 = n\" or just its type"},
                 "type_sha256": {"type": "string", "description": "SHA-256 of the exported type, 64 hexadecimal digits"},
@@ -79,32 +134,99 @@ pub fn tools() -> Vec<Tool> {
             }})),
         )
         .with_title("Has this been proved already?")
+        .with_raw_output_schema(output(json!({
+            "answer": {"type": "string"},
+            "parsed": {"type": "boolean", "description": "False when the input does not read as a Lean statement"},
+            "exact": {"type": "array", "items": item_schema()},
+            "similar": {"type": "array", "items": item_schema()},
+            "note": {"type": "string"}
+        })))
         .with_annotations(read_only("Has this been proved already?")),
         Tool::new(
             "get_theorem",
-            "One theorem: the exact Lean statement QED checked, each kernel's verdict, the axioms it uses, the environment, its runs, and the listed theorems it uses. QED checked the Lean statement only.",
+            "One theorem: the fields search_theorems returns, and the exact Lean statement QED checked, each kernel's verdict, the axioms, the environment, its runs, the constants it uses and the listed theorems that use it. Every reference carries project and name. QED checked the Lean statement only.",
             schema(json!({"type": "object", "properties": {
-                "project": {"type": "string", "description": "Project slug, e.g. mathlib"},
+                "project": {"type": "string", "description": "Project slug, e.g. mathlib, in any letter case"},
                 "name": {"type": "string", "description": "Full Lean name, e.g. Nat.Prime.two_le"}
             }, "required": ["project", "name"]})),
         )
         .with_title("Get a theorem")
+        .with_raw_output_schema(output({
+            let mut p = item_schema()["properties"].clone();
+            if let Some(o) = p.as_object_mut() {
+                o.extend(json!({
+                    "listed": {"type": "boolean"}, "note": {"type": "string"}, "kind": {"type": "string"},
+                    "type_sha256": {"type": ["string", "null"]}, "title": {"type": ["string", "null"]},
+                    "docstring": {"type": ["string", "null"]}, "axioms": {"type": "array", "items": {"type": "string"}},
+                    "kernel_verdicts": {"type": "array"}, "environment": {"type": "object"},
+                    "commit": {"type": ["string", "null"]}, "source_url": {"type": ["string", "null"]},
+                    "uses": {"type": "array", "items": {"type": "string"}},
+                    "uses_listed": {"type": "array", "items": ref_schema()},
+                    "used_by": {"type": "object", "properties": {"total": {"type": "integer"}, "total_is_lower_bound": {"type": "boolean"}, "items": {"type": "array", "items": ref_schema()}}},
+                    "runs": {"type": "array"}, "project_info": {"type": "object"}, "source": {"type": "object"}, "badge": {"type": "string"}
+                }).as_object().cloned().unwrap_or_default());
+            }
+            p
+        }))
         .with_annotations(read_only("Get a theorem")),
         Tool::new(
-            "get_verification",
-            "One verification run: result, each step with its status, exit code and duration, the kernels' verdicts, the sealed attestation, its log entry and the signed head that covers it.",
+            "list_project_theorems",
+            "A project's verified theorems by date: new results first, or latest runs first. Use first_verified_after for what a project proved since a day.",
             schema(json!({"type": "object", "properties": {
-                "id": {"type": "string", "description": "Verification id (UUID), from get_theorem's verification.id"}
+                "project": {"type": "string", "description": "Project slug, e.g. mathlib, in any letter case"},
+                "first_verified_after": {"type": "string", "description": DATE},
+                "verified_after": {"type": "string", "description": DATE},
+                "status": {"type": "string", "enum": ["verified", "conditional"]},
+                "sort": {"type": "string", "enum": ["first_verified", "last_verified"], "default": "first_verified"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                "cursor": {"type": "string", "description": "next_cursor from a previous call with the same arguments"}
+            }, "required": ["project"]})),
+        )
+        .with_title("List a project's theorems")
+        .with_raw_output_schema(page_output())
+        .with_annotations(read_only("List a project's theorems")),
+        Tool::new(
+            "get_verification",
+            "One verification run: result, each step with its status, exit code and duration, the kernels' verdicts, the sealed attestation, its log entry and the signed head that covers it. get_step_log returns a step's output.",
+            schema(json!({"type": "object", "properties": {
+                "id": {"type": "string", "description": "Verification id (UUID), the verification.id of a theorem"}
             }, "required": ["id"]})),
         )
         .with_title("Get a verification run")
+        .with_raw_output_schema(output(json!({
+            "id": {"type": "string"}, "result": {"type": "string"}, "steps": {"type": "array"},
+            "attestation": {"type": "object"}, "attestation_sha256": {"type": "string"},
+            "log": {"type": ["object", "null"]}, "head": {"type": ["object", "null"]}
+        })))
         .with_annotations(read_only("Get a verification run")),
+        Tool::new(
+            "get_step_log",
+            "The output of one step of a verification run, as plain text with line numbers counted from 1. Returns at most max_lines lines from start_line; more says whether lines follow.",
+            schema(json!({"type": "object", "properties": {
+                "id": {"type": "string", "description": "Verification id (UUID)"},
+                "step": {"type": "integer", "minimum": 1, "description": "Step number, as get_verification lists them"},
+                "start_line": {"type": "integer", "minimum": 1, "default": 1},
+                "max_lines": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 400}
+            }, "required": ["id", "step"]})),
+        )
+        .with_title("Get a step's log")
+        .with_raw_output_schema(output(json!({
+            "verification": {"type": "object"}, "step": {"type": "integer"},
+            "start_line": {"type": "integer"}, "lines": {"type": "integer"}, "lines_total": {"type": "integer"},
+            "more": {"type": "boolean"}, "cut_when_stored": {"type": "boolean"}, "text": {"type": "string"}
+        })))
+        .with_annotations(read_only("Get a step's log")),
         Tool::new(
             "get_log_head",
             "The newest signed head of QED's attestation log: position, hash, Ed25519 signature, whether it checks out against QED's published key, and its Sigstore Rekor entry when there is one.",
             schema(json!({"type": "object", "properties": {}})),
         )
         .with_title("Get the log head")
+        .with_raw_output_schema(output(json!({
+            "seq": {"type": "integer"}, "head": {"type": "string"}, "key_id": {"type": "string"},
+            "signature": {"type": "string"}, "signature_base64": {"type": "string"},
+            "signature_valid": {"type": "boolean"}, "signed_message": {"type": "string"}, "rekor": {"type": ["object", "null"]}
+        })))
         .with_annotations(read_only("Get the log head")),
         Tool::new(
             "list_sources",
@@ -112,29 +234,46 @@ pub fn tools() -> Vec<Tool> {
             schema(json!({"type": "object", "properties": {}})),
         )
         .with_title("List sources")
+        .with_raw_output_schema(output(json!({"items": {"type": "array", "items": {"type": "object"}}})))
         .with_annotations(read_only("List sources")),
         Tool::new(
             "submit_repository",
-            "Queue a public Lean repository at a full commit hash for verification. QED builds it in a sandbox, replays it through six kernels and checks axioms. Returns a submission id and a status URL. The same repository and commit submitted twice gives the existing submission's candidate.",
+            "Queue a public Lean repository at a full commit hash for verification. QED builds it in a sandbox, replays it through six kernels and checks axioms. Returns a submission id; follow it with get_submission. The same repository and commit submitted twice joins the existing candidate.",
             schema(json!({"type": "object", "properties": {
                 "repository": {"type": "string", "description": "https URL on github.com, gitlab.com, codeberg.org, git.sr.ht or bitbucket.org"},
-                "commit": {"type": "string", "description": "Full commit hash, 40 hexadecimal digits"},
-                "contact": {"type": "string", "description": "Optional email for the result. Never shown on the site."}
+                "commit": {"type": "string", "description": "Full commit hash, 40 hexadecimal digits"}
             }, "required": ["repository", "commit"]})),
         )
         .with_title("Submit a repository")
+        .with_raw_output_schema(submission_output())
         .with_annotations(writes("Submit a repository")),
         Tool::new(
             "submit_pair",
-            "Queue a challenge (statements with sorry) and a solution (the same statements, proved) for verification. Comparator checks that each statement is unchanged; six kernels check the proofs. Returns a submission id and a status URL.",
+            "Queue a challenge (statements with sorry) and a solution (the same statements, proved) for verification. Comparator checks that each statement is unchanged; six kernels check the proofs. Returns a submission id; follow it with get_submission.",
             schema(json!({"type": "object", "properties": {
                 "challenge": {"type": "string", "description": "Lean source of the challenge, at most 256 kB"},
-                "solution": {"type": "string", "description": "Lean source of the solution, at most 256 kB"},
-                "contact": {"type": "string", "description": "Optional email for the result"}
+                "solution": {"type": "string", "description": "Lean source of the solution, at most 256 kB"}
             }, "required": ["challenge", "solution"]})),
         )
         .with_title("Submit a challenge and a solution")
+        .with_raw_output_schema(submission_output())
         .with_annotations(writes("Submit a challenge and a solution")),
+        Tool::new(
+            "get_submission",
+            "Where a submission stands: its state, its place in the queue, its runs, and the theorems it got listed. When finished is false, call again after poll_after_seconds.",
+            schema(json!({"type": "object", "properties": {
+                "id": {"type": "string", "description": "The submission_id submit_repository or submit_pair returned"}
+            }, "required": ["id"]})),
+        )
+        .with_title("Get a submission")
+        .with_raw_output_schema(output(json!({
+            "id": {"type": "string"}, "kind": {"type": "string"}, "state": {"type": "string"},
+            "finished": {"type": "boolean"}, "queue_position": {"type": ["integer", "null"]},
+            "poll_after_seconds": {"type": ["integer", "null"]}, "runs": {"type": "array"},
+            "listed": {"type": "array", "items": ref_schema()}, "not_listed": {"type": "array", "items": ref_schema()},
+            "status_url": {"type": "string"}
+        })))
+        .with_annotations(read_only("Get a submission")),
         Tool::new(
             "check_lean",
             "Check one Lean file with PISA and return its check result (ok, messages, sorries, axioms per declaration). PISA checks the file once; QED does not list or log the answer. 10 checks a minute per client.",
@@ -145,8 +284,20 @@ pub fn tools() -> Vec<Tool> {
             }, "required": ["code"]})),
         )
         .with_title("Check a Lean file")
+        .with_raw_output_schema(output(json!({
+            "ok": {"type": "boolean"}, "reasons": {"type": "array"}, "messages": {"type": "array"},
+            "version": {"type": "string"}, "note": {"type": "string"}
+        })))
         .with_annotations(ToolAnnotations::with_title("Check a Lean file").read_only(true).destructive(false).idempotent(true).open_world(true)),
     ]
+}
+
+fn submission_output() -> Arc<serde_json::Map<String, Value>> {
+    output(json!({
+        "submission_id": {"type": "string"}, "candidate_id": {"type": "string"},
+        "state": {"type": "string"}, "already_submitted": {"type": "boolean"},
+        "status_url": {"type": "string"}, "api_url": {"type": "string"}, "next": {"type": "string"}
+    }))
 }
 
 fn arg<'a>(args: &'a serde_json::Map<String, Value>, k: &str) -> Option<&'a str> {
@@ -154,13 +305,42 @@ fn arg<'a>(args: &'a serde_json::Map<String, Value>, k: &str) -> Option<&'a str>
 }
 
 fn tool_error(e: ApiError) -> CallToolResult {
-    let body = json!({"error": {"code": e.code, "message": e.message, "next": e.next}});
-    let mut r = CallToolResult::error(vec![ContentBlock::text(format!(
-        "{} {}",
-        e.message, e.next
-    ))]);
+    let next = e.next_mcp().map(String::from).unwrap_or(e.next.clone());
+    let mut body = json!({"error": {"code": e.code, "message": e.message, "next": next}});
+    if !e.did_you_mean().is_empty() {
+        body["error"]["did_you_mean"] = json!(e.did_you_mean());
+    }
+    if !e.fields.is_empty() {
+        body["error"]["fields"] = json!(e.fields.iter().map(|f| json!({"field": f.field, "code": f.code, "message": f.message, "next": f.next})).collect::<Vec<_>>());
+    }
+    let mut r = CallToolResult::error(vec![ContentBlock::text(format!("{} {}", e.message, next))]);
     r.structured_content = Some(body);
     r
+}
+
+/// Refuse arguments a tool does not take, naming the ones it does.
+fn check_args(name: &str, args: &serde_json::Map<String, Value>) -> Result<(), ApiError> {
+    let Some(tool) = tools().into_iter().find(|t| t.name == name) else {
+        return Ok(());
+    };
+    let known: Vec<String> = tool
+        .input_schema
+        .get("properties")
+        .and_then(|p| p.as_object())
+        .map(|p| p.keys().cloned().collect())
+        .unwrap_or_default();
+    if let Some(k) = args.keys().find(|k| !known.contains(k)) {
+        let takes = if known.is_empty() {
+            format!("{name} takes no arguments.")
+        } else {
+            format!("{name} takes: {}.", known.join(", "))
+        };
+        return Err(ApiError::bad_request(
+            format!("Unknown argument {k}."),
+            takes,
+        ));
+    }
+    Ok(())
 }
 
 fn done(v: Value) -> CallToolResult {
@@ -192,55 +372,36 @@ impl QedMcp {
         ip: &str,
     ) -> Result<Value, ApiError> {
         let st = &self.st;
+        check_args(name, &args)?;
         match name {
             "search_theorems" => {
-                let q = arg(&args, "query").unwrap_or("").to_string();
-                let limit = args
-                    .get("limit")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(10)
-                    .clamp(1, 50);
-                let field = arg(&args, "field").map(|f| f.to_string());
-                if let Some(f) = &field
-                    && qed_core::read::fields::field(f).is_none()
-                {
-                    return Err(ApiError::bad_request(
-                        format!("There is no field {f}."),
-                        "Field ids look like mathematics/number-theory; GET /api/v1/fields lists them.",
-                    ));
-                }
-                let filters = qed_core::read::search::Filters {
+                let req = api::ListRequest {
+                    q: arg(&args, "query").map(String::from),
                     project: arg(&args, "project").map(String::from),
-                    field: field.as_deref().map(qed_core::read::fields::matching_ids),
+                    field: arg(&args, "field").map(String::from),
                     status: arg(&args, "status").map(String::from),
+                    sort: arg(&args, "sort").map(String::from),
+                    first_verified_after: arg(&args, "first_verified_after").map(String::from),
+                    verified_after: arg(&args, "verified_after").map(String::from),
+                    limit: Some(
+                        args.get("limit")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(10)
+                            .clamp(1, 50),
+                    ),
+                    cursor: arg(&args, "cursor").map(String::from),
                 };
-                let cursor = arg(&args, "cursor");
-                let r =
-                    api::theorem_page(st, &q, &filters, field.as_deref(), limit, cursor).await?;
-                let mut items: Vec<Value> = r
-                    .rows
-                    .iter()
-                    .map(|x| serde_json::to_value(api::item(st, x)).unwrap_or_default())
-                    .collect();
-                if cursor.is_none()
-                    && q.trim().len() >= 3
-                    && let Ok(hits) = st.pisa.search(&q, 5).await
-                {
-                    let names: Vec<String> = hits
-                        .into_iter()
-                        .map(|h| h.name)
-                        .filter(|n| !r.rows.iter().any(|x| &x.name == n))
-                        .collect();
-                    for x in qed_core::read::search::by_exact_names(&st.db, &names).await? {
-                        let mut v = serde_json::to_value(api::item(st, &x)).unwrap_or_default();
-                        v["match"] = json!("similar meaning (PISA search)");
-                        items.push(v);
-                    }
+                let page = api::theorem_page(st, &req, 10).await?;
+                let mut out = api::page_json(st, &page);
+                let q = req.q.clone().unwrap_or_default();
+                if req.cursor.is_none() && q.trim().len() >= 3 {
+                    out["similar_in_meaning"] =
+                        json!(api::similar_in_meaning(st, &q, &req, &page.rows).await?);
                 }
-                Ok(
-                    json!({"items": items, "total": r.total, "total_is_lower_bound": r.capped, "matched": if r.partial { "some words" } else { "every word" }, "next_cursor": r.next_cursor,
-                          "note": "Only theorems QED verified are listed. QED checked each Lean statement and nothing about its informal meaning."}),
-                )
+                out["note"] = json!(
+                    "Only theorems QED verified are listed. QED checked each Lean statement and nothing about its informal meaning."
+                );
+                Ok(out)
             }
             "find_statement" => {
                 let b = api::FindBody {
@@ -258,6 +419,69 @@ impl QedMcp {
                     ));
                 };
                 api::theorem_json(st, p, n).await
+            }
+            "list_project_theorems" => {
+                let Some(project) = arg(&args, "project") else {
+                    return Err(ApiError::bad_request(
+                        "project is required.",
+                        "Give a project slug such as mathlib. list_sources and search_theorems name projects.",
+                    ));
+                };
+                let req = api::ListRequest {
+                    project: Some(project.to_string()),
+                    status: arg(&args, "status").map(String::from),
+                    sort: Some(arg(&args, "sort").unwrap_or("first_verified").to_string()),
+                    first_verified_after: arg(&args, "first_verified_after").map(String::from),
+                    verified_after: arg(&args, "verified_after").map(String::from),
+                    limit: args.get("limit").and_then(|v| v.as_i64()),
+                    cursor: arg(&args, "cursor").map(String::from),
+                    ..Default::default()
+                };
+                let page = api::theorem_page(st, &req, 20).await?;
+                Ok(api::page_json(st, &page))
+            }
+            "get_step_log" => {
+                let (Some(id), Some(step)) =
+                    (arg(&args, "id"), args.get("step").and_then(|v| v.as_u64()))
+                else {
+                    return Err(ApiError::bad_request(
+                        "id and step are required.",
+                        "Give the verification id and a step number from get_verification.",
+                    ));
+                };
+                let start = args
+                    .get("start_line")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1)
+                    .max(1) as usize;
+                let max = args
+                    .get("max_lines")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(400)
+                    .clamp(1, 2000) as usize;
+                let (text, cut) = api::step_log_text(st, id, step as usize).await?;
+                let lines: Vec<&str> = text.lines().collect();
+                let shown: Vec<&str> = lines.iter().skip(start - 1).take(max).copied().collect();
+                let uuid = uuid::Uuid::parse_str(id).unwrap_or_default();
+                Ok(json!({
+                    "verification": api::verification_ref(st, uuid),
+                    "step": step,
+                    "start_line": start,
+                    "lines": shown.len(),
+                    "lines_total": lines.len(),
+                    "more": start - 1 + shown.len() < lines.len(),
+                    "cut_when_stored": cut,
+                    "text": shown.join("\n"),
+                }))
+            }
+            "get_submission" => {
+                let Some(id) = arg(&args, "id") else {
+                    return Err(ApiError::bad_request(
+                        "id is required.",
+                        "Pass the submission_id that submit_repository or submit_pair returned.",
+                    ));
+                };
+                api::submission_json(st, id).await
             }
             "get_verification" => {
                 let Some(id) = arg(&args, "id") else {
@@ -283,7 +507,6 @@ impl QedMcp {
                     commit: arg(&args, "commit").map(String::from),
                     challenge: None,
                     solution: None,
-                    contact: arg(&args, "contact").map(String::from),
                 };
                 api::create_submission(st, ip, b, Via::Mcp)
                     .await
@@ -296,7 +519,6 @@ impl QedMcp {
                     commit: None,
                     challenge: arg(&args, "challenge").map(String::from),
                     solution: arg(&args, "solution").map(String::from),
-                    contact: arg(&args, "contact").map(String::from),
                 };
                 api::create_submission(st, ip, b, Via::Mcp)
                     .await
@@ -321,7 +543,14 @@ impl QedMcp {
             }
             other => Err(ApiError::not_found(
                 format!("There is no tool {other}."),
-                "Call tools/list for the tools: search_theorems, find_statement, get_theorem, get_verification, get_log_head, list_sources, submit_repository, submit_pair, check_lean.",
+                format!(
+                    "Call tools/list. The tools are: {}.",
+                    tools()
+                        .iter()
+                        .map(|t| t.name.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
             )),
         }
     }

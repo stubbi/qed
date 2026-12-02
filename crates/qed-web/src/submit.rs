@@ -153,35 +153,12 @@ fn check_file(field: &'static str, name: &str, text: &str) -> Result<(), Invalid
     Ok(())
 }
 
-/// Check an optional contact address.
-pub fn check_contact(c: Option<&str>) -> Result<Option<String>, Invalid> {
-    let Some(c) = c.map(str::trim).filter(|c| !c.is_empty()) else {
-        return Ok(None);
-    };
-    let ok = c.len() <= 200
-        && c.contains('@')
-        && !c.contains(char::is_whitespace)
-        && !c.starts_with('@')
-        && !c.ends_with('@');
-    if ok {
-        Ok(Some(c.to_string()))
-    } else {
-        Err(Invalid {
-            field: "contact",
-            code: "invalid_contact",
-            message: "The contact is not an email address.".into(),
-            next: "Leave it empty, or give one address.".into(),
-        })
-    }
-}
-
 async fn insert(
     pool: &PgPool,
     kind: &str,
     external_id: &str,
     payload: serde_json::Value,
     via: Via,
-    contact: Option<String>,
     ip_hash: &str,
 ) -> Result<Created, sqlx::Error> {
     let mut tx = pool.begin().await?;
@@ -209,13 +186,14 @@ async fn insert(
             (id, "new".to_string(), false)
         }
     };
-    let submission_id: Uuid = sqlx::query_scalar("insert into submissions (candidate_id, via, contact, ip_hash) values ($1, $2, $3, $4) returning id")
-        .bind(candidate_id)
-        .bind(via.as_str())
-        .bind(contact)
-        .bind(ip_hash)
-        .fetch_one(&mut *tx)
-        .await?;
+    let submission_id: Uuid = sqlx::query_scalar(
+        "insert into submissions (candidate_id, via, ip_hash) values ($1, $2, $3) returning id",
+    )
+    .bind(candidate_id)
+    .bind(via.as_str())
+    .bind(ip_hash)
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Created {
         submission_id,
@@ -235,17 +213,12 @@ pub async fn repository(
     pool: &PgPool,
     repo: &str,
     commit: &str,
-    contact: Option<&str>,
     via: Via,
     ip_hash: &str,
 ) -> Result<Result<Created, Vec<Invalid>>, sqlx::Error> {
     let mut errs = Vec::new();
     let r = normalise_repo(repo).map_err(|e| errs.push(e)).ok();
     let c = normalise_commit(commit).map_err(|e| errs.push(e)).ok();
-    let ct = check_contact(contact)
-        .map_err(|e| errs.push(e))
-        .ok()
-        .flatten();
     let (Some(r), Some(c)) = (r, c) else {
         return Ok(Err(errs));
     };
@@ -253,17 +226,9 @@ pub async fn repository(
         return Ok(Err(errs));
     }
     let payload = serde_json::json!({"repo": r, "commit": c});
-    insert(
-        pool,
-        "build",
-        &format!("{r}@{c}"),
-        payload,
-        via,
-        ct,
-        ip_hash,
-    )
-    .await
-    .map(Ok)
+    insert(pool, "build", &format!("{r}@{c}"), payload, via, ip_hash)
+        .await
+        .map(Ok)
 }
 
 /// Submit a challenge and a solution.
@@ -271,7 +236,6 @@ pub async fn pair(
     pool: &PgPool,
     challenge: &str,
     solution: &str,
-    contact: Option<&str>,
     via: Via,
     ip_hash: &str,
 ) -> Result<Result<Created, Vec<Invalid>>, sqlx::Error> {
@@ -282,10 +246,6 @@ pub async fn pair(
     if let Err(e) = check_file("solution", "solution", solution) {
         errs.push(e);
     }
-    let ct = check_contact(contact)
-        .map_err(|e| errs.push(e))
-        .ok()
-        .flatten();
     if !errs.is_empty() {
         return Ok(Err(errs));
     }
@@ -301,7 +261,6 @@ pub async fn pair(
         &format!("pair:{ch}:{sh}"),
         payload,
         via,
-        ct,
         ip_hash,
     )
     .await
@@ -330,12 +289,5 @@ mod tests {
         assert!(normalise_commit(&"a".repeat(40)).is_ok());
         assert!(normalise_commit("main").is_err());
         assert!(normalise_commit("abc1234").is_err());
-    }
-
-    #[test]
-    fn contact_is_optional() {
-        assert_eq!(check_contact(Some("  ")).unwrap(), None);
-        assert!(check_contact(Some("a@b.org")).unwrap().is_some());
-        assert!(check_contact(Some("not an address")).is_err());
     }
 }

@@ -111,5 +111,270 @@ async fn what_the_first_review_found() {
         .await
         .expect("refresh");
 
+    // UX-2: new results apart from re-runs, date filters, unknown parameters refused.
+    let v = json(&a.get("/api/v1/theorems?limit=50").await);
+    assert_eq!(v["order"], "first_verified");
+    let firsts: Vec<String> = v["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|i| {
+            i["first_verified_at"]
+                .as_str()
+                .expect("first_verified_at")
+                .to_string()
+        })
+        .collect();
+    let mut sorted = firsts.clone();
+    sorted.sort_by(|a, b| b.cmp(a));
+    assert_eq!(firsts, sorted, "lists without q come by first verification");
+    assert!(v["items"][0]["last_verified_at"].is_string());
+    let since: String = sqlx::query_scalar(
+        "select to_char(max(t.first_verified_at) at time zone 'UTC', 'YYYY-MM-DD') from theorems t
+         join projects p on p.id = t.project_id
+         where t.status in ('verified', 'conditional') and p.slug = 'mathlib'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("latest day");
+    let v = json(
+        &a.get(&format!(
+            "/api/v1/theorems?project=mathlib&first_verified_after={since}&limit=100"
+        ))
+        .await,
+    );
+    let items = v["items"].as_array().expect("items");
+    assert!(!items.is_empty(), "something was first verified on {since}");
+    assert!(items.iter().all(|i| {
+        i["first_verified_at"]
+            .as_str()
+            .is_some_and(|d| d >= since.as_str())
+    }));
+    let r = a.get("/api/v1/theorems?since=2026-01-01").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(
+        r.body.contains("first_verified_after"),
+        "names the allowed parameters: {}",
+        r.body
+    );
+    let r = a
+        .get("/api/v1/theorems?first_verified_after=yesterday")
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = a.get("/api/v1/theorems?limit=abc").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(
+        json(&r)["error"]["next"].is_string(),
+        "JSON error for a bad query string"
+    );
+
+    // AX-5: project ids in any case; a near miss is named.
+    let v = json(&a.get("/api/v1/theorems?project=Mathlib&limit=1").await);
+    assert_eq!(v["items"][0]["project"], "mathlib");
+    let r = a.get("/api/v1/theorems?project=mathlb").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert!(r.body.contains("Did you mean mathlib?"), "{}", r.body);
+    assert_eq!(json(&r)["error"]["did_you_mean"][0], "mathlib");
+    let v = tool(
+        &a,
+        "get_theorem",
+        serde_json::json!({"project": "Mathlib", "name": "Nat.Prime.two_le"}),
+    )
+    .await;
+    assert_eq!(v["structuredContent"]["name"], "Nat.Prime.two_le", "{v}");
+
+    // AX-6: MCP errors name the tool to call next and nearby names.
+    let v = tool(
+        &a,
+        "get_theorem",
+        serde_json::json!({"project": "mathlib", "name": "Nat.Prime.two_lee"}),
+    )
+    .await;
+    assert_eq!(v["isError"], true);
+    let e = &v["structuredContent"]["error"];
+    assert!(
+        e["next"]
+            .as_str()
+            .is_some_and(|n| n.contains("search_theorems")),
+        "{e}"
+    );
+    assert!(
+        !e["next"].as_str().unwrap_or("").contains("GET /api"),
+        "MCP next step points at REST: {e}"
+    );
+    assert!(
+        e["did_you_mean"]
+            .as_array()
+            .is_some_and(|d| d.iter().any(|x| x["name"] == "Nat.Prime.two_le")),
+        "{e}"
+    );
+    let v = tool(
+        &a,
+        "search_theorems",
+        serde_json::json!({"query": "prime", "since": "2026-01-01"}),
+    )
+    .await;
+    assert_eq!(v["isError"], true, "unknown arguments are refused: {v}");
+
+    // AX-7: one item shape everywhere; references carry project and name.
+    let rest = json(&a.get("/api/v1/theorems?q=prime&limit=1").await);
+    let over_mcp = tool(
+        &a,
+        "search_theorems",
+        serde_json::json!({"query": "prime", "limit": 1}),
+    )
+    .await;
+    let found = json(&a.get("/api/v1/statements/find?statement=theorem%20t%20(n%20%3A%20%E2%84%95)%20%3A%20%E2%88%83%20p%2C%20n%20%E2%89%A4%20p%20%E2%88%A7%20Nat.Prime%20p").await);
+    let base = keys(&rest["items"][0]);
+    assert_eq!(
+        base,
+        keys(&over_mcp["structuredContent"]["items"][0]),
+        "REST and MCP items differ"
+    );
+    let exact = keys(&found["exact"][0]);
+    assert!(
+        base.is_subset(&exact),
+        "find_statement items lack {:?}",
+        base.difference(&exact).collect::<Vec<_>>()
+    );
+    let t = json(
+        &a.get("/api/v1/theorems/mathlib/Nat.exists_infinite_primes")
+            .await,
+    );
+    assert!(
+        base.is_subset(&keys(&t)),
+        "get_theorem lacks {:?}",
+        base.difference(&keys(&t)).collect::<Vec<_>>()
+    );
+    assert!(
+        t["statement"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("theorem Nat.exists_infinite_primes"))
+    );
+    assert!(
+        t["verification"]["id"].is_string() && rest["items"][0]["verification"]["id"].is_string()
+    );
+    for r in t["uses_listed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(t["used_by"]["items"].as_array().into_iter().flatten())
+    {
+        assert!(r["project"].is_string() && r["name"].is_string(), "{r}");
+    }
+    let list = mcp(&a, 1, "tools/list", serde_json::json!({})).await;
+    let tools = list["result"]["tools"].as_array().expect("tools");
+    for t in tools {
+        assert!(
+            t["outputSchema"]["type"] == "object",
+            "{} has no outputSchema",
+            t["name"]
+        );
+    }
+    let names: BTreeSet<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    for want in ["get_submission", "list_project_theorems", "get_step_log"] {
+        assert!(names.contains(want), "no {want} tool");
+    }
+
+    // AX-8: a theorem that failed does not say QED checked it.
+    let failed: String =
+        sqlx::query_scalar("select slug from theorems where status = 'failed' limit 1")
+            .fetch_one(&db.pool)
+            .await
+            .expect("a failed theorem");
+    let (p, n) = failed.split_once('/').expect("slug");
+    let v = json(
+        &a.get(&format!("/api/v1/theorems/{p}/{}", qed_web::util::seg(n)))
+            .await,
+    );
+    assert!(
+        !v["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("QED checked this"),
+        "{}",
+        v["note"]
+    );
+
+    // AX-2: an agent follows its submission and reads a step's log over MCP.
+    let sub = tool(
+        &a,
+        "get_submission",
+        serde_json::json!({"id": "00000000-0000-4000-8000-000000000001"}),
+    )
+    .await;
+    let sc = &sub["structuredContent"];
+    assert!(
+        sc["state"].is_string() && sc["finished"].is_boolean(),
+        "{sub}"
+    );
+    assert!(
+        sc["listed"].as_array().is_some_and(|l| l
+            .iter()
+            .all(|x| x["status"] == "verified" || x["status"] == "conditional")),
+        "AX-10: {sc}"
+    );
+    let vid = rest["items"][0]["verification"]["id"]
+        .as_str()
+        .expect("verification id")
+        .to_string();
+    let steps = tool(&a, "get_verification", serde_json::json!({"id": vid})).await;
+    let with_log = steps["structuredContent"]["steps"]
+        .as_array()
+        .and_then(|s| {
+            s.iter()
+                .find(|x| x["log_bytes"].as_i64().unwrap_or(0) > 0 || x["has_log"] == true)
+        })
+        .and_then(|x| x["index"].as_u64());
+    if let Some(n) = with_log {
+        let log = tool(
+            &a,
+            "get_step_log",
+            serde_json::json!({"id": vid, "step": n, "max_lines": 5}),
+        )
+        .await;
+        assert!(log["structuredContent"]["text"].is_string(), "{log}");
+        assert!(
+            log["structuredContent"]["lines"]
+                .as_u64()
+                .is_some_and(|l| l <= 5)
+        );
+    }
+    let pl = tool(
+        &a,
+        "list_project_theorems",
+        serde_json::json!({"project": "mathlib", "first_verified_after": since}),
+    )
+    .await;
+    assert!(
+        pl["structuredContent"]["items"]
+            .as_array()
+            .is_some_and(|i| !i.is_empty()),
+        "{pl}"
+    );
+
+    // AX-4: results by meaning keep the filters.
+    let v = tool(
+        &a,
+        "search_theorems",
+        serde_json::json!({"query": "prime numbers", "project": "qed-dev-examples"}),
+    )
+    .await;
+    for i in v["structuredContent"]["similar_in_meaning"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        assert_eq!(i["project"], "qed-dev-examples", "{i}");
+    }
+
+    // UX-12: no email is asked for until QED sends email.
+    assert!(!a.get("/submit").await.body.contains("type=\"email\""));
+    let sr = tools
+        .iter()
+        .find(|t| t["name"] == "submit_repository")
+        .expect("submit_repository");
+    assert!(sr["inputSchema"]["properties"].get("contact").is_none());
+
     db.drop().await;
 }

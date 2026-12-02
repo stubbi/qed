@@ -61,6 +61,7 @@ pub fn app(st: Shared) -> Router {
         )
         .route("/witness-runs", post(api::post_witness))
         .route("/status", get(api::status))
+        .route_layer(middleware::from_fn(api::known_params))
         .fallback(api::not_found)
         .layer(middleware::from_fn_with_state(st.clone(), api::read_limits))
         .layer(

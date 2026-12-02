@@ -310,7 +310,7 @@ pub async fn project(
             meta = meta.noindex();
         }
         meta.markdown = Some(format!("{base}.md"));
-        meta.feed = Some((format!("{}: recently verified", p.name), format!("{base}/feed.xml")));
+        meta.feed = Some((format!("{}: newly verified", p.name), format!("{base}/feed.xml")));
         meta.og_image = st.cfg.url(&format!("/og/p/{}.png", util::seg(&p.slug)));
         let crumbs = vec![("QED".to_string(), "/".to_string()), ("Projects".to_string(), "/p".to_string()), (p.name.clone(), base.clone())];
         let meta = meta.ld(serde_json::json!({"@context": "https://schema.org", "@graph": [
@@ -580,7 +580,7 @@ pub async fn source(State(st): State<Shared>, Path(id): Path<String>) -> Respons
         for p in ps.iter().take(3) {
             rows.extend(theorems::recent(&st.db, Some(p.id), 8).await?);
         }
-        rows.sort_by_key(|r| std::cmp::Reverse(r.last_verified_at));
+        rows.sort_by_key(|r| std::cmp::Reverse(r.first_verified_at));
         rows.truncate(12);
         let description = format!(
             "{}: {}. QED has verified {} from this source; {} more are waiting.",
@@ -709,10 +709,11 @@ pub async fn field(
         let ids = fields::matching_ids(f.id);
         let total = stats::field(&st.db, f.id).await?;
         let after = q.after.as_deref().and_then(theorems::RecentKey::decode);
-        let rows = theorems::recent_page(&st.db, None, Some(&ids), None, after, PAGE + 1).await?;
+        let filter = theorems::RecentFilter { fields: Some(ids.clone()), ..Default::default() };
+        let rows = theorems::recent_page(&st.db, &filter, theorems::Sort::FirstVerified, after, PAGE + 1).await?;
         let more = rows.len() as i64 > PAGE;
         let rows: Vec<_> = rows.into_iter().take(PAGE as usize).collect();
-        let next = if more { rows.last().and_then(theorems::RecentKey::of).map(|k| format!("{path}?after={}", k.encode())) } else { None };
+        let next = if more { rows.last().and_then(|r| theorems::RecentKey::of(r, theorems::Sort::FirstVerified)).map(|k| format!("{path}?after={}", k.encode())) } else { None };
         let fc = field_counts(&st).await?;
         let areas: Vec<(String, String, String)> = if f.is_top() {
             fields::areas(f.id).map(|a| (a.name.to_string(), format!("/f/{}", a.id), util::n(count_in(&fc, a.id)))).collect()

@@ -134,6 +134,40 @@ pub async fn project(pool: &PgPool, slug: &str) -> Result<Option<Project>, sqlx:
     sqlx::query_as(&sql).bind(slug).fetch_optional(pool).await
 }
 
+/// A project by slug in any letter case, so that `Mathlib` finds `mathlib`.
+pub async fn project_any_case(pool: &PgPool, slug: &str) -> Result<Option<Project>, sqlx::Error> {
+    if let Some(p) = project(pool, slug).await? {
+        return Ok(Some(p));
+    }
+    let exact: Option<String> =
+        sqlx::query_scalar("select slug from projects where lower(slug) = lower($1) limit 1")
+            .bind(slug)
+            .fetch_optional(pool)
+            .await?;
+    match exact {
+        Some(s) => project(pool, &s).await,
+        None => Ok(None),
+    }
+}
+
+/// Up to `n` project slugs that look like `slug`, closest first.
+pub async fn project_suggestions(
+    pool: &PgPool,
+    slug: &str,
+    n: i64,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select slug from projects
+         where similarity(slug, $1) > 0.2 or similarity(lower(name), lower($1)) > 0.2
+         order by greatest(similarity(slug, $1), similarity(lower(name), lower($1))) desc, slug
+         limit $2",
+    )
+    .bind(slug)
+    .bind(n)
+    .fetch_all(pool)
+    .await
+}
+
 /// A build of a project at one commit, with its verifications.
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct Build {

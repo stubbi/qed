@@ -3,7 +3,7 @@
 use askama::Template;
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
-use qed_core::read::theorems::{self, RecentKey};
+use qed_core::read::theorems::{self, RecentKey, Sort};
 use qed_core::read::{fields, registry, search, stats};
 use serde::Deserialize;
 
@@ -137,6 +137,7 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
             project: q.project.clone().filter(|p| !p.is_empty()),
             field: q.field.clone().filter(|f| !f.is_empty()).map(|f| fields::matching_ids(&f)),
             status: q.status.clone().filter(|s| !s.is_empty()),
+            ..Default::default()
         };
         let searched = !text.trim().is_empty() || filters.project.is_some() || filters.field.is_some();
         let after = q.after.clone().filter(|a| !a.is_empty());
@@ -159,18 +160,16 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
                 Some(slug) => registry::project(&st.db, slug).await?,
                 None => None,
             };
-            let rows = theorems::recent_page(
-                &st.db,
-                project.as_ref().map(|p| p.id),
-                filters.field.as_deref(),
-                filters.status.as_deref(),
-                after.as_deref().and_then(RecentKey::decode),
-                PAGE + 1,
-            )
-            .await?;
+            let filter = theorems::RecentFilter {
+                project: project.as_ref().map(|p| p.id),
+                fields: filters.field.clone(),
+                status: filters.status.clone(),
+                ..Default::default()
+            };
+            let rows = theorems::recent_page(&st.db, &filter, Sort::FirstVerified, after.as_deref().and_then(RecentKey::decode), PAGE + 1).await?;
             let more = rows.len() as i64 > PAGE;
             let rows: Vec<_> = rows.into_iter().take(PAGE as usize).collect();
-            let next = if more { rows.last().and_then(RecentKey::of).map(|k| k.encode()) } else { None };
+            let next = if more { rows.last().and_then(|r| RecentKey::of(r, Sort::FirstVerified)).map(|k| k.encode()) } else { None };
             let total = match (&project, &q.field.as_ref().filter(|f| !f.is_empty()), &filters.status) {
                 (Some(p), None, None) => Some(p.theorems),
                 (None, Some(f), None) => Some(stats::field(&st.db, f).await?),

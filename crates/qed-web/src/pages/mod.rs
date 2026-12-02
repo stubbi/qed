@@ -223,8 +223,11 @@ pub struct Row {
     pub statement: String,
     pub project: String,
     pub project_href: String,
+    /// When QED first verified it.
     pub date: String,
     pub date_iso: String,
+    /// The latest run, when it was on a later day.
+    pub rerun: Option<(String, String)>,
     pub conditional: bool,
     pub strip: String,
 }
@@ -256,12 +259,19 @@ impl Row {
             statement: util::clip(list_statement(r.type_text.as_deref().unwrap_or("")), 220),
             project: r.project_name.clone(),
             project_href: format!("/p/{}", util::seg(&r.project_slug)),
-            date: util::day_opt(&r.last_verified_at),
+            date: util::day_opt(&r.first_verified_at.or(r.last_verified_at)),
             date_iso: r
-                .last_verified_at
+                .first_verified_at
+                .or(r.last_verified_at)
                 .as_ref()
                 .map(util::rfc3339)
                 .unwrap_or_default(),
+            rerun: match (r.first_verified_at, r.last_verified_at) {
+                (Some(f), Some(l)) if util::day(&f) != util::day(&l) => {
+                    Some((util::day(&l), util::rfc3339(&l)))
+                }
+                _ => None,
+            },
             conditional: r.status == "conditional",
             strip: strip_html(&marks, false),
         }

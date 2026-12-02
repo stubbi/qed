@@ -23,6 +23,7 @@ pub struct TheoremRow {
     pub project_slug: String,
     pub project_name: String,
     pub type_text: Option<String>,
+    pub kind: Option<String>,
     pub module: Option<String>,
     pub axioms: Option<Vec<String>>,
     pub kernels: Option<serde_json::Value>,
@@ -32,7 +33,7 @@ pub struct TheoremRow {
 pub(crate) const ROW_SELECT: &str = "
     select t.id, t.slug, t.name, t.title, t.status, t.fields, t.first_verified_at, t.last_verified_at,
            p.slug as project_slug, p.name as project_name,
-           d.type_text, d.module, d.axioms,
+           d.type_text, d.kind, d.module, d.axioms,
            v.kernels, v.id as verification_id
     from theorems t
     join projects p on p.id = t.project_id
@@ -43,6 +44,40 @@ fn listed() -> Vec<String> {
     LISTED.iter().map(|s| s.to_string()).collect()
 }
 
+/// Which date a newest-first list sorts by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sort {
+    /// When QED first verified the theorem: new results first.
+    #[default]
+    FirstVerified,
+    /// When QED last ran the theorem, a re-verification included.
+    LastVerified,
+}
+
+impl Sort {
+    pub fn parse(s: &str) -> Option<Sort> {
+        match s {
+            "first_verified" => Some(Sort::FirstVerified),
+            "last_verified" => Some(Sort::LastVerified),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Sort::FirstVerified => "first_verified",
+            Sort::LastVerified => "last_verified",
+        }
+    }
+
+    fn column(self) -> &'static str {
+        match self {
+            Sort::FirstVerified => "t.first_verified_at",
+            Sort::LastVerified => "t.last_verified_at",
+        }
+    }
+}
+
 /// The sort key of a newest-first list: a page continues after the row with this date and id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecentKey {
@@ -51,9 +86,14 @@ pub struct RecentKey {
 }
 
 impl RecentKey {
-    /// The key of a row, when it has a date. Listed theorems always have one.
-    pub fn of(row: &TheoremRow) -> Option<RecentKey> {
-        row.last_verified_at.map(|at| RecentKey { at, id: row.id })
+    /// The key of a row in a list sorted by `sort`, when it has that date. Listed theorems
+    /// always have both.
+    pub fn of(row: &TheoremRow, sort: Sort) -> Option<RecentKey> {
+        let at = match sort {
+            Sort::FirstVerified => row.first_verified_at,
+            Sort::LastVerified => row.last_verified_at,
+        };
+        at.map(|at| RecentKey { at, id: row.id })
     }
 
     /// `<microseconds since 1970>_<uuid>`, for a URL.
@@ -70,51 +110,81 @@ impl RecentKey {
     }
 }
 
-/// Listed theorems newest first, in one project and in any of some fields when given, after
-/// `after`. Reads the partial indexes `web_theorems_listed_recent` and `web_theorems_project_recent`.
+/// What a newest-first list holds.
+#[derive(Debug, Clone, Default)]
+pub struct RecentFilter {
+    pub project: Option<Uuid>,
+    /// Any of these fields.
+    pub fields: Option<Vec<String>>,
+    pub status: Option<String>,
+    /// First verified at or after this time.
+    pub first_verified_after: Option<DateTime<Utc>>,
+    /// Last run at or after this time.
+    pub verified_after: Option<DateTime<Utc>>,
+}
+
+/// Listed theorems newest first by `sort`, filtered, after `after`. Reads the partial indexes of
+/// `migrations/0103_web_scale.sql` and `0104_web_first_verified.sql`.
 pub async fn recent_page(
     pool: &PgPool,
-    project: Option<Uuid>,
-    fields: Option<&[String]>,
-    status: Option<&str>,
+    filter: &RecentFilter,
+    sort: Sort,
     after: Option<RecentKey>,
     limit: i64,
 ) -> Result<Vec<TheoremRow>, sqlx::Error> {
+    let col = sort.column();
     let mut q: QueryBuilder<Postgres> =
         QueryBuilder::new(format!("{ROW_SELECT} where t.status in {LISTED_SQL}"));
-    if let Some(p) = project {
+    if let Some(p) = filter.project {
         q.push(" and t.project_id = ").push_bind(p);
     }
-    if let Some(f) = fields {
-        q.push(" and t.fields && ").push_bind(f.to_vec());
+    if let Some(f) = &filter.fields {
+        q.push(" and t.fields && ").push_bind(f.clone());
     }
-    if let Some(s) = status {
-        q.push(" and t.status = ").push_bind(s.to_string());
+    if let Some(s) = &filter.status {
+        q.push(" and t.status = ").push_bind(s.clone());
+    }
+    if let Some(d) = filter.first_verified_after {
+        q.push(" and t.first_verified_at >= ").push_bind(d);
+    }
+    if let Some(d) = filter.verified_after {
+        q.push(" and t.last_verified_at >= ").push_bind(d);
     }
     if let Some(k) = after {
-        q.push(" and (t.last_verified_at, t.id) < (")
+        q.push(format!(" and ({col}, t.id) < ("))
             .push_bind(k.at)
             .push(", ")
             .push_bind(k.id)
             .push(")");
     }
-    q.push(" order by t.last_verified_at desc nulls last, t.id desc limit ")
+    q.push(format!(" order by {col} desc nulls last, t.id desc limit "))
         .push_bind(limit);
     q.build_query_as().fetch_all(pool).await
 }
 
-/// The most recently verified listed theorems.
+/// The theorems QED verified most recently for the first time.
 pub async fn latest(pool: &PgPool, limit: i64) -> Result<Vec<TheoremRow>, sqlx::Error> {
-    recent_page(pool, None, None, None, None, limit).await
+    recent_page(
+        pool,
+        &RecentFilter::default(),
+        Sort::FirstVerified,
+        None,
+        limit,
+    )
+    .await
 }
 
-/// The most recently verified listed theorems, in one project or all (feeds).
+/// The theorems QED verified most recently for the first time, in one project or all (feeds).
 pub async fn recent(
     pool: &PgPool,
     project: Option<Uuid>,
     limit: i64,
 ) -> Result<Vec<TheoremRow>, sqlx::Error> {
-    recent_page(pool, project, None, None, None, limit).await
+    let filter = RecentFilter {
+        project,
+        ..Default::default()
+    };
+    recent_page(pool, &filter, Sort::FirstVerified, None, limit).await
 }
 
 /// What a project's theorem list shows: one namespace or one module, one status, from a name.

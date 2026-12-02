@@ -7,7 +7,7 @@
 </header>
 
 {%- if !errors.is_empty() %}
-<div class="note bad" role="alert" tabindex="-1" id="errors">
+<div class="note bad" role="alert" tabindex="-1" id="errors" autofocus>
   <p><b>The submission was not sent.</b></p>
   <ul>{% for e in errors %}<li>{{ e.message }} {{ e.next }}</li>{% endfor %}</ul>
 </div>
@@ -19,20 +19,15 @@
   <h2 id="h-repo">A repository at a commit</h2>
   <div class="field">
     <label for="repository">Repository URL</label>
-    <input id="repository" name="repository" type="url" inputmode="url" required placeholder="https://github.com/owner/project" value="{% if kind == "repository" %}{{ self.value(form.repository) }}{% endif %}"{% if kind == "repository" %}{% if let Some(e) = self.error_for("repository") %} aria-invalid="true" aria-describedby="repository-err"{% endif %}{% endif %} class="wide">
+    <input id="repository" name="repository" type="url" inputmode="url" required placeholder="https://github.com/owner/project" value="{% if kind == "repository" %}{{ self.value(form.repository) }}{% endif %}" aria-describedby="repository-hint{% if kind == "repository" %}{% if self.error_for("repository").is_some() %} repository-err{% endif %}{% endif %}"{% if kind == "repository" %}{% if self.error_for("repository").is_some() %} aria-invalid="true"{% endif %}{% endif %} class="wide">
     {%- if kind == "repository" %}{% if let Some(e) = self.error_for("repository") %}<p class="error-text" id="repository-err">{{ e.message }}</p>{% endif %}{% endif %}
-    <p class="hint">A public repository on {{ hosts }}, with a <code>lean-toolchain</code> file and a Lake manifest.</p>
+    <p class="hint" id="repository-hint">A public repository on {{ hosts }}, with a <code>lean-toolchain</code> file and a Lake manifest.</p>
   </div>
   <div class="field">
     <label for="commit">Commit</label>
-    <input id="commit" name="commit" type="text" required pattern="[0-9a-fA-F]{40}([0-9a-fA-F]{24})?" placeholder="40 hexadecimal digits" value="{% if kind == "repository" %}{{ self.value(form.commit) }}{% endif %}"{% if kind == "repository" %}{% if let Some(e) = self.error_for("commit") %} aria-invalid="true" aria-describedby="commit-err"{% endif %}{% endif %} class="wide mono" autocomplete="off" spellcheck="false">
+    <input id="commit" name="commit" type="text" required pattern="[0-9a-fA-F]{40}([0-9a-fA-F]{24})?" placeholder="40 hexadecimal digits" value="{% if kind == "repository" %}{{ self.value(form.commit) }}{% endif %}" aria-describedby="commit-hint{% if kind == "repository" %}{% if self.error_for("commit").is_some() %} commit-err{% endif %}{% endif %}"{% if kind == "repository" %}{% if self.error_for("commit").is_some() %} aria-invalid="true"{% endif %}{% endif %} class="wide mono" autocomplete="off" spellcheck="false">
     {%- if kind == "repository" %}{% if let Some(e) = self.error_for("commit") %}<p class="error-text" id="commit-err">{{ e.message }}</p>{% endif %}{% endif %}
-    <p class="hint">The full hash from <code>git rev-parse HEAD</code>. Branch and tag names are not accepted because they can move.</p>
-  </div>
-  <div class="field">
-    <label for="contact-r">Email for the result <span class="muted">(optional)</span></label>
-    <input id="contact-r" name="contact" type="email" autocomplete="email" class="wide" value="{% if kind == "repository" %}{{ self.value(form.contact) }}{% endif %}">
-    <p class="hint">Kept with the submission and never shown on the site.</p>
+    <p class="hint" id="commit-hint">The full hash from <code>git rev-parse HEAD</code>. Branch and tag names are not accepted because they can move.</p>
   </div>
   <p><button class="primary" type="submit">Submit repository</button></p>
 </form>
@@ -42,19 +37,15 @@
   <h2 id="h-pair">A challenge and a solution</h2>
   <div class="field">
     <label for="challenge">Challenge</label>
-    <textarea id="challenge" name="challenge" required spellcheck="false" placeholder="import Mathlib&#10;&#10;theorem main : ∀ n : ℕ, n + 0 = n := sorry"{% if kind == "pair" %}{% if let Some(e) = self.error_for("challenge") %} aria-invalid="true" aria-describedby="challenge-err"{% endif %}{% endif %}>{% if kind == "pair" %}{{ self.value(form.challenge) }}{% endif %}</textarea>
+    <textarea id="challenge" name="challenge" required spellcheck="false" placeholder="import Mathlib&#10;&#10;theorem main : ∀ n : ℕ, n + 0 = n := sorry" aria-describedby="challenge-hint{% if kind == "pair" %}{% if self.error_for("challenge").is_some() %} challenge-err{% endif %}{% endif %}"{% if kind == "pair" %}{% if self.error_for("challenge").is_some() %} aria-invalid="true"{% endif %}{% endif %}>{% if kind == "pair" %}{{ self.value(form.challenge) }}{% endif %}</textarea>
     {%- if kind == "pair" %}{% if let Some(e) = self.error_for("challenge") %}<p class="error-text" id="challenge-err">{{ e.message }}</p>{% endif %}{% endif %}
-    <p class="hint">The statements to prove, with <code>sorry</code> as their proofs. At most {{ max_kb }} kB.</p>
+    <p class="hint" id="challenge-hint">The statements to prove, with <code>sorry</code> as their proofs. At most {{ max_kb }} kB.</p>
   </div>
   <div class="field">
     <label for="solution">Solution</label>
-    <textarea id="solution" name="solution" required spellcheck="false" placeholder="import Mathlib&#10;&#10;theorem main : ∀ n : ℕ, n + 0 = n := fun n => rfl"{% if kind == "pair" %}{% if let Some(e) = self.error_for("solution") %} aria-invalid="true" aria-describedby="solution-err"{% endif %}{% endif %}>{% if kind == "pair" %}{{ self.value(form.solution) }}{% endif %}</textarea>
+    <textarea id="solution" name="solution" required spellcheck="false" placeholder="import Mathlib&#10;&#10;theorem main : ∀ n : ℕ, n + 0 = n := fun n => rfl" aria-describedby="solution-hint{% if kind == "pair" %}{% if self.error_for("solution").is_some() %} solution-err{% endif %}{% endif %}"{% if kind == "pair" %}{% if self.error_for("solution").is_some() %} aria-invalid="true"{% endif %}{% endif %}>{% if kind == "pair" %}{{ self.value(form.solution) }}{% endif %}</textarea>
     {%- if kind == "pair" %}{% if let Some(e) = self.error_for("solution") %}<p class="error-text" id="solution-err">{{ e.message }}</p>{% endif %}{% endif %}
-    <p class="hint">The same statements, proved. Comparator checks that each one is unchanged.</p>
-  </div>
-  <div class="field">
-    <label for="contact-p">Email for the result <span class="muted">(optional)</span></label>
-    <input id="contact-p" name="contact" type="email" autocomplete="email" class="wide" value="{% if kind == "pair" %}{{ self.value(form.contact) }}{% endif %}">
+    <p class="hint" id="solution-hint">The same statements, proved. Comparator checks that each one is unchanged.</p>
   </div>
   <p><button class="primary" type="submit">Submit pair</button></p>
 </form>

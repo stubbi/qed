@@ -343,7 +343,8 @@ async fn the_site_the_api_and_mcp() {
         .await;
     let t: serde_json::Value = serde_json::from_str(&r.body).expect("json");
     assert_eq!(t["status"], "verified");
-    assert_eq!(t["kernels"].as_array().map(|k| k.len()), Some(6));
+    assert_eq!(t["kernels"], 6);
+    assert_eq!(t["kernel_verdicts"].as_array().map(|k| k.len()), Some(6));
     let vid = t["verification"]["id"]
         .as_str()
         .expect("verification id")
@@ -591,6 +592,15 @@ async fn the_site_the_api_and_mcp() {
              order by t.last_verified_at desc nulls last, t.id desc limit 51".to_string()),
         ("web_theorems_project_recent", format!("select t.id from theorems t where t.status in ('verified', 'conditional')
                and t.project_id = '{pid}' order by t.last_verified_at desc nulls last, t.id desc limit 51")),
+        ("web_theorems_listed_new", "select t.id from theorems t where t.status in ('verified', 'conditional')
+               and (t.first_verified_at, t.id) < (now(), '00000000-0000-0000-0000-000000000000')
+             order by t.first_verified_at desc nulls last, t.id desc limit 51".to_string()),
+        ("web_theorems_project_new", format!("select t.id from theorems t where t.status in ('verified', 'conditional')
+               and t.project_id = '{pid}' and t.first_verified_at >= now() - interval '30 days'
+             order by t.first_verified_at desc nulls last, t.id desc limit 51")),
+        ("web_theorems_name_c", "select t.id from theorems t where t.status in ('verified', 'conditional')
+               and t.name collate \"C\" > 'Nat.Prime' and t.name collate \"C\" < 'Nat.Prime\u{10FFFF}'
+             order by t.name collate \"C\" limit 50".to_string()),
         ("web_theorems_listed_id|theorems_pkey", "select id, slug from theorems where status in ('verified', 'conditional')
                and id >= '00000000-0000-0000-0000-000000000000' order by id limit 50000".to_string()),
         ("web_declarations_statement_key", "select d.id from declarations d
