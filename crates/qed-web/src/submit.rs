@@ -5,6 +5,8 @@
 //! `verify` job for the worker, and a submission row; it never writes a verdict. The engine owns
 //! these tables, so this code should move behind a `qed_core` function once one exists.
 
+use qed_core::db::registry;
+use qed_core::project::ProjectClaim;
 use serde::Serialize;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -153,50 +155,11 @@ fn check_file(field: &'static str, name: &str, text: &str) -> Result<(), Invalid
     Ok(())
 }
 
-/// The project a submitted repository's theorems are listed under: `{owner}-{repo}` from its URL,
-/// so that a repository cannot take the name of another project. A name that another repository
-/// holds already gets the start of the URL's SHA-256 added.
-async fn submission_project(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    repo: &str,
-) -> Result<Uuid, sqlx::Error> {
-    let tail: Vec<&str> = repo.trim_end_matches('/').rsplit('/').take(2).collect();
-    let raw = format!(
-        "{}-{}",
-        tail.get(1).copied().unwrap_or("repo"),
-        tail.first().copied().unwrap_or("repo")
-    );
-    let mut slug: String = raw
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    let holder: Option<(Uuid, Option<String>)> =
-        sqlx::query_as("select id, repo_url from projects where slug = $1")
-            .bind(&slug)
-            .fetch_optional(&mut **tx)
-            .await?;
-    match holder {
-        Some((id, Some(url))) if url == repo => return Ok(id),
-        Some(_) => slug = format!("{slug}-{}", &sha256_hex(repo.as_bytes())[..8]),
-        None => {}
-    }
-    let name = tail.first().copied().unwrap_or("repo");
-    sqlx::query_scalar(
-        "insert into projects (slug, source_id, name, repo_url) values ($1, 'submissions', $2, $3)
-         on conflict (slug) do update set slug = excluded.slug returning id",
-    )
-    .bind(&slug)
-    .bind(name)
-    .bind(repo)
-    .fetch_one(&mut **tx)
-    .await
-}
-
 async fn insert(
     pool: &PgPool,
     kind: &str,
     external_id: &str,
+    project: Option<&ProjectClaim>,
     payload: serde_json::Value,
     via: Via,
     ip_hash: &str,
@@ -218,8 +181,17 @@ async fn insert(
     let (candidate_id, state, existing) = match found {
         Some((id, state)) => (id, state, true),
         None => {
-            let project = match payload.get("repo").and_then(|r| r.as_str()) {
-                Some(repo) => Some(submission_project(&mut tx, repo).await?),
+            // The repository's own project, found by host, owner and repository; a submission
+            // never joins or renames another (docs/decisions/0004-project-names.md).
+            let project = match project {
+                Some(claim) => Some(
+                    registry::ensure_project(&mut tx, "submissions", claim)
+                        .await
+                        .map_err(|e| {
+                            e.downcast::<sqlx::Error>()
+                                .unwrap_or_else(|e| sqlx::Error::Protocol(e.to_string()))
+                        })?,
+                ),
                 None => None,
             };
             // The worker's formats (crates/qed-worker/src/ingest and sweep.rs): the candidate holds
@@ -284,14 +256,33 @@ pub async fn repository(
     if !errs.is_empty() {
         return Ok(Err(errs));
     }
+    let project = match ProjectClaim::repository(&r) {
+        Ok(p) => p,
+        Err(e) => {
+            return Ok(Err(vec![Invalid {
+                field: "repository",
+                code: "invalid_repository",
+                message: e.to_string(),
+                next: "Give the https URL of the repository: https://host/owner/repository.".into(),
+            }]));
+        }
+    };
     let external_id = format!("{r}@{c}");
     let payload = serde_json::json!({
         "repo": r, "commit": c,
         "spec": {"kind": "project", "source": "submissions", "external_id": external_id, "repo": r, "commit": c},
     });
-    insert(pool, "build", &external_id, payload, via, ip_hash)
-        .await
-        .map(Ok)
+    insert(
+        pool,
+        "build",
+        &external_id,
+        Some(&project),
+        payload,
+        via,
+        ip_hash,
+    )
+    .await
+    .map(Ok)
 }
 
 /// Submit a challenge and a solution.

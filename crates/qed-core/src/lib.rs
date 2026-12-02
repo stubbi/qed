@@ -9,6 +9,7 @@ pub mod canonical;
 pub mod db;
 pub mod listing;
 pub mod log;
+pub mod project;
 pub mod rekor;
 pub mod run;
 pub mod witness;

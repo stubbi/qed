@@ -99,6 +99,8 @@ so sqlx's checksum of the one shipped file is unchanged. All files apply in orde
 Postgres 16, by `psql` one by one and by `qed-worker migrate`: 1, 2, 3, 101, 102, 103, 104, 105, 201,
 202. `0105_web_visibility.sql` is new: it rebuilds the web's summary views over public rows. It is
 a new file because agents' databases have applied `0103`, whose checksum would otherwise change.
+`0004_engine_project_identity.sql` (fix 2 below) came later. sqlx applies it on a fresh database
+and on one that applied 0101 to 0202 before it existed (`a_database_migrated_before_0004_takes_it`).
 
 ### The web on the engine's data
 
@@ -133,7 +135,7 @@ ADR's last revision replaced). Model reviews sit beside the status as opinions.
 
 The site wrote jobs the worker cannot run (`{"candidate_id"}` where it reads `{"candidate"}`, and
 candidates without a `spec`). A submitted repository now gets the worker's formats and a project of
-its own named `{owner}-{repo}`. A challenge and a solution pasted as text are refused with
+its own, named as ADR 0004 says. A challenge and a solution pasted as text are refused with
 `not_supported`: the worker's pair spec names the target theorem and its module, which two files do
 not say.
 
@@ -226,7 +228,23 @@ name the comparator looks up in the challenge comes from the challenge itself or
 | `QED_TEST_ENV=…/env-test-v4.33.1-core.json`, the same command | 51 of 51 in 324 s; the advisory comparator now accepts the good pair too |
 | `cargo test -p qed-verify --lib` | 18 pass, `comparator_exit_codes` among them |
 
-### 5. RUSTSEC-2026-0620: ed25519-dalek 3
+### 2. Project names could be claimed
+
+ADR 0004. A project's identity is its repository (`projects.repo_key`, migration 0004); the worker's
+ingest, `submit-project`, the catalogue and release-tag commands and the site's submissions all go
+through `registry::ensure_project`, which finds a repository's project by that key and never updates
+another project's row. New repository projects are named `owner.repo` on GitHub, or host label,
+path and 12 hex digits of the key's SHA-256 elsewhere; registered names (`mathlib`) cannot have
+either form. The pattern is the owner-scoped one of GitHub, Hugging Face and Reservoir.
+
+| Command | Result |
+| --- | --- |
+| `cargo test -p qed-worker --test project_names`, written against the old `ProjectInfo` before the change | fails: `https://github.com/anyone/mathlib joined Mathlib's project` |
+| the same after the change | 4 pass: the takeover by `anyone/mathlib`, `leanprover/community-mathlib4` and a GitLab copy; one repository under any spelling of its URL is one project; a registered name held by another repository is refused; eight concurrent stores of one new repository make one project |
+| `cargo test -p qed-web --test project_names` | passes: the API's submissions of `anyone/mathlib` and `leanprover/community-mathlib4` get projects of their own, `/p/mathlib` is byte for byte the same page, and `LeanProver-Community/Mathlib4.git` lands in `mathlib` |
+| `cargo test -p qed-core` (`project::`, `db::registry::`), Postgres 16 | 8 new pass, among them the migration's backfill against `RepoId` and a database that applied 0101 to 0202 before 0004 |
+
+### 5. RUSTSEC-2026-0620: ed25519-dalek 3 (`18a66fa`)
 
 ed25519-dalek 3.0.0 with curve25519-dalek 5.1.0 replaces 2.2.0 and 4.1.3. The advisory covers
 curve25519-dalek 1.1.0 to 5.0.0. Keys are made from a 32-byte seed from `rand_core`'s `OsRng`
@@ -282,10 +300,6 @@ through the worker has not been repeated.
 
 ## What remains
 
-- **A repository's project name** (engine `ingest::git_repo::project_of`) is its last path
-  segment, and `upsert_project` updates on that slug: a submitted `https://github.com/anyone/mathlib`
-  would list its theorems under `/p/mathlib` with Mathlib's repository URL. The site's own
-  submissions now use `{owner}-{repo}`; the worker's `submit-project` and ingest adapters do not.
 - **The Kubernetes executor** cannot run under cloud's policies (cloud change 1). Until one design
   exists, the cluster cannot verify anything.
 - **The verifier image** is in `NOT_PUBLISHED` (scripts/tests/test_pipeline.py) until it joins the

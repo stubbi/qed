@@ -27,12 +27,9 @@ pub struct SourceInfo {
     pub licence: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectInfo {
-    pub slug: String,
-    pub name: String,
-    pub repo: Option<String>,
-}
+/// The project a discovery's candidates are listed under: a repository's own, named from its host,
+/// owner and repository, or one the operator registered (`docs/decisions/0004-project-names.md`).
+pub use qed_core::project::ProjectClaim as ProjectInfo;
 
 /// One thing to verify.
 #[derive(Debug, Clone)]
@@ -94,10 +91,9 @@ pub async fn store(
         info.licence.as_deref(),
     )
     .await?;
+    // One connection per call, never held across the pool's other uses here.
     let project_id = match &d.project {
-        Some(p) => Some(
-            registry::upsert_project(pool, &p.slug, &info.id, &p.name, p.repo.as_deref()).await?,
-        ),
+        Some(p) => Some(registry::ensure_project(&mut *pool.acquire().await?, &info.id, p).await?),
         None => None,
     };
     for c in &d.catalogue {
@@ -114,10 +110,9 @@ pub async fn store(
     let mut todo = Vec::new();
     for f in &d.candidates {
         let project_id = match &f.project {
-            Some(p) => Some(
-                registry::upsert_project(pool, &p.slug, &info.id, &p.name, p.repo.as_deref())
-                    .await?,
-            ),
+            Some(p) => {
+                Some(registry::ensure_project(&mut *pool.acquire().await?, &info.id, p).await?)
+            }
             None => project_id,
         };
         let kind = match f.spec {

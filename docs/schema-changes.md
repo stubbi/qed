@@ -3,6 +3,18 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0004_engine_project_identity.sql (engine, 2 Dec 2026)
+
+- `projects.repo_key` (text, unique when set): the repository a project is made from, as
+  `github.com/owner/repo` (`qed_core::project::RepoId::key`). The worker and the site find a
+  repository's project by this key and never by its slug (ADR 0004). Projects without a repository
+  have none.
+- Projects made before it are keyed from their GitHub URLs; when two have one repository, the older
+  keeps the key.
+- New repository projects are named `owner.repo` on GitHub, or the host label, path and 12 hex
+  digits of the key's SHA-256 elsewhere, and their `name` is `owner/repo`. Existing slugs do not
+  change.
+
 ## 0003_engine_listing.sql (engine, 2 Dec 2026)
 
 - `declarations.kernels` (jsonb): for a passing run, each counting kernel step's name mapped to

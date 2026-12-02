@@ -74,8 +74,9 @@ An environment that is linked must be complete: Lake writes trace files next to 
 when they are missing, and the environment is read-only. `lake build --no-build` must succeed in it
 when its image is built. A build that tries to write there ends in a fault, never in a rejection.
 
-Each repository's theorems are listed under a project named after its last path segment; a
-library's release tags share the library's project.
+Each repository's theorems are listed under its own project, found by the repository's host, owner
+and path and named `owner.repo` on GitHub (ADR 0004). A library's release tags share the project the
+operator registered for it, and so do submissions of the library's repository.
 
 ### Environment replay
 

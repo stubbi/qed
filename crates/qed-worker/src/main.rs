@@ -319,11 +319,7 @@ async fn main() -> anyhow::Result<()> {
                     url: Some(repo.clone()),
                     licence: Some(licence),
                 },
-                project: ingest::ProjectInfo {
-                    slug: source_id,
-                    name,
-                    repo: Some(repo.clone()),
-                },
+                project: ingest::ProjectInfo::registered(&source_id, &name, Some(&repo))?,
                 repo,
                 tag_prefix,
                 exclude_roots: exclude_root,

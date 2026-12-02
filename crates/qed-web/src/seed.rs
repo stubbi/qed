@@ -287,9 +287,16 @@ impl Writer {
             desc: &str,
             fields: &[&str],
         ) -> anyhow::Result<Uuid> {
-            let id: Uuid = sqlx::query_scalar("insert into projects (slug, source_id, name, repo_url, homepage, licence, description, fields) values ($1,$2,$3,$4,$5,$6,$7,$8) returning id")
+            // Keyed like the worker keys a repository, so a submission of the same repository
+            // joins the fixture's project.
+            let key = repo
+                .map(qed_core::project::RepoId::parse)
+                .transpose()?
+                .map(|r| r.key().to_string());
+            let id: Uuid = sqlx::query_scalar("insert into projects (slug, source_id, name, repo_url, homepage, licence, description, fields, repo_key) values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id")
                 .bind(slug).bind(src).bind(name).bind(repo).bind(home).bind(lic).bind(desc)
                 .bind(fields.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                .bind(key)
                 .fetch_one(&mut **tx).await?;
             Ok(id)
         }

@@ -466,11 +466,11 @@ impl SourceAdapter for Catalogue {
             });
         }
         Ok(Discovery {
-            project: Some(ProjectInfo {
-                slug: self.source.id.clone(),
-                name: self.source.name.clone(),
-                repo: Some(self.repo_url.clone()),
-            }),
+            project: Some(ProjectInfo::registered(
+                &self.source.id,
+                &self.source.name,
+                Some(&self.repo_url),
+            )?),
             candidates,
             catalogue,
             cursor: json!({"commit": commit, "proofs": ids.len()}),

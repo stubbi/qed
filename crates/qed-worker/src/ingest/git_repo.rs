@@ -18,7 +18,13 @@ pub fn project_candidate(
         repo.starts_with("https://") && !repo.contains(char::is_whitespace),
         "a repository is an https URL; got {repo:?}"
     );
-    candidate(source, repo, commit, provenance)
+    candidate(
+        source,
+        repo,
+        commit,
+        provenance,
+        ProjectInfo::repository(repo)?,
+    )
 }
 
 /// A project candidate for a repository on this machine, for local runs: the operator chose the
@@ -41,41 +47,17 @@ pub fn local_project_candidate(
         !repo.contains(char::is_whitespace),
         "the path has white space: {repo:?}"
     );
-    candidate(source, repo, commit, provenance)
+    let project = ProjectInfo::local(std::path::Path::new(repo))?;
+    candidate(source, repo, commit, provenance, project)
 }
 
-/// The project a repository's theorems are listed under: its last path segment, in lower case,
-/// with anything outside `[a-z0-9-]` turned into `-`.
-pub fn project_of(repo: &str) -> ProjectInfo {
-    let last = repo
-        .trim_end_matches('/')
-        .trim_end_matches(".git")
-        .rsplit('/')
-        .next()
-        .unwrap_or("project");
-    let slug: String = last
-        .to_lowercase()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    ProjectInfo {
-        slug: if slug.trim_matches('-').is_empty() {
-            "project".into()
-        } else {
-            slug
-        },
-        name: last.to_string(),
-        repo: Some(repo.to_string()),
-    }
-}
-
-fn candidate(source: &str, repo: &str, commit: &str, provenance: Value) -> anyhow::Result<Found> {
+fn candidate(
+    source: &str,
+    repo: &str,
+    commit: &str,
+    provenance: Value,
+    project: ProjectInfo,
+) -> anyhow::Result<Found> {
     anyhow::ensure!(
         commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
         "a commit is 40 hex digits; got {commit:?}"
@@ -91,7 +73,7 @@ fn candidate(source: &str, repo: &str, commit: &str, provenance: Value) -> anyho
         environment: None,
         provenance,
         skip: None,
-        project: Some(project_of(repo)),
+        project: Some(project),
     })
 }
 
@@ -208,11 +190,29 @@ mod tests {
     }
 
     #[test]
-    fn a_repository_names_its_project() {
-        let p = project_of("https://github.com/Owner/Carleson.git");
-        assert_eq!((p.slug.as_str(), p.name.as_str()), ("carleson", "Carleson"));
-        assert_eq!(project_of("https://example.org/a/My_Lib/").slug, "my-lib");
-        assert_eq!(project_of("/home/x/demo").slug, "demo");
+    fn a_repository_candidate_names_the_repositorys_own_project() {
+        let f = project_candidate(
+            "s",
+            "https://github.com/Owner/Carleson.git",
+            &"a".repeat(40),
+            json!({}),
+        )
+        .unwrap();
+        let Some(ProjectInfo::Repository { repo, .. }) = f.project else {
+            panic!("{:?}", f.project)
+        };
+        assert_eq!(
+            (repo.key(), repo.slug()),
+            ("github.com/owner/carleson", "owner.carleson")
+        );
+        let local = local_project_candidate(
+            "s",
+            std::path::Path::new("/home/x/demo"),
+            &"a".repeat(40),
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(local.project.unwrap().key(), Some("file:/home/x/demo"));
     }
 
     #[test]

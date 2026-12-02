@@ -1,8 +1,10 @@
 //! Sources, projects, environments, candidates, provenance and catalogue items.
 
 use serde_json::Value;
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
+
+use crate::project::ProjectClaim;
 
 pub async fn upsert_source(
     pool: &PgPool,
@@ -26,25 +28,123 @@ pub async fn upsert_source(
     Ok(())
 }
 
-pub async fn upsert_project(
-    pool: &PgPool,
+/// The project a claim names, made when it does not exist yet. A repository's project is found by
+/// the repository's key and never by its slug, and an existing row is never renamed or repointed:
+/// a repository whose name looks like another project's gets a project of its own.
+///
+/// A new repository project takes [`crate::project::RepoId::slug`], or
+/// [`crate::project::RepoId::longer_slug`] when another
+/// project holds that. A registered name held by another repository is an error.
+pub async fn ensure_project(
+    conn: &mut PgConnection,
+    source_id: &str,
+    claim: &ProjectClaim,
+) -> anyhow::Result<Uuid> {
+    match claim {
+        ProjectClaim::Repository { repo, url } => {
+            if let Some(id) = project_by_key(conn, repo.key()).await? {
+                return Ok(id);
+            }
+            for slug in [repo.slug().to_string(), repo.longer_slug()] {
+                if let Some(id) = insert_project(
+                    conn,
+                    &slug,
+                    source_id,
+                    repo.display_name(),
+                    Some(url),
+                    Some(repo.key()),
+                )
+                .await?
+                {
+                    return Ok(id);
+                }
+                // Either another worker made this repository's project just now, or another
+                // repository holds the slug.
+                if let Some(id) = project_by_key(conn, repo.key()).await? {
+                    return Ok(id);
+                }
+            }
+            anyhow::bail!(
+                "no free name for the project of {}: {} and {} belong to other projects",
+                repo.key(),
+                repo.slug(),
+                repo.longer_slug()
+            )
+        }
+        ProjectClaim::Registered { slug, name, repo } => {
+            let key = repo.as_ref().map(|(r, _)| r.key());
+            let url = repo.as_ref().map(|(_, u)| u.as_str());
+            if let Some(k) = key
+                && let Some(id) = project_by_key(conn, k).await?
+            {
+                // The repository has a project already; it keeps its name and its pages.
+                sqlx::query("update projects set name = $2 where id = $1 and slug = $3")
+                    .bind(id)
+                    .bind(name)
+                    .bind(slug)
+                    .execute(&mut *conn)
+                    .await?;
+                return Ok(id);
+            }
+            if let Some(id) = insert_project(conn, slug, source_id, name, url, key).await? {
+                return Ok(id);
+            }
+            let (id, held_by): (Uuid, Option<String>) =
+                sqlx::query_as("select id, repo_key from projects where slug = $1")
+                    .bind(slug)
+                    .fetch_one(&mut *conn)
+                    .await?;
+            match (held_by.as_deref(), key) {
+                (Some(h), Some(k)) if h == k => Ok(id),
+                (None, None) => Ok(id),
+                // A project the operator registered before projects had keys.
+                (None, Some(k)) => {
+                    sqlx::query("update projects set repo_key = $2, repo_url = coalesce(repo_url, $3) where id = $1 and repo_key is null")
+                        .bind(id)
+                        .bind(k)
+                        .bind(url)
+                        .execute(&mut *conn)
+                        .await?;
+                    Ok(id)
+                }
+                (Some(h), _) => anyhow::bail!(
+                    "the project name {slug} belongs to the repository {h}; register {} under another name",
+                    key.unwrap_or("this source")
+                ),
+            }
+        }
+    }
+}
+
+async fn project_by_key(conn: &mut PgConnection, key: &str) -> anyhow::Result<Option<Uuid>> {
+    Ok(
+        sqlx::query_scalar("select id from projects where repo_key = $1")
+            .bind(key)
+            .fetch_optional(&mut *conn)
+            .await?,
+    )
+}
+
+/// Insert a project, or nothing when its slug or its key is taken.
+async fn insert_project(
+    conn: &mut PgConnection,
     slug: &str,
     source_id: &str,
     name: &str,
     repo_url: Option<&str>,
-) -> anyhow::Result<Uuid> {
-    let r = sqlx::query(
-        "insert into projects (slug, source_id, name, repo_url) values ($1, $2, $3, $4)
-         on conflict (slug) do update set name = excluded.name, repo_url = coalesce(excluded.repo_url, projects.repo_url)
-         returning id",
+    repo_key: Option<&str>,
+) -> anyhow::Result<Option<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "insert into projects (slug, source_id, name, repo_url, repo_key) values ($1, $2, $3, $4, $5)
+         on conflict do nothing returning id",
     )
     .bind(slug)
     .bind(source_id)
     .bind(name)
     .bind(repo_url)
-    .fetch_one(pool)
-    .await?;
-    Ok(r.try_get("id")?)
+    .bind(repo_key)
+    .fetch_optional(&mut *conn)
+    .await?)
 }
 
 /// An environment and its measured kernel profile.
@@ -252,4 +352,135 @@ pub async fn set_cursor(pool: &PgPool, source_id: &str, cursor: &Value) -> anyho
     .execute(pool)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::RepoId;
+
+    const MIGRATION: &str = include_str!("../../../../migrations/0004_engine_project_identity.sql");
+
+    /// Projects made before migration 0004 get the key `RepoId` would give their URL, and the
+    /// older of two projects of one repository keeps it.
+    #[tokio::test]
+    async fn the_migration_keys_old_projects_as_repo_id_does() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        sqlx::query("insert into sources (id, name, kind) values ('s', 's', 'library')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let urls = [
+            (
+                "a",
+                Some("https://github.com/Leanprover-Community/Mathlib4.git/"),
+            ),
+            ("b", Some("https://github.com/anyone/mathlib")),
+            (
+                "c",
+                Some("https://github.com/leanprover-community/mathlib4"),
+            ),
+            ("d", Some("https://gitlab.com/a/b")),
+            ("e", Some("/home/x/demo")),
+            ("f", None),
+        ];
+        for (i, (slug, url)) in urls.iter().enumerate() {
+            sqlx::query("insert into projects (slug, source_id, name, repo_url, created_at) values ($1, 's', $1, $2, now() + make_interval(secs => $3))")
+                .bind(slug)
+                .bind(url)
+                .bind(i as f64)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let update = &MIGRATION[MIGRATION.find("update projects").unwrap()..];
+        sqlx::raw_sql(update).execute(&pool).await.unwrap();
+        let keys: Vec<(String, Option<String>)> =
+            sqlx::query_as("select slug, repo_key from projects order by slug")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let rust = |u: &str| RepoId::parse(u).unwrap().key().to_string();
+        assert_eq!(
+            keys,
+            vec![
+                ("a".into(), Some(rust(urls[0].1.unwrap()))),
+                ("b".into(), Some(rust(urls[1].1.unwrap()))),
+                ("c".into(), None),
+                ("d".into(), None),
+                ("e".into(), None),
+                ("f".into(), None),
+            ]
+        );
+    }
+
+    /// A database that applied the site's and trust's migrations (0101 to 0202) before 0004
+    /// existed takes 0004 on the next start.
+    #[tokio::test]
+    async fn a_database_migrated_before_0004_takes_it() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        sqlx::raw_sql(
+            "drop index projects_repo_key; alter table projects drop column repo_key;
+             delete from _sqlx_migrations where version = 4;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        crate::db::migrate(&pool).await.unwrap();
+        let n: i64 = sqlx::query_scalar(
+            "select count(*) from information_schema.columns where table_name = 'projects' and column_name = 'repo_key' and table_schema = current_schema()",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[tokio::test]
+    async fn a_new_repository_whose_name_is_taken_gets_the_longer_name() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let mut c = pool.acquire().await.unwrap();
+        sqlx::query("insert into sources (id, name, kind) values ('s', 's', 'library')")
+            .execute(&mut *c)
+            .await
+            .unwrap();
+        let claim = ProjectClaim::repository("https://github.com/anyone/mathlib").unwrap();
+        let ProjectClaim::Repository { repo, .. } = &claim else {
+            unreachable!()
+        };
+        // A project without a key holds the name, as one made by hand might.
+        sqlx::query(
+            "insert into projects (slug, source_id, name) values ('anyone.mathlib', 's', 'held')",
+        )
+        .execute(&mut *c)
+        .await
+        .unwrap();
+        let id = ensure_project(&mut c, "s", &claim).await.unwrap();
+        let (slug, name): (String, String) =
+            sqlx::query_as("select slug, name from projects where id = $1")
+                .bind(id)
+                .fetch_one(&mut *c)
+                .await
+                .unwrap();
+        assert_eq!(
+            (slug, name.as_str()),
+            (repo.longer_slug(), "anyone/mathlib")
+        );
+        let held: String =
+            sqlx::query_scalar("select name from projects where slug = 'anyone.mathlib'")
+                .fetch_one(&mut *c)
+                .await
+                .unwrap();
+        assert_eq!(held, "held");
+        assert_eq!(ensure_project(&mut c, "s", &claim).await.unwrap(), id);
+    }
 }
