@@ -80,6 +80,57 @@ async fn dois_resolve_and_reviews_stay_opinions() {
     );
     let r = a.get(&format!("/doi/{}", DOI.to_uppercase())).await;
     assert_eq!(r.status, StatusCode::FOUND, "DOIs are case-insensitive");
+
+    // A DOI of a statement the theorem no longer has resolves to the run that listed that
+    // statement, never to the page of a different statement.
+    let (other, vid): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(
+        "select t.id, t.latest_verification_id from theorems t
+         where t.status = 'verified' and t.visibility = 'public' and t.id <> $1
+           and t.latest_declaration_id is not null and t.latest_verification_id is not null
+         order by t.slug limit 1",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("another verified theorem");
+    let old = "ef".repeat(32);
+    sqlx::query(
+        "update declarations d set statement_sha256 = $2, name = t.name from theorems t
+         where t.id = $1 and d.id = t.latest_declaration_id",
+    )
+    .bind(other)
+    .bind(&old)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("update verifications set result = 'pass', visibility = 'public' where id = $1")
+        .bind(vid)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("update theorems set statement_sha256 = repeat('cd', 32) where id = $1")
+        .bind(other)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into dois (id, doi, entry_kind, entry_id, subject, state, next_attempt_at, reserved_at,
+                           registered_at, updated_at)
+         values (gen_random_uuid(), '10.82995/qed.2612.old01', 'theorem', $1, $2, 'registered', now(), now(), now(), now())",
+    )
+    .bind(other)
+    .bind(&old)
+    .execute(&db.pool)
+    .await
+    .expect("doi of the old statement");
+    let r = a.get("/doi/10.82995/qed.2612.old01").await;
+    assert_eq!(r.status, StatusCode::FOUND, "{}", r.body);
+    assert_eq!(
+        r.headers
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("/v/{vid}").as_str())
+    );
     let r = a
         .req(
             "GET",

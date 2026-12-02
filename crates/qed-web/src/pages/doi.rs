@@ -23,13 +23,34 @@ pub async fn target(st: &Shared, doi: &str) -> Result<Option<String>, PageError>
         }
     };
     let path = match row.entry.kind {
-        EntryKind::Theorem => sqlx::query_scalar::<_, String>(
-            "select slug from theorems where id = $1 and visibility = 'public'",
-        )
-        .bind(row.entry.id)
-        .fetch_optional(&st.db)
-        .await?
-        .map(|slug| slug_path(&slug)),
+        // A DOI names a statement (ADR 0002: a changed statement is a new entry with a new DOI).
+        // While the theorem still states it, the DOI resolves to the theorem's page; after a
+        // change, to the newest public run that listed the theorem with that statement.
+        EntryKind::Theorem => {
+            let found: Option<(String, Option<String>)> = sqlx::query_as(
+                "select slug, statement_sha256 from theorems where id = $1 and visibility = 'public'",
+            )
+            .bind(row.entry.id)
+            .fetch_optional(&st.db)
+            .await?;
+            match found {
+                Some((slug, Some(now))) if now == row.entry.subject => Some(slug_path(&slug)),
+                Some(_) => sqlx::query_scalar::<_, uuid::Uuid>(
+                    "select v.id from theorems t
+                     join declarations d on d.statement_sha256 = $2
+                          and (d.name = t.name or (t.kind = 'pair' and d.uses @> array[t.name]))
+                     join verifications v on v.id = d.verification_id
+                     where t.id = $1 and v.result = 'pass' and v.visibility = 'public'
+                     order by v.finished_at desc limit 1",
+                )
+                .bind(row.entry.id)
+                .bind(&row.entry.subject)
+                .fetch_optional(&st.db)
+                .await?
+                .map(|v| format!("/v/{v}")),
+                None => None,
+            }
+        }
         EntryKind::ProjectVersion => sqlx::query_scalar::<_, String>(
             "select slug from projects where id = $1 and visibility = 'public'",
         )
