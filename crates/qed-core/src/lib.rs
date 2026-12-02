@@ -15,6 +15,8 @@ pub mod witness;
 
 pub mod read;
 
+pub mod build;
+
 use sha2::{Digest, Sha256};
 
 /// Hex SHA-256 of bytes.

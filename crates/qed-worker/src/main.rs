@@ -8,7 +8,7 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "qed-worker", version, about = "QED's worker")]
+#[command(name = "qed-worker", about = "QED's worker")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -126,6 +126,10 @@ fn init_tracing() {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if let Some("--version" | "-V") = std::env::args().nth(1).as_deref() {
+        println!("{}", qed_core::build::BuildInfo::current().line("qed-worker"));
+        return Ok(());
+    }
     init_tracing();
     let cli = Cli::parse();
     if let Cmd::Keygen = cli.cmd {

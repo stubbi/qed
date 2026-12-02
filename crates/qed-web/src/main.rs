@@ -7,6 +7,10 @@ use qed_web::{config::Config, pisa, state::AppState};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if let Some("--version" | "-V") = std::env::args().nth(1).as_deref() {
+        println!("{}", qed_core::build::BuildInfo::current().line("qed-web"));
+        return Ok(());
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

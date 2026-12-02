@@ -1,0 +1,66 @@
+# Merges pull requests labelled `ship` one at a time once every check on their head is green, and
+# labels pull requests that conflict with main (scripts/merge-train.sh). It squashes; the label
+# `merge-commit` keeps the commits. It runs when a pull request is labelled, when CI finishes,
+# when main moves, and every ten minutes in case an event was missed. Mark a draft ready first:
+# the train skips drafts.
+name: Merge train
+
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers] runs main's workflow and script and never checks out or runs the pull request's code; it reads the pull request through the API only.
+    types: [labeled]
+  workflow_run: # zizmor: ignore[dangerous-triggers] as above: main's script, the API only.
+    workflows: [CI]
+    types: [completed]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+# One step at a time: two runs could merge two pull requests against the same main.
+concurrency:
+  group: merge-train
+  cancel-in-progress: false
+
+env:
+  # The rule of scripts/check-merged-pr.sh: every job of CI succeeded on the head.
+  REQUIRED_JOBS: '["rust", "pipeline", "image (web)", "image (worker)"]'
+
+jobs:
+  train:
+    name: Merge train
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'pull_request_target' || github.event.label.name == 'ship')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Admits main only and holds the merge train App's key (docs/deployment.md, "Owner steps"), so
+    # a workflow on another branch cannot mint its token. The token is scoped to this repository.
+    environment: merge-train
+    permissions:
+      contents: read
+    steps:
+      # The script comes from main, never from a pull request's branch.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      # The App's token, not GITHUB_TOKEN: a merge made with GITHUB_TOKEN starts no workflow, so
+      # CI and the Images workflow would never run on main.
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: token
+        with:
+          app-id: ${{ vars.MERGE_TRAIN_APP_ID }}
+          private-key: ${{ secrets.MERGE_TRAIN_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+          permission-actions: read
+
+      - name: Step
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        run: scripts/merge-train.sh

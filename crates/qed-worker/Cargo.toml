@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "QED's worker: ingest, the job queue, verification runs, the signed log"
+publish = false
 
 [dependencies]
 anyhow.workspace = true

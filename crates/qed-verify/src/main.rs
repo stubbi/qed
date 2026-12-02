@@ -11,7 +11,7 @@ use qed_verify::pipeline::{self, Context, LocalExecutor, PrintObserver};
 use qed_verify::spec::Spec;
 
 #[derive(Parser)]
-#[command(name = "qed-verify", version, about = "The QED verifier")]
+#[command(name = "qed-verify", about = "The QED verifier")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -150,6 +150,10 @@ async fn run(
 }
 
 fn main() -> anyhow::Result<()> {
+    if let Some("--version" | "-V") = std::env::args().nth(1).as_deref() {
+        println!("{}", qed_core::build::BuildInfo::current().line("qed-verify"));
+        return Ok(());
+    }
     let cli = Cli::parse();
     if let Cmd::Measure { stats, argv } = &cli.cmd {
         qed_verify::local::measure_main(stats, argv);

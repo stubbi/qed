@@ -3,3 +3,4 @@
 .env
 /web/static/build
 /.dev-db
+/.tools

@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""A stand-in for the GitHub CLI in the pipeline tests.
+
+It answers the `gh api` and `gh pr` calls the pipeline scripts make from a JSON file that describes
+GitHub's state ($FAKE_GH_STATE). It applies --jq with the real jq and prints compact JSON, as gh
+does. Every call is appended to $FAKE_GH_LOG, one JSON list per line. A path it does not know
+fails, so a script that starts asking GitHub something new fails its tests until the fake learns
+the answer.
+"""
+
+import json
+import os
+import subprocess
+import sys
+from urllib.parse import parse_qs, urlsplit
+
+
+def load():
+    with open(os.environ["FAKE_GH_STATE"]) as f:
+        return json.load(f)
+
+
+def log(argv):
+    with open(os.environ["FAKE_GH_LOG"], "a") as f:
+        f.write(json.dumps(argv) + "\n")
+
+
+def emit(value, jq):
+    text = json.dumps(value)
+    if jq is None:
+        print(text)
+        return
+    out = subprocess.run(["jq", "-r", "-c", jq], input=text, capture_output=True, text=True)
+    sys.stdout.write(out.stdout)
+    if out.returncode != 0:
+        sys.stderr.write(out.stderr)
+        sys.exit(out.returncode)
+
+
+def not_found(path):
+    sys.stderr.write(f"gh: Not Found (HTTP 404) {path}\n")
+    sys.exit(1)
+
+
+def api(state, args):
+    method = "GET"
+    jq = None
+    fields = {}
+    path = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-X", "--method"):
+            method = args[i + 1]
+            i += 2
+        elif a == "--jq":
+            jq = args[i + 1]
+            i += 2
+        elif a == "--paginate":
+            i += 1
+        elif a in ("-f", "-F", "--raw-field", "--field"):
+            key, _, value = args[i + 1].partition("=")
+            fields[key] = value
+            i += 2
+        elif a == "--input":
+            i += 2
+        elif path is None:
+            path = a
+            i += 1
+        else:
+            sys.exit(f"fake gh: unexpected argument {a}")
+    url = urlsplit(path)
+    query = {k: v[0] for k, v in parse_qs(url.query).items()}
+    parts = url.path.split("/")
+    if parts[:1] != ["repos"] or len(parts) < 4:
+        sys.exit(f"fake gh: unknown path {path}")
+    rest = parts[3:]
+
+    if method != "GET":
+        if rest[0] == "dispatches" or (rest[0] == "pulls" and rest[-1] == "merge"):
+            state.setdefault("written", []).append({"method": method, "path": url.path, "fields": fields})
+            emit({}, jq)
+            return
+        sys.exit(f"fake gh: unexpected {method} {path}")
+
+    if rest[0] == "branches":
+        sha = state.get("branches", {}).get(rest[1])
+        if sha is None:
+            not_found(path)
+        emit({"commit": {"sha": sha}}, jq)
+    elif rest[0] == "deployments" and len(rest) == 1:
+        env = query.get("environment")
+        emit([{"id": d["id"], "sha": d["sha"]} for d in state.get("deployments", []) if d["environment"] == env], jq)
+    elif rest[0] == "deployments" and rest[2] == "statuses":
+        found = [d for d in state.get("deployments", []) if str(d["id"]) == rest[1]]
+        if not found:
+            not_found(path)
+        emit(found[0]["statuses"], jq)
+    elif rest[:2] == ["actions", "runs"] and len(rest) == 2:
+        runs = [r for r in state.get("runs", []) if r["head_sha"] == query.get("head_sha")]
+        if "event" in query:
+            runs = [r for r in runs if r["event"] == query["event"]]
+        emit({"total_count": len(runs), "workflow_runs": runs}, jq)
+    elif rest[:2] == ["actions", "runs"] and len(rest) == 4 and rest[3] == "jobs":
+        emit({"total_count": 0, "jobs": state.get("jobs", {}).get(rest[2], [])}, jq)
+    elif rest[:2] == ["actions", "runs"] and len(rest) == 3:
+        run = state.get("writer_runs", {}).get(rest[2])
+        if run is None:
+            not_found(path)
+        emit(run, jq)
+    elif rest[0] == "commits" and len(rest) == 3 and rest[2] == "pulls":
+        emit(state.get("pulls_of_commit", {}).get(rest[1], []), jq)
+    elif rest[:2] == ["git", "commits"]:
+        tree = state.get("trees", {}).get(rest[2])
+        if tree is None:
+            not_found(path)
+        emit({"tree": {"sha": tree}}, jq)
+    elif rest[0] == "pulls" and len(rest) == 2:
+        pr = [p for p in state.get("prs", []) if str(p["number"]) == rest[1]]
+        if not pr:
+            not_found(path)
+        emit({"mergeable": pr[0].get("mergeable", True)}, jq)
+    else:
+        sys.exit(f"fake gh: unknown path {path}")
+
+
+def option(args, name):
+    return args[args.index(name) + 1] if name in args else None
+
+
+def pr(state, args):
+    command, rest = args[0], args[1:]
+    jq = option(rest, "--jq")
+    if command == "list":
+        prs = state.get("prs", [])
+        if "--label" in rest:
+            prs = [p for p in prs if option(rest, "--label") in [x["name"] for x in p["labels"]]]
+        if "--head" in rest:
+            prs = [p for p in prs if p.get("headRefName") == option(rest, "--head")]
+        emit(prs, jq)
+    elif command == "view":
+        found = [p for p in state.get("prs", []) if str(p["number"]) == rest[0]]
+        if not found:
+            sys.exit(f"fake gh: no pull request {rest[0]}")
+        emit(found[0], jq)
+    elif command == "create":
+        number = 100 + len(state.get("prs", []))
+        state.setdefault("prs", []).append(
+            {
+                "number": number,
+                "headRefName": option(rest, "--head"),
+                "isDraft": False,
+                "url": f"https://github.com/stubbi/qed/pull/{number}",
+                "labels": [],
+                "state": "OPEN",
+            }
+        )
+        with open(os.environ["FAKE_GH_STATE"], "w") as f:
+            json.dump(state, f)
+    elif command in ("edit", "comment"):
+        return
+    else:
+        sys.exit(f"fake gh: unknown pr command {command}")
+
+
+def main():
+    argv = sys.argv[1:]
+    log(argv)
+    state = load()
+    if argv[:1] == ["api"]:
+        api(state, argv[1:])
+    elif argv[:1] == ["pr"]:
+        pr(state, argv[1:])
+    elif argv[:2] == ["auth", "status"]:
+        return
+    elif argv[:2] == ["repo", "view"]:
+        emit({"nameWithOwner": "stubbi/qed"}, option(argv, "--jq"))
+    else:
+        sys.exit(f"fake gh: unknown command {argv}")
+
+
+if __name__ == "__main__":
+    main()

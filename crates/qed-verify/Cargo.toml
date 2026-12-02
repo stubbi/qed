@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "The QED verifier: sandboxed build, export, multi-kernel replay, axiom and statement analysis"
+publish = false
 
 [lib]
 path = "src/lib.rs"

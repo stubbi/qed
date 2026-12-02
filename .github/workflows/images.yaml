@@ -1,0 +1,257 @@
+# Publishes the images of main. For each image in IMAGES it builds deploy/<name>/Dockerfile at the
+# commit, pushes
+#   ghcr.io/stubbi/qed-<name>:main-<UTC yyyymmddhhmmss>-<7-char commit>
+# smoke tests the pushed digest, signs it keylessly with this workflow's identity, attests its
+# SBOM, and sends `image-published` to stubbi/cloud. Its Image hand-off workflow pins each digest
+# through a pull request, and its Deploy workflow and Flux take it to the cluster
+# (docs/deployment.md). stubbi/cloud pins only digests that this file signed on main: its
+# scripts/image-handoff.json names `.github/workflows/images.yaml@refs/heads/main`, so keep the
+# file name. There is no `latest` tag. To roll back, revert the commit on main.
+name: Images
+
+on:
+  push:
+    branches: [main]
+    # Everything an image is built from, and the workflow and scripts that build, sign and gate it.
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'migrations/**'
+      - 'web/**'
+      - '.sqlx/**'
+      - 'deploy/**'
+      - '.dockerignore'
+      - '.github/workflows/images.yaml'
+      - 'scripts/build-image.sh'
+      - 'scripts/smoke-image.sh'
+      - 'scripts/sign-image.sh'
+      - 'scripts/install-ci-tools.sh'
+      - 'scripts/check-merged-pr.sh'
+      - '!**/*.md'
+  # A merge that was behind main publishes when CI on it completes: see
+  # scripts/check-merged-pr.sh. The paths above do not filter this event; the gate compares the
+  # tip with the last release instead.
+  workflow_run: # zizmor: ignore[dangerous-triggers] runs main's own commit, never a pull request's code; the gate job checks the triggering run was a push to main of this repository.
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  # The images of a release. Each has deploy/<name>/Dockerfile and a job `image (<name>)` in CI.
+  IMAGES: web worker
+  # Every job of CI. A commit is published only when each of them succeeded on its tree.
+  REQUIRED_JOBS: '["rust", "pipeline", "image (web)", "image (worker)"]'
+
+jobs:
+  gate:
+    name: Check that CI tested this commit
+    if: >-
+      github.ref == 'refs/heads/main' && (github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # the CI runs and jobs that tested the commit
+      pull-requests: read # the pull request that merged it
+      deployments: read # the last release recorded in image-handoff
+    outputs:
+      publish: ${{ steps.gate.outputs.publish }}
+    steps:
+      # github.sha is the commit this run's OIDC token names, so the commit it may sign.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Check that main came from a pull request whose checks passed
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          DEPLOY_WORKFLOW: images.yaml
+          DEPLOY_ENVIRONMENT: image-handoff
+          DEPLOY_PATHS: |
+            Cargo.toml
+            Cargo.lock
+            crates/**
+            migrations/**
+            web/**
+            .sqlx/**
+            deploy/**
+            .dockerignore
+            .github/workflows/images.yaml
+            scripts/build-image.sh
+            scripts/smoke-image.sh
+            scripts/sign-image.sh
+            scripts/install-ci-tools.sh
+            scripts/check-merged-pr.sh
+            !**/*.md
+        run: scripts/check-merged-pr.sh "$SHA"
+
+  publish:
+    name: Build, push, sign and attest
+    needs: gate
+    if: needs.gate.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # One release at a time, never cancelled. GitHub keeps one waiting job per group and replaces
+    # it with each newer one. The job checks again inside the group, so it publishes only what is
+    # still the tip and not handed off yet, and tags of later releases are later.
+    concurrency:
+      group: images-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read # the gate, again
+      pull-requests: read # the gate, again
+      deployments: read # the gate, again
+      packages: write # pushes ghcr.io/stubbi/qed-*, their signatures and attestations
+      id-token: write # keyless signing with this workflow's identity
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      digests: ${{ steps.publish.outputs.digests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Check again inside the concurrency group
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          DEPLOY_WORKFLOW: images.yaml
+          DEPLOY_ENVIRONMENT: image-handoff
+          DEPLOY_PATHS: |
+            Cargo.toml
+            Cargo.lock
+            crates/**
+            migrations/**
+            web/**
+            .sqlx/**
+            deploy/**
+            .dockerignore
+            .github/workflows/images.yaml
+            scripts/build-image.sh
+            scripts/smoke-image.sh
+            scripts/sign-image.sh
+            scripts/install-ci-tools.sh
+            scripts/check-merged-pr.sh
+            !**/*.md
+        run: scripts/check-merged-pr.sh "$SHA"
+
+      - name: Name the release
+        id: release
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          SHA: ${{ github.sha }}
+        run: echo "tag=main-$(date -u +%Y%m%d%H%M%S)-${SHA::7}" >>"$GITHUB_OUTPUT"
+
+      - name: Install buildx, cosign and syft
+        if: steps.gate.outputs.publish == 'true'
+        run: scripts/install-ci-tools.sh buildx cosign syft
+
+      - name: Log in to ghcr.io
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+
+      # The digest that is smoke tested, signed and handed off is the one the registry holds.
+      - name: Build, push, smoke test, sign and attest each image
+        id: publish
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          SHA: ${{ github.sha }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          digests='{}'
+          for name in $IMAGES; do
+            image="ghcr.io/stubbi/qed-$name"
+            digest="$(scripts/build-image.sh "$name" "$SHA" "$TAG" push)"
+            scripts/smoke-image.sh "$name" "$image@$digest" "$SHA" "$TAG"
+            scripts/sign-image.sh "$image@$digest" "$SHA"
+            digests="$(jq -c --arg name "$name" --arg digest "$digest" '. + {($name): $digest}' <<<"$digests")"
+            echo "Pushed, signed and attested \`$image:$TAG@$digest\`." >>"$GITHUB_STEP_SUMMARY"
+          done
+          echo "digests=$digests" >>"$GITHUB_OUTPUT"
+
+  # The only job that can reach stubbi/cloud. The environment `production` admits main only and
+  # holds the key of the dispatch App, which is installed on stubbi/cloud alone with Contents
+  # write (docs/deployment.md, "Owner steps"). Nothing from the repository runs here.
+  hand-off:
+    name: Hand the images to stubbi/cloud
+    needs: publish
+    if: github.ref == 'refs/heads/main' && needs.publish.outputs.digests != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: production
+    permissions: {}
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: token
+        with:
+          app-id: ${{ vars.DISPATCH_APP_ID }}
+          private-key: ${{ secrets.DISPATCH_APP_PRIVATE_KEY }}
+          owner: stubbi
+          repositories: cloud
+          permission-contents: write
+
+      # The dispatch carries no trust: stubbi/cloud pins a digest only after cosign verified that
+      # this workflow signed it on main.
+      - name: Send image-published for each image
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          TAG: ${{ needs.publish.outputs.tag }}
+          DIGESTS: ${{ needs.publish.outputs.digests }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^main-[0-9]{14}-[0-9a-f]{7}$ ]]
+          for name in $IMAGES; do
+            digest="$(jq -er --arg name "$name" '.[$name]' <<<"$DIGESTS")"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            gh api --method POST repos/stubbi/cloud/dispatches \
+              -f event_type=image-published \
+              -f 'client_payload[app]=qed' \
+              -f "client_payload[image]=ghcr.io/stubbi/qed-$name" \
+              -f "client_payload[digest]=$digest" \
+              -f "client_payload[tag]=$TAG"
+            echo "Handed \`ghcr.io/stubbi/qed-$name:$TAG@$digest\` to stubbi/cloud." >>"$GITHUB_STEP_SUMMARY"
+          done
+
+  # Read by the next run's gate and by the Production check (scripts/record-deploy.sh).
+  record:
+    name: Record the release
+    needs: [publish, hand-off]
+    if: always() && needs.publish.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      deployments: write # the record in image-handoff
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Record the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOY_ENVIRONMENT: image-handoff
+          SHA: ${{ github.sha }}
+          STATE: ${{ needs.publish.result == 'success' && needs.hand-off.result == 'success' && 'success' || 'failure' }}
+        run: scripts/record-deploy.sh "$SHA" "$STATE"
