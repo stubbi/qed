@@ -58,6 +58,9 @@ When two of these pull in different directions, the earlier one wins.
 | `crates/qed-web` | The site (server-rendered HTML), the REST API `/api/v1`, the MCP server `/mcp`, sitemaps, feeds, badges |
 | `crates/qed-worker` | Ingest adapters, the job queue, verification orchestration, re-verification sweeps, log signing |
 | `crates/qed-verify` | The verifier that runs inside a sandboxed job: build, export, multi-kernel replay, statement extraction |
+| `crates/qed-doi` | DOIs for verified records: suffixes, the `dois` table, the DataCite registrar (ADR 0002) |
+| `crates/qed-review` | Model reviews of statements, stored as labelled opinions, within a monthly budget (ADR 0001) |
+| `skill/` | The QED skill for agents (`skill/qed/SKILL.md`) |
 | `migrations/` | SQL migrations, applied by `qed-core` at start |
 | `web/` | Templates, the stylesheet, the few scripts, images |
 | `deploy/` | Container images, `deploy/<image>/Dockerfile`; the Kubernetes manifests live in `stubbi/cloud` (`deploy/apps/qed`) |
@@ -92,7 +95,7 @@ departs from this section needs an ADR in `docs/decisions/`.
 | Services | Rust stable, tokio, axum, sqlx with compile-time checked queries, tracing |
 | Data | PostgreSQL (CloudNativePG in production). One database until a measurement needs a second store |
 | Pages | HTML rendered on the server from compile-time checked templates; no client framework; one stylesheet; a few small scripts |
-| Checking | `qed-verify` Jobs, one pod per check under gVisor, for every verdict; `lake comparator` for pairs; PISA only after its sandbox is qualified |
+| Checking | `qed-verify` is the only path to a verdict: one pod per step under gVisor, the kernels of each toolchain's measured profile, `lake comparator` for pairs (ADR 0003). PISA is not used |
 | Evidence | SHA-256, canonical JSON (RFC 8785), Ed25519 signatures, the public Sigstore Rekor log |
 | Infrastructure | Kubernetes from GitOps in `stubbi/cloud` (Flux, OpenTofu); nothing is changed by hand |
 

@@ -136,15 +136,16 @@ in `/home`, `/root` or files that uid 65534 cannot read.
 
 `qed-worker` runs one orchestrator per run. Each step is its own pod (`KubeExecutor`):
 
-- RuntimeClass `gvisor-lean`; uid and gid 65534; `runAsNonRoot`; `readOnlyRootFilesystem`; all
+- RuntimeClass `gvisor-qed`; uid and gid 65534; `runAsNonRoot`; `readOnlyRootFilesystem`; all
   capabilities dropped; seccomp `RuntimeDefault`; `allowPrivilegeEscalation: false`;
 - `automountServiceAccountToken: false`, no secrets, no environment from secrets, no pull secret
   (the verifier image is public);
 - the run's work volume at `/work`, scheduled on the orchestrator's node (`nodeName`);
 - an `emptyDir` for `/tmp` with a `sizeLimit` (4 GiB), and `ephemeral-storage` requests (1 GiB)
   and limits (8 GiB); CPU and memory requests and limits per cost class;
-- label `qed.so/network: none` (default) or `fetch`; NetworkPolicies in `stubbi/cloud` deny all
-  egress to `none` pods and allow only the git hosts and the Mathlib cache to `fetch` pods;
+- label `qed.so/step`: `fetch` for a step with network, `build` for a build, `replay` for the rest;
+  NetworkPolicies in `stubbi/cloud` deny all egress except from `fetch` pods, which reach only the
+  git hosts and the Mathlib cache;
 - `activeDeadlineSeconds` per step; `restartPolicy: Never`; the exit code is read from the pod's
   container status.
 

@@ -103,31 +103,36 @@ a foreign key, a trigger or a write to another table, or if the crate's SQL name
 
 ### The worker
 
-- At start-up: `DoiSettings::from_lookup(|k| std::env::var(k).ok())`. `None` means DOIs are off.
-  Otherwise build `DataCite::new(settings.datacite)`, `PgDoiStore::new(pool)` and
+Built in `crates/qed-worker/src/trust.rs`, run by `qed-worker serve`:
+
+- At start-up: `DoiSettings::from_lookup(|k| std::env::var(k).ok())`. `None` means DOIs are off and
+  nothing below runs. Otherwise `DataCite::new(settings.datacite)`, `PgDoiStore::new(pool)` and
   `DoiService::new(store, registrar, settings.service)`.
-- Where the worker sets a theorem's status from a passing run: call `reserve` with
-  `EntryRef { kind: Theorem, id: theorems.id, subject: statement_sha256 }`. For a passing project
-  run: `EntryRef { kind: ProjectVersion, id: projects.id, subject: commit }`. Reserving inside the
-  same transaction is not needed; `reserve` is idempotent, and the sweep below catches a crash in
-  between.
-- A sweep, hourly: reserve every `verified` or `conditional` theorem without a `dois` row. This
-  covers entries verified while DOIs were off.
-- A job every minute: `register_due(&source, now)`. `source` implements `EntrySource` from
-  `theorems`, `declarations`, `projects`, `builds` and the paper links. `Ok(None)` means QED has no
-  such entry.
-- Metrics: DOIs registered, retrying and failed per batch (`BatchReport`), and the age of the
-  oldest `reserved` row. Alerts: any `failed` row; an oldest `reserved` row older than a day; a
-  batch that returned `datacite_unauthorized`.
+- Every minute, a sweep reserves a DOI for up to 1,000 public `verified` or `conditional`
+  theorems without a `dois` row (`EntryRef { kind: Theorem, id: theorems.id, subject:
+  statement_sha256 }`) and up to 1,000 public project versions with a passing run
+  (`EntryRef { kind: ProjectVersion, id: projects.id, subject: commit }`). `reserve` is
+  idempotent, so the sweep also covers entries verified while DOIs were off.
+- Then `register_due(&registry, now)`. `Registry` implements `EntrySource` from `theorems`,
+  `declarations`, `projects`, `builds` and `candidates`; a private or missing entry reads as
+  `Ok(None)`. Papers and authors are not recorded yet, so records carry none.
+- Not built: reserving in the transaction that records a run (the sweep stands in), metrics and
+  alerts: DOIs registered, retrying and failed per batch (`BatchReport`), the age of the oldest
+  `reserved` row, any `failed` row, a batch that returned `datacite_unauthorized`. The batches log
+  their counts.
 
 ### The site, the API and MCP
 
-- `GET /doi/{doi}`: look the DOI up with `PgDoiStore::by_doi` (it compares in lower case) and
-  redirect to the theorem or project page. A reserved row redirects too, because DataCite may
-  already resolve it. An unknown DOI is a 404 with code `not_found`.
-- Theorem and project pages, their API records and `get_theorem` carry `doi` once the row is
-  `registered`, with `citation_doi` in the page head and the DOI in BibTeX.
-- A registered DOI keeps its page even when its source disappears (ADR 0002).
+- `GET /doi/{doi}` (`crates/qed-web/src/pages/doi.rs`) looks the DOI up with `PgDoiStore::by_doi`
+  and answers 302 to the theorem page or the build page of a project version. A reserved row
+  redirects too, because DataCite may already resolve it. An unknown or private entry is a 404
+  with code `not_found`.
+- Theorem pages, their API records and `get_theorem` carry `doi` and `doi_url` once the row is
+  `registered`: in the rail, in BibTeX, as the JSON-LD `identifier` and as Dublin Core
+  `DC.identifier`. Pages carry no `citation_*` tags (ADR 0002). Project pages do not show their
+  DOI yet.
+- A registered DOI keeps its page even when its source disappears (ADR 0002). Not built yet: the
+  notice page for an entry whose source is gone.
 
 ### The cluster (`stubbi/cloud`)
 

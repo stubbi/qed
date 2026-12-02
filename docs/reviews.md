@@ -147,30 +147,35 @@ written only by `qed-review`.
 
 ### The worker
 
+Built in `crates/qed-worker/src/trust.rs`, run by `qed-worker serve`:
+
 - At start-up: `ReviewSettings::from_lookup(|k| std::env::var(k).ok())`. `None` means reviews are
-  off. Otherwise `ReviewService::new(Arc::new(PgReviewStore::new(pool)), settings.providers()?,
-  settings.prices, settings.service)`.
+  off and nothing below runs. Otherwise `ReviewService::new(Arc::new(PgReviewStore::new(pool)),
+  settings.providers()?, settings.prices, settings.service)`.
 - Which theorems get a review is policy (ADR 0001): the main results of each project and every
-  formalization QED makes itself, never Mathlib's own declarations. Call
-  `ReviewService::request(&Subject { theorem_id, statement_sha256 }, now)` for those once their
-  verification passed. It is idempotent.
-- A job every five minutes: `run_due(&source, now)`. `source` implements `InputSource`: the
-  statement from `declarations`, the definitions outside Mathlib and the notation from the
-  export's analysis (the same list as the "where to look" view), and the prose from the docstring,
-  the README and linked papers.
-- Metrics: reviews done, waiting and failed per run (`RunReport`), spend this month against the
-  budget. Alerts: a failed request with code `provider_unauthorized` or `provider_bad_request`;
-  spend above 90% of the budget before the 25th.
+  formalization QED makes itself, never Mathlib's own declarations. QED does not mark main
+  results yet, so nothing is requested by itself: `qed-worker request-review --project … --name …`
+  calls `ReviewService::request` for one listed theorem. It is idempotent.
+- Every five minutes: `run_due(&registry, now)`. `Registry` implements `InputSource` with the
+  statement QED checked, the definitions of the same run that the statement uses (the project's
+  own, so outside Mathlib) with their types, and the docstring as prose. Definition bodies,
+  notation, READMEs and papers are not recorded yet, so a review sees less than ADR 0001 asks
+  for, and a theorem without a docstring fails with `no_prose`.
+- Not built: metrics and alerts: reviews done, waiting and failed per run (`RunReport`), spend this
+  month against the budget, a failed request with code `provider_unauthorized` or
+  `provider_bad_request`, spend above 90% of the budget before the 25th. The runs log their counts.
 
 ### The site, the API and MCP
 
-- Show valid reviews apart from the verdict, below the statement and its kernel strip. Each names
-  the provider, the model and its version, the prompt version and the date, and links the full
-  answer. Show whether the providers agree.
+- The theorem page shows valid reviews apart from the verdict, below the statement and its kernel
+  strip, under "Model reviews". Each names the provider, the model and its version, the prompt
+  version and the date, with the model's summary, and the section says whether the providers
+  agree. Not built yet: a link to the full answer.
 - Words: "Model review", "the model says the statement appears to match" or "does not appear to
   match". Never "verified", "checked" or "confirmed" about a review.
-- In the API and `get_theorem`, a `model_reviews` list beside `status`, never inside it. Search
-  filters and verified counts ignore reviews.
+- In the API and `get_theorem`, `model_reviews` (`note`, `agree`, `items`) sits beside `status`,
+  never inside it. Search filters and verified counts ignore reviews. `crates/qed-web/tests/trust.rs`
+  checks this.
 
 ### The cluster (`stubbi/cloud`)
 

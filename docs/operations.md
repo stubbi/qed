@@ -16,7 +16,8 @@ the engine.
 
 ```
 qed-worker migrate                       apply migrations
-qed-worker serve                         job loops, housekeeping, /metrics and /healthz
+qed-worker serve                         apply migrations, then job loops, housekeeping, DOIs and
+                                         reviews when enabled, /healthz and /metrics
 qed-worker drain                         run jobs until the queue is empty, then stop
 qed-worker keygen                        new log signing key (prints the seed once)
 qed-worker sign-head                     sign the head now and anchor it
@@ -27,6 +28,7 @@ qed-worker ingest-reservoir --index …    every buildable, OSI-licensed package
 qed-worker submit-project --repo … --commit … --environment …
 qed-worker register-witness --key-id … --public-key … --name … [--url …] [--qed-operated]
 qed-worker submit-witness-run <file>
+qed-worker request-review --project … --name …   queue model reviews of one theorem
 
 qed-verify run --env <env.json> --spec <spec.json> --out <attestation.json> [--blobs <dir>]
 qed-verify reference --env <env.json> --out <reference.json>
@@ -46,19 +48,23 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 | `QED_ENVIRONMENTS` | `/opt/qed/environments` | Directory of `env-*.json` files (toolchain, packages, kernels, profile, image digests) |
 | `QED_DEFAULT_ENVIRONMENT` | none | Environment for candidates that name none |
 | `QED_BLOB_DIR` | `/var/lib/qed/blobs` | Local blob store directory |
-| `QED_BLOB_BUCKET`, `QED_BLOB_REGION` (`fsn1`), `QED_BLOB_ENDPOINT`, `QED_BLOB_PREFIX` | none | S3-compatible blob store; used when the bucket is set |
-| `QED_LOG_KEY` | none | Base64 Ed25519 seed of the log signing key. From 1Password; without it no head is signed |
+| `QED_ARTIFACTS_BUCKET`, `QED_ARTIFACTS_REGION` (`nbg1`), `QED_ARTIFACTS_ENDPOINT`, `QED_ARTIFACTS_PREFIX` | none | S3-compatible blob store; used when the bucket is set. Credentials from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` |
+| `QED_LOG_SIGNING_KEY_FILE` | none | The log signing key as a PKCS#8 PEM file, as stubbi/cloud mounts it from the 1Password item `qed-log-signing` |
+| `QED_LOG_KEY` | none | The same key as the base64 of its 32-byte seed (`qed-worker keygen`), for local runs. Without either no head is signed |
 | `QED_REKOR_URL` | none | `https://rekor.sigstore.dev`, or `memory` for tests; unset means no anchoring |
-| `QED_EXECUTOR` | `local` | `local` (bubblewrap) or `kube` |
+| `QED_EXECUTOR` | `kube` inside a cluster, else `local` | `local` (bubblewrap) or `kube` |
 | `QED_SANDBOX` | `bwrap` | Local sandbox; `none` only for tests on machines without bubblewrap |
 | `QED_WORK_ROOT` | `/var/tmp` | Where local runs make their work directories |
 | `QED_CLASSES` | `S=2,M=1,L=1,XL=0` | Concurrent jobs per cost class |
 | `QED_LEASE_SECS` | 120 | Job lease; renewed every third of it |
 | `QED_HEAD_INTERVAL_SECS` | 3600 | Head signing interval |
-| `QED_METRICS_ADDR` | none (off) | `/metrics` and `/healthz`, for example `0.0.0.0:9184` |
+| `QED_HTTP` | none (off) | `/healthz`, for the kubelet, for example `0.0.0.0:8080` |
+| `QED_METRICS` | none (off) | `/metrics` and `/healthz`, for example `0.0.0.0:9090` |
 | `QED_KEEP_EXPORTS_UP_TO` | 256 MiB | Store exports up to this many bytes in the blob store |
-| `PISA_URL` | none | PISA client, off when unset; never a verdict source |
-| `QED_NAMESPACE`, `QED_VERIFY_IMAGE`, `QED_RUNTIME_CLASS` | `qed-verify`, none, `gvisor-lean` | Kubernetes executor |
+| `QED_PISA_URL` | none | PISA client, off when unset; never a verdict source |
+| `QED_VERIFY_NAMESPACE`, `QED_VERIFY_IMAGE`, `QED_VERIFY_RUNTIME_CLASS` | `qed-verify`, none, `gvisor-qed` | Kubernetes executor |
+| `QED_DOI_ENABLED` and the DataCite settings | off | [dois.md](dois.md) |
+| `QED_REVIEWS_ENABLED` and the provider settings | off | [reviews.md](reviews.md) |
 
 ## What the Kubernetes manifests need
 
@@ -66,14 +72,17 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 - **RBAC.** A Role in `qed-verify` for the worker's service account: `pods` create, get, list, delete;
   `pods/log` get. Nothing else, and no ClusterRole.
 - **Step pods.** No service account token, no secrets, public verify image (no pull secret),
-  RuntimeClass `gvisor-lean` on the tainted node pool. Requests and limits for CPU, memory and
+  RuntimeClass `gvisor-qed` on the tainted node pool, label `qed.so/step` (`fetch`, `build` or
+  `replay`). Requests and limits for CPU, memory and
   `ephemeral-storage` (1 GiB request, 8 GiB limit); every `emptyDir` has a `sizeLimit`.
 - **Work volume.** One per run, mounted at `/work` by the orchestrator and the step pods; step pods
   are pinned to the orchestrator's node.
-- **NetworkPolicies.** Default deny in `qed-verify`. Pods labelled `qed.so/network: fetch` may reach
-  the git hosts and the Mathlib cache by FQDN; pods labelled `none` reach nothing.
-- **Secrets** (1Password items, read only by the worker): `qed-database-url`, `qed-log-key`, the S3
-  keys for the blob bucket.
+- **NetworkPolicies.** Default deny in `qed-verify`. Pods labelled `qed.so/step: fetch` may reach
+  the git hosts and the Mathlib cache by FQDN; `build` and `replay` pods reach nothing.
+- **Secrets** (1Password items, as stubbi/cloud names them): the database URL from CloudNativePG
+  (`qed-db-app`), `qed-log-signing` (worker only), `qed-object-storage` (the S3 keys of the
+  artifacts bucket), `qed-app` (`QED_SECRET`); with DOIs or reviews on, `qed-datacite`,
+  `qed-anthropic` and `qed-openai` (worker only).
 - **Buckets.** One for blobs (logs, attestations, exports), versioned; one public bucket for the log
   mirror.
 

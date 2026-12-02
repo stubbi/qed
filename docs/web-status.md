@@ -160,6 +160,9 @@ submit and status at 1280 and 390 px.
 
 ## Decisions for the lead
 
+The integration (docs/integration.md) settled 1, 3 and 6: the site reads the engine's tables,
+filters `visibility`, and `deny.toml` and the dev scripts stay. 2 and 4 still stand.
+
 1. `qed-core`: I added `pub mod read;` to `lib.rs` and `sqlx`, `chrono`, `uuid` to its
    `Cargo.toml`. Nothing else in the engine's files changed.
 2. `stats::refresh` is the one write in `read/`: it refreshes the summary views. It could move to
@@ -184,8 +187,6 @@ submit and status at 1280 and 390 px.
 - UX-16: the "more constants" list is folded by design; its summary now says to open it. If the
   finding meant more, it stays open.
 - UX-19: code breaks inside words in narrow table columns on `/mcp` and `/data` at 1280 px.
-- UX-21: `/witness` is linked while `POST /api/v1/witness-runs` answers 503 until the engine
-  defines the witness format.
 - UX-22: a pair's run page has no real reproduce command; the theorem page has one.
 - UX-24: "Used by" shows 50 (the count goes to 1,000), a project page shows 10 builds, and the
   namespace list has no entry for theorems at the top level.
@@ -213,5 +214,4 @@ carry no `citation_*` tags. Today pages have BibTeX and plain text, no DOI and n
 - OpenTelemetry traces: tracing spans and JSON logs exist; no OTLP exporter is wired.
 - `cargo deny check advisories` could not fetch the advisory database from this sandbox; licences,
   bans and sources pass.
-- `POST /api/v1/witness-runs` answers 503 until the engine defines the witness format and table.
-- Rekor entries show only when a head carries one; the fixtures have none.
+- Rekor entries show only when a head has an anchor in `log_head_anchors`; the fixtures have none.
