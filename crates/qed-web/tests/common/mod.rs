@@ -106,6 +106,11 @@ impl App {
 }
 
 pub async fn app(pool: &PgPool) -> App {
+    app_with(pool, |_| {}).await
+}
+
+/// The seeded app, with its state changed by `f` before the router is built.
+pub async fn app_with(pool: &PgPool, f: impl FnOnce(&mut AppState)) -> App {
     qed_web::seed::run(
         pool,
         &qed_web::seed::Options {
@@ -124,11 +129,13 @@ pub async fn app(pool: &PgPool) -> App {
             .fetch_all(pool)
             .await
             .expect("names");
-    let st = Arc::new(AppState::new(
+    let mut st = AppState::new(
         pool.clone(),
         Config::for_tests("unused"),
         Arc::new(FakePisa::new(names)),
-    ));
+    );
+    f(&mut st);
+    let st = Arc::new(st);
     st.set_fixtures(true);
     App {
         router: qed_web::app(st),

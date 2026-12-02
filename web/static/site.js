@@ -6,43 +6,49 @@
   var all = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
 
   // Copy buttons: <button data-copy="id"> copies the text of #id.
-  all("button[data-copy]").forEach(function (b) {
-    var target = document.getElementById(b.getAttribute("data-copy"));
-    if (!target || !navigator.clipboard) return;
-    b.hidden = false;
-    var label = b.textContent, name = b.getAttribute("aria-label");
-    var say = function (t) { b.textContent = t; if (name) b.setAttribute("aria-label", t); };
-    b.addEventListener("click", function () {
-      var text = target.classList.contains("log")
-        ? all(".ln > span", target).map(function (s) { return s.textContent; }).join("\n")
-        : target.textContent;
-      navigator.clipboard.writeText(text).then(function () {
-        say("Copied");
-        setTimeout(function () { b.textContent = label; if (name) b.setAttribute("aria-label", name); }, 1600);
-      }, function () { say("Copy failed"); });
+  var initCopy = function (root) {
+    all("button[data-copy]", root).forEach(function (b) {
+      var target = document.getElementById(b.getAttribute("data-copy"));
+      if (!target || !navigator.clipboard) return;
+      b.hidden = false;
+      var label = b.textContent, name = b.getAttribute("aria-label");
+      var say = function (t) { b.textContent = t; if (name) b.setAttribute("aria-label", t); };
+      b.addEventListener("click", function () {
+        var text = target.classList.contains("log")
+          ? all(".ln > span", target).map(function (s) { return s.textContent; }).join("\n")
+          : target.textContent;
+        navigator.clipboard.writeText(text).then(function () {
+          say("Copied");
+          setTimeout(function () { b.textContent = label; if (name) b.setAttribute("aria-label", name); }, 1600);
+        }, function () { say("Copy failed"); });
+      });
     });
-  });
+  };
 
   // Find in a log: highlights matching lines and jumps to the first.
-  all("input[data-find]").forEach(function (inp) {
-    var log = document.getElementById(inp.getAttribute("data-find"));
-    if (!log) return;
-    inp.hidden = false;
-    var t;
-    inp.addEventListener("input", function () {
-      clearTimeout(t);
-      t = setTimeout(function () {
-        var q = inp.value.toLowerCase();
-        var first = null;
-        all(".ln", log).forEach(function (ln) {
-          var hit = q.length > 1 && ln.textContent.toLowerCase().indexOf(q) >= 0;
-          ln.classList.toggle("hit", hit);
-          if (hit && !first) first = ln;
-        });
-        if (first) log.scrollTop = first.offsetTop - log.offsetTop - 40;
-      }, 150);
+  var initFind = function (root) {
+    all("input[data-find]", root).forEach(function (inp) {
+      var log = document.getElementById(inp.getAttribute("data-find"));
+      if (!log) return;
+      inp.hidden = false;
+      var t;
+      inp.addEventListener("input", function () {
+        clearTimeout(t);
+        t = setTimeout(function () {
+          var q = inp.value.toLowerCase();
+          var first = null;
+          all(".ln", log).forEach(function (ln) {
+            var hit = q.length > 1 && ln.textContent.toLowerCase().indexOf(q) >= 0;
+            ln.classList.toggle("hit", hit);
+            if (hit && !first) first = ln;
+          });
+          if (first) log.scrollTop = first.offsetTop - log.offsetTop - 40;
+        }, 150);
+      });
     });
-  });
+  };
+  initCopy(document);
+  initFind(document);
 
   // Open the step a line anchor points into (#step-4-L120).
   var m = location.hash.match(/^#step-(\d+)(-L\d+)?$/);
@@ -79,35 +85,99 @@
     all("select", form).forEach(function (s) { s.addEventListener("change", run); });
   }
 
-  // A run in progress: follow its steps through server-sent events.
+  // A run in progress: follow its steps through server-sent events. Steps that start later are
+  // added to the list. When QED has recorded the run, its page replaces this one in place.
   var runEl = $("[data-live-run]");
   if (runEl && window.EventSource) {
     var es = new EventSource(runEl.getAttribute("data-live-run"));
     var said = $("#run-live");
-    var apply = function (e) {
+    var list = $("ol.steps", runEl), count = $("#run-steps", runEl);
+    if (said) said.textContent = "This run is in progress. This page follows it and shows the result when QED has recorded it.";
+    var el = function (tag, cls, text) {
+      var e = document.createElement(tag);
+      if (cls) e.className = cls;
+      if (text) e.textContent = text;
+      return e;
+    };
+    var addStep = function (s) {
+      var li = el("li"), d = el("details"), sum = el("summary"), meta = el("span", "smeta");
+      var k = el("i", "k " + s["class"]);
+      k.setAttribute("aria-hidden", "true");
+      li.id = "step-" + s.index;
+      meta.appendChild(el("span", "sstatus", s.status));
+      sum.appendChild(k);
+      sum.appendChild(el("span", "sname", s.index + ". " + s.name));
+      sum.appendChild(el("span", "sdur", s.duration));
+      sum.appendChild(meta);
+      var body = el("div", "stepbody stack");
+      body.appendChild(el("p", "small muted", "This step's log shows here once QED has recorded the run."));
+      d.appendChild(sum);
+      d.appendChild(body);
+      li.appendChild(d);
+      list.appendChild(li);
+      var empty = document.getElementById("steps-empty");
+      if (empty) empty.remove();
+      return li;
+    };
+    es.addEventListener("steps", function (e) {
       var data = JSON.parse(e.data || "{}");
       (data.steps || []).forEach(function (s) {
         var li = document.getElementById("step-" + s.index);
+        var added = !li && list;
+        if (added) li = addStep(s);
         if (!li) return;
-        var k = $(".k", li), st = $(".sstatus", li), name = $(".sname", li);
-        if (st && st.textContent !== s.status) {
+        var k = $(".k", li), st = $(".sstatus", li), name = $(".sname", li), dur = $(".sdur", li);
+        if (st && (added || st.textContent !== s.status)) {
           st.textContent = s.status;
           if (said && name) said.textContent = name.textContent + ": " + s.status + ".";
         }
         if (k) k.className = "k " + s["class"];
+        if (dur && s.duration) dur.textContent = s.duration;
       });
+      if (count && data.total !== undefined) count.textContent = data.passed + " of " + data.total + " steps passed";
+    });
+    var finished = function (url) {
+      if (!said) return;
+      said.textContent = "The run has finished. ";
+      var a = el("a", "", "Open its result and logs.");
+      a.href = url;
+      said.appendChild(a);
     };
-    es.addEventListener("steps", apply);
     es.addEventListener("done", function (e) {
-      apply(e);
       es.close();
-      if (said) {
-        said.textContent = "The run has finished. ";
-        var a = document.createElement("a");
-        a.href = location.pathname;
-        a.textContent = "Reload the page for its result and logs.";
-        said.appendChild(a);
-      }
+      var data = JSON.parse(e.data || "{}");
+      var url = data.url || location.pathname;
+      if (!window.fetch || !window.DOMParser) return finished(url);
+      if (said) said.textContent = "The run has finished. Loading its result.";
+      fetch(url, { headers: { Accept: "text/html" } })
+        .then(function (r) { return r.ok ? r.text().then(function (t) { return [r.url, t]; }) : null; })
+        .then(function (res) {
+          var doc = res && new DOMParser().parseFromString(res[1], "text/html");
+          var next = doc && doc.querySelector("article[aria-labelledby='h-run']");
+          if (!next) return finished(url);
+          // Keep focus where the reader was, and keep the live region so the result is announced.
+          var active = document.activeElement, holder = null;
+          if (active && runEl.contains(active)) holder = active.closest("[id]");
+          var row = $(".runhead .row", next);
+          if (said && row) row.parentNode.insertBefore(said, row.nextSibling);
+          runEl.replaceWith(next);
+          document.title = doc.title;
+          history.replaceState(null, "", new URL(res[0]).pathname + location.hash);
+          initCopy(next);
+          initFind(next);
+          var result = $("#run-result", next);
+          if (said) said.textContent = "The run has finished: " + (result ? result.textContent.trim() : data.result) + ".";
+          if (active && runEl.contains(active)) {
+            var target = holder && document.getElementById(holder.id);
+            if (target && target.tagName === "LI") target = $("summary", target);
+            if (!target || !next.contains(target)) {
+              target = $("#h-run", next);
+              target.setAttribute("tabindex", "-1");
+            }
+            target.focus();
+          }
+        })
+        .catch(function () { finished(url); });
     });
   }
 })();

@@ -27,6 +27,8 @@ pub struct AppState {
     /// Where finished step logs are (the artifacts bucket); `None` shows only what the database
     /// and the attestation hold.
     pub blobs: Option<Arc<dyn BlobStore>>,
+    /// How often a page that follows a live run asks for its steps.
+    pub live_poll: Duration,
     /// The log signing keys the worker published in `signing_keys`.
     published_keys: Mutex<Vec<(String, [u8; 32])>>,
     counts: Mutex<Option<(Instant, Counts)>>,
@@ -47,6 +49,7 @@ impl AppState {
             og: OgCache::default(),
             metrics: Metrics::default(),
             blobs: None,
+            live_poll: Duration::from_secs(5),
             published_keys: Mutex::new(Vec::new()),
             counts: Mutex::new(None),
             sitemap_bounds: Mutex::new(None),
