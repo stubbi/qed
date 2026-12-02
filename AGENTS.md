@@ -8,6 +8,18 @@ QED (`https://qed.so`) is the registry of record for Lean-verified results: math
 computer science, anything that builds in Lean 4. Every entry on the site was verified by QED itself.
 A source's own claim that something compiles is never enough to list it.
 
+## Ambition
+
+QED is meant to become core infrastructure for science in the age of machine-made proofs: the
+place where people and agents find out what has been proved in Lean, under which assumptions,
+checked by what, and when. Everything else in this file serves that.
+
+We judge our work by whether a first-time visitor comes back and tells others. A mathematician who
+arrives on a theorem page from a search understands it in one read, trusts what it says because the
+evidence is right there, and cites it. An agent that calls the MCP server once finds it the most
+dependable tool it has: fast, precise, honest errors. Treat every page, error message and API
+response as someone's first impression of QED.
+
 ## Principles
 
 When two of these pull in different directions, the earlier one wins.
@@ -51,6 +63,57 @@ When two of these pull in different directions, the earlier one wins.
 | Tests | `cargo test --all` (needs `DATABASE_URL` for database tests; `scripts/dev-db.sh` starts one) |
 | Run the site | `scripts/dev.sh` |
 
+## Engineering standards
+
+QED is built to the standard of infrastructure that others depend on. Best practice here means the
+established, well-maintained choice with evidence behind it, not the newest one. A change that
+departs from this section needs an ADR in `docs/decisions/`.
+
+### Technology
+
+| Concern | Choice |
+| --- | --- |
+| Services | Rust stable, tokio, axum, sqlx with compile-time checked queries, tracing |
+| Data | PostgreSQL (CloudNativePG in production). One database until a measurement needs a second store |
+| Pages | HTML rendered on the server from compile-time checked templates; no client framework; one stylesheet; a few small scripts |
+| Checking | PISA for Lean checks and comparator acceptance; `qed-verify` for whole projects; gVisor and bubblewrap sandboxes |
+| Evidence | SHA-256, canonical JSON (RFC 8785), Ed25519 signatures, the public Sigstore Rekor log |
+| Infrastructure | Kubernetes from GitOps in `stubbi/cloud` (Flux, OpenTofu); nothing is changed by hand |
+
+### Architecture
+
+- Ports and adapters. Domain logic depends on traits (store, executor, log storage, PISA client,
+  source adapters, clock). Concrete adapters are chosen in one place at start-up. Tests use
+  in-memory adapters and fakes.
+- One trust boundary, written down in `docs/verification.md`. The trusted side reads only exports,
+  kernel exit codes and hashes. A change that touches the boundary gets a second reviewer.
+- Jobs are idempotent and resumable. Every external call has a timeout and a retry policy. Nothing
+  waits forever, and every failure ends in a recorded state.
+- Schema changes are additive migrations. The API is versioned (`/api/v1`); its OpenAPI document is
+  generated from the code and a test fails when they disagree.
+- Observability from the first commit: structured logs, Prometheus metrics, OpenTelemetry traces,
+  and an alert for every failure a user could notice before we do.
+
+### Code quality
+
+- Every commit passes `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo test`, and `cargo deny check` (licences and security advisories).
+- No `unwrap` or `expect` outside tests and start-up. No `unsafe` without a comment that shows why it
+  is sound. Errors carry context and reach the user as a code, a message and a next step.
+- Tests at every level: unit and property tests for parsing, hashing and canonical JSON; integration
+  tests against a real Postgres; end-to-end tests of the site in a browser; the verifier's attack
+  corpus, which only grows.
+- Small modules with one job, names from the domain, comments that explain why. Dead code is deleted.
+- Few dependencies, each maintained and pinned in `Cargo.lock`. Images are built from pinned base
+  digests, run as non-root on a minimal base, and ship with an SBOM and a cosign signature.
+- Performance budgets are tests: page weight, server time, and query plans of the busiest pages.
+
+### Review
+
+Every change is reviewed by someone who did not write it, a person or a fresh agent, against this
+file. A Medium or higher finding sends the change back. A change merges after two clean review rounds
+in a row.
+
 ## Rules
 
 - `main` is production. Changes land through pull requests with green checks. Images are built from
@@ -66,3 +129,22 @@ When two of these pull in different directions, the earlier one wins.
 - SEO: every public page has a canonical URL, a title that names the thing, a meta description, and
   structured data; nothing unverified is indexable.
 - Commit subjects: imperative, under 72 characters, scoped (`feat(web): …`, `fix(verify): …`).
+
+## Writing
+
+Everything we publish, in the interface, the docs, commits and posts, reads as written by a careful
+human editor. Short declarative sentences, specific nouns and numbers, one idea per sentence.
+
+Never use: em-dash asides; "not X, but Y" or "isn't just X"; lists of three for rhythm; a headline
+with a colon and a reveal; rhetorical questions; exclamation marks; emoji; title-case marketing
+headlines; "seamless", "robust", "leverage", "delve", "unlock", "empower", "elevate", "landscape",
+"journey", "at its core", "it's worth noting", "whether you're … or …", "game-changer",
+"cutting-edge", "comprehensive", "powerful". Grep for them before a change is done.
+
+## Brand
+
+The mark is the word QED followed by a solid square, the end-of-proof sign (∎). The square is the one
+shape the identity is built from: the logo, the favicon, the six-square strip of kernel verdicts
+(filled when a kernel accepted, outlined when it did not run, struck through when it rejected), the
+end mark of a lead paragraph, the verified badge, preview images, and loading and empty states. Use
+it with intent and nowhere else.
