@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 
 use crate::analysis::{self, Described, Finding, Listed, PairVerdict};
 use crate::env::{Environment, KernelInput, Reference};
-use crate::export::{Export, Limits};
+use crate::export::{Export, Kind, Limits, STANDARD_AXIOMS};
 use crate::local::{self, Command, Outcome, Sandbox};
 use crate::spec::{
     PairSpec, PairStyle, ProjectSpec, SUBMISSION, check_challenge_module, module_path,
@@ -645,6 +645,30 @@ async fn keep_export(ctx: &Context<'_>, path: &Path, bytes: u64) -> bool {
 }
 
 /// Kernel steps for the exports and modules of a run.
+/// The export without the declarations that rest on axioms other than the standard three and
+/// `sorryAx`, for kernels that decline such axioms. Written to `scratch` when anything is left out.
+fn restrict(
+    export: &Path,
+    scratch: &Path,
+    limits: Limits,
+) -> Result<(PathBuf, usize, String), String> {
+    let raw = std::fs::read(export).map_err(|e| e.to_string())?;
+    let parsed = Export::parse(raw.as_slice(), limits).map_err(|e| e.to_string())?;
+    let mut permitted: Vec<&str> = STANDARD_AXIOMS.to_vec();
+    permitted.push("sorryAx");
+    let (bytes, left_out) = parsed.restricted_to(&raw, &permitted);
+    if left_out == 0 {
+        return Ok((export.to_path_buf(), 0, parsed.sha256.clone()));
+    }
+    let path = scratch.join("restricted.ndjson");
+    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    Ok((path, left_out, qed_core::sha256_hex(&bytes)))
+}
+
+/// Run every kernel of the environment. `axioms` are the axioms the kernels take as given: for a
+/// pair the three standard ones, for a project every axiom it declares, because which axioms a
+/// declaration rests on is the analysis's finding, and a kernel that refuses an axiom cannot check
+/// what uses it.
 async fn kernels(
     rec: &mut Recorder<'_>,
     ctx: &Context<'_>,
@@ -652,7 +676,9 @@ async fn kernels(
     modules: &[String],
     lean_path: &str,
     scratch: &Path,
+    axioms: &[String],
 ) {
+    let mut restricted: Option<Result<(PathBuf, usize, String), String>> = None;
     for k in &ctx.env.kernels {
         let name = format!("kernel:{}", k.name);
         if rec.decided() {
@@ -696,9 +722,36 @@ async fn kernels(
                 if let Ok(h) = file_sha256(export) {
                     outputs.insert("export_sha256".into(), json!(h));
                 }
+                let export: &Path = if k.standard_axioms_only {
+                    if restricted.is_none() {
+                        restricted = Some(restrict(export, scratch, ctx.limits));
+                    }
+                    match restricted.as_ref() {
+                        Some(Ok((path, left_out, sha))) => {
+                            if *left_out > 0 {
+                                outputs.insert("left_out".into(), json!(left_out));
+                                outputs.insert("checked_export_sha256".into(), json!(sha));
+                            }
+                            path.as_path()
+                        }
+                        Some(Err(e)) => {
+                            rec.skip(
+                                &name,
+                                StepKind::Kernel,
+                                k.counts,
+                                &format!("the export could not be restricted: {e}"),
+                            )
+                            .await;
+                            continue;
+                        }
+                        None => export,
+                    }
+                } else {
+                    export
+                };
                 let config = scratch.join(format!("{}.json", k.name.replace(['/', ' '], "-")));
                 let cfg = json!({"use_stdin": false, "export_file_path": export.display().to_string(),
-                    "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+                    "permitted_axioms": axioms,
                     "unpermitted_axiom_hard_error": false, "num_threads": 2, "nat_extension": true, "string_extension": true});
                 let _ = std::fs::write(&config, serde_json::to_vec(&cfg).unwrap_or_default());
                 let argv: Vec<String> = k
@@ -717,7 +770,9 @@ async fn kernels(
                     c.env
                         .push(("PATH".into(), format!("{}/bin:/usr/bin:/bin", d.display())));
                 }
-                c.ro.push(export.parent().unwrap().to_path_buf());
+                if let Some(dir) = export.parent() {
+                    c.ro.push(dir.to_path_buf());
+                }
                 c.ro.push(scratch.to_path_buf());
                 c
             }
@@ -1259,6 +1314,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
     // 7. The kernels.
     let mut modules: Vec<String> = spec.challenge.iter().map(|f| f.module.clone()).collect();
     modules.push(SUBMISSION.into());
+    let standard: Vec<String> = STANDARD_AXIOMS.iter().map(|a| a.to_string()).collect();
     kernels(
         &mut rec,
         ctx,
@@ -1266,6 +1322,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         &modules,
         &sol_lp,
         &w.join("scratch"),
+        &standard,
     )
     .await;
     // 8. lake comparator, for a proof whose statement is the target's own.
@@ -1543,7 +1600,9 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         vec![
             "/bin/sh".into(),
             "-c".into(),
-            "set -e; git -c core.hooksPath=/dev/null -c protocol.file.allow=always clone --no-checkout --quiet \"$1\" src; \
+            "set -e; if [ -d \"$1\" ]; then printf '[safe]\\n\\tdirectory = %s\\n\\tdirectory = %s/.git\\n' \"$1\" \"$1\" > gitconfig; \
+             export GIT_CONFIG_GLOBAL=\"$PWD/gitconfig\"; fi; \
+             git -c core.hooksPath=/dev/null -c protocol.file.allow=always clone --no-checkout --quiet \"$1\" src; \
              cd src; git -c core.hooksPath=/dev/null checkout --quiet --detach \"$2\"; git rev-parse HEAD"
                 .into(),
             "fetch".into(),
@@ -1558,6 +1617,8 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         ("GIT_TERMINAL_PROMPT".into(), "0".into()),
     ];
     c.network = remote;
+    // A local repository (chosen by the operator) belongs to another user, so git needs it named
+    // as a safe directory; the script writes that into a config file of its own.
     if !remote {
         c.ro.push(PathBuf::from(&spec.repo));
     }
@@ -1713,6 +1774,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     }
     // 4. Analysis.
     let mut listed: Vec<Listed> = Vec::new();
+    let mut declared_axioms: Vec<String> = Vec::new();
     let mut exports = Vec::new();
     let mut reference_constants = 0;
     if rec.decided() {
@@ -1738,6 +1800,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         let mut l2 = Vec::new();
         let mut ex = Vec::new();
         let mut rc = 0;
+        let mut ax = Vec::new();
         rec.trusted("analyze", StepKind::Analyze, vec!["qed-verify".into(), "analyze".into(), "project.ndjson".into()], |log| {
             let mut out = BTreeMap::new();
             let pe = match pe {
@@ -1750,6 +1813,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
                 Ok(n) => rc = n,
                 Err(Finding::Rejected(m)) | Err(Finding::Fault(m)) => return (StepVerdict::Rejected, m, out),
             }
+            ax = pe.consts.iter().filter(|c| c.kind == Kind::Axiom).map(|c| c.name.clone()).collect();
             l2 = analysis::list(&pe, &described);
             let summary = analysis::summary(&l2);
             log.extend_from_slice(
@@ -1764,6 +1828,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         listed = l2;
         exports = ex;
         reference_constants = rc;
+        declared_axioms = ax;
     }
     // 5. Kernels.
     kernels(
@@ -1773,6 +1838,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         &modules,
         &lp,
         &w.join("scratch"),
+        &declared_axioms,
     )
     .await;
     // 6. Seal.

@@ -559,6 +559,35 @@ impl Export {
         s.finalize().into()
     }
 
+    /// The export `raw` (the bytes this export was parsed from) without the declarations that rest on
+    /// an axiom outside `permitted`. Such a declaration's dependents rest on it too, and an inductive
+    /// block shares its axioms, so leaving out their lines leaves a closed export. Name, level and
+    /// expression lines all stay. Returns the bytes and the number of declarations left out.
+    pub fn restricted_to(&self, raw: &[u8], permitted: &[&str]) -> (Vec<u8>, usize) {
+        let a = self.a();
+        let mut drop_lines: BTreeSet<u64> = BTreeSet::new();
+        let mut dropped = 0;
+        for (i, c) in self.consts.iter().enumerate() {
+            if a.axioms[i]
+                .iter()
+                .any(|&j| !permitted.contains(&self.consts[j].name.as_str()))
+            {
+                drop_lines.insert(c.line);
+                dropped += 1;
+            }
+        }
+        if dropped == 0 {
+            return (raw.to_vec(), 0);
+        }
+        let mut out = Vec::with_capacity(raw.len());
+        for (k, line) in raw.split_inclusive(|&b| b == b'\n').enumerate() {
+            if !drop_lines.contains(&(k as u64 + 1)) {
+                out.extend_from_slice(line);
+            }
+        }
+        (out, dropped)
+    }
+
     /// The axioms declaration `i` depends on, sorted by name.
     pub fn axioms(&self, i: usize) -> Vec<String> {
         let mut v: Vec<String> = self.a().axioms[i]
@@ -1149,6 +1178,26 @@ mod tests {
         assert_eq!(e.uses(t), vec!["P".to_string(), "p".to_string()]);
         assert_eq!(e.meta.lean_version, "4.33.1");
         assert_eq!(e.sha256, hex::encode(Sha256::digest(SMALL.as_bytes())));
+    }
+
+    #[test]
+    fn a_restricted_export_leaves_out_what_rests_on_other_axioms() {
+        let e = Export::parse(SMALL.as_bytes(), Limits::default()).unwrap();
+        let (same, n) = e.restricted_to(SMALL.as_bytes(), &["P", "p"]);
+        assert_eq!((same.as_slice(), n), (SMALL.as_bytes(), 0));
+        // Without `p`: the axiom and the theorem that uses it go; `P` and every other line stay.
+        let (bytes, n) = e.restricted_to(SMALL.as_bytes(), &["P"]);
+        assert_eq!(n, 2);
+        let r = Export::parse(bytes.as_slice(), Limits::default()).unwrap();
+        let names: Vec<&str> = r.consts.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["P"]);
+        assert_eq!(
+            bytes.len(),
+            SMALL.len()
+                - 2
+                - r#"{"axiom":{"name":2,"levelParams":[],"type":1,"isUnsafe":false}}"#.len()
+                - r#"{"thm":{"name":4,"levelParams":[],"type":1,"value":2,"all":[4]}}"#.len()
+        );
     }
 
     #[test]
