@@ -23,6 +23,10 @@ pub struct Config {
     pub worker_id: String,
     pub environments_dir: PathBuf,
     pub default_environment: Option<String>,
+    /// Seconds between re-verification samples (`QED_SWEEP_SAMPLE_SECS`, a day by default).
+    pub sweep_sample_secs: u64,
+    /// Candidates per sample (`QED_SWEEP_SAMPLE_SIZE`, 20 by default).
+    pub sweep_sample_size: i64,
     pub blobs: Blobs,
     /// The log signing key, from `QED_LOG_SIGNING_KEY_FILE` (PKCS#8 PEM, as stubbi/cloud mounts
     /// it) or `QED_LOG_KEY` (base64 of the 32-byte seed). Without either the worker signs nothing.
@@ -98,6 +102,14 @@ impl Config {
                 var("QED_ENVIRONMENTS").unwrap_or_else(|| "/opt/qed/environments".into()),
             ),
             default_environment: var("QED_DEFAULT_ENVIRONMENT"),
+            sweep_sample_secs: var("QED_SWEEP_SAMPLE_SECS")
+                .map(|s| s.parse())
+                .transpose()?
+                .unwrap_or(86_400),
+            sweep_sample_size: var("QED_SWEEP_SAMPLE_SIZE")
+                .map(|s| s.parse())
+                .transpose()?
+                .unwrap_or(20),
             blobs,
             log_key: var("QED_LOG_SIGNING_KEY_FILE")
                 .map(|p| LogKey::PemFile(PathBuf::from(p)))
@@ -167,23 +179,24 @@ impl Environments {
     }
 
     /// The environment for a candidate: the one its payload names, else one of the toolchain its
-    /// provenance names, else the default.
+    /// provenance or its repository's `lean-toolchain` names (one without packages first), else the
+    /// default.
     pub fn choose(
         &self,
         payload: &serde_json::Value,
-        provenance_toolchain: Option<&str>,
+        toolchain: Option<&str>,
         default: Option<&str>,
     ) -> Option<&(Environment, Reference, String)> {
         if let Some(id) = payload["environment"].as_str() {
             return self.by_id.get(id);
         }
-        if let Some(t) = provenance_toolchain
-            && let Some(e) = self
+        if let Some(t) = toolchain {
+            let of = |e: &Environment| e.toolchain == t.trim();
+            return self
                 .by_id
                 .values()
-                .find(|(e, _, _)| e.toolchain == t && e.packages.is_empty())
-        {
-            return Some(e);
+                .find(|(e, _, _)| of(e) && e.packages.is_empty())
+                .or_else(|| self.by_id.values().find(|(e, _, _)| of(e)));
         }
         default.and_then(|d| self.by_id.get(d))
     }

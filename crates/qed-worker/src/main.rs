@@ -196,7 +196,11 @@ async fn main() -> anyhow::Result<()> {
                     )));
                 }
             }
-            handles.push(tokio::spawn(app::housekeeping(app.clone(), rx.clone())));
+            handles.push(tokio::spawn(app::housekeeping(
+                app.clone(),
+                rx.clone(),
+                matches!(cli.cmd, Cmd::Serve),
+            )));
             let trust = Arc::new(trust::Trust::from_env(&app.pool)?);
             tracing::info!(
                 dois = trust.dois.is_some(),
@@ -365,7 +369,7 @@ async fn main() -> anyhow::Result<()> {
                     .execute(&app.pool)
                     .await?;
             }
-            let n = sweep::enqueue_verify(&app.pool, &ids, "submit", 50).await?;
+            let n = sweep::enqueue_verify(&app.pool, &ids, "submit", 50, None).await?;
             println!("enqueued {n}");
         }
         Cmd::RecordEnvReplay { file } => {
@@ -518,7 +522,7 @@ async fn run_ingest(
     let n = if dry {
         0
     } else {
-        sweep::enqueue_verify(&app.pool, &ids, "ingest", 100).await?
+        sweep::enqueue_verify(&app.pool, &ids, "ingest", 100, None).await?
     };
     println!(
         "{}: {} candidates found, {} skipped, {} enqueued, {} catalogue items",

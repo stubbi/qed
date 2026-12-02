@@ -30,6 +30,22 @@ impl App {
     pub async fn new(config: Config) -> anyhow::Result<App> {
         let pool = qed_core::db::connect(&config.database_url, 8, 120_000).await?;
         let environments = Environments::load(&config.environments_dir)?;
+        // The site reads which toolchains QED can check from `environments`.
+        for (env, _, reference_sha256) in environments.by_id.values() {
+            qed_core::db::registry::upsert_environment(
+                &pool,
+                &qed_core::db::registry::EnvironmentRow {
+                    id: &env.id,
+                    toolchain: &env.toolchain,
+                    packages: &serde_json::to_value(&env.packages)?,
+                    image_digest: env.images.get("verify").map(|s| s.as_str()),
+                    kernels: &serde_json::to_value(&env.kernels)?,
+                    kernel_profile: &env.kernel_profile,
+                    reference_sha256,
+                },
+            )
+            .await?;
+        }
         let blobs: Arc<dyn BlobStore> = match &config.blobs {
             Blobs::Local(p) => Arc::new(LocalBlobStore::new(p)),
             Blobs::S3 {
@@ -175,7 +191,9 @@ async fn reap(app: &App, k: &crate::kube::KubeExecutor) -> anyhow::Result<usize>
     k.reap(&running, Duration::from_secs(600)).await
 }
 
-pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool>) {
+/// `sweeps`: also queue the re-verification sweeps that are due (`serve` does; `drain`, which
+/// stops when the queue is empty, does not).
+pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool>, sweeps: bool) {
     let mut last_sign =
         std::time::Instant::now() - Duration::from_secs(app.config.head_interval_secs);
     let mut last_reap = std::time::Instant::now() - Duration::from_secs(300);
@@ -192,6 +210,13 @@ pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool
             last_sign = std::time::Instant::now();
             if let Err(e) = crate::signer::sign_and_anchor(&app).await {
                 tracing::warn!(error = %format!("{e:#}"), "signing the log head failed");
+            }
+        }
+        if sweeps {
+            match crate::sweep::schedule(&app).await {
+                Ok(n) if n > 0 => tracing::info!(queued = n, "re-verification sweeps queued"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %format!("{e:#}"), "queueing sweeps failed"),
             }
         }
         if let Err(e) = crate::metrics::refresh(&app.pool).await {

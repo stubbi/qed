@@ -99,13 +99,35 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
             .await?;
     let toolchain = prov
         .as_ref()
-        .and_then(|p| p["toolchain"].as_str().map(String::from));
-    let Some((env, reference, reference_sha256)) = app.environments.choose(
-        &payload,
-        toolchain.as_deref(),
-        app.config.default_environment.as_deref(),
-    ) else {
-        let why = format!("no environment here can check it (toolchain {toolchain:?})");
+        .and_then(|p| p["toolchain"].as_str().map(String::from))
+        .or_else(|| payload["toolchain"].as_str().map(String::from));
+    // A sweep names the environment to check in; otherwise the candidate's own choice.
+    let chosen = match job.payload["environment"].as_str() {
+        Some(id) => app.environments.by_id.get(id),
+        None => app.environments.choose(
+            &payload,
+            toolchain.as_deref(),
+            app.config.default_environment.as_deref(),
+        ),
+    };
+    let Some((env, reference, reference_sha256)) = chosen else {
+        let have: Vec<&str> = app
+            .environments
+            .by_id
+            .values()
+            .map(|(e, _, _)| e.toolchain.as_str())
+            .collect();
+        let why = match toolchain.as_deref() {
+            Some(t) => format!(
+                "QED has no environment for {}; it checks {}",
+                t.trim(),
+                have.join(", ")
+            ),
+            None => format!(
+                "QED could not tell which Lean toolchain this needs; it checks {}",
+                have.join(", ")
+            ),
+        };
         registry::set_candidate_state(&app.pool, candidate_id, "skipped", Some(&why)).await?;
         jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
         return Ok(());
@@ -139,6 +161,40 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         &env.id,
     )
     .await?;
+    // From here every error leaves the run abandoned; the job's failure records the candidate's
+    // state (`jobs::fail`).
+    let r = run_created(
+        app,
+        job,
+        candidate_id,
+        project_id,
+        &external_id,
+        &spec,
+        env,
+        reference,
+        reference_sha256,
+        run_id,
+    )
+    .await;
+    if r.is_err() {
+        runs::abandon(&app.pool, run_id).await?;
+    }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_created(
+    app: &App,
+    job: &jobs::Job,
+    candidate_id: Uuid,
+    project_id: Option<Uuid>,
+    external_id: &str,
+    spec: &Spec,
+    env: &qed_verify::env::Environment,
+    reference: &qed_verify::env::Reference,
+    reference_sha256: &str,
+    run_id: Uuid,
+) -> anyhow::Result<()> {
     let work = app.config.work_root.join(format!("qed-run-{run_id}"));
     std::fs::create_dir_all(&work)?;
     std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
@@ -172,7 +228,7 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     let ctx = Context {
         env,
         reference,
-        reference_sha256: reference_sha256.clone(),
+        reference_sha256: reference_sha256.to_string(),
         executor: app.executor.as_ref(),
         blobs: app.blobs.as_ref(),
         observer: &observer,
@@ -184,29 +240,15 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         limits: Default::default(),
     };
     let started = std::time::Instant::now();
-    let out = match &spec {
+    let out = match spec {
         Spec::Pair(p) => pipeline::run_pair(&ctx, p).await,
         Spec::Project(p) => pipeline::run_project(&ctx, p).await,
     };
     hb.abort();
     app.executor.finish(&work).await;
     let _ = std::fs::remove_dir_all(&work);
-    let out = match out {
-        Ok(o) => o,
-        Err(e) => {
-            runs::abandon(&app.pool, run_id).await?;
-            registry::set_candidate_state(
-                &app.pool,
-                candidate_id,
-                "queued",
-                Some(&format!("the run stopped: {e}")),
-            )
-            .await?;
-            return Err(e);
-        }
-    };
+    let out = out?;
     if lost.load(Ordering::SeqCst) {
-        runs::abandon(&app.pool, run_id).await?;
         anyhow::bail!("the job's lease was lost during the run; another worker has it");
     }
     let att = &out.attestation;
