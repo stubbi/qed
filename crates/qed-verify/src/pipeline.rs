@@ -644,9 +644,9 @@ async fn keep_export(ctx: &Context<'_>, path: &Path, bytes: u64) -> bool {
     bytes <= ctx.keep_exports_up_to && ctx.blobs.put_file(path).await.is_ok()
 }
 
-/// Kernel steps for the exports and modules of a run.
-/// The export without the declarations that rest on axioms other than the standard three and
-/// `sorryAx`, for kernels that decline such axioms. Written to `scratch` when anything is left out.
+/// The export without the declarations that rest on axioms other than the standard three, for
+/// kernels that decline such axioms (con-leche exits 2 on a project's own axiom, and on `sorryAx`
+/// too, measured on v4.36.0). Written to `scratch` when anything is left out.
 fn restrict(
     export: &Path,
     scratch: &Path,
@@ -654,9 +654,7 @@ fn restrict(
 ) -> Result<(PathBuf, usize, String), String> {
     let raw = std::fs::read(export).map_err(|e| e.to_string())?;
     let parsed = Export::parse(raw.as_slice(), limits).map_err(|e| e.to_string())?;
-    let mut permitted: Vec<&str> = STANDARD_AXIOMS.to_vec();
-    permitted.push("sorryAx");
-    let (bytes, left_out) = parsed.restricted_to(&raw, &permitted);
+    let (bytes, left_out) = parsed.restricted_to(&raw, &STANDARD_AXIOMS);
     if left_out == 0 {
         return Ok((export.to_path_buf(), 0, parsed.sha256.clone()));
     }
@@ -665,10 +663,10 @@ fn restrict(
     Ok((path, left_out, qed_core::sha256_hex(&bytes)))
 }
 
-/// Run every kernel of the environment. `axioms` are the axioms the kernels take as given: for a
-/// pair the three standard ones, for a project every axiom it declares, because which axioms a
-/// declaration rests on is the analysis's finding, and a kernel that refuses an axiom cannot check
-/// what uses it.
+/// Kernel steps for the exports and modules of a run. `axioms` are the axioms the kernels take as
+/// given: for a pair the three standard ones, for a project every axiom it declares, because which
+/// axioms a declaration rests on is the analysis's finding, and a kernel that refuses an axiom
+/// cannot check what uses it.
 async fn kernels(
     rec: &mut Recorder<'_>,
     ctx: &Context<'_>,

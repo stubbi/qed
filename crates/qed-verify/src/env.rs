@@ -40,9 +40,9 @@ pub struct KernelSpec {
     /// `LEAN_PATH` and `LEAN_SYSROOT` for module kernels: the toolchain directory to use.
     #[serde(default)]
     pub toolchain_dir: Option<PathBuf>,
-    /// The kernel declines exports with axioms other than the standard three and `sorryAx`
-    /// (measured: con-leche and con-ron exit 2 on a project's own axiom). It then checks the export
-    /// without the declarations that rest on such axioms, and the step records how many it left out.
+    /// The kernel declines exports with axioms other than the standard three (measured: con-leche
+    /// exits 2 on a project's own axiom and on `sorryAx`). It then checks the export without the
+    /// declarations that rest on such axioms, and the step records how many it left out.
     #[serde(default)]
     pub standard_axioms_only: bool,
 }
