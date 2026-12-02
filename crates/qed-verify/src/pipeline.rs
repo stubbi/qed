@@ -1,0 +1,1928 @@
+//! A verification run: its steps in order, each recorded, and the sealed attestation.
+//!
+//! The same code runs on a developer's machine (the [`LocalExecutor`], bubblewrap), in the worker
+//! (a Kubernetes executor in `qed-worker`), and for a witness. What decides the verdict is in this
+//! file and in [`crate::analysis`]: the exit codes of the untrusted steps and QED's own reading of
+//! the exports. Nothing a sandboxed process prints is believed; its output is only its log.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use qed_core::attestation::{
+    Attestation, Claim, DeclarationsDigest, EnvironmentRecord, Evidence, ExportRef, InputFile,
+    PairSubject, ProjectSubject, RunInfo, SCHEMA, Subject, Tool,
+};
+use qed_core::blob::{BlobStore, LogCapture};
+use qed_core::run::{RunResult, StepKind, StepRecord, StepVerdict};
+use qed_core::witness::{DeclarationHashes, declarations_sha256};
+use serde_json::{Value, json};
+
+use crate::analysis::{self, Described, Finding, Listed, PairVerdict};
+use crate::env::{Environment, KernelInput, Reference};
+use crate::export::{Export, Limits};
+use crate::local::{self, Command, Outcome, Sandbox};
+use crate::spec::{
+    PairSpec, PairStyle, ProjectSpec, SUBMISSION, check_challenge_module, module_path,
+};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Where steps run.
+#[async_trait]
+pub trait Executor: Send + Sync {
+    /// Run `cmd`; every chunk of its output is sent to `log` as it arrives.
+    async fn run(
+        &self,
+        cmd: Command,
+        log: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    ) -> anyhow::Result<Outcome>;
+    /// How steps are isolated, for the record.
+    fn sandbox(&self) -> String;
+    /// The image the steps run in, by digest, or `local:<sha256 of qed-verify>`.
+    fn image(&self) -> String;
+    fn host(&self) -> String;
+}
+
+/// Runs steps on this machine.
+pub struct LocalExecutor {
+    pub sandbox: Sandbox,
+    pub image: String,
+}
+
+impl LocalExecutor {
+    pub fn new(sandbox: Sandbox) -> LocalExecutor {
+        let image = std::env::current_exe()
+            .ok()
+            .and_then(|p| file_sha256(&p).ok())
+            .map(|h| format!("local:{h}"))
+            .unwrap_or_else(|| "local:unknown".into());
+        LocalExecutor { sandbox, image }
+    }
+}
+
+#[async_trait]
+impl Executor for LocalExecutor {
+    async fn run(
+        &self,
+        cmd: Command,
+        log: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    ) -> anyhow::Result<Outcome> {
+        let sandbox = self.sandbox;
+        tokio::task::spawn_blocking(move || {
+            local::run(sandbox, &cmd, &mut |b| {
+                let _ = log.send(b.to_vec());
+            })
+        })
+        .await?
+    }
+
+    fn sandbox(&self) -> String {
+        self.sandbox.short().to_string()
+    }
+
+    fn image(&self) -> String {
+        self.image.clone()
+    }
+
+    fn host(&self) -> String {
+        std::fs::read_to_string("/etc/hostname")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "local".into())
+    }
+}
+
+/// Live progress of a run, for the site (the worker writes it to `run_steps` and `run_log_chunks`).
+#[async_trait]
+pub trait Observer: Send + Sync {
+    async fn step_started(&self, _idx: u32, _name: &str, _kind: StepKind, _command: &[String]) {}
+    async fn step_log(&self, _idx: u32, _chunk: &[u8]) {}
+    async fn step_finished(&self, _step: &StepRecord) {}
+}
+
+pub struct NoObserver;
+
+impl Observer for NoObserver {}
+
+/// Prints step boundaries to standard error, for the command line.
+pub struct PrintObserver;
+
+#[async_trait]
+impl Observer for PrintObserver {
+    async fn step_started(&self, idx: u32, name: &str, _kind: StepKind, _command: &[String]) {
+        eprintln!("[{idx:>2}] {name} ...");
+    }
+    async fn step_finished(&self, s: &StepRecord) {
+        let counts = if s.counts { "" } else { " (does not count)" };
+        let reason = if s.reason.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", s.reason)
+        };
+        eprintln!(
+            "[{:>2}] {} {}{} in {:.1}s, cpu {:.1}s, peak {} MB{}",
+            s.idx,
+            s.name,
+            s.verdict.as_str(),
+            counts,
+            s.wall_ms as f64 / 1000.0,
+            s.cpu_ms as f64 / 1000.0,
+            s.peak_memory_bytes >> 20,
+            reason
+        );
+    }
+}
+
+/// Everything a run needs besides its subject.
+pub struct Context<'a> {
+    pub env: &'a Environment,
+    pub reference: &'a Reference,
+    pub reference_sha256: String,
+    pub executor: &'a dyn Executor,
+    pub blobs: &'a dyn BlobStore,
+    pub observer: &'a dyn Observer,
+    /// A fresh directory for this run; removed by the caller.
+    pub work: PathBuf,
+    pub run_id: String,
+    /// `qed`, `qed-second` or a witness key id.
+    pub runner: String,
+    pub operated_by: String,
+    /// Exports up to this size are kept in the blob store.
+    pub keep_exports_up_to: u64,
+    pub limits: Limits,
+}
+
+/// What a run produced.
+pub struct RunOutput {
+    pub attestation: Attestation,
+    pub declarations: Vec<Listed>,
+    pub pair: Option<PairVerdict>,
+}
+
+impl RunOutput {
+    pub fn declaration_hashes(&self) -> Vec<DeclarationHashes> {
+        self.declarations.iter().map(|d| d.hashes.clone()).collect()
+    }
+}
+
+fn now() -> String {
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+pub fn file_sha256(path: &Path) -> anyhow::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+static TOOL_HASHES: std::sync::LazyLock<Mutex<BTreeMap<PathBuf, String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn tool_sha256(path: &Path) -> String {
+    if let Some(h) = TOOL_HASHES.lock().unwrap().get(path) {
+        return h.clone();
+    }
+    let h = file_sha256(path).unwrap_or_else(|_| "missing".into());
+    TOOL_HASHES
+        .lock()
+        .unwrap()
+        .insert(path.to_path_buf(), h.clone());
+    h
+}
+
+/// The steps of one run, as they are recorded.
+struct Recorder<'a> {
+    ctx: &'a Context<'a>,
+    steps: Vec<StepRecord>,
+    /// The first bytes of the last step's log, for the reason line.
+    last_head: Vec<u8>,
+}
+
+/// The first compiler error, in Lean's `file:line:col: error` form. A submission can print while it
+/// is elaborated, so this is a hint for the reader, never a verdict.
+fn first_error(log: &[u8], work: &Path) -> String {
+    let text = String::from_utf8_lossy(log);
+    let w = work.display().to_string();
+    for line in text.lines() {
+        let l = line.replace(&format!("{w}/"), "");
+        let mut parts = l.splitn(4, ':');
+        if let (Some(_file), Some(a), Some(b), Some(rest)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && a.chars().all(|c| c.is_ascii_digit())
+            && b.chars().all(|c| c.is_ascii_digit())
+            && rest.trim_start().starts_with("error")
+        {
+            return l.trim().chars().take(300).collect();
+        }
+    }
+    text.lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.replace(&w, "<work>").chars().take(300).collect())
+        .unwrap_or_else(|| "no output".into())
+}
+
+impl<'a> Recorder<'a> {
+    fn new(ctx: &'a Context<'a>) -> Recorder<'a> {
+        Recorder {
+            ctx,
+            steps: Vec::new(),
+            last_head: Vec::new(),
+        }
+    }
+
+    fn next_idx(&self) -> u32 {
+        self.steps.len() as u32
+    }
+
+    async fn finish(&mut self, rec: StepRecord) {
+        self.ctx.observer.step_finished(&rec).await;
+        self.steps.push(rec);
+    }
+
+    /// Run a sandboxed command as one step.
+    #[allow(clippy::too_many_arguments)]
+    async fn exec(
+        &mut self,
+        name: &str,
+        kind: StepKind,
+        cmd: Command,
+        counts: bool,
+        classify: impl FnOnce(&Outcome, &[u8], &Path) -> (StepVerdict, String),
+        mut outputs: BTreeMap<String, Value>,
+    ) -> (Outcome, u32) {
+        let idx = self.next_idx();
+        let mut command = cmd.argv.clone();
+        if let Some(p) = &cmd.stdout_to {
+            command.push(format!("> {}", p.display()));
+        }
+        let command: Vec<String> = command
+            .iter()
+            .map(|a| a.replace(&self.ctx.work.display().to_string(), "/work"))
+            .collect();
+        self.ctx
+            .observer
+            .step_started(idx, name, kind, &command)
+            .await;
+        let started = now();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let header = format!("$ {}\n", command.join(" "));
+        let capture = Arc::new(Mutex::new(LogCapture::default()));
+        capture.lock().unwrap().push(header.as_bytes());
+        self.ctx.observer.step_log(idx, header.as_bytes()).await;
+        let mut head = Vec::new();
+        let run = self.ctx.executor.run(cmd, tx);
+        tokio::pin!(run);
+        let outcome = loop {
+            tokio::select! {
+                chunk = rx.recv() => {
+                    if let Some(chunk) = chunk {
+                        if head.len() < 256 * 1024 {
+                            head.extend_from_slice(&chunk[..chunk.len().min(256 * 1024 - head.len())]);
+                        }
+                        capture.lock().unwrap().push(&chunk);
+                        self.ctx.observer.step_log(idx, &chunk).await;
+                    }
+                }
+                r = &mut run => break r,
+            }
+        };
+        while let Ok(chunk) = rx.try_recv() {
+            if head.len() < 256 * 1024 {
+                head.extend_from_slice(&chunk[..chunk.len().min(256 * 1024 - head.len())]);
+            }
+            capture.lock().unwrap().push(&chunk);
+            self.ctx.observer.step_log(idx, &chunk).await;
+        }
+        let (outcome, verdict, reason) = match outcome {
+            Ok(o) => {
+                let (v, r) = if let Some(e) = &o.sandbox_error {
+                    (
+                        StepVerdict::Fault,
+                        format!("the sandbox could not be set up: {e}"),
+                    )
+                } else if o.timed_out {
+                    (
+                        StepVerdict::Fault,
+                        format!(
+                            "time limit: the step did not finish within {}s",
+                            self.ctx.env.step_timeout_secs
+                        ),
+                    )
+                } else {
+                    classify(&o, &head, &self.ctx.work)
+                };
+                (o, v, r)
+            }
+            Err(e) => (
+                Outcome::default(),
+                StepVerdict::Fault,
+                format!("the step could not be run: {e}"),
+            ),
+        };
+        let cap = Arc::try_unwrap(capture)
+            .map(|m| m.into_inner().unwrap())
+            .unwrap_or_default();
+        let log = cap.store(self.ctx.blobs).await.ok();
+        if let Some(sig) = outcome.signal {
+            outputs.insert("signal_name".into(), json!(signal_name(sig)));
+        }
+        self.last_head = head;
+        let rec = StepRecord {
+            idx,
+            name: name.into(),
+            kind,
+            command,
+            image: self.ctx.executor.image(),
+            sandbox: self.ctx.executor.sandbox(),
+            started_at: started,
+            finished_at: now(),
+            wall_ms: outcome.wall_ms,
+            cpu_ms: outcome.cpu_ms,
+            peak_memory_bytes: outcome.peak_memory_bytes,
+            exit_code: outcome.exit_code,
+            signal: outcome.signal,
+            verdict,
+            counts,
+            reason,
+            log,
+            outputs,
+        };
+        self.finish(rec).await;
+        (outcome, idx)
+    }
+
+    /// A step QED's own code does in this process (staging inputs, analysis, sealing).
+    async fn trusted(
+        &mut self,
+        name: &str,
+        kind: StepKind,
+        command: Vec<String>,
+        f: impl FnOnce(&mut Vec<u8>) -> (StepVerdict, String, BTreeMap<String, Value>),
+    ) -> StepVerdict {
+        let idx = self.next_idx();
+        self.ctx
+            .observer
+            .step_started(idx, name, kind, &command)
+            .await;
+        let started = now();
+        let t = std::time::Instant::now();
+        let cpu0 = cpu_ms_self();
+        let mut log = format!("$ {}\n", command.join(" ")).into_bytes();
+        let (verdict, reason, outputs) = f(&mut log);
+        if !reason.is_empty() {
+            log.extend_from_slice(format!("{}: {reason}\n", verdict.as_str()).as_bytes());
+        }
+        self.ctx.observer.step_log(idx, &log).await;
+        let mut cap = LogCapture::default();
+        cap.push(&log);
+        let logref = cap.store(self.ctx.blobs).await.ok();
+        let rec = StepRecord {
+            idx,
+            name: name.into(),
+            kind,
+            command,
+            image: self.ctx.executor.image(),
+            sandbox: "trusted".into(),
+            started_at: started,
+            finished_at: now(),
+            wall_ms: t.elapsed().as_millis() as u64,
+            cpu_ms: cpu_ms_self().saturating_sub(cpu0),
+            peak_memory_bytes: peak_rss_self(),
+            exit_code: Some(if verdict == StepVerdict::Ok { 0 } else { 1 }),
+            signal: None,
+            verdict,
+            counts: true,
+            reason,
+            log: logref,
+            outputs,
+        };
+        self.finish(rec).await;
+        verdict
+    }
+
+    async fn skip(&mut self, name: &str, kind: StepKind, counts: bool, why: &str) {
+        let idx = self.next_idx();
+        let rec = StepRecord {
+            idx,
+            name: name.into(),
+            kind,
+            command: vec![],
+            image: self.ctx.executor.image(),
+            sandbox: self.ctx.executor.sandbox(),
+            started_at: now(),
+            finished_at: now(),
+            wall_ms: 0,
+            cpu_ms: 0,
+            peak_memory_bytes: 0,
+            exit_code: None,
+            signal: None,
+            verdict: if why.starts_with("not applicable") {
+                StepVerdict::NotApplicable
+            } else {
+                StepVerdict::Skipped
+            },
+            counts,
+            reason: why.into(),
+            log: None,
+            outputs: BTreeMap::new(),
+        };
+        self.ctx.observer.step_started(idx, name, kind, &[]).await;
+        self.finish(rec).await;
+    }
+
+    fn decided(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|s| s.counts && matches!(s.verdict, StepVerdict::Rejected | StepVerdict::Fault))
+    }
+}
+
+fn signal_name(sig: i32) -> &'static str {
+    match sig {
+        6 => "SIGABRT",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        15 => "SIGTERM",
+        _ => "signal",
+    }
+}
+
+fn cpu_ms_self() -> u64 {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+    (ru.ru_utime.tv_sec as u64 * 1000 + ru.ru_utime.tv_usec as u64 / 1000)
+        + (ru.ru_stime.tv_sec as u64 * 1000 + ru.ru_stime.tv_usec as u64 / 1000)
+}
+
+fn peak_rss_self() -> u64 {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+    ru.ru_maxrss as u64 * 1024
+}
+
+fn mkdir(p: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(p)?;
+    std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    Ok(())
+}
+
+fn classify_kernel(o: &Outcome, head: &[u8], _work: &Path) -> (StepVerdict, String) {
+    let first = String::from_utf8_lossy(head)
+        .lines()
+        .skip(1)
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.chars().take(200).collect::<String>())
+        .unwrap_or_default();
+    match (o.exit_code, o.signal) {
+        (Some(0), _) => (StepVerdict::Ok, String::new()),
+        (Some(1), _) => (
+            StepVerdict::Rejected,
+            format!("the kernel rejected it (exit 1): {first}"),
+        ),
+        (Some(c), _) => (
+            StepVerdict::Fault,
+            format!("the kernel exited with {c}, which is no verdict: {first}"),
+        ),
+        (None, Some(s)) => (
+            StepVerdict::Fault,
+            format!("the kernel was ended by {} ({s})", signal_name(s)),
+        ),
+        _ => (
+            StepVerdict::Fault,
+            "the kernel did not report an exit code".into(),
+        ),
+    }
+}
+
+fn classify_export(o: &Outcome, head: &[u8], work: &Path) -> (StepVerdict, String) {
+    match o.exit_code {
+        Some(0) => (StepVerdict::Ok, String::new()),
+        _ => (
+            StepVerdict::Fault,
+            format!("the export did not complete: {}", first_error(head, work)),
+        ),
+    }
+}
+
+impl<'a> Context<'a> {
+    fn lean_env(&self, lean_path: &str) -> Vec<(String, String)> {
+        vec![
+            (
+                "PATH".into(),
+                format!("{}/bin:/usr/bin:/bin", self.env.toolchain_dir.display()),
+            ),
+            ("LEAN_PATH".into(), lean_path.to_string()),
+            (
+                "LEAN_SYSROOT".into(),
+                self.env.toolchain_dir.display().to_string(),
+            ),
+            ("LEAN_ABORT_ON_PANIC".into(), "1".into()),
+            ("LANG".into(), "C.UTF-8".into()),
+        ]
+    }
+
+    fn base_cmd(&self, argv: Vec<String>, cwd: &Path) -> Command {
+        Command {
+            argv,
+            env: vec![],
+            cwd: cwd.to_path_buf(),
+            ro: self.env.mounts(),
+            rw: vec![],
+            stdout_to: None,
+            network: false,
+            timeout: Duration::from_secs(self.env.step_timeout_secs),
+            max_file_bytes: 8 << 30,
+        }
+    }
+
+    fn environment_record(&self, lean_githash: &str) -> EnvironmentRecord {
+        let mut tools = vec![
+            Tool {
+                name: "lean".into(),
+                version: self.env.toolchain.clone(),
+                sha256: tool_sha256(&self.env.lean()),
+                from: self.env.toolchain.clone(),
+            },
+            Tool {
+                name: "qed-export".into(),
+                version: VERSION.into(),
+                sha256: tool_sha256(&self.env.exporter),
+                from: self.env.toolchain.clone(),
+            },
+        ];
+        for k in &self.env.kernels {
+            if let Some(b) = k.argv.first() {
+                tools.push(Tool {
+                    name: k.name.clone(),
+                    version: k.version.clone(),
+                    sha256: tool_sha256(Path::new(b)),
+                    from: k.from.clone(),
+                });
+            }
+        }
+        if let Some(c) = &self.env.comparator {
+            tools.push(Tool {
+                name: "lake comparator".into(),
+                version: c.from.clone(),
+                sha256: tool_sha256(&c.lake),
+                from: c.from.clone(),
+            });
+        }
+        let verifier_sha256 = std::env::current_exe()
+            .ok()
+            .map(|p| tool_sha256(&p))
+            .unwrap_or_default();
+        EnvironmentRecord {
+            id: self.env.id.clone(),
+            toolchain: self.env.toolchain.clone(),
+            lean_githash: lean_githash.to_string(),
+            packages: self.env.packages.clone(),
+            images: self.env.images.clone(),
+            tools,
+            verifier: format!("qed-verify {VERSION}"),
+            verifier_sha256,
+            kernel_profile: self.env.kernel_profile.clone(),
+        }
+    }
+
+    fn run_info(&self, started: &str) -> RunInfo {
+        let mut limits = BTreeMap::new();
+        limits.insert("step_timeout_s".into(), self.env.step_timeout_secs);
+        limits.insert("export_max_bytes".into(), self.limits.max_bytes);
+        RunInfo {
+            runner: self.runner.clone(),
+            operated_by: self.operated_by.clone(),
+            run_id: self.run_id.clone(),
+            started_at: started.to_string(),
+            finished_at: now(),
+            host: self.executor.host(),
+            limits,
+        }
+    }
+}
+
+/// Parse an export a step wrote, as a regular file only.
+fn read_export(path: &Path, limits: Limits) -> Result<Export, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("the export is missing or is a link: {e}"))?;
+    let md = f.metadata().map_err(|e| e.to_string())?;
+    if !md.file_type().is_file() {
+        return Err("the export is not a regular file".into());
+    }
+    Export::parse(f, limits).map_err(|e| format!("the export cannot be read: {e}"))
+}
+
+fn export_ref(role: &str, e: &Export, stored: bool) -> ExportRef {
+    ExportRef {
+        role: role.into(),
+        sha256: e.sha256.clone(),
+        bytes: e.bytes,
+        format_version: e.meta.format_version.clone(),
+        declarations: e.consts.len() as u64,
+        stored,
+    }
+}
+
+async fn keep_export(ctx: &Context<'_>, path: &Path, bytes: u64) -> bool {
+    bytes <= ctx.keep_exports_up_to && ctx.blobs.put_file(path).await.is_ok()
+}
+
+/// Kernel steps for the exports and modules of a run.
+async fn kernels(
+    rec: &mut Recorder<'_>,
+    ctx: &Context<'_>,
+    export: Option<&Path>,
+    modules: &[String],
+    lean_path: &str,
+    scratch: &Path,
+) {
+    for k in &ctx.env.kernels {
+        let name = format!("kernel:{}", k.name);
+        if rec.decided() {
+            rec.skip(
+                &name,
+                StepKind::Kernel,
+                k.counts,
+                "an earlier step decided the run",
+            )
+            .await;
+            continue;
+        }
+        let mut outputs = BTreeMap::new();
+        outputs.insert(
+            "input".into(),
+            json!(match k.input {
+                KernelInput::Export => "export",
+                KernelInput::Module => "module",
+            }),
+        );
+        outputs.insert("from".into(), json!(k.from));
+        outputs.insert("version".into(), json!(k.version));
+        if let Some(b) = k.argv.first() {
+            outputs.insert("binary_sha256".into(), json!(tool_sha256(Path::new(b))));
+        }
+        if !k.note.is_empty() {
+            outputs.insert("note".into(), json!(k.note));
+        }
+        let cmd = match k.input {
+            KernelInput::Export => {
+                let Some(export) = export else {
+                    rec.skip(
+                        &name,
+                        StepKind::Kernel,
+                        k.counts,
+                        "not applicable: this run has no export",
+                    )
+                    .await;
+                    continue;
+                };
+                if let Ok(h) = file_sha256(export) {
+                    outputs.insert("export_sha256".into(), json!(h));
+                }
+                let config = scratch.join(format!("{}.json", k.name.replace(['/', ' '], "-")));
+                let cfg = json!({"use_stdin": false, "export_file_path": export.display().to_string(),
+                    "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+                    "unpermitted_axiom_hard_error": false, "num_threads": 2, "nat_extension": true, "string_extension": true});
+                let _ = std::fs::write(&config, serde_json::to_vec(&cfg).unwrap_or_default());
+                let argv: Vec<String> = k
+                    .argv
+                    .iter()
+                    .map(|a| {
+                        a.replace("{export}", &export.display().to_string())
+                            .replace("{config}", &config.display().to_string())
+                    })
+                    .collect();
+                let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
+                c.env = ctx.lean_env(lean_path);
+                if let Some(d) = &k.toolchain_dir {
+                    c.env.retain(|(k, _)| k != "LEAN_SYSROOT" && k != "PATH");
+                    c.env.push(("LEAN_SYSROOT".into(), d.display().to_string()));
+                    c.env
+                        .push(("PATH".into(), format!("{}/bin:/usr/bin:/bin", d.display())));
+                }
+                c.ro.push(export.parent().unwrap().to_path_buf());
+                c.ro.push(scratch.to_path_buf());
+                c
+            }
+            KernelInput::Module => {
+                if modules.is_empty() {
+                    rec.skip(
+                        &name,
+                        StepKind::Kernel,
+                        k.counts,
+                        "not applicable: no module to replay",
+                    )
+                    .await;
+                    continue;
+                }
+                let mut argv = Vec::new();
+                for a in &k.argv {
+                    if a == "{module}" {
+                        argv.extend(modules.iter().cloned());
+                    } else {
+                        argv.push(a.clone());
+                    }
+                }
+                let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
+                c.env = ctx.lean_env(lean_path);
+                for p in lean_path.split(':') {
+                    c.ro.push(PathBuf::from(p));
+                }
+                c
+            }
+        };
+        let counts = k.counts;
+        rec.exec(
+            &name,
+            StepKind::Kernel,
+            cmd,
+            counts,
+            classify_kernel,
+            outputs,
+        )
+        .await;
+    }
+}
+
+fn kernel_verdicts(steps: &[StepRecord]) -> BTreeMap<String, StepVerdict> {
+    steps
+        .iter()
+        .filter(|s| s.kind == StepKind::Kernel || s.kind == StepKind::Compare)
+        .map(|s| (s.name.clone(), s.verdict))
+        .collect()
+}
+
+fn reason_of(steps: &[StepRecord]) -> String {
+    let result = RunResult::of_steps(steps);
+    if result == RunResult::Pass {
+        return String::new();
+    }
+    let want = if result == RunResult::Fail {
+        StepVerdict::Rejected
+    } else {
+        StepVerdict::Fault
+    };
+    steps
+        .iter()
+        .find(|s| s.counts && s.verdict == want)
+        .or_else(|| {
+            steps.iter().find(|s| {
+                s.counts && s.verdict != StepVerdict::Ok && s.verdict != StepVerdict::NotApplicable
+            })
+        })
+        .map(|s| {
+            if s.reason.is_empty() {
+                format!("{}: {}", s.name, s.verdict.as_str())
+            } else {
+                format!("{}: {}", s.name, s.reason)
+            }
+        })
+        .unwrap_or_else(|| "no step that counts ran".into())
+}
+
+/// Rewrite a solution export so that `from` is declared under the name `to` (and moved to the end),
+/// for `lake comparator`, which compares theorems by name.
+pub fn rename_for_comparator(
+    solution: &Path,
+    out: &Path,
+    from: &str,
+    to: &str,
+) -> anyhow::Result<()> {
+    let text = std::fs::read_to_string(solution)?;
+    let mut names: BTreeMap<String, u64> = BTreeMap::new();
+    let mut full: Vec<String> = vec![String::new()];
+    let mut keep = Vec::new();
+    let mut decl_line: Option<Value> = None;
+    for line in text.lines() {
+        let v: Value = serde_json::from_str(line)?;
+        if let Some(i) = v.get("in").and_then(|x| x.as_u64()) {
+            let n = if let Some(s) = v.get("str") {
+                let pre = &full[s["pre"].as_u64().unwrap_or(0) as usize];
+                let part = s["str"].as_str().unwrap_or_default();
+                if pre.is_empty() {
+                    part.to_string()
+                } else {
+                    format!("{pre}.{part}")
+                }
+            } else {
+                let s = &v["num"];
+                let pre = &full[s["pre"].as_u64().unwrap_or(0) as usize];
+                format!("{pre}.{}", s["i"])
+            };
+            anyhow::ensure!(i as usize == full.len(), "name indices out of order");
+            full.push(n.clone());
+            names.insert(n, i);
+        }
+        let is_from = v
+            .get("thm")
+            .map(|t| {
+                t["name"]
+                    .as_u64()
+                    .map(|i| full.get(i as usize).map(|s| s == from))
+                    == Some(Some(true))
+            })
+            .unwrap_or(false);
+        if is_from {
+            decl_line = Some(v);
+        } else {
+            keep.push(line.to_string());
+        }
+    }
+    anyhow::ensure!(
+        !names.contains_key(to),
+        "the solution export already has {to}"
+    );
+    let mut decl = decl_line
+        .ok_or_else(|| anyhow::anyhow!("{from} is not a theorem of the solution export"))?;
+    let mut next = full.len() as u64;
+    let mut pre = 0u64;
+    let mut acc = String::new();
+    for part in to.split('.') {
+        acc = if acc.is_empty() {
+            part.to_string()
+        } else {
+            format!("{acc}.{part}")
+        };
+        pre = match names.get(&acc) {
+            Some(i) => *i,
+            None => {
+                keep.push(json!({"in": next, "str": {"pre": pre, "str": part}}).to_string());
+                names.insert(acc.clone(), next);
+                next += 1;
+                next - 1
+            }
+        };
+    }
+    decl["thm"]["name"] = json!(pre);
+    decl["thm"]["all"] = json!([pre]);
+    keep.push(decl.to_string());
+    std::fs::write(out, keep.join("\n") + "\n")?;
+    Ok(())
+}
+
+/// Verify a pair.
+pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunOutput> {
+    let started = now();
+    let mut rec = Recorder::new(ctx);
+    let w = &ctx.work;
+    for d in [
+        "in/challenge",
+        "in/solution",
+        "sealed/challenge",
+        "sealed/solution",
+        "exports",
+        "scratch",
+    ] {
+        mkdir(&w.join(d))?;
+    }
+    // 1. Stage the inputs.
+    let mut inputs: Vec<InputFile> = Vec::new();
+    let mut problems = Vec::new();
+    for f in &spec.challenge {
+        if let Err(e) = check_challenge_module(&f.module, &ctx.env.roots) {
+            problems.push(e.to_string());
+        }
+    }
+    if spec.solution.module != SUBMISSION {
+        problems.push(format!(
+            "the solution is compiled as {SUBMISSION}, not {}",
+            spec.solution.module
+        ));
+    }
+    if !spec
+        .challenge
+        .iter()
+        .any(|f| f.module == spec.target_module)
+    {
+        problems.push(format!(
+            "target_module {} is not one of the challenge modules",
+            spec.target_module
+        ));
+    }
+    for (role, f) in spec
+        .challenge
+        .iter()
+        .map(|f| ("challenge", f))
+        .chain(std::iter::once(("solution", &spec.solution)))
+    {
+        let sha = qed_core::sha256_hex(f.text.as_bytes());
+        inputs.push(InputFile {
+            role: role.into(),
+            module: f.module.clone(),
+            path: f.path.clone(),
+            sha256: sha,
+            bytes: f.text.len() as u64,
+        });
+        if let Ok(rel) = module_path(&f.module) {
+            let dir = if role == "challenge" {
+                "in/challenge"
+            } else {
+                "in/solution"
+            };
+            let p = w.join(dir).join(rel);
+            if let Some(parent) = p.parent() {
+                mkdir(parent)?;
+            }
+            std::fs::write(&p, &f.text)?;
+        }
+    }
+    let staged = inputs.clone();
+    let probs = problems.clone();
+    rec.trusted(
+        "fetch:inputs",
+        StepKind::Fetch,
+        vec!["qed-verify".into(), "stage".into()],
+        move |log| {
+            for i in &staged {
+                log.extend_from_slice(
+                    format!("{} {} {} ({} bytes)\n", i.sha256, i.role, i.path, i.bytes).as_bytes(),
+                );
+            }
+            let mut out = BTreeMap::new();
+            for i in &staged {
+                out.insert(format!("input:{}:sha256", i.module), json!(i.sha256));
+            }
+            if probs.is_empty() {
+                (StepVerdict::Ok, String::new(), out)
+            } else {
+                (StepVerdict::Fault, probs.join("; "), out)
+            }
+        },
+    )
+    .await;
+
+    // 2. Build the challenge, one module at a time, each into a directory of its own, then seal it.
+    let sealed_c = w.join("sealed/challenge");
+    for (k, f) in spec.challenge.iter().enumerate() {
+        let name = format!("build:challenge:{}", f.module);
+        if rec.decided() {
+            rec.skip(
+                &name,
+                StepKind::Build,
+                true,
+                "an earlier step decided the run",
+            )
+            .await;
+            continue;
+        }
+        let rel = module_path(&f.module)?;
+        let out_dir = w.join(format!("build/c{k}"));
+        mkdir(&out_dir)?;
+        let olean = out_dir.join("out.olean");
+        let src = w.join("in/challenge").join(&rel);
+        let lp = ctx.env.lean_path_with(std::slice::from_ref(&sealed_c));
+        let mut c = ctx.base_cmd(
+            vec![
+                ctx.env.lean().display().to_string(),
+                "-R".into(),
+                w.join("in/challenge").display().to_string(),
+                "-o".into(),
+                olean.display().to_string(),
+                src.display().to_string(),
+            ],
+            &out_dir,
+        );
+        c.env = ctx.lean_env(&lp);
+        c.ro.extend([w.join("in/challenge"), sealed_c.clone()]);
+        c.rw.push(out_dir.clone());
+        let (o, idx) = rec
+            .exec(&name, StepKind::Build, c, true, |o, head, work| match o.exit_code {
+                Some(0) => (StepVerdict::Ok, String::new()),
+                _ => (StepVerdict::Fault, format!("the registered statement module does not compile in this environment: {}", first_error(head, work))),
+            }, BTreeMap::new())
+            .await;
+        if o.ok() {
+            let dst = sealed_c.join(rel.replace(".lean", ".olean"));
+            match local::seal_file(&olean, &dst, 2 << 30) {
+                Ok(sha) => {
+                    rec.steps[idx as usize]
+                        .outputs
+                        .insert("olean_sha256".into(), json!(sha));
+                }
+                Err(e) => {
+                    let s = &mut rec.steps[idx as usize];
+                    s.verdict = StepVerdict::Fault;
+                    s.reason = format!("the compiled statement could not be sealed: {e}");
+                }
+            }
+        }
+    }
+    // 3. Export the challenge.
+    let ch_export = w.join("exports/challenge.ndjson");
+    let mods: Vec<String> = spec.challenge.iter().map(|f| f.module.clone()).collect();
+    let mut prims: Vec<String> = Vec::new();
+    for p in COMPARATOR_PRIMITIVES {
+        prims.extend(["--also".to_string(), p.to_string()]);
+    }
+    if rec.decided() {
+        rec.skip(
+            "export:challenge",
+            StepKind::Export,
+            true,
+            "an earlier step decided the run",
+        )
+        .await;
+    } else {
+        let mut argv = vec![ctx.env.exporter.display().to_string()];
+        argv.extend(prims.iter().cloned());
+        argv.extend(mods.iter().cloned());
+        let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
+        c.env = ctx.lean_env(&ctx.env.lean_path_with(std::slice::from_ref(&sealed_c)));
+        c.ro.push(sealed_c.clone());
+        c.stdout_to = Some(ch_export.clone());
+        rec.exec(
+            "export:challenge",
+            StepKind::Export,
+            c,
+            true,
+            classify_export,
+            BTreeMap::new(),
+        )
+        .await;
+    }
+    // 4. Build the solution against the sealed challenge.
+    let out_dir = w.join("build/solution");
+    mkdir(&out_dir)?;
+    let sol_olean = out_dir.join("out.olean");
+    let sealed_s = w.join("sealed/solution");
+    if rec.decided() {
+        rec.skip(
+            "build:solution",
+            StepKind::Build,
+            true,
+            "an earlier step decided the run",
+        )
+        .await;
+    } else {
+        let src = w.join("in/solution").join(format!("{SUBMISSION}.lean"));
+        let mut c = ctx.base_cmd(
+            vec![
+                ctx.env.lean().display().to_string(),
+                "-R".into(),
+                w.join("in/solution").display().to_string(),
+                "-o".into(),
+                sol_olean.display().to_string(),
+                src.display().to_string(),
+            ],
+            &out_dir,
+        );
+        c.env = ctx.lean_env(&ctx.env.lean_path_with(std::slice::from_ref(&sealed_c)));
+        c.ro.extend([w.join("in/solution"), sealed_c.clone()]);
+        c.rw.push(out_dir.clone());
+        let (o, idx) = rec
+            .exec(
+                "build:solution",
+                StepKind::Build,
+                c,
+                true,
+                |o, head, work| match (o.exit_code, o.signal) {
+                    (Some(0), _) => (StepVerdict::Ok, String::new()),
+                    (Some(_), None) => (
+                        StepVerdict::Rejected,
+                        format!("the proof does not compile: {}", first_error(head, work)),
+                    ),
+                    _ => (
+                        StepVerdict::Fault,
+                        "the compiler was killed (signal or memory limit) before it finished"
+                            .into(),
+                    ),
+                },
+                BTreeMap::new(),
+            )
+            .await;
+        if o.ok() {
+            let parts = [".server", ".private"].iter().any(|ext| {
+                out_dir
+                    .join(format!("out.olean{ext}"))
+                    .symlink_metadata()
+                    .is_ok()
+            });
+            let s = &mut rec.steps[idx as usize];
+            if parts {
+                s.verdict = StepVerdict::Rejected;
+                s.reason = "the file uses Lean's module system (a `module` header); this verifier checks plain files only".into();
+            } else {
+                match local::seal_file(
+                    &sol_olean,
+                    &sealed_s.join(format!("{SUBMISSION}.olean")),
+                    2 << 30,
+                ) {
+                    Ok(sha) => {
+                        s.outputs.insert("olean_sha256".into(), json!(sha));
+                    }
+                    Err(e) => {
+                        s.verdict = StepVerdict::Rejected;
+                        s.reason = format!("the compiled module cannot be used: {e}");
+                    }
+                }
+            }
+        }
+    }
+    // 5. Export the solution.
+    let sol_export = w.join("exports/solution.ndjson");
+    let sol_lp = ctx
+        .env
+        .lean_path_with(&[sealed_s.clone(), sealed_c.clone()]);
+    if rec.decided() {
+        rec.skip(
+            "export:solution",
+            StepKind::Export,
+            true,
+            "an earlier step decided the run",
+        )
+        .await;
+    } else {
+        let mut argv = vec![ctx.env.exporter.display().to_string()];
+        argv.extend(prims.iter().cloned());
+        argv.push(SUBMISSION.into());
+        let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
+        c.env = ctx.lean_env(&sol_lp);
+        c.ro.extend([sealed_c.clone(), sealed_s.clone()]);
+        c.stdout_to = Some(sol_export.clone());
+        rec.exec(
+            "export:solution",
+            StepKind::Export,
+            c,
+            true,
+            classify_export,
+            BTreeMap::new(),
+        )
+        .await;
+    }
+    // 6. QED's own analysis of the two exports.
+    let mut pair: Option<PairVerdict> = None;
+    let mut exports: Vec<ExportRef> = Vec::new();
+    let mut reference_constants = 0u64;
+    if rec.decided() {
+        rec.skip(
+            "analyze",
+            StepKind::Analyze,
+            true,
+            "an earlier step decided the run",
+        )
+        .await;
+    } else {
+        let limits = ctx.limits;
+        let ce = read_export(&ch_export, limits);
+        let se = read_export(&sol_export, limits);
+        let mut keep_c = false;
+        let mut keep_s = false;
+        if let Ok(e) = &ce {
+            keep_c = keep_export(ctx, &ch_export, e.bytes).await;
+        }
+        if let Ok(e) = &se {
+            keep_s = keep_export(ctx, &sol_export, e.bytes).await;
+        }
+        let target = spec.target.clone();
+        let candidates = if spec.candidates.is_empty() {
+            vec![target.clone()]
+        } else {
+            spec.candidates.clone()
+        };
+        let style = spec.style;
+        let names = spec.theorem_names.clone();
+        let reference = ctx.reference;
+        let mut pv = None;
+        let mut rc = 0;
+        let mut ex = Vec::new();
+        rec.trusted("analyze", StepKind::Analyze, vec!["qed-verify".into(), "analyze".into(), "challenge.ndjson".into(), "solution.ndjson".into()], |log| {
+            let mut out = BTreeMap::new();
+            let (ce, se) = match (ce, se) {
+                (Ok(c), Ok(s)) => (c, s),
+                (Err(e), _) => return (StepVerdict::Fault, format!("challenge: {e}"), out),
+                (_, Err(e)) => return (StepVerdict::Fault, format!("solution: {e}"), out),
+            };
+            ex.push(export_ref("challenge", &ce, keep_c));
+            ex.push(export_ref("solution", &se, keep_s));
+            out.insert("challenge_export_sha256".into(), json!(ce.sha256));
+            out.insert("solution_export_sha256".into(), json!(se.sha256));
+            log.extend_from_slice(
+                format!(
+                    "challenge export {} ({} bytes, {} declarations, format {}, exporter {} {}, Lean {})\nsolution export {} ({} bytes, {} declarations)\n",
+                    ce.sha256, ce.bytes, ce.consts.len(), ce.meta.format_version, ce.meta.exporter, ce.meta.exporter_version, ce.meta.lean_version,
+                    se.sha256, se.bytes, se.consts.len()
+                )
+                .as_bytes(),
+            );
+            for e in [&ce, &se] {
+                match analysis::check_core(e, reference) {
+                    Ok(n) => rc += n,
+                    Err(Finding::Rejected(m)) | Err(Finding::Fault(m)) => return (StepVerdict::Rejected, m, out),
+                }
+            }
+            log.extend_from_slice(format!("{rc} constants compared with the toolchain's own: identical\n").as_bytes());
+            let result = match style {
+                PairStyle::Statement => analysis::check_pair(&ce, &se, &target, &candidates, reference).map(|v| vec![v]),
+                PairStyle::SameName => analysis::check_same_name(&ce, &se, &names, reference),
+            };
+            match result {
+                Ok(vs) => {
+                    let v = vs.into_iter().next().expect("one verdict at least");
+                    log.extend_from_slice(
+                        format!(
+                            "{} is a {} of {target}\ntype_sha256 {}\nstatement_sha256 {}\naxioms {:?}\n",
+                            v.theorem, v.polarity, v.type_sha256, v.statement_sha256, v.axioms
+                        )
+                        .as_bytes(),
+                    );
+                    out.insert("type_sha256".into(), json!(v.type_sha256));
+                    out.insert("statement_sha256".into(), json!(v.statement_sha256));
+                    pv = Some(v);
+                    (StepVerdict::Ok, String::new(), out)
+                }
+                Err(Finding::Rejected(m)) => (StepVerdict::Rejected, m, out),
+                Err(Finding::Fault(m)) => (StepVerdict::Fault, m, out),
+            }
+        })
+        .await;
+        pair = pv;
+        reference_constants = rc;
+        exports = ex;
+    }
+    // 7. The kernels.
+    let mut modules: Vec<String> = spec.challenge.iter().map(|f| f.module.clone()).collect();
+    modules.push(SUBMISSION.into());
+    kernels(
+        &mut rec,
+        ctx,
+        Some(&sol_export),
+        &modules,
+        &sol_lp,
+        &w.join("scratch"),
+    )
+    .await;
+    // 8. lake comparator, for a proof whose statement is the target's own.
+    if let Some(cmp) = &ctx.env.comparator {
+        let applicable = pair
+            .as_ref()
+            .map(|p| p.comparator_applicable)
+            .unwrap_or(true);
+        if rec.decided() {
+            rec.skip(
+                "compare:comparator",
+                StepKind::Compare,
+                cmp.counts,
+                "an earlier step decided the run",
+            )
+            .await;
+        } else if !applicable {
+            rec.skip("compare:comparator", StepKind::Compare, cmp.counts, "not applicable: comparator compares theorems with the same statement; a disproof or an unfolded hypothesis is checked by QED's analysis and the kernels").await;
+        } else {
+            let p = pair.as_ref().expect("analysis passed");
+            let dir = w.join("comparator");
+            mkdir(&dir)?;
+            let renamed = w.join("exports/solution-as-target.ndjson");
+            let prep = match spec.style {
+                PairStyle::Statement => {
+                    rename_for_comparator(&sol_export, &renamed, &p.theorem, &spec.target)
+                        .map(|_| renamed.clone())
+                }
+                PairStyle::SameName => Ok(sol_export.clone()),
+            };
+            let theorem_names = match spec.style {
+                PairStyle::Statement => vec![spec.target.clone()],
+                PairStyle::SameName => spec.theorem_names.clone(),
+            };
+            match prep {
+                Err(e) => {
+                    rec.skip(
+                        "compare:comparator",
+                        StepKind::Compare,
+                        cmp.counts,
+                        &format!("not applicable: {e}"),
+                    )
+                    .await
+                }
+                Ok(sol) => {
+                    let config = dir.join("comparator.json");
+                    std::fs::write(
+                        &config,
+                        serde_json::to_vec_pretty(&json!({
+                        "challenge_module": spec.target_module, "solution_module": SUBMISSION,
+                        "theorem_names": theorem_names, "definition_names": [],
+                        "permitted_axioms": ["propext", "Quot.sound", "Classical.choice"]}))?,
+                    )?;
+                    let argv = vec![
+                        cmp.lake.display().to_string(),
+                        "comparator".into(),
+                        "--challenge-from-export".into(),
+                        ch_export.display().to_string(),
+                        "--solution-from-export".into(),
+                        sol.display().to_string(),
+                        "--config".into(),
+                        config.display().to_string(),
+                        "--inadvisably-no-sandbox".into(),
+                    ];
+                    let mut c = ctx.base_cmd(argv, &dir);
+                    c.env = vec![
+                        (
+                            "PATH".into(),
+                            format!("{}/bin:/usr/bin:/bin", cmp.toolchain_dir.display()),
+                        ),
+                        ("LEAN_ABORT_ON_PANIC".into(), "1".into()),
+                        ("LANG".into(), "C.UTF-8".into()),
+                    ];
+                    c.ro.extend([w.join("exports"), dir.clone()]);
+                    let mut outputs = BTreeMap::new();
+                    outputs.insert("from".into(), json!(cmp.from));
+                    outputs.insert("note".into(), json!(cmp.note));
+                    outputs.insert(
+                        "solution_export_sha256".into(),
+                        json!(file_sha256(&sol).unwrap_or_default()),
+                    );
+                    rec.exec(
+                        "compare:comparator",
+                        StepKind::Compare,
+                        c,
+                        cmp.counts,
+                        |o, head, _| {
+                            let text = String::from_utf8_lossy(head);
+                            let last_error = text
+                                .lines()
+                                .rev()
+                                .find(|l| l.starts_with("error: "))
+                                .unwrap_or("")
+                                .to_string();
+                            match o.exit_code {
+                                Some(0) => (StepVerdict::Ok, String::new()),
+                                Some(1) if last_error.contains("Error while interacting with") => {
+                                    (StepVerdict::Fault, last_error)
+                                }
+                                Some(1) => (
+                                    StepVerdict::Rejected,
+                                    if last_error.is_empty() {
+                                        "comparator rejected the solution".into()
+                                    } else {
+                                        last_error
+                                    },
+                                ),
+                                other => (
+                                    StepVerdict::Fault,
+                                    format!(
+                                        "comparator could not run (exit {other:?}): {last_error}"
+                                    ),
+                                ),
+                            }
+                        },
+                        outputs,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+    // 9. Seal.
+    let declarations: Vec<Listed> = match &pair {
+        Some(p) => vec![Listed {
+            hashes: DeclarationHashes {
+                name: p.theorem.clone(),
+                kind: "theorem".into(),
+                type_sha256: p.type_sha256.clone(),
+                statement_sha256: p.statement_sha256.clone(),
+                axioms: p.axioms.clone(),
+            },
+            value_sha256: None,
+            module: SUBMISSION.into(),
+            line: 0,
+            type_text: String::new(),
+            doc: None,
+            uses: vec![spec.target.clone()],
+        }],
+        None => vec![],
+    };
+    let hashes: Vec<DeclarationHashes> = declarations.iter().map(|d| d.hashes.clone()).collect();
+    let dsha = declarations_sha256(&hashes)?;
+    let dcount = hashes.len() as u64;
+    rec.trusted(
+        "seal",
+        StepKind::Seal,
+        vec!["qed-verify".into(), "seal".into()],
+        |log| {
+            log.extend_from_slice(
+                format!("declarations_sha256 {dsha} ({dcount} listed)\n").as_bytes(),
+            );
+            (
+                StepVerdict::Ok,
+                String::new(),
+                BTreeMap::from([("declarations_sha256".to_string(), json!(dsha))]),
+            )
+        },
+    )
+    .await;
+    let steps = rec.steps;
+    let result = RunResult::of_steps(&steps);
+    let lean_githash = exports_githash(w);
+    let attestation = Attestation {
+        schema: SCHEMA.into(),
+        subject: Subject::Pair(PairSubject {
+            source: spec.source.clone(),
+            external_id: spec.external_id.clone(),
+            origin: spec.origin.clone(),
+            inputs,
+            target: spec.target.clone(),
+            target_module: spec.target_module.clone(),
+            candidates: spec.candidates.clone(),
+        }),
+        environment: ctx.environment_record(&lean_githash),
+        evidence: Evidence {
+            exports,
+            declarations: DeclarationsDigest {
+                count: dcount,
+                sha256: declarations_sha256(&hashes)?,
+            },
+            reference_constants,
+            reference_sha256: ctx.reference_sha256.clone(),
+        },
+        claim: Claim {
+            result,
+            reason: reason_of(&steps),
+            polarity: pair.as_ref().map(|p| p.polarity.clone()),
+            theorem: pair.as_ref().map(|p| p.theorem.clone()),
+            target: Some(spec.target.clone()),
+            axioms: pair.as_ref().map(|p| p.axioms.clone()).unwrap_or_default(),
+            conditional: false,
+            kernels: kernel_verdicts(&steps),
+        },
+        steps,
+        run: ctx.run_info(&started),
+        attestation_sha256: String::new(),
+    }
+    .seal()?;
+    Ok(RunOutput {
+        attestation,
+        declarations,
+        pair,
+    })
+}
+
+fn exports_githash(w: &Path) -> String {
+    for f in [
+        "exports/solution.ndjson",
+        "exports/project.ndjson",
+        "exports/challenge.ndjson",
+    ] {
+        if let Ok(fh) = std::fs::File::open(w.join(f)) {
+            let mut line = String::new();
+            let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(fh), &mut line);
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                return v["meta"]["lean"]["githash"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// The constants `lake comparator` exports and compares besides the theorems: the permitted axioms,
+/// the quotient package and the kernel's built-in constants (`Lake/CLI/Check.lean`).
+pub const COMPARATOR_PRIMITIVES: [&str; 32] = [
+    "propext",
+    "Classical.choice",
+    "Quot.sound",
+    "Quot",
+    "Quot.mk",
+    "Quot.lift",
+    "Quot.ind",
+    "Nat.add",
+    "Nat.sub",
+    "Nat.mul",
+    "Nat.pow",
+    "Nat.gcd",
+    "Nat.div",
+    "Nat.mod",
+    "Nat.beq",
+    "Nat.ble",
+    "Nat.land",
+    "Nat.lor",
+    "Nat.xor",
+    "Nat.shiftLeft",
+    "Nat.shiftRight",
+    "String.ofList",
+    "Char.ofNat",
+    "List",
+    "eagerReduce",
+    "Nat",
+    "String",
+    "String.mk",
+    "Char",
+    "optParam",
+    "autoParam",
+    "outParam",
+];
+
+/// Verify a project at a commit.
+pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Result<RunOutput> {
+    let started = now();
+    let mut rec = Recorder::new(ctx);
+    let w = &ctx.work;
+    for d in ["exports", "scratch"] {
+        mkdir(&w.join(d))?;
+    }
+    // 1. Fetch the source at its commit. A remote repository is the only step with a network.
+    let remote = spec.repo.starts_with("https://");
+    let mut c = ctx.base_cmd(
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "set -e; git -c core.hooksPath=/dev/null -c protocol.file.allow=always clone --no-checkout --quiet \"$1\" src; \
+             cd src; git -c core.hooksPath=/dev/null checkout --quiet --detach \"$2\"; git rev-parse HEAD"
+                .into(),
+            "fetch".into(),
+            spec.repo.clone(),
+            spec.commit.clone(),
+        ],
+        w,
+    );
+    c.env = vec![
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+    ];
+    c.network = remote;
+    if !remote {
+        c.ro.push(PathBuf::from(&spec.repo));
+    }
+    let wtmp = w.join("fetch-tmp");
+    mkdir(&wtmp)?;
+    c.cwd = wtmp.clone();
+    c.rw.push(wtmp.clone());
+    let (o, idx) = rec
+        .exec(
+            "fetch:source",
+            StepKind::Fetch,
+            c,
+            true,
+            |o, head, work| match o.exit_code {
+                Some(0) => (StepVerdict::Ok, String::new()),
+                _ => (
+                    StepVerdict::Fault,
+                    format!(
+                        "the repository could not be fetched at that commit: {}",
+                        first_error(head, work)
+                    ),
+                ),
+            },
+            BTreeMap::new(),
+        )
+        .await;
+    let fetched = wtmp.join("src");
+    let mut toolchain_file = String::new();
+    let mut manifest_sha256 = String::new();
+    if o.ok() {
+        let head = String::from_utf8_lossy(&rec.last_head)
+            .lines()
+            .rev()
+            .find(|l| l.len() == 40)
+            .unwrap_or_default()
+            .to_string();
+        toolchain_file = std::fs::read_to_string(fetched.join("lean-toolchain"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        manifest_sha256 = std::fs::read(fetched.join("lake-manifest.json"))
+            .map(|b| qed_core::sha256_hex(&b))
+            .unwrap_or_default();
+        let s = &mut rec.steps[idx as usize];
+        s.outputs.insert("commit".into(), json!(head));
+        s.outputs
+            .insert("lean_toolchain".into(), json!(toolchain_file));
+        s.outputs
+            .insert("manifest_sha256".into(), json!(manifest_sha256));
+        if head != spec.commit && !spec.commit.is_empty() && !head.starts_with(&spec.commit) {
+            s.verdict = StepVerdict::Fault;
+            s.reason = format!("checked out {head}, not {}", spec.commit);
+        } else if toolchain_file.trim() != ctx.env.toolchain {
+            s.verdict = StepVerdict::Fault;
+            s.reason = format!(
+                "the project asks for {toolchain_file}; this environment is {}",
+                ctx.env.toolchain
+            );
+        } else if has_dependencies(&fetched) {
+            s.verdict = StepVerdict::Fault;
+            s.reason = "the project requires packages; dependency fetch runs in the fetch pod in production (docs/verification.md) and is not wired into local runs".into();
+        }
+    }
+    // 2. Build with Lake, without a network.
+    if rec.decided() {
+        rec.skip(
+            "build:project",
+            StepKind::Build,
+            true,
+            "an earlier step decided the run",
+        )
+        .await;
+    } else {
+        let mut c = ctx.base_cmd(
+            vec![
+                ctx.env.toolchain_dir.join("bin/lake").display().to_string(),
+                "build".into(),
+            ],
+            &fetched,
+        );
+        c.env = ctx.lean_env(&ctx.env.lean_path_with(&[]));
+        c.rw.push(fetched.clone());
+        rec.exec(
+            "build:project",
+            StepKind::Build,
+            c,
+            true,
+            |o, head, work| match (o.exit_code, o.signal) {
+                (Some(0), _) => (StepVerdict::Ok, String::new()),
+                (Some(_), None) => (
+                    StepVerdict::Rejected,
+                    format!("the project does not build: {}", first_error(head, work)),
+                ),
+                _ => (
+                    StepVerdict::Fault,
+                    "the build was killed (signal or memory limit) before it finished".into(),
+                ),
+            },
+            BTreeMap::new(),
+        )
+        .await;
+    }
+    // 3. Export every module the build produced, and describe them for display.
+    let build_lib = fetched.join(".lake/build/lib/lean");
+    let modules = if rec.decided() {
+        vec![]
+    } else {
+        built_modules(&build_lib).unwrap_or_default()
+    };
+    let export = w.join("exports/project.ndjson");
+    let describe = w.join("exports/describe.jsonl");
+    let lp = ctx.env.lean_path_with(std::slice::from_ref(&build_lib));
+    for (name, out, extra) in [
+        ("export:project", &export, vec![]),
+        (
+            "describe:project",
+            &describe,
+            vec!["--describe".to_string()],
+        ),
+    ] {
+        if rec.decided() || modules.is_empty() {
+            let why = if modules.is_empty() && !rec.decided() {
+                "the build produced no module"
+            } else {
+                "an earlier step decided the run"
+            };
+            if modules.is_empty() && !rec.decided() {
+                rec.trusted(name, StepKind::Export, vec![], |_| {
+                    (StepVerdict::Fault, why.into(), BTreeMap::new())
+                })
+                .await;
+            } else {
+                rec.skip(name, StepKind::Export, true, why).await;
+            }
+            continue;
+        }
+        let mut argv = vec![ctx.env.exporter.display().to_string()];
+        argv.extend(extra);
+        argv.extend(modules.iter().cloned());
+        let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
+        c.env = ctx.lean_env(&lp);
+        c.ro.push(fetched.clone());
+        c.stdout_to = Some(out.clone());
+        rec.exec(
+            name,
+            StepKind::Export,
+            c,
+            true,
+            classify_export,
+            BTreeMap::new(),
+        )
+        .await;
+    }
+    // 4. Analysis.
+    let mut listed: Vec<Listed> = Vec::new();
+    let mut exports = Vec::new();
+    let mut reference_constants = 0;
+    if rec.decided() {
+        rec.skip(
+            "analyze",
+            StepKind::Analyze,
+            true,
+            "an earlier step decided the run",
+        )
+        .await;
+    } else {
+        let pe = read_export(&export, ctx.limits);
+        let keep = match &pe {
+            Ok(e) => keep_export(ctx, &export, e.bytes).await,
+            Err(_) => false,
+        };
+        let described: Vec<Described> = std::fs::read_to_string(&describe)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        let reference = ctx.reference;
+        let mut l2 = Vec::new();
+        let mut ex = Vec::new();
+        let mut rc = 0;
+        rec.trusted("analyze", StepKind::Analyze, vec!["qed-verify".into(), "analyze".into(), "project.ndjson".into()], |log| {
+            let mut out = BTreeMap::new();
+            let pe = match pe {
+                Ok(e) => e,
+                Err(e) => return (StepVerdict::Fault, e, out),
+            };
+            ex.push(export_ref("project", &pe, keep));
+            out.insert("project_export_sha256".into(), json!(pe.sha256));
+            match analysis::check_core(&pe, reference) {
+                Ok(n) => rc = n,
+                Err(Finding::Rejected(m)) | Err(Finding::Fault(m)) => return (StepVerdict::Rejected, m, out),
+            }
+            l2 = analysis::list(&pe, &described);
+            let summary = analysis::summary(&l2);
+            log.extend_from_slice(
+                format!("project export {} ({} bytes, {} declarations)\n{rc} constants identical to the toolchain's own\nlisted {}: {:?}\n", pe.sha256, pe.bytes, pe.consts.len(), l2.len(), summary).as_bytes(),
+            );
+            for (k, v) in summary {
+                out.insert(format!("count:{k}"), json!(v));
+            }
+            (StepVerdict::Ok, String::new(), out)
+        })
+        .await;
+        listed = l2;
+        exports = ex;
+        reference_constants = rc;
+    }
+    // 5. Kernels.
+    kernels(
+        &mut rec,
+        ctx,
+        Some(&export),
+        &modules,
+        &lp,
+        &w.join("scratch"),
+    )
+    .await;
+    // 6. Seal.
+    let hashes: Vec<DeclarationHashes> = listed.iter().map(|d| d.hashes.clone()).collect();
+    let dsha = declarations_sha256(&hashes)?;
+    let dcount = hashes.len() as u64;
+    rec.trusted(
+        "seal",
+        StepKind::Seal,
+        vec!["qed-verify".into(), "seal".into()],
+        |log| {
+            log.extend_from_slice(
+                format!("declarations_sha256 {dsha} ({dcount} listed)\n").as_bytes(),
+            );
+            (
+                StepVerdict::Ok,
+                String::new(),
+                BTreeMap::from([("declarations_sha256".to_string(), json!(dsha))]),
+            )
+        },
+    )
+    .await;
+    let steps = rec.steps;
+    let result = RunResult::of_steps(&steps);
+    let mut axioms: Vec<String> = hashes
+        .iter()
+        .flat_map(|d| d.axioms.iter().cloned())
+        .collect();
+    axioms.sort();
+    axioms.dedup();
+    let conditional = axioms
+        .iter()
+        .any(|a| !crate::export::STANDARD_AXIOMS.contains(&a.as_str()));
+    let lean_githash = exports_githash(w);
+    let attestation = Attestation {
+        schema: SCHEMA.into(),
+        subject: Subject::Project(ProjectSubject {
+            source: spec.source.clone(),
+            external_id: spec.external_id.clone(),
+            repo: spec.repo.clone(),
+            commit: spec.commit.clone(),
+            toolchain_file,
+            manifest_sha256,
+        }),
+        environment: ctx.environment_record(&lean_githash),
+        evidence: Evidence {
+            exports,
+            declarations: DeclarationsDigest {
+                count: dcount,
+                sha256: dsha,
+            },
+            reference_constants,
+            reference_sha256: ctx.reference_sha256.clone(),
+        },
+        claim: Claim {
+            result,
+            reason: reason_of(&steps),
+            polarity: None,
+            theorem: None,
+            target: None,
+            axioms,
+            conditional,
+            kernels: kernel_verdicts(&steps),
+        },
+        steps,
+        run: ctx.run_info(&started),
+        attestation_sha256: String::new(),
+    }
+    .seal()?;
+    Ok(RunOutput {
+        attestation,
+        declarations: listed,
+        pair: None,
+    })
+}
+
+fn has_dependencies(project: &Path) -> bool {
+    std::fs::read_to_string(project.join("lake-manifest.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v["packages"].as_array().map(|a| !a.is_empty()))
+        .unwrap_or(false)
+}
+
+/// Module names of the `.olean` files a build wrote, read from the directory listing alone.
+fn built_modules(lib: &Path) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut stack = vec![lib.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d)? {
+            let e = e?;
+            let ft = e.file_type()?;
+            let p = e.path();
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() && p.extension().is_some_and(|x| x == "olean") {
+                let rel = p.strip_prefix(lib)?.with_extension("");
+                let m = rel.to_string_lossy().replace('/', ".");
+                if module_path(&m).is_ok() {
+                    out.push(m);
+                }
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_error_takes_only_compiler_shaped_lines() {
+        let w = Path::new("/w/run");
+        let out = b"$ lean x\nthis proof is fine, error free\n/w/run/in/solution/QedSubmission.lean:3:0: error: unknown identifier 'foo'\nmore\n";
+        assert_eq!(
+            first_error(out, w),
+            "in/solution/QedSubmission.lean:3:0: error: unknown identifier 'foo'"
+        );
+        assert_eq!(first_error(b"nothing\nlast line\n", w), "last line");
+        assert_eq!(first_error(b"", w), "no output");
+    }
+
+    #[test]
+    fn kernel_exit_codes() {
+        let o = |c: Option<i32>, s: Option<i32>| Outcome {
+            exit_code: c,
+            signal: s,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_kernel(&o(Some(0), None), b"", Path::new("/")).0,
+            StepVerdict::Ok
+        );
+        assert_eq!(
+            classify_kernel(&o(Some(1), None), b"", Path::new("/")).0,
+            StepVerdict::Rejected
+        );
+        assert_eq!(
+            classify_kernel(&o(Some(101), None), b"", Path::new("/")).0,
+            StepVerdict::Fault
+        );
+        assert_eq!(
+            classify_kernel(&o(Some(134), None), b"", Path::new("/")).0,
+            StepVerdict::Fault
+        );
+        assert_eq!(
+            classify_kernel(&o(None, Some(9)), b"", Path::new("/")).0,
+            StepVerdict::Fault
+        );
+    }
+}

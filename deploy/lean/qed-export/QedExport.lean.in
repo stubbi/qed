@@ -1,0 +1,103 @@
+/-
+qed-export: write the declarations of some modules, and everything they depend on, in the
+Lean 4 NDJSON export format (version 3.1.0), using the exporter library of the same toolchain.
+
+  qed-export [--also NAME]... MODULE...           the export, on standard output
+  qed-export --describe [--also NAME]... MODULE... one JSON line per own declaration, for display
+  qed-export --all MODULE...                       every declaration of the environment (a reference)
+
+A module's own declarations are those the module itself adds to the environment (all of them,
+private and auxiliary ones included), in the order of their names, so that two runs on the same
+compiled modules write the same bytes. `--also` adds a declaration of another module (a challenge's
+target, for one).
+
+This program loads compiled modules, which are untrusted. It runs in the sandbox of the export step,
+never in a process that decides anything: QED reads only the export it writes, and checks that with
+its own code and with the kernels. `--describe` runs Lean's pretty printer, which can run code the
+modules registered, so it is a separate invocation whose output is display text only.
+
+This file is a template: `@IMPORTS@` and `@OPEN@` are filled in per toolchain by deploy/lean/build.sh.
+-/
+@IMPORTS@
+import Lean.DocString
+import Lean.PrettyPrinter
+open Lean @OPEN@
+
+def kindOf : ConstantInfo → String
+  | .thmInfo _ => "theorem" | .defnInfo _ => "def" | .axiomInfo _ => "axiom" | .opaqueInfo _ => "opaque"
+  | .inductInfo _ => "inductive" | .ctorInfo _ => "constructor" | .recInfo _ => "recursor" | .quotInfo _ => "quot"
+
+def ownConstants (env : Environment) (mods : Array Name) : Array Name := Id.run do
+  let idxs := mods.filterMap fun m => (env.header.moduleNames.toList.idxOf? m)
+  let mut out := #[]
+  for (n, _) in env.constants.toList do
+    if let some i := env.getModuleIdxFor? n then
+      if idxs.contains i.toNat then
+        out := out.push n
+  return out.qsort (fun a b => a.toString < b.toString)
+
+def describe (env : Environment) (names : Array Name) : IO Unit := do
+  let opts : Options := ({} : Options).setBool `pp.fullNames true
+  let ctx : Core.Context := { fileName := "<qed-export>", fileMap := default, maxHeartbeats := 0, options := opts }
+  for n in names do
+    let some ci := env.find? n | continue
+    let modIdx := env.getModuleIdxFor? n
+    let modName := match modIdx with
+      | some i => env.header.moduleNames[i.toNat]!.toString
+      | none => ""
+    let doc ← (findDocString? env n : IO (Option String))
+    let act : CoreM (Option DeclarationRanges × String × Bool) := do
+      let r ← findDeclarationRanges? n
+      let pp ← try
+          let f ← (Meta.ppExpr ci.type).run'
+          pure (toString f)
+        catch _ => pure ""
+      let inst ← try (Meta.isInstance n) catch _ => pure false
+      pure (r, pp, inst)
+    let (r, pp, inst) ← (do
+        let (x, _) ← act.toIO ctx { env := env }
+        pure x) <|> pure (none, "", false)
+    let (line, col, endLine) := match r with
+      | some rs => (rs.range.pos.line, rs.range.pos.column, rs.range.endPos.line)
+      | none => (0, 0, 0)
+    IO.println <| Json.compress <| Json.mkObj [
+      ("name", toString n), ("module", modName), ("kind", kindOf ci), ("instance", inst),
+      ("line", line), ("column", col), ("end_line", endLine),
+      ("doc", match doc with | some d => Json.str d | none => Json.null),
+      ("type", pp)]
+
+def main (args : List String) : IO UInt32 := do
+  initSearchPath (← findSysroot)
+  let rec parse (args : List String) (describeOnly all : Bool) (also mods : Array Name) :
+      Except String (Bool × Bool × Array Name × Array Name) :=
+    match args with
+    | [] => .ok (describeOnly, all, also, mods)
+    | "--describe" :: rest => parse rest true all also mods
+    | "--all" :: rest => parse rest describeOnly true also mods
+    | "--also" :: n :: rest => parse rest describeOnly all (also.push n.toName) mods
+    | a :: rest =>
+      if a.startsWith "--" then .error s!"unknown option {a}" else parse rest describeOnly all also (mods.push a.toName)
+  let (describeOnly, all, also, mods) ← match parse args false false #[] #[] with
+    | .ok r => pure r
+    | .error e => do IO.eprintln e; return 2
+  if mods.isEmpty then
+    IO.eprintln "usage: qed-export [--describe] [--also NAME]... MODULE..."
+    return 2
+  let env ← importModules (mods.map fun m => { module := m }) {}
+  let own := if all then
+      (env.constants.toList.map (·.1) |>.toArray).qsort (fun a b => a.toString < b.toString)
+    else ownConstants env mods
+  for n in also do
+    unless env.contains n do
+      IO.eprintln s!"--also {n}: no such declaration"
+      return 1
+  if describeOnly then
+    describe env own
+    return 0
+  M.run env do
+    initState env []
+    dumpMetadata
+    for c in own ++ also do
+      modify (fun st => { st with noMDataExprs := {} })
+      dumpConstant c
+  return 0
