@@ -11,7 +11,7 @@ A bad change is undone by a revert. Nobody builds, pushes or deploys by hand.
 | 1 | stubbi/qed | A pull request into `main`. | |
 | 2 | `ci.yaml` | Jobs `rust`, `pipeline`, `image (web)` and `image (worker)` run on the pull request. | about 1 min |
 | 3 | pull request | Mark it ready and label it `ship`, or run `scripts/ship.sh <branch>`. | |
-| 4 | `merge-train.yaml` | The merge train squashes it into `main` once every check on its head passed and every CI job succeeded. The label `merge-commit` keeps the commits. | up to 10 min |
+| 4 | `merge-train.yaml` | The merge train squashes it into `main` once every check on its head passed and every CI job succeeded. The label `merge-commit` keeps the commits. It starts when the pull request is labelled, marked ready or gets a new head, when CI finishes and when `main` moves; a run every six hours catches up after a missed event. | under 1 min after CI |
 | 5 | `ci.yaml` | CI runs again on the merge commit. | about 1 min |
 | 6 | `images.yaml`, job `gate` | `scripts/check-merged-pr.sh` lets the commit through only if it is the tip of `main`, came from a pull request whose checks all passed, and CI tested its own tree. | under 1 min |
 | 7 | `images.yaml`, job `publish` | The gate runs again inside a concurrency group that is never cancelled. For each image, `scripts/build-image.sh` builds and pushes `ghcr.io/stubbi/qed-<name>:main-<UTC yyyymmddhhmmss>-<7-char commit>`, `scripts/smoke-image.sh` checks the pushed digest, and `scripts/sign-image.sh` signs it, attests its SPDX SBOM, and verifies that the certificate names `images.yaml` on `refs/heads/main` and the image's commit. | about 10 min |
@@ -20,7 +20,7 @@ A bad change is undone by a revert. Nobody builds, pushes or deploys by hand.
 | 10 | stubbi/cloud, Image hand-off | `cosign verify` against the identity in `scripts/image-handoff.json`, a check that the tag names the digest and is newer than the pinned one, then a pull request that pins `name:tag@digest`, labelled `ship`. | 1 to 2 min |
 | 11 | stubbi/cloud, CI and merge train | CI verifies every pin's signature again; the train merges the pin. | 10 to 20 min |
 | 12 | stubbi/cloud, Deploy and Flux | Deploy publishes and signs the `deploy/` artifact; Flux verifies it and applies it; the pods roll. | 3 to 5 min |
-| 13 | `production-check.yaml` | Every 30 minutes the check compares the commit `https://qed.so/api/v1/version` reports with the newest record of step 9. It fails once production lags 60 minutes behind a hand-off. | |
+| 13 | `production-check.yaml` | Every two hours the check compares the commit `https://qed.so/api/v1/version` reports with the newest record of step 9. It fails once production lags 60 minutes behind a hand-off. | |
 
 The times are estimates. Step 2 was measured on this repository's first pull request, and step 5
 runs the same jobs; the others have not run end to end yet. From merge to production should take
@@ -67,7 +67,8 @@ no longer the tip fails on purpose.
 | signed by this workflow on `main`; tag names the digest; newer than the pinned tag | stubbi/cloud | Image hand-off workflow |
 | every pinned digest is signed | stubbi/cloud pull requests | stubbi/cloud CI, job `image pins` |
 | the `deploy/` artifact was signed by stubbi/cloud's Deploy on `main` | the cluster | Flux `OCIRepository` verification |
-| production runs the latest release within 60 minutes | every 30 minutes | `production-check.yaml` |
+| production runs the latest release within 60 minutes | every two hours | `production-check.yaml` |
+| scheduled jobs cost at most 500 Actions minutes in 30 days | every pull request and push to `main` | `scripts/tests/test_actions_budget.py` |
 | each protection above has a test that fails when it is removed | every pull request | `scripts/tests/test_pipeline.py`, `scripts/tests/mutate.py` |
 
 The dispatch credential lives in environment `production`, which admits `main` only. The job that
@@ -120,24 +121,12 @@ The production check reads this route. Its body is `qed_core::build::BuildInfo::
 
 `commit` and `tag` come from the build; `built_at` comes from the tag. `images` comes from the
 deployment, because a binary cannot know the digest of the image it is in, and because the web and
-the worker may run different releases for a while. The route is not on `main` yet: `main` has no
-web server. The `web` branch adds it when it merges, in a few lines:
-
-```rust
-async fn version() -> Response {
-    let images = [("web", "QED_IMAGE_WEB"), ("worker", "QED_IMAGE_WORKER"), ("verify", "QED_IMAGE_VERIFY")]
-        .into_iter()
-        .filter_map(|(role, var)| std::env::var(var).ok().map(|image| (role.to_string(), image)))
-        .collect();
-    let mut r = Json(qed_core::build::BuildInfo::current().document(&images)).into_response();
-    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    r
-}
-```
-
-stubbi/cloud sets `QED_IMAGE_WEB`, `QED_IMAGE_WORKER` and `QED_IMAGE_VERIFY` on qed-web from a
-ConfigMap that kustomize's image transformer rewrites, the way it already fills `QED_VERIFY_IMAGE`
-on the worker (`deploy/apps/qed/verify.yaml`). That is a change in stubbi/cloud.
+the worker may run different releases for a while. `qed-web` serves the route (`version` in
+`crates/qed-web/src/lib.rs`) with `Cache-Control: no-store`, reading the references from
+`QED_IMAGE_WEB`, `QED_IMAGE_WORKER` and `QED_IMAGE_VERIFY`. stubbi/cloud does not set them yet;
+it can fill them from a ConfigMap that kustomize's image transformer rewrites, the way it fills
+`QED_VERIFY_IMAGE` on the worker (`deploy/apps/qed/verify.yaml`). Until then `images` is empty and
+the production check reads `commit`, which is all it needs.
 
 ## qed-verify, the second step
 
@@ -168,6 +157,28 @@ Open before it can ship:
   (stubbi/cloud `deploy/apps/qed/README.md`, "PISA under gVisor").
 - **Package visibility.** The engine wants `ghcr.io/stubbi/qed-verify` public so step pods pull it
   without a secret. That is an owner setting and a decision.
+
+## Actions minutes
+
+stubbi/qed, stubbi/cloud and the rest of the account share one pool of included Actions minutes on
+GitHub-hosted runners. stubbi/sciencehub ran out on 4 Oct 2026 and stopped deploying. GitHub
+bills every job at least one minute, so a schedule costs at least one minute per job per run.
+`scripts/tests/test_actions_budget.py` counts the scheduled job runs of every workflow in 30 days
+and fails above 500 minutes; a slow scheduled job is counted at its timeout.
+
+| Workflow | Schedule | Runs in 30 days | Minutes in 30 days |
+| --- | --- | --- | --- |
+| `merge-train.yaml`, before | every 10 minutes | 4,320 | 4,320 |
+| `production-check.yaml`, before | twice an hour | 1,440 | 1,440 |
+| `merge-train.yaml` | every six hours, as a fallback | 120 | 120 |
+| `production-check.yaml` | every two hours | 360 | 360 |
+| **Total** | | 480 | **480**, from 5,760 |
+
+An hourly schedule is 720 runs in 30 days, more than the budget on its own, so the merge train
+waits for events and the production check runs every two hours. Event-driven runs (CI on a pull
+request, the train after CI, the Images workflow on `main`) follow the work and are not in this
+budget. CI's `rust` job restores the cargo cache keyed by `Cargo.lock`; a pull request only reads
+it, and a push to `main` with a new `Cargo.lock` writes it.
 
 ## Owner steps
 
@@ -239,7 +250,7 @@ nothing else (step 3). The rest, in this order:
    live` in `production-check.yaml`.
 
 Until steps 1 to 3 are done, the Images workflow builds, signs and records each release and its
-hand-off job fails, and the merge train fails to mint its token every ten minutes. Neither
+hand-off job fails, and the merge train fails to mint its token each time it runs. Neither
 changes production. GitHub creates an environment the first time a job names it, with no branch
 rule. The train names `merge-train` as soon as this merges, so check the rule in step 3 even if
 the environment exists already; the `gh api -X PUT` of step 1 sets it either way.

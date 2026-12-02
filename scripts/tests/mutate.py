@@ -25,6 +25,16 @@ FEWER = '\'["rust", "pipeline", "image (web)"]\''
 
 # (what it weakens, file, text, replacement, test module that must fail)
 MUTATIONS = [
+    # Actions minutes
+    ("the merge train polls every ten minutes again", TRAIN,
+     "    - cron: '41 */6 * * *'\n", "    - cron: '*/10 * * * *'\n", "test_actions_budget"),
+    ("the production check runs twice an hour again", ".github/workflows/production-check.yaml",
+     "    - cron: '7 */2 * * *'\n", "    - cron: '7,37 * * * *'\n", "test_actions_budget"),
+    ("the train no longer starts when a draft is marked ready", TRAIN,
+     "types: [labeled, ready_for_review, synchronize]", "types: [labeled, synchronize]", "test_pipeline"),
+    ("the train skips a ship pull request that gets a new head", TRAIN,
+     " ||\n       (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'ship'))",
+     "", "test_pipeline"),
     # Images
     ("the verifier image is published before it passes the image checks", IMAGES,
      "  IMAGES: web worker\n", "  IMAGES: web worker verify\n", "test_pipeline"),

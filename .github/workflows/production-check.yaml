@@ -1,13 +1,14 @@
-# Checks every 30 minutes that https://qed.so runs main's latest release
+# Checks every two hours that https://qed.so runs main's latest release
 # (scripts/check-production.sh). A failed run is the alert: GitHub notifies the repository's
-# watchers. It fails once production
-# has lagged LAG_MINUTES behind a hand-off, so a release stuck anywhere between the hand-off and
-# the cluster shows within LAG_MINUTES plus 30 minutes.
+# watchers. It fails once production has lagged LAG_MINUTES behind a hand-off, so a release stuck
+# anywhere between the hand-off and the cluster shows within LAG_MINUTES plus two hours. Every
+# scheduled job costs Actions minutes of the shared account (docs/deployment.md, "Actions
+# minutes").
 name: Production check
 
 on:
   schedule:
-    - cron: '7,37 * * * *'
+    - cron: '7 */2 * * *'
   workflow_dispatch:
 
 permissions: {}

@@ -369,6 +369,45 @@ class MergeTrain(unittest.TestCase):
             if "pull_request_target" in on(workflow):
                 self.assertNotIn("github.event.pull_request.head", (WORKFLOW_DIR / file).read_text(), file)
 
+    # Every change that can let the train merge a pull request, take one off, or show a conflict,
+    # and the event that starts the train for it. The schedule used to find these every ten
+    # minutes; now it only catches up after an event GitHub dropped.
+    STARTS = {
+        "a pull request is labelled ship": ("pull_request_target", "labeled"),
+        "a ship pull request is marked ready (the train skips drafts)": ("pull_request_target", "ready_for_review"),
+        "a ship pull request gets a new head": ("pull_request_target", "synchronize"),
+        "CI finishes on a head, green or not": ("workflow_run", "completed"),
+        "main moves: a merge, or a conflict appears or goes": ("push", "main"),
+    }
+
+    def test_every_change_of_state_starts_the_train(self):
+        triggers = on(self.workflow)
+        for change, (event, kind) in self.STARTS.items():
+            self.assertIn(event, triggers, change)
+            spec = triggers[event] or {}
+            if event == "push":
+                self.assertIn(kind, spec["branches"], change)
+            else:
+                self.assertIn(kind, spec["types"], change)
+        self.assertEqual(triggers["workflow_run"]["workflows"], ["CI"])
+        condition = self.workflow["jobs"]["train"]["if"]
+        self.assertIn("github.event.label.name == 'ship'", condition)
+        self.assertIn("contains(github.event.pull_request.labels.*.name, 'ship')", condition)
+
+    def test_ci_is_the_only_check_on_a_pull_requests_head(self):
+        # The train waits for every workflow run on the head; CI finishing is the event for all of
+        # them only while CI is the one workflow that pull requests start.
+        on_pull_requests = {
+            workflow["name"] for workflow in WORKFLOWS.values() if "pull_request" in on(workflow)
+        }
+        self.assertEqual(on_pull_requests, {"CI"})
+
+    def test_the_schedule_only_catches_up(self):
+        crons = [entry["cron"] for entry in on(self.workflow)["schedule"]]
+        self.assertEqual(len(crons), 1)
+        minute, hour = crons[0].split()[:2]
+        self.assertRegex(minute, r"^[0-9]+$", "at most once an hour")
+
     def test_token_is_scoped_to_this_repository(self):
         token = steps(self.workflow["jobs"]["train"])[1]["with"]
         self.assertNotIn("owner", token)
