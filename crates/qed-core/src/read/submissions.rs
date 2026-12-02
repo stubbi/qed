@@ -29,8 +29,8 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<Submission>, sqlx::Er
                 c.source_id, c.external_id, p.slug as project_slug
          from submissions s
          left join candidates c on c.id = s.candidate_id
-         left join projects p on p.id = c.project_id
-         where s.id = $1",
+         left join projects p on p.id = c.project_id and p.visibility = 'public'
+         where s.id = $1 and (c.id is null or c.visibility = 'public')",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -51,7 +51,7 @@ pub struct CandidateRun {
 pub async fn runs(pool: &PgPool, candidate_id: Uuid) -> Result<Vec<CandidateRun>, sqlx::Error> {
     sqlx::query_as(
         "select id, result, reason, finished_at, kernels from verifications
-         where candidate_id = $1 order by finished_at desc limit 20",
+         where candidate_id = $1 and visibility = 'public' order by finished_at desc limit 20",
     )
     .bind(candidate_id)
     .fetch_all(pool)
@@ -66,7 +66,7 @@ pub async fn listed_theorems(
     sqlx::query_as(
         "select t.slug, t.name, t.status from theorems t
          join verifications v on v.id = t.latest_verification_id
-         where v.candidate_id = $1 order by t.name limit 100",
+         where v.candidate_id = $1 and t.visibility = 'public' order by t.name limit 100",
     )
     .bind(candidate_id)
     .fetch_all(pool)

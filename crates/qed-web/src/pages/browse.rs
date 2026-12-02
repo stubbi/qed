@@ -527,6 +527,7 @@ pub fn result_word(r: &str) -> (&'static str, &'static str) {
         "fail" => ("Failed", "fail"),
         "running" => ("Running", "run"),
         "queued" => ("Queued", "run"),
+        "private" => ("Private run", ""),
         _ => ("No verdict", "fault"),
     }
 }

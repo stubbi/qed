@@ -8,12 +8,13 @@ use serde::Serialize;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-/// One log entry with a short description of its verification.
+/// One log entry with a short description of its verification. A private run is in the log by
+/// its hashes only: its verification, result and subject read as `None` and `private`.
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct Entry {
     pub seq: i64,
     pub prev: String,
-    pub verification_id: Uuid,
+    pub verification_id: Option<Uuid>,
     pub attestation_sha256: String,
     pub entry_sha256: String,
     pub created_at: DateTime<Utc>,
@@ -24,9 +25,12 @@ pub struct Entry {
 }
 
 const ENTRY_SELECT: &str = "
-    select le.seq, le.prev, le.verification_id, le.attestation_sha256, le.entry_sha256, le.created_at,
-           v.result, p.slug as project_slug, coalesce(b.commit, c.external_id) as label,
-           (coalesce(v.attestation->>'fixture', 'false') = 'true') as fixture
+    select le.seq, le.prev, case when v.visibility = 'public' then le.verification_id end as verification_id,
+           le.attestation_sha256, le.entry_sha256, le.created_at,
+           case when v.visibility = 'public' then v.result else 'private' end as result,
+           case when v.visibility = 'public' then p.slug end as project_slug,
+           case when v.visibility = 'public' then coalesce(b.commit, c.external_id) end as label,
+           (v.visibility = 'public' and coalesce(v.attestation->>'fixture', 'false') = 'true') as fixture
     from log_entries le
     join verifications v on v.id = le.verification_id
     left join builds b on b.id = v.build_id

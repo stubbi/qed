@@ -478,7 +478,7 @@ fn async_stream(
         let rows: Result<Vec<ExportRow>, _> = sqlx::query_as(
             "select t.id, t.slug, t.name, t.status, d.type_text, d.module, d.axioms, t.last_verified_at, t.latest_verification_id, v.attestation_sha256
              from theorems t left join declarations d on d.id = t.latest_declaration_id left join verifications v on v.id = t.latest_verification_id
-             where t.status = any($1) and ($2::uuid is null or t.id > $2) order by t.id limit 2000",
+             where t.status = any($1) and t.visibility = 'public' and ($2::uuid is null or t.id > $2) order by t.id limit 2000",
         )
         .bind(&listed)
         .bind(after)

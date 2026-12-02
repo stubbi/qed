@@ -17,7 +17,8 @@ use crate::util;
 pub struct EntryRow {
     pub seq: i64,
     pub href: String,
-    pub run_href: String,
+    /// `None` for a private run, which the log holds by its hashes only.
+    pub run_href: Option<String>,
     pub result: &'static str,
     pub result_class: &'static str,
     pub subject: String,
@@ -31,7 +32,7 @@ fn row(e: &qlog::Entry) -> EntryRow {
     EntryRow {
         seq: e.seq,
         href: format!("/log/{}", e.seq),
-        run_href: format!("/v/{}", e.verification_id),
+        run_href: e.verification_id.map(|v| format!("/v/{v}")),
         result,
         result_class: class,
         subject: match (&e.project_slug, &e.label) {
@@ -167,10 +168,10 @@ pub async fn entry(State(st): State<Shared>, Path(seq): Path<String>) -> Respons
             &st,
             &path,
             &format!("Log entry {n}"),
-            &format!(
-                "Entry {n} of the QED log: verification {}, {}.",
-                e.verification_id, e.result
-            ),
+            &match e.verification_id {
+                Some(v) => format!("Entry {n} of the QED log: verification {v}, {}.", e.result),
+                None => format!("Entry {n} of the QED log: a private run, held by its hashes."),
+            },
         )
         .noindex();
         let crumbs = vec![

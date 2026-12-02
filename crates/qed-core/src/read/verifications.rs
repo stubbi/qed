@@ -64,7 +64,7 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<Verification>, sqlx::
          left join sources s on s.id = coalesce(p.source_id, c.source_id)
          left join environments e on e.id = coalesce(v.environment_id, b.environment_id)
          left join log_entries le on le.verification_id = v.id
-         where v.id = $1",
+         where v.id = $1 and v.visibility = 'public'",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -97,7 +97,8 @@ pub async fn theorems(
          left join builds b on b.id = v.build_id
          left join candidates c on c.id = v.candidate_id
          left join theorems t on t.name = d.name and t.project_id = coalesce(b.project_id, c.project_id)
-         where d.verification_id = $1
+             and t.visibility = 'public'
+         where d.verification_id = $1 and v.visibility = 'public'
          order by d.name limit $2",
     )
     .bind(id)
@@ -133,6 +134,7 @@ pub async fn recent(pool: &PgPool, limit: i64) -> Result<Vec<RecentRun>, sqlx::E
          left join candidates c on c.id = v.candidate_id
          left join projects p on p.id = coalesce(b.project_id, c.project_id)
          left join log_entries le on le.verification_id = v.id
+         where v.visibility = 'public'
          order by v.finished_at desc limit $1",
     )
     .bind(limit)

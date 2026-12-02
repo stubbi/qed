@@ -63,7 +63,7 @@ const SOURCE_SELECT: &str = "
     select s.id, s.name, s.kind, s.url, s.licence, s.description,
       coalesce((select sum(ps.verified + ps.conditional) from web_project_stats ps
                 join projects p on p.id = ps.project_id where p.source_id = s.id), 0)::bigint as theorems,
-      (select count(*) from projects p where p.source_id = s.id) as projects,
+      (select count(*) from projects p where p.source_id = s.id and p.visibility = 'public') as projects,
       coalesce((select sum(c.candidates) from web_candidate_stats c where c.source_id = s.id), 0)::bigint as candidates,
       coalesce((select sum(c.candidates) from web_candidate_stats c
                 where c.source_id = s.id and c.state in ('new', 'queued', 'running')), 0)::bigint as candidates_pending,
@@ -114,9 +114,9 @@ const PROJECT_SELECT: &str = "
            coalesce(ps.verified + ps.conditional, 0)::bigint as theorems,
            coalesce(ps.conditional, 0)::bigint as conditional,
            ps.first_verified_at, ps.last_verified_at,
-           (select b.commit from builds b where b.project_id = p.id order by b.created_at desc limit 1) as latest_commit,
-           (select b.toolchain from builds b where b.project_id = p.id order by b.created_at desc limit 1) as latest_toolchain
-    from projects p join sources s on s.id = p.source_id
+           (select b.commit from builds b where b.project_id = p.id and b.visibility = 'public' order by b.created_at desc limit 1) as latest_commit,
+           (select b.toolchain from builds b where b.project_id = p.id and b.visibility = 'public' order by b.created_at desc limit 1) as latest_toolchain
+    from projects p join sources s on s.id = p.source_id and p.visibility = 'public'
     left join web_project_stats ps on ps.project_id = p.id";
 
 /// Projects with at least one listed theorem, largest first, optionally of one source.
@@ -139,11 +139,12 @@ pub async fn project_any_case(pool: &PgPool, slug: &str) -> Result<Option<Projec
     if let Some(p) = project(pool, slug).await? {
         return Ok(Some(p));
     }
-    let exact: Option<String> =
-        sqlx::query_scalar("select slug from projects where lower(slug) = lower($1) limit 1")
-            .bind(slug)
-            .fetch_optional(pool)
-            .await?;
+    let exact: Option<String> = sqlx::query_scalar(
+        "select slug from projects where lower(slug) = lower($1) and visibility = 'public' limit 1",
+    )
+    .bind(slug)
+    .fetch_optional(pool)
+    .await?;
     match exact {
         Some(s) => project(pool, &s).await,
         None => Ok(None),
@@ -158,7 +159,8 @@ pub async fn project_suggestions(
 ) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
         "select slug from projects
-         where similarity(slug, $1) > 0.2 or similarity(lower(name), lower($1)) > 0.2
+         where visibility = 'public'
+           and (similarity(slug, $1) > 0.2 or similarity(lower(name), lower($1)) > 0.2)
          order by greatest(similarity(slug, $1), similarity(lower(name), lower($1))) desc, slug
          limit $2",
     )
@@ -190,7 +192,7 @@ pub async fn builds(
     sqlx::query_as(
         "select b.id, b.commit, b.toolchain, b.environment_id, b.manifest_sha256, b.created_at, e.packages, e.image_digest
          from builds b left join environments e on e.id = b.environment_id
-         where b.project_id = $1 order by b.created_at desc limit $2",
+         where b.project_id = $1 and b.visibility = 'public' order by b.created_at desc limit $2",
     )
     .bind(project_id)
     .bind(limit)
@@ -207,7 +209,8 @@ pub async fn build(
     sqlx::query_as(
         "select b.id, b.commit, b.toolchain, b.environment_id, b.manifest_sha256, b.created_at, e.packages, e.image_digest
          from builds b left join environments e on e.id = b.environment_id
-         where b.project_id = $1 and (b.commit = $2 or (length($2) >= 7 and b.commit like $2 || '%'))
+         where b.project_id = $1 and b.visibility = 'public'
+           and (b.commit = $2 or (length($2) >= 7 and b.commit like $2 || '%'))
          order by b.created_at desc limit 1",
     )
     .bind(project_id)
@@ -236,7 +239,7 @@ pub async fn build_runs(pool: &PgPool, build_id: Uuid) -> Result<Vec<BuildRun>, 
                 (select count(*) from declarations d where d.verification_id = v.id) as declarations,
                 le.seq as log_seq
          from verifications v left join log_entries le on le.verification_id = v.id
-         where v.build_id = $1 order by v.finished_at desc",
+         where v.build_id = $1 and v.visibility = 'public' order by v.finished_at desc",
     )
     .bind(build_id)
     .fetch_all(pool)
@@ -285,15 +288,18 @@ pub async fn queue(pool: &PgPool) -> Result<QueueHealth, sqlx::Error> {
     .fetch_one(pool)
     .await?;
     let candidates: Vec<(String, i64)> =
-        sqlx::query_as("select state, count(*) from candidates group by state order by state")
+        sqlx::query_as(
+            "select state, count(*) from candidates where visibility = 'public' group by state order by state",
+        )
             .fetch_all(pool)
             .await?;
-    let last_verification: Option<DateTime<Utc>> =
-        sqlx::query_scalar("select max(finished_at) from verifications")
-            .fetch_one(pool)
-            .await?;
+    let last_verification: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "select max(finished_at) from verifications where visibility = 'public'",
+    )
+    .fetch_one(pool)
+    .await?;
     let verifications_last_day: i64 = sqlx::query_scalar(
-        "select count(*) from verifications where finished_at > now() - interval '1 day'",
+        "select count(*) from verifications where visibility = 'public' and finished_at > now() - interval '1 day'",
     )
     .fetch_one(pool)
     .await?;

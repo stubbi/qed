@@ -42,7 +42,7 @@
     <thead><tr><th class="r">Entry</th><th>Run</th><th>Subject</th><th>Entry hash</th><th>Logged</th></tr></thead>
     <tbody>
     {%- for e in rows %}
-      <tr><td class="r"><a href="{{ e.href }}">{{ e.seq }}</a></td><td data-l="Run"><a class="result {{ e.result_class }} small" href="{{ e.run_href }}">{{ e.result }}</a>{% if e.fixture %} <span class="tag fix">fixture</span>{% endif %}</td><td data-l="Subject">{{ e.subject }}</td><td data-l="Hash"><code>{{ e.entry }}</code></td><td data-l="Logged">{{ e.when }}</td></tr>
+      <tr><td class="r"><a href="{{ e.href }}">{{ e.seq }}</a></td><td data-l="Run">{% if let Some(r) = e.run_href %}<a class="result {{ e.result_class }} small" href="{{ r }}">{{ e.result }}</a>{% else %}<span class="result small">{{ e.result }}</span>{% endif %}{% if e.fixture %} <span class="tag fix">fixture</span>{% endif %}</td><td data-l="Subject">{{ e.subject }}</td><td data-l="Hash"><code>{{ e.entry }}</code></td><td data-l="Logged">{{ e.when }}</td></tr>
     {%- endfor %}
     </tbody>
   </table></div>
