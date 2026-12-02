@@ -330,6 +330,16 @@ PEM and base64 form, and signing gives the same bytes.
 | `cargo deny --locked check` (cargo-deny 0.22.2, advisory database of 2 Dec 2026), `deny.toml` unchanged | advisories, bans, licences, sources ok |
 | `cargo test -p <crate> --locked` for each crate, Postgres 16 | qed-core 60, qed-verify 69, qed-worker 20, qed-doi 45, qed-review 41, qed-web 26: 261 pass |
 
+### At `c4c9c96`
+
+| Check | Result |
+| --- | --- |
+| CI run 46961941109 | every job passes: rust (fmt, clippy, tests, cargo deny on 1.100.1), pipeline, image (web), image (worker) |
+| the attack corpus, `QED_TEST_ENV` = the v4.36.0 core environment | 51 of 51 in 326 s |
+| the same on v4.33.1 | 51 of 51 in 277 s |
+| `cargo test -p <crate> --locked` for each crate, Postgres 16 | qed-core 71, qed-verify 77, qed-worker 34, qed-doi 45, qed-review 41, qed-web 27: 295 pass |
+| `cargo deny --locked check` (0.22.2) | advisories, bans, licences, sources ok |
+
 ## Checks
 
 | Check | Result |
