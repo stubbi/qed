@@ -35,9 +35,11 @@ When two of these pull in different directions, the earlier one wins.
    build, an export of the compiled environment, a replay through every kernel QED runs, and an
    axiom check. Anything else (queued, failed, imported claims) is labelled as such and is never
    indexed by search engines.
-2. **The Lean statement is the claim.** QED shows exactly what Lean checked. It does not judge whether
-   a formal statement means what its authors say in prose, and no page may suggest that it does.
-   Author descriptions are labelled as the author's.
+2. **The Lean statement is the claim.** QED shows exactly what Lean checked. Whether a formal
+   statement means what its authors say in prose is never part of a verdict. Author descriptions are
+   labelled as the author's. Model reviews of that question are opinions: shown apart from the
+   verdict, each naming the model and its version, the prompt version and the date, and never
+   presented as a check (ADR 0001).
 3. **No human in the loop.** Ingest, verification, listing and re-verification are automatic. A person
    may change code, configuration and policy, never a verdict.
 4. **Evidence anyone can check.** Every verification produces a sealed attestation in an append-only,
@@ -129,14 +131,16 @@ in a row.
   migration edits a verdict or an attestation after the fact.
 - Every page and API response that shows an entry shows its verification status and the date of the
   run behind it.
-- Statement fidelity is out of scope. Words such as "solves", "proves the conjecture", "true" are only
-  used about the exact Lean statement.
+- Statement fidelity is never a verdict. Words such as "solves", "proves the conjecture", "true" are
+  only used about the exact Lean statement. A model review may say a statement looks faithful or
+  not; the page says which model said so, and the verified status does not change.
 - Accessibility: WCAG 2.2 AA. Check every UI change at 390 and 1280 px, light and dark, with the
   keyboard only.
 - SEO: every public page has a canonical URL, a title that names the thing, a meta description, and
   structured data; nothing unverified is indexable.
 - Other registries, catalogues and the projects that motivated QED are internal context. They may
-  appear in internal research docs (`docs/sources.md`, `docs/distribution.md`, `docs/product.md`),
+  appear in internal research docs (`docs/sources.md`, `docs/distribution.md`, `docs/product.md`,
+  `docs/research/`),
   never on the site, in the API or MCP, in metadata, the README or marketing. No comparisons, no
   "based on" or "inspired by". Provenance is a fact and stays: every entry links its repository,
   commit and licence, the same way for every source. Before the repository goes public, the
