@@ -1,0 +1,63 @@
+{% extends "layout.html" %}
+{% block main %}
+<div class="stack-l">
+<header class="stack">
+  <h1>The log</h1>
+  <p class="lead"><b>Log.</b> Each verification ends by sealing an attestation: a JSON record of what ran, in which environment, with what result. QED appends the attestation's SHA-256 to this log. Every entry names the entry before it, so changing an old record changes every later hash. Every hour QED signs the newest hash, the head, and records the signed head in Sigstore's public transparency log.<span class="end" aria-hidden="true"></span></p>
+  <p class="dim">{{ size }}.</p>
+</header>
+
+<section class="section stack" aria-labelledby="h-head">
+  <header><h2 id="h-head">Signed head</h2><a class="aside" href="/api/v1/log/head">as JSON</a></header>
+  {%- if let Some(h) = head %}
+  {% include "parts/head.html" %}
+  {%- if let Some(c) = h.rekor_cmd %}
+  <p>To check the Rekor entry and its inclusion proof:</p>
+  <pre class="cmd" tabindex="0">{{ h.message_cmd }}
+{{ c }}</pre>
+  {%- else %}
+  <p class="small dim">When a head has a Rekor entry, its log index links to the public Rekor search, and <code>rekor-cli verify --log-index N</code> checks the entry's inclusion proof against Rekor's signed tree head.</p>
+  {%- endif %}
+  {%- else %}
+  <p class="empty"><span class="sq" aria-hidden="true"></span>No head has been signed yet.</p>
+  {%- endif %}
+</section>
+
+<section class="section stack" aria-labelledby="h-check">
+  <header><h2 id="h-check">Check the log yourself</h2></header>
+  <p>You need <code>curl</code>, <code>jq</code>, <code>openssl</code> 3 and <code>sha256sum</code>. Save a head you have checked. If a later head does not build on yours, the log was rewritten.</p>
+  <div><div class="copyrow"><h3>Commands</h3><button class="small copy" type="button" data-copy="logcheck" aria-label="Copy the commands that check the log" hidden>Copy</button></div>
+  <pre class="cmd" tabindex="0" id="logcheck">{{ check }}</pre></div>
+  <dl class="kv small">
+  {%- for k in keys %}<dt>Key <code>{{ k.0 }}</code></dt><dd><code>{{ k.1 }}</code> (Ed25519 public key, <a href="/log/key.pem">PEM</a>)</dd>{% endfor %}
+  </dl>
+</section>
+
+<section class="section" aria-labelledby="h-entries">
+  <header><h2 id="h-entries">Entries</h2><span class="aside">newest first</span></header>
+  {%- if rows.is_empty() %}
+  <p class="empty"><span class="sq" aria-hidden="true"></span>The log is empty.</p>
+  {%- else %}
+  <div class="tablewrap"><table class="stackable">
+    <thead><tr><th class="r">Entry</th><th>Run</th><th>Subject</th><th>Entry hash</th><th>Logged</th></tr></thead>
+    <tbody>
+    {%- for e in rows %}
+      <tr><td class="r"><a href="{{ e.href }}">{{ e.seq }}</a></td><td data-l="Run"><a class="result {{ e.result_class }} small" href="{{ e.run_href }}">{{ e.result }}</a>{% if e.fixture %} <span class="tag fix">fixture</span>{% endif %}</td><td data-l="Subject">{{ e.subject }}</td><td data-l="Hash"><code>{{ e.entry }}</code></td><td data-l="Logged">{{ e.when }}</td></tr>
+    {%- endfor %}
+    </tbody>
+  </table></div>
+  {%- if let Some(o) = older %}<nav class="pager" aria-label="Pages"><span></span><a href="{{ o }}">Older entries</a></nav>{% endif %}
+  {%- endif %}
+</section>
+
+{%- if heads.len() > 1 %}
+<section class="section" aria-labelledby="h-heads">
+  <header><h2 id="h-heads">Earlier heads</h2></header>
+  <div class="tablewrap"><table class="stackable">
+    <thead><tr><th class="r">At entry</th><th>Head</th><th>Signature</th><th>Rekor</th></tr></thead>
+    <tbody>{% for h in heads %}<tr><td class="r"><a href="/log/{{ h.seq }}">{{ h.seq }}</a></td><td data-l="Head"><code>{{ h.head }}</code></td><td data-l="Signature">{% match h.valid %}{% when Some(true) %}checks out{% when Some(false) %}does not check out{% when None %}unknown key{% endmatch %}</td><td data-l="Rekor">{% if let Some(ix) = h.rekor_index %}{{ ix }}{% else %}<span class="muted">not yet</span>{% endif %}</td></tr>{% endfor %}</tbody>
+  </table></div>
+</section>
+{%- endif %}
+</div>
+{% endblock %}

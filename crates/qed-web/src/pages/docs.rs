@@ -1,0 +1,323 @@
+//! Pages that explain: `/about`, `/api`, `/mcp` (the docs page; MCP clients get the server),
+//! `/witness` and `/status`.
+
+use askama::Template;
+use axum::extract::State;
+use axum::response::Response;
+use qed_core::read::{log as qlog, registry, verifications};
+
+use super::browse::result_word;
+use super::{Chrome, Meta, PageResult, html};
+use crate::state::Shared;
+use crate::util;
+
+#[derive(Template)]
+#[template(path = "about.html")]
+pub struct AboutPage {
+    pub meta: Meta,
+    pub chrome: Chrome,
+    pub origin: String,
+    pub repo_url: String,
+    pub listed: String,
+}
+
+pub async fn about(State(st): State<Shared>) -> Response {
+    let listed = st
+        .counts()
+        .await
+        .map(|c| c.verified + c.conditional)
+        .unwrap_or(0);
+    let meta = Meta::new(
+        &st,
+        "/about",
+        "About QED",
+        "What QED is, what a verification checks and what it does not, how statuses and kernels are shown, where the theorems come from and under which licences, and answers to common questions.",
+    );
+    let meta = meta.ld(serde_json::json!({"@context": "https://schema.org", "@type": "AboutPage", "name": "About QED", "url": st.cfg.url("/about")}));
+    html(
+        &AboutPage {
+            meta,
+            chrome: Chrome::new(&st, "about", vec![]),
+            origin: st.cfg.origin.clone(),
+            repo_url: st.cfg.repo_url.clone(),
+            listed: util::plural(listed, "theorem is", "theorems are"),
+        },
+        None,
+    )
+}
+
+#[derive(Template)]
+#[template(path = "api.html")]
+pub struct ApiPage {
+    pub meta: Meta,
+    pub chrome: Chrome,
+    pub origin: String,
+    pub example: String,
+}
+
+pub async fn api(State(st): State<Shared>) -> Response {
+    let example = qed_core::read::theorems::latest(&st.db, 1)
+        .await
+        .ok()
+        .and_then(|v| v.into_iter().next())
+        .map(|r| {
+            util::slug_path(&r.slug)
+                .trim_start_matches("/t/")
+                .to_string()
+        })
+        .unwrap_or_else(|| "mathlib/Nat.Prime.two_le".into());
+    let meta = Meta::new(
+        &st,
+        "/api",
+        "REST API",
+        "QED's REST API at /api/v1: search verified theorems, read theorem pages and verification records as JSON, follow the log, and submit work. OpenAPI 3.1 at /api/openapi.json.",
+    );
+    let meta = meta.ld(serde_json::json!({"@context": "https://schema.org", "@type": "TechArticle", "name": "QED REST API", "url": st.cfg.url("/api")}));
+    html(
+        &ApiPage {
+            meta,
+            chrome: Chrome::new(&st, "api", vec![]),
+            origin: st.cfg.origin.clone(),
+            example,
+        },
+        None,
+    )
+}
+
+#[derive(Template)]
+#[template(path = "mcp.html")]
+pub struct McpPage {
+    pub meta: Meta,
+    pub chrome: Chrome,
+    pub origin: String,
+}
+
+pub async fn mcp_page(st: &Shared) -> Response {
+    let meta = Meta::new(
+        &st.clone(),
+        "/mcp",
+        "MCP server",
+        "Connect an agent to QED's MCP server at /mcp over streamable HTTP. Tools search verified theorems, read verification records and the log head, submit work and check Lean through PISA.",
+    );
+    let meta = meta.ld(serde_json::json!({"@context": "https://schema.org", "@type": "TechArticle", "name": "QED MCP server", "url": st.cfg.url("/mcp")}));
+    html(
+        &McpPage {
+            meta,
+            chrome: Chrome::new(st, "api", vec![]),
+            origin: st.cfg.origin.clone(),
+        },
+        None,
+    )
+}
+
+#[derive(Template)]
+#[template(path = "witness.html")]
+pub struct WitnessPage {
+    pub meta: Meta,
+    pub chrome: Chrome,
+    pub origin: String,
+}
+
+pub async fn witness(State(st): State<Shared>) -> Response {
+    let meta = Meta::new(
+        &st,
+        "/witness",
+        "Run a witness",
+        "How to repeat QED's verification runs on your own machine with qed-verify and post a signed result, so that QED's runs can be compared with runs QED does not control.",
+    );
+    html(
+        &WitnessPage {
+            meta,
+            chrome: Chrome::new(
+                &st,
+                "",
+                vec![
+                    ("QED".into(), "/".into()),
+                    ("Run a witness".into(), "/witness".into()),
+                ],
+            ),
+            origin: st.cfg.origin.clone(),
+        },
+        None,
+    )
+}
+
+#[derive(Template)]
+#[template(path = "status.html")]
+pub struct StatusPage {
+    pub meta: Meta,
+    pub chrome: Chrome,
+    pub db_ok: bool,
+    pub pisa: crate::pisa::PisaHealth,
+    pub jobs: Vec<(String, String, String)>,
+    pub oldest: String,
+    pub workers: Vec<(String, String)>,
+    pub failed_day: String,
+    pub candidates: Vec<(String, String)>,
+    pub last_run: String,
+    pub runs_day: String,
+    pub last_head: String,
+    pub recent: Vec<(String, &'static str, &'static str, String, String)>,
+    pub fixtures: bool,
+    pub log_size: String,
+}
+
+pub async fn status(State(st): State<Shared>) -> Response {
+    let r: PageResult = async {
+        let q = registry::queue(&st.db).await?;
+        let recent = verifications::recent(&st.db, 12).await?;
+        let (n, _) = qlog::size(&st.db).await?;
+        let _ = st.counts().await;
+        let pisa = st.pisa.health().await;
+        let meta = Meta::new(&st, "/status", "Status", "The state of QED's queue, its workers, the PISA server and the log, read live from the database.").noindex();
+        let page = StatusPage {
+            meta,
+            chrome: Chrome::new(&st, "", vec![("QED".into(), "/".into()), ("Status".into(), "/status".into())]),
+            db_ok: true,
+            pisa,
+            jobs: q.jobs.iter().map(|(k, s, n)| (k.clone(), s.clone(), util::n(*n))).collect(),
+            oldest: q.oldest_queued.as_ref().map(util::when).unwrap_or_else(|| "none queued".into()),
+            workers: q.workers.iter().map(|(w, t)| (w.clone(), util::when(t))).collect(),
+            failed_day: util::plural(q.failed_last_day, "job", "jobs"),
+            candidates: q.candidates.iter().map(|(s, n)| (s.clone(), util::n(*n))).collect(),
+            last_run: q.last_verification.as_ref().map(util::when).unwrap_or_else(|| "none yet".into()),
+            runs_day: util::n(q.verifications_last_day),
+            last_head: q.last_head_at.as_ref().map(util::when).unwrap_or_else(|| "none yet".into()),
+            recent: recent
+                .iter()
+                .map(|r| {
+                    let (w, c) = result_word(&r.result);
+                    (
+                        format!("/v/{}", r.id),
+                        w,
+                        c,
+                        format!("{} {}", r.project_name.clone().unwrap_or_default(), r.label.as_deref().map(|l| util::short(l, 14)).unwrap_or_default()),
+                        util::when(&r.finished_at),
+                    )
+                })
+                .collect(),
+            fixtures: st.has_fixtures(),
+            log_size: util::n(n),
+        };
+        let mut resp = html(&page, Some("noindex, follow"));
+        resp.headers_mut().insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-cache"));
+        Ok(resp)
+    }
+    .await;
+    r.unwrap_or_else(|e| e.render(&st, "/status"))
+}
+
+#[derive(Template)]
+#[template(path = "data.html")]
+pub struct DataPage {
+    pub meta: Meta,
+    pub chrome: Chrome,
+    pub origin: String,
+    pub listed: String,
+    pub entries: String,
+}
+
+/// `/data`: the registry export, with the one `Dataset` description on the site.
+pub async fn data(State(st): State<Shared>) -> Response {
+    let c = st.counts().await.unwrap_or_default();
+    let listed = c.verified + c.conditional;
+    let last = qed_core::read::theorems::latest(&st.db, 1)
+        .await
+        .ok()
+        .and_then(|v| v.first().and_then(|r| r.last_verified_at));
+    let first: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("select min(first_verified_at) from web_project_stats")
+            .fetch_one(&st.db)
+            .await
+            .ok()
+            .flatten();
+    let description = format!(
+        "Every Lean theorem QED has verified, {} today, with its exact Lean statement, module, the axioms it uses, the date of its latest verification and the SHA-256 of that run's sealed attestation; and the hash-chained attestation log with {} entries. Each theorem was built in a sandbox, exported, replayed through six kernels and checked for axioms by QED. QED checks the Lean statement and nothing about its informal meaning. Each theorem keeps the licence of the project it comes from.",
+        util::n(listed),
+        util::n(c.log_entries)
+    );
+    let meta = Meta::new(&st, "/data", "Data", &description);
+    let meta = meta.ld(serde_json::json!({
+        "@context": "https://schema.org",
+        "@type": "Dataset",
+        "@id": st.cfg.url("/data#dataset"),
+        "name": "QED registry of Lean-verified theorems",
+        "description": description,
+        "url": st.cfg.url("/data"),
+        "identifier": st.cfg.url("/data"),
+        "isAccessibleForFree": true,
+        "license": st.cfg.url("/about#licences"),
+        "creator": {"@type": "Organization", "name": "QED", "url": st.cfg.url("/")},
+        "keywords": ["Lean 4", "formal verification", "theorem prover", "Mathlib", "kernel"],
+        "temporalCoverage": match (first, last) { (Some(a), Some(b)) => Some(format!("{}/{}", util::iso_day(&a), util::iso_day(&b))), _ => None },
+        "dateModified": last.as_ref().map(util::rfc3339),
+        "distribution": [
+            {"@type": "DataDownload", "encodingFormat": "application/x-ndjson", "contentUrl": st.cfg.url("/data/theorems.jsonl"), "name": "Listed theorems"},
+            {"@type": "DataDownload", "encodingFormat": "application/x-ndjson", "contentUrl": st.cfg.url("/data/log.jsonl"), "name": "Attestation log"},
+            {"@type": "DataDownload", "encodingFormat": "application/json", "contentUrl": st.cfg.url("/api/v1/theorems"), "name": "REST API"}
+        ]
+    }));
+    html(
+        &DataPage {
+            meta,
+            chrome: Chrome::new(
+                &st,
+                "",
+                vec![("QED".into(), "/".into()), ("Data".into(), "/data".into())],
+            ),
+            origin: st.cfg.origin.clone(),
+            listed: util::n(listed),
+            entries: util::n(c.log_entries),
+        },
+        None,
+    )
+}
+
+/// Markdown copies of the pages `/llms.txt` links to.
+pub async fn page_markdown(
+    State(st): State<Shared>,
+    axum::extract::Path(page): axum::extract::Path<String>,
+) -> Response {
+    let o = &st.cfg.origin;
+    let body = match page.as_str() {
+        "about.md" => format!(
+            "# About QED\n\nQED lists Lean theorems that QED verified itself. A source's own report that a proof compiles is never enough.\n\n## What a verification checks\n\n1. Sandboxed build of the project at one commit, with no network during the build.\n2. Export of the compiled environment with lean4export.\n3. Replay of every declaration through six kernels: Lean default, Lean paranoid, nanoda, lean4lean, con-leche, con-ron.\n4. Axioms of each theorem. Anything beyond propext, Classical.choice and Quot.sound makes it conditional.\n5. For a challenge and a solution, comparator checks the statements and definitions are unchanged.\n\n## What it does not check\n\nWhether a Lean statement means what its authors say in words. Docstrings are shown as the author's.\n\nMore: {o}/about\n"
+        ),
+        "api.md" => format!(
+            "# QED REST API\n\nBase: {o}/api/v1. OpenAPI 3.1: {o}/api/openapi.json. Reads need no key.\n\n- GET /api/v1/theorems?q=&project=&field=&status=&limit=&cursor=\n- GET /api/v1/theorems/{{project}}/{{name}}\n- GET /api/v1/verifications/{{id}}\n- GET /api/v1/verifications/{{id}}/steps/{{n}}/log\n- GET /api/v1/log/head\n- GET /api/v1/log/entries?after=&limit=\n- GET /api/v1/projects, /api/v1/sources, /api/v1/fields\n- POST /api/v1/submissions {{\"kind\": \"repository\", \"repository\", \"commit\"}} or {{\"kind\": \"pair\", \"challenge\", \"solution\"}}\n- GET /api/v1/submissions/{{id}}\n- POST /api/v1/check {{\"code\"}}: a PISA check that QED does not list\n- GET /api/v1/status\n\nErrors: {{\"error\": {{\"code\", \"message\", \"next\"}}}}. Limits per address: 600 reads a minute, 20 submissions an hour, 10 checks a minute, with RateLimit-* headers.\n"
+        ),
+        "mcp.md" => format!(
+            "# QED MCP server\n\nEndpoint: {o}/mcp (streamable HTTP, no sign-in).\n\nClaude Code: `claude mcp add --transport http qed {o}/mcp`\n\nTools: search_theorems, get_theorem, get_verification, get_log_head, list_sources (read-only); submit_repository, submit_pair (queue work); check_lean (a PISA check that QED does not list).\n\nResources: {o}/t/{{project}}/{{name}} as markdown.\n"
+        ),
+        "submit.md" => format!(
+            "# Submit to QED\n\nA repository at a full commit hash, or a challenge and a solution. QED builds it in a sandbox, replays it through six kernels and checks its axioms; only what passes is listed.\n\n- Site: {o}/submit\n- API: POST {o}/api/v1/submissions\n- MCP: submit_repository, submit_pair\n\nQED does not check whether a statement means what anyone says it means, or whether a result is new.\n"
+        ),
+        "log.md" => format!(
+            "# The QED log\n\nEach verification's attestation is appended to a hash-chained log. entry_sha256 is SHA-256 of {{\"attestation_sha256\",\"prev\",\"seq\"}} as JSON with sorted keys and no whitespace. Every hour QED signs the newest entry (the head) with Ed25519 over `qed-log-head/v1\\n{{seq}}\\n{{head}}` and records it in Sigstore's Rekor.\n\n- Head: {o}/api/v1/log/head\n- Entries: {o}/api/v1/log/entries?after=0\n- Public key: {o}/log/key.pem\n- Page with commands: {o}/log\n"
+        ),
+        "s.md" => {
+            let mut md = String::from("# QED sources\n\n");
+            if let Ok(ss) = registry::sources(&st.db).await {
+                for s in ss {
+                    md.push_str(&format!("- {} ({}): {} verified theorems, {} candidates waiting. Licence: {}. {}/s/{}\n", s.name, s.kind, s.theorems, s.candidates_pending, s.licence.unwrap_or_else(|| "not stated".into()), o, s.id));
+                }
+            }
+            md
+        }
+        "witness.md" => format!(
+            "# Run a witness\n\nRepeat a QED run with qed-verify on a machine QED does not control, sign the result with your own Ed25519 key and POST it to {o}/api/v1/witness-runs. QED shows it beside its own run, step by step and hash by hash, with your name and key fingerprint. QED-operated witnesses are labelled as such.\n\nUntil a server accepts witness runs, the endpoint answers 503 with code unavailable.\n"
+        ),
+        _ => {
+            return super::PageError::not_found(
+                "There is no markdown copy of this page",
+                "/llms.txt lists the pages that have one.",
+            )
+            .render(&st, &format!("/{page}"));
+        }
+    };
+    super::markdown(
+        body,
+        &st.cfg.url(&format!("/{}", page.trim_end_matches(".md"))),
+        None,
+    )
+}

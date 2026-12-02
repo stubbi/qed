@@ -4,8 +4,49 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
+
+[[bin]]
+name = "qed-web"
+path = "src/main.rs"
+
+[[bin]]
+name = "qed-seed"
+path = "src/bin/seed.rs"
 
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+sqlx.workspace = true
+qed-core.workspace = true
+axum = { version = "0.8", features = ["macros"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "compression-br", "cors", "trace", "set-header", "timeout", "catch-panic"] }
+askama = "0.16"
+rust-embed = "8"
+rmcp = { version = "3.12", default-features = false, features = ["server", "base64", "transport-streamable-http-server", "schemars"] }
+schemars = "1"
+resvg = "0.50"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+async-trait = "0.1"
+futures = "0.3"
+tokio-stream = "0.1"
+percent-encoding = "2"
+base64 = "0.22"
+ed25519-dalek = "2"
+httpdate = "1"
+mime_guess = "2"
+url = "2"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

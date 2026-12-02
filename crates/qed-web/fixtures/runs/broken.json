@@ -1,0 +1,41 @@
+{
+ "commit": "0ec674f21944b85a13fdbafefbeff96ccc323a9d",
+ "steps": [
+  {
+   "key": "fetch",
+   "name": "Fetch source",
+   "command": "git clone --no-hardlinks file:///home/claude/qed-web-work/runs/src/qed-dev-broken /tmp/qedrun-qed-dev-broken",
+   "started_at": "2026-12-02T13:14:14Z",
+   "finished_at": "2026-12-02T13:14:14Z",
+   "seconds": 0.048,
+   "exit_code": 0,
+   "log": "$ git clone --no-hardlinks file:///home/claude/qed-web-work/runs/src/qed-dev-broken /tmp/qedrun-qed-dev-broken\nCloning into '/tmp/qedrun-qed-dev-broken'...\n[exit 0 after 0.05 s]\n$ git -C qedrun-qed-dev-broken rev-parse HEAD\n0ec674f21944b85a13fdbafefbeff96ccc323a9d\n",
+   "outputs": {
+    "commit": "0ec674f21944b85a13fdbafefbeff96ccc323a9d"
+   }
+  },
+  {
+   "key": "resolve",
+   "name": "Resolve dependencies",
+   "command": "lake update -v",
+   "started_at": "2026-12-02T13:14:14Z",
+   "finished_at": "2026-12-02T13:14:14Z",
+   "seconds": 0.06,
+   "exit_code": 0,
+   "log": "$ lake update -v\ninfo: QedBroken: no previous manifest, creating one from scratch\ninfo: toolchain not updated; already up-to-date\n[exit 0 after 0.06 s]\n",
+   "outputs": {
+    "manifest_sha256": "5860c8b3c5d1e72b7c09f954c045e2dda99c620e50d606577050588097251050"
+   }
+  },
+  {
+   "key": "build",
+   "name": "Build",
+   "command": "lake build -v",
+   "started_at": "2026-12-02T13:14:14Z",
+   "finished_at": "2026-12-02T13:14:14Z",
+   "seconds": 0.378,
+   "exit_code": 1,
+   "log": "$ lake build -v\n\u2714 [0/6] Ran job computation\n\u2714 [1/6] Ran QedBroken:extraDep\n\u2716 [2/6] Building QedBroken.Basic (292ms)\ntrace: .> LEAN_PATH=/tmp/qedrun-qed-dev-broken/.lake/build/lib/lean /home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0/bin/lean /tmp/qedrun-qed-dev-broken/QedBroken/Basic.lean -o /tmp/qedrun-qed-dev-broken/.lake/build/lib/lean/QedBroken/Basic.olean -i /tmp/qedrun-qed-dev-broken/.lake/build/lib/lean/QedBroken/Basic.ilean -c /tmp/qedrun-qed-dev-broken/.lake/build/ir/QedBroken/Basic.c --setup /tmp/qedrun-qed-dev-broken/.lake/build/ir/QedBroken/Basic.setup.json --json\nerror: QedBroken/Basic.lean:5:2: omega could not prove the goal:\nNo usable constraints found. You may need to unfold definitions so `omega` can see linear arithmetic facts about `Nat` and `Int`, which may also involve multiplication, division, and modular remainder by constants.\n\u2714 [3/6] Ran QedBroken.Basic:irArts\n\u2714 [4/6] Ran QedBroken\n\u2714 [5/6] Ran QedBroken:irArts\n\u2714 [6/6] Ran QedBroken/QedBroken:default\nSome required targets logged failures:\n- QedBroken.Basic\nerror: build failed\n[exit 1 after 0.38 s]\n"
+  }
+ ]
+}

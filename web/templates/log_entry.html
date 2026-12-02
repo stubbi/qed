@@ -1,0 +1,30 @@
+{% extends "layout.html" %}
+{% block main %}
+<div class="stack-l">
+<header class="stack">
+  <p class="eyebrow">Log entry</p>
+  <h1>Entry {{ seq }}</h1>
+  <p class="row"><a class="result {{ row.result_class }}" href="{{ row.run_href }}">{{ row.result }}</a> <span>{{ row.subject }}</span> <span class="dim">logged {{ row.when }}</span>{% if row.fixture %} <span class="tag fix">Development fixture</span>{% endif %}</p>
+</header>
+<section class="section stack" aria-labelledby="h-hash">
+  <header><h2 id="h-hash">How this entry is computed</h2></header>
+  <dl class="kv small">
+    <dt>Attestation</dt><dd><code>{{ attestation }}</code> (<a href="{{ row.run_href }}">the run</a>)</dd>
+    <dt>Previous entry</dt><dd><code>{{ prev }}</code></dd>
+    <dt>Entry</dt><dd><code>{{ entry }}</code></dd>
+    <dt>Hashed text</dt><dd><code>{{ preimage }}</code></dd>
+    <dt>Recomputed</dt><dd>{% if matches %}<span class="tag ok">SHA-256 of the hashed text equals the entry</span>{% else %}<span class="tag bad">SHA-256 of the hashed text differs from the entry</span>{% endif %}</dd>
+  </dl>
+  <pre class="cmd" tabindex="0">printf '%s' '{{ preimage }}' | sha256sum</pre>
+</section>
+<section class="section stack" aria-labelledby="h-cover">
+  <header><h2 id="h-cover">Signed head that covers it</h2></header>
+  {%- if let Some(h) = head %}
+  {% include "parts/head.html" %}
+  {%- else %}
+  <p class="dim">No signed head covers this entry yet. Heads are signed every hour.</p>
+  {%- endif %}
+</section>
+<nav class="pager" aria-label="Neighbouring entries">{% if let Some(o) = older %}<a href="{{ o }}" rel="prev">Entry {{ seq - 1 }}</a>{% else %}<span></span>{% endif %}{% if let Some(n) = newer %}<a href="{{ n }}" rel="next">Entry {{ seq + 1 }}</a>{% endif %}</nav>
+</div>
+{% endblock %}

@@ -1,0 +1,130 @@
+//! Configuration from the environment. Every setting has a development default.
+
+use std::net::SocketAddr;
+
+/// Where the site runs and what it may talk to.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// The canonical origin, `https://qed.so` in production. No trailing slash.
+    pub origin: String,
+    /// The canonical host, taken from `origin`.
+    pub host: String,
+    pub bind: SocketAddr,
+    pub database_url: String,
+    pub production: bool,
+    /// The PISA server inside the cluster; `None` uses the built-in fake.
+    pub pisa_url: Option<String>,
+    /// Public keys that sign log heads, as `(key_id, 32-byte public key)`.
+    pub log_keys: Vec<(String, [u8; 32])>,
+    pub indexnow_key: Option<String>,
+    pub indexnow_enabled: bool,
+    /// Bearer token for `/internal/*`, the hooks the worker calls.
+    pub internal_token: Option<String>,
+    /// Hosts that answer with a permanent redirect to `origin`.
+    pub redirect_hosts: Vec<String>,
+    /// Read the client address from `X-Forwarded-For` (behind Traefik).
+    pub trust_proxy: bool,
+    /// Salt for hashing client addresses before they are stored with a submission.
+    pub ip_salt: String,
+    /// The source repository, linked from the footer and the docs.
+    pub repo_url: String,
+}
+
+/// The development key that signs fixture log heads. Its private half is published in the seed
+/// tool, so a head it signed proves nothing. Production refuses it.
+pub const DEV_LOG_KEY_ID: &str = "dev-fixture-1";
+pub const DEV_LOG_KEY_SEED: [u8; 32] = *b"qed dev fixture key, not secret!";
+
+impl Config {
+    /// Read the configuration from the environment.
+    pub fn from_env() -> anyhow::Result<Config> {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let production = var("QED_ENV").map(|v| v == "production").unwrap_or(false);
+        let origin = var("QED_ORIGIN")
+            .unwrap_or_else(|| "http://127.0.0.1:8791".into())
+            .trim_end_matches('/')
+            .to_string();
+        let host = url::Url::parse(&origin)?
+            .host_str()
+            .unwrap_or("qed.so")
+            .to_string();
+        let bind: SocketAddr = var("QED_BIND")
+            .unwrap_or_else(|| "127.0.0.1:8791".into())
+            .parse()?;
+        let database_url =
+            var("DATABASE_URL").unwrap_or_else(|| "postgres://qed@127.0.0.1:5434/qed_web".into());
+        let mut log_keys = Vec::new();
+        if let Some(keys) = var("QED_LOG_KEYS") {
+            for item in keys.split(',') {
+                let (id, hexkey) = item.split_once(':').ok_or_else(|| {
+                    anyhow::anyhow!("QED_LOG_KEYS: expected key_id:hex, got {item}")
+                })?;
+                let bytes = hex::decode(hexkey.trim())?;
+                let arr: [u8; 32] = bytes
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("QED_LOG_KEYS: {id} is not 32 bytes"))?;
+                log_keys.push((id.trim().to_string(), arr));
+            }
+        }
+        if !production {
+            let dev = ed25519_dalek::SigningKey::from_bytes(&DEV_LOG_KEY_SEED);
+            log_keys.push((DEV_LOG_KEY_ID.to_string(), dev.verifying_key().to_bytes()));
+        }
+        let redirect_hosts = var("QED_REDIRECT_HOSTS")
+            .unwrap_or_else(|| "qed.show,www.qed.show,www.qed.so".into())
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        Ok(Config {
+            origin,
+            host,
+            bind,
+            database_url,
+            production,
+            pisa_url: var("QED_PISA_URL"),
+            log_keys,
+            indexnow_key: var("QED_INDEXNOW_KEY"),
+            indexnow_enabled: var("QED_INDEXNOW_ENABLED")
+                .map(|v| v == "1" || v == "true")
+                .unwrap_or(false),
+            internal_token: var("QED_INTERNAL_TOKEN"),
+            redirect_hosts,
+            trust_proxy: var("QED_TRUST_PROXY")
+                .map(|v| v == "1" || v == "true")
+                .unwrap_or(production),
+            ip_salt: var("QED_IP_SALT").unwrap_or_else(|| "qed-dev-salt".into()),
+            repo_url: var("QED_REPO_URL").unwrap_or_else(|| "https://github.com/stubbi/qed".into()),
+        })
+    }
+
+    /// A configuration for tests.
+    pub fn for_tests(database_url: &str) -> Config {
+        let dev = ed25519_dalek::SigningKey::from_bytes(&DEV_LOG_KEY_SEED);
+        Config {
+            origin: "https://qed.so".into(),
+            host: "qed.so".into(),
+            bind: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            database_url: database_url.into(),
+            production: false,
+            pisa_url: None,
+            log_keys: vec![(DEV_LOG_KEY_ID.into(), dev.verifying_key().to_bytes())],
+            indexnow_key: Some("0123456789abcdef0123456789abcdef".into()),
+            indexnow_enabled: false,
+            internal_token: Some("test-internal-token".into()),
+            redirect_hosts: vec![
+                "qed.show".into(),
+                "www.qed.show".into(),
+                "www.qed.so".into(),
+            ],
+            trust_proxy: true,
+            ip_salt: "test".into(),
+            repo_url: "https://github.com/stubbi/qed".into(),
+        }
+    }
+
+    /// An absolute URL on the canonical origin.
+    pub fn url(&self, path: &str) -> String {
+        format!("{}{}", self.origin, path)
+    }
+}

@@ -1,0 +1,25 @@
+{% extends "layout.html" %}
+{% block main %}
+<div class="stack-l">
+<header class="stack">
+  <h1>Projects</h1>
+  <p class="prose dim">A project is a Lean repository with a toolchain file and a Lake manifest. QED lists a project once it has verified at least one of its theorems.</p>
+</header>
+<section class="section" aria-label="Projects">
+{%- if projects.is_empty() %}
+  <p class="empty"><span class="sq" aria-hidden="true"></span>No project has a verified theorem yet.</p>
+{%- else %}
+  <div class="tablewrap">
+  <table class="stackable">
+    <thead><tr><th>Project</th><th>Source</th><th class="r">Verified theorems</th><th>Last verified</th></tr></thead>
+    <tbody>
+    {%- for p in projects %}
+      <tr><td><a href="{{ p.href }}"><b>{{ p.name }}</b></a>{% if !p.description.is_empty() %}<div class="small dim">{{ p.description }}</div>{% endif %}</td><td data-l="Source">{{ p.source }}</td><td class="r" data-l="Verified">{{ p.count }}</td><td data-l="Last verified">{{ p.last }}</td></tr>
+    {%- endfor %}
+    </tbody>
+  </table>
+  </div>
+{%- endif %}
+</section>
+</div>
+{% endblock %}

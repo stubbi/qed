@@ -1,0 +1,73 @@
+{% extends "layout.html" %}
+{% block main %}
+<div class="stack-l">
+<section class="hero" aria-labelledby="h-home">
+  <p class="eyebrow">Registry of Lean-verified proofs</p>
+  <h1 id="h-home">Lean decides what is proved. QED keeps the evidence.</h1>
+  <form class="bigsearch" role="search" action="/search" method="get">
+    <label class="sr-only" for="q">Search verified theorems by name, statement or words</label>
+    <input id="q" type="search" name="q" placeholder="A Lean name or words" autocomplete="off" data-suggest>
+    <button class="primary" type="submit">Search</button>
+  </form>
+  <p class="examples"><a href="/search?mode=statement"><b>Has this been proved already?</b></a> Paste a Lean statement to check before you spend time or compute on it.</p>
+  <p class="examples">Try <a href="{{ examples[0].1 }}">{{ examples[0].0 }}</a>, <a href="{{ examples[1].1 }}"><code>{{ examples[1].0 }}</code></a> or <a href="{{ examples[2].1 }}">{{ examples[2].0 }}</a>.</p>
+</section>
+
+<p class="lead"><b>Registry.</b> Every theorem listed here was verified by QED itself. QED fetched the project, built it in a sandbox, exported the compiled environment and replayed every declaration through six kernels, then checked which axioms each theorem rests on. A page shows the exact Lean statement that was checked, each kernel's verdict, and a sealed record of the run in a public log whose head is signed. QED checks the Lean statement and nothing about what it is said to mean.<span class="end" aria-hidden="true"></span></p>
+
+<section aria-label="The registry in numbers">
+  <div class="tally">
+    <div><b>{{ verified }}</b><span>theorems verified</span></div>
+    <div><b>{{ conditional }}</b><span>verified, conditional on an extra axiom</span></div>
+    <div><b>{{ projects }}</b><span>projects</span></div>
+    <div><b>{{ runs }}</b><span>verification runs, {{ log_entries }} in the log</span></div>
+  </div>
+  {%- if !counted_at.is_empty() %}<p class="small dim">Counted at {{ counted_at }}. QED counts again every few minutes.</p>{% endif %}
+</section>
+
+<section class="section" aria-labelledby="h-latest">
+  <header><h2 id="h-latest">Newly verified</h2><a class="aside" href="/feed.xml">Atom feed</a></header>
+  {%- if rows.is_empty() %}
+  <p class="empty"><span class="sq" aria-hidden="true"></span>No theorem has been verified yet. The first ones appear here as soon as a run passes.</p>
+  {%- else %}
+  {% include "parts/legend.html" %}
+  <ul class="tlist">
+  {%- for row in rows %}
+  {% include "parts/row.html" %}
+  {%- endfor %}
+  </ul>
+  {%- endif %}
+</section>
+
+<section class="section" aria-labelledby="h-fields">
+  <header><h2 id="h-fields">Browse by field</h2><a class="aside" href="/f">All fields and areas</a></header>
+  <div class="cards c3">
+  {%- for c in fields %}
+    <div class="card"><h3><a href="{{ c.href }}">{{ c.name }}</a></h3><p>{{ c.blurb }}</p><p class="count">{{ c.count }}</p></div>
+  {%- endfor %}
+  </div>
+</section>
+
+{%- if !sources.is_empty() %}
+<section class="section" aria-labelledby="h-sources">
+  <header><h2 id="h-sources">Sources</h2><a class="aside" href="/s">All sources</a></header>
+  <div class="cards c3">
+  {%- for c in sources %}
+    <div class="card"><h3><a href="{{ c.href }}">{{ c.name }}</a></h3>{% if !c.blurb.is_empty() %}<p>{{ c.blurb }}</p>{% endif %}<p class="count">{{ c.count }}</p></div>
+  {%- endfor %}
+  </div>
+</section>
+{%- endif %}
+
+<section class="section grid2" aria-label="For people and agents">
+  <div class="stack">
+    <h2>Check it yourself</h2>
+    <p>Each theorem page gives the commands to rebuild the project, replay it through the kernels and check the record of QED's run against the signed head of the log. The <a href="/log">log page</a> shows how to check the head.</p>
+  </div>
+  <div class="stack">
+    <h2>For agents</h2>
+    <p>The same registry is available as a <a href="/api">REST API</a> with an OpenAPI document, and as an <a href="/mcp">MCP server</a> at <code>/mcp</code> with tools to search, read records and submit work. Theorem pages also come as markdown.</p>
+  </div>
+</section>
+</div>
+{% endblock %}

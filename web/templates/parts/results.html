@@ -1,0 +1,19 @@
+{%- if searched %}
+<h2 class="sr-only">Results</h2>
+<p class="count">{{ count }}</p>
+{%- if !rows.is_empty() %}
+{% include "parts/legend.html" %}
+<ul class="tlist">{% for row in rows %}{% include "parts/row.html" %}{% endfor %}</ul>
+<nav class="pager" aria-label="Result pages">{% if let Some(p) = prev %}<a href="{{ p }}" rel="first">First results</a>{% else %}<span></span>{% endif %}{% if let Some(n) = next %}<a href="{{ n }}" rel="next">More results</a>{% endif %}</nav>
+{%- endif %}
+{%- if !semantic.is_empty() %}
+<section class="section mt" aria-labelledby="h-sem">
+  <header><h2 id="h-sem">Similar in meaning</h2><span class="aside">from PISA's declaration search</span></header>
+  <ul class="tlist">{% for row in semantic %}{% include "parts/row.html" %}{% endfor %}</ul>
+</section>
+{%- endif %}
+{%- if let Some(n) = semantic_note %}<p class="small muted mt">{{ n }}</p>{% endif %}
+{%- if rows.is_empty() && semantic.is_empty() %}
+<p class="empty"><span class="sq" aria-hidden="true"></span>Try a shorter name, fewer words, or another field. Theorems that QED has not verified are not listed.</p>
+{%- endif %}
+{%- endif %}

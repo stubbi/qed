@@ -13,6 +13,8 @@ pub mod rekor;
 pub mod run;
 pub mod witness;
 
+pub mod read;
+
 use sha2::{Digest, Sha256};
 
 /// Hex SHA-256 of bytes.

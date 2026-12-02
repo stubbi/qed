@@ -1,0 +1,885 @@
+//! The theorem page: `/t/{project}/{Lean.Name}`.
+
+use std::collections::HashMap;
+
+use askama::Template;
+use axum::extract::{Path, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use qed_core::read::kernels;
+use qed_core::read::theorems::{self, TheoremDetail, TheoremLink};
+use qed_core::read::{fields, is_standard_axiom};
+
+use super::{
+    Chrome, Mark, Meta, PageError, PageResult, breadcrumb_ld, html, markdown, marks, strip_html,
+    wants_markdown,
+};
+use crate::render;
+use crate::state::Shared;
+use crate::util::{self, esc};
+
+pub struct RunRow {
+    pub href: String,
+    pub date: String,
+    pub date_iso: String,
+    pub result: String,
+    pub result_class: &'static str,
+    pub env: String,
+    pub strip: String,
+    pub seq: Option<i64>,
+    pub note: String,
+    pub is_latest: bool,
+}
+
+pub struct LinkView {
+    pub href: String,
+    pub name_html: String,
+    pub statement: String,
+}
+
+pub struct Pkg {
+    pub name: String,
+    pub rev: String,
+    pub short: String,
+    pub href: Option<String>,
+}
+
+/// A definition the theorem uses.
+pub struct DefView {
+    pub name: String,
+    pub kind: String,
+    pub statement: String,
+    pub href: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "theorem.html")]
+pub struct TheoremPage {
+    pub meta: Meta,
+    pub chrome: Chrome,
+    pub name: String,
+    pub name_html: String,
+    pub title: Option<String>,
+    pub conditional: bool,
+    /// Kernels that declined an axiom they do not support.
+    pub declined: usize,
+    pub fixture: bool,
+    pub project: String,
+    pub project_href: String,
+    pub source: String,
+    pub source_href: String,
+    pub verified_on: String,
+    pub verified_iso: String,
+    pub first_verified: String,
+    pub statement_html: String,
+    pub statement_text: String,
+    pub doc_html: Option<String>,
+    pub marks: Vec<Mark>,
+    pub strip_lg: String,
+    pub accepted: usize,
+    pub kernels_total: usize,
+    pub axioms: Vec<String>,
+    pub other_axioms: Vec<String>,
+    pub toolchain: String,
+    pub environment_id: String,
+    pub image_digest: Option<String>,
+    pub verifier_version: String,
+    pub packages: Vec<Pkg>,
+    pub commit: Option<String>,
+    pub commit_short: String,
+    pub commit_href: Option<String>,
+    pub run_href: Option<String>,
+    pub log_seq: Option<i64>,
+    pub runs: Vec<RunRow>,
+    pub module: Option<String>,
+    /// The namespace the name sits in, `Nat.Prime` for `Nat.Prime.two_le`.
+    pub namespace: Option<String>,
+    pub module_field: Option<(String, String)>,
+    pub source_link: Option<String>,
+    pub file_line: Option<String>,
+    pub deps: Vec<LinkView>,
+    pub deps_other: Vec<String>,
+    pub deps_other_more: usize,
+    /// Definitions it uses, from the same run, with their source at the verified commit.
+    pub definitions: Vec<DefView>,
+    /// For a pair read from a repository: its statement and proof files at the commit.
+    pub pair_files: Vec<(String, String, Option<String>)>,
+    pub dependents: Vec<LinkView>,
+    pub dependents_total: i64,
+    pub related: Vec<LinkView>,
+    pub project_licence: String,
+    pub repo_url: Option<String>,
+    /// Who the repository credits, as it records it.
+    pub credit: Option<String>,
+    pub bibtex: String,
+    pub plain_cite: String,
+    pub badge_url: String,
+    pub badge_md: String,
+    pub badge_html: String,
+    pub check: String,
+    pub api_href: String,
+    pub md_href: String,
+    pub pair: bool,
+}
+
+#[derive(Template)]
+#[template(path = "theorem_unlisted.html")]
+pub struct UnlistedPage {
+    pub meta: Meta,
+    pub chrome: Chrome,
+    pub name: String,
+    pub project: String,
+    pub project_href: String,
+    pub status: String,
+    pub run_href: Option<String>,
+    pub run_date: Option<String>,
+    pub reason: Option<String>,
+}
+
+pub async fn get(
+    State(st): State<Shared>,
+    Path((project, name)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let path = util::theorem_path(&project, &name);
+    match inner(&st, &project, &name, &headers).await {
+        Ok(r) => r,
+        Err(e) => e.render(&st, &path),
+    }
+}
+
+async fn inner(st: &Shared, project: &str, name: &str, headers: &HeaderMap) -> PageResult {
+    let mut as_markdown = wants_markdown(headers);
+    let mut found = theorems::detail(&st.db, &format!("{project}/{name}")).await?;
+    if found.is_none()
+        && let Some(stem) = name.strip_suffix(".md")
+    {
+        found = theorems::detail(&st.db, &format!("{project}/{stem}")).await?;
+        as_markdown = found.is_some();
+    }
+    let Some(t) = found else {
+        let filters = qed_core::read::search::Filters::default();
+        let near = qed_core::read::search::search(&st.db, name, &filters, None, 3).await?;
+        let mut links: Vec<(String, String)> = near
+            .rows
+            .iter()
+            .map(|r| {
+                (
+                    format!("{} in {}", r.name, r.project_name),
+                    util::slug_path(&r.slug),
+                )
+            })
+            .collect();
+        links.push((
+            format!("Search for {name}"),
+            format!("/search?q={}", util::q(name)),
+        ));
+        return Err(PageError::not_found_near(
+            format!("QED has no theorem {name} in {project}"),
+            "Only theorems that QED verified have pages. Check the spelling of the Lean name. These are the closest names QED has.",
+            links,
+        ));
+    };
+    let listed = t.status == "verified" || t.status == "conditional";
+    if !listed {
+        return Ok(unlisted(st, &t));
+    }
+    let page = build(st, &t).await?;
+    if as_markdown {
+        return Ok(markdown(
+            theorem_markdown(st, &t, &page),
+            &page.meta.canonical,
+            None,
+        ));
+    }
+    Ok(html(&page, None))
+}
+
+fn unlisted(st: &Shared, t: &TheoremDetail) -> Response {
+    let path = util::theorem_path(&t.project_slug, &t.name);
+    let status = match t.status.as_str() {
+        "failed" => "Its latest verification did not pass, so QED does not list it.",
+        _ => "It has not been verified yet, so QED does not list it.",
+    }
+    .to_string();
+    let meta = Meta::new(
+        st,
+        &path,
+        &format!("{} (not listed)", t.name),
+        &format!("{} in {} is not listed. {}", t.name, t.project_name, status),
+    )
+    .noindex();
+    let page = UnlistedPage {
+        meta,
+        chrome: Chrome::new(
+            st,
+            "",
+            vec![
+                ("QED".into(), "/".into()),
+                (
+                    t.project_name.clone(),
+                    format!("/p/{}", util::seg(&t.project_slug)),
+                ),
+                (t.name.clone(), path.clone()),
+            ],
+        ),
+        name: t.name.clone(),
+        project: t.project_name.clone(),
+        project_href: format!("/p/{}", util::seg(&t.project_slug)),
+        status,
+        run_href: t.verification_id.map(|v| format!("/v/{v}")),
+        run_date: t.finished_at.as_ref().map(util::when),
+        reason: t.verification_reason.clone(),
+    };
+    html(&page, Some("noindex, follow"))
+}
+
+fn link_view(l: &TheoremLink) -> LinkView {
+    LinkView {
+        href: util::slug_path(&l.slug),
+        name_html: super::name_html(&l.name),
+        statement: util::clip(
+            super::list_statement(l.type_text.as_deref().unwrap_or("")),
+            120,
+        ),
+    }
+}
+
+/// Build the page's view model. Shared with the markdown form.
+pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageError> {
+    let path = util::theorem_path(&t.project_slug, &t.name);
+    let uses = t.uses.clone().unwrap_or_default();
+    let dep_links = theorems::by_names(&st.db, &uses, t.project_id).await?;
+    let mut links: HashMap<String, String> = HashMap::new();
+    for l in &dep_links {
+        if l.name != t.name {
+            links.insert(l.name.clone(), util::slug_path(&l.slug));
+        }
+    }
+    let kind = t.kind.clone().unwrap_or_else(|| "theorem".into());
+    let statement_text =
+        render::lean_statement(&kind, &t.name, t.type_text.as_deref().unwrap_or(""));
+    let statement_html = render::link_statement(&statement_text, &links, &uses);
+    let kernels_json = t.kernels.clone().unwrap_or(serde_json::Value::Null);
+    let mk = marks(&kernels_json);
+    let (accepted, _, _) = kernels::summary(&kernels::from_json(&kernels_json));
+    let axioms = t.axioms.clone().unwrap_or_default();
+    let other_axioms: Vec<String> = axioms
+        .iter()
+        .filter(|a| !is_standard_axiom(a))
+        .cloned()
+        .collect();
+    let conditional = t.status == "conditional";
+    let declined = kernels::from_json(&kernels_json)
+        .iter()
+        .filter(|k| k.verdict == kernels::Verdict::Declined)
+        .count();
+    let (dependents, dependents_total) = theorems::dependents(&st.db, &t.name, 24).await?;
+    let related = theorems::related(&st.db, t.id, &t.name, t.module.as_deref(), 8).await?;
+    let runs = theorems::runs(&st.db, t.project_id, &t.name, t.verification_id).await?;
+    let latest_hash = t.type_sha256.clone();
+    let run_rows: Vec<RunRow> = runs
+        .iter()
+        .map(|r| {
+            let rm = marks(&r.kernels);
+            let (cls, label) = match r.result.as_str() {
+                "pass" => ("pass", "Passed"),
+                "fail" => ("fail", "Failed"),
+                _ => ("fault", "No verdict"),
+            };
+            let mut note = String::new();
+            if let (Some(a), Some(b)) = (&r.type_sha256, &latest_hash)
+                && a != b
+            {
+                note = "Statement differed from the current one".into();
+            }
+            if r.fixture {
+                note = if note.is_empty() {
+                    "Development fixture".into()
+                } else {
+                    format!("{note}. Development fixture")
+                };
+            }
+            RunRow {
+                href: format!("/v/{}", r.verification_id),
+                date: util::when(&r.finished_at),
+                date_iso: util::rfc3339(&r.finished_at),
+                result: label.into(),
+                result_class: cls,
+                env: r
+                    .toolchain
+                    .as_deref()
+                    .map(util::lean_version)
+                    .unwrap_or_else(|| r.environment_id.clone().unwrap_or_default()),
+                strip: strip_html(&rm, false),
+                seq: r.log_seq,
+                note,
+                is_latest: Some(r.verification_id) == t.verification_id,
+            }
+        })
+        .collect();
+    let deps: Vec<LinkView> = dep_links
+        .iter()
+        .filter(|l| l.name != t.name)
+        .map(link_view)
+        .collect();
+    let linked: Vec<&str> = dep_links.iter().map(|l| l.name.as_str()).collect();
+    let mut deps_other: Vec<String> = uses
+        .iter()
+        .filter(|u| !linked.contains(&u.as_str()) && *u != &t.name && !is_noise(u))
+        .cloned()
+        .collect();
+    let definitions: Vec<DefView> = match t.verification_id {
+        Some(v) => theorems::definitions(&st.db, v, &deps_other, 30)
+            .await?
+            .into_iter()
+            .map(|d| {
+                let href = match (&t.repository(), &t.commit(), &d.file, &d.module) {
+                    (Some(r), Some(c), Some(f), _) => util::source_url(r, c, f, d.line),
+                    (Some(r), Some(c), None, Some(m)) => {
+                        util::source_url(r, c, &util::module_file(m), d.line)
+                    }
+                    _ => None,
+                };
+                DefView {
+                    statement: crate::render::lean_statement(&d.kind, &d.name, &d.type_text),
+                    name: d.name,
+                    kind: d.kind,
+                    href,
+                }
+            })
+            .collect(),
+        None => vec![],
+    };
+    deps_other.retain(|n| !definitions.iter().any(|d| &d.name == n));
+    let deps_other_more = deps_other.len().saturating_sub(60);
+    deps_other.truncate(60);
+    let pair_files: Vec<(String, String, Option<String>)> =
+        match (&t.candidate_upstream, t.repository(), t.commit()) {
+            (Some(up), Some(r), Some(c)) => [
+                ("Statement file", "statement_path"),
+                ("Proof file", "proof_path"),
+            ]
+            .iter()
+            .filter_map(|(label, key)| {
+                let path = up.get(*key)?.as_str()?.to_string();
+                Some((
+                    label.to_string(),
+                    path.clone(),
+                    util::source_url(&r, &c, &path, None),
+                ))
+            })
+            .collect(),
+            _ => vec![],
+        };
+    let packages: Vec<Pkg> = t
+        .packages
+        .as_ref()
+        .and_then(|p| p.as_object())
+        .map(|o| {
+            o.iter()
+                .map(|(k, v)| {
+                    let rev = v
+                        .as_str()
+                        .map(|s| s.to_string())
+                        .or_else(|| v.get("rev").and_then(|r| r.as_str()).map(|s| s.to_string()))
+                        .unwrap_or_default();
+                    let url = v
+                        .get("url")
+                        .and_then(|u| u.as_str())
+                        .map(|s| s.to_string())
+                        .or_else(|| known_repo(k));
+                    Pkg {
+                        href: url.and_then(|u| util::commit_url(&u, &rev)),
+                        name: k.clone(),
+                        short: util::short(&rev, 12),
+                        rev,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let toolchain = t.toolchain.clone().unwrap_or_default();
+    let commit = t.commit();
+    let repo = t.repository();
+    let file = t
+        .file
+        .clone()
+        .or_else(|| t.module.as_deref().map(util::module_file));
+    let source_link = match (&repo, &commit, &file) {
+        (Some(r), Some(c), Some(f)) => util::source_url(r, c, f, t.line),
+        _ => None,
+    };
+    let file_line = file.as_ref().map(|f| match t.line {
+        Some(l) => format!("{f}, line {l}"),
+        None => f.clone(),
+    });
+    let module_field = t
+        .module
+        .as_deref()
+        .and_then(fields::field_for_module)
+        .or_else(|| t.fields.first().map(|s| s.as_str()))
+        .and_then(fields::field)
+        .map(|f| (f.name.to_string(), format!("/f/{}", f.id)));
+    let verified_on = util::day_opt(&t.last_verified_at);
+    let url = st.cfg.url(&path);
+    let year = t
+        .last_verified_at
+        .map(|d| d.format("%Y").to_string())
+        .unwrap_or_default();
+    let commit_short = commit
+        .as_deref()
+        .map(|c| util::short(c, 12))
+        .unwrap_or_default();
+    let pair = t.candidate_kind.as_deref() == Some("pair");
+    let where_text = match (&t.module, pair) {
+        (Some(m), false) => format!("module {m}"),
+        (_, true) => "challenge and solution files".into(),
+        _ => "project".into(),
+    };
+    let key = format!("qed:{}:{}", t.project_slug, t.name).replace(['{', '}', ',', ' '], "");
+    let condition = if conditional {
+        format!(", conditional on {}", other_axioms.join(", "))
+    } else {
+        String::new()
+    };
+    let bibtex = format!(
+        "@misc{{{key},\n  title        = {{{{{}}}}},\n  author       = {{{{{} contributors}}}},\n  howpublished = {{Lean 4 theorem in {}, {}, commit {}}},\n  note         = {{Verified by QED on {}{}, verification {}{}. QED checked the Lean statement only.}},\n  year         = {{{year}}},\n  url          = {{{url}}}\n}}",
+        render::tex(&t.name),
+        render::tex(&t.project_name),
+        render::tex(&t.project_name),
+        render::tex(&where_text),
+        commit_short,
+        t.last_verified_at
+            .as_ref()
+            .map(util::iso_day)
+            .unwrap_or_default(),
+        render::tex(&condition),
+        t.verification_id.map(|v| v.to_string()).unwrap_or_default(),
+        t.log_seq
+            .map(|s| format!(", log entry {s}"))
+            .unwrap_or_default(),
+    );
+    let plain_cite = format!(
+        "{}. Lean 4 theorem in {} ({}, commit {}). Verified by QED on {}{condition}. {}",
+        t.name, t.project_name, where_text, commit_short, verified_on, url
+    );
+    let badge_path = format!(
+        "/badge/{}/{}.svg",
+        util::seg(&t.project_slug),
+        util::seg(&t.name)
+    );
+    let badge_url = st.cfg.url(&badge_path);
+    let badge_alt = if conditional {
+        "Verified by QED, conditional"
+    } else {
+        "Verified by QED"
+    };
+    let badge_md = format!("[![{badge_alt}]({badge_url})]({url})");
+    let badge_html = format!(
+        "<a href=\"{url}\"><img src=\"{badge_url}\" alt=\"{badge_alt}\" height=\"20\"></a>"
+    );
+    let check = check_commands(st, t, &toolchain, pair);
+    let title_text = t
+        .title
+        .clone()
+        .or_else(|| t.docstring.as_deref().map(first_sentence));
+    let crumbs = vec![
+        ("QED".to_string(), "/".to_string()),
+        (
+            t.project_name.clone(),
+            format!("/p/{}", util::seg(&t.project_slug)),
+        ),
+        (t.name.clone(), path.clone()),
+    ];
+    let mut description = format!(
+        "{} in {}, verified by QED on {}. Lean statement: {}",
+        t.name,
+        t.project_name,
+        verified_on,
+        util::clip(t.type_text.as_deref().unwrap_or(""), 140)
+    );
+    if t.status == "conditional" {
+        description.push_str(&format!(" Conditional on {}.", other_axioms.join(", ")));
+    }
+    let mut meta = Meta::new(st, &path, &t.name, &description);
+    meta.title = format!("{} · {} · QED", t.name, t.project_name);
+    meta.og_type = "article";
+    meta.og_image = st.cfg.url(&format!(
+        "/og/t/{}/{}.png",
+        util::seg(&t.project_slug),
+        util::seg(&t.name)
+    ));
+    meta.og_image_alt = format!(
+        "QED. {} in {}, verified on {}.",
+        t.name, t.project_name, verified_on
+    );
+    meta.markdown = Some(format!("{path}.md"));
+    let ld = serde_json::json!({
+        "@context": "https://schema.org",
+        "@graph": [
+            {
+                "@type": ["CreativeWork", "SoftwareSourceCode"],
+                "@id": format!("{url}#theorem"),
+                "name": t.name,
+                "headline": t.name,
+                "alternativeHeadline": title_text,
+                "description": description,
+                "url": url,
+                "programmingLanguage": {"@type": "ComputerLanguage", "name": "Lean 4", "url": "https://lean-lang.org"},
+                "text": statement_text,
+                "codeRepository": repo,
+                "isPartOf": {"@type": "SoftwareSourceCode", "name": t.project_name, "url": st.cfg.url(&format!("/p/{}", util::seg(&t.project_slug))), "codeRepository": t.repository()},
+                "license": t.project_licence.as_ref().map(|l| format!("https://spdx.org/licenses/{l}.html")),
+                "dateModified": t.last_verified_at.as_ref().map(util::rfc3339),
+                "datePublished": t.first_verified_at.as_ref().map(util::rfc3339),
+                "about": module_field.as_ref().map(|f| serde_json::json!({"@type": "Thing", "name": f.0})),
+                "subjectOf": t.verification_id.map(|v| serde_json::json!({"@type": "CreativeWork", "name": format!("QED verification {v}"), "url": st.cfg.url(&format!("/v/{v}"))})),
+                "isAccessibleForFree": true
+            },
+            breadcrumb_ld(st, &crumbs)
+        ]
+    });
+    let meta = meta.ld(ld);
+    Ok(TheoremPage {
+        meta,
+        chrome: Chrome::new(st, "", crumbs),
+        name: t.name.clone(),
+        name_html: super::name_html(&t.name),
+        title: title_text,
+        conditional,
+        declined,
+        fixture: t.fixture.unwrap_or(false),
+        project: t.project_name.clone(),
+        project_href: format!("/p/{}", util::seg(&t.project_slug)),
+        source: t.source_name.clone(),
+        source_href: format!("/s/{}", util::seg(&t.source_id)),
+        verified_on,
+        verified_iso: t
+            .last_verified_at
+            .as_ref()
+            .map(util::rfc3339)
+            .unwrap_or_default(),
+        first_verified: util::day_opt(&t.first_verified_at),
+        statement_html,
+        statement_text,
+        doc_html: t
+            .docstring
+            .as_deref()
+            .filter(|d| !d.trim().is_empty())
+            .map(render::docstring),
+        accepted,
+        kernels_total: mk.len(),
+        strip_lg: strip_html(&mk, true),
+        marks: mk,
+        axioms,
+        other_axioms,
+        toolchain,
+        environment_id: t.environment_id.clone().unwrap_or_default(),
+        image_digest: t.image_digest.clone(),
+        verifier_version: t.verifier_version.clone().unwrap_or_default(),
+        packages,
+        commit_href: match (&repo, &commit) {
+            (Some(r), Some(c)) => util::commit_url(r, c),
+            _ => None,
+        },
+        commit_short: commit
+            .as_deref()
+            .map(|c| util::short(c, 12))
+            .unwrap_or_default(),
+        commit,
+        run_href: t.verification_id.map(|v| format!("/v/{v}")),
+        log_seq: t.log_seq,
+        runs: run_rows,
+        module: t.module.clone(),
+        namespace: t.name.rsplit_once('.').map(|(ns, _)| ns.to_string()),
+        module_field,
+        source_link,
+        file_line,
+        deps,
+        deps_other,
+        deps_other_more,
+        definitions,
+        pair_files,
+        dependents: dependents.iter().map(link_view).collect(),
+        dependents_total,
+        related: related.iter().map(link_view).collect(),
+        project_licence: t
+            .project_licence
+            .clone()
+            .or_else(|| t.source_licence.clone())
+            .unwrap_or_else(|| "not stated".into()),
+        repo_url: repo,
+        credit: t.candidate_credit.as_ref().and_then(credit_text),
+        bibtex,
+        plain_cite,
+        badge_url,
+        badge_md,
+        badge_html,
+        check,
+        api_href: format!(
+            "/api/v1/theorems/{}/{}",
+            util::seg(&t.project_slug),
+            util::seg(&t.name)
+        ),
+        md_href: format!("{path}.md"),
+        pair,
+    })
+}
+
+/// Names of instances, structures and notation classes that clutter a dependency list.
+fn is_noise(name: &str) -> bool {
+    let last = name.rsplit('.').next().unwrap_or(name);
+    last.starts_with("inst")
+        || last.starts_with("_")
+        || name.starts_with("Lean.")
+        || last.contains("_proof_")
+        || matches!(
+            name,
+            "Eq" | "Eq.refl"
+                | "Eq.mpr"
+                | "Eq.mp"
+                | "id"
+                | "congrArg"
+                | "Iff"
+                | "And"
+                | "Or"
+                | "Not"
+                | "True"
+                | "False"
+                | "Exists"
+                | "Nat"
+                | "Int"
+                | "Real"
+                | "OfNat.ofNat"
+                | "HAdd.hAdd"
+                | "HMul.hMul"
+                | "HSub.hSub"
+                | "HDiv.hDiv"
+                | "HPow.hPow"
+                | "LE.le"
+                | "LT.lt"
+                | "Ne"
+                | "of_eq_true"
+                | "eq_self"
+                | "Eq.trans"
+                | "Eq.symm"
+        )
+}
+
+fn known_repo(pkg: &str) -> Option<String> {
+    Some(match pkg.to_ascii_lowercase().as_str() {
+        "mathlib" => "https://github.com/leanprover-community/mathlib4".into(),
+        "batteries" => "https://github.com/leanprover-community/batteries".into(),
+        "aesop" => "https://github.com/leanprover-community/aesop".into(),
+        "physlib" => "https://github.com/leanprover-community/physlib".into(),
+        "cslib" => "https://github.com/leanprover/cslib".into(),
+        "qq" => "https://github.com/leanprover-community/quote4".into(),
+        "plausible" => "https://github.com/leanprover-community/plausible".into(),
+        "proofwidgets" => "https://github.com/leanprover-community/ProofWidgets4".into(),
+        "importgraph" => "https://github.com/leanprover-community/import-graph".into(),
+        "leansearchclient" => "https://github.com/leanprover-community/LeanSearchClient".into(),
+        _ => return None,
+    })
+}
+
+fn first_sentence(doc: &str) -> String {
+    let d = doc.replace(['\n'], " ");
+    let d = d.replace("**", "").replace('`', "");
+    let end = d.find(". ").map(|i| i + 1).unwrap_or(d.len());
+    util::clip(d[..end].trim(), 160)
+}
+
+/// `solver Ada, agent x, model y` from a repository's own credit record.
+fn credit_text(c: &serde_json::Value) -> Option<String> {
+    let parts: Vec<String> = ["author", "authors", "solver", "agent", "model"]
+        .iter()
+        .filter_map(|k| {
+            let v = c.get(*k)?;
+            let text = match v {
+                serde_json::Value::String(s) => s.trim().to_string(),
+                serde_json::Value::Array(a) => a
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                _ => return None,
+            };
+            (!text.is_empty()).then(|| format!("{} {text}", k.trim_end_matches('s')))
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+fn check_commands(st: &Shared, t: &TheoremDetail, toolchain: &str, pair: bool) -> String {
+    let commit = t.commit().unwrap_or_else(|| "<commit>".into());
+    let repo = t.repository().unwrap_or_else(|| "<repository>".into());
+    let dir = repo
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .rsplit('/')
+        .next()
+        .unwrap_or("project")
+        .to_string();
+    let module = t.module.clone().unwrap_or_else(|| "<Module>".into());
+    let v = t.verification_id.map(|v| v.to_string()).unwrap_or_default();
+    let mut s = String::new();
+    if pair && t.candidate_has_files == Some(true) {
+        s.push_str(&format!(
+            "# Download the challenge and the solution QED checked\ncurl -sO {origin}/api/v1/verifications/{v}/files/Challenge.lean\ncurl -sO {origin}/api/v1/verifications/{v}/files/Solution.lean\n# Check the solution with the same toolchain ({toolchain})\nlake env lean Solution.lean\n",
+            origin = st.cfg.origin
+        ));
+    } else if pair {
+        let up = t.candidate_upstream.clone().unwrap_or_default();
+        let repo = up
+            .get("repo")
+            .and_then(|r| r.as_str())
+            .unwrap_or("<repository>");
+        let commit = up
+            .get("commit")
+            .and_then(|r| r.as_str())
+            .unwrap_or("<commit>");
+        let dir = repo
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("project");
+        let proof = up
+            .get("proof_path")
+            .and_then(|p| p.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| "<proof file>".into());
+        s.push_str(&format!(
+            "# Fetch the repository at the commit QED read\ngit clone --filter=blob:none {repo} && cd {dir}\ngit checkout {commit}\n# Check the proof file against its statement with the same toolchain ({toolchain})\nlake exe cache get\nlake env lean {proof}\n"
+        ));
+    } else {
+        s.push_str(&format!(
+            "# Fetch the project at the commit QED verified\ngit clone {repo} && cd {dir}\ngit checkout {commit}\n# Build the module with the project's own toolchain ({toolchain})\n{cache}lake build {module}\n",
+            cache = if t.project_slug == "mathlib" { "lake exe cache get\n" } else { "" }
+        ));
+    }
+    // A pair read from a repository is checked by compiling its proof file above; the others get a
+    // separate file that prints the statement and its axioms.
+    if !pair || t.candidate_has_files == Some(true) {
+        let import = if pair {
+            "Solution".to_string()
+        } else {
+            module.clone()
+        };
+        s.push_str(&format!(
+            "# Print the statement and the axioms it rests on\nprintf 'import {import}\\n#check @{name}\\n#print axioms {name}\\n' > Check.lean\nlake env lean Check.lean\n",
+            name = t.name
+        ));
+    }
+    if !pair {
+        s.push_str(&format!("# Replay the module's declarations through Lean's kernel\nlake env leanchecker {module}\n"));
+    }
+    s.push_str(&format!(
+        "# Check QED's record: this prints the attestation's SHA-256\ncurl -s {origin}/api/v1/verifications/{v} | jq -cjS '.attestation | del(.attestation_sha256)' | sha256sum\n",
+        origin = st.cfg.origin
+    ));
+    if let Some(h) = &t.attestation_sha256 {
+        s.push_str(&format!("# It should equal {h}\n"));
+    }
+    s
+}
+
+/// The markdown form of the page.
+fn theorem_markdown(st: &Shared, t: &TheoremDetail, p: &TheoremPage) -> String {
+    let mut md = format!("# {}\n\n", t.name);
+    md.push_str(&format!(
+        "Status: {}. Verified by QED on {}. Project: {} ({}{}).\n\n",
+        if p.conditional {
+            "verified, conditional"
+        } else {
+            "verified"
+        },
+        p.verified_on,
+        t.project_name,
+        st.cfg.url(&p.project_href),
+        p.commit
+            .as_deref()
+            .map(|c| format!(", commit {c}"))
+            .unwrap_or_default()
+    ));
+    md.push_str("QED checked this Lean statement. It did not check whether the statement means what its authors or any informal text say.\n\n");
+    md.push_str(&format!(
+        "## Statement\n\n```lean\n{}\n```\n\n",
+        p.statement_text
+    ));
+    if let Some(d) = &t.docstring {
+        md.push_str(&format!("## The author's docstring\n\n{}\n\n", d.trim()));
+    }
+    md.push_str("## Kernels\n\n");
+    for m in &p.marks {
+        md.push_str(&format!(
+            "- {}: {}{}\n",
+            m.name,
+            m.verdict,
+            if m.detail.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", m.detail)
+            }
+        ));
+    }
+    md.push_str(&format!(
+        "\n## Axioms\n\n{}\n\n",
+        if p.axioms.is_empty() {
+            "None.".to_string()
+        } else {
+            p.axioms.join(", ")
+        }
+    ));
+    md.push_str(&format!("## Environment\n\n- Toolchain: {}\n", p.toolchain));
+    for pk in &p.packages {
+        md.push_str(&format!("- {}: {}\n", pk.name, pk.rev));
+    }
+    if let Some(r) = &p.run_href {
+        md.push_str(&format!(
+            "\n## Verification\n\n- Record: {}\n",
+            st.cfg.url(r)
+        ));
+    }
+    if let Some(s) = p.log_seq {
+        md.push_str(&format!(
+            "- Log entry: {}\n",
+            st.cfg.url(&format!("/log/{s}"))
+        ));
+    }
+    if !p.deps.is_empty() {
+        md.push_str("\n## Uses these listed theorems\n\n");
+        for d in &p.deps {
+            md.push_str(&format!("- {}{}\n", st.cfg.origin, d.href));
+        }
+    }
+    md.push_str(&format!(
+        "\n## Cite\n\n```bibtex\n{}\n```\n\n## Check it yourself\n\n```sh\n{}```\n",
+        p.bibtex, p.check
+    ));
+    md
+}
+
+/// Escape a string for an HTML attribute; used by the template for data attributes.
+pub fn attr(s: &str) -> String {
+    esc(s)
+}
+
+/// The markdown form of a listed theorem's page, for MCP resources. `None` when not listed.
+pub async fn markdown_for(
+    st: &Shared,
+    project: &str,
+    name: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let Some(t) = theorems::detail(&st.db, &format!("{project}/{name}")).await? else {
+        return Ok(None);
+    };
+    if t.status != "verified" && t.status != "conditional" {
+        return Ok(None);
+    }
+    match build(st, &t).await {
+        Ok(page) => Ok(Some(theorem_markdown(st, &t, &page))),
+        Err(PageError::Db(e)) => Err(e),
+        Err(_) => Ok(None),
+    }
+}

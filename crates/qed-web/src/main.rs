@@ -1,3 +1,89 @@
-fn main() {
-    println!("qed-web");
+//! `qed-web`: serve the site. `qed-web server-json` prints the MCP Registry record instead.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use qed_web::{config::Config, pisa, state::AppState};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,sqlx=warn".into()),
+        )
+        .init();
+    let cfg = Config::from_env()?;
+    if std::env::args().nth(1).as_deref() == Some("server-json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&qed_web::mcp::server_json(&cfg.origin))?
+        );
+        return Ok(());
+    }
+    let db = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(16)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect(&cfg.database_url)
+        .await?;
+    let fixtures: bool = sqlx::query_scalar(
+        "select exists (select 1 from verifications where attestation->>'fixture' = 'true')",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap_or(false);
+    if cfg.production && fixtures {
+        anyhow::bail!(
+            "refusing to start: QED_ENV is production and the database holds development fixtures written by qed-seed"
+        );
+    }
+    // The fake PISA searches the names of listed theorems; the real one has its own index.
+    let names: Vec<(String, String)> = if cfg.pisa_url.is_none() {
+        sqlx::query_as("select t.name, coalesce(d.type_text, '') from theorems t left join declarations d on d.id = t.latest_declaration_id where t.status in ('verified', 'conditional') limit 50000")
+            .fetch_all(&db)
+            .await
+            .unwrap_or_default()
+    } else {
+        vec![]
+    };
+    let pisa = pisa::from_config(cfg.pisa_url.as_deref(), names);
+    let bind = cfg.bind;
+    let st = Arc::new(AppState::new(db, cfg, pisa));
+    st.set_fixtures(fixtures);
+    tokio::spawn(refresh_summaries(st.clone()));
+    let app = qed_web::app(st);
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    tracing::info!(%bind, fixtures, "qed-web listening");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await?;
+    Ok(())
+}
+
+/// Recompute the summary views behind every count on the site, now and then every
+/// `QED_STATS_REFRESH_SECS` (300 by default). One replica does it at a time.
+async fn refresh_summaries(st: Arc<AppState>) {
+    let every = std::env::var("QED_STATS_REFRESH_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v >= 10)
+        .unwrap_or(300);
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(every));
+    loop {
+        tick.tick().await;
+        let started = std::time::Instant::now();
+        match qed_core::read::stats::refresh(&st.db).await {
+            Ok(true) => tracing::info!(
+                seconds = started.elapsed().as_secs_f64(),
+                "summary views refreshed"
+            ),
+            Ok(false) => tracing::debug!("another process is refreshing the summary views"),
+            Err(e) => tracing::warn!(error = %e, "refreshing the summary views failed"),
+        }
+    }
 }
