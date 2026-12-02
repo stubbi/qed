@@ -64,7 +64,7 @@ directories), and ScienceHub notebooks that run Lean use it too.
    source, and gets model reviews from providers other than the one that wrote it. Pages say plainly
    that QED's agent wrote the formalization. Statements without proofs are listed as targets.
 3. **DOIs.** QED records get DOIs through DataCite under Aqora's membership, and link the paper's
-   own DOI (ADR 0002).
+   own DOI (ADR 0002). Every verified entry gets one.
 
 ## Following and collaboration
 
