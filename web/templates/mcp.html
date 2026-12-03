@@ -21,12 +21,13 @@
     </tbody>
   </table></div>
   <p>Read-only tools say so in their annotations. Each tool checks its arguments against its input schema. A tool that fails returns <code>isError</code> with a code, a message that says what went wrong, and what to do next.</p>
+  <p id="detail">The tools that return theorems, runs and projects take <code>detail</code>: <code>concise</code> or <code>full</code>. Lists are concise unless asked otherwise, single reads full. A concise theorem has its name, project, page, statement, status, the date of the run behind the status (<code>checked_at</code>), <code>polarity</code> and non-standard axioms; <code>full</code> adds the ids and evidence that follow-up calls take. <code>get_theorems</code> reads up to 100 theorems in one call and <code>find_statements</code> asks about up to 50 statements, with one answer for each, in order.</p>
 
   <h2 id="resources">Resources</h2>
   <p>Each verified theorem is a resource at its page address, <code>{{ origin }}/t/{project}/{name}</code>, returned as markdown. <code>resources/list</code> gives the most recently verified ones; the resource template covers the rest.</p>
 
   <h2 id="limits">Limits</h2>
-  <p>300 MCP requests a minute per client address, and within them the REST API's limits: 20 submissions an hour and 10 Lean checks a minute.</p>
+  <p>300 MCP requests a minute per client address, and within them the REST API's limits: 20 submissions an hour and 10 Lean checks a minute. Each HTTP request counts one; a batch counts one request per reference or statement. A request over the limit gets <code>429</code> with <code>Retry-After</code>; a batch that does not fit in what is left returns <code>isError</code> with code <code>rate_limited</code>.</p>
 </article>
 <aside class="rail" aria-label="On this page">
   <section><h2 class="eyebrow">On this page</h2><ul class="links plain"><li><a href="#connect">Connect</a></li><li><a href="#tools">Tools</a></li><li><a href="#resources">Resources</a></li><li><a href="#limits">Limits</a></li></ul></section>

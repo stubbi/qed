@@ -329,7 +329,7 @@ pub async fn page_markdown(
                 }
             }
             md.push_str(&format!(
-                "\nThe theorem list takes q, project, field, status, sort, first_verified_after, verified_after, limit (1 to 100) and cursor. Before proving a statement, ask GET {o}/api/v1/statements/find?statement=... whether QED has verified it.\n\nErrors: {{\"error\": {{\"code\", \"message\", \"next\"}}}}. Codes: bad_request 400, not_found 404, invalid 422 (with fields), not_supported 422, rate_limited 429, unavailable 503, internal 500. Limits per address: 600 reads a minute, 20 submissions an hour, 10 checks a minute, with RateLimit-* headers.\n"
+                "\nThe theorem list takes q, project, field, status, sort, first_verified_after, verified_after, limit (1 to 100), cursor and fields. Before proving a statement, ask GET {o}/api/v1/statements/find?statement=... whether QED has verified it.\n\nEvery read of records takes fields, a comma-separated list of the fields of each record to send, such as fields=name,statement. A theorem keeps status, checked_at (when the run behind the status finished) and polarity whatever fields names; an unknown field answers 400 with the list of fields. POST {o}/api/v1/theorems/batch reads up to 100 theorems, {{\"theorems\": [{{\"project\", \"name\"}}]}}, and POST {o}/api/v1/statements/find/batch asks about up to 50 statements, {{\"statements\": [{{\"statement\"}}]}}: one answer per item, in order, the record or an error.\n\nErrors: {{\"error\": {{\"code\", \"message\", \"next\"}}}}. Codes: bad_request 400, not_found 404, invalid 422 (with fields), not_supported 422, rate_limited 429, unavailable 503, internal 500. Limits per address: 600 reads a minute, where a batch counts one read per item, 20 submissions an hour, 10 checks a minute, with RateLimit-* headers.\n"
             ));
             md
         }
@@ -341,7 +341,7 @@ pub async fn page_markdown(
                 md.push_str(&format!("- {name}: {description}\n"));
             }
             md.push_str(&format!(
-                "\nEvery tool checks its arguments against its input schema and answers with structured content that matches its output schema. A failed call sets isError and returns error with code, message and next.\n\nResources: {o}/t/{{project}}/{{name}} as markdown.\n"
+                "\nEvery tool checks its arguments against its input schema and answers with structured content that matches its output schema. A failed call sets isError and returns error with code, message and next.\n\nThe tools that return theorems, runs and projects take detail, concise or full. Lists are concise unless asked otherwise, single reads full; each tool's input schema says what concise sends. Every theorem keeps status, checked_at and polarity. A batch counts one request per item against the 300 MCP requests a minute.\n\nResources: {o}/t/{{project}}/{{name}} as markdown.\n"
             ));
             md
         }
