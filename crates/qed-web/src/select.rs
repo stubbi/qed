@@ -28,9 +28,10 @@ use serde_json::Value;
 
 use crate::api::ApiError;
 
-/// The longest `fields` value QED reads, in bytes. Every record's field names together are
-/// shorter, so a longer value names a field twice or one that does not exist; refusing it first
-/// keeps the work a request can cause small, whatever it sends.
+/// The longest `fields` value QED reads, in characters, as the schemas' `maxLength` counts them.
+/// Every record's field names together are shorter, so a longer value names a field twice or one
+/// that does not exist; refusing it first keeps the work a request can cause small, whatever it
+/// sends.
 pub const MAX_FIELDS: usize = 1_000;
 
 /// The mark on a type that `fields` selects from; its value names the record in messages.
@@ -133,11 +134,12 @@ impl Pick {
     /// it has.
     pub fn fields(list: Option<&str>, shape: &Shape) -> Result<Pick, ApiError> {
         let list = list.unwrap_or_default();
-        if list.len() > MAX_FIELDS {
+        // A character is at most 4 bytes, so a short value needs no count.
+        if list.len() > MAX_FIELDS && list.chars().count() > MAX_FIELDS {
             return Err(ApiError::bad_request(
                 format!(
-                    "fields is {} bytes long; QED reads at most {MAX_FIELDS}.",
-                    list.len()
+                    "fields is {} characters long; QED reads at most {MAX_FIELDS}.",
+                    list.chars().count()
                 ),
                 format!(
                     "Name each field once, comma-separated. A {} has: {}.",
@@ -322,11 +324,17 @@ impl<T: Selectable> JsonSchema for FieldNames<T> {
     }
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let shape = T::shape();
+        let always = if shape.always.is_empty() {
+            String::new()
+        } else {
+            format!(" {} come in every answer.", words(&shape.always))
+        };
         json_schema!({
-            "description": format!("The fields of each {} to send: a comma-separated string or an array of names. Every field when left out.", T::shape().record),
+            "description": format!("The fields of each {} to send: a comma-separated string or an array of names. Every field when left out.{always}", shape.record),
             "anyOf": [
                 {"type": "string", "maxLength": MAX_FIELDS},
-                {"type": "array", "items": {"type": "string", "enum": T::shape().fields}}
+                {"type": "array", "items": {"type": "string", "enum": shape.fields}}
             ]
         })
     }
@@ -498,8 +506,12 @@ mod tests {
         );
         assert_eq!(
             e.message,
-            "fields is 2000000 bytes long; QED reads at most 1000."
+            "fields is 2000000 characters long; QED reads at most 1000."
         );
+        // The bound counts characters, as the schema's maxLength does.
+        let wide = "é".repeat(MAX_FIELDS);
+        let e = Pick::fields(Some(&wide), &s).expect_err("unknown, not too long");
+        assert!(e.message.starts_with("There is no field"), "{}", e.message);
         assert!(e.message.len() < 200 && e.next.contains("extra, name, score, status"));
         // Just under the bound, an unknown name is echoed cut short and matched cheaply.
         let long = "y".repeat(MAX_FIELDS);

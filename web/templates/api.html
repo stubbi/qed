@@ -24,7 +24,7 @@ curl -s {{ origin }}/api/v1/theorems/{{ example }} | jq '{name, statement, statu
   -d '{"kind": "repository", "repository": "https://github.com/owner/project", "commit": "0123456789abcdef0123456789abcdef01234567"}'</pre>
 
   <h2 id="fields">Fewer fields, many at once</h2>
-  <p>Every read of records takes <code>fields</code>, a comma-separated list of the fields of each record to send. Each theorem keeps its <code>status</code>, <code>checked_at</code> (when the run behind the status finished) and <code>polarity</code> whatever <code>fields</code> names. An unknown field answers <code>400</code> with the list of fields. A request body is at most 2 MB.</p>
+  <p>Every read of records takes <code>fields</code>, a comma-separated list of the fields of each record to send. Each theorem keeps {% for f in always %}{% if loop.last %} and {% else %}{% if !loop.first %}, {% endif %}{% endif %}<code>{{ f }}</code>{% endfor %} whatever <code>fields</code> names, where <code>checked_at</code> is when the run behind the status finished. An unknown field answers <code>400</code> with the list of fields. A request body is at most 2 MB.</p>
   <pre class="cmd" tabindex="0">curl -s '{{ origin }}/api/v1/theorems?q=prime&amp;fields=name,statement'</pre>
   <p><code>POST /api/v1/theorems/batch</code> reads up to 100 theorems by project and name, and <code>POST /api/v1/statements/find/batch</code> asks about up to 50 statements. Each answers once per item, in order: the record, or an error with a code, a message and what to do next.</p>
   <pre class="cmd" tabindex="0">curl -s -X POST {{ origin }}/api/v1/theorems/batch -H 'content-type: application/json' \

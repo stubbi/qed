@@ -1001,7 +1001,7 @@ async fn long_inputs_are_refused_cheaply() {
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{path}");
         let e = &json(&r)["error"];
         assert_eq!(
-            e["message"], "fields is 1000000 bytes long; QED reads at most 1000.",
+            e["message"], "fields is 1000000 characters long; QED reads at most 1000.",
             "{path}"
         );
         assert!(
@@ -1044,7 +1044,7 @@ async fn long_inputs_are_refused_cheaply() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
     assert!(
         r.body
-            .contains("The query is 600 bytes long; QED reads at most 300."),
+            .contains("The query is 600 characters long; QED reads at most 300."),
         "{}",
         r.body
     );
@@ -1075,11 +1075,11 @@ async fn long_inputs_are_refused_cheaply() {
     let items = json(&r)["items"].clone();
     assert_eq!(
         items[0]["error"]["message"],
-        "The name is 1001 bytes long; QED reads at most 1000."
+        "The name is 1001 characters long; QED reads at most 1000."
     );
     assert_eq!(
         items[1]["error"]["message"],
-        "The project is 201 bytes long; QED reads at most 200."
+        "The project is 201 characters long; QED reads at most 200."
     );
     assert_eq!(items[2]["name"], "Nat.exists_infinite_primes");
     let r = send(
@@ -1349,4 +1349,261 @@ fn concise_fields_agree_and_the_docs_name_them() {
             }
         }
     }
+}
+
+/// Limits count characters, as the published schemas' `maxLength` does: a query or statement of
+/// Lean symbols within the limit is never refused (review round 2, R2-1).
+#[tokio::test]
+async fn limits_count_characters_as_the_schemas_do() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let ip = "10.7.0.13";
+    // 225 characters, 375 bytes: within q's maxLength of 300.
+    let q = "∀ x ∈ ℕ, ".repeat(25);
+    assert!(q.chars().count() <= 300 && q.len() > 300);
+    let path = format!(
+        "/api/v1/theorems?q={}",
+        percent_encoding::utf8_percent_encode(&q, percent_encoding::NON_ALPHANUMERIC)
+    );
+    let r = send(&a, "GET", &path, None, ip).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let res = tool(&a, "search_theorems", json!({"query": q}), ip).await;
+    assert_ne!(res["isError"], true, "{res}");
+    // 301 such characters are refused, in characters.
+    let over = "∀".repeat(301);
+    let res = tool(&a, "search_theorems", json!({"query": over}), ip).await;
+    assert_eq!(res["isError"], true, "{res}");
+    let r = send(
+        &a,
+        "GET",
+        &format!(
+            "/api/v1/theorems?q={}",
+            percent_encoding::utf8_percent_encode(&over, percent_encoding::NON_ALPHANUMERIC)
+        ),
+        None,
+        ip,
+    )
+    .await;
+    assert!(
+        r.body
+            .contains("The query is 301 characters long; QED reads at most 300."),
+        "{}",
+        r.body
+    );
+    // A statement of 14,416 characters and more than 20,000 bytes: within its maxLength of 20,000.
+    let statement = format!("theorem t : {}", "∀ n : ℕ, n ≤ n → ".repeat(848));
+    assert!(statement.chars().count() < 20_000 && statement.len() > 20_000);
+    let r = send(
+        &a,
+        "POST",
+        "/api/v1/statements/find",
+        Some(json!({"statement": statement, "limit": 1})),
+        ip,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = send(
+        &a,
+        "POST",
+        "/api/v1/statements/find/batch",
+        Some(json!({"statements": [{"statement": statement}]})),
+        ip,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(json(&r)["items"][0]["answer"].is_string(), "{}", r.body);
+    let res = tool(
+        &a,
+        "find_statements",
+        json!({"statements": [{"statement": statement}]}),
+        ip,
+    )
+    .await;
+    assert!(
+        res["structuredContent"]["items"][0]["answer"].is_string(),
+        "{res}"
+    );
+    db.drop().await;
+}
+
+/// `POST /api/v1/statements/find` takes `fields` as the batch bodies do, a repeated `fields`
+/// parameter says to send one list, and a miss with a long name suggests a search QED takes
+/// (review round 2, R2-3, R2-8, R2-4).
+#[tokio::test]
+async fn fields_forms_and_long_misses_answer_what_works() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let ip = "10.7.0.14";
+    let r = send(
+        &a,
+        "POST",
+        "/api/v1/statements/find",
+        Some(json!({"statement": "theorem t : 2 ^ 10 = 1024", "fields": ["name", "project"]})),
+        ip,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        keys(&json(&r)["exact"][0]),
+        set(&[
+            "name",
+            "project",
+            "match",
+            "status",
+            "checked_at",
+            "polarity"
+        ])
+    );
+    let r = send(
+        &a,
+        "GET",
+        "/api/v1/statements/find?statement=theorem+t+%3A+2+%5E+10+%3D+1024&fields=name",
+        None,
+        ip,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = send(
+        &a,
+        "GET",
+        "/api/v1/theorems/mathlib/Nat.Prime.two_le?fields=name&fields=slug",
+        None,
+        ip,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(
+        json(&r)["error"]["next"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Send each parameter once."),
+        "{}",
+        r.body
+    );
+
+    // An 803-character name: the near-name search and the suggested one use its last parts.
+    let name = format!("{}bar", "Foo.".repeat(200));
+    let r = send(
+        &a,
+        "GET",
+        &format!("/api/v1/theorems/mathlib/{name}"),
+        None,
+        ip,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+    let next = json(&r)["error"]["next"].as_str().unwrap_or("").to_string();
+    let q = next
+        .split("q=")
+        .nth(1)
+        .and_then(|rest| rest.split(". ").next())
+        .expect("a search in next");
+    let suggested = percent_encoding::percent_decode_str(q)
+        .decode_utf8_lossy()
+        .to_string();
+    assert!(suggested.chars().count() <= 300, "{suggested}");
+    assert!(suggested.ends_with("Foo.bar"), "{suggested}");
+    let r = send(&a, "GET", &format!("/api/v1/theorems?q={q}"), None, ip).await;
+    assert_eq!(r.status, StatusCode::OK, "the suggested search: {}", r.body);
+    let res = tool(
+        &a,
+        "get_theorems",
+        json!({"theorems": [{"project": "mathlib", "name": name}]}),
+        ip,
+    )
+    .await;
+    let mcp_next = res["structuredContent"]["items"][0]["error"]["next"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let query = mcp_next.split('"').nth(1).expect("a query in next");
+    assert_eq!(query, suggested, "{mcp_next}");
+    db.drop().await;
+}
+
+/// Over MCP an input error names the tool to call, and the public pages date the change and take
+/// the always-sent fields from the marks (review round 2, R2-5, R2-6, R2-7, R2-9).
+#[tokio::test]
+async fn mcp_errors_and_pages_say_what_holds() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let ip = "10.7.0.15";
+    let res = tool(
+        &a,
+        "get_theorems",
+        json!({"theorems": [{"project": "m".repeat(201), "name": "x"}]}),
+        ip,
+    )
+    .await;
+    assert_eq!(
+        res["structuredContent"]["items"][0]["error"]["next"],
+        "Call list_projects for every project's slug."
+    );
+    let res = tool(
+        &a,
+        "list_project_theorems",
+        json!({"project": "math\u{0}lib"}),
+        ip,
+    )
+    .await;
+    assert!(
+        res["structuredContent"]["error"]["next"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("Call list_projects for every project's slug."),
+        "{res}"
+    );
+    let res = tool(&a, "search_theorems", json!({"query": "a\u{0}b"}), ip).await;
+    assert!(
+        res["structuredContent"]["error"]["next"]
+            .as_str()
+            .unwrap_or("")
+            .contains("call find_statement"),
+        "{res}"
+    );
+    let always = r::TheoremItem::shape().always.clone();
+    for page in ["/api", "/api.md", "/mcp", "/mcp.md"] {
+        let r = a.get(page).await;
+        assert_eq!(r.status, StatusCode::OK, "{page}");
+        assert!(
+            !r.body.contains("issue #"),
+            "{page} dates the change by an issue"
+        );
+        if page.starts_with("/api") {
+            for f in &always {
+                assert!(r.body.contains(f.as_str()), "{page} does not name {f}");
+            }
+        }
+    }
+    let init = json(
+        &send(
+            &a,
+            "POST",
+            "/mcp",
+            Some(
+                json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "t", "version": "1"}}}),
+            ),
+            ip,
+        )
+        .await,
+    );
+    assert!(
+        init["result"]["instructions"]
+            .as_str()
+            .unwrap_or("")
+            .contains("every theorem record and list item carries polarity"),
+        "{init}"
+    );
+    db.drop().await;
 }

@@ -361,32 +361,43 @@ pub async fn read_limits(
     next.run(req).await
 }
 
-/// The longest project slug QED looks up.
+/// The longest project slug QED looks up, in characters.
 pub const MAX_SLUG: usize = 200;
-/// The longest theorem name QED looks up, far longer than any Lean name QED holds.
+/// The longest theorem name QED looks up, in characters: far longer than any Lean name QED holds.
 pub const MAX_NAME: usize = 1_000;
-/// The longest search query QED reads.
+/// The longest search query QED reads, in characters, as the OpenAPI and MCP schemas say.
 pub const MAX_QUERY: usize = 300;
 /// The largest request body QED reads: axum's default limit for JSON bodies.
 pub const MAX_BODY_MB: usize = 2;
 
-/// Refuse text that Postgres cannot take (a NUL character) or that is longer than `max` bytes,
-/// before any query or search runs on it. `what` names the input in the message.
-pub fn text_in(what: &str, value: &str, max: usize, next: &str) -> Result<(), ApiError> {
+/// What to do next after a refused input, over REST and over MCP.
+pub struct NextStep<'a> {
+    pub rest: &'a str,
+    pub mcp: &'a str,
+}
+
+/// Refuse text that Postgres cannot take (a NUL character) or that is longer than `max`
+/// characters, counted as JSON Schema's `maxLength` counts them, before any query or search runs
+/// on it. `what` names the input in the message.
+pub fn text_in(what: &str, value: &str, max: usize, next: NextStep) -> Result<(), ApiError> {
     if value.contains('\0') {
+        let say = "No Lean name, slug or statement holds one.";
         return Err(ApiError::bad_request(
             format!("{what} holds a NUL character."),
-            format!("No Lean name, slug or statement holds one. {next}"),
-        ));
+            format!("{say} {}", next.rest),
+        )
+        .mcp(format!("{say} {}", next.mcp)));
     }
+    // A character is at most 4 bytes: a value this short needs no count.
     if value.len() > max {
-        return Err(ApiError::bad_request(
-            format!(
-                "{what} is {} bytes long; QED reads at most {max}.",
-                value.len()
-            ),
-            next.to_string(),
-        ));
+        let n = value.chars().count();
+        if n > max {
+            return Err(ApiError::bad_request(
+                format!("{what} is {n} characters long; QED reads at most {max}."),
+                next.rest,
+            )
+            .mcp(next.mcp));
+        }
     }
     Ok(())
 }
@@ -506,10 +517,18 @@ where
     ) -> Result<Self, Self::Rejection> {
         match Query::<T>::from_request_parts(parts, state).await {
             Ok(Query(v)) => Ok(ApiQuery(v)),
-            Err(e) => Err(ApiError::bad_request(
-                format!("The query string does not parse: {}.", e.body_text()),
-                "Check the types: limit is a number, dates are 2026-12-01 or RFC 3339.",
-            )),
+            Err(e) => {
+                let text = e.body_text();
+                let next = if text.contains("duplicate field") {
+                    "Send each parameter once. fields takes one comma-separated list, such as fields=name,statement."
+                } else {
+                    "Check the types: limit is a number, dates are 2026-12-01 or RFC 3339."
+                };
+                Err(ApiError::bad_request(
+                    format!("The query string does not parse: {text}."),
+                    next,
+                ))
+            }
         }
     }
 }
@@ -617,7 +636,10 @@ pub async fn resolve_project(st: &AppState, slug: &str) -> Result<registry::Proj
         "The project",
         slug,
         MAX_SLUG,
-        "GET /api/v1/projects lists every project's slug.",
+        NextStep {
+            rest: "GET /api/v1/projects lists every project's slug.",
+            mcp: "Call list_projects for every project's slug.",
+        },
     )?;
     if let Some(p) = registry::project_any_case(&st.db, slug).await? {
         return Ok(p);
@@ -650,7 +672,10 @@ pub async fn theorem_page(
         "The query",
         &q,
         MAX_QUERY,
-        "Search with fewer words, or ask POST /api/v1/statements/find about a whole statement.",
+        NextStep {
+            rest: "Search with fewer words, or ask POST /api/v1/statements/find about a whole statement.",
+            mcp: "Search with fewer words, or call find_statement with a whole statement.",
+        },
     )?;
     if let Some(s) = some(&req.status)
         && !read::LISTED.contains(&s)
@@ -1008,29 +1033,58 @@ pub async fn theorem_json(
 
 /// Refuse a theorem name QED cannot look up, before the lookup and the search for near names.
 fn theorem_name_in(name: &str) -> Result<(), ApiError> {
+    let say = "Give the full Lean name, such as Nat.Prime.two_le.";
     text_in(
         "The name",
         name,
         MAX_NAME,
-        "Give the full Lean name, such as Nat.Prime.two_le.",
+        NextStep {
+            rest: say,
+            mcp: say,
+        },
     )
+}
+
+/// What QED searches for near a name it does not have: the whole name, or its last parts when it
+/// is longer than a search query may be.
+fn search_text(name: &str) -> String {
+    if name.chars().count() <= MAX_QUERY {
+        return name.to_string();
+    }
+    let mut out: Vec<&str> = Vec::new();
+    let mut len = 0;
+    for part in name.rsplit('.') {
+        let n = part.chars().count() + usize::from(!out.is_empty());
+        if len + n > MAX_QUERY {
+            break;
+        }
+        len += n;
+        out.push(part);
+    }
+    if out.is_empty() {
+        let skip = name.chars().count() - MAX_QUERY;
+        return name.chars().skip(skip).collect();
+    }
+    out.reverse();
+    out.join(".")
 }
 
 /// The error for a theorem a project does not have, with up to three near names.
 async fn no_theorem(st: &AppState, project: &str, name: &str) -> Result<ApiError, ApiError> {
-    let near = nearby(st, Some(project), name).await?;
+    let query = search_text(name);
+    let near = nearby(st, Some(project), &query).await?;
     let hint = match near.first() {
         Some(n) => format!("Did you mean {}? ", n["name"].as_str().unwrap_or("")),
         None => String::new(),
     };
     Ok(ApiError::not_found(
-        format!("QED has no theorem {name} in {project}."),
+        format!("QED has no theorem {} in {project}.", util::clip(name, 200)),
         format!(
             "{hint}Search with GET /api/v1/theorems?q={}. QED keeps a record of every theorem it has run, listed or not.",
-            util::q(name)
+            util::q(&query)
         ),
     )
-    .mcp(format!("{hint}Call search_theorems with query \"{name}\"."))
+    .mcp(format!("{hint}Call search_theorems with query \"{query}\"."))
     .suggest(near))
 }
 
@@ -2027,7 +2081,10 @@ pub async fn get_source(
         "The source id",
         &id,
         MAX_SLUG,
-        "GET /api/v1/sources lists every source's id.",
+        NextStep {
+            rest: "GET /api/v1/sources lists every source's id.",
+            mcp: "Call list_sources for every source's id.",
+        },
     )?;
     match registry::source(&st.db, &id).await? {
         Some(s) => picked(source_json(&st, &s), &pick, trim_record::<r::Source>),
@@ -2579,10 +2636,7 @@ pub struct FindBody {
     /// Similar statements to return: 1 to 50, 10 by default.
     #[schemars(range(min = 1, max = 50))]
     pub limit: Option<i64>,
-    /// Comma-separated fields of each theorem to send, such as `name,project,statement`. `match`,
-    /// `score`, `status`, `checked_at` and `polarity` come in every answer. Every field when
-    /// left out.
-    pub fields: Option<String>,
+    pub fields: Option<FieldNames<r::MatchedItem>>,
 }
 
 /// "Has this been proved already?" Shared with MCP and the search page.
@@ -2633,7 +2687,7 @@ pub async fn find_statement_json(
             "Send the statement as Lean prints it; no Lean statement holds a NUL character.",
         ));
     }
-    if statement.is_some_and(|s| s.len() > 20_000) {
+    if statement.is_some_and(|s| s.len() > 20_000 && s.chars().count() > 20_000) {
         return Err(ApiError::bad_request(
             "The statement is longer than 20,000 characters.",
             "Send only the statement, without its proof.",
@@ -2736,7 +2790,7 @@ pub async fn post_find_statement(
             "Send {\"statement\": \"...\"} or {\"type_sha256\": \"...\"} with Content-Type: application/json.",
         )
     })?;
-    let pick = Pick::fields(b.fields.as_deref(), r::MatchedItem::shape())?;
+    let pick = Pick::fields(select::names_of(&b.fields), r::MatchedItem::shape())?;
     let m = find_statement_json(&st, &b).await?;
     let mut r = picked(m, &pick, trim_matches)?;
     r.headers_mut()
@@ -2749,7 +2803,7 @@ pub async fn get_find_statement(
     State(st): State<Shared>,
     ApiQuery(b): ApiQuery<FindBody>,
 ) -> ApiResult {
-    let pick = Pick::fields(b.fields.as_deref(), r::MatchedItem::shape())?;
+    let pick = Pick::fields(select::names_of(&b.fields), r::MatchedItem::shape())?;
     picked(find_statement_json(&st, &b).await?, &pick, trim_matches)
 }
 
