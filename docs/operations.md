@@ -100,11 +100,15 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 | `qed_step_seconds` | histogram | `kind`, `verdict` |
 | `qed_jobs` | gauge | `kind`, `state` |
 | `qed_log_head_seq` | gauge | |
-| `qed_statement_timeouts_total` (qed-web) | counter | `surface` (`api` for REST and MCP, `page`): queries stopped at the 10 s statement timeout |
+| `qed_statement_timeouts_total` (qed-web) | counter | `surface` (`api` for REST and MCP, `page`): statements stopped at the 10 s statement timeout |
+| `qed_lock_timeouts_total` (qed-web) | counter | `surface`: statements stopped after waiting 5 s for a lock |
 
 Alerts to add in `stubbi/cloud`: no head signed for two intervals; `qed_jobs{state="queued"}`
 growing for an hour with no `qed_runs_total` increase; a run share of `fault` above 20 % over an
-hour; `verify-log` failing (run it as a CronJob).
+hour; `verify-log` failing (run it as a CronJob); `qed_statement_timeouts_total` rising by more
+than 10 in 10 minutes (searches people and agents cannot finish, or a database too busy to answer);
+`qed_lock_timeouts_total` rising for more than 10 minutes (a table held longer than a migration
+should hold it).
 
 Logs are JSON lines from `tracing`. OpenTelemetry traces are not wired yet.
 
@@ -131,10 +135,12 @@ Logs are JSON lines from `tracing`. OpenTelemetry traces are not wired yet.
   completes it; a failed job is retried with backoff, and the next day's job walks again from the
   start. The last job's payload holds the totals (`filled`, `left`). The sweep
   `statement_constants` re-runs up to `QED_SWEEP_CONSTANTS_SIZE` candidates a day, in random
-  order, whose listed theorems still have none, leaving out a candidate with a QED run newer than
-  such a theorem's: each is re-run once for this reason. A candidate whose toolchain no
-  environment serves any more becomes `skipped` and keeps its theorems without constants, so
-  `mentions_unsearched` may stay above 0. Stored exports are not read: a project's export, about 330 MiB with
+  order, whose listed theorems still have none. It leaves out a candidate with a newer QED run
+  that passed or failed, so each is re-run once for this reason. A re-run that faulted recorded
+  nothing, so the candidate is picked again, three times at most; after that the fault is for an
+  operator. It picks only candidates whose run used a toolchain an environment of the worker
+  serves: any other would be skipped, and a skipped candidate leaves every later sweep. Theorems
+  of a retired toolchain keep no constants, so `mentions_unsearched` may stay above 0. Stored exports are not read: a project's export, about 330 MiB with
   `Init`, `Std` and `Lean`, is above `QED_KEEP_EXPORTS_UP_TO`.
 
 ## Local development

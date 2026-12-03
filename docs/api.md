@@ -355,9 +355,14 @@ page shows them. Once the run is sealed, the same id answers with its verificati
 Every error is JSON with a code, a message and what to do next. The status matches the code:
 `bad_request` 400, `not_found` 404, `method_not_allowed` 405 (with the methods the endpoint takes in
 `next`), `invalid` 422, `not_supported` 422, `timeout` 422, `rate_limited` 429, `unavailable` 503,
-`internal` 500. `timeout` means QED stopped a query that took longer than 10 s: narrow it (a word,
-a project, a field, a rarer constant), because the same request takes as long again; it carries no
-`Retry-After`. The first example below shows only the status line and the rate limit headers.
+`internal` 500. The first example below shows only the status line and the rate limit headers.
+
+The database stops a statement after 10 s, and a wait for a lock after 5 s. `timeout` is for a
+search that can be narrowed: words, `mentions` or `axiom`, with a word, a project, a field or a
+rarer constant still to add. `next` names what to add, and there is no `Retry-After`, because the
+same request is likely to take as long again. Anything else the database stops answers
+`unavailable` with `Retry-After: 60`: a list with nothing to narrow, a theorem, a run, and every
+wait for a lock, as while a migration holds a table. Send it again in a minute.
 
 ```console
 $ curl -s -i http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.no_such
@@ -381,7 +386,8 @@ search query also has `error.at`, the character of `q` where it failed.
 
 - A list by date narrowed by `mentions` or `axiom` reads at most 20,000 theorems by date for a
   page (or at most 5,000 matches when there are no more). A page can then hold fewer items than
-  `limit`, or none, and still carry `next_cursor`: follow it to read on.
+  `limit`, or none, and still carry `next_cursor`, with `walked: 20000`: such a page is not the end
+  of the list. Follow `next_cursor` until it is null.
 - Lists return `items`, `total`, `total_is_lower_bound`, `order` and `next_cursor`; send the cursor
   back as `cursor` with the same `q` and filters. A cursor is a keyset position (a search score and
   id, or a date and id), so it stays valid while theorems are added and a deep page costs the same
