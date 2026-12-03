@@ -51,4 +51,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
+libc.workspace = true
 tower.workspace = true
