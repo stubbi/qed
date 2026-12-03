@@ -134,21 +134,21 @@ pub struct SearchArgs {
     pub project: Option<String>,
     /// A field id, such as mathematics/number-theory. list_fields names them.
     pub field: Option<String>,
-    #[schemars(extend("enum" = ["verified", "conditional"]))]
+    #[schemars(extend("enum" = ["verified", "conditional", null]))]
     pub status: Option<String>,
     #[schemars(description = "A day, 2026-12-01, or a time in RFC 3339")]
     pub first_verified_after: Option<String>,
     #[schemars(description = "A day, 2026-12-01, or a time in RFC 3339")]
     pub verified_after: Option<String>,
     /// Only without a query: new results first (the default) or latest runs first.
-    #[schemars(extend("enum" = ["first_verified", "last_verified"]))]
+    #[schemars(extend("enum" = ["first_verified", "last_verified", null]))]
     pub sort: Option<String>,
     /// Results per page: 1 to 50, 10 by default.
     #[schemars(range(min = 1, max = 50))]
     pub limit: Option<i64>,
     /// next_cursor from a previous call with the same arguments.
     pub cursor: Option<String>,
-    #[schemars(extend("enum" = ["concise", "full"]))]
+    #[schemars(extend("enum" = ["concise", "full", null]))]
     pub detail: Option<String>,
 }
 
@@ -166,7 +166,7 @@ pub struct FindArgs {
     /// Similar statements to return: 1 to 50, 10 by default.
     #[schemars(range(min = 1, max = 50))]
     pub limit: Option<i64>,
-    #[schemars(extend("enum" = ["concise", "full"]))]
+    #[schemars(extend("enum" = ["concise", "full", null]))]
     pub detail: Option<String>,
 }
 
@@ -181,7 +181,7 @@ pub struct FindManyArgs {
     /// Similar statements per answer: 1 to 50, 3 by default.
     #[schemars(range(min = 1, max = 50))]
     pub limit: Option<i64>,
-    #[schemars(extend("enum" = ["concise", "full"]))]
+    #[schemars(extend("enum" = ["concise", "full", null]))]
     pub detail: Option<String>,
 }
 
@@ -193,7 +193,7 @@ pub struct TheoremArgs {
     pub project: String,
     /// Full Lean name, such as Nat.Prime.two_le.
     pub name: String,
-    #[schemars(extend("enum" = ["concise", "full"]))]
+    #[schemars(extend("enum" = ["concise", "full", null]))]
     pub detail: Option<String>,
 }
 
@@ -204,7 +204,7 @@ pub struct TheoremsArgs {
     /// 1 to 100 theorems, each {"project": "mathlib", "name": "Nat.Prime.two_le"}.
     #[schemars(length(min = 1, max = 100))]
     pub theorems: Vec<api::TheoremName>,
-    #[schemars(extend("enum" = ["concise", "full"]))]
+    #[schemars(extend("enum" = ["concise", "full", null]))]
     pub detail: Option<String>,
 }
 
@@ -218,17 +218,17 @@ pub struct ProjectTheoremsArgs {
     pub first_verified_after: Option<String>,
     #[schemars(description = "A day, 2026-12-01, or a time in RFC 3339")]
     pub verified_after: Option<String>,
-    #[schemars(extend("enum" = ["verified", "conditional"]))]
+    #[schemars(extend("enum" = ["verified", "conditional", null]))]
     pub status: Option<String>,
     /// New results first (the default) or latest runs first.
-    #[schemars(extend("enum" = ["first_verified", "last_verified"]))]
+    #[schemars(extend("enum" = ["first_verified", "last_verified", null]))]
     pub sort: Option<String>,
     /// Results per page: 1 to 100, 20 by default.
     #[schemars(range(min = 1, max = 100))]
     pub limit: Option<i64>,
     /// next_cursor from a previous call with the same arguments.
     pub cursor: Option<String>,
-    #[schemars(extend("enum" = ["concise", "full"]))]
+    #[schemars(extend("enum" = ["concise", "full", null]))]
     pub detail: Option<String>,
 }
 
@@ -238,7 +238,7 @@ pub struct ProjectTheoremsArgs {
 pub struct VerificationArgs {
     /// The verification id QED gave out: a UUID.
     pub id: String,
-    #[schemars(extend("enum" = ["concise", "full"]))]
+    #[schemars(extend("enum" = ["concise", "full", null]))]
     pub detail: Option<String>,
 }
 
@@ -248,7 +248,7 @@ pub struct VerificationArgs {
 pub struct SubmissionArgs {
     /// The submission_id submit_repository returned: a UUID.
     pub id: String,
-    #[schemars(extend("enum" = ["concise", "full"]))]
+    #[schemars(extend("enum" = ["concise", "full", null]))]
     pub detail: Option<String>,
 }
 
@@ -285,7 +285,7 @@ pub struct RunFileArgs {
 pub struct ProjectArgs {
     /// Project slug, such as mathlib, in any letter case.
     pub project: String,
-    #[schemars(extend("enum" = ["concise", "full"]))]
+    #[schemars(extend("enum" = ["concise", "full", null]))]
     pub detail: Option<String>,
 }
 
@@ -304,7 +304,7 @@ pub struct BuildArgs {
     pub limit: Option<i64>,
     /// theorems.next_cursor from a previous call with the same project and commit.
     pub cursor: Option<String>,
-    #[schemars(extend("enum" = ["concise", "full"]))]
+    #[schemars(extend("enum" = ["concise", "full", null]))]
     pub detail: Option<String>,
 }
 
@@ -312,7 +312,7 @@ pub struct BuildArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectsArgs {
-    #[schemars(extend("enum" = ["concise", "full"]))]
+    #[schemars(extend("enum" = ["concise", "full", null]))]
     pub detail: Option<String>,
 }
 

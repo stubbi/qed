@@ -1820,3 +1820,79 @@ async fn a_post_reads_only_its_body() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     db.drop().await;
 }
+
+/// An optional argument whose schema allows null takes null as "left out", whatever its list of
+/// values: a client that fills optional arguments with null, as their type invites, is answered
+/// (review round 4, R4-6).
+#[tokio::test]
+async fn null_is_an_optional_argument_left_out() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    // Every nullable argument with a list of values lists null.
+    for t in qed_web::mcp::tools() {
+        let props = t.input_schema.get("properties").and_then(|p| p.as_object());
+        for (name, s) in props.into_iter().flatten() {
+            let nullable = s["type"]
+                .as_array()
+                .is_some_and(|ts| ts.iter().any(|x| x == "null"));
+            if let Some(values) = s["enum"].as_array().filter(|_| nullable) {
+                assert!(
+                    values.contains(&Value::Null),
+                    "{}: {name} allows null and its enum does not",
+                    t.name
+                );
+            }
+        }
+    }
+    let a = app(&db.pool).await;
+    let ip = "10.7.0.18";
+    for (name, args) in [
+        (
+            "search_theorems",
+            json!({"query": "prime", "detail": null, "sort": null, "status": null, "limit": null}),
+        ),
+        (
+            "list_project_theorems",
+            json!({"project": "mathlib", "detail": null, "sort": null, "status": null}),
+        ),
+        (
+            "get_theorem",
+            json!({"project": "mathlib", "name": "Nat.exists_infinite_primes", "detail": null}),
+        ),
+        (
+            "get_build",
+            json!({"project": "mathlib", "commit": "fc4f59e5", "detail": null, "cursor": null}),
+        ),
+        ("list_projects", json!({"detail": null})),
+    ] {
+        let res = tool(&a, name, args.clone(), ip).await;
+        assert_ne!(res["isError"], true, "{name} {args}: {res}");
+    }
+    // A null detail is the tool's default: full for a single read, concise for a list.
+    let full = tool(
+        &a,
+        "get_theorem",
+        json!({"project": "mathlib", "name": "Nat.exists_infinite_primes", "detail": null}),
+        ip,
+    )
+    .await;
+    assert!(full["structuredContent"]["use"].is_object());
+    let concise = tool(&a, "list_projects", json!({"detail": null}), ip).await;
+    assert!(
+        concise["structuredContent"]["items"][0]
+            .get("repository")
+            .is_none()
+    );
+    // A value outside the list is still refused.
+    let res = tool(
+        &a,
+        "get_theorem",
+        json!({"project": "mathlib", "name": "x", "detail": "brief"}),
+        ip,
+    )
+    .await;
+    assert_eq!(res["isError"], true);
+    db.drop().await;
+}

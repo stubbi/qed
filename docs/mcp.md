@@ -96,7 +96,8 @@ Every tool checks its arguments against its `inputSchema` before it runs: an arg
 type, outside its range, not in its list of values, missing, or unknown is refused with code
 `bad_request`. The message names the argument, what it must be and what it was; `next` lists
 every argument the tool takes. Nothing is cut to fit: a `limit` above the maximum is refused, the
-same as over REST.
+same as over REST. An optional argument may be null, which counts as left out: its schema's type
+and list of values both allow null.
 
 Every tool returns `structuredContent` that matches its `outputSchema`. Both schemas are generated
 from the Rust types the tool reads and writes (`crates/qed-web/src/mcp.rs`, `responses.rs`), and
