@@ -96,6 +96,11 @@ pub fn check_challenge_module(module: &str, env_roots: &BTreeSet<String>) -> any
         !env_roots.contains(root) && !crate::env::CORE_ROOTS.contains(&root),
         "challenge module {module} has the name of a library module and would take its place"
     );
+    anyhow::ensure!(
+        root != crate::env::ROOT_MODULE,
+        "a challenge module may not be named {}",
+        crate::env::ROOT_MODULE
+    );
     Ok(())
 }
 
@@ -124,6 +129,7 @@ mod tests {
             "Lean.Elab",
             "QedSubmission",
             "QedSubmission.Extra",
+            "QedRoot",
         ] {
             assert!(check_challenge_module(bad, &roots).is_err(), "{bad}");
         }

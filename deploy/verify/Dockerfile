@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # The verify image: what every step pod runs. Public, no secrets, runs as uid 65534.
-# It holds the Lean toolchains, the kernels, qed-export per toolchain, and qed-verify.
+# It holds the Lean toolchains, the kernels, qed-export and qed-modcheck per toolchain, and
+# qed-verify.
 # An environment with a library (Mathlib at a commit) is a further image built FROM this one
 # (deploy/verify/README.md).
 #
@@ -69,7 +70,9 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=lean /opt/lean /opt/lean
 COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-export /opt/qed-export/v4.33.1/bin/qed-export
+COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-modcheck /opt/qed-export/v4.33.1/bin/qed-modcheck
 COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-export /opt/qed-export/v4.36.0/bin/qed-export
+COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-modcheck /opt/qed-export/v4.36.0/bin/qed-modcheck
 COPY --from=lean /opt/lean4lean/v4.33.1/.lake/build/bin/lean4lean /opt/lean4lean/v4.33.1/bin/lean4lean
 COPY --from=verify /src/target/release/qed-verify /usr/local/bin/qed-verify
 ENV QED_VERIFY_BIN=/usr/local/bin/qed-verify

@@ -1094,12 +1094,13 @@ fn n15_root_written_during_build() {
     );
 }
 
-/// What stops a module whose name list and constant list disagree: QED's module check where the
-/// environment runs one before the kernels (`check:modules`), else a kernel that checks the export.
+/// What stops a module whose name list and constant list disagree: QED's module check, where
+/// counted kernels read modules (`check:modules`, a rejection), and the exporter's own check of the
+/// modules it imports elsewhere (a fault).
 fn refused_by_the_module_check(out: &pipeline::RunOutput) {
     let a = &out.attestation;
     let checked = a.steps.iter().any(|s| s.name == "check:modules");
-    non_pass(a, FAIL, if checked { "check:modules" } else { "kernel:" });
+    non_pass(a, if checked { FAIL } else { FAULT }, "names and constants");
 }
 
 /// SEC3-01: nothing compiled is committed. Lake builds `Writer`, whose `#eval` swaps two constants

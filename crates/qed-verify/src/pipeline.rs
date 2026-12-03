@@ -618,6 +618,14 @@ impl<'a> Context<'a> {
                 from: self.env.toolchain.clone(),
             },
         ];
+        if let Some(m) = &self.env.module_check {
+            tools.push(Tool {
+                name: "qed-modcheck".into(),
+                version: VERSION.into(),
+                sha256: tool_sha256(m),
+                from: self.env.toolchain.clone(),
+            });
+        }
         for k in &self.env.kernels {
             if let Some(b) = k.argv.first() {
                 tools.push(Tool {
@@ -766,6 +774,7 @@ pub async fn run_env_replay(ctx: &Context<'_>, roots: &[String]) -> anyhow::Resu
         ctx,
         needs_export.then_some(export.as_path()),
         roots,
+        None,
         &lp,
         &w.join("scratch"),
         &axioms,
@@ -822,11 +831,13 @@ fn restrict(
 /// given: for a pair the three standard ones, for a project every axiom it declares, because which
 /// axioms a declaration rests on is the analysis's finding, and a kernel that refuses an axiom
 /// cannot check what uses it.
+#[allow(clippy::too_many_arguments)]
 async fn kernels(
     rec: &mut Recorder<'_>,
     ctx: &Context<'_>,
     export: Option<&Path>,
     modules: &[String],
+    root: Option<&Path>,
     lean_path: &str,
     scratch: &Path,
     axioms: &[String],
@@ -850,6 +861,7 @@ async fn kernels(
             json!(match k.input {
                 KernelInput::Export => "export",
                 KernelInput::Module => "module",
+                KernelInput::Fresh => "fresh",
             }),
         );
         outputs.insert("from".into(), json!(k.from));
@@ -961,6 +973,31 @@ async fn kernels(
                 }
                 c
             }
+            KernelInput::Fresh => {
+                let Some(root) = root else {
+                    rec.skip(
+                        &name,
+                        StepKind::Kernel,
+                        k.counts,
+                        "not applicable: a fresh kernel replays a run's whole import closure, the \
+                         environment's modules included, in the run itself",
+                    )
+                    .await;
+                    continue;
+                };
+                let argv: Vec<String> = k
+                    .argv
+                    .iter()
+                    .map(|a| a.replace("{root}", crate::env::ROOT_MODULE))
+                    .collect();
+                let lp = format!("{lean_path}:{}", root.display());
+                let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
+                c.env = ctx.lean_env(&lp);
+                for p in lp.split(':') {
+                    c.ro.push(PathBuf::from(p));
+                }
+                c
+            }
         };
         let counts = k.counts;
         rec.exec(
@@ -973,6 +1010,104 @@ async fn kernels(
         )
         .await;
     }
+}
+
+/// Whether counted kernels read the run's compiled modules (module or fresh replay).
+fn reads_modules(env: &Environment) -> bool {
+    env.kernels
+        .iter()
+        .any(|k| k.counts && matches!(k.input, KernelInput::Module | KernelInput::Fresh))
+}
+
+/// `check:modules`, where counted kernels read the run's compiled modules: `qed-modcheck` refuses a
+/// module whose name list and constant list are not one to one (SEC3-01, SEC3-02; ADR 0005), and,
+/// where a counted kernel is fresh, writes the root module it replays. Returns that root's
+/// directory. An environment whose counted kernels read modules and that names no check faults
+/// the run.
+async fn check_modules(
+    rec: &mut Recorder<'_>,
+    ctx: &Context<'_>,
+    modules: &[String],
+    lean_path: &str,
+) -> anyhow::Result<Option<PathBuf>> {
+    const NAME: &str = "check:modules";
+    if !reads_modules(ctx.env) || modules.is_empty() {
+        return Ok(None);
+    }
+    if rec.decided() {
+        rec.skip(
+            NAME,
+            StepKind::Analyze,
+            true,
+            "an earlier step decided the run",
+        )
+        .await;
+        return Ok(None);
+    }
+    let Some(tool) = &ctx.env.module_check else {
+        rec.trusted(NAME, StepKind::Analyze, vec![], |_| {
+            (
+                StepVerdict::Fault,
+                "the environment names no module check (`module_check`); its counted kernels read \
+                 compiled modules, which QED does not let them do unchecked"
+                    .into(),
+                BTreeMap::new(),
+            )
+        })
+        .await;
+        return Ok(None);
+    };
+    let fresh = ctx
+        .env
+        .kernels
+        .iter()
+        .any(|k| k.counts && k.input == KernelInput::Fresh);
+    let dir = ctx.work.join("root");
+    mkdir(&dir)?;
+    let mut argv = vec![tool.display().to_string()];
+    if fresh {
+        argv.extend([
+            "--root".into(),
+            dir.join(format!("{}.olean", crate::env::ROOT_MODULE))
+                .display()
+                .to_string(),
+        ]);
+    }
+    argv.extend(modules.iter().cloned());
+    let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
+    c.env = ctx.lean_env(lean_path);
+    for p in lean_path.split(':') {
+        c.ro.push(PathBuf::from(p));
+    }
+    c.rw.push(dir.clone());
+    let (o, _) = rec
+        .exec(
+            NAME,
+            StepKind::Analyze,
+            c,
+            true,
+            |o, head, work| match o.exit_code {
+                Some(0) => (StepVerdict::Ok, String::new()),
+                Some(1) => (
+                    StepVerdict::Rejected,
+                    String::from_utf8_lossy(head)
+                        .lines()
+                        .find(|l| l.starts_with("a module's names"))
+                        .unwrap_or("a module's names and constants disagree")
+                        .replace(&work.display().to_string(), "/work")
+                        .chars()
+                        .take(300)
+                        .collect(),
+                ),
+                _ => (
+                    StepVerdict::Fault,
+                    "the module check did not complete".into(),
+                ),
+            },
+            BTreeMap::new(),
+        )
+        .await;
+    Ok((o.ok() && fresh).then_some(dir))
 }
 
 fn kernel_verdicts(steps: &[StepRecord]) -> BTreeMap<String, StepVerdict> {
@@ -1360,11 +1495,14 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
             }
         }
     }
-    // 5. Export the solution.
+    // 5. The module check, then export the solution.
     let sol_export = w.join("exports/solution.ndjson");
     let sol_lp = ctx
         .env
         .lean_path(&[], &[sealed_s.clone(), sealed_c.clone()]);
+    let mut modules: Vec<String> = spec.challenge.iter().map(|f| f.module.clone()).collect();
+    modules.push(SUBMISSION.into());
+    let root = check_modules(&mut rec, ctx, &modules, &sol_lp).await?;
     if rec.decided() {
         rec.skip(
             "export:solution",
@@ -1498,14 +1636,13 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         exports = ex;
     }
     // 7. The kernels.
-    let mut modules: Vec<String> = spec.challenge.iter().map(|f| f.module.clone()).collect();
-    modules.push(SUBMISSION.into());
     let standard: Vec<String> = STANDARD_AXIOMS.iter().map(|a| a.to_string()).collect();
     kernels(
         &mut rec,
         ctx,
         Some(&sol_export),
         &modules,
+        root.as_deref(),
         &sol_lp,
         &w.join("scratch"),
         &standard,
@@ -2112,7 +2249,8 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     let env_libs: Vec<PathBuf> = env_libs.into_iter().filter(|p| p.is_dir()).collect();
     let env_roots = ctx.env.module_roots(&env_libs);
     let rules = Rules {
-        module_kernels: ctx
+        module_kernels: reads_modules(ctx.env),
+        single_part: ctx
             .env
             .kernels
             .iter()
@@ -2141,13 +2279,15 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         }
     }
     let export = w.join("exports/project.ndjson");
+    let lp = ctx.env.lean_path(&env_libs, &libs);
+    // 2b. The module check, before anything reads a module the build wrote.
+    let root = check_modules(&mut rec, ctx, &replay, &lp).await?;
     // The export step also names the project's own declarations, with their positions,
     // docstrings and binders (`--describe-out`); it runs no code the modules registered. The
     // fetched packages' modules are exported and described too: their constants are the run's,
     // and the statement text never hides one of their instances (`pretty::Printer::run_meaning`).
     let described_dir = w.join("exports/describe");
     let describe = described_dir.join("project.jsonl");
-    let lp = ctx.env.lean_path(&env_libs, &libs);
     if rec.decided() {
         rec.skip(
             "export:project",
@@ -2248,12 +2388,14 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         declared_axioms = ax;
     }
     // 5. Kernels. A module kernel replays every module the run wrote, the project's and its
-    // fetched packages', so that nothing a listed theorem rests on is taken from the run unchecked.
+    // fetched packages', so that nothing a listed theorem rests on is taken from the run unchecked;
+    // a fresh kernel replays all they import.
     kernels(
         &mut rec,
         ctx,
         Some(&export),
         &replay,
+        root.as_deref(),
         &lp,
         &w.join("scratch"),
         &declared_axioms,
