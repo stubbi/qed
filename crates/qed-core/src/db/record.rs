@@ -257,13 +257,25 @@ pub async fn record(
         .map(|d| (a.claim.result == RunResult::Pass).then(|| listing::judge(&d.axioms, &counted)))
         .collect();
     let ids = insert_declarations(tx, vid, declarations, &judgements).await?;
+    // A run in another environment than the one the candidate last passed in is another check:
+    // it is recorded and logged, and changes neither the listing nor the candidate (COR2-06,
+    // COR3-01). The worker leaves the candidate's state alone for it too
+    // (`registry::begin_run`).
+    let elsewhere = match candidate_id {
+        Some(c) => super::registry::pass_environment(&mut **tx, c)
+            .await?
+            .is_some_and(|env| env != a.environment.id),
+        None => false,
+    };
     let mut decl_ids: Vec<(&DeclarationRow, Uuid, &'static str)> = Vec::new();
     for ((d, id), j) in declarations.iter().zip(ids).zip(&judgements) {
         let status = j.as_ref().map(|j| j.status).unwrap_or("pending");
         decl_ids.push((d, id, status));
     }
-    // Theorems: a passing run lists what it proved; a run that did not pass changes no listing.
+    // Theorems: a passing run lists what it proved; a run that did not pass, or ran elsewhere,
+    // changes no listing.
     if a.claim.result == RunResult::Pass
+        && !elsewhere
         && let Some(pid) = project_id
     {
         let slug_project: String = sqlx::query_scalar("select slug from projects where id = $1")
@@ -341,22 +353,6 @@ pub async fn record(
         .bind(a.subject.digest()?)
         .execute(&mut **tx)
         .await?;
-    // A run in another environment than the one the candidate last passed in is another check:
-    // it is recorded and logged, and changes neither the listing nor the candidate (COR2-06).
-    let elsewhere = match candidate_id {
-        Some(c) => sqlx::query_scalar::<_, String>(
-            "select environment_id from verifications
-             where candidate_id = $1 and result = 'pass' and runner = 'qed' and id <> $2
-               and environment_id is not null
-             order by finished_at desc limit 1",
-        )
-        .bind(c)
-        .bind(vid)
-        .fetch_optional(&mut **tx)
-        .await?
-        .is_some_and(|env| env != a.environment.id),
-        None => false,
-    };
     if let Some(c) = candidate_id.filter(|_| !elsewhere) {
         let state = match a.claim.result {
             RunResult::Pass => "verified",
@@ -1031,8 +1027,11 @@ mod tests {
         );
     }
 
-    /// COR2-06: a run in another environment than the one the candidate passed in changes neither
-    /// the listing nor the candidate's state; a failure in its own environment does.
+    /// COR2-06, COR3-01: the worker's path for a candidate that passed in one environment and is
+    /// run in another, as an environment sweep does. The run elsewhere leaves the candidate's
+    /// state as it was (never `running`), moves no listing, pass or fail, and the daily sample
+    /// still picks the candidate, in the environment of its listing. A failure in its own
+    /// environment takes the listing back.
     #[tokio::test]
     async fn a_run_in_another_environment_leaves_the_candidate_alone() {
         let Some(pool) = crate::db::testdb::pool().await else {
@@ -1042,20 +1041,31 @@ mod tests {
         let pid = setup(&pool).await;
         let c = candidate(&pool, pid, "c1", 0).await;
         let rows = [theorem_row("Demo.t", None, "True")];
+        use crate::db::registry::{begin_run, sample_candidates};
+        assert!(!begin_run(&pool, c, "v4.33.1-core").await.unwrap());
+        assert_eq!(candidate_state(&pool, c).await, "running");
         let pass = project_run("c1", "v4.33.1-core", v433(StepVerdict::Ok));
         let v1 = record_candidate_run(&pool, pid, c, &pass, &rows).await;
         assert_eq!(candidate_state(&pool, c).await, "verified");
-        let other = project_run("c1", "v4.36.0-core", v433(StepVerdict::Rejected));
-        record_candidate_run(&pool, pid, c, &other, &rows).await;
+        for steps in [v433(StepVerdict::Ok), v433(StepVerdict::Rejected)] {
+            assert!(
+                begin_run(&pool, c, "v4.36.0-core").await.unwrap(),
+                "elsewhere"
+            );
+            assert_eq!(candidate_state(&pool, c).await, "verified", "never running");
+            let other = project_run("c1", "v4.36.0-core", steps);
+            record_candidate_run(&pool, pid, c, &other, &rows).await;
+            assert_eq!(candidate_state(&pool, c).await, "verified");
+            assert_eq!(
+                theorem(&pool, "Demo.t").await,
+                Some(("verified".into(), v1))
+            );
+        }
         assert_eq!(
-            candidate_state(&pool, c).await,
-            "verified",
-            "another environment's failure"
+            sample_candidates(&pool, 10).await.unwrap(),
+            [(c, "v4.33.1-core".to_string())]
         );
-        assert_eq!(
-            theorem(&pool, "Demo.t").await,
-            Some(("verified".into(), v1))
-        );
+        assert!(!begin_run(&pool, c, "v4.33.1-core").await.unwrap());
         let fail = project_run("c1", "v4.33.1-core", v433(StepVerdict::Rejected));
         let v3 = record_candidate_run(&pool, pid, c, &fail, &rows).await;
         assert_eq!(candidate_state(&pool, c).await, "failed");

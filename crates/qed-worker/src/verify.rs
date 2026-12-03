@@ -145,7 +145,7 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         },
     )
     .await?;
-    registry::set_candidate_state(&app.pool, candidate_id, "running", None).await?;
+    registry::begin_run(&app.pool, candidate_id, &env.id).await?;
     let run_id = Uuid::new_v4();
     let kind = match spec {
         Spec::Pair(_) => "pair",
