@@ -507,7 +507,7 @@ line.
 | Disk | file size rlimit | `ephemeral-storage` limit, `emptyDir.sizeLimit`, the run's volume (`QED_VERIFY_VOLUME_SIZE`), outputs copied back up to `QED_VERIFY_MAX_OUTPUT_BYTES` |
 | Log | 4 MiB head + 1 MiB tail | same |
 | Export | bounded line length and file size in the parser; the export the standard-axiom kernels check is written from the file a line at a time | same |
-| Describe lines | 64 MiB per file, 8 MiB per line, 256 name parts; docstrings cut at 16 KiB, binder names at 256 characters, and a type with more than 4,096 binders shows none; a deprecation's `since` cut at 64 characters without control or direction marks, and a replacement name over 1 KiB or with such a mark left out | same |
+| Describe lines | 64 MiB per file, 8 MiB per line, 256 name parts; docstrings cut at 16 KiB, binder names at 256 characters, and a type with more than 4,096 binders shows none; a deprecation's `since` cut at 64 characters without control characters, line or paragraph separators or invisible format characters (`Cf`, which holds every direction mark), and a replacement name over 1 KiB or with such a character left out | same |
 
 ## Re-verification
 
