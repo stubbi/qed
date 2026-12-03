@@ -6,6 +6,7 @@ use prometheus::{
     Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
     TextEncoder,
 };
+use qed_core::attestation::Subject;
 use qed_core::run::{StepRecord, StepVerdict};
 
 pub static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::new);
@@ -104,6 +105,15 @@ pub fn step_finished(s: &StepRecord) {
     STEP_SECONDS
         .with_label_values(&[kind.as_str(), s.verdict.as_str()])
         .observe(s.wall_ms as f64 / 1000.0);
+}
+
+/// Count a run the worker has recorded: its result and wall time, and for a project run whether
+/// its `fetch:source` step recorded the package name ([`lake_package`]).
+pub fn run_recorded(subject: &Subject, steps: &[StepRecord], result: &str, secs: f64) {
+    run_finished(result, secs);
+    if matches!(subject, Subject::Project(_)) {
+        lake_package(steps);
+    }
 }
 
 /// Count whether a project run's `fetch:source` step recorded the package name its lakefile
@@ -227,5 +237,32 @@ mod tests {
         assert_eq!(outcome(&[step("build", StepVerdict::Ok, None)]), None);
         super::lake_package(&[step("fetch:source", StepVerdict::Ok, None)]);
         assert!(super::render().contains("qed_lake_package_total{outcome=\"none\"} 1"));
+
+        // The worker counts a recorded project run, and no pair run.
+        use qed_core::attestation::{PairSubject, ProjectSubject, Subject};
+        let named = || super::LAKE_PACKAGE.with_label_values(&["named"]).get();
+        let before = named();
+        let project = Subject::Project(ProjectSubject {
+            source: "submissions".into(),
+            external_id: "x".into(),
+            repo: "https://github.com/example/x".into(),
+            commit: "0".repeat(40),
+            toolchain_file: "leanprover/lean4:v4.36.0".into(),
+            manifest_sha256: String::new(),
+        });
+        let fetched = [step("fetch:source", StepVerdict::Ok, Some("x"))];
+        super::run_recorded(&project, &fetched, "fail", 1.0);
+        assert_eq!(named(), before + 1);
+        let pair = Subject::Pair(PairSubject {
+            source: "catalogue".into(),
+            external_id: "y".into(),
+            origin: None,
+            inputs: vec![],
+            target: "T.main".into(),
+            target_module: "T".into(),
+            candidates: vec![],
+        });
+        super::run_recorded(&pair, &fetched, "fail", 1.0);
+        assert_eq!(named(), before + 1, "a pair run is not counted");
     }
 }
