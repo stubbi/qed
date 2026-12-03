@@ -98,6 +98,16 @@ async fn a_disproof_says_so_everywhere_and_advisory_kernels_do_not_count() {
         page.body.contains("<b>Lean default 4.36</b>"),
         "v4.36's Lean kernel has its own verdict on the page"
     );
+    // SEO3-8: the namespace shown is the disproof's own, `Cat`, not the refuted name's.
+    assert!(page.body.contains("?ns=Cat\""), "the disproof's namespace");
+    if let Some((ns, _)) = name.rsplit_once('.') {
+        assert!(
+            !page
+                .body
+                .contains(&format!("namespace <a href=\"/p/{project}?ns={ns}\"")),
+            "the refuted name's namespace"
+        );
+    }
     assert!(page.body.contains("class=\"k acc adv\""), "advisory marks");
 
     // The API and MCP.
@@ -306,6 +316,13 @@ async fn a_disproof_says_so_everywhere_and_advisory_kernels_do_not_count() {
     let mdpage = a.get(&format!("{tpath}.md")).await;
     assert!(
         mdpage.body.starts_with(&format!("# {label}")),
+        "{}",
+        mdpage.body
+    );
+    assert!(
+        mdpage
+            .body
+            .contains("Status: verified disproof. The statement below is the negation"),
         "{}",
         mdpage.body
     );

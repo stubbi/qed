@@ -396,6 +396,8 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         .filter(|u| !linked.contains(&u.as_str()) && *u != &t.name && !is_noise(u))
         .cloned()
         .collect();
+    // An axiom it rests on has its own row under Axioms.
+    deps_other.retain(|n| !other_axioms.contains(n));
     let definitions: Vec<DefView> = match t.verification_id {
         Some(v) => theorems::definitions(&st.db, v, &deps_other, 30)
             .await?
@@ -719,7 +721,13 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         log_seq: t.log_seq,
         runs: run_rows,
         module: t.module.clone(),
-        namespace: t.name.rsplit_once('.').map(|(ns, _)| ns.to_string()),
+        // The namespace of the declaration Lean checked: a disproof's is its own, not the name's.
+        namespace: t
+            .declaration_name
+            .as_deref()
+            .unwrap_or(&t.name)
+            .rsplit_once('.')
+            .map(|(ns, _)| ns.to_string()),
         module_field,
         source_link,
         file_line,
@@ -957,7 +965,7 @@ fn theorem_markdown(st: &Shared, t: &TheoremDetail, p: &TheoremPage) -> String {
     md.push_str(&format!(
         "Status: {}. Verified by QED on {}. Project: {} ({}{}).\n\n",
         if p.disproof {
-            "verified disproof: the statement below is the negation of this name's statement"
+            "verified disproof. The statement below is the negation of this name's statement"
         } else if p.conditional {
             "verified, conditional"
         } else {
