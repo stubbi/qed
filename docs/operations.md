@@ -82,7 +82,8 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 - **Work volume.** One per run, mounted at `/work` by the orchestrator and the step pods; step pods
   are pinned to the orchestrator's node.
 - **NetworkPolicies.** Default deny in `qed-verify`. Pods labelled `qed.so/step: fetch` may reach
-  the git hosts and the Mathlib cache by FQDN; `build` and `replay` pods reach nothing.
+  the git hosts by FQDN, and nothing else: no run fetches a build cache (ADR 0005); `build` and
+  `replay` pods reach nothing.
 - **Secrets** (1Password items, as stubbi/cloud names them): the database URL from CloudNativePG
   (`qed-db-app`), `qed-log-signing` (worker only), `qed-object-storage` (the S3 keys of the
   artifacts bucket), `qed-app` (`QED_SECRET`); with DOIs or reviews on, `qed-datacite`,

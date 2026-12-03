@@ -54,7 +54,11 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    statement. A challenge and a solution sent as text (`submit_pair`) are refused with code
    `not_supported`, and no submission compares a solution with a challenge. To list a proof, put
    the theorem and its proof in the repository. Submitting the same repository and commit twice
-   joins the existing run.
+   joins the existing run. The repository must hold only source: a run with compiled files
+   (`.olean`, `.ilean`, `.ir`), Lake traces, native libraries or a `.lake` directory, with a module
+   under a root the environment provides (`Init`, `Std`, `Lean`, `Lake`, `Mathlib`, …), or with a
+   package of the environment pinned at another commit ends in a fault whose reason says what to
+   change. Other packages are built from source within the time limit.
 2. Keep the `submission_id`. Call `get_submission` with it until `finished` is true, waiting
    `poll_after_seconds` (30 s, or until the next attempt) between calls. A run that ends in a
    fault is tried again, up to five attempts: `state` is then `fault` while `finished` stays
