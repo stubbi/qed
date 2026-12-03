@@ -169,11 +169,15 @@ Every list is built so that its cost does not grow with the registry.
   `theorems`, with partial GIN indexes, so that one table's indexes combine with words, a project
   and the date order, and grow with the theorems, not with the runs. A list by date counts the
   matches up to 5,000 (`query::FEW`). Few are read from the GIN index, the newest of them chosen by a
-  sort on `theorems` before their rows are read. Many are first looked for in the newest 2,000
-  listed theorems, streamed so that the walk stops at the first page of matches, and read from
-  the GIN index when that does not fill the page. These queries run as unnamed statements, so each
-  is planned for its own constants. The site's database connections stop any statement after
-  10 s; the summary refresh lifts that on its own connection.
+  sort on `theorems` before their rows are read. Many are read by a walk of at most 20,000 listed
+  theorems by date (`query::WALK_ROWS`), streamed so that it stops at the first page of matches.
+  A walk that ends its stretch before the page fills returns what it found, even nothing, with a
+  cursor at the last theorem it read; the next page reads on. No page reads more than 5,000
+  matches or 20,000 theorems, whatever the size of the registry. These queries run as unnamed
+  statements, so each is planned for its own constants, and the project's visibility is checked
+  before a page is chosen. The site's database connections stop any statement after 10 s; such a
+  request answers `timeout` with a request to narrow it, and `qed_statement_timeouts_total` counts
+  them. The summary refresh and the shape requeue lift the limit for their own work.
 - The site test checks that each of these queries can be served by its index.
 
 Measured on 2 Dec 2026 with 600,600 listed theorems in one project (the seed's Mathlib theorems
@@ -222,10 +226,11 @@ The steps in Postgres, after: counting up to 5,000 matches 0.2 to 89 ms, the wal
 rows of the date index in 437 ms, and `sum mentions:Real.pi` checked the constant per word match in
 210 ms.
 
-What still grows: the GIN step reads every match when the newest 2,000 theorems do not fill a page,
-so a constant with hundreds of thousands of theorems, all older than the newest 2,000, costs in
-proportion to its theorems. If the planner then prefers a sequential scan, the cost follows the
-registry. The statement timeout bounds it. Refreshing the summary views took 6 s in all
+Since then the fallback that read every match when the newest 2,000 did not fill a page is gone:
+a page walks at most 20,000 theorems and reads on from where it stopped. At 601,002 theorems a full
+walk of 10,000 rows took 151 ms on this machine, so the 20,000-row bound costs about 0.3 s at
+worst; a constant whose theorems are all older than the newest 20,000 answers with short pages
+that read on, never with a read of every match. Refreshing the summary views took 6 s in all
 (namespaces 1.8 s, modules 1.6 s). PISA was unreachable for the measurement, so its search is not
 in these times.
 

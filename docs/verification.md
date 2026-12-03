@@ -337,8 +337,9 @@ display text. The text QED prints from the export is shown beside the hash.
 **Statement constants.** The `analyze` step also lists, for each declaration, the constants its
 exported type mentions (`Export::statement_constants`): exactly the names `statement_sha256`
 covers, apart from the constants of the proof, which `uses` adds. For a pair, those of the
-statement its page shows: the target's type, or for a `def … : Prop` target the def's value (with
-`Not` for a disproof), which `statement_sha256` covers through the def's closure. They come from
+statement its page shows: for a proof, the target's type; for a disproof, the solution's theorem,
+the target's negation with `Not`; for a `def … : Prop` target, the def's value (with `Not` for a
+disproof), which `statement_sha256` covers through the def's closure. They come from
 the parsed export, never from printed text. They are search data (`mentions:`), outside
 `DeclarationHashes`, the declarations digest and the attestation, and no verdict depends on them,
 so the trusted side reads nothing more than before; a reader checks them against the sealed

@@ -100,8 +100,8 @@ $ curl -s 'http://127.0.0.1:8791/api/v1/theorems?mentions=Real.sin,Real.pi' \
 {"mentions_unsearched":17,"items":[{"name":"hasSum_L_function_mod_four_eval_three","status":"verified","matched_by":{"name":null,"words":[],"mentions":["Real.sin","Real.pi"],"axioms":[]}}]}
 ```
 
-`mentions_unsearched` counts the listed theorems in scope (the project's, or all) that QED
-recorded before it kept the constants of statements. `mentions` cannot search them and never
+`mentions_unsearched` counts the listed theorems of the project named, or of the whole registry,
+whatever the other filters, that QED recorded before it kept the constants of statements. `mentions` cannot search them and never
 lists them. Every day QED copies them from declarations with the same statement hash, and runs
 some of the rest again (operations.md). The count is refreshed every few minutes.
 
@@ -109,7 +109,8 @@ some of the rest again (operations.md). The count is refreshed every few minutes
 names with commas), `project:mathlib`, `status:verified`, `axiom:Classical.choice` and
 `field:mathematics/number-theory`. A name with a space or a comma in one of its parts is written
 with `«…»`, as Lean writes it. A qualifier and a parameter that set `project`, `status` or `field`
-to different values are refused. Words and qualifiers combine:
+to different values are refused. `mentions` and `axiom` are given once each, names separated by
+commas. Words and qualifiers combine:
 
 ```console
 $ curl -s 'http://127.0.0.1:8791/api/v1/theorems?q=pi+mentions:Real.pi&limit=2' \
@@ -227,8 +228,10 @@ page shows them. Once the run is sealed, the same id answers with its verificati
 ## Errors
 
 Every error is JSON with a code, a message and what to do next. The status matches the code:
-`bad_request` 400, `not_found` 404, `invalid` 422, `not_supported` 422, `rate_limited` 429,
-`unavailable` 503, `internal` 500. The first example below shows only the status line and the rate limit headers.
+`bad_request` 400, `not_found` 404, `invalid` 422, `not_supported` 422, `timeout` 422,
+`rate_limited` 429, `unavailable` 503, `internal` 500. `timeout` means QED stopped a query that
+took longer than 10 s: narrow it (a word, a project, a field, a rarer constant), because the same
+request takes as long again; it carries no `Retry-After`. The first example below shows only the status line and the rate limit headers.
 
 ```console
 $ curl -s -i http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.no_such
@@ -250,6 +253,9 @@ search query also has `error.at`, the character of `q` where it failed.
 
 ## Paging, limits and browsers
 
+- A list by date narrowed by `mentions` or `axiom` reads at most 20,000 theorems by date for a
+  page (or at most 5,000 matches when there are no more). A page can then hold fewer items than
+  `limit`, or none, and still carry `next_cursor`: follow it to read on.
 - Lists return `items`, `total`, `total_is_lower_bound`, `order` and `next_cursor`; send the cursor
   back as `cursor` with the same `q` and filters. A cursor is a keyset position (a search score and
   id, or a date and id), so it stays valid while theorems are added and a deep page costs the same

@@ -100,6 +100,7 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 | `qed_step_seconds` | histogram | `kind`, `verdict` |
 | `qed_jobs` | gauge | `kind`, `state` |
 | `qed_log_head_seq` | gauge | |
+| `qed_statement_timeouts_total` (qed-web) | counter | `surface` (`api` for REST and MCP, `page`): queries stopped at the 10 s statement timeout |
 
 Alerts to add in `stubbi/cloud`: no head signed for two intervals; `qed_jobs{state="queued"}`
 growing for an hour with no `qed_runs_total` increase; a run share of `fault` above 20 % over an
@@ -129,8 +130,11 @@ Logs are JSON lines from `tracing`. OpenTelemetry traces are not wired yet.
   renews its lease, then queues its successor (keyed by its own id) in the transaction that
   completes it; a failed job is retried with backoff, and the next day's job walks again from the
   start. The last job's payload holds the totals (`filled`, `left`). The sweep
-  `statement_constants` re-runs up to `QED_SWEEP_CONSTANTS_SIZE` candidates a day whose listed
-  theorems still have none. Stored exports are not read: a project's export, about 330 MiB with
+  `statement_constants` re-runs up to `QED_SWEEP_CONSTANTS_SIZE` candidates a day, in random
+  order, whose listed theorems still have none, leaving out a candidate with a QED run newer than
+  such a theorem's: each is re-run once for this reason. A candidate whose toolchain no
+  environment serves any more becomes `skipped` and keeps its theorems without constants, so
+  `mentions_unsearched` may stay above 0. Stored exports are not read: a project's export, about 330 MiB with
   `Init`, `Std` and `Lean`, is above `QED_KEEP_EXPORTS_UP_TO`.
 
 ## Local development
