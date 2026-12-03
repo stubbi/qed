@@ -183,7 +183,7 @@
   <pre class="cmd wrapcode" tabindex="0" id="use-toolchain">{{ tc }}</pre></div>
   {%- endif %}
   {%- if let Some(toml) = use_it.require_toml %}
-  <p>Add {{ project }} to your Lake project at the commit QED verified, with the entry for the lakefile your project has. The <code>lakefile.toml</code> entry goes at the end of the file.{% if let Some(p) = use_it.package %} Remove any other entry that requires <code>{{ p }}</code> first: Lake uses the last one it reads.{% endif %}</p>
+  <p>Add {{ project }} to your Lake project at the commit QED verified, with the entry for the lakefile your project has. The <code>lakefile.toml</code> entry goes at the end of the file.{% if let Some(p) = use_it.package %} Remove any other entry that requires <code>{{ p }}</code> first. In <code>lakefile.toml</code>, Lake would use the last one it reads. In <code>lakefile.lean</code>, a second entry is an error.{% endif %}</p>
   <div><div class="copyrow"><h3>lakefile.toml</h3><button class="small copy" type="button" data-copy="use-toml" aria-label="Copy the require entry for lakefile.toml" hidden>Copy</button></div>
   <pre class="cmd wrapcode" tabindex="0" id="use-toml">{{ toml }}</pre></div>
   {%- endif %}

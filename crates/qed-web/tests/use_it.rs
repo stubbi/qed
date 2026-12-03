@@ -114,8 +114,9 @@ async fn a_listed_theorem_shows_how_to_use_it_everywhere() {
     }
     assert!(
         html.contains("The <code>lakefile.toml</code> entry goes at the end of the file.")
-            && html.contains("Remove any other entry that requires <code>mathlib</code> first"),
-        "says where the entry goes"
+            && html.contains("Remove any other entry that requires <code>mathlib</code> first")
+            && html.contains("In <code>lakefile.lean</code>, a second entry is an error."),
+        "says where the entry goes, and why for each lakefile"
     );
     let use_at = html.find("id=\"h-use\"").expect("a Use it section");
     assert!(use_at < html.find("id=\"h-check\"").expect("Check it yourself"));
@@ -140,6 +141,7 @@ async fn a_listed_theorem_shows_how_to_use_it_everywhere() {
     assert!(
         note.contains("your project's lean-toolchain file first")
             && note.contains("at the end of lakefile.toml")
+            && note.contains("in lakefile.lean a second one is an error")
             && note.contains("Run update"),
         "{u}"
     );

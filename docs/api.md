@@ -93,7 +93,8 @@ A listed theorem's record has `use`, the lines its page shows under "Use it": th
 `lakefile.lean`, pinned to the verified commit, the `lake update` command that fetches it, the
 `import` of the module that declares the theorem, and a `#check` line. `note` says what to do with
 them, in that order, and why a line is null. The `lakefile.toml` entry goes at the end of the file,
-in place of any other entry that requires the same package: Lake uses the last one it reads.
+in place of any other entry that requires the same package: in `lakefile.toml` Lake would use the
+last one it reads, and in `lakefile.lean` a second entry is an error.
 
 ```console
 $ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_primes | jq '.use'
@@ -106,7 +107,7 @@ $ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_prim
   "check": "#check @Nat.exists_infinite_primes",
   "lean_toolchain": "leanprover/lean4:v4.36.0",
   "library": true,
-  "note": "Put lean_toolchain in your project's lean-toolchain file first. Then add require_toml at the end of lakefile.toml, or require_lean to lakefile.lean, and remove any other entry that requires package: Lake uses the last one it reads. Run update in the project's directory. Write import in a Lean file; check prints the statement."
+  "note": "Put lean_toolchain in your project's lean-toolchain file first. Then add require_toml at the end of lakefile.toml, or require_lean to lakefile.lean, and remove any other entry that requires package: in lakefile.toml Lake would use the last one it reads, and in lakefile.lean a second one is an error. Run update in the project's directory. Write import in a Lean file; check prints the statement."
 }
 
 $ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_primes | jq -r '.use.require_toml'
