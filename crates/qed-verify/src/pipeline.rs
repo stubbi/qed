@@ -104,6 +104,9 @@ pub trait Observer: Send + Sync {
     async fn step_started(&self, _idx: u32, _name: &str, _kind: StepKind, _command: &[String]) {}
     async fn step_log(&self, _idx: u32, _chunk: &[u8]) {}
     async fn step_finished(&self, _step: &StepRecord) {}
+    /// A finished step again, after the trusted side changed its verdict, reason or outputs (a
+    /// compiled file found after `fetch:source`, say). The record replaces the earlier one.
+    async fn step_amended(&self, _step: &StepRecord) {}
 }
 
 pub struct NoObserver;
@@ -221,6 +224,8 @@ fn tool_sha256(path: &Path) -> String {
 struct Recorder<'a> {
     ctx: &'a Context<'a>,
     steps: Vec<StepRecord>,
+    /// Each step's verdict, reason and outputs as the observer last saw them.
+    sent: Vec<(StepVerdict, String, BTreeMap<String, Value>)>,
     /// The first bytes of the last step's log, for the reason line.
     last_head: Vec<u8>,
 }
@@ -254,6 +259,7 @@ impl<'a> Recorder<'a> {
         Recorder {
             ctx,
             steps: Vec::new(),
+            sent: Vec::new(),
             last_head: Vec::new(),
         }
     }
@@ -264,7 +270,21 @@ impl<'a> Recorder<'a> {
 
     async fn finish(&mut self, rec: StepRecord) {
         self.ctx.observer.step_finished(&rec).await;
+        self.sent
+            .push((rec.verdict, rec.reason.clone(), rec.outputs.clone()));
         self.steps.push(rec);
+    }
+
+    /// Send again every step the trusted side changed after it finished, so that the live record
+    /// says what the attestation says.
+    async fn send_amended(&mut self) {
+        for (s, sent) in self.steps.iter().zip(self.sent.iter_mut()) {
+            let now = (s.verdict, s.reason.clone(), s.outputs.clone());
+            if now != *sent {
+                self.ctx.observer.step_amended(s).await;
+                *sent = now;
+            }
+        }
     }
 
     /// Run a sandboxed command as one step.
@@ -1791,6 +1811,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
     let hashes: Vec<DeclarationHashes> = declarations.iter().map(|d| d.hashes.clone()).collect();
     let dsha = declarations_sha256(&hashes)?;
     let dcount = hashes.len() as u64;
+    rec.send_amended().await;
     rec.trusted(
         "seal",
         StepKind::Seal,
@@ -2429,6 +2450,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     let hashes: Vec<DeclarationHashes> = listed.iter().map(|d| d.hashes.clone()).collect();
     let dsha = declarations_sha256(&hashes)?;
     let dcount = hashes.len() as u64;
+    rec.send_amended().await;
     rec.trusted(
         "seal",
         StepKind::Seal,

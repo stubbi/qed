@@ -9,18 +9,51 @@
 //! `env-test-v4.33.1-core.json`, see `docs/verification.md`). Without it they are skipped. They run
 //! one at a time, as each step uses a core.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use qed_core::attestation::Attestation;
 use qed_core::blob::LocalBlobStore;
-use qed_core::run::{RunResult, StepVerdict};
+use qed_core::run::{RunResult, StepRecord, StepVerdict};
 use qed_verify::env::{Environment, Reference};
 use qed_verify::local::Sandbox;
-use qed_verify::pipeline::{self, Context, LocalExecutor, NoObserver};
+use qed_verify::pipeline::{self, Context, LocalExecutor, Observer};
 use qed_verify::spec::{PairSpec, PairStyle, SUBMISSION, SourceFile};
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// The last record of each step the run sent live (AGT3-4): the site shows these while and after
+/// the run, so they must end as the attestation says.
+#[derive(Default)]
+struct Live(Mutex<BTreeMap<u32, (StepVerdict, String)>>);
+
+#[async_trait::async_trait]
+impl Observer for Live {
+    async fn step_finished(&self, s: &StepRecord) {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(s.idx, (s.verdict, s.reason.clone()));
+    }
+    async fn step_amended(&self, s: &StepRecord) {
+        self.step_finished(s).await;
+    }
+}
+
+impl Live {
+    fn says_what(&self, a: &Attestation) {
+        let live = self.0.lock().unwrap();
+        for s in &a.steps {
+            assert_eq!(
+                live.get(&s.idx),
+                Some(&(s.verdict, s.reason.clone())),
+                "the live record of {}",
+                s.name
+            );
+        }
+    }
+}
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
@@ -90,13 +123,14 @@ fn attempt_output(
     )
     .unwrap();
     let executor = LocalExecutor::new(sandbox);
+    let live = Live::default();
     let ctx = Context {
         env: &env,
         reference: &reference,
         reference_sha256,
         executor: &executor,
         blobs: &blobs,
-        observer: &NoObserver,
+        observer: &live,
         work: work.path().to_path_buf(),
         run_id: "test".into(),
         runner: "qed".into(),
@@ -108,6 +142,7 @@ fn attempt_output(
     let out = rt.block_on(pipeline::run_pair(&ctx, &spec)).unwrap();
     let a = &out.attestation;
     assert!(a.check_seal(), "every attestation is sealed");
+    live.says_what(a);
     eprintln!(
         "{}: {} — {}",
         spec.external_id,
@@ -826,13 +861,14 @@ fn attempt_project_in(
     let blobs_dir = tempfile::tempdir().unwrap();
     let blobs = LocalBlobStore::new(blobs_dir.path());
     let executor = LocalExecutor::new(sandbox);
+    let live = Live::default();
     let ctx = Context {
         env: &env,
         reference: &reference,
         reference_sha256,
         executor: &executor,
         blobs: &blobs,
-        observer: &NoObserver,
+        observer: &live,
         work: work.path().to_path_buf(),
         run_id: "test".into(),
         runner: "qed".into(),
@@ -844,6 +880,7 @@ fn attempt_project_in(
     let out = rt.block_on(pipeline::run_project(&ctx, &spec)).unwrap();
     let a = &out.attestation;
     assert!(a.check_seal(), "every attestation is sealed");
+    live.says_what(a);
     eprintln!("{name}: {} — {}", a.claim.result.as_str(), a.claim.reason);
     for s in &a.steps {
         eprintln!("  {} {} {}", s.name, s.verdict.as_str(), s.reason);

@@ -47,6 +47,12 @@ impl Observer for DbObserver {
             tracing::warn!(run = %self.run, step = %step.name, error = %e, "could not record a step");
         }
     }
+
+    async fn step_amended(&self, step: &StepRecord) {
+        if let Err(e) = runs::step_finished(&self.pool, self.run, step).await {
+            tracing::warn!(run = %self.run, step = %step.name, error = %e, "could not record a step");
+        }
+    }
 }
 
 /// Convert listed declarations for the database.
