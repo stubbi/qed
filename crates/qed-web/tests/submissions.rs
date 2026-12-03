@@ -121,3 +121,52 @@ async fn a_repository_is_checked_against_its_lean_toolchain() {
     assert_eq!(v["state"], "verified");
     db.drop().await;
 }
+
+/// A challenge and a solution sent as text are refused, and the advice never suggests that a
+/// repository build compares a solution with a challenge (SEO2-5).
+#[tokio::test]
+async fn the_pair_refusal_says_what_a_repository_check_does() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let r = a
+        .req(
+            "POST",
+            "/api/v1/submissions",
+            &[("content-type", "application/json")],
+            Some(r#"{"kind":"pair","challenge":"theorem main : 1 = 1 := sorry","solution":"theorem main : 1 = 1 := rfl"}"#),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    let v: serde_json::Value = serde_json::from_str(&r.body).expect("json");
+    assert_eq!(v["error"]["code"], "not_supported");
+    let next = v["error"]["next"].as_str().unwrap();
+    assert!(next.contains("checked as a project"), "{next}");
+    let page = a.get("/submit").await.body;
+    let mcp = a
+        .req(
+            "POST",
+            "/mcp",
+            &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/event-stream"),
+            ],
+            Some(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#),
+        )
+        .await
+        .body;
+    for (surface, text) in [
+        ("REST", r.body.as_str()),
+        ("page", page.as_str()),
+        ("MCP", mcp.as_str()),
+        ("skill", include_str!("../../../skill/qed/SKILL.md")),
+        ("docs/api.md", include_str!("../../../docs/api.md")),
+    ] {
+        let lower = text.to_lowercase();
+        assert!(!lower.contains("push both files"), "{surface}");
+    }
+    assert!(page.contains("No challenge is compared."), "submit page");
+    db.drop().await;
+}

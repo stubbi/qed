@@ -50,9 +50,11 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
 ## After proving: submit and follow
 
 1. Push the proof to a public repository and call `submit_repository` with its https URL and the
-   full 40-digit commit hash. A challenge and a solution sent as text (`submit_pair`) are refused
-   with code `not_supported`; push both files to a repository and submit that. Submitting the
-   same repository and commit twice joins the existing run.
+   full 40-digit commit hash. QED checks it as a project: each theorem against its own
+   statement. A challenge and a solution sent as text (`submit_pair`) are refused with code
+   `not_supported`, and no submission compares a solution with a challenge. To list a proof, put
+   the theorem and its proof in the repository. Submitting the same repository and commit twice
+   joins the existing run.
 2. Keep the `submission_id`. Call `get_submission` with it until `finished` is true, waiting
    `poll_after_seconds` (30 s) between calls. `listed` holds the theorems QED verified;
    `not_listed` holds the rest, each with its status and the reason it is not listed. While a run

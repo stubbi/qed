@@ -163,7 +163,9 @@ $ curl -s -X POST http://127.0.0.1:8791/api/v1/submissions -H 'content-type: app
 The answer is `202 Accepted`. The same repository and commit sent again gives
 `"already_submitted": true` and a new submission id for the same candidate. QED does not run a
 challenge and a solution sent as text: `{"kind": "pair", …}` is refused with `422` and code
-`not_supported`. Push both files to a public repository and submit that. QED sends no email: follow
+`not_supported`. A submitted repository is checked as a project: each theorem against its own
+statement, with no challenge to compare. To list a proof, put the theorem and its proof in a public
+repository and submit that. QED sends no email: follow
 a submission with `GET /api/v1/submissions/{id}` or the MCP tool `get_submission`. Its `not_listed`
 names each theorem a run checked and did not list, with the reason. While a run is under way,
 `running` names it: `GET /api/v1/verifications/{running.id}` answers with `result: "running"`,

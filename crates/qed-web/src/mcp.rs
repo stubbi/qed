@@ -365,7 +365,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(writes("Submit a repository")),
         Tool::new(
             "submit_pair",
-            "Not run yet: QED refuses a challenge and a solution sent as text with code not_supported. Push both files to a public repository and call submit_repository instead.",
+            "Not run yet: QED refuses a challenge and a solution sent as text with code not_supported. submit_repository does not replace it: it checks a repository as a project, each theorem against its own statement, and never compares a solution with a challenge.",
             input::<PairArgs>(),
         )
         .with_title("Submit a challenge and a solution (refused)")
