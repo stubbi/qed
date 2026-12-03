@@ -1011,10 +1011,19 @@ impl Writer {
                 "new"
             };
             states.push(state.to_string());
+            // The candidate's spec as the engine's catalogue ingest writes it
+            // (qed_verify::spec::PairSpec): where the files are kept, without their text.
+            let target_module = r["attestation"]["subject"]["target_module"]
+                .as_str()
+                .or_else(|| r["imports"].get(0).and_then(|i| i.as_str()))
+                .unwrap_or_default();
             payloads.push(json!({
                 "fixture": true,
-                "upstream": {"repo": PAIRS_REPO, "commit": commit, "pr": r["pr"], "merged_at": r["merged_at"],
-                             "statement_path": statement_path(r), "proof_path": format!("proofs/{}.lean", r["problem"].as_str().unwrap_or_default())},
+                "spec": {"kind": "pair", "source": "open-math-agents", "external_id": key,
+                         "origin": {"repo": PAIRS_REPO, "commit": commit},
+                         "challenge": [{"module": target_module, "path": statement_path(r), "text": ""}],
+                         "solution": {"module": "QedSolution", "path": format!("proofs/{}.lean", r["problem"].as_str().unwrap_or_default()), "text": ""},
+                         "target": r["attestation"]["subject"]["target"], "target_module": target_module},
                 "problem": r["problem"], "title": r["title"], "polarity": r["polarity"],
                 "credit": {"solver": r["solver"], "agent": r["agent"], "model": r["model"]},
                 "statement": r["statement"], "statement_sha256": r["statement_sha256"], "proof_sha256": r["proof_sha256"],
@@ -1191,8 +1200,15 @@ impl Writer {
                     att,
                 )
                 .await?;
+            // The engine records a disproof under the solution's theorem, which states the
+            // negation, and lists it as a pair with its polarity.
+            let declared = if polarity == "disproof" {
+                "QED.disproof"
+            } else {
+                target.as_str()
+            };
             let d = self
-                .declaration(v, &target, None, None, &type_text, &axioms, None, &[])
+                .declaration(v, declared, None, None, &type_text, &axioms, None, &[])
                 .await?;
             let fields: Vec<String> = vec![
                 match r["fields"][0].as_str().unwrap_or("") {
@@ -1218,6 +1234,11 @@ impl Writer {
                 &type_text,
             )
             .await?;
+            sqlx::query("update theorems set kind = 'pair', polarity = $2 where slug = $1")
+                .bind(format!("open-math-agents/{target}"))
+                .bind(polarity)
+                .execute(&mut *self.tx)
+                .await?;
             theorems += 1;
         }
         // One pair whose run had no verdict: con-ron ran out of memory.

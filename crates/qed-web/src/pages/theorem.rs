@@ -444,15 +444,28 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
     let toolchain = t.toolchain.clone().unwrap_or_default();
     let commit = t.commit();
     let repo = t.repository();
-    let file = t
-        .file
-        .clone()
-        .or_else(|| t.module.as_deref().map(util::module_file));
+    // A pair read from a repository: its proof file there. The declaration's own file and line
+    // are those of the module QED compiled, which the repository does not have.
+    let proof_path = t
+        .candidate_upstream
+        .as_ref()
+        .and_then(|u| u.get("proof_path"))
+        .and_then(|p| p.as_str())
+        .map(String::from);
+    let (file, line) = match proof_path {
+        Some(p) => (Some(p), None),
+        None => (
+            t.file
+                .clone()
+                .or_else(|| t.module.as_deref().map(util::module_file)),
+            t.line,
+        ),
+    };
     let source_link = match (&repo, &commit, &file) {
-        (Some(r), Some(c), Some(f)) => util::source_url(r, c, f, t.line),
+        (Some(r), Some(c), Some(f)) => util::source_url(r, c, f, line),
         _ => None,
     };
-    let file_line = file.as_ref().map(|f| match t.line {
+    let file_line = file.as_ref().map(|f| match line {
         Some(l) => format!("{f}, line {l}"),
         None => f.clone(),
     });
@@ -827,12 +840,18 @@ pub fn check_commands(st: &Shared, t: &TheoremDetail, toolchain: &str, pair: boo
             .and_then(|p| p.as_str())
             .map(String::from)
             .unwrap_or_else(|| "<proof file>".into());
+        let mathlib = t
+            .packages
+            .as_ref()
+            .and_then(|p| p.as_object())
+            .is_some_and(|p| p.keys().any(|k| k.eq_ignore_ascii_case("mathlib")));
         s.push_str(&format!(
-            "# Fetch the repository at the commit QED read\ngit clone --filter=blob:none {} && cd {}\ngit checkout {}\n# Check the proof file against its statement with the same toolchain ({toolchain})\nlake exe cache get\nlake env lean {}\n",
+            "# Fetch the repository at the commit QED read\ngit clone --filter=blob:none {} && cd {}\ngit checkout {}\n# Check the proof file against its statement with the same toolchain ({toolchain})\n{cache}lake env lean {}\n",
             quote(repo),
             quote(dir),
             quote(commit),
-            quote(&proof)
+            quote(&proof),
+            cache = if mathlib { "lake exe cache get\n" } else { "" }
         ));
     } else {
         s.push_str(&format!(
