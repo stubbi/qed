@@ -489,6 +489,65 @@ round 1 `qed-export` (v4.33.1 module replay, v4.36.0 six kernels). Builds with
 | `python3 -I crates/qed-web/tests/e2e/check_site.py http://127.0.0.1:55531 <out> axe.min.js --quick` (Chrome, axe-core 4.10.3, `qed-seed --reset`: 402 theorems, 16 verifications) at `2fb814a` | 0 problems in 30 page types × 390 and 1280 px × light and dark |
 | CI on the pushed heads | `81c02e6` and `2fb814a`: success (runs 46991858962, 46995446889); earlier heads were cancelled by newer pushes; later heads in PR #30's `## Status` |
 
+## Round 2 fixes (experience)
+
+Branch `fix-r2-experience`, from `bcc6ea0`, with `origin/fix-r2-soundness` merged. It fixes the web,
+API, MCP, docs and people-experience findings of review round 2; the soundness branch fixes the
+rest (SEC2, the delisted record, the statement printer). Each fix is its own commit, test first.
+
+| Finding | Commit | What changed |
+| --- | --- | --- |
+| UX2-1 (fixtures) | `53f678e` | `qed-seed` stores statements as the engine prints them (`∀ (n : Nat), …`), so tests and `check_site.py` meet production's text |
+| AGT2-1, SEO2-2, UX2-1, AGT2-6, AGT2-9, COR2-12 | `d2b9ad8` | `statement_shapes` (migration 0106) holds the MD5 of each listed declaration's shape, filled by qed-web from a trigger's queue; "Already proved?" looks the input's shape up by index. The shape reads attributes, modifiers, `«»` names, `∀` and binders before the colon, `ℕ` and `Nat`, `∃ n : T` and `∃ n`, `∉`, brackets and chained dot notation. `disproved` lists theorems that state the negation; a hash-only miss says it looked up a hash |
+| AGT2-2, SEO2-1, SEO2-3, SEO2-4 | `08da384` | The badge image and the rail say "Disproof verified"; items and records carry `summary` ("QED verified a disproof of X on …"); the project markdown and MCP resources use it; polarity is explained in the skill (with a disproof report), the MCP instructions and tool descriptions, docs/api.md and docs/mcp.md |
+| AGT2-4 | `3a1ce60` | Without a Lean checker, MCP does not list `check_lean`, search answers leave `similar_in_meaning` out, and `/api.md`, `/llms.txt`, `/mcp`, the search page and `/status` say so |
+| AGT2-5 | `af5c9fb` | Submissions name the run under way (`running`); `get_verification` and `get_step_log` read it with `result: running`, `sealed: false` |
+| SEO2-5 | `e91f163` | The pair refusal and the submit page say that a repository is checked as a project, with no challenge compared |
+| UX2-2, SEO2-7, COR2-07, AGT2-8 | `4c817ad` | A Lean 4.33.1 run keeps seven kernel verdicts: Lean 4.36's kernel follows the six as "Lean default 4.36"; 5 advisory kernels are counted, not 4 |
+| UX2-3, SEO2-8 | `4359557` | Advisory marks are short and at full colour; the legend, About and AGENTS.md Brand explain them; `tests/contrast.rs` checks 3:1 in both themes |
+| UX2-4 | `84678a8` | A pair's repository, commit and proof file come from its attestation (origin and inputs) or its candidate spec; the rail, citation, commands and "Proof source" use them; the seed lists pairs with their kind and polarity |
+| UX2-5 | `899fecf` | `environment.json` lists each kernel as the attestation records it: command, version, binary hash |
+
+Contrast of the advisory marks against the page (WCAG formula, colours from `site.css`), before at
+opacity 0.4 and after at full colour:
+
+| Mark colour | Light before | Light after | Dark before | Dark after |
+| --- | --- | --- | --- | --- |
+| `--ink` (accepted) | 2.50 | 15.97 | 3.35 | 15.32 |
+| `--ink-3` (declined, not run) | 1.77 | 5.41 | 2.08 | 6.78 |
+| `--bad` (rejected) | 2.00 | 6.10 | 2.42 | 9.12 |
+| `--warn` (no verdict) | 1.81 | 5.52 | 2.51 | 9.74 |
+
+The site has no rule of its own for `prefers-contrast: more`, so the "more contrast" mode draws the
+same colours; Chrome confirmed the computed styles below.
+
+### Checks
+
+Postgres 16 on its Unix socket (port 55671); qed-web from this branch at `fed0bad` (the merge with
+`origin/fix-r2-soundness` at `c5d3047`) on 127.0.0.1:8471, seeded with `qed-seed --reset` (402
+theorems, 16 verifications, 16 log entries, all fixtures). Builds with `CARGO_INCREMENTAL=0
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0` in the shared target.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` | clean |
+| `cargo clippy --all-targets --locked -- -D warnings` | clean (the whole workspace, after the merge) |
+| `cargo test --locked --no-fail-fast -p qed-web -p qed-core` against Postgres 16, after the merge | 176 pass, 0 fail: qed-core 84, qed-web 34 unit and 19 test binaries (each also runs `fake_pisa`'s two tests) |
+| `tests/find_statement.rs` | 19 inputs the reviewers sent (the theorem's own source line, binders before the colon, `ℕ` and `Nat`, `∃ n : Nat`, `p ∨ ¬p`, `l.reverse.reverse`) find the engine-printed statement over MCP and REST with "Probably"; four spellings of `List.reverse l = l` list the verified disproof in `disproved` ("Probably disproved"), never in `similar`; a hash miss says "QED lists no verified theorem with this hash"; a theorem listed after the site started is found by its shape at once |
+| `qed-core` unit tests `statement::tests` | 29 input and stored pairs share a shape; 5 different statements keep different shapes; a whole negation gives the statement it negates, and `¬a ∧ b`, `∀ x, ¬…` do not |
+| `tests/disproof.rs` | the badge alt, the rail, `summary`, the project `.md`, `resources/list`, three tool descriptions, the MCP instructions, the skill, docs/api.md and docs/mcp.md say "disproof"; a conditional summary names its axioms; a v4.33.1 run shows 7 kernel verdicts and "5 advisory kernels also ran" |
+| `tests/checker.rs` | with and without a checker: `tools/list`, `/mcp`, `/mcp.md`, `/api.md`, `/llms.txt`, the search page, REST and MCP search offer `check_lean` and meaning search exactly when one is configured; `/status` says "not configured" |
+| `tests/running_run.rs` | `get_submission` names the running run; REST and MCP read it with `result: running`, `sealed: false`, two steps (passed, running) and the running step's log |
+| `tests/submissions.rs` | the pair refusal (REST), the submit page, MCP `tools/list`, the skill and docs/api.md never say "push both files"; the page says "No challenge is compared." |
+| `tests/contrast.rs` | `--ink`, `--ink-3`, `--bad`, `--warn` on `--paper` are 3:1 or more in both themes, and no rule fades a mark. On the old `site.css` it fails: `.k.adv fades a kernel mark: opacity: .4` |
+| `tests/pair_provenance.rs` | a pair attested as the engine attests one, and a seeded pair with the engine's spec: Commit row, no placeholder, `git checkout <commit>`, `lake env lean <proof file>`, "Proof source" names the proof file, API `commit` and `pair_files` |
+| `tests/run_environment.rs` | after the `environments` row changes, `environment.json` still gives the attested kernel command, version and binary hash, and keeps advisory and comparator steps |
+| `python3 -I crates/qed-web/tests/e2e/check_site.py http://127.0.0.1:8471 <out> axe.min.js --quick` (Chrome, axe-core 4.10.3) | exit 0: "0 problems in 32 page types x 2 widths x 2 themes", the two new types being a disproof's page and the statement it refutes. No sideways scroll, targets at least 24 px, focus visible, one h1, axe WCAG 2.2 A and AA 0 violations |
+| Playwright on a theorem page whose run has 5 advisory kernels, 390 and 1280 px, light and dark, `prefers-contrast` no-preference and more | 10 advisory marks, heights 12 px and 7 px, opacity 1; lowest contrast against the page 5.41:1 light and 6.78:1 dark in both contrast modes; axe 0 violations on all 8 |
+| `curl /api/v1/statements/find` on the running site | `theorem t (m n : Nat) : m + n = n + m`, `(m n : ℕ) : m + n = n + m`, `theorem t : 2 ^ 10 = 1024` and `l.reverse.reverse = l` answer "Probably" with the fixture theorem; `statement_shapes` holds 403 rows, 0 pending, 400 shapes, 8 negations |
+| MCP `tools/list` on the running site (no `QED_PISA_URL`) | 16 tools, no `check_lean` |
+| grep of every added line for the words AGENTS.md "Writing" bans, em dashes and exclamation marks | none |
+
 ## What remains
 
 - **The Kubernetes executor** is built and tested against a fake cluster and cloud's admission
