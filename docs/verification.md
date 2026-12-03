@@ -218,12 +218,14 @@ directory must be one of its mounts.
 (`sciencehub.sh/pool=qed-lean`, `QED_VERIFY_POOL`); priority class `qed`;
 `automountServiceAccountToken: false`; no Secret, no environment from a Secret, no pull secret;
 only the run's claim and an `emptyDir` at `/tmp`; the pinned verifier image (`QED_VERIFY_IMAGE`);
-uid and gid 65534, `runAsNonRoot`, `fsGroup` 65534, seccomp `RuntimeDefault`,
-`readOnlyRootFilesystem`, no privilege escalation, all capabilities dropped; memory requested at
+uid and gid 65534, `runAsNonRoot`, `fsGroup` 65534, seccomp `RuntimeDefault` (which runsc
+ignores unless the cluster turns on `--oci-seccomp`; ADR 0006), `readOnlyRootFilesystem`, no
+privilege escalation, all capabilities dropped; memory requested at
 its limit; `restartPolicy: Never`, `backoffLimit: 0`; the pod's `activeDeadlineSeconds` is the
 step's time limit and the Job's is ten minutes longer, for scheduling and the image;
 `ttlSecondsAfterFinished` 600. Label `qed.so/step`: `fetch` for the step with network, `build`,
-`replay`, or `collect`; label `qed.so/run`: the run's id.
+`replay`, or `collect`; label `qed.so/run`: the run's id. The pod is the step's sandbox: no step
+runs bubblewrap inside it, and the verify image has none (ADR 0006).
 
 **Moving files without a credential.** Before a step, the worker compares what it has under the
 step's mounts with what it last put on the volume. When anything differs, it writes an archive of

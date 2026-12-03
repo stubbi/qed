@@ -24,9 +24,9 @@ earlier ones, and the environment each ran in.
 
 1. **Sandboxed build.** The project is fetched at its commit; Lake resolves dependencies from the
    manifest with network access limited to the git hosts and the Mathlib cache; the build runs with no
-   network, as an unprivileged user, under gVisor and bubblewrap, with CPU, memory, time and disk
-   limits. Building runs the project's own code (lakefiles, macros, `initialize`), so nothing the
-   build prints or writes is trusted.
+   network, as an unprivileged user, in a pod of its own under gVisor, with CPU, memory, time and
+   disk limits (ADR 0006). Building runs the project's own code (lakefiles, macros, `initialize`),
+   so nothing the build prints or writes is trusted.
 2. **Export.** `lean4export` writes the compiled environment of each module. The export is the object
    every later step reads.
 3. **Kernel replay.** From Lean v4.36 every kernel QED runs re-checks every declaration of the
@@ -63,9 +63,9 @@ image digests of every component.
 - `qed-worker`: ingest adapters on schedules, the job queue in Postgres (`FOR UPDATE SKIP LOCKED`),
   verification orchestration, re-verification sweeps (once per new environment, and a daily
   sample), signing the log head every hour.
-- `qed-verify` jobs: every check, from a single pair to a whole project. One pod per check on the
-  `qed-lean` nodes under gVisor, with no service-account token and no secrets. Every verdict comes
-  from one of these jobs.
+- `qed-verify` jobs: every check, from a single pair to a whole project. One pod per step on the
+  `qed-lean` nodes under gVisor, with no service-account token and no secrets; the pod is the step's
+  sandbox (ADR 0006). Every verdict comes from one of these jobs.
 - PISA (`aqora-io/pisa`) is not part of the launch. Its workers run submitted code in a long-lived
   container that also holds their database credentials, so a hostile submission could change other
   checks. It can return for fast checks and search once a per-check sandbox is qualified under
