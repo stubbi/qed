@@ -633,7 +633,6 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
                 "@id": format!("{url}#theorem"),
                 "name": heading,
                 "headline": heading,
-                "alternativeHeadline": title_text,
                 "description": description,
                 "url": url,
                 "programmingLanguage": {"@type": "ComputerLanguage", "name": "Lean 4", "url": "https://lean-lang.org"},

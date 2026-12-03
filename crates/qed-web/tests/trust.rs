@@ -240,3 +240,61 @@ async fn dois_resolve_and_reviews_stay_opinions() {
     );
     db.drop().await;
 }
+
+/// SEO3-4: the author's docstring is the author's. The page labels it so; the structured data that
+/// search engines read must not give it as QED's own headline.
+#[tokio::test]
+async fn the_authors_docstring_is_not_in_qeds_structured_data() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let pool = db.pool.clone();
+    seed(&pool).await;
+    let claim = "This solves the Collatz conjecture and proves that every number is interesting.";
+    let (project, name): (String, String) = sqlx::query_as(
+        "select p.slug, t.name from theorems t join projects p on p.id = t.project_id
+         where t.status = 'verified' and t.visibility = 'public' and t.polarity is null
+         order by t.slug limit 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update declarations d set docstring = $2 from theorems t
+         where t.name = $1 and d.id = t.latest_declaration_id",
+    )
+    .bind(&name)
+    .bind(claim)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("update theorems set title = $2 where name = $1")
+        .bind(&name)
+        .bind(claim)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let a = app_seeded(&pool, |_| {}).await;
+    let page = a
+        .get(&format!("/t/{project}/{}", qed_web::util::seg(&name)))
+        .await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.body.contains("(from the author's docstring)"),
+        "the page labels it"
+    );
+    let ld = page
+        .body
+        .split("<script type=\"application/ld+json\">")
+        .nth(1)
+        .and_then(|s| s.split("</script>").next())
+        .expect("JSON-LD");
+    let v: serde_json::Value = serde_json::from_str(ld).expect("JSON-LD parses");
+    assert!(!ld.contains("alternativeHeadline"), "{v}");
+    assert!(
+        !ld.contains("Collatz"),
+        "the docstring is in QED's metadata: {v}"
+    );
+    db.drop().await;
+}
