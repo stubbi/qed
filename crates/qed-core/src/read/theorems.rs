@@ -250,6 +250,59 @@ pub async fn by_project(
     q.build_query_as().fetch_all(pool).await
 }
 
+/// The runs whose theorems a build lists: its public runs. A theorem belongs to the build whose
+/// run its status comes from (`theorems.latest_verification_id`), so a theorem that a later
+/// commit's run checked is listed under that later build.
+const BUILD_RUNS: &str =
+    "select r.id from verifications r where r.build_id = $1 and r.visibility = 'public'";
+
+/// A build's listed theorems by name (byte order), after the name `after`. Each of the build's
+/// runs reads at most `limit` names from `web_theorems_run_name` (migration 3320), so a page costs
+/// the same at the end of a build of a million theorems as at its start, and the same for a build
+/// whose theorems moved to a later commit.
+pub async fn by_build(
+    pool: &PgPool,
+    build_id: Uuid,
+    after: Option<&str>,
+    limit: i64,
+) -> Result<Vec<TheoremRow>, sqlx::Error> {
+    // The first page has no name to start after; a condition that holds when `$3` is null would
+    // keep a generic plan from reading the index from that name.
+    let after_name = if after.is_some() {
+        "and t2.name collate \"C\" > $3"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "{ROW_SELECT} where t.id in (
+            select x.id from ({BUILD_RUNS}) r
+            cross join lateral (
+                select t2.id, t2.name from theorems t2
+                where t2.latest_verification_id = r.id and t2.status in {LISTED_SQL}
+                  and t2.visibility = 'public' {after_name}
+                order by t2.name collate \"C\" limit $2) x
+            order by x.name collate \"C\" limit $2)
+         order by t.name collate \"C\""
+    );
+    let mut q = sqlx::query_as(&sql).bind(build_id).bind(limit);
+    if let Some(a) = after {
+        q = q.bind(a);
+    }
+    q.fetch_all(pool).await
+}
+
+/// How many listed theorems a build has: an index-only count of `web_theorems_run_name` per run.
+pub async fn build_count(pool: &PgPool, build_id: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(&format!(
+        "select count(*) from ({BUILD_RUNS}) r
+         join theorems t on t.latest_verification_id = r.id
+           and t.status in {LISTED_SQL} and t.visibility = 'public'"
+    ))
+    .bind(build_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// Every listed theorem's slug and date, for sitemaps.
 #[derive(Debug, Clone, FromRow)]
 pub struct SitemapRow {

@@ -200,21 +200,26 @@ pub async fn builds(
     .await
 }
 
-/// A build by commit (or a prefix of at least 7 hex digits).
+/// A build by commit, or by the first 7 or more hexadecimal digits of one, in either letter case.
+/// When a prefix fits several builds, the newest answers. Anything else matches only a commit
+/// spelled exactly so: a `%` or `_` is never a wildcard.
 pub async fn build(
     pool: &PgPool,
     project_id: Uuid,
     commit: &str,
 ) -> Result<Option<Build>, sqlx::Error> {
+    let hex = commit.len() >= 7 && commit.bytes().all(|c| c.is_ascii_hexdigit());
+    let prefix = hex.then(|| format!("{}%", commit.to_ascii_lowercase()));
     sqlx::query_as(
         "select b.id, b.commit, b.toolchain, b.environment_id, b.manifest_sha256, b.created_at, e.packages, e.image_digest
          from builds b left join environments e on e.id = b.environment_id
          where b.project_id = $1 and b.visibility = 'public'
-           and (b.commit = $2 or (length($2) >= 7 and b.commit like $2 || '%'))
+           and (b.commit = $2 or b.commit like $3)
          order by b.created_at desc limit 1",
     )
     .bind(project_id)
     .bind(commit)
+    .bind(prefix)
     .fetch_optional(pool)
     .await
 }
@@ -228,21 +233,45 @@ pub struct BuildRun {
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
     pub kernels: serde_json::Value,
-    pub declarations: i64,
+    /// The declarations the run recorded; `None` when the caller did not ask to count them.
+    pub declarations: Option<i64>,
     pub log_seq: Option<i64>,
+    /// True for a development fixture.
+    pub fixture: bool,
 }
 
-/// The runs of one build, newest first.
-pub async fn build_runs(pool: &PgPool, build_id: Uuid) -> Result<Vec<BuildRun>, sqlx::Error> {
+/// The public runs of one build, newest first: at most `limit`, or every one with `None`. A run of
+/// Mathlib records hundreds of thousands of declarations, so they are counted only when `count`
+/// says so.
+pub async fn build_runs(
+    pool: &PgPool,
+    build_id: Uuid,
+    limit: Option<i64>,
+    count: bool,
+) -> Result<Vec<BuildRun>, sqlx::Error> {
     sqlx::query_as(
         "select v.id, v.result, v.reason, v.started_at, v.finished_at, v.kernels,
-                (select count(*) from declarations d where d.verification_id = v.id) as declarations,
-                le.seq as log_seq
+                case when $3 then (select count(*) from declarations d where d.verification_id = v.id)
+                end as declarations,
+                le.seq as log_seq, (coalesce(v.attestation->>'fixture', 'false') = 'true') as fixture
          from verifications v left join log_entries le on le.verification_id = v.id
-         where v.build_id = $1 and v.visibility = 'public' order by v.finished_at desc",
+         where v.build_id = $1 and v.visibility = 'public' order by v.finished_at desc, v.id desc
+         limit $2",
     )
     .bind(build_id)
+    .bind(limit)
+    .bind(count)
     .fetch_all(pool)
+    .await
+}
+
+/// How many public runs a build has.
+pub async fn build_run_count(pool: &PgPool, build_id: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "select count(*) from verifications where build_id = $1 and visibility = 'public'",
+    )
+    .bind(build_id)
+    .fetch_one(pool)
     .await
 }
 

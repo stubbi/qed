@@ -468,7 +468,8 @@ async fn the_site_the_api_and_mcp() {
             .replace("{id}", &vid)
             .replace("{n}", "1")
             .replace("{seq}", "1")
-            .replace("{slug}", "mathlib");
+            .replace("{slug}", "mathlib")
+            .replace("{commit}", "fc4f59e5");
         let r = a
             .req(
                 &method.to_uppercase(),
@@ -583,6 +584,13 @@ async fn the_site_the_api_and_mcp() {
         .fetch_one(&mut *conn)
         .await
         .expect("mathlib");
+    let bid: uuid::Uuid = sqlx::query_scalar(
+        "select b.id from builds b join projects p on p.id = b.project_id
+         where p.slug = 'mathlib' order by b.created_at desc limit 1",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .expect("a Mathlib build");
     let plans = [
         ("web_theorems_project_name", format!(
             "select t.id from theorems t where t.status in ('verified', 'conditional') and t.project_id = '{pid}'
@@ -609,6 +617,13 @@ async fn the_site_the_api_and_mcp() {
         ("theorems_search", "select t.id from theorems t where t.status in ('verified', 'conditional')
                and t.search @@ plainto_tsquery('simple', 'prime') limit 2000".to_string()),
         ("web_declarations_uses", "select d.id from declarations d where d.uses @> array['Nat']::text[] limit 1000".to_string()),
+        // A build's theorems: one range of each run's names, and the count (migration 3320).
+        ("web_theorems_run_name", format!("select x.id from (select r.id from verifications r where r.build_id = '{bid}' and r.visibility = 'public') r
+             cross join lateral (select t2.id, t2.name from theorems t2 where t2.latest_verification_id = r.id
+               and t2.status in ('verified', 'conditional') and t2.visibility = 'public' and t2.name collate \"C\" > 'Nat.'
+               order by t2.name collate \"C\" limit 51) x order by x.name collate \"C\" limit 51")),
+        ("web_theorems_run_name", format!("select count(*) from (select r.id from verifications r where r.build_id = '{bid}' and r.visibility = 'public') r
+             join theorems t on t.latest_verification_id = r.id and t.status in ('verified', 'conditional') and t.visibility = 'public'")),
     ];
     for (index, sql) in plans {
         let plan: serde_json::Value = sqlx::query_scalar(&format!("explain (format json) {sql}"))

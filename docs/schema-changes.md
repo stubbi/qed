@@ -1,7 +1,15 @@
 # Schema changes
 
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
-are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
+are `00NN_*.sql`, site migrations `01NN_web_*.sql`. Migrations of the improvement issues are
+`3NNk_*.sql`: NN the issue number, k a sequence digit from 0, so that parallel branches never take
+the same number.
+
+## 3320_build_theorems.sql (site, issue #32, 3 Dec 2026)
+
+- New index `web_theorems_run_name` on `theorems (latest_verification_id, name collate "C")` for
+  listed, public theorems: a build's theorems by name, one range per run, and their count
+  (`qed_core::read::theorems::by_build`, `build_count`). No table, column or row changes.
 
 ## 0004_engine_project_identity.sql (engine, 2 Dec 2026)
 

@@ -453,7 +453,7 @@ pub async fn build(
                 "The project page lists the commits QED has built.",
             ));
         };
-        let runs = registry::build_runs(&st.db, b.id).await?;
+        let runs = registry::build_runs(&st.db, b.id, None, true).await?;
         let base = format!("/p/{}", util::seg(&p.slug));
         let canonical = format!("{base}/b/{}", b.commit);
         let title = format!("{} at {}", p.name, util::short(&b.commit, 12));
@@ -516,7 +516,7 @@ pub async fn build(
                         result_class: class,
                         date: util::when(&r.finished_at),
                         strip: strip_html(&marks(&r.kernels), false),
-                        declarations: util::n(r.declarations),
+                        declarations: r.declarations.map(util::n).unwrap_or_default(),
                         seq: r.log_seq,
                     }
                 })
