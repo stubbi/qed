@@ -1806,6 +1806,26 @@ async fn a_post_reads_only_its_body() {
             .contains("unknown field"),
         "{e}"
     );
+    // A method the route does not take answers 405 first, whatever the query holds (review
+    // round 1 of issue #32, R1-3).
+    for (method, path) in [
+        ("POST", "/api/v1/projects?fields=name"),
+        ("POST", "/api/v1/projects/mathlib/builds/fc4f59e5?limit=1"),
+        ("POST", "/api/v1/projects?nope=1"),
+        ("DELETE", "/api/v1/projects?fields=name"),
+        ("GET", "/api/v1/theorems/batch?fields=name"),
+    ] {
+        let r = send(&a, method, path, Some(json!({})), ip).await;
+        assert_eq!(
+            r.status,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "{method} {path}: {}",
+            r.body
+        );
+        let e = &json(&r)["error"];
+        assert_eq!(e["code"], "method_not_allowed");
+        assert!(e["next"].as_str().unwrap_or("").starts_with("Send "), "{e}");
+    }
     // The same query parameters still work on the GET form, and the body without the typo.
     let r = send(
         &a,

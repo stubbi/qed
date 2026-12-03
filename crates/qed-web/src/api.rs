@@ -484,9 +484,13 @@ const PARAMS: &[(&str, &[&str])] = &[
 
 /// Refuse query parameters an endpoint does not take, naming the ones it does. A `POST` reads its
 /// input from its body only, so it takes none: `POST /statements/find?fields=name` would otherwise
-/// pass a parameter the handler never reads.
+/// pass a parameter the handler never reads. A method the route does not take passes untouched,
+/// so that its 405, which names the method to use, comes first.
 pub async fn known_params(path: MatchedPath, req: Request, next: Next) -> Response {
     let route = path.as_str().trim_start_matches("/api/v1");
+    if !takes_method(path.as_str(), req.method()) {
+        return next.run(req).await;
+    }
     let allowed: &[&str] = if req.method() == Method::POST {
         &[]
     } else {
@@ -523,6 +527,20 @@ pub async fn known_params(path: MatchedPath, req: Request, next: Next) -> Respon
         }
     }
     next.run(req).await
+}
+
+/// Whether the route `template` (as the router names it) answers `method` other than with a 405,
+/// by the operations the OpenAPI document lists. `HEAD` is answered as `GET`.
+fn takes_method(template: &str, method: &Method) -> bool {
+    let template = template.replace("{*name}", "{name}");
+    let method = if *method == Method::HEAD {
+        "get".to_string()
+    } else {
+        method.as_str().to_ascii_lowercase()
+    };
+    crate::openapi::PATHS
+        .iter()
+        .any(|(m, p)| *m == method && *p == template)
 }
 
 /// The keys of the JSON body a `POST` route reads, from the type it reads the body into.
