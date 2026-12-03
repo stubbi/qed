@@ -382,7 +382,10 @@ struct Listing<'a> {
 async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> anyhow::Result<()> {
     // first_verified_at is the first run that listed the theorem: verified or conditional. An
     // incomplete or unchecked run never sets it, and no later run moves it.
-    sqlx::query(
+    // A theorem moves only to a run of the subject it rests on now or of a newer one, by when
+    // the candidate was created: a re-check of an older commit (a sample sweep's) adds a run to
+    // the history and never takes the theorem back to that commit's statement (COR2-02).
+    let moved: Option<Uuid> = sqlx::query_scalar(
         "insert into theorems (project_id, name, slug, status, kind, polarity, latest_declaration_id, latest_verification_id,
                                statement_sha256, first_verified_at, last_verified_at, visibility)
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9,
@@ -390,7 +393,15 @@ async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> 
          on conflict (project_id, name) do update set status = excluded.status, kind = excluded.kind, polarity = excluded.polarity,
              latest_declaration_id = excluded.latest_declaration_id, latest_verification_id = excluded.latest_verification_id,
              statement_sha256 = excluded.statement_sha256, last_verified_at = now(),
-             first_verified_at = coalesce(theorems.first_verified_at, excluded.first_verified_at)",
+             first_verified_at = coalesce(theorems.first_verified_at, excluded.first_verified_at)
+         where not exists (
+             select 1 from verifications cur
+             join candidates cc on cc.id = cur.candidate_id
+             join verifications nv on nv.id = excluded.latest_verification_id
+             join candidates nc on nc.id = nv.candidate_id
+             where cur.id = theorems.latest_verification_id and cc.id <> nc.id
+               and cc.created_at > nc.created_at)
+         returning id",
     )
     .bind(l.project_id)
     .bind(l.name)
@@ -402,8 +413,11 @@ async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> 
     .bind(l.verification_id)
     .bind(&l.declaration.statement_sha256)
     .bind(l.visibility)
-    .execute(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await?;
+    if moved.is_none() {
+        return Ok(());
+    }
     // The title is the docstring's first paragraph, shown as the author's words. Search covers the
     // name, the title, the docstring and the statement, as the site's queries read them.
     let doc = l.declaration.docstring.as_deref().map(str::trim);
@@ -922,6 +936,74 @@ mod tests {
         assert_eq!(
             theorem(&pool, "Demo.t").await,
             Some(("verified".into(), v3))
+        );
+    }
+
+    async fn candidate(pool: &sqlx::PgPool, pid: Uuid, commit: &str, age_days: i32) -> Uuid {
+        sqlx::query_scalar(
+            "insert into candidates (source_id, external_id, kind, project_id, state, created_at)
+             values ('s', $1, 'build', $2, 'queued', now() - make_interval(days => $3)) returning id",
+        )
+        .bind(commit)
+        .bind(pid)
+        .bind(age_days)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn record_candidate_run(
+        pool: &sqlx::PgPool,
+        pid: Uuid,
+        c: Uuid,
+        a: &Attestation,
+        rows: &[DeclarationRow],
+    ) -> Uuid {
+        let mut tx = pool.begin().await.unwrap();
+        let r = record(&mut tx, Uuid::new_v4(), Some(c), Some(pid), a, rows)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        r.verification_id
+    }
+
+    /// COR2-02: commits c1 and c2 pass; a re-check of c1 passes again. The theorem stays on c2's
+    /// run and statement; c1's run is in its history.
+    #[tokio::test]
+    async fn a_recheck_of_an_older_commit_never_moves_the_theorem_back() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let pid = setup(&pool).await;
+        let c1 = candidate(&pool, pid, "c1", 2).await;
+        let c2 = candidate(&pool, pid, "c2", 1).await;
+        let mut old = theorem_row("Demo.t", Some("Old."), "a + b = b + a");
+        old.statement_sha256 = "11".repeat(32);
+        let mut new = theorem_row("Demo.t", Some("New."), "b + a = a + b");
+        new.statement_sha256 = "22".repeat(32);
+        let pass = |commit: &str| project_run(commit, "v4.33.1-core", v433(StepVerdict::Ok));
+        record_candidate_run(&pool, pid, c1, &pass("c1"), std::slice::from_ref(&old)).await;
+        let v2 =
+            record_candidate_run(&pool, pid, c2, &pass("c2"), std::slice::from_ref(&new)).await;
+        let v3 =
+            record_candidate_run(&pool, pid, c1, &pass("c1"), std::slice::from_ref(&old)).await;
+        let (latest, statement, title): (Uuid, String, Option<String>) = sqlx::query_as(
+            "select latest_verification_id, statement_sha256, title from theorems where name = 'Demo.t'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(latest, v2, "still c2's run, not c1's re-check {v3}");
+        assert_eq!(statement, "22".repeat(32));
+        assert_eq!(title.as_deref(), Some("New."));
+        // A newer commit's run still moves it.
+        let c3 = candidate(&pool, pid, "c3", 0).await;
+        let v4 =
+            record_candidate_run(&pool, pid, c3, &pass("c3"), std::slice::from_ref(&old)).await;
+        assert_eq!(
+            theorem(&pool, "Demo.t").await,
+            Some(("verified".into(), v4))
         );
     }
 
