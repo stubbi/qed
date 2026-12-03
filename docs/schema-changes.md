@@ -4,7 +4,18 @@ Newest first. Every migration is additive; `0001_registry.sql` is never edited. 
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`. Migrations of the improvement issues are
 `3NNk_*.sql`: `NN` the issue number, `k` a sequence digit from 0 (issue 8's first is `3080`).
 
+## 3081_statement_constants_fill.sql (issue 8, 3 Dec 2026)
+
+- Copies `axioms` onto the theorems that exist, and builds the indexes and the summary view below.
+  It runs apart from 3080 so that 3080's ACCESS EXCLUSIVE lock ends first: the update's row
+  locks and the SHARE lock of each index build hold up the worker's writes and never stop a read.
+  The update of 25,200 theorems took 2.4 s on a shared machine, so about 25 s for 250,000; the
+  index builds took 0.12 s.
+
 ## 3080_statement_constants.sql (issue 8, 2 Dec 2026)
+
+Columns and the trigger only, so that the lock of `alter table`, which stops every read of
+`theorems`, lasts a moment. A test keeps any statement over every row out of it.
 
 - `declarations.statement_constants` (text[], null when not recorded): the constants of the
   declaration's statement, read by `qed-verify` from the export (`Export::statement_constants`,
@@ -13,12 +24,12 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`. Migrations of the improvemen
   statement's and the proof's constants together.
 - `theorems.statement_constants` and `theorems.axioms` (text[]): copies of the latest
   declaration's, kept by the trigger `theorems_copy_declaration` on every insert and every change
-  of `latest_declaration_id`, whoever writes it. The migration copies `axioms` for the theorems
-  that exist. Searches read these, so their indexes grow with the theorems, not with the runs.
-- Partial GIN indexes on listed, public theorems: `web_theorems_statement_constants`
+  of `latest_declaration_id`, whoever writes it. 3081 copies `axioms` for the theorems that
+  exist. Searches read these, so their indexes grow with the theorems, not with the runs.
+- Partial GIN indexes on listed, public theorems (built by 3081): `web_theorems_statement_constants`
   (`mentions:`) and `web_theorems_axioms` (`axiom:`); `web_theorems_constants_missing` (listed
   theorems without statement constants, by run) for the re-verification sweep.
-- Materialized view `web_statement_constants_stats` (`project_id`, `missing`): listed theorems
+- Materialized view `web_statement_constants_stats` (`project_id`, `missing`, made by 3081): listed theorems
   per project without statement constants. Refreshed with the other summary views;
   `mentions_unsearched` reads it.
 - Theorems recorded earlier have no statement constants until a run records them or the worker's

@@ -135,7 +135,7 @@ pub struct DatePage {
 /// Listed theorems newest first by `sort`, narrowed by `filters`, after `after`. Reads the
 /// partial indexes of `migrations/0103_web_scale.sql` and `0104_web_first_verified.sql`. With
 /// `mentions:` or `axiom:`, as [`query::Strategy`] says: at most [`query::FEW`] matches from the
-/// GIN indexes of `3080_statement_constants.sql`, or a walk of at most [`query::WALK_ROWS`]
+/// GIN indexes of `3081_statement_constants_fill.sql`, or a walk of at most [`query::WALK_ROWS`]
 /// theorems by date that pass the other filters.
 pub async fn date_page_of(
     pool: &PgPool,

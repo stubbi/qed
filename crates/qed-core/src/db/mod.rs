@@ -196,6 +196,36 @@ pub(crate) mod testdb {
 }
 
 #[cfg(test)]
+mod migration_tests {
+    /// Migration 3080 takes the ACCESS EXCLUSIVE lock of `alter table` on `theorems`, which stops
+    /// every read of the site until its transaction ends. It holds no statement that reads or
+    /// writes every row, so the lock lasts a moment; the copy and the indexes are in 3081, whose
+    /// locks stop no read (review round 4, R4-6).
+    #[test]
+    fn the_statement_constants_columns_come_without_a_long_lock() {
+        let sql = include_str!("../../../../migrations/3080_statement_constants.sql");
+        for line in sql.lines().map(|l| l.trim_start().to_ascii_lowercase()) {
+            for slow in [
+                "update ",
+                "create index",
+                "create unique index",
+                "create materialized",
+                "refresh ",
+            ] {
+                assert!(!line.starts_with(slow), "3080 runs `{line}`");
+            }
+        }
+        let fill = include_str!("../../../../migrations/3081_statement_constants_fill.sql");
+        for line in fill.lines().map(|l| l.trim_start().to_ascii_lowercase()) {
+            assert!(
+                !line.starts_with("alter table"),
+                "3081 takes no table lock that stops a read: `{line}`"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod maintenance_tests {
     /// A maintenance transaction lifts the site's short limits to a bound, never to none, and
     /// puts them back when it ends (review round 3, R3-7).
