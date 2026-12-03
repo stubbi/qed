@@ -26,6 +26,9 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| "info,sqlx=warn".into()),
         )
         .init();
+    // Before anything starts: Kubernetes stops the pod with SIGTERM, whose default action would
+    // end the process with requests half answered.
+    let mut shutdown = qed_core::shutdown::Shutdown::listen()?;
     let cfg = Config::from_env()?;
     let db = sqlx::postgres::PgPoolOptions::new()
         .max_connections(16)
@@ -95,8 +98,9 @@ async fn main() -> anyhow::Result<()> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
+    .with_graceful_shutdown(async move {
+        let signal = shutdown.wait().await;
+        tracing::info!(signal, "stopping: finishing open requests");
     })
     .await?;
     Ok(())

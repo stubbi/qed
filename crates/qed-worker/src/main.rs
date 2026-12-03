@@ -170,6 +170,9 @@ async fn main() -> anyhow::Result<()> {
     let app = Arc::new(app::App::new(config).await?);
     match cli.cmd {
         Cmd::Serve | Cmd::Drain => {
+            // Before anything starts: Kubernetes stops the pod with SIGTERM, whose default action
+            // would end the process with jobs half done.
+            let mut shutdown = qed_core::shutdown::Shutdown::listen()?;
             let (tx, rx) = tokio::sync::watch::channel(false);
             if let Some(addr) = app.config.metrics_addr.clone() {
                 tokio::spawn(async move {
@@ -185,10 +188,10 @@ async fn main() -> anyhow::Result<()> {
                     }
                 });
             }
-            let mut handles = Vec::new();
+            let mut job_loops = Vec::new();
             for (class, slots) in app.config.classes.clone() {
                 if slots > 0 {
-                    handles.push(tokio::spawn(app::job_loop(
+                    job_loops.push(tokio::spawn(app::job_loop(
                         app.clone(),
                         class,
                         slots,
@@ -196,6 +199,8 @@ async fn main() -> anyhow::Result<()> {
                     )));
                 }
             }
+            tracing::info!(classes = ?app.config.classes, "taking jobs");
+            let mut handles = Vec::new();
             handles.push(tokio::spawn(app::housekeeping(
                 app.clone(),
                 rx.clone(),
@@ -214,7 +219,7 @@ async fn main() -> anyhow::Result<()> {
                     rx.clone(),
                 )));
             }
-            if matches!(cli.cmd, Cmd::Drain) {
+            let drained = async {
                 let parked: Vec<String> = app
                     .config
                     .classes
@@ -231,16 +236,35 @@ async fn main() -> anyhow::Result<()> {
                     .fetch_one(&app.pool)
                     .await?;
                     if left == 0 {
-                        break;
+                        return signer::sign_and_anchor(&app).await;
                     }
                 }
-                signer::sign_and_anchor(&app).await?;
-                let _ = tx.send(true);
+            };
+            if matches!(cli.cmd, Cmd::Drain) {
+                tokio::select! {
+                    r = drained => {
+                        r?;
+                    }
+                    signal = shutdown.wait() => tracing::info!(signal, "stopping"),
+                }
             } else {
-                tokio::signal::ctrl_c().await?;
-                let _ = tx.send(true);
+                let signal = shutdown.wait().await;
+                tracing::info!(
+                    signal,
+                    grace_secs = app.config.shutdown_grace_secs,
+                    "stopping: no new jobs; running jobs get the grace period"
+                );
             }
-            for h in handles {
+            let _ = tx.send(true);
+            let grace = std::time::Duration::from_secs(app.config.shutdown_grace_secs);
+            let ended =
+                tokio::time::timeout(grace, futures::future::join_all(&mut job_loops)).await;
+            if ended.is_err() {
+                tracing::warn!(
+                    "jobs still running after the grace period; their leases run out and queue them again"
+                );
+            }
+            for h in job_loops.iter().chain(&handles) {
                 h.abort();
             }
         }

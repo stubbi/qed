@@ -57,6 +57,7 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 | `QED_WORK_ROOT` | `/var/tmp` | Where runs make their work directories. With the Kubernetes executor an absolute path outside `/tmp`, on a volume of its own that holds a run's files and its staged archives |
 | `QED_CLASSES` | `S=2,M=1,L=1,XL=0` | Concurrent jobs per cost class |
 | `QED_LEASE_SECS` | 120 | Job lease; renewed every third of it |
+| `QED_SHUTDOWN_GRACE_SECS` | 25 | After SIGTERM or SIGINT the worker takes no new job and gives running jobs this long to finish, then exits 0; a job still running is left to its lease, which runs out and queues it again. Keep it below the pod's `terminationGracePeriodSeconds` (30 by default) |
 | `QED_HEAD_INTERVAL_SECS` | 3600 | Head signing interval |
 | `QED_HTTP` | none (off) | `/healthz`, for the kubelet, for example `0.0.0.0:8080` |
 | `QED_METRICS` | none (off) | `/metrics` and `/healthz`, for example `0.0.0.0:9090` |

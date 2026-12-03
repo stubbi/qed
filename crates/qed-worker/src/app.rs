@@ -111,7 +111,8 @@ impl App {
     }
 }
 
-/// Take and run jobs of `class` until `stop`, `slots` at a time.
+/// Take and run jobs of `class` until `stop`, `slots` at a time. Returns once `stop` is set and
+/// every job it took has ended.
 pub async fn job_loop(
     app: Arc<App>,
     class: String,
@@ -131,6 +132,10 @@ pub async fn job_loop(
         let Ok(permit) = sem.clone().acquire_owned().await else {
             break;
         };
+        // A slot may come free after the stop.
+        if *stop.borrow() {
+            break;
+        }
         let job = match jobs::claim(
             &app.pool,
             &app.config.worker_id,
@@ -176,6 +181,10 @@ pub async fn job_loop(
             }
         });
     }
+    // Every running job holds a slot; all slots back means none is left.
+    let _ = sem
+        .acquire_many(u32::try_from(slots).unwrap_or(u32::MAX))
+        .await;
 }
 
 /// Release expired leases and sign the log head, every `interval`.

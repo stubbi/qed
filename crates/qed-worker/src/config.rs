@@ -41,6 +41,10 @@ pub struct Config {
     pub classes: BTreeMap<String, usize>,
     pub lease_secs: i64,
     pub head_interval_secs: u64,
+    /// Seconds running jobs get to finish after SIGTERM or SIGINT (`QED_SHUTDOWN_GRACE_SECS`, 25 by
+    /// default: within Kubernetes' default grace period of 30). A job still running then is left
+    /// to its lease, which runs out and queues it again.
+    pub shutdown_grace_secs: u64,
     /// `/healthz`, for the kubelet (`QED_HTTP`).
     pub http_addr: Option<String>,
     /// `/metrics` and `/healthz` (`QED_METRICS`).
@@ -137,6 +141,10 @@ impl Config {
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(3600),
+            shutdown_grace_secs: var("QED_SHUTDOWN_GRACE_SECS")
+                .map(|s| s.parse())
+                .transpose()?
+                .unwrap_or(25),
             http_addr: var("QED_HTTP"),
             metrics_addr: var("QED_METRICS"),
             keep_exports_up_to: var("QED_KEEP_EXPORTS_UP_TO")
