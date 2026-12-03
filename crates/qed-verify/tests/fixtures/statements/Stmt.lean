@@ -51,6 +51,12 @@ theorem Stmt.fin_lt (n : Nat) (i : Fin (n + 1)) : (i : Nat) < n + 1 := sorry
 -- COR3-02: a bound variable named as a constant, or as its first part, does not capture it.
 theorem Stmt.capture (id : Nat → Nat) (h : id = _root_.id) : id 1 = 1 := sorry
 theorem Stmt.capture_part (Nat : Prop) (i : Fin 2) : (i : _root_.Nat) < _root_.Nat.succ 1 := sorry
+-- COR3-04: a numeral of another type, and the variables of `∃`, keep their types.
+theorem Stmt.fin_one : (1 : Fin 1) = 2 := sorry
+theorem Stmt.int_sub : (0 : Int) - 1 ≠ 0 := sorry
+theorem Stmt.exists_int : ∃ x : Int, x < 0 := sorry
+theorem Stmt.uint8 : (300 : UInt8) = 44 := sorry
+theorem Stmt.exists_dep : ∃ (α : Type) (a b : α), a = b := sorry
 -- SEC2-04: an instance the project declares is shown; one on the project's own type is not.
 structure Stmt.V where
   x : Nat

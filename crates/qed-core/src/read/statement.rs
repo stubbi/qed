@@ -848,6 +848,7 @@ mod tests {
             "∀ (a b : Nat), a + b = b + a",
         ),
         ("theorem q : ∃ n : Nat, n > 5", "∃ n, n > 5"),
+        ("theorem q : ∃ n : Nat, n > 5", "∃ (n : Nat), n > 5"),
         ("theorem e (p : Prop) : p ∨ ¬p", "∀ (p : Prop), p ∨ ¬p"),
         ("theorem t (n : Nat) : n * 1 = n", "∀ (n : Nat), n * 1 = n"),
         ("theorem t : ∀ n : Nat, n * 1 = n", "∀ (n : Nat), n * 1 = n"),
@@ -878,6 +879,14 @@ mod tests {
         ("theorem t (x : Nat) : x ∉ []", "∀ (x : Nat), ¬x ∈ []"),
         ("theorem t : ∃ a b : Nat, a + b = 2", "∃ a b, a + b = 2"),
         ("theorem t : ∃ a, ∃ b, a + b = 2", "∃ a b, a + b = 2"),
+        (
+            "theorem t : ∃ a b : Nat, a + b = 2",
+            "∃ (a b : Nat), a + b = 2",
+        ),
+        (
+            "theorem t : ∃ a, ∃ b, a + b = 2",
+            "∃ (a b : Nat), a + b = 2",
+        ),
         (
             "theorem t (p : ℕ → Prop) (h : ∀ n : ℕ, p n) (n : ℕ) : p n → p n",
             "∀ (p : Nat → Prop), (∀ (n : Nat), p n) → ∀ (n : Nat), p n → p n",

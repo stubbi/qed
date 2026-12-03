@@ -706,12 +706,12 @@ impl Writer {
                     ),
                     (
                         "QedExamples.no_largest_nat",
-                        "¬∃ m, ∀ (n : Nat), n ≤ m",
+                        "¬∃ (m : Nat), ∀ (n : Nat), n ≤ m",
                         "There is no largest natural number.",
                     ),
                     (
                         "QedExamples.even_or_odd",
-                        "∀ (n : Nat), ∃ k, n = 2 * k ∨ n = 2 * k + 1",
+                        "∀ (n : Nat), ∃ (k : Nat), n = 2 * k ∨ n = 2 * k + 1",
                         "Every natural number is even or odd.",
                     ),
                     (

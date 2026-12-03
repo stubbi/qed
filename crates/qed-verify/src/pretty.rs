@@ -190,6 +190,9 @@ enum View {
     /// A raw natural number literal outside a numeral, `nat_lit 2`: where a numeral would read
     /// back as `OfNat.ofNat 2`.
     RawNat(u32),
+    /// A numeral of a type other than `Nat`, with its type, `(2 : Int)`: Lean reads a bare
+    /// numeral as `Nat` where nothing else fixes its type (`pp.numericTypes`).
+    Numeral(u32, Sub),
 }
 
 enum Target {
@@ -200,7 +203,9 @@ enum Target {
 impl View {
     fn prec(&self) -> u32 {
         match self {
-            View::Atom | View::Tuple(_) | View::List(_) | View::Coe(..) => MAX_PREC,
+            View::Atom | View::Tuple(_) | View::List(_) | View::Coe(..) | View::Numeral(..) => {
+                MAX_PREC
+            }
             View::App(..) | View::Explicit(..) | View::OverApplied { .. } | View::RawNat(_) => {
                 APP_PREC
             }
@@ -313,6 +318,10 @@ impl Printer<'_> {
             pos += self.count(a);
         }
         (head, args)
+    }
+
+    fn is_const(&self, s: Sub, name: &str) -> bool {
+        matches!(self.x.expr(self.strip(s).0), Expr::Const(n) if self.x.name_str(*n) == name)
     }
 
     fn head_const(&self, s: Sub) -> Option<&str> {
@@ -451,8 +460,9 @@ impl Printer<'_> {
                 arg: (args[2], 75),
             },
             ("Exists", 2) if self.is_lambda(args[1]) => View::Exists(args[1]),
-            ("OfNat.ofNat", 3) => match self.x.expr(args[1].0) {
-                Expr::NatLit(_) => View::Atom,
+            ("OfNat.ofNat", 3) => match *self.x.expr(args[1].0) {
+                Expr::NatLit(_) if self.is_const(args[0], "Nat") => View::Atom,
+                Expr::NatLit(k) => View::Numeral(k, args[0]),
                 _ => View::App(f, args),
             },
             _ => View::App(f, args),
@@ -549,6 +559,10 @@ impl Printer<'_> {
                 format!("[{}]", parts.join(", "))
             }
             View::RawNat(k) => format!("nat_lit {}", self.x.literal(k)),
+            View::Numeral(k, ty) => {
+                let t = self.at(ty, scope, 0, true);
+                format!("({} : {t})", self.x.literal(k))
+            }
             View::Coe(a, target) => {
                 let a = self.at(a, scope, MAX_PREC, false);
                 let t = match target {
@@ -811,10 +825,11 @@ impl Printer<'_> {
             .unwrap_or(base)
     }
 
-    /// `∃ x, ∃ y, p` is written `∃ x y, p`.
+    /// `∃ x, ∃ y, p` is written `∃ (x y : T), p`. The types are always shown: nothing in `p` need
+    /// fix them, and Lean reads an untyped numeral variable as a `Nat`.
     fn exists(&mut self, lam: Sub, scope: &mut Scope) -> String {
         let pushed = scope.len();
-        let mut names = Vec::new();
+        let mut groups: Vec<(String, Vec<String>)> = Vec::new();
         let mut cur = self.strip(lam);
         while let Expr::Binder {
             lam: true,
@@ -825,8 +840,12 @@ impl Printer<'_> {
         } = *self.x.expr(cur.0)
         {
             let (base, _, _) = self.binder_at(cur.1, name, bi);
+            let t = self.at((ty, cur.1 + 1), scope, 0, true);
             let v = self.fresh(base, scope);
-            names.push(v.clone());
+            match groups.last_mut() {
+                Some((gt, ns)) if *gt == t => ns.push(v.clone()),
+                _ => groups.push((t, vec![v.clone()])),
+            }
             scope.push(Var {
                 name: v,
                 ty: Some(ty),
@@ -842,7 +861,11 @@ impl Printer<'_> {
         }
         let b = self.at(cur, scope, 0, true);
         scope.truncate(pushed);
-        format!("∃ {}, {b}", names.join(" "))
+        let binders: Vec<String> = groups
+            .into_iter()
+            .map(|(t, ns)| format!("({} : {t})", ns.join(" ")))
+            .collect();
+        format!("∃ {}, {b}", binders.join(" "))
     }
 
     fn binder(&mut self, s: Sub, scope: &mut Scope, tail: bool) -> String {
