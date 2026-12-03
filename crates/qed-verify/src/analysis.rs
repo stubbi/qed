@@ -525,6 +525,11 @@ pub struct Listed {
 /// with « » is Lean's own (`«term_+_»`, `«_aux…»`) unless it names a theorem: a person may call a
 /// theorem `«théorème de l'addition»`.
 pub fn is_auxiliary(name: &str, kind: Kind) -> bool {
+    // An axiom is a premise of every theorem that uses it, so the page shows its statement, even
+    // one Lean made (`native_decide`'s `…._native.native_decide.ax_1_1`).
+    if kind == Kind::Axiom {
+        return false;
+    }
     let last = name.rsplit('.').next().unwrap_or(name);
     name.split('.').any(|p| {
         p.starts_with('_') || p.starts_with("«_") || (p.starts_with('«') && kind != Kind::Thm)
@@ -707,6 +712,10 @@ mod tests {
         ] {
             assert!(!is_auxiliary(real, Kind::Thm), "{real}");
         }
+        assert!(!is_auxiliary(
+            "Edge.native._native.native_decide.ax_1_1",
+            Kind::Axiom
+        ));
     }
 
     #[test]

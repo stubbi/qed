@@ -41,6 +41,43 @@ pub fn is_standard_axiom(axiom: &str) -> bool {
     STANDARD_AXIOMS.contains(&axiom)
 }
 
+#[cfg(test)]
+mod axiom_tests {
+    use super::*;
+
+    #[test]
+    fn native_decide_axioms_are_explained_on_both_toolchains() {
+        for a in [
+            "Lean.ofReduceBool",
+            "Edge.native._native.native_decide.ax_1_1",
+        ] {
+            assert!(axiom_meaning(a).unwrap().contains("native_decide"), "{a}");
+        }
+        assert!(axiom_meaning("Demo.big").is_none());
+        assert!(axiom_meaning("propext").is_none());
+    }
+}
+
+/// What an axiom outside the standard three means, in one sentence, when QED knows: the axioms
+/// `native_decide` adds (`Lean.ofReduceBool` before Lean 4.36, one `…native_decide.ax_…` per use
+/// from 4.36) and `Lean.trustCompiler`.
+pub fn axiom_meaning(axiom: &str) -> Option<&'static str> {
+    let native = axiom == "Lean.ofReduceBool"
+        || axiom.contains("._native.native_decide.ax_")
+        || axiom.contains(".native_decide.ax_");
+    if native {
+        Some(
+            "The proof uses native_decide: Lean's compiler compiled a decision procedure and ran \
+             it, and this axiom states the result. It trusts the compiler and the code it ran, \
+             which no kernel checked.",
+        )
+    } else if axiom == "Lean.trustCompiler" {
+        Some("This axiom states that Lean's compiler is correct. No kernel checks that.")
+    } else {
+        None
+    }
+}
+
 /// Escape `%`, `_` and `\` for a `LIKE` pattern.
 pub fn like_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
