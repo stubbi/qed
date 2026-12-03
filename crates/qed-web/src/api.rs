@@ -1159,7 +1159,7 @@ pub fn run_files(st: &AppState, v: &verifications::Verification) -> Vec<r::RunFi
         out.push(r::RunFile {
             name: "environment.json".into(),
             url: url("environment.json"),
-            about: "The environment the run used: toolchain, packages, images, tools and kernels with their versions. Your env.json names where these are on your machine.",
+            about: "The environment the run used, as its attestation records it: toolchain, packages, images, tools, and each kernel's command, version and binary hash. Your env.json names where these are on your machine.",
         });
     }
     if let Some(files) = v
@@ -1188,18 +1188,49 @@ fn spec_of(v: &verifications::Verification) -> Option<Value> {
         .cloned()
 }
 
-/// The environment a run used: what its attestation records, with the kernels QED configured.
+/// The environment a run used, as its attestation records it: the environment record, and each
+/// kernel and comparator step as it ran (command, version, binary hash, whether it counted). The
+/// `environments` row is not read: an environment id keeps its name when its kernels change.
 fn environment_of(v: &verifications::Verification) -> Option<Value> {
     let env = v.attestation.get("environment").filter(|e| e.is_object())?;
     let mut env = env.clone();
+    let steps: Vec<&Value> = v
+        .attestation
+        .get("steps")
+        .and_then(|s| s.as_array())
+        .map(|s| s.iter().collect())
+        .unwrap_or_default();
+    let ran = |prefix: &str| -> Vec<Value> {
+        steps
+            .iter()
+            .filter_map(|s| {
+                let step = s.get("name")?.as_str()?;
+                let name = step.strip_prefix(prefix)?;
+                let out = s.get("outputs").cloned().unwrap_or(Value::Null);
+                Some(json!({
+                    "name": name,
+                    "step": step,
+                    "command": s.get("command"),
+                    "image": s.get("image"),
+                    "counts": s.get("counts").and_then(|c| c.as_bool()).unwrap_or(true),
+                    "version": out.get("version"),
+                    "from": out.get("from"),
+                    "binary_sha256": out.get("binary_sha256"),
+                    "input": out.get("input"),
+                    "family": out.get("family"),
+                }))
+            })
+            .collect()
+    };
     if let Some(o) = env.as_object_mut() {
-        o.insert(
-            "kernels".into(),
-            v.env_kernels.clone().unwrap_or(Value::Array(vec![])),
-        );
+        o.insert("kernels".into(), Value::Array(ran("kernel:")));
+        let comparator = ran("compare:");
+        if !comparator.is_empty() {
+            o.insert("comparators".into(), Value::Array(comparator));
+        }
         o.insert(
             "note".into(),
-            json!("The environment of a QED run, for a witness. qed-verify reads an env.json that names where the toolchain, packages, exporter and kernels are on the machine that runs it. Use the same versions as these, or run inside the verify image in images."),
+            json!("The environment of this QED run, as its sealed attestation records it: the environment record, and each kernel as it ran, with its command, version and the SHA-256 of its binary. qed-verify reads an env.json that names where the toolchain, packages, exporter and kernels are on the machine that runs it. Use these versions, or run inside the verify image in images."),
         );
     }
     Some(env)
