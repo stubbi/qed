@@ -1,0 +1,232 @@
+name: Verify QED candidate 2d4a195
+
+on:
+  push:
+    branches: [ci/qed-combined-2d4a195]
+    paths: [.github/workflows/qed-combined-verify-once.yaml]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: candidate
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      DATABASE_URL: postgres://qed:qed@127.0.0.1:5432/qed
+      RUST_VERSION: '1.100.1'
+    services:
+      postgres:
+        image: public.ecr.aws/docker/library/postgres:18.6-trixie@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
+        env:
+          POSTGRES_USER: qed
+          POSTGRES_PASSWORD: qed
+          POSTGRES_DB: qed
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U qed -d qed"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Check out the candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2d4a195920a5c06e75de8a7e54e73dddcbdc9b56
+          path: candidate
+          persist-credentials: false
+      - name: Check out the review fixtures
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a2580284ecb7b8a5421cfe5cac4cb66b0b72b730
+          path: review-records
+          sparse-checkout: test-envs
+          persist-credentials: false
+
+      - name: Restore cached Cargo downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('candidate/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-
+
+      - name: Install pinned Rust and check the candidate
+        run: |
+          test "$(git rev-parse HEAD)" = 2d4a195920a5c06e75de8a7e54e73dddcbdc9b56
+          test "$(git -C ../review-records rev-parse HEAD)" = a2580284ecb7b8a5421cfe5cac4cb66b0b72b730
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          cargo fmt --all --check
+          scripts/install-ci-tools.sh cargo-deny
+
+      - name: Prepare Lean and run the Rust checks
+        run: |
+          base="$RUNNER_TEMP/qed"
+          mkdir -p "$base"/{lean,envs,tools}
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap slirp4netns
+          test -x /usr/bin/google-chrome
+
+          prepare_lean() {
+            for pin in \
+              4.33.1:890afd185370f85666025b883914ab4f4b339136f8c96167b69cfb62aecaf235 \
+              4.36.0:2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+            do
+              version="${pin%%:*}"
+              checksum="${pin#*:}"
+              archive="$base/lean-$version.tar.zst"
+              curl -fsSL --retry 3 --max-time 180 -o "$archive" \
+                "https://github.com/leanprover/lean4/releases/download/v$version/lean-$version-linux.tar.zst"
+              echo "$checksum  $archive" | sha256sum -c -
+              mkdir -p "$base/lean/v$version"
+              tar --zstd -xf "$archive" -C "$base/lean/v$version" --strip-components=1
+              rm -f "$archive"
+            done
+
+            clone_at() {
+              git init -q "$3"
+              git -C "$3" fetch --depth 1 "$1" "$2"
+              git -C "$3" checkout --detach -q FETCH_HEAD
+              test "$(git -C "$3" rev-parse HEAD)" = "$2"
+            }
+
+            clone_at https://github.com/leanprover/lean4export \
+              15f6055e299ad5b89345e533cc2192f4cc00f659 "$base/lean4export"
+            clone_at https://github.com/digama0/lean4lean \
+              61ff34ddcc852e9cec61a73f3e688b6b2011b78e "$base/lean4lean"
+            PATH="$base/lean/v4.33.1/bin:$PATH" sh deploy/lean/build.sh \
+              leanprover/lean4:v4.33.1 "$base/tools/v4.33.1" "$base/lean4export"
+            PATH="$base/lean/v4.36.0/bin:$PATH" sh deploy/lean/build.sh \
+              leanprover/lean4:v4.36.0 "$base/tools/v4.36.0"
+            (cd "$base/lean4lean" && PATH="$base/lean/v4.33.1/bin:$PATH" lake build lean4lean)
+
+            python3 -I - "$base" ../review-records/test-envs <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          base, source = map(Path, sys.argv[1:])
+          old = "/home/claude"
+          for version in ("4.33.1", "4.36.0"):
+              name = f"env-test-v{version}-core.json"
+              text = (source / name).read_text()
+              for lean in ("4.33.1", "4.36.0"):
+                  text = text.replace(f"{old}/lean/elan/toolchains/leanprover--lean4---v{lean}",
+                                      str(base / f"lean/v{lean}"))
+                  text = text.replace(f"{old}/qed-tools/qed-export-{lean.rsplit('.', 1)[0]}-r1",
+                                      str(base / f"tools/v{lean}"))
+              text = text.replace(f"{old}/qed-tools/src/lean4lean", str(base / "lean4lean"))
+              env = json.loads(text)
+              env["reference"] = str(base / f"envs/reference-v{version}.json")
+              assert old not in json.dumps(env)
+              env["step_timeout_secs"] = 600
+              if version == "4.33.1":
+                  env["kernel_profile"] = "v4.33-fresh+v4.36-advisory"
+                  env["module_check"] = str(base / "tools/v4.33.1/bin/qed-modcheck")
+                  for kernel in env["kernels"]:
+                      if kernel["counts"]:
+                          assert kernel["input"] == "module"
+                          kernel["input"] = "fresh"
+                          kernel["argv"] = [kernel["argv"][0], "--fresh", "{root}"]
+                  assert sum(kernel["counts"] for kernel in env["kernels"]) == 2
+              else:
+                  assert sum(kernel["counts"] for kernel in env["kernels"]) == 6
+              (base / "envs" / name).write_text(json.dumps(env))
+          PY
+          }
+
+          prepare_lean >"$base/lean-setup.log" 2>&1 &
+          lean_pid=$!
+          trap 'kill "$lean_pid" 2>/dev/null || true' EXIT
+
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          cargo deny --locked check
+          cargo build --locked -p qed-verify -p qed-web --bins
+          cargo test --locked -p qed-verify --test attacks --test statements --no-run --message-format=json \
+            >"$base/lean-test-targets.jsonl"
+          lean_status=0
+          wait "$lean_pid" || lean_status=$?
+          trap - EXIT
+          cat "$base/lean-setup.log"
+          test "$lean_status" -eq 0
+
+      - name: Check the fixture site at 390 and 1280 pixels
+        env:
+          QED_BASE_URL: http://127.0.0.1:8791
+          QED_HTTP: 127.0.0.1:8791
+        run: |
+          base="$RUNNER_TEMP/qed"
+          python3 -m venv "$base/browser"
+          "$base/browser/bin/python" -I -m pip install --disable-pip-version-check "playwright==1.51.0"
+          npm install --prefix "$base/browser" --ignore-scripts --no-audit --no-fund --save-exact axe-core@4.10.3
+          target/debug/qed-seed --reset
+          target/debug/qed-web >"$base/site.log" 2>&1 &
+          site_pid=$!
+          trap 'kill "$site_pid" 2>/dev/null || true' EXIT
+          if ! curl -fsS --retry 30 --retry-connrefused --retry-delay 1 --max-time 2 "$QED_BASE_URL/api/v1/status" >/dev/null; then
+            cat "$base/site.log"
+            exit 1
+          fi
+          "$base/browser/bin/python" -I crates/qed-web/tests/e2e/check_site.py \
+            "$QED_BASE_URL" "$base/screenshots" "$base/browser/node_modules/axe-core/axe.min.js" --quick
+          screenshot_count="$(find "$base/screenshots" -type f -name '*.png' | wc -l)"
+          if [ "$screenshot_count" -ne 128 ]; then
+            echo "Expected 128 screenshots, got $screenshot_count" >&2
+            exit 1
+          fi
+
+      - name: Run the corpus and statement tests in bubblewrap
+        run: |
+          base="$RUNNER_TEMP/qed"
+          python3 -I - "$base" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          base = Path(sys.argv[1])
+          suites = {}
+          for line in (base / "lean-test-targets.jsonl").read_text().splitlines():
+              entry = json.loads(line)
+              if entry["reason"] == "compiler-artifact" and entry["target"]["kind"] == ["test"]:
+                  name = entry["target"]["name"]
+                  if name in ("attacks", "statements"):
+                      suites[name] = entry["executable"]
+          assert sorted(suites) == ["attacks", "statements"]
+          for name, executable in suites.items():
+              assert Path(executable).is_file()
+              (base / f"{name}.bin").write_text(executable)
+          PY
+          for version in 4.33.1 4.36.0; do
+            env_file="$base/envs/env-test-v$version-core.json"
+            reference="$base/envs/reference-v$version.json"
+            sudo -n "$PWD/target/debug/qed-verify" reference --sandbox bwrap --env "$env_file" --out "$reference"
+            test -s "$reference"
+
+            for suite in attacks statements; do
+              log="$base/$version-$suite.log"
+              sudo -n env "QED_TEST_ENV=$env_file" "$(cat "$base/$suite.bin")" \
+                --nocapture --test-threads=1 2>&1 | tee "$log"
+              if grep -E 'QED_TEST_ENV not set; skipped| has no comparator; skipped' "$log"; then
+                echo "Missing Lean coverage in $version $suite" >&2
+                exit 1
+              fi
+              if [ "$suite" = attacks ]; then
+                grep -F '61 passed; 0 failed; 0 ignored' "$log"
+              else
+                grep -F '1 passed; 0 failed; 0 ignored' "$log"
+                grep -F '57 statements read back as the same term' "$log"
+              fi
+            done
+          done
