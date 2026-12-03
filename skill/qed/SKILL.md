@@ -46,6 +46,11 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    there. An absent or empty `similar_in_meaning` says nothing about what QED holds.
 3. Call `get_theorem` (`project`, `name`) before you depend on a result. Check `environment`
    (toolchain and package revisions) against your project, and `axioms`.
+4. To use a listed theorem in a Lean project, take `use` from `get_theorem`. Put `lean_toolchain`
+   in your project's `lean-toolchain` first, then add `require_toml` at the end of `lakefile.toml`
+   or `require_lean` to `lakefile.lean` (both pin the verified commit), in place of any other entry
+   for that package, run `update`, and write `import` in your file. When `require_toml` is null, `note` says why; QED never guesses a package
+   name, so do not make one up. For a pair, `library` is false: its files are not a library.
 
 ## After proving: submit and follow
 
@@ -151,8 +156,8 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | --- | --- |
 | `find_statement` | Has this statement been proved already |
 | `search_theorems` | Find theorems by name or words |
-| `get_theorem` | One theorem with statement, axioms, kernels, environment, runs, uses, used-by, `doi`, `model_reviews`, `deprecated`, `former_names` and `earlier_statements` |
-| `list_renames` | Renames QED found: old name, new name, both commits |
+| `get_theorem` | One theorem with statement, axioms, kernels, environment, runs, uses, used-by, `doi`, `model_reviews`, `use` (the `lean-toolchain`, `require`, `lake update` and `import` lines that put it in a Lake project), `deprecated`, `former_names` and `earlier_statements` |
+| `list_renames` | Renames QED found, in log order: old name, new name, both commits, whether each was taken back |
 | `list_project_theorems` | A project's theorems by date |
 | `list_projects`, `get_project` | Projects with verified theorems |
 | `list_fields` | Field ids for `search_theorems` |

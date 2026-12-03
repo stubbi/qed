@@ -196,6 +196,57 @@
 </section>
 {%- endif %}
 
+<section class="section stack" aria-labelledby="h-use">
+  <header><h2 id="h-use">Use it</h2></header>
+  {%- if use_it.pair() %}
+  <p>This record is a challenge and a solution that QED checked against each other. Their files are not a Lean library, so another project cannot require them.{% if use_files.is_empty() %}{% if let Some(r) = run_href %} <a href="{{ r }}">The run</a> lists what it checked.{% endif %}{% else %} Read them here:{% endif %}</p>
+  {%- if !use_files.is_empty() %}
+  <ul class="links">{% for f in use_files %}<li>{{ f.0 }}: <a href="{{ f.2 }}"><code>{{ f.1 }}</code></a></li>{% endfor %}</ul>
+  {%- endif %}
+  {%- else %}
+  {%- if let Some(tc) = use_it.lean_toolchain %}
+  <p>Lake builds a dependency with your project's Lean version. {{ project }} at this commit needs <code>{{ tc }}</code>, the line in its own <code>lean-toolchain</code> file, so put that line in your project's <code>lean-toolchain</code> first.</p>
+  <div><div class="copyrow"><h3>lean-toolchain</h3><button class="small copy" type="button" data-copy="use-toolchain" aria-label="Copy the lean-toolchain line" hidden>Copy</button></div>
+  <pre class="cmd wrapcode" tabindex="0" id="use-toolchain">{{ tc }}</pre></div>
+  {%- endif %}
+  {%- if let Some(toml) = use_it.require_toml %}
+  <p>Add {{ project }} to your Lake project at the commit QED verified, with the entry for the lakefile your project has. The <code>lakefile.toml</code> entry goes at the end of the file.{% if let Some(p) = use_it.package %} Remove any other entry that requires <code>{{ p }}</code> first: Lake uses the last one it reads.{% endif %}</p>
+  <div><div class="copyrow"><h3>lakefile.toml</h3><button class="small copy" type="button" data-copy="use-toml" aria-label="Copy the require entry for lakefile.toml" hidden>Copy</button></div>
+  <pre class="cmd wrapcode" tabindex="0" id="use-toml">{{ toml }}</pre></div>
+  {%- endif %}
+  {%- if let Some(lean) = use_it.require_lean %}
+  <div><div class="copyrow"><h3>lakefile.lean</h3><button class="small copy" type="button" data-copy="use-lean" aria-label="Copy the require entry for lakefile.lean" hidden>Copy</button></div>
+  <pre class="cmd wrapcode" tabindex="0" id="use-lean">{{ lean }}</pre></div>
+  {%- endif %}
+  {%- if let Some(u) = use_it.update %}
+  <p>Then fetch it: run this in your project's directory.</p>
+  <div><div class="copyrow"><h3>lake update</h3><button class="small copy" type="button" data-copy="use-update" aria-label="Copy the lake update command" hidden>Copy</button></div>
+  <pre class="cmd wrapcode" tabindex="0" id="use-update">{{ u }}</pre></div>
+  {%- endif %}
+  {%- if use_it.why() == "no_package" %}
+  <p>The run behind this record has no package name for {{ project }}: it ran before QED recorded one, or QED could not read the name from the project's lakefile. QED does not guess it, so there is no <code>require</code> entry here. The name is the <code>name</code> in <code>lakefile.toml</code>, or the name after <code>package</code> in <code>lakefile.lean</code>, at commit {% if let Some(h) = commit_href %}<a href="{{ h }}"><code>{{ commit_short }}</code></a>{% else %}<code>{{ commit_short }}</code>{% endif %}.</p>
+  {%- elif use_it.why() == "no_repository" %}
+  <p>QED has no repository address for {{ project }}, so it shows no <code>require</code> entry.</p>
+  {%- elif use_it.why() == "no_commit" %}
+  <p>QED has no commit for this record, so it shows no <code>require</code> entry.</p>
+  {%- endif %}
+  {%- if use_it.import.is_some() || use_it.check.is_some() %}
+  <p>In a Lean file of your project, import the module. <code>#check</code> then prints the statement.</p>
+  {%- endif %}
+  {%- if let Some(i) = use_it.import %}
+  <div><div class="copyrow"><h3>Import</h3><button class="small copy" type="button" data-copy="use-import" aria-label="Copy the import line" hidden>Copy</button></div>
+  <pre class="cmd wrapcode" tabindex="0" id="use-import">{{ i }}</pre></div>
+  {%- endif %}
+  {%- if let Some(c) = use_it.check %}
+  <div><div class="copyrow"><h3>Check</h3><button class="small copy" type="button" data-copy="use-check" aria-label="Copy the #check line" hidden>Copy</button></div>
+  <pre class="cmd wrapcode" tabindex="0" id="use-check">{{ c }}</pre></div>
+  {%- endif %}
+  {%- if let Some(why) = use_it.missing_lines() %}
+  <p>{{ why }}</p>
+  {%- endif %}
+  {%- endif %}
+</section>
+
 <section class="section stack" aria-labelledby="h-check">
   <header><h2 id="h-check">Check it yourself</h2></header>
   <p>These commands use Lean's own tools and need nothing from QED except the record at the end.</p>

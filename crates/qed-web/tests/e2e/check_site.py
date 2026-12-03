@@ -2,7 +2,9 @@
 light and dark. For each it checks that the page does not scroll sideways, also once a 190-character
 Lean name fills its breadcrumb and headings at 320 and 390 px, that controls are at
 least 24 px tall and wide, that focus is visible, that there is one h1, and runs axe-core
-(WCAG 2.2 A and AA rules). Screenshots go to OUTDIR.
+(WCAG 2.2 A and AA rules). Without JavaScript, the theorem, run and log pages must show none of the
+controls the script reveals and keep every copyable block in the tab order. Screenshots go to
+OUTDIR.
 
   python3 -I check_site.py BASE_URL OUTDIR AXE_JS [--quick]
 
@@ -116,6 +118,21 @@ with sync_playwright() as p:
                     if wide > 0:
                         failures.append(f"{name} {w} {theme}: a long Lean name makes it scroll sideways by {wide} px")
             ctx.close()
+    # Without the script, the controls it reveals (copy buttons, find in a log) take no space and
+    # no focus, and every copyable block can still be focused and selected.
+    ctx = b.new_context(viewport={"width": 390, "height": 900}, java_script_enabled=False)
+    page = ctx.new_page()
+    for name in ("theorem", "run", "log"):
+        if not pages.get(name):
+            continue
+        page.goto(base + pages[name])
+        shown = page.evaluate("() => [...document.querySelectorAll('[hidden]')].filter(e => e.getClientRects().length).map(e => e.getAttribute('data-copy') || e.tagName)")
+        if shown:
+            failures.append(f"{name} without JavaScript: hidden controls show: {', '.join(shown[:5])}")
+        stuck = page.evaluate("() => [...document.querySelectorAll('pre[id]')].filter(e => e.tabIndex !== 0).map(e => e.id)")
+        if stuck:
+            failures.append(f"{name} without JavaScript: blocks the keyboard cannot reach: {', '.join(stuck[:5])}")
+    ctx.close()
     b.close()
 
 for f in failures:

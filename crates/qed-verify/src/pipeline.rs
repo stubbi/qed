@@ -48,12 +48,20 @@ pub trait Executor: Send + Sync {
     /// The image the steps run in, by digest, or `local:<sha256 of qed-verify>`.
     fn image(&self) -> String;
     fn host(&self) -> String;
+    /// Where a step finds `qed-verify` inside its sandbox, for a step that runs QED's own reader
+    /// on untrusted files (the lakefile's package name). `None` when steps cannot run it; the step
+    /// then does without.
+    fn verifier(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// Runs steps on this machine.
 pub struct LocalExecutor {
     pub sandbox: Sandbox,
     pub image: String,
+    /// The `qed-verify` steps run in their sandbox: the measuring shim's binary by default.
+    pub verifier: Option<PathBuf>,
 }
 
 impl LocalExecutor {
@@ -63,7 +71,11 @@ impl LocalExecutor {
             .and_then(|p| file_sha256(&p).ok())
             .map(|h| format!("local:{h}"))
             .unwrap_or_else(|| "local:unknown".into());
-        LocalExecutor { sandbox, image }
+        LocalExecutor {
+            sandbox,
+            image,
+            verifier: local::measuring_shim(),
+        }
     }
 }
 
@@ -95,6 +107,10 @@ impl Executor for LocalExecutor {
         std::fs::read_to_string("/etc/hostname")
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| "local".into())
+    }
+
+    fn verifier(&self) -> Option<PathBuf> {
+        self.verifier.clone()
     }
 }
 
@@ -1839,6 +1855,26 @@ pub const COMPARATOR_PRIMITIVES: [&str; 33] = [
     "outParam",
 ];
 
+/// The `fetch:source` command:
+/// `sh -c FETCH_SCRIPT fetch <repository> <commit> <qed-verify or ""> [<earlier commit>...]`.
+/// It clones and checks out the commit with hooks off. Then, before anything else reads the
+/// checkout, it asks git which of the earlier commits the worker named the commit descends from
+/// (`git merge-base --is-ancestor`) and writes those to `ancestry`. Then it has QED's lakefile reader
+/// write the package name to `lake-package` when a reader is given, and prints the commit it checked
+/// out last. A reader that fails or times out (`timeout` exits 124 without a word) leaves no file
+/// and a line in the log that says so; the line is no commit, so the commit the trusted side reads
+/// is unchanged. Both files are beside the checkout, and the trusted side reads only them.
+const FETCH_SCRIPT: &str = "set -e; \
+             if [ -d \"$1\" ]; then printf '[safe]\\n\\tdirectory = %s\\n\\tdirectory = %s/.git\\n' \"$1\" \"$1\" > gitconfig; \
+             export GIT_CONFIG_GLOBAL=\"$PWD/gitconfig\"; fi; \
+             git -c core.hooksPath=/dev/null -c protocol.file.allow=always clone --no-checkout --quiet \"$1\" src; \
+             cd src; git -c core.hooksPath=/dev/null checkout --quiet --detach \"$2\"; \
+             reader=$3; shift 3; \
+             for c in \"$@\"; do if git merge-base --is-ancestor \"$c\" HEAD 2>/dev/null; then echo \"$c\"; fi; done > ../ancestry; \
+             if [ -n \"$reader\" ]; then timeout 60 \"$reader\" lake-package . > ../lake-package \
+             || { echo \"[qed: the lakefile reader stopped with status $?; this run records no package name]\" >&2; rm -f ../lake-package; }; fi; \
+             git rev-parse HEAD";
+
 /// Verify a project at a commit.
 pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Result<RunOutput> {
     let started = now();
@@ -1849,22 +1885,25 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     }
     // 1. Fetch the source at its commit. A remote repository is the only step with a network.
     let remote = spec.repo.starts_with("https://");
-    // After the checkout, the step asks git whether the commit descends from each commit the worker
-    // named, and writes the ones it does to `ancestry`, beside the checkout. No code of the
-    // repository has run yet (hooks are off), and git writes nothing else to that file.
+    // After the checkout, and before any of the project's code runs, the step asks git which of the
+    // commits the worker named the commit descends from (`ancestry`), and QED's own lakefile reader
+    // (`qed-verify lake-package`, `crate::lakefile`) writes the package name the lakefile declares
+    // to `lake-package`, both here in the sandbox. Each is evidence of its own kind: the ancestry
+    // can only allow a rename, and the package name is display data (a reader that fails or takes
+    // over a minute leaves no file, and the step goes on). The trusted side reads only these files.
     let ancestry = spec.ancestry_to_check();
+    let verifier = ctx.executor.verifier();
     let mut argv: Vec<String> = vec![
         "/bin/sh".into(),
         "-c".into(),
-        "set -e; if [ -d \"$1\" ]; then printf '[safe]\\n\\tdirectory = %s\\n\\tdirectory = %s/.git\\n' \"$1\" \"$1\" > gitconfig; \
-         export GIT_CONFIG_GLOBAL=\"$PWD/gitconfig\"; fi; \
-         git -c core.hooksPath=/dev/null -c protocol.file.allow=always clone --no-checkout --quiet \"$1\" src; \
-         cd src; git -c core.hooksPath=/dev/null checkout --quiet --detach \"$2\"; git rev-parse HEAD; \
-         shift 2; for c in \"$@\"; do if git merge-base --is-ancestor \"$c\" HEAD 2>/dev/null; then echo \"$c\"; fi; done > ../ancestry"
-            .into(),
+        FETCH_SCRIPT.into(),
         "fetch".into(),
         spec.repo.clone(),
         spec.commit.clone(),
+        verifier
+            .as_ref()
+            .map(|v| v.display().to_string())
+            .unwrap_or_default(),
     ];
     argv.extend(ancestry.iter().cloned());
     let mut c = ctx.base_cmd(argv, w);
@@ -1878,6 +1917,11 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     // as a safe directory; the script writes that into a config file of its own.
     if !remote {
         c.ro.push(PathBuf::from(&spec.repo));
+    }
+    // The reader's directory, for a sandbox that binds paths (outside the run, so a Job does not
+    // mount it: the image has its own copy).
+    if let Some(dir) = verifier.as_ref().and_then(|v| v.parent()) {
+        c.ro.push(dir.to_path_buf());
     }
     let wtmp = w.join("fetch-tmp");
     mkdir(&wtmp)?;
@@ -1921,6 +1965,9 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         manifest_sha256 = local::read_capped(&fetched.join("lake-manifest.json"), 1 << 20)
             .map(|b| qed_core::sha256_hex(&b))
             .unwrap_or_default();
+        // Display data for the theorem page's `require` entry: the name the sandboxed reader
+        // reported, read before `fetch:dependencies` runs the lakefile with write access here.
+        let lake_package = crate::lakefile::read_report(&wtmp.join("lake-package"));
         let s = &mut rec.steps[idx as usize];
         s.outputs.insert("commit".into(), json!(head));
         s.outputs
@@ -1931,6 +1978,9 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             let found = read_ancestry(&wtmp.join("ancestry"), &ancestry);
             s.outputs.insert("ancestry_checked".into(), json!(ancestry));
             s.outputs.insert("descends_from".into(), json!(found));
+        }
+        if let Some(name) = lake_package {
+            s.outputs.insert("lake_package".into(), json!(name));
         }
         if head != spec.commit && !spec.commit.is_empty() && !head.starts_with(&spec.commit) {
             s.verdict = StepVerdict::Fault;
@@ -2465,6 +2515,89 @@ mod tests {
             read_ancestry(&link, &[a]).is_empty(),
             "a link is not followed"
         );
+    }
+
+    /// The fetch script checks out the commit, writes which of the commits it is asked about the
+    /// commit descends from, has the reader it is given write the package name beside the checkout,
+    /// keeps going when the reader fails, and prints the commit last, which is what the trusted side
+    /// reads from its log.
+    #[test]
+    fn the_fetch_script_reports_the_reader_s_name_and_ends_with_the_commit() {
+        let git = |dir: &Path, args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}: {o:?}");
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("lakefile.toml"), "name = \"proj\"\n").unwrap();
+        git(repo.path(), &["init", "-q"]);
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-qm", "x"]);
+        let commit = git(repo.path(), &["rev-parse", "HEAD"]);
+        let tools = tempfile::tempdir().unwrap();
+        let stub = |name: &str, body: &str| {
+            let p = tools.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+            p.display().to_string()
+        };
+        let good = stub(
+            "good",
+            "[ \"$1\" = lake-package ] && [ -f \"$2/lakefile.toml\" ] && echo stub-name",
+        );
+        let failing = stub("failing", "printf partial; exit 3");
+        let stopped =
+            "[qed: the lakefile reader stopped with status 3; this run records no package name]";
+        for (reader, want, says) in [
+            (good.as_str(), Some("stub-name\n"), None),
+            (failing.as_str(), None, Some(stopped)),
+            ("", None, None),
+        ] {
+            let work = tempfile::tempdir().unwrap();
+            // Standard output and error together, as the step's log holds them.
+            let o = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("exec 2>&1; {FETCH_SCRIPT}"), "fetch"])
+                .arg(repo.path())
+                .arg(&commit)
+                .arg(reader)
+                .arg(&commit)
+                .arg("f".repeat(40))
+                .current_dir(work.path())
+                .env("HOME", work.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{reader:?}: {o:?}");
+            let out = String::from_utf8_lossy(&o.stdout);
+            assert_eq!(out.lines().last(), Some(commit.as_str()), "{reader:?}");
+            assert_eq!(
+                out.lines().rev().find(|l| l.len() == 40),
+                Some(commit.as_str()),
+                "the line the trusted side reads"
+            );
+            assert_eq!(
+                out.lines()
+                    .any(|l| l.starts_with("[qed: the lakefile reader")),
+                says.is_some(),
+                "{reader:?}: {out}"
+            );
+            if let Some(line) = says {
+                assert!(out.contains(line), "{out}");
+            }
+            let report = std::fs::read_to_string(work.path().join("lake-package")).ok();
+            assert_eq!(report.as_deref(), want, "{reader:?}");
+            // A commit is its own ancestor; a commit the repository lacks is not one.
+            let ancestry = std::fs::read_to_string(work.path().join("ancestry")).unwrap();
+            assert_eq!(ancestry, format!("{commit}\n"), "{reader:?}");
+            assert!(work.path().join("src/lakefile.toml").is_file());
+        }
     }
 
     #[test]

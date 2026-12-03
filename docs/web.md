@@ -114,8 +114,20 @@ The page a mathematician lands on from a search. In order:
    entry. A run whose statement differed from today's says so.
 8. Proof source at the verified commit; "Uses" (listed theorems first); "Used by"; related
    statements.
-9. Check it yourself: commands that need only Lean's tools, ending with the attestation's hash.
-10. Citation (BibTeX and plain text) and the badge.
+9. Use it: the `lean-toolchain` line first, then the `require` entry for `lakefile.toml` (at the
+   end of the file, in place of any other entry for the same package) and for `lakefile.lean`,
+   pinned to the verified commit with the package name the project's lakefile declares, the
+   `lake update` command, the `import` line and a `#check @Name` line, each block with a copy
+   button. The package name is the one QED's reader found in the run's fetch sandbox
+   ([verification.md](verification.md#the-trust-boundary)); a run made before QED recorded it, or
+   a lakefile whose name QED cannot read, gives no `require` entry, and the block says where the
+   name is. QED never guesses it. A project with no repository address gets no `require` entry
+   either, and a missing import or `#check` line comes with the reason. For a challenge and
+   solution pair the block says that the files are not a library and links them.
+   `crates/qed-web/src/lake.rs` writes the lines for the page, its markdown copy, the API and MCP,
+   and escapes every value for TOML, Lean and the shell.
+10. Check it yourself: commands that need only Lean's tools, ending with the attestation's hash.
+11. Citation (BibTeX and plain text) and the badge.
 
 The rail holds the record (status, last and first run, log entry), the project with its credit and
 licence, the environment (toolchain, package revisions, image digest, verifier), and links to the

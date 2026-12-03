@@ -175,7 +175,7 @@ pub fn document(origin: &str) -> Value {
             "responses": with(json!({"200": ok("A page of theorems", page)}))
         }},
         "/api/v1/theorems/{project}/{name}": {"get": {
-            "tags": ["theorems"], "operationId": "getTheorem", "summary": "One theorem with its statement, kernels, axioms, environment and runs",
+            "tags": ["theorems"], "operationId": "getTheorem", "summary": "One theorem with its statement, kernels, axioms, environment, runs, and how to use it in a Lake project",
             "description": "The current record of a theorem. With statement, the record of an earlier statement of the name (its version address); the current statement gives the current record. A renamed theorem answers 301 to the name the same type continues under.",
             "parameters": [path_param("project", "Project slug"), path_param("name", "Full Lean name, percent-encoded"), query("statement", "SHA-256 of an earlier statement, from earlier_statements", hash.clone())],
             "responses": with(json!({
@@ -185,8 +185,8 @@ pub fn document(origin: &str) -> Value {
             }))
         }},
         "/api/v1/renames": {"get": {
-            "tags": ["theorems"], "operationId": "listRenames", "summary": "Renames QED found in recorded runs, oldest first",
-            "description": "A newer commit of a project no longer declared a name, and the same type continues under another name. The old address redirects while redirects is true. Mirrors follow this list; /data/renames.jsonl holds all of it.",
+            "tags": ["theorems"], "operationId": "listRenames", "summary": "Renames QED found in recorded runs, in log order",
+            "description": "A commit that descends from the one a name was listed at no longer declared it, and exactly one theorem of that run has the same type. redirects says whether the old address redirects now, and taken_back whether a failed re-check took the rename back. The cursor is a log position, so a mirror that pages never skips a rename; /data/renames.jsonl holds all of it in the same order.",
             "parameters": [
                 query("project", "A project slug, such as mathlib", json!({"type": "string"})),
                 query("limit", "At most 100", json!({"type": "integer", "minimum": 1, "maximum": 100, "default": 50})),

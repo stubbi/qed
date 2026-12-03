@@ -522,6 +522,8 @@ async fn history_follows_the_listing_rule_and_the_current_state() {
     )
     .await;
     assert_eq!(v["status"], "conditional");
+    // Its use lines, as its page shows them, are for its own run's commit.
+    assert!(v["use"].is_object(), "{v}");
     assert!(
         v["summary"]
             .as_str()
