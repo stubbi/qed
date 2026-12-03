@@ -622,7 +622,7 @@ pub async fn source(State(st): State<Shared>, Path(id): Path<String>) -> Respons
         let ps = registry::projects(&st.db, Some(&s.id)).await?;
         let mut rows = Vec::new();
         for p in ps.iter().take(3) {
-            rows.extend(theorems::recent(&st.db, Some(p.id), 8).await?);
+            rows.extend(theorems::recent(&st.db, Some(&p.slug), 8).await?);
         }
         rows.sort_by_key(|r| std::cmp::Reverse(r.first_verified_at));
         rows.truncate(12);
@@ -750,10 +750,9 @@ pub async fn field(
         let Some(f) = fields::field(&id) else {
             return Err(PageError::not_found(format!("QED has no field called {id}"), "The fields page lists every field and area."));
         };
-        let ids = fields::matching_ids(f.id);
         let total = stats::field(&st.db, f.id).await?;
         let after = q.after.as_deref().and_then(theorems::RecentKey::decode);
-        let filter = theorems::RecentFilter { fields: Some(ids.clone()), ..Default::default() };
+        let filter = qed_core::read::query::Filters { field: Some(f.id.to_string()), ..Default::default() };
         let rows = theorems::recent_page(&st.db, &filter, theorems::Sort::FirstVerified, after, PAGE + 1).await?;
         let more = rows.len() as i64 > PAGE;
         let rows: Vec<_> = rows.into_iter().take(PAGE as usize).collect();

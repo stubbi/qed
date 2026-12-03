@@ -67,6 +67,36 @@ pub struct TheoremList {
     /// MCP only: what the listing means.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<&'static str>,
+    /// With `mentions`: listed theorems in scope (the project's, or all) whose statement
+    /// constants QED has not recorded, because they were recorded before it kept them. `mentions`
+    /// cannot search them and never lists them. Counted every few minutes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mentions_unsearched: Option<i64>,
+}
+
+/// What one search result matched, read from what QED stored for it. Every result matches every
+/// filter; this shows the evidence for each, and where the words are.
+#[derive(Serialize, JsonSchema)]
+pub struct MatchedBy {
+    /// How the name matched the query: the whole name, its start, or its last part. Null when the
+    /// theorem was found by its words.
+    #[schemars(extend("enum" = ["exact", "prefix", "last_part", null]))]
+    pub name: Option<&'static str>,
+    /// Each word of the query this theorem has, and where.
+    pub words: Vec<WordMatched>,
+    /// The constants of `mentions` its statement has: every one asked for.
+    pub mentions: Vec<String>,
+    /// The axioms of `axiom` it rests on: every one asked for.
+    pub axioms: Vec<String>,
+}
+
+/// One word of the query and the parts of a theorem that have it.
+#[derive(Serialize, JsonSchema)]
+pub struct WordMatched {
+    pub word: String,
+    /// `name`, `title` (the author's), `docstring` (the author's) or `statement`.
+    #[schemars(extend("items" = {"enum": ["name", "title", "docstring", "statement"]}))]
+    pub r#in: Vec<&'static str>,
 }
 
 /// A theorem that matched a statement or a query, and how.

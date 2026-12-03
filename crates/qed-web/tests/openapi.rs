@@ -115,6 +115,9 @@ async fn answers_match_the_generated_schemas() {
         get("/api/v1/theorems?q=prime"),
         get("/api/v1/theorems?q=Nat.Prime&limit=3"),
         get("/api/v1/theorems?project=mathlib&sort=last_verified"),
+        get("/api/v1/theorems?mentions=Real.sin,Real.pi"),
+        get("/api/v1/theorems?q=has+mentions:Real.pi&limit=3"),
+        get("/api/v1/theorems?q=prime+mention:Real.sin"),
         get("/api/v1/theorems?limit=500"),
         get("/api/v1/theorems?nope=1"),
         get("/api/v1/theorems/mathlib/Nat.exists_infinite_primes"),
@@ -266,6 +269,10 @@ async fn answers_match_the_generated_schemas() {
     let calls: Vec<(&str, Value)> = vec![
         ("search_theorems", json!({"query": "prime", "limit": 3})),
         (
+            "search_theorems",
+            json!({"query": "sum", "mentions": ["Real.pi"], "limit": 3}),
+        ),
+        (
             "find_statement",
             json!({"statement": "theorem t (p : ℕ) (hp : p.Prime) : 2 ≤ p"}),
         ),
@@ -370,6 +377,11 @@ async fn answers_match_the_generated_schemas() {
             "list_fields",
             json!({"x": 1}),
             "x is not an argument of this tool.",
+        ),
+        (
+            "search_theorems",
+            json!({"mentions": "Real.pi"}),
+            "mentions must be an array or null; it was a string",
         ),
     ] {
         let body = json!({"jsonrpc": "2.0", "id": 99, "method": "tools/call",

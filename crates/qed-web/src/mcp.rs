@@ -88,8 +88,14 @@ fn output<T: JsonSchema>() -> Arc<serde_json::Map<String, Value>> {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchArgs {
-    /// Words, a Lean name or part of one, such as "Nat.Prime.two_le" or "infinitely many primes".
+    /// Words, a Lean name or part of one, such as "Nat.Prime.two_le" or "infinitely many primes". May hold qualifiers, as the site's search box does: mentions:Real.sin, project:mathlib, status:verified, axiom:Classical.choice, field:mathematics/number-theory.
     pub query: Option<String>,
+    /// Full Lean names of constants the statement must mention, every one, such as ["Real.sin", "Real.pi"]. Only the statement counts, never the proof.
+    #[schemars(length(max = 20))]
+    pub mentions: Option<Vec<String>>,
+    /// Full Lean names of axioms the theorem must rest on, every one, such as ["Classical.choice"].
+    #[schemars(length(max = 20))]
+    pub axiom: Option<Vec<String>>,
     /// A project slug, such as mathlib. list_projects names them.
     pub project: Option<String>,
     /// A field id, such as mathematics/number-theory. list_fields names them.
@@ -253,7 +259,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "search_theorems",
-            "Search Lean theorems that QED verified, by a Lean name (whole, its start or its last part) or by words in names, statements and docstrings. Without a query, theorems come newest first. Each result has its statement, status, polarity, dates, non-standard axioms, the verification behind it, and summary: one sentence to report. polarity: disproof means QED verified that the statement the name refers to does not hold; report it as a disproof of that name, never as the name verified. QED ranks at most 2,000 matches by words; total_is_lower_bound says when more match, and next_cursor gives the next page.",
+            "Search Lean theorems that QED verified, by a Lean name (whole, its start or its last part) or by words in names, statements and docstrings. mentions lists constants the statement must mention, every one: the statement's constants as Lean checked them, never the proof's. axiom lists axioms it must rest on. The query may also hold qualifiers: mentions:Real.sin, project:, status:, axiom:, field:. Without words, theorems come newest first. Each result has its statement, status, polarity, dates, non-standard axioms, the verification behind it, matched_by (how its name matched, where it has each word, and the constants and axioms of the filters it has), and summary: one sentence to report. mentions_unsearched counts listed theorems whose statement constants QED has not recorded; mentions never lists them. polarity: disproof means QED verified that the statement the name refers to does not hold; report it as a disproof of that name, never as the name verified. QED ranks at most 2,000 matches by words; total_is_lower_bound says when more match, and next_cursor gives the next page.",
             input::<SearchArgs>(),
         )
         .with_title("Search verified theorems")
@@ -533,11 +539,17 @@ impl QedMcp {
         match name {
             "search_theorems" => {
                 let a: SearchArgs = read_args(name, args)?;
+                // A name with a comma is written with «…» as Lean does, so joining with commas
+                // keeps every name whole.
+                let join =
+                    |v: Option<Vec<String>>| v.filter(|v| !v.is_empty()).map(|v| v.join(","));
                 let req = api::ListRequest {
                     q: a.query,
                     project: a.project,
                     field: a.field,
                     status: a.status,
+                    mentions: join(a.mentions),
+                    axiom: join(a.axiom),
                     sort: a.sort,
                     first_verified_after: a.first_verified_after,
                     verified_after: a.verified_after,
@@ -546,10 +558,10 @@ impl QedMcp {
                 };
                 let page = api::theorem_page(st, &req, 10).await?;
                 let mut out = api::page_json(st, &page);
-                let q = req.q.clone().unwrap_or_default();
-                if req.cursor.is_none() && q.trim().len() >= 3 && st.pisa.configured() {
-                    out.similar_in_meaning =
-                        Some(api::similar_in_meaning(st, &q, &req, &page.rows).await?);
+                if req.cursor.is_none() && page.words.trim().len() >= 3 && st.pisa.configured() {
+                    out.similar_in_meaning = Some(
+                        api::similar_in_meaning(st, &page.words, &page.filters, &page.rows).await?,
+                    );
                 }
                 out.note = Some(
                     "Only theorems QED verified are listed. QED checked each Lean statement and nothing about its informal meaning.",

@@ -255,6 +255,8 @@ pub struct Row {
     pub rerun: Option<(String, String)>,
     /// One more fact for this list, such as a similarity score.
     pub extra: Option<String>,
+    /// In a search: what this theorem matched, as one line.
+    pub matched: Option<String>,
     pub conditional: bool,
     pub strip: String,
 }
@@ -305,6 +307,7 @@ impl Row {
             },
             conditional: r.status == "conditional",
             extra: None,
+            matched: None,
             strip: strip_html(&marks, false),
         }
     }

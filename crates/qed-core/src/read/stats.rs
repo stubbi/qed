@@ -8,12 +8,13 @@ use uuid::Uuid;
 
 /// The summary views, in the order `refresh` recomputes them. `web_registry_stats` is last because
 /// its `refreshed_at` says when the others were computed.
-pub const VIEWS: [&str; 6] = [
+pub const VIEWS: [&str; 7] = [
     "web_project_stats",
     "web_field_stats",
     "web_namespace_stats",
     "web_module_stats",
     "web_candidate_stats",
+    "web_statement_constants_stats",
     "web_registry_stats",
 ];
 

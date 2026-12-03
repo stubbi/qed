@@ -5,27 +5,19 @@
 //! `web_theorems_name_c` find at most `MATCH_CAP` matching theorems; only those are ranked, and a
 //! page continues after the last (score, id), never by `OFFSET`.
 
+use std::collections::HashMap;
+
 use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
+pub use super::query::Filters;
+use super::query::{self, Matched, NameMatch};
 use super::theorems::{ROW_SELECT, TheoremRow};
-use super::{LISTED, LISTED_SQL, like_escape};
+use super::{LISTED_SQL, like_escape};
 
 /// How many matching theorems a search ranks. A query that matches more says so and asks for
 /// another word or a filter.
 pub const MATCH_CAP: i64 = 2000;
-
-/// Filters for a search.
-#[derive(Debug, Clone, Default)]
-pub struct Filters {
-    pub project: Option<String>,
-    pub field: Option<Vec<String>>,
-    pub status: Option<String>,
-    /// First verified at or after this time.
-    pub first_verified_after: Option<chrono::DateTime<chrono::Utc>>,
-    /// Last run at or after this time.
-    pub verified_after: Option<chrono::DateTime<chrono::Utc>>,
-}
 
 /// A page of search results.
 #[derive(Debug, Clone)]
@@ -39,6 +31,9 @@ pub struct Results {
     pub partial: bool,
     /// Where the next page starts, when there is one.
     pub next: Option<SearchKey>,
+    /// What each row matched: how its name matched, where it has the words, and the constants
+    /// and axioms of the filters it has.
+    pub matched: HashMap<Uuid, Matched>,
 }
 
 /// The sort key of a search result: a page continues after this score and id.
@@ -108,6 +103,7 @@ pub fn name_text(name: &str) -> String {
 struct Scored {
     id: Option<Uuid>,
     score: Option<f64>,
+    pin: Option<i32>,
     total: i64,
     words: i64,
 }
@@ -118,7 +114,7 @@ fn name_like(q: &str) -> bool {
 }
 
 /// The words of a query as `to_tsquery` terms: lower case, letters and digits only.
-fn query_terms(q: &str) -> Vec<String> {
+pub fn query_terms(q: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for w in words(q).split_whitespace() {
         let t: String = w
@@ -142,52 +138,30 @@ fn all_words(terms: &[String]) -> String {
         .join(" & ")
 }
 
-/// Any word, each cut to its first part so that `primes` finds `prime` and `infinitely` finds
-/// `infinite`: `'prime':* | 'infinit':*`.
+/// A term cut to its first part, so that `primes` finds `prime` and `infinitely` finds
+/// `infinite`.
+fn cut(t: &str) -> String {
+    let n = t.chars().count();
+    let keep = if n <= 4 {
+        n
+    } else {
+        (n * 7).div_ceil(10).max(4)
+    };
+    t.chars().take(keep).collect()
+}
+
+/// Any word, each cut to its first part: `'prime':* | 'infinit':*`.
 fn any_word(terms: &[String]) -> String {
     terms
         .iter()
-        .map(|t| {
-            let n = t.chars().count();
-            let keep = if n <= 4 {
-                n
-            } else {
-                (n * 7).div_ceil(10).max(4)
-            };
-            format!("'{}':*", t.chars().take(keep).collect::<String>())
-        })
+        .map(|t| format!("'{}':*", cut(t)))
         .collect::<Vec<_>>()
         .join(" | ")
 }
 
 /// The filters of a search as SQL on `theorems t`.
 fn push_filters(b: &mut QueryBuilder<'_, Postgres>, filters: &Filters) {
-    b.push(format!(
-        " t.status in {LISTED_SQL} and t.visibility = 'public'"
-    ));
-    if let Some(s) = filters
-        .status
-        .as_ref()
-        .filter(|s| LISTED.contains(&s.as_str()))
-    {
-        b.push(" and t.status = ").push_bind(s.clone());
-    }
-    if let Some(p) = &filters.project {
-        b.push(
-            " and t.project_id = (select id from projects where visibility = 'public' and slug = ",
-        )
-        .push_bind(p.clone())
-        .push(")");
-    }
-    if let Some(f) = &filters.field {
-        b.push(" and t.fields && ").push_bind(f.clone());
-    }
-    if let Some(d) = filters.first_verified_after {
-        b.push(" and t.first_verified_at >= ").push_bind(d);
-    }
-    if let Some(d) = filters.verified_after {
-        b.push(" and t.last_verified_at >= ").push_bind(d);
-    }
+    filters.push_sql(b);
 }
 
 /// How a search found a theorem, from the most to the least specific.
@@ -208,7 +182,7 @@ async fn ranked(
     filters: &Filters,
     after: Option<SearchKey>,
     limit: i64,
-) -> Result<(Vec<(Uuid, f64)>, i64, bool), sqlx::Error> {
+) -> Result<(Vec<(Uuid, f64, i32)>, i64, bool), sqlx::Error> {
     let mut b: QueryBuilder<Postgres> = QueryBuilder::new("with p as materialized (");
     if name_like(q) {
         b.push(format!(
@@ -253,7 +227,7 @@ async fn ranked(
             select distinct on (id) id, name, search, pin from (select * from p union all select * from w) x
             where id is not null order by id, pin desc
          ), scored as (
-            select id, (pin * 30 + (case when lower(name) = lower(",
+            select id, pin, (pin * 30 + (case when lower(name) = lower(",
     );
     b.push_bind(q.to_string()).push(") then 10 else 0 end)");
     if !tsq.is_empty() {
@@ -267,9 +241,9 @@ async fn ranked(
         .push_bind(format!("%{}%", like_escape(q)))
         .push(
             " then 1 else 0 end))::float8 as score from m)
-         select s.id, s.score, c.total, c.words
+         select s.id, s.score, s.pin, c.total, c.words
          from (select (select count(*) from m) as total, (select count(*) from w) as words) c
-         left join lateral (select id, score from scored",
+         left join lateral (select id, score, pin from scored",
         );
     if let Some(k) = after {
         b.push(" where (score, id) < (")
@@ -281,12 +255,16 @@ async fn ranked(
     b.push(" order by score desc, id desc limit ")
         .push_bind(limit + 1)
         .push(") s on true");
-    let rows: Vec<Scored> = b.build_query_as().fetch_all(pool).await?;
+    let rows: Vec<Scored> = b
+        .build_query_as()
+        .persistent(filters.persistent())
+        .fetch_all(pool)
+        .await?;
     let total = rows.first().map(|r| r.total).unwrap_or(0);
     let capped = rows.first().is_some_and(|r| r.words >= MATCH_CAP);
     let hits = rows
         .into_iter()
-        .filter_map(|r| Some((r.id?, r.score?)))
+        .filter_map(|r| Some((r.id?, r.score?, r.pin.unwrap_or(0))))
         .collect();
     Ok((hits, total, capped))
 }
@@ -302,6 +280,8 @@ pub async fn search(
 ) -> Result<Results, sqlx::Error> {
     let q = q.trim();
     let terms = query_terms(q);
+    let narrowed = query::narrow(pool, filters).await?;
+    let filters = &narrowed;
     let (mut hits, mut total, mut capped) =
         ranked(pool, q, &all_words(&terms), filters, after, limit).await?;
     let mut partial = false;
@@ -312,21 +292,40 @@ pub async fn search(
     let more = hits.len() as i64 > limit;
     hits.truncate(limit as usize);
     let next = if more {
-        hits.last().map(|(id, score)| SearchKey {
+        hits.last().map(|(id, score, _)| SearchKey {
             score: *score,
             id: *id,
         })
     } else {
         None
     };
-    let ids: Vec<Uuid> = hits.iter().map(|(id, _)| *id).collect();
+    let ids: Vec<Uuid> = hits.iter().map(|(id, _, _)| *id).collect();
     let rows = rows_in_order(pool, &ids).await?;
+    // Each word with the start the search looked for: the whole word, or its first part when no
+    // theorem matched every word.
+    let probes: Vec<(String, String)> = terms
+        .iter()
+        .map(|t| (t.clone(), if partial { cut(t) } else { t.clone() }))
+        .collect();
+    let mut matched = query::explain(pool, &ids, &probes, filters).await?;
+    for (id, _, pin) in &hits {
+        let name = match *pin {
+            PIN_EXACT => Some(NameMatch::Exact),
+            PIN_PREFIX => Some(NameMatch::Prefix),
+            PIN_LAST_PART => Some(NameMatch::LastPart),
+            _ => None,
+        };
+        if let Some(m) = matched.get_mut(id) {
+            m.name = name;
+        }
+    }
     Ok(Results {
         rows,
         total,
         capped,
         partial,
         next,
+        matched,
     })
 }
 
@@ -341,21 +340,23 @@ pub async fn rows_in_order(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<TheoremRow
     Ok(rows)
 }
 
-/// Listed theorems with exactly these names, any project, in the order given.
+/// Listed theorems with exactly these names, narrowed by `filters`, in the order given.
 pub async fn by_exact_names(
     pool: &PgPool,
     names: &[String],
+    filters: &Filters,
 ) -> Result<Vec<TheoremRow>, sqlx::Error> {
     if names.is_empty() {
         return Ok(vec![]);
     }
-    let sql = format!(
-        "{ROW_SELECT} where t.name = any($1) and t.status = any($2) and t.visibility = 'public'"
-    );
-    let listed: Vec<String> = LISTED.iter().map(|s| s.to_string()).collect();
-    let mut rows: Vec<TheoremRow> = sqlx::query_as(&sql)
-        .bind(names)
-        .bind(listed)
+    let mut b: QueryBuilder<Postgres> = QueryBuilder::new(format!("{ROW_SELECT} where"));
+    filters.push_sql(&mut b);
+    b.push(" and t.name = any(")
+        .push_bind(names.to_vec())
+        .push(")");
+    let mut rows: Vec<TheoremRow> = b
+        .build_query_as()
+        .persistent(filters.persistent())
         .fetch_all(pool)
         .await?;
     rows.sort_by_key(|r| {

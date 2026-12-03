@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use sqlx::{Postgres, QueryBuilder};
 
+use super::query::Filters;
 use super::{LISTED, LISTED_SQL};
 
 /// One row of a theorem list.
@@ -119,47 +120,20 @@ impl RecentKey {
     }
 }
 
-/// What a newest-first list holds.
-#[derive(Debug, Clone, Default)]
-pub struct RecentFilter {
-    pub project: Option<Uuid>,
-    /// Any of these fields.
-    pub fields: Option<Vec<String>>,
-    pub status: Option<String>,
-    /// First verified at or after this time.
-    pub first_verified_after: Option<DateTime<Utc>>,
-    /// Last run at or after this time.
-    pub verified_after: Option<DateTime<Utc>>,
-}
-
-/// Listed theorems newest first by `sort`, filtered, after `after`. Reads the partial indexes of
-/// `migrations/0103_web_scale.sql` and `0104_web_first_verified.sql`.
+/// Listed theorems newest first by `sort`, narrowed by `filters`, after `after`. Reads the
+/// partial indexes of `migrations/0103_web_scale.sql` and `0104_web_first_verified.sql`, and for
+/// `mentions:` and `axiom:` the indexes of `3080_statement_constants.sql`.
 pub async fn recent_page(
     pool: &PgPool,
-    filter: &RecentFilter,
+    filters: &Filters,
     sort: Sort,
     after: Option<RecentKey>,
     limit: i64,
 ) -> Result<Vec<TheoremRow>, sqlx::Error> {
     let col = sort.column();
-    let mut q: QueryBuilder<Postgres> = QueryBuilder::new(format!(
-        "{ROW_SELECT} where t.status in {LISTED_SQL} and t.visibility = 'public'"
-    ));
-    if let Some(p) = filter.project {
-        q.push(" and t.project_id = ").push_bind(p);
-    }
-    if let Some(f) = &filter.fields {
-        q.push(" and t.fields && ").push_bind(f.clone());
-    }
-    if let Some(s) = &filter.status {
-        q.push(" and t.status = ").push_bind(s.clone());
-    }
-    if let Some(d) = filter.first_verified_after {
-        q.push(" and t.first_verified_at >= ").push_bind(d);
-    }
-    if let Some(d) = filter.verified_after {
-        q.push(" and t.last_verified_at >= ").push_bind(d);
-    }
+    let filters = &super::query::narrow(pool, filters).await?;
+    let mut q: QueryBuilder<Postgres> = QueryBuilder::new(format!("{ROW_SELECT} where"));
+    filters.push_sql(&mut q);
     if let Some(k) = after {
         q.push(format!(" and ({col}, t.id) < ("))
             .push_bind(k.at)
@@ -169,32 +143,29 @@ pub async fn recent_page(
     }
     q.push(format!(" order by {col} desc nulls last, t.id desc limit "))
         .push_bind(limit);
-    q.build_query_as().fetch_all(pool).await
+    q.build_query_as()
+        .persistent(filters.persistent())
+        .fetch_all(pool)
+        .await
 }
 
 /// The theorems QED verified most recently for the first time.
 pub async fn latest(pool: &PgPool, limit: i64) -> Result<Vec<TheoremRow>, sqlx::Error> {
-    recent_page(
-        pool,
-        &RecentFilter::default(),
-        Sort::FirstVerified,
-        None,
-        limit,
-    )
-    .await
+    recent_page(pool, &Filters::default(), Sort::FirstVerified, None, limit).await
 }
 
-/// The theorems QED verified most recently for the first time, in one project or all (feeds).
+/// The theorems QED verified most recently for the first time, in one project (by slug) or all
+/// (feeds).
 pub async fn recent(
     pool: &PgPool,
-    project: Option<Uuid>,
+    project: Option<&str>,
     limit: i64,
 ) -> Result<Vec<TheoremRow>, sqlx::Error> {
-    let filter = RecentFilter {
-        project,
+    let filters = Filters {
+        project: project.map(String::from),
         ..Default::default()
     };
-    recent_page(pool, &filter, Sort::FirstVerified, None, limit).await
+    recent_page(pool, &filters, Sort::FirstVerified, None, limit).await
 }
 
 /// What a project's theorem list shows: one namespace or one module, one status, from a name.

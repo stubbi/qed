@@ -257,7 +257,7 @@ pub async fn project_feed(State(st): State<Shared>, Path(slug): Path<String>) ->
     let Ok(Some(p)) = registry::project(&st.db, &slug).await else {
         return (StatusCode::NOT_FOUND, "no such project").into_response();
     };
-    match theorems::recent(&st.db, Some(p.id), 50).await {
+    match theorems::recent(&st.db, Some(&p.slug), 50).await {
         Ok(rows) => {
             let base = format!("/p/{}", util::seg(&p.slug));
             text(

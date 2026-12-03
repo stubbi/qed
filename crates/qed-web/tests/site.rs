@@ -609,6 +609,13 @@ async fn the_site_the_api_and_mcp() {
         ("theorems_search", "select t.id from theorems t where t.status in ('verified', 'conditional')
                and t.search @@ plainto_tsquery('simple', 'prime') limit 2000".to_string()),
         ("web_declarations_uses", "select d.id from declarations d where d.uses @> array['Nat']::text[] limit 1000".to_string()),
+        // mentions: and axiom: find their theorems through these first (qed_core::read::query::narrow).
+        ("web_declarations_statement_constants", "select t.id from declarations d join theorems t on t.latest_declaration_id = d.id
+             where t.status in ('verified', 'conditional') and t.visibility = 'public'
+               and d.statement_constants @> array['Real.sin', 'Real.pi']::text[] limit 5001".to_string()),
+        ("web_declarations_axioms", "select t.id from declarations d join theorems t on t.latest_declaration_id = d.id
+             where t.status in ('verified', 'conditional') and t.visibility = 'public'
+               and d.axioms @> array['Lean.ofReduceBool']::text[] limit 5001".to_string()),
     ];
     for (index, sql) in plans {
         let plan: serde_json::Value = sqlx::query_scalar(&format!("explain (format json) {sql}"))

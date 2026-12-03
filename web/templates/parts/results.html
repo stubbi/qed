@@ -1,6 +1,15 @@
-{%- if searched %}
+{%- if !chips.is_empty() %}
+<ul class="chips" aria-label="Filters in force">{% for c in chips %}<li><span>{{ c.label }}</span><a href="{{ c.remove }}" aria-label="Remove filter: {{ c.label }}">Remove</a></li>{% endfor %}</ul>
+{%- endif %}
+{%- if let Some(e) = error %}
+<div class="note bad" id="query-error">
+  <p class="count">{{ e.message }}</p>
+  <p>{{ e.next }}</p>
+</div>
+{%- else if searched %}
 <h2 class="sr-only">Results</h2>
 <p class="count">{{ count }}</p>
+{%- if let Some(u) = unsearched %}<p class="small muted">{{ u }}</p>{% endif %}
 {%- if !rows.is_empty() %}
 {% include "parts/legend.html" %}
 <ul class="tlist">{% for row in rows %}{% include "parts/row.html" %}{% endfor %}</ul>
@@ -14,6 +23,6 @@
 {%- endif %}
 {%- if let Some(n) = semantic_note %}<p class="small muted mt">{{ n }}</p>{% endif %}
 {%- if rows.is_empty() && semantic.is_empty() %}
-<p class="empty"><span class="sq" aria-hidden="true"></span>Try a shorter name, fewer words, or another field. Theorems that QED has not verified are not listed.</p>
+<p class="empty"><span class="sq" aria-hidden="true"></span>Try a shorter name, fewer words, fewer filters, or another field. Theorems that QED has not verified are not listed.</p>
 {%- endif %}
 {%- endif %}

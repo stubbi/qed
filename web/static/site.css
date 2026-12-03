@@ -338,6 +338,12 @@ pre.json { font: 400 12.5px/1.5 var(--mono); background: var(--code-bg); border:
 .sform .filters { display: flex; flex-wrap: wrap; gap: 8px; }
 .sform select { min-width: 0; max-width: 100%; }
 .count { font-size: 14.5px; color: var(--ink-2); margin: 14px 0 6px; }
+.note .count { margin: 0 0 4px; color: var(--ink); font-weight: 600; }
+.tlist .tw { font-size: 13.5px; color: var(--ink-2); overflow-wrap: anywhere; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px 8px; padding: 0; margin: 4px 0 0; }
+.chips li { list-style: none; display: inline-flex; align-items: center; gap: 4px; max-width: 100%; border: 1px solid var(--line); border-radius: 3px; padding: 1px 2px 1px 8px; font-size: 14px; color: var(--ink); background: var(--surface); }
+.chips span { overflow-wrap: anywhere; min-width: 0; }
+.chips a { display: inline-flex; align-items: center; min-height: 24px; padding: 0 6px; font-size: 13px; color: var(--ink-2); }
 
 @media (hover: none) { a:hover, button:hover { text-decoration-thickness: 1px; } }
 @media print { .top, .foot, .hsearch, .copy, .fixture { display: none; } body { background: #fff; } }

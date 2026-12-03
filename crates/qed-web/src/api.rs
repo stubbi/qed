@@ -7,9 +7,11 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
+use std::collections::HashMap;
+
 use qed_core::read::{
-    self, fields, kernels, log as qlog, registry, runs, search, stats, submissions, theorems,
-    verifications,
+    self, fields, kernels, log as qlog, query, registry, runs, search, stats, submissions,
+    theorems, verifications,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -319,6 +321,14 @@ fn cursor_decode(c: Option<&str>, kind: char) -> Result<Option<String>, ApiError
 /// One page of theorems for the API and MCP.
 pub struct TheoremPage {
     pub rows: Vec<theorems::TheoremRow>,
+    /// What each row matched, when there were words or `mentions` or `axiom` filters.
+    pub matched: HashMap<Uuid, query::Matched>,
+    /// With `mentions`: listed theorems in scope whose statement constants are not recorded.
+    pub mentions_unsearched: Option<i64>,
+    /// The words of `q` without its qualifiers.
+    pub words: String,
+    /// The filters in force: the parameters and the qualifiers of `q`.
+    pub filters: query::Filters,
     /// How many match, when QED can say cheaply: up to `search::MATCH_CAP` for a search, the
     /// project's or the field's count for a list.
     pub total: Option<i64>,
@@ -337,6 +347,10 @@ pub struct ListRequest {
     pub project: Option<String>,
     pub field: Option<String>,
     pub status: Option<String>,
+    /// Constants the statement must mention, comma-separated: `Real.sin,Real.pi`.
+    pub mentions: Option<String>,
+    /// Axioms the theorem must rest on, comma-separated.
+    pub axiom: Option<String>,
     pub sort: Option<String>,
     pub first_verified_after: Option<String>,
     pub verified_after: Option<String>,
@@ -350,6 +364,8 @@ pub const LIST_PARAMS: &[&str] = &[
     "project",
     "field",
     "status",
+    "mentions",
+    "axiom",
     "sort",
     "first_verified_after",
     "verified_after",
@@ -397,6 +413,154 @@ pub async fn resolve_project(st: &AppState, slug: &str) -> Result<registry::Proj
     .suggest(near.into_iter().map(Value::String).collect()))
 }
 
+/// The filters a caller passed as parameters, before the qualifiers of `q` are added.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FilterParams<'a> {
+    pub project: Option<&'a str>,
+    pub field: Option<&'a str>,
+    pub status: Option<&'a str>,
+    /// Comma-separated constants.
+    pub mentions: Option<&'a str>,
+    /// Comma-separated axioms.
+    pub axiom: Option<&'a str>,
+}
+
+/// A search as read: its words and qualifiers, the filters in force, and the project they name.
+pub struct Search {
+    pub parsed: query::Parsed,
+    pub filters: query::Filters,
+    pub project: Option<registry::Project>,
+}
+
+/// Why a search was refused.
+pub enum SearchRefusal {
+    Query(query::QueryError),
+    /// No public project has this slug in any letter case.
+    UnknownProject {
+        slug: String,
+        at: Option<usize>,
+        near: Vec<String>,
+    },
+    Db(sqlx::Error),
+}
+
+impl From<sqlx::Error> for SearchRefusal {
+    fn from(e: sqlx::Error) -> Self {
+        SearchRefusal::Db(e)
+    }
+}
+
+impl From<query::QueryError> for SearchRefusal {
+    fn from(e: query::QueryError) -> Self {
+        SearchRefusal::Query(e)
+    }
+}
+
+impl SearchRefusal {
+    /// The refusal as REST and MCP answer it: `bad_request` for a query that does not parse or
+    /// names something QED does not have, `not_found` for an unknown project, as the `project`
+    /// parameter always answered.
+    pub fn into_api(self) -> ApiError {
+        match self {
+            SearchRefusal::Query(e) => {
+                let near = e.did_you_mean.iter().cloned().map(Value::String).collect();
+                ApiError::bad_request(e.message, e.next).suggest(near)
+            }
+            SearchRefusal::UnknownProject { slug, at, near } => {
+                let hint = match near.first() {
+                    Some(n) => format!("Did you mean {n}? "),
+                    None => String::new(),
+                };
+                let place = at
+                    .map(|a| format!(" (character {a} of q)"))
+                    .unwrap_or_default();
+                ApiError::not_found(
+                    format!("QED has no project {slug}{place}."),
+                    format!("{hint}GET /api/v1/projects lists every project with verified theorems."),
+                )
+                .mcp(format!(
+                    "{hint}Call list_projects for every project, or search_theorems without a project."
+                ))
+                .suggest(near.into_iter().map(Value::String).collect())
+            }
+            SearchRefusal::Db(e) => e.into(),
+        }
+    }
+}
+
+/// Read a search: the qualifiers of `q` added to the filters passed as parameters, the project
+/// resolved in any letter case. The search page, REST and MCP all read searches here.
+pub async fn read_search(
+    st: &AppState,
+    q: &str,
+    p: FilterParams<'_>,
+    conflict: query::Conflict,
+) -> Result<Search, SearchRefusal> {
+    let parsed = query::parse(q)?;
+    for (key, v) in [(query::Key::Status, p.status), (query::Key::Field, p.field)] {
+        if let Some(v) = v {
+            query::Filters::check_param(key, v)?;
+        }
+    }
+    let given = query::Filters {
+        project: p.project.map(String::from),
+        field: p.field.map(String::from),
+        status: p.status.map(String::from),
+        mentions: match p.mentions {
+            Some(m) => query::Filters::list_param(query::Key::Mentions, m)?,
+            None => vec![],
+        },
+        axioms: match p.axiom {
+            Some(a) => query::Filters::list_param(query::Key::Axiom, a)?,
+            None => vec![],
+        },
+        ..Default::default()
+    };
+    let mut filters = given.combine(&parsed, conflict)?;
+    let project = match filters.project.clone() {
+        Some(slug) => match registry::project_any_case(&st.db, &slug).await? {
+            Some(found) => {
+                filters.project = Some(found.slug.clone());
+                Some(found)
+            }
+            None => {
+                return Err(SearchRefusal::UnknownProject {
+                    at: parsed.position(query::Key::Project, &slug),
+                    near: registry::project_suggestions(&st.db, &slug, 3).await?,
+                    slug,
+                });
+            }
+        },
+        None => None,
+    };
+    Ok(Search {
+        parsed,
+        filters,
+        project,
+    })
+}
+
+/// When a search with `mentions` or `axiom` found nothing: the error that names the constant or
+/// axiom no listed theorem has, if one is the reason.
+pub async fn unknown_name(
+    st: &AppState,
+    search: &Search,
+) -> Result<Option<query::QueryError>, sqlx::Error> {
+    if !search.filters.reads_declarations() {
+        return Ok(None);
+    }
+    let Some((key, name)) = query::unknown_name(&st.db, &search.filters).await? else {
+        return Ok(None);
+    };
+    let unsearched = query::unsearched(&st.db, search.filters.project.as_deref()).await?;
+    Ok(Some(query::QueryError::unknown_name(
+        key,
+        &name,
+        Some(&search.parsed),
+        unsearched,
+    )))
+}
+
 /// Ranked matches for `q`, or with no `q` the newest verified theorems (by first verification,
 /// or by last run with `sort=last_verified`), filtered. Both page by keyset cursor.
 pub async fn theorem_page(
@@ -438,79 +602,103 @@ pub async fn theorem_page(
     let verified_after = some(&req.verified_after)
         .map(|v| parse_date("verified_after", v))
         .transpose()?;
-    let project = match some(&req.project) {
-        Some(slug) => Some(resolve_project(st, slug).await?),
-        None => None,
+    let params = FilterParams {
+        project: some(&req.project),
+        field,
+        status: some(&req.status),
+        mentions: some(&req.mentions),
+        axiom: some(&req.axiom),
     };
+    let search = read_search(st, &q, params, query::Conflict::Refuse)
+        .await
+        .map_err(SearchRefusal::into_api)?;
+    let mut filters = search.filters.clone();
+    filters.first_verified_after = first_verified_after;
+    filters.verified_after = verified_after;
+    let words = search.parsed.words.clone();
     let cursor = some(&req.cursor);
-    if !q.is_empty() && sort.is_none() {
-        let filters = search::Filters {
-            project: project.as_ref().map(|p| p.slug.clone()),
-            field: field.map(fields::matching_ids),
-            status: some(&req.status).map(String::from),
-            first_verified_after,
-            verified_after,
-        };
+    let mentions_unsearched = if filters.mentions.is_empty() {
+        None
+    } else {
+        Some(query::unsearched(&st.db, filters.project.as_deref()).await?)
+    };
+    let page = if !words.is_empty() && sort.is_none() {
         let after = match cursor_decode(cursor, 's')? {
             Some(k) => Some(search::SearchKey::decode(&k).ok_or_else(bad_cursor)?),
             None => None,
         };
-        let r = search::search(&st.db, &q, &filters, after, limit).await?;
-        return Ok(TheoremPage {
+        let r = search::search(&st.db, &words, &filters, after, limit).await?;
+        TheoremPage {
             total: Some(r.total),
             capped: r.capped,
             partial: r.partial,
             sort: None,
             next_cursor: r.next.map(|k| cursor_encode('s', &k.encode())),
             rows: r.rows,
-        });
-    }
-    if !q.is_empty() {
-        return Err(ApiError::bad_request(
-            "sort applies to lists without q.",
-            "Leave out sort to rank matches for q, or leave out q to list theorems by date.",
-        ));
-    }
-    let sort = sort.unwrap_or_default();
-    let kind = match sort {
-        theorems::Sort::FirstVerified => 'n',
-        theorems::Sort::LastVerified => 'r',
-    };
-    let after = match cursor_decode(cursor, kind)? {
-        Some(k) => Some(theorems::RecentKey::decode(&k).ok_or_else(bad_cursor)?),
-        None => None,
-    };
-    let filter = theorems::RecentFilter {
-        project: project.as_ref().map(|p| p.id),
-        fields: field.map(fields::matching_ids),
-        status: some(&req.status).map(String::from),
-        first_verified_after,
-        verified_after,
-    };
-    let rows = theorems::recent_page(&st.db, &filter, sort, after, limit + 1).await?;
-    let more = rows.len() as i64 > limit;
-    let rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
-    let dated = first_verified_after.is_some() || verified_after.is_some();
-    let total = match (&project, field, some(&req.status), dated) {
-        (Some(p), None, None, false) => Some(p.theorems),
-        (None, Some(f), None, false) => Some(stats::field(&st.db, f).await?),
-        (None, None, None, false) => st.counts().await.ok().map(|c| c.verified + c.conditional),
-        _ => None,
-    };
-    Ok(TheoremPage {
-        next_cursor: if more {
-            rows.last()
-                .and_then(|r| theorems::RecentKey::of(r, sort))
-                .map(|k| cursor_encode(kind, &k.encode()))
+            matched: r.matched,
+            mentions_unsearched,
+            words: words.clone(),
+            filters: filters.clone(),
+        }
+    } else {
+        if !words.is_empty() {
+            return Err(ApiError::bad_request(
+                "sort applies to lists without q.",
+                "Leave out sort to rank matches for q, or leave out q to list theorems by date.",
+            ));
+        }
+        let sort = sort.unwrap_or_default();
+        let kind = match sort {
+            theorems::Sort::FirstVerified => 'n',
+            theorems::Sort::LastVerified => 'r',
+        };
+        let after = match cursor_decode(cursor, kind)? {
+            Some(k) => Some(theorems::RecentKey::decode(&k).ok_or_else(bad_cursor)?),
+            None => None,
+        };
+        let rows = theorems::recent_page(&st.db, &filters, sort, after, limit + 1).await?;
+        let more = rows.len() as i64 > limit;
+        let rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
+        let dated = first_verified_after.is_some() || verified_after.is_some();
+        let narrowed = dated || filters.reads_declarations() || filters.status.is_some();
+        let total = match (&search.project, &filters.field, narrowed) {
+            (Some(p), None, false) => Some(p.theorems),
+            (None, Some(f), false) => Some(stats::field(&st.db, f).await?),
+            (None, None, false) => st.counts().await.ok().map(|c| c.verified + c.conditional),
+            _ => None,
+        };
+        let matched = if filters.reads_declarations() {
+            let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+            query::explain(&st.db, &ids, &[], &filters).await?
         } else {
-            None
-        },
-        rows,
-        total,
-        capped: false,
-        partial: false,
-        sort: Some(sort),
-    })
+            HashMap::new()
+        };
+        TheoremPage {
+            next_cursor: if more {
+                rows.last()
+                    .and_then(|r| theorems::RecentKey::of(r, sort))
+                    .map(|k| cursor_encode(kind, &k.encode()))
+            } else {
+                None
+            },
+            rows,
+            total,
+            capped: false,
+            partial: false,
+            sort: Some(sort),
+            matched,
+            mentions_unsearched,
+            words: words.clone(),
+            filters: filters.clone(),
+        }
+    };
+    if page.rows.is_empty()
+        && cursor.is_none()
+        && let Some(e) = unknown_name(st, &search).await?
+    {
+        return Err(SearchRefusal::Query(e).into_api());
+    }
+    Ok(page)
 }
 
 fn bad_cursor() -> ApiError {
@@ -520,10 +708,35 @@ fn bad_cursor() -> ApiError {
     )
 }
 
+/// What a result matched, as REST and MCP give it.
+pub fn matched_by(m: &query::Matched) -> r::MatchedBy {
+    r::MatchedBy {
+        name: m.name.map(query::NameMatch::as_str),
+        words: m
+            .words
+            .iter()
+            .map(|w| r::WordMatched {
+                word: w.word.clone(),
+                r#in: w.r#in.clone(),
+            })
+            .collect(),
+        mentions: m.mentions.clone(),
+        axioms: m.axioms.clone(),
+    }
+}
+
 /// The JSON of a page, the same over REST and MCP.
 pub fn page_json(st: &AppState, page: &TheoremPage) -> r::TheoremList {
     r::TheoremList {
-        items: page.rows.iter().map(|x| item(st, x)).collect(),
+        items: page
+            .rows
+            .iter()
+            .map(|x| {
+                let mut i = item(st, x);
+                i.matched_by = page.matched.get(&x.id).map(matched_by);
+                i
+            })
+            .collect(),
         total: page.total,
         total_is_lower_bound: page.capped,
         order: match page.sort {
@@ -538,6 +751,7 @@ pub fn page_json(st: &AppState, page: &TheoremPage) -> r::TheoremList {
         next_cursor: page.next_cursor.clone(),
         similar_in_meaning: None,
         note: None,
+        mentions_unsearched: page.mentions_unsearched,
     }
 }
 
@@ -589,6 +803,9 @@ pub struct TheoremItem {
     /// One sentence to report: what QED verified and when. For a disproof it says "a disproof of
     /// {name}", never that {name} was verified; for a conditional theorem it names the axioms.
     pub summary: String,
+    /// In a search, or a list narrowed by `mentions` or `axiom`: what this theorem matched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_by: Option<r::MatchedBy>,
 }
 
 /// A run another record points to.
@@ -674,6 +891,7 @@ pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
             &util::day_opt(&r.last_verified_at),
             &nonstandard,
         ),
+        matched_by: None,
     }
 }
 
@@ -684,19 +902,19 @@ pub async fn list_theorems(
 ) -> ApiResult {
     let page = theorem_page(&st, &q, 20).await?;
     let mut out = page_json(&st, &page);
-    let text = q.q.clone().unwrap_or_default();
-    if q.cursor.is_none() && text.trim().len() >= 3 && st.pisa.configured() {
-        out.similar_in_meaning = Some(similar_in_meaning(&st, &text, &q, &page.rows).await?);
+    if q.cursor.is_none() && page.words.trim().len() >= 3 && st.pisa.configured() {
+        out.similar_in_meaning =
+            Some(similar_in_meaning(&st, &page.words, &page.filters, &page.rows).await?);
     }
     ok(out)
 }
 
 /// Theorems PISA's search by meaning finds for `q` that the ranked page does not already hold,
-/// with the same project, field and status filters. Empty when PISA does not answer.
+/// narrowed by the same filters. Empty when PISA does not answer.
 pub async fn similar_in_meaning(
     st: &AppState,
     q: &str,
-    req: &ListRequest,
+    filters: &query::Filters,
     shown: &[theorems::TheoremRow],
 ) -> Result<Vec<r::MatchedItem>, ApiError> {
     let Ok(hits) = st.pisa.search(q, 10).await else {
@@ -707,22 +925,9 @@ pub async fn similar_in_meaning(
         .map(|h| h.name)
         .filter(|n| !shown.iter().any(|x| &x.name == n))
         .collect();
-    let project = match some(&req.project) {
-        Some(p) => Some(resolve_project(st, p).await?.slug),
-        None => None,
-    };
-    let fields = some(&req.field).map(fields::matching_ids);
-    let status = some(&req.status);
-    Ok(search::by_exact_names(&st.db, &names)
+    Ok(search::by_exact_names(&st.db, &names, filters)
         .await?
         .iter()
-        .filter(|r| project.as_ref().is_none_or(|p| &r.project_slug == p))
-        .filter(|r| {
-            fields
-                .as_ref()
-                .is_none_or(|f| r.fields.iter().any(|x| f.contains(x)))
-        })
-        .filter(|r| status.is_none_or(|s| r.status == s))
         .take(5)
         .map(|x| r::MatchedItem {
             item: item(st, x),

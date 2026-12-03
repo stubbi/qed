@@ -14,4 +14,7 @@
     {%- if row.conditional %}<span class="tag cond">conditional</span>{% endif %}
     {%- if let Some(e) = row.extra %}<span>{{ e }}</span>{% endif %}
   </div>
+  {%- if let Some(m) = row.matched %}
+  <div class="tw">{{ m }}</div>
+  {%- endif %}
 </li>

@@ -21,9 +21,11 @@
   <form class="sform" role="search" action="/search" method="get">
     <div class="q">
       <label class="sr-only" for="sq">Search verified theorems</label>
-      <input id="sq" type="search" name="q" value="{{ q }}" placeholder="A Lean name, part of a statement, or words" autocomplete="off" data-live="results">
+      <input id="sq" type="search" name="q" value="{{ q }}" placeholder="A Lean name, words, or mentions:Real.sin" autocomplete="off" spellcheck="false" data-live="results"{% if results.error.is_some() %} aria-invalid="true" aria-describedby="query-error"{% endif %}>
       <button class="primary" type="submit">Search</button>
     </div>
+    {%- if !mentions.is_empty() %}<input type="hidden" name="mentions" value="{{ mentions }}">{% endif %}
+    {%- if !axiom.is_empty() %}<input type="hidden" name="axiom" value="{{ axiom }}">{% endif %}
     <div class="filters">
       <div><label for="sp" class="small">Project</label><select id="sp" name="project"><option value="">Any project</option>{% for p in projects %}<option value="{{ p.0 }}"{% if p.0 == project %} selected{% endif %}>{{ p.1 }}</option>{% endfor %}</select></div>
       <div><label for="sf" class="small">Field</label><select id="sf" name="field"><option value="">Any field</option>{% for f in fields %}<option value="{{ f.0 }}"{% if f.0 == field %} selected{% endif %}>{{ f.1 }}</option>{% endfor %}</select></div>
@@ -33,6 +35,7 @@
   {%- endif %}
   {%- if !statement_mode %}
   <p class="small dim">Search matches Lean names in whole or in part (<code>two_le</code>, <code>Nat.Prime</code>), words in statements and docstrings{% if by_meaning %}, and, through PISA's declaration search, statements with a similar meaning{% endif %}. Only theorems QED verified are listed.</p>
+  <p class="small dim">Narrow a search in the box: <code>mentions:Real.sin</code> keeps theorems whose statement mentions that constant, as Lean checked it, and never counts the proof. Repeat it for more constants. <code>project:mathlib</code>, <code>status:verified</code>, <code>axiom:Classical.choice</code> and <code>field:mathematics/number-theory</code> work the same way.</p>
   {%- endif %}
 </header>
 {%- if let Some(f) = found %}
