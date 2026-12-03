@@ -85,8 +85,14 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         }
         _ => {
             let size = job.payload["size"].as_i64().unwrap_or(20);
+            // Candidates a listed theorem rests on: what the site shows is what gets re-checked.
             sqlx::query(
-                "select id from candidates where state = 'verified' order by random() limit $1",
+                "select c.id from candidates c
+                 where c.state = 'verified'
+                   and exists (select 1 from theorems t
+                               join verifications v on v.id = t.latest_verification_id
+                               where v.candidate_id = c.id and t.status in ('verified', 'conditional'))
+                 order by random() limit $1",
             )
             .bind(size)
             .fetch_all(&app.pool)

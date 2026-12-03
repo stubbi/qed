@@ -341,7 +341,23 @@ pub async fn record(
         .bind(a.subject.digest()?)
         .execute(&mut **tx)
         .await?;
-    if let Some(c) = candidate_id {
+    // A run in another environment than the one the candidate last passed in is another check:
+    // it is recorded and logged, and changes neither the listing nor the candidate (COR2-06).
+    let elsewhere = match candidate_id {
+        Some(c) => sqlx::query_scalar::<_, String>(
+            "select environment_id from verifications
+             where candidate_id = $1 and result = 'pass' and runner = 'qed' and id <> $2
+               and environment_id is not null
+             order by finished_at desc limit 1",
+        )
+        .bind(c)
+        .bind(vid)
+        .fetch_optional(&mut **tx)
+        .await?
+        .is_some_and(|env| env != a.environment.id),
+        None => false,
+    };
+    if let Some(c) = candidate_id.filter(|_| !elsewhere) {
         let state = match a.claim.result {
             RunResult::Pass => "verified",
             RunResult::Fail => "failed",
@@ -952,6 +968,14 @@ mod tests {
         .unwrap()
     }
 
+    async fn candidate_state(pool: &sqlx::PgPool, c: Uuid) -> String {
+        sqlx::query_scalar("select state from candidates where id = $1")
+            .bind(c)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
     async fn record_candidate_run(
         pool: &sqlx::PgPool,
         pid: Uuid,
@@ -1005,6 +1029,37 @@ mod tests {
             theorem(&pool, "Demo.t").await,
             Some(("verified".into(), v4))
         );
+    }
+
+    /// COR2-06: a run in another environment than the one the candidate passed in changes neither
+    /// the listing nor the candidate's state; a failure in its own environment does.
+    #[tokio::test]
+    async fn a_run_in_another_environment_leaves_the_candidate_alone() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let pid = setup(&pool).await;
+        let c = candidate(&pool, pid, "c1", 0).await;
+        let rows = [theorem_row("Demo.t", None, "True")];
+        let pass = project_run("c1", "v4.33.1-core", v433(StepVerdict::Ok));
+        let v1 = record_candidate_run(&pool, pid, c, &pass, &rows).await;
+        assert_eq!(candidate_state(&pool, c).await, "verified");
+        let other = project_run("c1", "v4.36.0-core", v433(StepVerdict::Rejected));
+        record_candidate_run(&pool, pid, c, &other, &rows).await;
+        assert_eq!(
+            candidate_state(&pool, c).await,
+            "verified",
+            "another environment's failure"
+        );
+        assert_eq!(
+            theorem(&pool, "Demo.t").await,
+            Some(("verified".into(), v1))
+        );
+        let fail = project_run("c1", "v4.33.1-core", v433(StepVerdict::Rejected));
+        let v3 = record_candidate_run(&pool, pid, c, &fail, &rows).await;
+        assert_eq!(candidate_state(&pool, c).await, "failed");
+        assert_eq!(theorem(&pool, "Demo.t").await, Some(("failed".into(), v3)));
     }
 
     /// A pair is listed under its target, with its polarity, the solution's statement hash and the
