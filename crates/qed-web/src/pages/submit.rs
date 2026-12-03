@@ -62,7 +62,7 @@ fn page(st: &Shared, form: SubmitForm, errors: Vec<Invalid>) -> SubmitPage {
         form,
         errors,
         kind,
-        hosts: submit::GIT_HOSTS.join(", "),
+        hosts: st.cfg.git_hosts.join(", "),
         max_kb: submit::MAX_FILE / 1024,
     }
 }
@@ -101,6 +101,7 @@ pub async fn post(
         submit::repository(
             &st.db,
             st.repo_files.as_ref(),
+            &st.cfg.git_hosts,
             f.repository.as_deref().unwrap_or(""),
             f.commit.as_deref().unwrap_or(""),
             Via::Web,

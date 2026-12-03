@@ -14,14 +14,39 @@ use uuid::Uuid;
 use crate::toolchain::{RepoFiles, Toolchain};
 use crate::util::sha256_hex;
 
-/// Hosts QED fetches repositories from.
-pub const GIT_HOSTS: &[&str] = &[
+/// Hosts whose `lean-toolchain` QED can read at submission (`crate::toolchain`).
+pub const SUPPORTED_GIT_HOSTS: &[&str] = &[
     "github.com",
     "gitlab.com",
     "codeberg.org",
     "git.sr.ht",
     "bitbucket.org",
 ];
+
+/// The hosts QED accepts repositories from: `QED_GIT_HOSTS`, comma-separated, or `github.com`.
+/// The fetch step can reach only the hosts the cluster's network policy names (stubbi/cloud
+/// `deploy/apps/qed/networkpolicy-verify.yaml`), so this list must name the same hosts: a
+/// repository elsewhere would be accepted here and fault at `fetch:source`.
+pub fn git_hosts(value: Option<&str>) -> anyhow::Result<Vec<String>> {
+    let mut hosts: Vec<String> = value
+        .unwrap_or_default()
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect();
+    if hosts.is_empty() {
+        hosts.push("github.com".into());
+    }
+    for h in &hosts {
+        anyhow::ensure!(
+            SUPPORTED_GIT_HOSTS.contains(&h.as_str()),
+            "QED_GIT_HOSTS names {h}; QED reads repositories only on {}",
+            SUPPORTED_GIT_HOSTS.join(", ")
+        );
+    }
+    hosts.dedup();
+    Ok(hosts)
+}
 /// The largest challenge or solution file QED accepts.
 pub const MAX_FILE: usize = 256 * 1024;
 
@@ -62,15 +87,16 @@ impl Via {
     }
 }
 
-/// Check a repository URL and return its normal form: `https://github.com/owner/repo`.
-pub fn normalise_repo(url: &str) -> Result<String, Invalid> {
+/// Check a repository URL against the accepted `hosts` and return its normal form:
+/// `https://github.com/owner/repo`.
+pub fn normalise_repo(url: &str, hosts: &[String]) -> Result<String, Invalid> {
     let bad = |m: &str| Invalid {
         field: "repository",
         code: "invalid_repository",
         message: m.to_string(),
         next: format!(
-            "Give an https URL of a public repository on one of {}.",
-            GIT_HOSTS.join(", ")
+            "Give an https URL of a public repository on {}.",
+            hosts.join(", ")
         ),
     };
     let u = url::Url::parse(url.trim()).map_err(|_| bad("The repository is not a URL."))?;
@@ -83,7 +109,7 @@ pub fn normalise_repo(url: &str) -> Result<String, Invalid> {
         ));
     }
     let host = u.host_str().unwrap_or("").to_ascii_lowercase();
-    if !GIT_HOSTS.contains(&host.as_str()) {
+    if !hosts.contains(&host) {
         return Err(bad(&format!("QED does not fetch from {host}.")));
     }
     if u.query().is_some() || u.fragment().is_some() || u.port().is_some() {
@@ -304,16 +330,18 @@ fn toolchain_problem(found: &Toolchain, supported: &[String], commit: &str) -> O
 
 /// Submit a repository at a commit. Its `lean-toolchain` at the commit decides whether QED can
 /// check it, and the worker chooses the environment from it.
+#[allow(clippy::too_many_arguments)]
 pub async fn repository(
     pool: &PgPool,
     files: &dyn RepoFiles,
+    hosts: &[String],
     repo: &str,
     commit: &str,
     via: Via,
     ip_hash: &str,
 ) -> Result<Result<Created, Vec<Invalid>>, sqlx::Error> {
     let mut errs = Vec::new();
-    let r = normalise_repo(repo).map_err(|e| errs.push(e)).ok();
+    let r = normalise_repo(repo, hosts).map_err(|e| errs.push(e)).ok();
     let c = normalise_commit(commit).map_err(|e| errs.push(e)).ok();
     let (Some(r), Some(c)) = (r, c) else {
         return Ok(Err(errs));
@@ -388,17 +416,65 @@ pub fn pair(challenge: &str, solution: &str) -> Result<Created, Vec<Invalid>> {
 mod tests {
     use super::*;
 
+    fn github() -> Vec<String> {
+        git_hosts(None).unwrap()
+    }
+
     #[test]
     fn repositories_are_normalised() {
+        let hosts = github();
         assert_eq!(
-            normalise_repo("https://github.com/leanprover-community/mathlib4.git/").unwrap(),
+            normalise_repo(
+                "https://github.com/leanprover-community/mathlib4.git/",
+                &hosts
+            )
+            .unwrap(),
             "https://github.com/leanprover-community/mathlib4"
         );
-        assert!(normalise_repo("http://github.com/a/b").is_err());
-        assert!(normalise_repo("https://evil.example/a/b").is_err());
-        assert!(normalise_repo("https://user:pw@github.com/a/b").is_err());
-        assert!(normalise_repo("https://github.com/a").is_err());
-        assert!(normalise_repo("https://github.com/a/b?x=1").is_err());
+        assert!(normalise_repo("http://github.com/a/b", &hosts).is_err());
+        assert!(normalise_repo("https://evil.example/a/b", &hosts).is_err());
+        assert!(normalise_repo("https://user:pw@github.com/a/b", &hosts).is_err());
+        assert!(normalise_repo("https://github.com/a", &hosts).is_err());
+        assert!(normalise_repo("https://github.com/a/b?x=1", &hosts).is_err());
+    }
+
+    /// The fetch step reaches only the hosts the cluster's network policy names, GitHub at launch.
+    /// A repository elsewhere would pass here and fault at `fetch:source`.
+    #[test]
+    fn only_the_hosts_qed_fetches_from_are_accepted() {
+        let hosts = github();
+        for host in ["gitlab.com", "codeberg.org", "git.sr.ht", "bitbucket.org"] {
+            let e = normalise_repo(&format!("https://{host}/a/b"), &hosts).unwrap_err();
+            assert_eq!(e.code, "invalid_repository");
+            assert!(e.message.contains(host), "{}", e.message);
+            assert!(
+                e.next.contains("github.com") && !e.next.contains(host),
+                "{}",
+                e.next
+            );
+        }
+        let more = git_hosts(Some("github.com, GitLab.com")).unwrap();
+        assert_eq!(more, ["github.com", "gitlab.com"]);
+        assert_eq!(
+            normalise_repo("https://gitlab.com/g/s/r", &more).unwrap(),
+            "https://gitlab.com/g/s/r"
+        );
+    }
+
+    #[test]
+    fn the_host_list_takes_only_hosts_qed_can_read() {
+        assert_eq!(github(), ["github.com"]);
+        assert_eq!(git_hosts(Some("")).unwrap(), ["github.com"]);
+        let e = git_hosts(Some("github.com,example.org"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("example.org") && e.contains("QED_GIT_HOSTS"),
+            "{e}"
+        );
+        for host in SUPPORTED_GIT_HOSTS {
+            assert_eq!(git_hosts(Some(host)).unwrap(), [host.to_string()]);
+        }
     }
 
     #[test]

@@ -187,6 +187,7 @@ scripts/dev.sh seed        # build, write the development fixtures, serve on 127
 | `QED_INDEXNOW_KEY`, `QED_INDEXNOW_ENABLED` | | IndexNow key file and pings |
 | `QED_INTERNAL_TOKEN` | derived from `QED_SECRET` | Bearer token for `/internal/*` |
 | `QED_REDIRECT_HOSTS` | `qed.show,www.qed.show,www.qed.so` | Hosts answered with a 301 to the origin |
+| `QED_GIT_HOSTS` | `github.com` | Hosts a submitted repository may be on, comma-separated, from `github.com`, `gitlab.com`, `codeberg.org`, `git.sr.ht` and `bitbucket.org`. Name only hosts the fetch step can reach (stubbi/cloud `networkpolicy-verify.yaml`); a repository elsewhere would fault at `fetch:source` |
 | `QED_AI_TRAINING` | | `disallow` adds training crawlers to robots.txt |
 | `QED_MCP_REGISTRY_AUTH` | | The line served at `/.well-known/mcp-registry-auth` |
 | `QED_IP_SALT` | derived from `QED_SECRET` | Salt for the hashed address stored with a submission |

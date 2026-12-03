@@ -1486,7 +1486,8 @@ pub async fn list_fields(State(st): State<Shared>) -> ApiResult {
 pub struct SubmissionBody {
     #[schemars(required, extend("enum" = ["repository"]))]
     pub kind: Option<String>,
-    /// An https URL on github.com, gitlab.com, codeberg.org, git.sr.ht or bitbucket.org.
+    /// An https URL of a public repository on a host QED fetches from: github.com, unless the
+    /// operator names more (`QED_GIT_HOSTS`). An error names the hosts.
     #[schemars(required, extend("format" = "uri"))]
     pub repository: Option<String>,
     /// The full commit hash: 40 hexadecimal digits.
@@ -1528,6 +1529,7 @@ pub async fn create_submission(
             submit::repository(
                 &st.db,
                 st.repo_files.as_ref(),
+                &st.cfg.git_hosts,
                 b.repository.as_deref().unwrap_or(""),
                 b.commit.as_deref().unwrap_or(""),
                 via,

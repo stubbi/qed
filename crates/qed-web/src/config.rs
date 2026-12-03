@@ -26,6 +26,9 @@ pub struct Config {
     pub internal_token: Option<String>,
     /// Hosts that answer with a permanent redirect to `origin`.
     pub redirect_hosts: Vec<String>,
+    /// Hosts QED accepts repositories from (`QED_GIT_HOSTS`, `github.com` by default); see
+    /// [`crate::submit::git_hosts`].
+    pub git_hosts: Vec<String>,
     /// Read the client address from `X-Forwarded-For` (behind Traefik).
     pub trust_proxy: bool,
     /// Salt for hashing client addresses before they are stored with a submission.
@@ -123,6 +126,7 @@ impl Config {
             .map(|h| h.trim().to_ascii_lowercase())
             .filter(|h| !h.is_empty())
             .collect();
+        let git_hosts = crate::submit::git_hosts(var("QED_GIT_HOSTS").as_deref())?;
         Ok(Config {
             origin,
             host,
@@ -138,6 +142,7 @@ impl Config {
                 .unwrap_or(false),
             internal_token: var("QED_INTERNAL_TOKEN").or_else(|| derived("internal-token")),
             redirect_hosts,
+            git_hosts,
             trust_proxy: var("QED_TRUST_PROXY")
                 .map(|v| v == "1" || v == "true")
                 .unwrap_or(production),
@@ -175,6 +180,7 @@ impl Config {
                 "www.qed.show".into(),
                 "www.qed.so".into(),
             ],
+            git_hosts: vec!["github.com".into()],
             trust_proxy: true,
             ip_salt: "test".into(),
             repo_url: "https://github.com/stubbi/qed".into(),

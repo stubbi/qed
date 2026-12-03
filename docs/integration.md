@@ -198,8 +198,9 @@ Where cloud's manifests and the app disagree and cloud's choice is the one to ch
 7. **Memory.** qed-web renders preview images with resvg and is limited to 256 MiB; nothing has
    measured its peak.
 8. **qed-web reads `lean-toolchain` at submission** (round 1, `de9b1da`): egress on 443 to
-   `raw.githubusercontent.com`, `gitlab.com`, `codeberg.org`, `git.sr.ht` and `bitbucket.org`, and
-   kube-dns for those names. It follows up to three redirects; a host it cannot reach makes a
+   `raw.githubusercontent.com`, and kube-dns for it. qed-web accepts repositories only on the hosts
+   in `QED_GIT_HOSTS`, `github.com` by default; each further host needs its raw host here and in the
+   fetch step's network policy (`gitlab.com`, `codeberg.org`, `git.sr.ht`, `bitbucket.org`). It follows up to three redirects; a host it cannot reach makes a
    submission answer 503 `unavailable`, never a guess.
 9. **Environment files and images need the round 1 `qed-export`** (`e4cfeae`): the export step
    runs `qed-export --describe-out`, which the earlier exporter does not have, so every

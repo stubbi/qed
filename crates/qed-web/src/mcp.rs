@@ -217,7 +217,8 @@ pub struct EntriesArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RepositoryArgs {
-    /// An https URL on github.com, gitlab.com, codeberg.org, git.sr.ht or bitbucket.org.
+    /// An https URL of a public repository on a host QED fetches from: github.com, unless the
+    /// operator names more (`QED_GIT_HOSTS`). An error names the hosts.
     pub repository: String,
     /// The full commit hash: 40 hexadecimal digits.
     pub commit: String,
