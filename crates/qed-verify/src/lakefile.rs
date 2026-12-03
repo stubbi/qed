@@ -7,9 +7,14 @@
 //! The lakefile is untrusted text, so the trusted side never parses it. [`package_name`] runs inside
 //! the sandbox of the `fetch:source` step, as `qed-verify lake-package`, right after the checkout
 //! and before any of the project's code runs. It reads without following a link and with a size
-//! cap, and gives no name for anything it does not fully follow. Lake loads `lakefile.lean` when it
-//! exists and `lakefile.toml` otherwise, and so does this reader. The step writes the name, or
-//! nothing, to a file; the trusted side reads only that file, with [`read_report`].
+//! cap. Lake loads `lakefile.lean` when it exists and `lakefile.toml` otherwise, and so does this
+//! reader. The step writes the name, or nothing, to a file; the trusted side reads only that file,
+//! with [`read_report`].
+//!
+//! The reader does not elaborate Lean. It gives no name for a lakefile with a construct it does not
+//! follow: the list is at `from_lean`, and the tests hold a case for each. A construct not on that
+//! list could still make it report a name Lake does not use. That gains nothing: the name is display
+//! data in no hash, and only the project's author writes the lakefile, who can declare any name.
 
 use std::path::Path;
 
@@ -74,9 +79,21 @@ pub fn read_report(path: &Path) -> Option<String> {
 enum Tok {
     /// An identifier: its parts, each with whether it was written in `«»`.
     Ident(Vec<(String, bool)>),
-    /// A string literal's value; `None` when it has an escape or is a raw string.
+    /// A string literal's value; `None` when it has an escape or a brace, or is a raw string.
     Str(Option<String>),
+    /// `#`, which starts commands such as `#exit`.
+    Hash,
     Other,
+}
+
+/// A token, with where it stands.
+#[derive(Debug, PartialEq)]
+struct Token {
+    tok: Tok,
+    /// The first token on its line.
+    first: bool,
+    /// A comment comes between it and the token before.
+    after_comment: bool,
 }
 
 /// Lean's identifier characters, as far as telling tokens apart needs.
@@ -88,15 +105,45 @@ fn id_rest(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?')
 }
 
-/// Lean source as tokens, comments dropped, each with whether it is the first token on its line.
-/// `None` for an unclosed comment, string or `«`.
-fn lean_tokens(text: &str) -> Option<Vec<(Tok, bool)>> {
+/// Commands that declare syntax. A lakefile that declares its own tokens can split the rest of the
+/// file in ways this reader does not follow (a token `q"` makes a quote start no string), so such a
+/// lakefile gives no name.
+const DECLARES_SYNTAX: &[&str] = &[
+    "syntax",
+    "macro",
+    "macro_rules",
+    "notation",
+    "notation3",
+    "infix",
+    "infixl",
+    "infixr",
+    "prefix",
+    "postfix",
+    "elab",
+    "elab_rules",
+    "declare_syntax_cat",
+    "binder_predicate",
+];
+
+/// Lean source as tokens, comments dropped. `None` for an unclosed comment, string or `«`, and for
+/// any string this reader does not fully follow ([`string_end`]).
+fn lean_tokens(text: &str) -> Option<Vec<Token>> {
     let cs: Vec<char> = text.chars().collect();
     let at = |i: usize| cs.get(i).copied();
-    let mut out: Vec<(Tok, bool)> = Vec::new();
+    let mut out: Vec<Token> = Vec::new();
     let mut i = 0;
     // Whether no token has started on the current line yet; comments are not tokens.
     let mut line_start = true;
+    // Whether a comment came after the last token.
+    let mut comment = false;
+    let push = |out: &mut Vec<Token>, tok: Tok, first: bool, comment: &mut bool| {
+        out.push(Token {
+            tok,
+            first,
+            after_comment: *comment,
+        });
+        *comment = false;
+    };
     while let Some(c) = at(i) {
         let first = line_start;
         let before = out.len();
@@ -109,6 +156,7 @@ fn lean_tokens(text: &str) -> Option<Vec<(Tok, bool)>> {
             while at(i).is_some_and(|c| c != '\n') {
                 i += 1;
             }
+            comment = true;
         } else if c == '/' && at(i + 1) == Some('-') {
             // Block comments nest; doc comments `/--` and `/-!` are block comments too.
             let mut depth = 1;
@@ -130,26 +178,11 @@ fn lean_tokens(text: &str) -> Option<Vec<(Tok, bool)>> {
                     _ => i += 1,
                 }
             }
+            comment = true;
         } else if c == '"' {
-            i += 1;
-            let mut s = String::new();
-            let mut plain = true;
-            loop {
-                match at(i)? {
-                    '"' => break,
-                    '\\' => {
-                        plain = false;
-                        at(i + 1)?;
-                        i += 2;
-                    }
-                    ch => {
-                        s.push(ch);
-                        i += 1;
-                    }
-                }
-            }
-            i += 1;
-            out.push((Tok::Str(plain.then_some(s)), first));
+            let (value, end) = string_end(&cs, i)?;
+            i = end;
+            push(&mut out, Tok::Str(value), first, &mut comment);
         } else if c == 'r' && matches!(at(i + 1), Some('"' | '#')) {
             // A raw string, `r"…"` or `r#"…"#`, or an identifier that starts with r.
             let hashes = cs[i + 1..].iter().take_while(|&&h| h == '#').count();
@@ -168,9 +201,11 @@ fn lean_tokens(text: &str) -> Option<Vec<(Tok, bool)>> {
                     j += 1;
                 }
                 i = j + close.len();
-                out.push((Tok::Str(None), first));
+                push(&mut out, Tok::Str(None), first, &mut comment);
             } else {
-                i = ident_or_interpolated(&cs, i, first, &mut out)?;
+                let (t, next) = ident(&cs, i)?;
+                push(&mut out, t, first, &mut comment);
+                i = next;
             }
         } else if c == '\'' {
             // A character literal: `'a'`, `'\n'`, `'\''`, `'\u{3b1}'`.
@@ -187,7 +222,7 @@ fn lean_tokens(text: &str) -> Option<Vec<(Tok, bool)>> {
                 return None;
             }
             i = j + 1;
-            out.push((Tok::Other, first));
+            push(&mut out, Tok::Other, first, &mut comment);
         } else if c == '`' {
             // A name literal (`` `package ``, ``` ``Lake.x ```) is a name, never the keyword.
             i += 1;
@@ -197,11 +232,14 @@ fn lean_tokens(text: &str) -> Option<Vec<(Tok, bool)>> {
             if at(i).is_some_and(|c| id_first(c) || c == '«') {
                 i = ident(&cs, i)?.1;
             }
-            out.push((Tok::Other, first));
+            push(&mut out, Tok::Other, first, &mut comment);
         } else if id_first(c) || c == '«' {
-            i = ident_or_interpolated(&cs, i, first, &mut out)?;
+            let (t, next) = ident(&cs, i)?;
+            push(&mut out, t, first, &mut comment);
+            i = next;
         } else {
-            out.push((Tok::Other, first));
+            let t = if c == '#' { Tok::Hash } else { Tok::Other };
+            push(&mut out, t, first, &mut comment);
             i += 1;
         }
         if out.len() > before {
@@ -211,51 +249,54 @@ fn lean_tokens(text: &str) -> Option<Vec<(Tok, bool)>> {
     Some(out)
 }
 
-/// The identifier that starts at `i`, pushed to `out`, and where it ends. An identifier such as
-/// `s!` or `m!` followed at once by `"` starts an interpolated string, which is pushed as a string
-/// and skipped whole.
-fn ident_or_interpolated(
-    cs: &[char],
-    i: usize,
-    first: bool,
-    out: &mut Vec<(Tok, bool)>,
-) -> Option<usize> {
-    let (t, next) = ident(cs, i)?;
-    let interpolates = matches!(&t, Tok::Ident(p) if p.last().is_some_and(|(s, quoted)| !quoted && s.ends_with('!')));
-    out.push((t, first));
-    if interpolates && cs.get(next) == Some(&'"') {
-        out.push((Tok::Str(None), false));
-        return interpolated_end(cs, next);
-    }
-    Some(next)
-}
-
-/// Where the interpolated string whose `"` is at `i` ends. Its braces hold Lean terms, and a quote
-/// in a term is code: in `s!"{'"'}"` the second `"` is a character literal, not the string's end.
-/// The reader does not follow terms, so a string or a character literal inside the braces gives
-/// `None`. A prime that ends an identifier, as in `{x'}`, is no character literal.
-fn interpolated_end(cs: &[char], mut i: usize) -> Option<usize> {
+/// The string literal whose `"` is at `i`: its value (`None` when it holds an escape or a brace)
+/// and where it ends.
+///
+/// Any string may be interpolated: Lean reads the braces of `s!"…"`, `m!"…"`, `throwError "…"`,
+/// `dbg_trace "…"` and others as terms, with white space, a line break or a comment allowed between
+/// the word and the quote. A term may hold quotes and comments that do not end the string where the
+/// text seems to. So every string is read the same way: inside braces only names, dots, digits,
+/// spaces and a prime that ends a name may stand, as in `{pkg.name}` and `{x'}`; anything else
+/// there gives `None`. A string without braces ends at its first unescaped quote, as Lean reads it.
+fn string_end(cs: &[char], mut i: usize) -> Option<(Option<String>, usize)> {
     i += 1;
-    let mut depth = 0usize;
+    let mut value = String::new();
+    let mut plain = true;
+    let mut braces = false;
+    // Whether the last character inside braces belongs to a name, which a prime may end.
+    let mut in_name = false;
     loop {
-        match (*cs.get(i)?, depth) {
-            ('\\', 0) => {
-                cs.get(i + 1)?;
-                i += 2;
+        let c = *cs.get(i)?;
+        if !braces {
+            match c {
+                '"' => return Some((plain.then_some(value), i + 1)),
+                '\\' => {
+                    plain = false;
+                    cs.get(i + 1)?;
+                    i += 2;
+                }
+                '{' => {
+                    plain = false;
+                    braces = true;
+                    in_name = false;
+                    i += 1;
+                }
+                c => {
+                    value.push(c);
+                    i += 1;
+                }
             }
-            ('"', 0) => return Some(i + 1),
-            ('{', _) => {
-                depth += 1;
-                i += 1;
-            }
-            ('}', d) if d > 0 => {
-                depth -= 1;
-                i += 1;
-            }
-            ('\'', d) if d > 0 && i > 0 && id_rest(cs[i - 1]) => i += 1,
-            ('"' | '\'', d) if d > 0 => return None,
-            _ => i += 1,
+            continue;
         }
+        match c {
+            '}' => braces = false,
+            c if c.is_alphabetic() || c == '_' => in_name = true,
+            c if c.is_ascii_digit() => {}
+            '\'' if in_name => {}
+            '.' | ' ' => in_name = false,
+            _ => return None,
+        }
+        i += 1;
     }
 }
 
@@ -314,19 +355,39 @@ const NOT_A_NAME: &[&str] = &[
 
 /// The name of the one `package` command of a lakefile.lean: `package mathlib`, `package «foo-bar»`
 /// or `package "foo-bar"`. `package` is a keyword in a lakefile, so every bare occurrence outside
-/// comments and strings is the command or part of a quotation or an interpolated string. The
-/// command starts its line; an occurrence anywhere else, as in `` `(package x) ``, gives no name.
-/// With none, two or more, or a name with dots, there is no name either.
+/// comments and strings is the command or part of a quotation. The command starts its line; an
+/// occurrence anywhere else, as in `` `(package x) ``, gives no name. With none, two or more, or a
+/// name with dots, there is no name either.
+///
+/// A lakefile this reader may not follow gives no name at all: one with a string it does not
+/// follow ([`string_end`]), one that declares syntax ([`DECLARES_SYNTAX`]), one with `#exit`, after
+/// which Lean reads nothing, and one with a comment between `package` and the name.
 fn from_lean(text: &str) -> Option<String> {
     let toks = lean_tokens(text)?;
-    let is_package =
-        |t: &Tok| matches!(t, Tok::Ident(p) if p.len() == 1 && !p[0].1 && p[0].0 == "package");
-    let mut found = toks.iter().enumerate().filter(|(_, (t, _))| is_package(t));
-    let (i, (_, first)) = found.next()?;
-    if found.next().is_some() || !first {
+    let word =
+        |t: &Tok, w: &str| matches!(t, Tok::Ident(p) if p.len() == 1 && !p[0].1 && p[0].0 == w);
+    if toks
+        .iter()
+        .any(|t| DECLARES_SYNTAX.iter().any(|w| word(&t.tok, w)))
+        || toks
+            .windows(2)
+            .any(|w| w[0].tok == Tok::Hash && word(&w[1].tok, "exit"))
+    {
         return None;
     }
-    match &toks.get(i + 1)?.0 {
+    let mut found = toks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| word(&t.tok, "package"));
+    let (i, command) = found.next()?;
+    if found.next().is_some() || !command.first {
+        return None;
+    }
+    let name = toks.get(i + 1)?;
+    if name.after_comment {
+        return None;
+    }
+    match &name.tok {
         Tok::Ident(parts) if parts.len() == 1 => {
             let (name, quoted) = &parts[0];
             (*quoted || !NOT_A_NAME.contains(&name.as_str())).then(|| name.clone())
@@ -659,6 +720,55 @@ mod tests {
                 "def s := s!\"it's \\\"{1}\\\"\"\npackage right",
                 Some("right"),
             ),
+            // Any string may be interpolated, whatever comes before it: white space, a line break or
+            // a comment after `s!`, or a word such as `dbg_trace`. Lake names each of these `real`
+            // (Lake v4.36.0, reviewer B of issue #13, round 1).
+            (
+                "def s := s! \"{'\"'}\" ++ \"'\"\npackage real where\ndef decoy := \"\npackage fake\n\"\n-- \"\n",
+                None,
+            ),
+            (
+                "def s := s!\n  \"{'\"'}\" ++ \"'\"\npackage real where\ndef decoy := \"\npackage fake\n\"\n-- \"\n",
+                None,
+            ),
+            (
+                "def s := s! /- c -/ \"{'\"'}\" ++ \"'\"\npackage real where\ndef decoy := \"\npackage fake\n\"\n-- \"\n",
+                None,
+            ),
+            (
+                "def s : Nat := dbg_trace \"{'\"'}\"; \"'\".length\npackage real where\ndef decoy := \"\npackage fake\n\"\n-- \"\n",
+                None,
+            ),
+            // A comment inside the braces is Lean's, and a quote in it ends nothing.
+            (
+                "def s := s!\"{(1 -- }\"\n  : Nat)}\npackage fake\n\"\npackage real where\n-- \"\n",
+                None,
+            ),
+            (
+                "def s := s!\"{1 /- }\"\n-/}\npackage fake\n\"\npackage real where\n-- \"\n",
+                None,
+            ),
+            // A lakefile that declares a token, here one that starts with a quote.
+            (
+                "macro \"q\\\"\" : term => `(\"\")\ndef s := q\"\npackage real where\ndef decoy := \"\npackage fake\n\"\n-- \"\n",
+                None,
+            ),
+            ("notation \"x\" => 1\npackage right", None),
+            // Lean reads nothing after #exit.
+            ("def x := 1\n#exit\npackage fake\n", None),
+            // A comment between `package` and the name.
+            ("package /- c -/ real where\n", None),
+            ("package -- c\n  real where\n", None),
+            // What honest lakefiles hold still reads: names in braces, escapes, a doc comment.
+            (
+                "package right where\npost_update pkg do\n  if (← IO.getEnv \"X\") != some \"1\" then\n    error s!\"{pkg.baseName}: failed to fetch cache, {out.exitCode} {rootMods.size}\"\n",
+                Some("right"),
+            ),
+            ("def a := \"\\u{3b1}\"\npackage right", Some("right")),
+            ("def a := \"{x}\"\npackage right", Some("right")),
+            // A brace this reader cannot follow gives no name, even in a string Lean does not
+            // interpolate.
+            ("def a := \"{\"\npackage right", None),
             ("@[default_target] package attributed", None),
         ] {
             assert_eq!(from_lean(src).as_deref(), want, "{src:?}");

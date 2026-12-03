@@ -39,8 +39,17 @@ data, each read without following a link, with a size cap, and never as a reason
   sandbox, after the checkout and before any project code runs, `qed-verify lake-package`
   (`crates/qed-verify/src/lakefile.rs`) reads `lakefile.lean`, or else `lakefile.toml` as Lake
   chooses (256 KiB, a regular file only), and writes the one name it finds, or nothing, to
-  `fetch-tmp/lake-package`. It finds no name in a lakefile it does not fully follow, such as one
-  with a quote inside the braces of an interpolated string (`s!"{'"'}"`), where Lean reads code. It is given a minute; a reader that fails or times out leaves no file
+  `fetch-tmp/lake-package`. The reader does not elaborate Lean, so it gives no name for a lakefile
+  with a construct it does not follow: a string whose braces hold anything but names, dots, digits,
+  spaces and a prime that ends a name (Lean reads the braces of `s!"…"`, `dbg_trace "…"` and other
+  interpolated strings as code, with white space or a comment allowed before the quote); a command
+  that declares syntax (`syntax`, `macro`, `notation` and the like); `#exit`; a comment between
+  `package` and the name; or two `package` commands. `lakefile.rs` has a test for each. The reader
+  still names mathlib4, doc-gen4, ProofWidgets4, batteries, aesop, plausible, import-graph, quote4,
+  cslib, FLT, PrimeNumberTheoremAnd, equational_theories, formal-conjectures and lean4-cli from
+  their lakefiles of 3 Dec 2026; verso's, whose braces call functions, gives none. A construct not
+  on that list could still make it report a name Lake does not use. That gains nothing: the name
+  is display data, and only the project's author writes the lakefile. It is given a minute; a reader that fails or times out leaves no file
   and a line in the step's log that says so, and the step goes on. The worker counts project runs
   with and without a name (`qed_lake_package_total`, [operations.md](operations.md#metrics)), so a
   reader that fails in every run raises an alert. The tests run the fetch script
