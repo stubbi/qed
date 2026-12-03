@@ -7,9 +7,10 @@
 //! 1. **This job**, daily: a declaration with recorded constants and the same `statement_sha256`
 //!    has exactly the same ones, because the hash covers the sorted names of every constant the
 //!    type mentions (docs/verification.md, "Hashes"). It copies them to the theorem's latest
-//!    declaration and to the theorem. Only declarations of project runs take part: a pair records
-//!    the constants of the statement its page shows, which for a `def … : Prop` target are the
-//!    value's, not the type's.
+//!    declaration and to the theorem. Only declarations of public QED project runs are copied
+//!    from: a pair records the constants of the statement its page shows, which for a
+//!    `def … : Prop` target are the value's, not the type's, and a private run's must not show
+//!    through a public theorem.
 //! 2. **The `statement_constants` sweep** (`sweep::run`) queues a new run, within a daily budget,
 //!    for candidates whose listed theorems still have none. A run records them as every run does.
 //!
@@ -145,6 +146,7 @@ pub async fn fill_batch(pool: &PgPool, after: Option<Uuid>, limit: i64) -> anyho
                join declarations x on x.statement_sha256 = d0.statement_sha256
                                   and x.statement_constants is not null
                join verifications vx on vx.id = x.verification_id and vx.kind = 'project'
+                                    and vx.visibility = 'public' and vx.runner = 'qed'
                where t.id = any($1) and d0.statement_constants is null and d0.statement_sha256 <> ''
                order by d0.id, x.id) peer
          where d.id = peer.id and d.statement_constants is null",

@@ -31,8 +31,13 @@ async fn pool() -> Option<PgPool> {
     Some(pool)
 }
 
-/// A run of `kind` (`project` or `pair`) of a verified candidate.
+/// A run of `kind` (`project` or `pair`, or `private` for a private project run) of a verified
+/// candidate.
 async fn run(pool: &PgPool, kind: &str) -> (Uuid, Uuid) {
+    let (kind, visibility) = match kind {
+        "private" => ("project", "private"),
+        k => (k, "public"),
+    };
     let c: Uuid = sqlx::query_scalar(
         "insert into candidates (source_id, external_id, kind, payload, state)
          values ('s', $1, 'build', '{}', 'verified') returning id",
@@ -42,12 +47,13 @@ async fn run(pool: &PgPool, kind: &str) -> (Uuid, Uuid) {
     .await
     .unwrap();
     let v: Uuid = sqlx::query_scalar(
-        "insert into verifications (candidate_id, verifier_version, started_at, finished_at, result, attestation, attestation_sha256, kind)
-         values ($1, 'test', now(), now(), 'pass', '{}', $2, $3) returning id",
+        "insert into verifications (candidate_id, verifier_version, started_at, finished_at, result, attestation, attestation_sha256, kind, visibility)
+         values ($1, 'test', now(), now(), 'pass', '{}', $2, $3, $4) returning id",
     )
     .bind(c)
     .bind(Uuid::new_v4().to_string())
     .bind(kind)
+    .bind(visibility)
     .fetch_one(pool)
     .await
     .unwrap();
@@ -144,6 +150,17 @@ async fn statement_constants_are_copied_only_where_exact() {
     )
     .await;
     declaration(&pool, pair, &pair_only, Some(vec!["S".into()])).await;
+    // A peer of a private run only: left alone, so a private run never shows through.
+    let private_only = "6".repeat(64);
+    let (_, private) = run(&pool, "private").await;
+    let g = theorem(
+        &pool,
+        project,
+        declaration(&pool, old, &private_only, None).await,
+        old,
+    )
+    .await;
+    declaration(&pool, private, &private_only, Some(vec!["T".into()])).await;
     // No peer at all: left alone, for the sweep.
     let c = theorem(
         &pool,
@@ -172,10 +189,11 @@ async fn statement_constants_are_copied_only_where_exact() {
             (Some(last), seen + x.seen, filled + x.filled, batches + 1);
     }
     assert!(batches >= 2, "{batches} batches");
-    assert_eq!((seen, filled), (4, 2));
+    assert_eq!((seen, filled), (5, 2));
     assert_eq!(on_theorem(&pool, a).await.0, Some(vec!["R".to_string()]));
     assert_eq!(on_theorem(&pool, b).await.0, None);
     assert_eq!(on_theorem(&pool, c).await.0, None);
+    assert_eq!(on_theorem(&pool, g).await.0, None);
     assert_eq!(on_theorem(&pool, e).await.0, Some(vec![]));
     let fixed: Option<Vec<String>> = sqlx::query_scalar(
         "select d.statement_constants from declarations d join theorems t on t.latest_declaration_id = d.id where t.id = $1",
@@ -192,12 +210,39 @@ async fn statement_constants_are_copied_only_where_exact() {
 
     // A second walk changes nothing.
     let again = backfill::fill_batch(&pool, None, 100).await.unwrap();
-    assert_eq!((again.seen, again.filled), (2, 0));
+    assert_eq!((again.seen, again.filled), (3, 0));
 
-    // The sweep re-runs the candidate behind what is left.
-    assert_eq!(
-        sweep::constants_candidates(&pool, 10).await.unwrap(),
-        vec![old_c]
+    // The sweep re-runs the candidates behind what is left, each once: a candidate whose re-run
+    // did not list a stale theorem again is not picked a second time.
+    let (other_c, other) = run(&pool, "project").await;
+    theorem(
+        &pool,
+        project,
+        declaration(&pool, other, &"7".repeat(64), None).await,
+        other,
+    )
+    .await;
+    let mut both = sweep::constants_candidates(&pool, 10).await.unwrap();
+    both.sort();
+    let mut want = vec![old_c, other_c];
+    want.sort();
+    assert_eq!(both, want);
+    let first = sweep::constants_candidates(&pool, 1).await.unwrap();
+    assert_eq!(first.len(), 1);
+    sqlx::query(
+        "insert into verifications (candidate_id, verifier_version, started_at, finished_at, result, attestation, attestation_sha256, kind)
+         values ($1, 'test', now(), now() + interval '1 minute', 'pass', '{}', $2, 'project')",
+    )
+    .bind(first[0])
+    .bind(Uuid::new_v4().to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let next = sweep::constants_candidates(&pool, 1).await.unwrap();
+    assert_eq!(next.len(), 1);
+    assert_ne!(
+        next[0], first[0],
+        "the second day picks the other candidate"
     );
 
     // A job queues one successor, however often it runs.

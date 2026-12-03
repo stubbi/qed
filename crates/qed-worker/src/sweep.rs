@@ -113,21 +113,29 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Up to `size` verified candidates behind listed theorems whose statement constants are not
-/// recorded and that no declaration with the same statement hash could fill (`backfill`): a new
-/// run records them. Read through `web_theorems_constants_missing`.
+/// Up to `size` verified candidates, in random order, behind listed theorems whose statement
+/// constants are not recorded and that no declaration with the same statement hash could fill
+/// (`backfill`): a new run records them. A candidate with a QED run newer than such a theorem's
+/// run is left out, whatever that run's result: it was re-run already, and a re-run that did not
+/// list the theorem again must not hold the budget day after day. Read through
+/// `web_theorems_constants_missing`.
 pub async fn constants_candidates(
     pool: &sqlx::PgPool,
     size: i64,
 ) -> anyhow::Result<Vec<uuid::Uuid>> {
     Ok(sqlx::query_scalar(
         "select c.id from candidates c
-         where c.state = 'verified' and c.id in (
+         where c.state = 'verified'
+           and c.id in (
              select v.candidate_id from theorems t
              join verifications v on v.id = t.latest_verification_id
              where t.statement_constants is null and t.status in ('verified', 'conditional')
-               and t.visibility = 'public' and v.candidate_id is not null)
-         limit $1",
+               and t.visibility = 'public' and v.candidate_id is not null
+               and not exists (
+                 select 1 from verifications v2
+                 where v2.candidate_id = v.candidate_id and v2.runner = 'qed' and v2.id <> v.id
+                   and v2.finished_at >= v.finished_at))
+         order by random() limit $1",
     )
     .bind(size)
     .fetch_all(pool)
