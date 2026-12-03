@@ -398,6 +398,8 @@ pub struct VerificationRecord {
     pub verifier: String,
     pub subject: Subject,
     pub environment: Environment,
+    /// Each kernel's verdict. Empty until the run is sealed: while `result` is `running`, the
+    /// `kernel:` entries in `steps` say how far each kernel has got.
     pub kernels: Vec<KernelVerdict>,
     pub steps: Vec<Step>,
     /// Declarations the run recorded.

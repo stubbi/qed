@@ -149,7 +149,17 @@ async fn a_running_run_reads_over_rest_and_mcp() {
             [("fetch:source", "passed"), ("build:project", "running")],
             "{v}"
         );
+        // AGT3-3: no kernel verdict until the run is sealed, rather than six "not_run".
+        assert_eq!(v["kernels"], json!([]), "{v}");
     }
+    // UX3-6: the run page shows no kernel strip while the run is under way.
+    let page = a.get(&format!("/v/{run}")).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("data-live-run="), "a live page");
+    assert!(
+        !page.body.contains("class=\"strip"),
+        "a strip of kernels not run yet"
+    );
     let log = a
         .req(
             "GET",

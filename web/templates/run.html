@@ -78,11 +78,15 @@
 
 <section class="section" aria-labelledby="h-kernels">
   <header><h2 id="h-kernels">Kernel verdicts</h2></header>
+  {%- if sealed %}
   <ul class="kernels">
   {%- for m in marks %}
     <li><i class="k {{ m.class }}" aria-hidden="true"></i><b>{{ m.name }}</b><span>{{ m.verdict }}</span>{% if !m.detail.is_empty() %}<span>{{ m.detail }}</span>{% endif %}</li>
   {%- endfor %}
   </ul>
+  {%- else %}
+  <p class="dim">QED records each kernel's verdict when it seals the run. Until then, the kernel steps above show how far each kernel has got.</p>
+  {%- endif %}
 </section>
 
 <section class="section stack" aria-labelledby="h-art">

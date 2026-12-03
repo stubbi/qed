@@ -1019,7 +1019,12 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<r::Verificatio
         None => None,
     };
     let witnesses = runs::witnesses(&st.db, v.id).await?;
-    let ks = kernels::from_json(&v.kernels);
+    // An unsealed run has no verdicts yet: its kernel steps say how far each kernel has got.
+    let ks = if sealed {
+        kernels::from_json(&v.kernels)
+    } else {
+        vec![]
+    };
     Ok(r::VerificationRecord {
         id: v.id,
         url: st.cfg.url(&format!("/v/{}", v.id)),
