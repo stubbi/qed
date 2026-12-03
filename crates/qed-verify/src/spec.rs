@@ -1,5 +1,7 @@
 //! What a run verifies: a pair (challenge and solution files) or a project at a commit.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 pub use qed_core::attestation::Origin;
@@ -81,8 +83,9 @@ pub fn module_path(module: &str) -> anyhow::Result<String> {
 /// The module the solution is always compiled as.
 pub const SUBMISSION: &str = "QedSubmission";
 
-/// Names a challenge module may not take: the solution's, or a root the environment provides.
-pub fn check_challenge_module(module: &str, env_roots: &[String]) -> anyhow::Result<()> {
+/// Names a challenge module may not take: the solution's, or a root the environment provides
+/// (`Environment::module_roots`).
+pub fn check_challenge_module(module: &str, env_roots: &BTreeSet<String>) -> anyhow::Result<()> {
     module_path(module)?;
     let root = module.split('.').next().unwrap_or_default();
     anyhow::ensure!(
@@ -90,7 +93,7 @@ pub fn check_challenge_module(module: &str, env_roots: &[String]) -> anyhow::Res
         "a challenge module may not be named {SUBMISSION}"
     );
     anyhow::ensure!(
-        !env_roots.iter().any(|r| r == root) && !["Init", "Std", "Lean", "Lake"].contains(&root),
+        !env_roots.contains(root) && !crate::env::CORE_ROOTS.contains(&root),
         "challenge module {module} has the name of a library module and would take its place"
     );
     Ok(())
@@ -113,7 +116,7 @@ mod tests {
 
     #[test]
     fn challenge_modules_cannot_shadow_libraries() {
-        let roots = vec!["Mathlib".to_string()];
+        let roots = BTreeSet::from(["Mathlib".to_string()]);
         assert!(check_challenge_module("Statements.S_x_1", &roots).is_ok());
         for bad in [
             "Init",
