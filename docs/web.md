@@ -12,7 +12,8 @@ thing, breadcrumbs say where it sits, and it links back to search.
 | Address | Page | Indexed |
 | --- | --- | --- |
 | `/` | Search first, what QED is in one paragraph, counts from the database, newly verified theorems (by first verification), fields, sources | yes |
-| `/t/{project}/{Lean.Name}` | A theorem. `.md` or `Accept: text/markdown` gives markdown | listed theorems only |
+| `/t/{project}/{Lean.Name}` | A theorem. `.md` or `Accept: text/markdown` gives markdown; `Accept` naming a citation format gives that format | listed theorems only |
+| `/t/{project}/{Lean.Name}/cite.bib`, `cite.ris`, `cite.csl.json` | A listed theorem's citation as BibTeX, RIS and CSL JSON ([api.md](api.md#cite-a-theorem)) | no |
 | `/p`, `/p/{project}` | Projects; one project with its namespaces, modules and theorems by name. `?ns=Nat.Prime` or `?module=Mathlib.Data.Nat` narrows it, `?status=` filters, `?from=` jumps to a name, `?after=` continues | the project, a namespace and a module yes; `?status=`, `?from=`, `?after=` and module groups no |
 | `/p/{project}/b/{commit}` | One build of a project and its runs | no |
 | `/p/{project}/feed.xml` | Atom feed of the project's verifications | |
@@ -28,7 +29,8 @@ thing, breadcrumbs say where it sits, and it links back to search.
 | `/status` | Queue, workers, PISA and the log, read live | no |
 
 Lean names are one path segment. Everything but letters, digits, `.`, `_`, `-` and `~` is
-percent-encoded, so `Nat.succ_le'` is `/t/mathlib/Nat.succ_le%27`.
+percent-encoded, so `Nat.succ_le'` is `/t/mathlib/Nat.succ_le%27`. A slash in a name is `%2F`, so
+`/cite.bib` after the name is always a citation file and never part of the name.
 
 Room is left for what comes after launch ([product.md](product.md)): a project page will carry a
 live map and a follow button above its theorem list, and a theorem page's "Used by" section will
@@ -77,11 +79,20 @@ The page a mathematician lands on from a search. In order:
    `crates/qed-web/src/lake.rs` writes the lines for the page, its markdown copy, the API and MCP,
    and escapes every value for TOML, Lean and the shell.
 10. Check it yourself: commands that need only Lean's tools, ending with the attestation's hash.
-11. Citation (BibTeX and plain text) and the badge.
+11. Cite: BibTeX, RIS, CSL JSON and plain text, each with a copy button and, for the three
+    formats, a link that downloads its file. With JavaScript they are tabs (the WAI-ARIA tabs
+    pattern: arrow keys, Home and End move between them, Tab moves into the panel); without it
+    every format shows under its own heading. Every format names the status, the date of the run
+    and any axiom beyond the standard three (`crates/qed-web/src/cite.rs`, ADR 0113).
+12. The badge.
 
 The rail holds the record (status, last and first run, log entry), the project with its credit and
 licence, the environment (toolchain, package revisions, image digest, verifier), and links to the
 JSON and markdown forms.
+
+The head carries the citation as Dublin Core (`DC.title`, `DC.creator`, `DC.date`,
+`DC.identifier`, `DC.type`, `DC.description`), so that a reference manager saves the page with the
+right fields, and the response's `Link` header carries FAIR Signposting ([seo.md](seo.md#citations)).
 
 ## The run page
 
@@ -114,8 +125,9 @@ badge and the Open Graph images.
 - Layout: a reference work. Tables are ledgers with a heavy rule on top; sections open with a 2 px
   rule. One column on phones, a 330 px rail beside the theorem from 1040 px, 1320 px wide from
   1500 px.
-- One stylesheet (`web/static/site.css`) and one script (`web/static/site.js`, under 4 kB): copy
-  buttons, find in a log, search as you type, live runs. Every page works without it.
+- One stylesheet (`web/static/site.css`) and one script (`web/static/site.js`, under 4 kB
+  compressed): copy buttons, the Cite tabs, find in a log, search as you type, live runs. Every
+  page works without it.
 - No inline styles or scripts: the Content-Security-Policy forbids them.
 
 ## Accessibility

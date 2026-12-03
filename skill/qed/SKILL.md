@@ -54,6 +54,10 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    or `require_lean` to `lakefile.lean` (both pin the verified commit), in place of any other entry
    for that package, run `update`, and write `import` in your file. When `require_toml` is null, `note` says why; QED never guesses a package
    name, so do not make one up. For a pair, `library` is false: its files are not a library.
+5. To cite a listed theorem, take `cite` from `get_theorem`: `bibtex`, `ris`, `csl_json` and the
+   plain `text`, each with the status and the date of the run. Cite `cite_as`: the DOI once QED
+   registered one, else the page. Over HTTP, the page answers the same at `cite.bib`, `cite.ris`
+   and `cite.csl.json` under its address.
 
 Lists (`search_theorems`, `list_project_theorems`, `find_statement`, `find_statements`,
 `get_theorems`, `list_projects`) answer with concise records. A concise theorem has `project`,

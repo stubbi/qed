@@ -240,9 +240,13 @@ filters `visibility`, and `deny.toml` and the dev scripts stay. 2 and 4 still st
 
 ## Citations and DOIs
 
-ADR 0002 (branch `docs-product-direction`): when theorems get DOIs, theorem pages carry the DOI in
-JSON-LD `identifier` and in Dublin Core `DC.identifier`, and offer BibTeX, RIS and CSL-JSON. They
-carry no `citation_*` tags. Today pages have BibTeX and plain text, no DOI and no `citation_*` tags.
+ADR 0002: when theorems get DOIs, theorem pages carry the DOI in JSON-LD `identifier` and in Dublin
+Core `DC.identifier`, and offer BibTeX, RIS and CSL-JSON. They carry no `citation_*` tags. Since
+issue #13 every listed theorem page offers BibTeX, RIS, CSL JSON and plain text, as files under the
+page and by `Accept`, with Dublin Core in the head and FAIR Signposting in the `Link` header; the
+citation cites the DOI once one is registered (ADR 0113). No DOI is registered yet. On the
+fixture database (debug build, 3 Dec 2026) the four formats took the Mathlib theorem page from
+6,866 to 7,812 B with Brotli (25,597 to 30,286 B raw); the budget is 50 kB.
 
 ## Standards not met, and why
 

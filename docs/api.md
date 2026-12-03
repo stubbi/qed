@@ -14,7 +14,7 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | --- | --- |
 | `GET /api/v1/theorems` | Listed theorems. `q` searches names and words; `project`, `field`, `status` filter; `sort`, `first_verified_after` and `verified_after` order and narrow a list; `limit` (1 to 100) and `cursor` page |
 | `POST /api/v1/theorems/batch` | Up to 100 theorems by project and name: one answer per reference, in order, each the record `GET /api/v1/theorems/{project}/{name}` gives or an error |
-| `GET /api/v1/theorems/{project}/{name}` | One theorem: statement, type and statement hashes, docstring (the author's), axioms, each kernel's verdict and whether it counted, environment, runs, dependencies, and `use`: how to depend on it from a Lake project |
+| `GET /api/v1/theorems/{project}/{name}` | One theorem: statement, type and statement hashes, docstring (the author's), axioms, each kernel's verdict and whether it counted, environment, runs, dependencies, `use`: how to depend on it from a Lake project, and `cite`: its citation |
 | `GET /api/v1/statements/find`, `POST /api/v1/statements/find` | Whether a statement has been proved already: exact matches by statement hash and type hash, then the same statement once the name, bound variable names and notation are set aside, then close statements with a score from 0 to 1. QED compares text and does not elaborate. `limit` is 1 to 50 |
 | `POST /api/v1/statements/find/batch` | The same for up to 50 statements or hashes: one answer per statement, in order, with at most `limit` close statements each (3 by default) |
 | `GET /api/v1/verifications/{id}` | One run: subject, environment, kernels, steps, attestation, log entry, signed head, witnesses, and its `files` |
@@ -36,7 +36,8 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/version` | The version and commit the server was built from, and the images the deployment runs |
 
 Every read of records takes `fields` (below). Theorem pages and project pages also come as
-markdown: add `.md`, or send `Accept: text/markdown`. The whole registry is at
+markdown: add `.md`, or send `Accept: text/markdown`. A listed theorem's citation is at
+`/t/{project}/{name}/cite.bib`, `cite.ris` and `cite.csl.json` ([Cite a theorem](#cite-a-theorem)). The whole registry is at
 `/data/theorems.jsonl` and the log at `/data/log.jsonl`.
 
 ## Search and read
@@ -141,6 +142,81 @@ is not listed has `use: null`.
 `use` is a field of the record like any other: `fields=use` sends it alone with the fields every
 theorem keeps, a batch sends it for each record, and MCP's `get_theorem` and `get_theorems` send it
 with `detail: "full"`. It needs no query of its own.
+
+## Cite a theorem
+
+A listed theorem's citation comes in the formats reference managers read. Each is a file under the
+theorem's page, and the page's own address answers the same when `Accept` names its type:
+
+| Address | `Accept` | Format |
+| --- | --- | --- |
+| `/t/{project}/{name}/cite.bib` | `application/x-bibtex` | BibTeX `@misc`, which BibTeX and biblatex read |
+| `/t/{project}/{name}/cite.ris` | `application/x-research-info-systems` | RIS, type `COMP`, lines ended with CR LF |
+| `/t/{project}/{name}/cite.csl.json` | `application/vnd.citationstyles.csl+json` | CSL JSON: an array with one item of type `software` |
+
+```console
+$ curl -s http://127.0.0.1:8791/t/mathlib/Nat.exists_infinite_primes/cite.bib
+@misc{qed:mathlib:Nat.exists_infinite_primes,
+  title        = {{Nat.exists\_infinite\_primes}},
+  author       = {{Mathlib contributors}},
+  howpublished = {Lean 4 theorem in Mathlib, module Mathlib.Data.Nat.Prime.Infinite, commit fc4f59e577fe},
+  version      = {fc4f59e577feb1a4956671bc04ac18aaaf8cd842},
+  note         = {Verified by QED on 2026-12-01, verification 52817ea8-2f97-4fb7-a263-4d0211ee0a0a, log entry 2. QED checked the Lean statement only.},
+  year         = {2026},
+  url          = {http://127.0.0.1:8791/t/mathlib/Nat.exists_infinite_primes}
+}
+
+$ curl -s -H 'Accept: application/x-research-info-systems' \
+    http://127.0.0.1:8791/t/mathlib/Nat.exists_infinite_primes | tr -d '\r'
+TY  - COMP
+TI  - Nat.exists_infinite_primes
+AU  - Mathlib contributors
+PY  - 2026
+DA  - 2026/12/01/
+ET  - fc4f59e577feb1a4956671bc04ac18aaaf8cd842
+LA  - Lean 4
+DP  - QED
+UR  - http://127.0.0.1:8791/t/mathlib/Nat.exists_infinite_primes
+N1  - Verified by QED on 2026-12-01. Lean 4 theorem in Mathlib, module Mathlib.Data.Nat.Prime.Infinite, commit fc4f59e577fe. QED verification 52817ea8-2f97-4fb7-a263-4d0211ee0a0a, log entry 2. QED checked the Lean statement only.
+ER  - 
+```
+
+Every format names the authors, the Lean name, the project, module and commit, the status and the
+date of the run behind it, each axiom beyond the standard three when the theorem is conditional on
+one, the run and its log entry, and the address to cite: the DOI once QED registered one, which
+leads to the page, and the page until then. A disproof is titled "Disproof of" the name. The
+author is "{project} contributors", written as one name that no format splits: QED records no
+person behind a project. The key, which is also the CSL `id`, is `qed:{project}:{name}` with every
+character outside ASCII letters, digits, `.`, `_` and `-` written as `-`, so that it works in
+`\cite{}` under every TeX engine. In CSL JSON the Lean name is in `<span class="nocase">`, so that
+no style changes its case.
+
+At the page's address, `Accept` must name the format. A wildcard such as `*/*` or
+`application/*`, a type QED does not serve, or `q=0` gets the HTML page. Among the types the header
+names, the highest `q` wins, then the more specific range, then the one listed first. These answers
+carry `Vary: Accept` and `Content-Location` with the file's address. A theorem QED does not list
+has no citation: its files answer `404` with a link to its page, and its page answers HTML whatever
+`Accept` names.
+
+Each file names the page in `Link: <page>; rel="describes"`. The page's own `Link` header follows
+the FAIR Signposting profile, level 1: `cite-as` the address to cite, `type`
+`https://schema.org/SoftwareSourceCode` and `https://schema.org/AboutPage`, `describedby` each
+format and the JSON record (with the OpenAPI schema as its `profile`), and `license` the project's
+licence as an SPDX address. The JSON record names the page back with `rel="describes"`.
+
+The record's `cite` has the same: `text`, the plain-text citation the page shows, `bibtex`, `ris`,
+`csl_json`, `cite_as`, and `files`, the three addresses. Like `use`, it is a field of the record:
+`fields=cite`, a batch, and MCP's `get_theorem` and `get_theorems` with `detail: "full"` send it.
+It is null for a theorem QED does not list.
+
+```console
+$ curl -s 'http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_primes?fields=cite' \
+    | jq -c '{cite_as: .cite.cite_as, text: .cite.text, files: .cite.files}'
+{"cite_as":"http://127.0.0.1:8791/t/mathlib/Nat.exists_infinite_primes","text":"Mathlib contributors. Nat.exists_infinite_primes. Lean 4 theorem in Mathlib (module Mathlib.Data.Nat.Prime.Infinite, commit fc4f59e577fe). Verified by QED on 1 Dec 2026. http://127.0.0.1:8791/t/mathlib/Nat.exists_infinite_primes","files":{"bibtex":"http://127.0.0.1:8791/t/mathlib/Nat.exists_infinite_primes/cite.bib","csl_json":"http://127.0.0.1:8791/t/mathlib/Nat.exists_infinite_primes/cite.csl.json","ris":"http://127.0.0.1:8791/t/mathlib/Nat.exists_infinite_primes/cite.ris"}}
+```
+
+Some reference managers do not yet import a CSL JSON item of type `software`. Import the RIS or
+BibTeX file into those.
 
 ## Fewer fields, many at once
 
