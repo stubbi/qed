@@ -185,7 +185,16 @@ pub async fn status(State(st): State<Shared>, Path(id): Path<String>) -> Respons
             "parked" => ("Waiting for capacity", "run", "QED does not run work of this size yet. The submission stays in the queue until a worker takes it. The reason is below."),
             _ => ("Unknown", "fault", "QED does not recognise this state."),
         };
-        let position = if state == "new" || state == "queued" { submissions::queue_position(&st.db, s.candidate_id.unwrap_or_default()).await? } else { None };
+        let retry_in = match (state.as_str(), s.candidate_id) {
+            ("fault", Some(c)) => submissions::next_attempt_in(&st.db, c).await?,
+            _ => None,
+        };
+        let explain = match retry_in {
+            Some(0) => format!("{explain} QED is trying the run again now."),
+            Some(secs) => format!("{explain} QED tries the run again in {}. Reload this page then.", util::duration(secs as f64)),
+            None => explain.to_string(),
+        };
+        let position = if state == "new" || state == "queued" || retry_in.is_some() { submissions::queue_position(&st.db, s.candidate_id.unwrap_or_default()).await? } else { None };
         let runs = match s.candidate_id {
             Some(c) => submissions::runs(&st.db, c).await?,
             None => vec![],
@@ -207,10 +216,10 @@ pub async fn status(State(st): State<Shared>, Path(id): Path<String>) -> Respons
             when: util::when(&s.created_at),
             kind: if s.kind.as_deref() == Some("pair") { "Challenge and solution".into() } else { "Repository at a commit".into() },
             what,
-            finished: matches!(state.as_str(), "verified" | "failed" | "fault" | "skipped"),
+            finished: retry_in.is_none() && matches!(state.as_str(), "verified" | "failed" | "fault" | "skipped"),
             state: state_word.into(),
             state_class: class,
-            explain: explain.into(),
+            explain,
             reason: s.reason.clone(),
             position,
             runs: live

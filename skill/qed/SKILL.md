@@ -56,7 +56,9 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    the theorem and its proof in the repository. Submitting the same repository and commit twice
    joins the existing run.
 2. Keep the `submission_id`. Call `get_submission` with it until `finished` is true, waiting
-   `poll_after_seconds` (30 s) between calls. `listed` holds the theorems QED verified;
+   `poll_after_seconds` (30 s, or until the next attempt) between calls. A run that ends in a
+   fault is tried again, up to five attempts: `state` is then `fault` while `finished` stays
+   false. `listed` holds the theorems QED verified;
    `not_listed` holds the rest, each with its status and the reason it is not listed. While a run
    is under way, `running.id` names it: `get_verification` with that id gives the steps so far
    (`result: "running"`, `sealed: false`), and `get_step_log` the output of each.

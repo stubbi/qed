@@ -1695,10 +1695,15 @@ pub async fn submission_json(st: &AppState, id: &str) -> Result<r::Submission, A
         Some(c) => runs::running_for_candidate(&st.db, c).await?,
         None => None,
     };
-    let finished = matches!(
-        s.state.as_deref(),
-        Some("verified" | "failed" | "fault" | "skipped")
-    );
+    let retry_in = match (s.state.as_deref(), s.candidate_id) {
+        (Some("fault"), Some(c)) => submissions::next_attempt_in(&st.db, c).await?,
+        _ => None,
+    };
+    let finished = retry_in.is_none()
+        && matches!(
+            s.state.as_deref(),
+            Some("verified" | "failed" | "fault" | "skipped")
+        );
     let checked = |(slug, name, status): &(String, String, String)| {
         let project = slug.split_once('/').map(|(p, _)| p).unwrap_or("");
         r::CheckedTheorem {
@@ -1719,8 +1724,8 @@ pub async fn submission_json(st: &AppState, id: &str) -> Result<r::Submission, A
         state: s.state.clone(),
         reason: s.reason.clone(),
         finished,
-        queue_position: position,
-        poll_after_seconds: (!finished).then_some(30),
+        queue_position: position.filter(|_| !finished),
+        poll_after_seconds: (!finished).then(|| retry_in.unwrap_or(0).clamp(30, 3600)),
         runs: runs
             .iter()
             .map(|x| r::SubmissionRun {

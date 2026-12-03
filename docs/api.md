@@ -175,6 +175,11 @@ names each theorem a run checked and did not list, with the reason. While a run 
 `sealed: false` and the steps so far, and `.../steps/{n}/log` with each step's output, as the run
 page shows them. Once the run is sealed, the same id answers with its verification.
 
+Poll until `finished` is true, waiting `poll_after_seconds` between calls. A run that ends in a
+fault (no verdict, for example at a time limit) is tried again, up to five attempts in all, after
+30 s, 1, 2 and 4 minutes. Until the last attempt the record has `state: "fault"`, `finished: false`,
+its `queue_position`, and `poll_after_seconds` set to when the next attempt is due.
+
 ## Errors
 
 Every error is JSON with a code, a message and what to do next. The status matches the code:
