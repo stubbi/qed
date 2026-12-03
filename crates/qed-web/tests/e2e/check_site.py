@@ -36,6 +36,9 @@ pages = {
     "project-namespace": "/p/mathlib?ns=Nat", "project-modules": "/p/mathlib?module=Mathlib",
     "theorem-pair": first("/p/open-math-agents", "/t/"),
     "statement": "/search?mode=statement&statement=theorem+t+(p+%3A+%E2%84%95)+(hp+%3A+p.Prime)+%3A+2+%E2%89%A4+p",
+    # Filters in force with links that remove them, what each result matched, and a refused query.
+    "search-filters": "/search?q=prime&project=mathlib&status=verified&mentions=Nat.Prime",
+    "search-refused": "/search?q=prime+mention%3ANat.Prime",
 }
 # A disproof's page, and the statement it refutes asked as "Already proved?", which lists it.
 pairs = json.loads(urllib.request.urlopen(base + "/api/v1/theorems?project=open-math-agents&limit=100").read())
