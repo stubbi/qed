@@ -25,7 +25,8 @@ pub async fn target(st: &Shared, doi: &str) -> Result<Option<String>, PageError>
     let path = match row.entry.kind {
         // A DOI names a statement (ADR 0002: a changed statement is a new entry with a new DOI).
         // While the theorem still states it, the DOI resolves to the theorem's page; after a
-        // change, to the newest public run that listed the theorem with that statement.
+        // change, to the newest public run of the theorem's own project that passed a declaration
+        // of that name and statement without `sorry` (SEC2-03).
         EntryKind::Theorem => {
             let found: Option<(String, Option<String>)> = sqlx::query_as(
                 "select slug, statement_sha256 from theorems where id = $1 and visibility = 'public'",
@@ -39,8 +40,12 @@ pub async fn target(st: &Shared, doi: &str) -> Result<Option<String>, PageError>
                     "select v.id from theorems t
                      join declarations d on d.statement_sha256 = $2
                           and (d.name = t.name or (t.kind = 'pair' and d.uses @> array[t.name]))
+                          and not ('sorryAx' = any(d.axioms))
                      join verifications v on v.id = d.verification_id
+                     left join candidates c on c.id = v.candidate_id
+                     left join builds b on b.id = v.build_id
                      where t.id = $1 and v.result = 'pass' and v.visibility = 'public'
+                       and coalesce(c.project_id, b.project_id) = t.project_id
                      order by v.finished_at desc limit 1",
                 )
                 .bind(row.entry.id)

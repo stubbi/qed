@@ -131,6 +131,56 @@ async fn dois_resolve_and_reviews_stay_opinions() {
             .and_then(|v| v.to_str().ok()),
         Some(format!("/v/{vid}").as_str())
     );
+    // SEC2-03: a newer passing run with a declaration of that name and statement counts only in
+    // the theorem's own project, and only without `sorry`.
+    for (same_project, axioms) in [(false, vec![]), (true, vec!["sorryAx".to_string()])] {
+        let candidate: uuid::Uuid = sqlx::query_scalar(
+            "insert into candidates (source_id, external_id, kind, project_id, state)
+             select p.source_id, 'decoy-' || gen_random_uuid(), 'build', p.id, 'verified'
+             from projects p, theorems t
+             where t.id = $1 and (p.id = t.project_id) = $2
+             limit 1
+             returning id",
+        )
+        .bind(other)
+        .bind(same_project)
+        .fetch_one(&db.pool)
+        .await
+        .expect("a decoy candidate");
+        let decoy: uuid::Uuid = sqlx::query_scalar(
+            "insert into verifications (candidate_id, environment_id, verifier_version, started_at,
+                                        finished_at, result, attestation, attestation_sha256, visibility)
+             select $2, v.environment_id, 'test', now() + interval '1 day', now() + interval '1 day',
+                    'pass', '{}', md5(random()::text), 'public'
+             from verifications v where v.id = $1
+             returning id",
+        )
+        .bind(vid)
+        .bind(candidate)
+        .fetch_one(&db.pool)
+        .await
+        .expect("a decoy run");
+        sqlx::query(
+            "insert into declarations (verification_id, name, kind, type_text, type_sha256,
+                                       statement_sha256, axioms)
+             select $1, t.name, 'theorem', 'decoy', repeat('0', 64), $3, $4 from theorems t where t.id = $2",
+        )
+        .bind(decoy)
+        .bind(other)
+        .bind(&old)
+        .bind(&axioms)
+        .execute(&db.pool)
+        .await
+        .expect("a decoy declaration");
+        let r = a.get("/doi/10.82995/qed.2612.old01").await;
+        assert_eq!(
+            r.headers
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("/v/{vid}").as_str()),
+            "a decoy in the same project: {same_project}, axioms {axioms:?}"
+        );
+    }
     let r = a
         .req(
             "GET",
