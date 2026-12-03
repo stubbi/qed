@@ -1,6 +1,6 @@
 //! `qed-worker`: ingest, the job queue, verification runs, the signed log.
 
-use qed_worker::{app, config, ingest, metrics, signer, sweep, trust};
+use qed_worker::{app, config, ingest, metrics, migrate, signer, sweep, trust};
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -155,36 +155,40 @@ async fn main() -> anyhow::Result<()> {
     }
     let config = config::Config::from_env()?;
     if let Cmd::Migrate = cli.cmd {
-        let pool = qed_core::db::connect(&config.database_url, 2, 600_000).await?;
-        qed_core::db::migrate(&pool).await?;
-        println!("migrated");
+        let tries = migrate::run(&config.database_url, migrate::Retry::default()).await?;
+        println!(
+            "migrated ({tries} {})",
+            if tries == 1 { "try" } else { "tries" }
+        );
         return Ok(());
+    }
+    if let Cmd::Serve | Cmd::Drain = cli.cmd {
+        // Up before the migrations, so that a long one is seen alive and a stuck one is seen at
+        // all: `/healthz` answers `migrating`, and `/metrics` counts the tries.
+        if let Some(addr) = config.metrics_addr.clone() {
+            tokio::spawn(async move {
+                if let Err(e) = metrics::serve(addr).await {
+                    tracing::error!(error = %e, "metrics endpoint stopped");
+                }
+            });
+        }
+        if let Some(addr) = config.http_addr.clone() {
+            tokio::spawn(async move {
+                if let Err(e) = metrics::serve_health(addr).await {
+                    tracing::error!(error = %e, "health endpoint stopped");
+                }
+            });
+        }
     }
     if let Cmd::Serve = cli.cmd {
         // One worker runs at a time (stubbi/cloud replaces it, never doubles it), so it applies
         // the migrations before it takes jobs; nothing else in the cluster does.
-        let pool = qed_core::db::connect(&config.database_url, 2, 600_000).await?;
-        qed_core::db::migrate(&pool).await?;
-        pool.close().await;
+        migrate::run(&config.database_url, migrate::Retry::default()).await?;
     }
     let app = Arc::new(app::App::new(config).await?);
     match cli.cmd {
         Cmd::Serve | Cmd::Drain => {
             let (tx, rx) = tokio::sync::watch::channel(false);
-            if let Some(addr) = app.config.metrics_addr.clone() {
-                tokio::spawn(async move {
-                    if let Err(e) = metrics::serve(addr).await {
-                        tracing::error!(error = %e, "metrics endpoint stopped");
-                    }
-                });
-            }
-            if let Some(addr) = app.config.http_addr.clone() {
-                tokio::spawn(async move {
-                    if let Err(e) = metrics::serve_health(addr).await {
-                        tracing::error!(error = %e, "health endpoint stopped");
-                    }
-                });
-            }
             let mut handles = Vec::new();
             for (class, slots) in app.config.classes.clone() {
                 if slots > 0 {

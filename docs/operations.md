@@ -102,18 +102,33 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 | `qed_log_head_seq` | gauge | |
 | `qed_statement_timeouts_total` (qed-web) | counter | `surface` (`api` for REST and MCP, `page`): statements stopped at the 10 s statement timeout |
 | `qed_lock_timeouts_total` (qed-web) | counter | `surface`: statements stopped after waiting 5 s for a lock |
+| `qed_migrating` | gauge | 1 while the worker applies the migrations at start, 0 after |
+| `qed_migration_failed_attempts_total` | counter | tries of the migrations that could not take their locks and were tried again |
 
 Alerts to add in `stubbi/cloud`: no head signed for two intervals; `qed_jobs{state="queued"}`
 growing for an hour with no `qed_runs_total` increase; a run share of `fault` above 20 % over an
 hour; `verify-log` failing (run it as a CronJob); `qed_statement_timeouts_total` rising by more
 than 10 in 10 minutes (searches people and agents cannot finish, or a database too busy to answer);
 `qed_lock_timeouts_total` rising for more than 10 minutes (a table held longer than a migration
-should hold it).
+should hold it); `qed_migrating` at 1 for more than 10 minutes, or
+`qed_migration_failed_attempts_total` rising by 3 or more in 10 minutes (a migration that cannot
+take its locks, see the runbook).
 
 Logs are JSON lines from `tracing`. OpenTelemetry traces are not wired yet.
 
 ## Runbook
 
+- **A migration waits for its locks.** The worker applies the migrations before it takes jobs.
+  `/metrics` and `/healthz` are up first: `/healthz` answers `migrating`, and `qed_migrating` is 1.
+  A migration that cannot take its locks within its `lock_timeout` (3080: 2 s) rolls back whole,
+  and the worker tries again after 5 s, doubling to 60 s, on a new connection, for up to 15
+  minutes. Each try is a JSON `warn` line, "a migration could not take its locks; trying again",
+  with `oldest_transactions`: the pid, age, state and query of the oldest open transactions. After
+  15 minutes the worker logs an `error` and stops, and its restart starts the count again. To see
+  who holds the tables now:
+  `select pid, now() - xact_start as age, state, left(query, 120) from pg_stat_activity where datname = current_database() and xact_start is not null order by xact_start;`
+  A long summary refresh or search ends by itself. A session left open in a transaction is ended
+  with `select pg_terminate_backend(<pid>);`.
 - **The log does not verify.** `qed-worker verify-log` names the first broken entry or the stored
   attestation that no longer matches. Stop the worker, keep the database as it is, and compare with
   the public mirror and the heads in Rekor. Do not repair rows by hand.

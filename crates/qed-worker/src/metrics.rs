@@ -3,8 +3,8 @@
 use std::sync::LazyLock;
 
 use prometheus::{
-    Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
-    TextEncoder,
+    Encoder, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
+    Registry, TextEncoder,
 };
 use qed_core::run::StepRecord;
 
@@ -68,6 +68,25 @@ static HEAD: LazyLock<IntGauge> = LazyLock::new(|| {
     )
 });
 
+static MIGRATING: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_migrating",
+            "1 while the worker applies the migrations at start, 0 after",
+        )
+        .expect("valid metric"),
+    )
+});
+static MIGRATION_ATTEMPTS: LazyLock<IntCounter> = LazyLock::new(|| {
+    register(
+        IntCounter::new(
+            "qed_migration_failed_attempts_total",
+            "Tries of the migrations that could not take their locks and were tried again",
+        )
+        .expect("valid metric"),
+    )
+});
+
 /// Define every metric. Called once at start-up, so that a bad definition stops the worker there
 /// rather than at its first run.
 pub fn init() {
@@ -76,6 +95,28 @@ pub fn init() {
     LazyLock::force(&STEP_SECONDS);
     LazyLock::force(&JOBS);
     LazyLock::force(&HEAD);
+    LazyLock::force(&MIGRATING);
+    LazyLock::force(&MIGRATION_ATTEMPTS);
+}
+
+/// The worker started or ended applying the migrations.
+pub fn migrating(on: bool) {
+    MIGRATING.set(i64::from(on));
+}
+
+/// A try of the migrations could not take its locks, and is tried again.
+pub fn migration_failed() {
+    MIGRATION_ATTEMPTS.inc();
+}
+
+/// What `/healthz` answers: `migrating` while the migrations run, so that a probe sees the
+/// worker alive through a long one, and `ok` after.
+fn health() -> &'static str {
+    if MIGRATING.get() == 1 {
+        "migrating"
+    } else {
+        "ok"
+    }
 }
 
 pub fn run_finished(result: &str, secs: f64) {
@@ -114,10 +155,17 @@ pub fn render() -> String {
 /// Serve `/metrics` and `/healthz` on `addr`.
 pub async fn serve(addr: String) -> anyhow::Result<()> {
     use axum::{Router, routing::get};
-    let _ = (&*RUNS, &*RUN_SECONDS, &*STEP_SECONDS, &*JOBS, &*HEAD);
+    let _ = (
+        &*RUNS,
+        &*RUN_SECONDS,
+        &*STEP_SECONDS,
+        &*JOBS,
+        &*HEAD,
+        &*MIGRATING,
+    );
     let app = Router::new()
         .route("/metrics", get(|| async { render() }))
-        .route("/healthz", get(|| async { "ok" }));
+        .route("/healthz", get(|| async { health() }));
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
@@ -126,7 +174,7 @@ pub async fn serve(addr: String) -> anyhow::Result<()> {
 /// Serve `/healthz` alone on `addr`, the port the kubelet probes.
 pub async fn serve_health(addr: String) -> anyhow::Result<()> {
     use axum::{Router, routing::get};
-    let app = Router::new().route("/healthz", get(|| async { "ok" }));
+    let app = Router::new().route("/healthz", get(|| async { health() }));
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;
     Ok(())

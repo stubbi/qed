@@ -7,6 +7,7 @@ pub mod config;
 pub mod ingest;
 pub mod kube;
 pub mod metrics;
+pub mod migrate;
 pub mod pisa;
 pub mod signer;
 pub mod sweep;

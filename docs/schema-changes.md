@@ -18,9 +18,13 @@ Columns and the trigger only, so that the lock of `alter table`, which stops eve
 `theorems`, lasts a moment once granted. Getting it can take longer: `alter table` waits for every
 transaction that reads the table, such as a summary refresh (6 s at 600,000 theorems), and every
 site read that comes after it waits too and answers 503 at the site's 5 s lock timeout. So the
-migration sets `lock_timeout` to 3 s: when the locks do not come, it fails, the worker's start fails
-with it, and the next start tries again, while reads go on. A test keeps any statement over every
-row out of it, and the lock timeout first.
+migration sets `lock_timeout` to 2 s and first locks `theorems`, then `declarations`, the order
+in which the site reads them: two waits of 2 s stay under the site's limit, and a reader that holds
+`theorems` and asks for `declarations` never finds the migration holding it, so no deadlock. When a
+lock does not come, the migration rolls back whole, and the worker tries it again in the same
+process after a pause, on a new connection, for up to 15 minutes (`qed_worker::migrate`,
+operations.md "A migration waits for its locks"). A test keeps any statement over every row out of
+3080, and the lock timeout and the lock order first.
 
 - `declarations.statement_constants` (text[], null when not recorded): the constants of the
   declaration's statement, read by `qed-verify` from the export (`Export::statement_constants`,

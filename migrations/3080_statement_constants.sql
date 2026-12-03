@@ -12,10 +12,14 @@
 -- again or the `statement_constants` job copies them from a declaration with the same statement
 -- hash. An empty list is recorded and means the statement mentions no constant. `uses` keeps the
 -- statement's and the proof's constants together, for "Used by".
--- Give up when the locks do not come within 3 s, rather than queue: while `alter table` waits for
--- them, every read of the table waits behind it. The worker then fails to start, and its next
--- start tries again.
-set local lock_timeout = '3s';
+
+-- Give up when a lock does not come within 2 s, rather than queue: while the migration waits for
+-- a table, every read of it waits behind it. Two waits of 2 s stay under the site's 5 s lock
+-- timeout. The worker tries the migration again after a pause (`qed_worker::migrate`). Both
+-- tables are locked first, in the order the site reads them (`theorems`, then `declarations`), so
+-- that the migration holds nothing a reader of `theorems` needs next while it waits.
+set local lock_timeout = '2s';
+lock table theorems, declarations in access exclusive mode;
 
 alter table declarations add column if not exists statement_constants text[];
 

@@ -204,12 +204,22 @@ mod migration_tests {
     #[test]
     fn the_statement_constants_columns_come_without_a_long_lock() {
         let sql = include_str!("../../../../migrations/3080_statement_constants.sql");
-        // It waits at most 3 s for its locks: reads queue behind a waiting `alter table`.
-        let first = sql
+        // It waits at most 2 s for each lock, and takes both in the site's order before
+        // anything else: reads queue behind a waiting migration, and a reader of `theorems` that
+        // then needs `declarations` must not find it taken.
+        let statements: Vec<&str> = sql
             .lines()
             .map(str::trim)
-            .find(|l| !l.is_empty() && !l.starts_with("--"));
-        assert_eq!(first, Some("set local lock_timeout = '3s';"));
+            .filter(|l| !l.is_empty() && !l.starts_with("--"))
+            .take(2)
+            .collect();
+        assert_eq!(
+            statements,
+            [
+                "set local lock_timeout = '2s';",
+                "lock table theorems, declarations in access exclusive mode;"
+            ]
+        );
         for line in sql.lines().map(|l| l.trim_start().to_ascii_lowercase()) {
             for slow in [
                 "update ",
