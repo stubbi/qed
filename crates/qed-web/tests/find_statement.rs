@@ -90,6 +90,47 @@ const ASKED: &[(&str, usize)] = &[
     ),
 ];
 
+/// SEC3-03: one request with a statement nested thousands of levels deep stopped qed-web. Now it is
+/// refused with a reason, on every surface, and the server answers the next request.
+#[tokio::test]
+async fn deeply_nested_statements_are_refused() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let pool = db.pool.clone();
+    seed(&pool).await;
+    let a = app_seeded(&pool, |_| {}).await;
+    let parens = format!("{}True{}", "(".repeat(9_990), ")".repeat(9_990));
+    let nots = format!("theorem t : {}True", "¬".repeat(3_500));
+    for text in [&parens, &nots] {
+        for v in [
+            find_rest(&a, text).await,
+            find_mcp(&a, json!({ "statement": text })).await,
+        ] {
+            assert_eq!(v["parsed"], false, "{}", v["answer"]);
+            assert!(
+                v["answer"]
+                    .as_str()
+                    .is_some_and(|x| x.contains("400 levels")),
+                "{}",
+                v["answer"]
+            );
+        }
+    }
+    let page = a
+        .get(&format!(
+            "/search?mode=statement&statement={}",
+            "%C2%AC".repeat(3_500) + "True"
+        ))
+        .await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("400 levels"), "site answer");
+    let v = find_rest(&a, "theorem t (n : ℕ) : n + 0 = n").await;
+    assert_eq!(v["parsed"], true, "{v}");
+    db.drop().await;
+}
+
 #[tokio::test]
 async fn statements_as_people_write_them_find_what_the_engine_stored() {
     let Some(db) = fresh_db().await else {

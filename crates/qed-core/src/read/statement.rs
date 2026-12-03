@@ -14,11 +14,21 @@
 
 use std::collections::HashMap;
 
+/// The deepest nesting of brackets, `¬` and binders QED reads, the depth the engine's printer
+/// stops at (`qed-verify/src/pretty.rs`). The parser recurses once per level, so text from a
+/// visitor is refused above it before anything recurses.
+pub const MAX_DEPTH: usize = 400;
+
 /// Why a text does not read as a Lean statement, or `None` when it does.
 pub fn problem(text: &str) -> Option<String> {
     let key = super::search::statement_key(text);
     if key.trim().is_empty() {
         return Some("it is empty once the theorem name and the proof are taken off.".into());
+    }
+    if nesting(&tokens(&key)).is_some_and(|d| d > MAX_DEPTH) {
+        return Some(format!(
+            "it nests brackets, ¬ and binders more than {MAX_DEPTH} levels deep, and QED reads statements up to {MAX_DEPTH} levels."
+        ));
     }
     let mut depth: Vec<char> = Vec::new();
     for c in key.chars() {
@@ -213,10 +223,51 @@ fn namespace_of(ty: &[Tok]) -> Option<String> {
     }
 }
 
+/// How deep brackets, `¬` and binders nest in `t`, or `None` when its brackets do not balance. A
+/// binder's scope runs to the end of its bracket group; a `¬` ends at a connective that binds more
+/// loosely than it does, as in `¬a ∧ b`.
+fn nesting(t: &[Tok]) -> Option<usize> {
+    // Per open group: its bracket and the scopes opened in it, `true` for a `¬`.
+    let mut groups: Vec<(&str, Vec<bool>)> = vec![("", Vec::new())];
+    let (mut depth, mut deepest) = (0usize, 0usize);
+    for tok in t {
+        let s = tok.text();
+        let close = match s {
+            "(" => Some(")"),
+            "{" => Some("}"),
+            "[" => Some("]"),
+            "⦃" => Some("⦄"),
+            "⟨" => Some("⟩"),
+            _ => None,
+        };
+        if let Some(close) = close {
+            groups.push((close, Vec::new()));
+            depth += 1;
+        } else if matches!(s, ")" | "}" | "]" | "⦄" | "⟩") {
+            let (want, scopes) = groups.pop()?;
+            if want != s || groups.is_empty() {
+                return None;
+            }
+            depth -= 1 + scopes.len();
+        } else if s == "¬" || BINDS.contains(&s) {
+            groups.last_mut()?.1.push(s == "¬");
+            depth += 1;
+        } else if LOOSER_THAN_NOT.contains(&s) {
+            let scopes = &mut groups.last_mut()?.1;
+            while scopes.last() == Some(&true) {
+                scopes.pop();
+                depth -= 1;
+            }
+        }
+        deepest = deepest.max(depth);
+    }
+    (groups.len() == 1).then_some(deepest)
+}
+
 /// A binder of the telescope: names (empty for an instance or a premise) and a type.
-struct Binder {
+struct Binder<'a> {
     names: Vec<String>,
-    ty: Vec<Tok>,
+    ty: &'a [Tok],
 }
 
 fn closing(open: &str) -> Option<&'static str> {
@@ -249,7 +300,7 @@ fn group_end(t: &[Tok], i: usize) -> Option<usize> {
 }
 
 /// `(a b : T)`, `{a : T}`, `[T]`, `[inst : T]` as a binder.
-fn binder_group(g: &[Tok]) -> Option<Binder> {
+fn binder_group(g: &[Tok]) -> Option<Binder<'_>> {
     let inner = &g[1..g.len() - 1];
     let colon = inner.iter().position(|t| t.is(":"));
     match colon {
@@ -259,11 +310,11 @@ fn binder_group(g: &[Tok]) -> Option<Binder> {
             } else {
                 inner[..c].iter().map(|t| t.text().to_string()).collect()
             },
-            ty: inner[c + 1..].to_vec(),
+            ty: &inner[c + 1..],
         }),
         None if g[0].is("[") => Some(Binder {
             names: vec![],
-            ty: inner.to_vec(),
+            ty: inner,
         }),
         _ => None,
     }
@@ -284,7 +335,22 @@ fn top_level(t: &[Tok], sym: &str) -> Vec<usize> {
     out
 }
 
-/// The statement's shape as one string, or `None` when the text does not parse far enough.
+/// The first top-level position of `sym` in `t`, scanning no further than it.
+fn first_top_level(t: &[Tok], sym: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, tok) in t.iter().enumerate() {
+        match tok.text() {
+            "(" | "{" | "[" | "⦃" | "⟨" => depth += 1,
+            ")" | "}" | "]" | "⦄" | "⟩" => depth -= 1,
+            s if s == sym && depth == 0 => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The statement's shape as one string, or `None` when the text does not parse far enough or
+/// nests deeper than [`MAX_DEPTH`].
 pub fn shape(text: &str) -> Option<String> {
     let key = super::search::statement_key(text);
     // Universe parameters, as exported types start: `.{u_1} {α : Type u_1} ...`.
@@ -292,11 +358,16 @@ pub fn shape(text: &str) -> Option<String> {
         Some((_, rest)) => rest.trim_start().to_string(),
         None => key,
     };
-    let mut t = normalise(tokens(&key));
+    let raw = tokens(&key);
+    if nesting(&raw)? > MAX_DEPTH {
+        return None;
+    }
+    let all = normalise(&raw);
+    let mut t = &all[..];
     let mut binders: Vec<Binder> = Vec::new();
     // Arguments before the colon.
     let mut i = 0;
-    while let Some(end) = t.get(i).and_then(|_| group_end(&t, i)) {
+    while let Some(end) = t.get(i).and_then(|_| group_end(t, i)) {
         match binder_group(&t[i..end]) {
             Some(b) => binders.push(b),
             None => break,
@@ -307,65 +378,69 @@ pub fn shape(text: &str) -> Option<String> {
         if !t.get(i).is_some_and(|x| x.is(":")) {
             return None;
         }
-        t = t[i + 1..].to_vec();
+        t = &t[i + 1..];
     } else if t.first().is_some_and(|x| x.is(":")) {
-        t.remove(0);
+        t = &t[1..];
     }
     shape_of(binders, t)
 }
 
 /// The shape of a body under a telescope of binders.
-fn shape_of(mut binders: Vec<Binder>, mut t: Vec<Tok>) -> Option<String> {
-    // Leading ∀ binders and top-level premises of the body join the telescope.
+fn shape_of<'a>(mut binders: Vec<Binder<'a>>, mut t: &'a [Tok]) -> Option<String> {
+    // A whole statement that is a negation: `¬ ∀ l, …`, `¬(∀ (l : …), …)` and `¬ p = q` read as the
+    // negation of the statement after `¬`, shaped as a statement of its own: `¬ ( S )`.
+    let mut negations = 0;
     loop {
-        t = unwrap(t);
-        if t.first().is_some_and(|x| x.is("∀")) {
-            let comma = top_level(&t, ",").first().copied()?;
-            let head = &t[1..comma];
-            let mut j = 0;
-            let mut found = false;
-            while let Some(end) = head.get(j).and_then(|_| group_end(head, j)) {
-                binders.push(binder_group(&head[j..end])?);
-                j = end;
-                found = true;
-            }
-            if !found {
-                let colon = head.iter().position(|x| x.is(":"));
-                let (names, ty) = match colon {
-                    Some(c) => (&head[..c], head[c + 1..].to_vec()),
-                    None => (head, vec![Tok::Sym("_".into())]),
-                };
-                if names.is_empty() || !names.iter().all(|x| matches!(x, Tok::Ident(_))) {
-                    return None;
+        // Leading ∀ binders and top-level premises of the body join the telescope.
+        loop {
+            t = unwrap(t);
+            if t.first().is_some_and(|x| x.is("∀")) {
+                let comma = first_top_level(t, ",")?;
+                let head = &t[1..comma];
+                let mut j = 0;
+                let mut found = false;
+                while let Some(end) = head.get(j).and_then(|_| group_end(head, j)) {
+                    binders.push(binder_group(&head[j..end])?);
+                    j = end;
+                    found = true;
                 }
-                binders.push(Binder {
-                    names: names.iter().map(|x| x.text().to_string()).collect(),
-                    ty,
-                });
+                if !found {
+                    let colon = head.iter().position(|x| x.is(":"));
+                    let (names, ty) = match colon {
+                        Some(c) => (&head[..c], &head[c + 1..]),
+                        None => (head, &head[head.len()..]),
+                    };
+                    if names.is_empty() || !names.iter().all(|x| matches!(x, Tok::Ident(_))) {
+                        return None;
+                    }
+                    binders.push(Binder {
+                        names: names.iter().map(|x| x.text().to_string()).collect(),
+                        ty,
+                    });
+                }
+                t = &t[comma + 1..];
+                continue;
             }
-            t = t[comma + 1..].to_vec();
+            match first_top_level(t, "→") {
+                Some(a) if a > 0 => {
+                    binders.push(Binder {
+                        names: vec![],
+                        ty: &t[..a],
+                    });
+                    t = &t[a + 1..];
+                }
+                _ => break,
+            }
+        }
+        if t.is_empty() {
+            return None;
+        }
+        if binders.is_empty() && t[0].is("¬") && negation_covers(&t[1..]) {
+            negations += 1;
+            t = &t[1..];
             continue;
         }
-        let arrows = top_level(&t, "→");
-        match arrows.first() {
-            Some(&a) if a > 0 => {
-                binders.push(Binder {
-                    names: vec![],
-                    ty: t[..a].to_vec(),
-                });
-                t = t[a + 1..].to_vec();
-            }
-            _ => break,
-        }
-    }
-    if t.is_empty() {
-        return None;
-    }
-    // A whole statement that is a negation: `¬ ∀ l, …`, `¬(∀ (l : …), …)` and `¬ p = q` read as the
-    // negation of the statement after `¬`, shaped as a statement of its own.
-    if binders.is_empty() && t[0].is("¬") && negation_covers(&t[1..]) {
-        let inner = shape_of(vec![], t[1..].to_vec())?;
-        return Some(format!("¬ ( {inner} )"));
+        break;
     }
     // Name bound variables by position and resolve dot notation on them.
     let mut names: HashMap<String, String> = HashMap::new();
@@ -373,25 +448,19 @@ fn shape_of(mut binders: Vec<Binder>, mut t: Vec<Tok>) -> Option<String> {
     let mut next = 0usize;
     let mut out: Vec<String> = Vec::new();
     for b in &mut binders {
-        b.ty = unwrap(std::mem::take(&mut b.ty));
+        b.ty = unwrap(b.ty);
     }
-    let all_later: Vec<Vec<Tok>> = (0..binders.len())
-        .map(|k| {
-            binders[k + 1..]
-                .iter()
-                .flat_map(|b| b.ty.clone())
-                .chain(t.iter().cloned())
-                .collect()
-        })
-        .collect();
     for (k, b) in binders.iter().enumerate() {
-        let ty = rename(&b.ty, &names, &types, &mut next);
-        let used: Vec<&String> = b
+        let ty = if b.ty.is_empty() {
+            "_".to_string()
+        } else {
+            rename(b.ty, &names, &types, &mut next)
+        };
+        let used = b
             .names
             .iter()
-            .filter(|n| mentions(&all_later[k], n))
-            .collect();
-        if used.is_empty() {
+            .any(|n| binders[k + 1..].iter().any(|later| mentions(later.ty, n)) || mentions(t, n));
+        if !used {
             out.push(format!("{ty} →"));
             continue;
         }
@@ -399,12 +468,16 @@ fn shape_of(mut binders: Vec<Binder>, mut t: Vec<Tok>) -> Option<String> {
             let p = format!("#{next}");
             next += 1;
             names.insert(n.clone(), p.clone());
-            types.insert(n.clone(), namespace_of(&b.ty));
+            types.insert(n.clone(), namespace_of(b.ty));
             out.push(format!("∀ {p} : {ty} ,"));
         }
     }
-    out.push(rename(&t, &names, &types, &mut next));
-    Some(out.join(" "))
+    out.push(rename(t, &names, &types, &mut next));
+    let mut s = out.join(" ");
+    for _ in 0..negations {
+        s = format!("¬ ( {s} )");
+    }
+    Some(s)
 }
 
 /// The statement a whole-statement negation shape `¬ ( S )` negates: `S`.
@@ -444,36 +517,45 @@ fn negation_covers(rest: &[Tok]) -> bool {
 }
 
 /// `t` without brackets around all of it: `(∀ n, P n)` gives `∀ n, P n`.
-fn unwrap(mut t: Vec<Tok>) -> Vec<Tok> {
-    while t.first().is_some_and(|x| x.is("(")) && group_end(&t, 0) == Some(t.len()) {
-        t = t[1..t.len() - 1].to_vec();
+fn unwrap(mut t: &[Tok]) -> &[Tok] {
+    while t.first().is_some_and(|x| x.is("(")) && group_end(t, 0) == Some(t.len()) {
+        t = &t[1..t.len() - 1];
     }
     t
 }
 
 /// Spellings of one term that Lean prints one way: brackets around a single token or after `¬`
 /// where they change nothing are dropped, and `a ∉ b` is written `¬a ∈ b`.
-fn normalise(t: Vec<Tok>) -> Vec<Tok> {
+fn normalise(t: &[Tok]) -> Vec<Tok> {
     let mut out: Vec<Tok> = Vec::with_capacity(t.len());
+    normalise_into(t, &mut out);
+    out
+}
+
+/// [`normalise`], appending to `out`: one buffer for every level, so that nested brackets cost
+/// no copies of the tokens inside them.
+fn normalise_into(t: &[Tok], out: &mut Vec<Tok>) {
+    let base = out.len();
     let mut i = 0;
     while i < t.len() {
         if t[i].is("(")
-            && let Some(end) = group_end(&t, i)
+            && let Some(end) = group_end(t, i)
         {
-            let inner = normalise(t[i + 1..end - 1].to_vec());
-            let after_not = out.last().is_some_and(|x| x.is("¬"));
+            let after_not = out.len() > base && out.last().is_some_and(|x| x.is("¬"));
+            let open = out.len();
+            out.push(t[i].clone());
+            normalise_into(&t[i + 1..end - 1], out);
+            let inner = &out[open + 1..];
             let redundant = inner.len() == 1
                 || (after_not
                     && !inner.is_empty()
                     && (LOOSER_THAN_NOT
                         .iter()
-                        .all(|c| top_level(&inner, c).is_empty())
+                        .all(|c| first_top_level(inner, c).is_none())
                         || (matches!(inner[0].text(), "∀" | "∃" | "∃!") && end == t.len())));
             if redundant {
-                out.extend(inner);
+                out.remove(open);
             } else {
-                out.push(t[i].clone());
-                out.extend(inner);
                 out.push(t[end - 1].clone());
             }
             i = end;
@@ -482,12 +564,12 @@ fn normalise(t: Vec<Tok>) -> Vec<Tok> {
         if t[i].is("∉") {
             // The left side runs back to the nearest token that binds more loosely than `∈`.
             let mut k = out.len();
-            while k > 0 {
+            while k > base {
                 let x = &out[k - 1];
                 if matches!(x.text(), ")" | "]" | "}" | "⟩") {
                     let mut depth = 0;
                     let mut j = k;
-                    while j > 0 {
+                    while j > base {
                         j -= 1;
                         match out[j].text() {
                             ")" | "]" | "}" | "⟩" => depth += 1,
@@ -538,7 +620,6 @@ fn normalise(t: Vec<Tok>) -> Vec<Tok> {
         out.push(t[i].clone());
         i += 1;
     }
-    out
 }
 
 /// Whether `name` occurs in `t`, alone or as the head of `name.field`.
@@ -609,7 +690,7 @@ fn rename(
 }
 
 /// One group of a binder: its names, its type, and a relation that bounds it (`∀ x ∈ s,`).
-type BinderGroup = (Vec<String>, Option<Vec<Tok>>, Option<Vec<Tok>>);
+type BinderGroup<'a> = (Vec<String>, Option<&'a [Tok]>, Option<&'a [Tok]>);
 
 /// The binder that starts at `t[i]` (`∀`, `∃`, `fun`, …) up to its `,` or `=>`, in one spelling,
 /// and the index after it. `None` when it is not one QED reads.
@@ -622,7 +703,7 @@ fn binder(
 ) -> Option<(Vec<String>, usize)> {
     let q = t[i].text();
     let sep = if q == "fun" { "=>" } else { "," };
-    let rel = top_level(&t[i + 1..], sep).first().copied()?;
+    let rel = first_top_level(&t[i + 1..], sep)?;
     let head = &t[i + 1..i + 1 + rel];
     let end = i + rel + 2;
     let mut groups: Vec<BinderGroup> = Vec::new();
@@ -648,11 +729,9 @@ fn binder(
             .collect();
         match head.get(idents) {
             None => groups.push((ns, None, None)),
-            Some(x) if x.is(":") => {
-                groups.push((ns, Some(unwrap(head[idents + 1..].to_vec())), None))
-            }
+            Some(x) if x.is(":") => groups.push((ns, Some(unwrap(&head[idents + 1..])), None)),
             Some(x) if BINDER_PREDICATES.contains(&x.text()) => {
-                groups.push((ns, None, Some(head[idents..].to_vec())))
+                groups.push((ns, None, Some(&head[idents..])))
             }
             Some(_) => return None,
         }
@@ -670,7 +749,7 @@ fn binder(
             let p = format!("${next}");
             *next += 1;
             names.insert(n.clone(), p.clone());
-            types.insert(n, ty.as_deref().and_then(namespace_of));
+            types.insert(n, ty.and_then(namespace_of));
             let mut part = format!("{q} {p}");
             if let Some(ty) = &ty_text
                 && !UNTYPED.contains(&q)
@@ -964,6 +1043,79 @@ mod tests {
             negated(&shape("theorem t : ¬ (2 = 3)").expect("parses")),
             shape("2 = 3")
         );
+    }
+
+    /// Runs `f` on a thread with the stack of a tokio worker (2 MiB), as qed-web runs a lookup.
+    fn on_a_worker_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(f)
+            .expect("thread")
+            .join()
+            .expect("the lookup returns instead of overflowing the stack")
+    }
+
+    #[test]
+    fn deep_statements_are_refused_within_a_worker_stack() {
+        use std::time::{Duration, Instant};
+        on_a_worker_stack(|| {
+            // Up to the 20,000 characters the site and the API accept.
+            let n = 9_990;
+            for text in [
+                format!("theorem t : {}True", "¬".repeat(2 * n)),
+                format!("{}True{}", "(".repeat(n), ")".repeat(n)),
+                format!(
+                    "theorem t : {}True{}",
+                    "¬(".repeat(n / 2),
+                    ")".repeat(n / 2)
+                ),
+                format!("{}True{}", "[".repeat(n), "]".repeat(n)),
+                format!("{}x", "fun x => ".repeat(2_000)),
+                format!("theorem t : {}True", "∀ x : ".repeat(3_000)),
+                format!("{}True", "∃ x, ".repeat(3_900)),
+            ] {
+                assert!(text.chars().count() <= 20_000, "{}", text.len());
+                let started = Instant::now();
+                assert_eq!(shape(&text), None, "{}…", &text[..30]);
+                let p = problem(&text).expect("refused");
+                assert!(p.contains("400 levels"), "{p}");
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "{:?}",
+                    started.elapsed()
+                );
+            }
+            // At the limit a statement still has its shape, also when it is long.
+            for text in [
+                format!("theorem t : {}True", "¬".repeat(MAX_DEPTH)),
+                format!(
+                    "theorem t (n : ℕ) : {}n = n{}",
+                    "(".repeat(MAX_DEPTH - 1),
+                    ")".repeat(MAX_DEPTH - 1)
+                ),
+                format!(
+                    "(a : ℕ) : {}{}a{} = a",
+                    "(a + ".repeat(MAX_DEPTH - 1),
+                    "a * a + ".repeat(1_800),
+                    ")".repeat(MAX_DEPTH - 1)
+                ),
+                format!(
+                    "theorem t : {}True{}",
+                    "¬(".repeat(MAX_DEPTH / 2),
+                    ")".repeat(MAX_DEPTH / 2)
+                ),
+            ] {
+                assert!(text.chars().count() <= 20_000, "{}", text.len());
+                let started = Instant::now();
+                assert_eq!(problem(&text), None, "{}…", &text[..30]);
+                assert!(shape(&text).is_some(), "{}…", &text[..30]);
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "{:?}",
+                    started.elapsed()
+                );
+            }
+        });
     }
 
     #[test]
