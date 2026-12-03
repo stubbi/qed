@@ -457,6 +457,18 @@ impl PageError {
                 "The request could not be read".into(),
                 m,
             ),
+            PageError::Db(e) if crate::metrics::is_statement_timeout(&e) => {
+                tracing::warn!(error = %e, path, "a statement was stopped at the statement timeout");
+                crate::metrics::statement_timeout(crate::metrics::Surface::Page);
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "This search took too long".into(),
+                    format!(
+                        "QED stopped it after {} s. Narrow it: add a word, a project or a field, or a rarer constant. Sent again unchanged, it takes as long.",
+                        crate::STATEMENT_TIMEOUT_MS / 1000
+                    ),
+                )
+            }
             PageError::Db(e) => {
                 tracing::error!(error = %e, path, "database error");
                 (

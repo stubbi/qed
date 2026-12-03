@@ -609,14 +609,20 @@ async fn the_site_the_api_and_mcp() {
         ("theorems_search", "select t.id from theorems t where t.status in ('verified', 'conditional')
                and t.search @@ plainto_tsquery('simple', 'prime') limit 2000".to_string()),
         ("web_declarations_uses", "select d.id from declarations d where d.uses @> array['Nat']::text[] limit 1000".to_string()),
-        // mentions: and axiom: find their theorems through these (qed_core::read::query::narrow
-        // and Strategy::Matches); Strategy::Walk reads web_theorems_listed_new, checked above.
+        // mentions: and axiom: count their theorems (qed_core::read::query::few) and read up to
+        // 5,000 of them (Strategy::Matches) through these.
         ("web_theorems_statement_constants", "select t.id from theorems t
              where t.status in ('verified', 'conditional') and t.visibility = 'public'
                and t.statement_constants @> array['Real.sin', 'Real.pi']::text[] limit 5001".to_string()),
         ("web_theorems_axioms", "select t.id from theorems t
              where t.status in ('verified', 'conditional') and t.visibility = 'public'
                and t.axioms @> array['Lean.ofReduceBool']::text[] limit 5001".to_string()),
+        // A walk of the date index, bounded and stopped at the first page of matches
+        // (Strategy::Walk): never a scan of every match.
+        ("web_theorems_listed_new", "select x.id from (select t.id, t.statement_constants from theorems t
+             where t.status in ('verified', 'conditional') and t.visibility = 'public'
+             order by t.first_verified_at desc nulls last, t.id desc limit 20000) x
+             where x.statement_constants @> array['Nat']::text[] limit 26".to_string()),
         ("web_theorems_constants_missing", "select distinct t.latest_verification_id from theorems t
              where t.statement_constants is null and t.status in ('verified', 'conditional')
                and t.visibility = 'public'".to_string()),

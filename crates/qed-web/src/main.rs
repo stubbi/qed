@@ -28,23 +28,10 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let cfg = Config::from_env()?;
     // No page or API read takes long; a query that does is stopped, so that a few such requests
-    // cannot hold every connection. `stats::refresh` lifts the limit on its own connection.
-    let db = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(16)
-        .acquire_timeout(std::time::Duration::from_secs(5))
-        .after_connect(|conn, _| {
-            Box::pin(async move {
-                sqlx::query(&format!(
-                    "set statement_timeout = {}",
-                    qed_web::STATEMENT_TIMEOUT_MS
-                ))
-                .execute(conn)
-                .await?;
-                Ok(())
-            })
-        })
-        .connect(&cfg.database_url)
-        .await?;
+    // cannot hold every connection. `stats::refresh` and `shapes::requeue_stale` lift the limit
+    // for their own work.
+    let db =
+        qed_core::db::connect_with(&cfg.database_url, 16, 5, qed_web::STATEMENT_TIMEOUT_MS).await?;
     let fixtures: bool = sqlx::query_scalar(
         "select exists (select 1 from verifications where attestation->>'fixture' = 'true')",
     )

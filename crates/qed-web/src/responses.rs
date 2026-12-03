@@ -67,9 +67,10 @@ pub struct TheoremList {
     /// MCP only: what the listing means.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<&'static str>,
-    /// With `mentions`: listed theorems in scope (the project's, or all) whose statement
-    /// constants QED has not recorded, because they were recorded before it kept them. `mentions`
-    /// cannot search them and never lists them. Counted every few minutes.
+    /// With `mentions`: listed theorems of the project named, or of the whole registry, whatever
+    /// the other filters, whose statement constants QED has not recorded, because they were
+    /// recorded before it kept them. `mentions` cannot search them and never lists them. Counted
+    /// every few minutes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mentions_unsearched: Option<i64>,
 }
@@ -743,7 +744,7 @@ pub struct FieldError {
 /// An error.
 #[derive(Serialize, JsonSchema)]
 pub struct ErrorDetail {
-    #[schemars(extend("enum" = ["bad_request", "not_found", "invalid", "not_supported", "rate_limited", "unavailable", "internal", "unknown_witness", "refused", "duplicate", "not_available"]))]
+    #[schemars(extend("enum" = ["bad_request", "not_found", "invalid", "not_supported", "rate_limited", "unavailable", "internal", "unknown_witness", "refused", "duplicate", "not_available", "timeout"]))]
     pub code: String,
     /// What went wrong.
     pub message: String,

@@ -272,6 +272,61 @@ async fn search_by_the_constants_a_statement_mentions() {
     // Each item of MCP's list is one name: never split at a comma.
     let m = mcp(&a, json!({"mentions": ["Real.sin,Real.pi"]})).await;
     assert_eq!(m["isError"], true, "{m}");
+    // Names that cannot be Lean names, and a NUL even inside «…», are refused, never sent to the
+    // database.
+    for bad in [
+        "mentions=%22Real.sin%22",
+        "mentions=(Real.sin)",
+        "q=mentions:Real.sin:",
+        "mentions=%C2%ABa%00b%C2%BB",
+    ] {
+        let e = rest_error(&a, bad, StatusCode::BAD_REQUEST).await;
+        assert!(
+            e["message"]
+                .as_str()
+                .unwrap()
+                .contains("is not a Lean name"),
+            "{bad}: {e}"
+        );
+    }
+    let r = a.get("/search?q=&mentions=%C2%ABa%00b%C2%BB").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(r.body.contains("is not a Lean name"));
+    // A repeated parameter is named, with how to give a list.
+    let e = rest_error(
+        &a,
+        "mentions=Real.sin&mentions=Real.pi",
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("mentions is given more than once"),
+        "{e}"
+    );
+    assert!(
+        e["next"]
+            .as_str()
+            .unwrap()
+            .contains("mentions=Real.sin,Real.pi"),
+        "{e}"
+    );
+    // Over MCP an unknown axiom points at get_theorem, and a refused item is not told to use
+    // commas.
+    let m = mcp(&a, json!({"axiom": ["No.such"]})).await;
+    let next = m["structuredContent"]["error"]["next"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(next.contains("get_theorem"), "{m}");
+    let m = mcp(&a, json!({"mentions": ["a b"]})).await;
+    let next = m["structuredContent"]["error"]["next"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!next.contains("separated by commas"), "{m}");
     // q is at most 300 characters, as the OpenAPI document says.
     let long = "a".repeat(301);
     let e = rest_error(&a, &format!("q={long}"), StatusCode::BAD_REQUEST).await;
@@ -473,7 +528,10 @@ async fn every_list_strategy_gives_the_same_pages() {
         let mut pages = 0;
         loop {
             let want = page(f.clone(), Strategy::Plain, after).await;
-            for s in [Strategy::Walk, Strategy::Matches] {
+            for s in [
+                Strategy::Walk(qed_core::read::query::WALK_ROWS),
+                Strategy::Matches,
+            ] {
                 assert_eq!(
                     page(f.clone(), s, after).await,
                     want,
@@ -488,5 +546,106 @@ async fn every_list_strategy_gives_the_same_pages() {
         }
         assert!(pages >= 1, "{f:?} lists something");
     }
+    db.drop().await;
+}
+
+/// No page reads more than its bound: a walk of 50 theorems by date, in pages of 5, returns
+/// short pages with a cursor where it stopped, and following them gives exactly the full list.
+/// With more than 5,000 matches a list walks; it never reads every match.
+#[tokio::test]
+async fn a_walk_reads_at_most_its_bound_and_reads_on() {
+    use qed_core::read::query::{FEW, Filters, Strategy, few};
+    use qed_core::read::theorems::{self, RecentKey, Sort};
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    let all = |f: Filters| {
+        let pool = db.pool.clone();
+        async move {
+            let mut b = sqlx::QueryBuilder::<sqlx::Postgres>::new("");
+            f.push_date_list(
+                &mut b,
+                "select t.id from theorems t",
+                "t.first_verified_at",
+                None,
+                100_000,
+                Strategy::Plain,
+            );
+            let ids: Vec<uuid::Uuid> = b.build_query_scalar().fetch_all(&pool).await.unwrap();
+            ids
+        }
+    };
+    let walk_all = |f: Filters, limit: i64, bound: i64| {
+        let pool = db.pool.clone();
+        async move {
+            let (mut after, mut got, mut short) = (None::<RecentKey>, Vec::new(), 0);
+            for _ in 0..1000 {
+                let p = theorems::walk_page(&pool, &f, Sort::FirstVerified, after, limit, bound)
+                    .await
+                    .unwrap();
+                let full = p.rows.len() as i64 == limit;
+                short += usize::from(!full && p.resume.is_some());
+                got.extend(p.rows.iter().map(|r| r.id));
+                after = if full {
+                    p.rows
+                        .last()
+                        .and_then(|r| RecentKey::of(r, Sort::FirstVerified))
+                } else {
+                    p.resume
+                };
+                if after.is_none() {
+                    return (got, short);
+                }
+            }
+            panic!("the walk never ended");
+        }
+    };
+    let pi = Filters {
+        mentions: vec!["Real.pi".into()],
+        ..Default::default()
+    };
+    let (got, short) = walk_all(pi.clone(), 5, 50).await;
+    assert_eq!(got, all(pi).await);
+    assert!(short > 0, "some stretch of 50 held fewer than 5 matches");
+
+    // 5,100 old theorems state Many.c: more than FEW, so a list walks instead of reading them all.
+    sqlx::query(
+        "insert into theorems (project_id, name, slug, fields, latest_declaration_id, latest_verification_id,
+                               status, first_verified_at, last_verified_at, search)
+         select t.project_id, 'Many.c_' || g, 'mathlib/Many.c_' || g, t.fields, t.latest_declaration_id,
+                t.latest_verification_id, t.status, timestamp '2020-01-01' - make_interval(mins => g),
+                t.last_verified_at, t.search
+         from theorems t, generate_series(1, 5100) g where t.slug = 'mathlib/Nat.Prime.two_le'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update theorems set statement_constants = '{Many.c}' where name like 'Many.c\\_%'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let many = Filters {
+        mentions: vec!["Many.c".into()],
+        ..Default::default()
+    };
+    assert!(!few(&db.pool, &many).await.unwrap(), "more than {FEW}");
+    let p = theorems::date_page_of(&db.pool, &many, Sort::FirstVerified, None, 26)
+        .await
+        .unwrap();
+    let want: Vec<uuid::Uuid> = all(many.clone()).await.into_iter().take(26).collect();
+    assert_eq!(p.rows.iter().map(|r| r.id).collect::<Vec<_>>(), want);
+    // A walk shorter than the newer theorems stops before them, and says where.
+    let p = theorems::walk_page(&db.pool, &many, Sort::FirstVerified, None, 26, 100)
+        .await
+        .unwrap();
+    assert!(
+        p.rows.is_empty() && p.resume.is_some(),
+        "{} rows",
+        p.rows.len()
+    );
     db.drop().await;
 }

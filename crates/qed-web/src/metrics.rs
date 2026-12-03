@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use axum::extract::{MatchedPath, Request, State};
@@ -11,6 +12,40 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use crate::state::Shared;
+
+/// Statements the database stopped at the site's statement timeout (SQLSTATE 57014), answered
+/// to REST and MCP, and to pages.
+static TIMEOUTS_API: AtomicU64 = AtomicU64::new(0);
+static TIMEOUTS_PAGE: AtomicU64 = AtomicU64::new(0);
+
+/// Where a request stopped by the statement timeout came from.
+#[derive(Debug, Clone, Copy)]
+pub enum Surface {
+    /// REST and MCP.
+    Api,
+    Page,
+}
+
+/// Whether `e` is a statement the database stopped at the statement timeout.
+pub fn is_statement_timeout(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("57014"))
+}
+
+/// Count a statement stopped at the timeout.
+pub fn statement_timeout(surface: Surface) {
+    match surface {
+        Surface::Api => TIMEOUTS_API.fetch_add(1, Ordering::Relaxed),
+        Surface::Page => TIMEOUTS_PAGE.fetch_add(1, Ordering::Relaxed),
+    };
+}
+
+/// Statements stopped at the timeout so far: (REST and MCP, pages).
+pub fn statement_timeouts() -> (u64, u64) {
+    (
+        TIMEOUTS_API.load(Ordering::Relaxed),
+        TIMEOUTS_PAGE.load(Ordering::Relaxed),
+    )
+}
 
 /// Upper bounds of the latency buckets, in seconds.
 const BUCKETS: [f64; 10] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0];
@@ -66,6 +101,8 @@ impl Metrics {
                 e.buckets[i] += s.buckets[i];
             }
         }
+        let (api, page) = statement_timeouts();
+        out.push_str(&format!("# HELP qed_statement_timeouts_total Database statements stopped at the {} ms statement timeout, by where the request came from.\n# TYPE qed_statement_timeouts_total counter\nqed_statement_timeouts_total{{surface=\"api\"}} {api}\nqed_statement_timeouts_total{{surface=\"page\"}} {page}\n", crate::STATEMENT_TIMEOUT_MS));
         for ((method, route), s) in by_route {
             for (i, b) in BUCKETS.iter().enumerate() {
                 out.push_str(&format!("qed_http_request_duration_seconds_bucket{{method=\"{method}\",route=\"{route}\",le=\"{b}\"}} {}\n", s.buckets[i]));

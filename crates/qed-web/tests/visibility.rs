@@ -415,5 +415,49 @@ async fn private_records_appear_nowhere() {
             &format!("MCP {hidden}"),
         );
     }
+
+    // The hidden theorem of the private project now states a constant public theorems share and
+    // is the newest of them: a page is chosen after the project's visibility is checked, so every
+    // page but the last is full and following the cursor reaches every public match.
+    sqlx::query(
+        "update theorems set statement_constants = '{Nat,Hidden.secret_constant}',
+                             first_verified_at = now() + interval '1 day'
+         where name = $1",
+    )
+    .bind(IN_PRIVATE_PROJECT)
+    .execute(&db.pool)
+    .await
+    .expect("a hidden match among the newest");
+    let public: i64 = sqlx::query_scalar(
+        "select count(*) from theorems t join projects p on p.id = t.project_id
+         where t.status in ('verified', 'conditional') and t.visibility = 'public'
+           and p.visibility = 'public' and t.statement_constants @> '{Nat}'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("count");
+    assert!(public > 10, "{public}");
+    let (mut cursor, mut seen, mut sizes) = (String::new(), 0i64, Vec::new());
+    loop {
+        let path = format!("/api/v1/theorems?mentions=Nat&limit=5{cursor}");
+        let r = a.get(&path).await;
+        assert_absent(&path, &r.body, &p, true);
+        let v: Value = serde_json::from_str(&r.body).expect("json");
+        let n = v["items"].as_array().map(Vec::len).unwrap_or(0);
+        seen += n as i64;
+        sizes.push(n);
+        match v["next_cursor"].as_str() {
+            Some(c) => cursor = format!("&cursor={c}"),
+            None => break,
+        }
+    }
+    assert_eq!(seen, public, "pages {sizes:?}");
+    assert!(
+        sizes[..sizes.len() - 1].iter().all(|&n| n == 5),
+        "pages {sizes:?}"
+    );
+    let page = a.get("/search?q=&mentions=Nat").await;
+    assert!(page.body.contains("rel=\"next\""), "the page links on");
+    assert_unlinked("/search?q=&mentions=Nat", &page.body);
     db.drop().await;
 }

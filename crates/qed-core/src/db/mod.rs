@@ -16,9 +16,19 @@ use sqlx::postgres::{PgPool, PgPoolOptions};
 
 /// Open a pool. `max` connections; every statement times out after `statement_timeout_ms`.
 pub async fn connect(url: &str, max: u32, statement_timeout_ms: u64) -> anyhow::Result<PgPool> {
+    connect_with(url, max, 10, statement_timeout_ms).await
+}
+
+/// [`connect`], waiting at most `acquire_secs` for a free connection.
+pub async fn connect_with(
+    url: &str,
+    max: u32,
+    acquire_secs: u64,
+    statement_timeout_ms: u64,
+) -> anyhow::Result<PgPool> {
     let pool = PgPoolOptions::new()
         .max_connections(max)
-        .acquire_timeout(std::time::Duration::from_secs(10))
+        .acquire_timeout(std::time::Duration::from_secs(acquire_secs))
         .after_connect(move |conn, _| {
             Box::pin(async move {
                 sqlx::query(&format!("set statement_timeout = {statement_timeout_ms}"))

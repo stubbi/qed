@@ -163,6 +163,21 @@ impl ApiError {
 
 impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
+        // The database answered: the query was too costly. Sending it again takes as long.
+        if crate::metrics::is_statement_timeout(&e) {
+            tracing::warn!(error = %e, "a statement was stopped at the statement timeout");
+            crate::metrics::statement_timeout(crate::metrics::Surface::Api);
+            return ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "timeout",
+                format!(
+                    "QED stopped this request: its database query took longer than {} s.",
+                    crate::STATEMENT_TIMEOUT_MS / 1000
+                ),
+                "Narrow it: add a word to q, or a project, a field or a rarer constant in mentions. Sent again unchanged, it takes as long.",
+            )
+            .mcp("Narrow it: add words to query, or pass project, field or a rarer constant in mentions. Called again unchanged, it takes as long.");
+        }
         tracing::error!(error = %e, "database error in the API");
         let mut a = ApiError::unavailable(
             "The registry database did not answer.",
@@ -290,10 +305,26 @@ where
     ) -> Result<Self, Self::Rejection> {
         match Query::<T>::from_request_parts(parts, state).await {
             Ok(Query(v)) => Ok(ApiQuery(v)),
-            Err(e) => Err(ApiError::bad_request(
-                format!("The query string does not parse: {}.", e.body_text()),
-                "Check the types: limit is a number, dates are 2026-12-01 or RFC 3339.",
-            )),
+            Err(e) => {
+                let text = e.body_text();
+                // `mentions=a&mentions=b`: a list is one parameter.
+                if let Some(field) = text
+                    .split("duplicate field `")
+                    .nth(1)
+                    .and_then(|r| r.split('`').next())
+                {
+                    return Err(ApiError::bad_request(
+                        format!("{field} is given more than once."),
+                        format!(
+                            "Give {field} once. For mentions and axiom, separate several names with commas: mentions=Real.sin,Real.pi."
+                        ),
+                    ));
+                }
+                Err(ApiError::bad_request(
+                    format!("The query string does not parse: {text}."),
+                    "Check the types: limit is a number, dates are 2026-12-01 or RFC 3339.",
+                ))
+            }
         }
     }
 }
@@ -483,11 +514,14 @@ impl SearchRefusal {
         match self {
             SearchRefusal::Query(e) => {
                 let near = e.did_you_mean.iter().cloned().map(Value::String).collect();
-                let err = if e.unknown {
+                let mut err = if e.unknown {
                     ApiError::not_found(e.message, e.next)
                 } else {
                     ApiError::bad_request(e.message, e.next)
                 };
+                if let Some(m) = e.next_mcp {
+                    err = err.mcp(m);
+                }
                 err.suggest(near).at(e.at)
             }
             SearchRefusal::UnknownProject { slug, at, near } => {
@@ -702,9 +736,10 @@ pub async fn theorem_page(
             Some(k) => Some(theorems::RecentKey::decode(&k).ok_or_else(bad_cursor)?),
             None => None,
         };
-        let rows = theorems::recent_page(&st.db, &filters, sort, after, limit + 1).await?;
-        let more = rows.len() as i64 > limit;
-        let rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
+        let page = theorems::date_page_of(&st.db, &filters, sort, after, limit + 1).await?;
+        let more = page.rows.len() as i64 > limit;
+        let resume = page.resume;
+        let rows: Vec<_> = page.rows.into_iter().take(limit as usize).collect();
         let dated = first_verified_after.is_some() || verified_after.is_some();
         let narrowed = dated || filters.reads_declarations() || filters.status.is_some();
         let total = match (&search.project, &filters.field, narrowed) {
@@ -720,12 +755,14 @@ pub async fn theorem_page(
             HashMap::new()
         };
         TheoremPage {
+            // A walk that read its whole stretch without filling the page reads on from where it
+            // stopped: the list continues even when this page is short or empty.
             next_cursor: if more {
                 rows.last()
                     .and_then(|r| theorems::RecentKey::of(r, sort))
                     .map(|k| cursor_encode(kind, &k.encode()))
             } else {
-                None
+                resume.map(|k| cursor_encode(kind, &k.encode()))
             },
             rows,
             total,
@@ -740,6 +777,7 @@ pub async fn theorem_page(
     };
     if page.rows.is_empty()
         && cursor.is_none()
+        && page.next_cursor.is_none()
         && let Some(e) = unknown_name(st, &search).await?
     {
         return Err(SearchRefusal::Query(e).into_api());

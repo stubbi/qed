@@ -264,6 +264,8 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         let after = q.after.clone().filter(|a| !a.is_empty());
         let first_page = after.is_none();
         let mut matched: HashMap<uuid::Uuid, query::Matched> = HashMap::new();
+        // A walk that read its stretch of theorems by date without filling the page.
+        let mut walked = false;
         // Words or a name: ranked matches. Filters alone: the newest verified theorems.
         let (rows, count, next) = if !searched {
             (vec![], String::new(), None)
@@ -281,10 +283,15 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
             };
             (r.rows, count, r.next.map(|k| k.encode()))
         } else {
-            let rows = theorems::recent_page(&st.db, &filters, Sort::FirstVerified, after.as_deref().and_then(RecentKey::decode), PAGE + 1).await?;
-            let more = rows.len() as i64 > PAGE;
-            let rows: Vec<_> = rows.into_iter().take(PAGE as usize).collect();
-            let next = if more { rows.last().and_then(|r| RecentKey::of(r, Sort::FirstVerified)).map(|k| k.encode()) } else { None };
+            let page = theorems::date_page_of(&st.db, &filters, Sort::FirstVerified, after.as_deref().and_then(RecentKey::decode), PAGE + 1).await?;
+            let more = page.rows.len() as i64 > PAGE;
+            walked = page.resume.is_some() && !more;
+            let rows: Vec<_> = page.rows.into_iter().take(PAGE as usize).collect();
+            let next = if more {
+                rows.last().and_then(|r| RecentKey::of(r, Sort::FirstVerified)).map(|k| k.encode())
+            } else {
+                page.resume.map(|k| k.encode())
+            };
             if filters.reads_declarations() {
                 let ids: Vec<uuid::Uuid> = rows.iter().map(|r| r.id).collect();
                 matched = query::explain(&st.db, &ids, &[], &filters).await?;
@@ -298,6 +305,11 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
             };
             let count = match total {
                 Some(n) => format!("{}, newest first.", util::plural(n, "verified theorem", "verified theorems")),
+                None if walked => format!(
+                    "{} of the next {} verified theorems by date match. More results reads on.",
+                    if rows.is_empty() { "None".to_string() } else { util::n(rows.len() as i64) },
+                    util::n(query::WALK_ROWS)
+                ),
                 None if rows.is_empty() && first_page => "No verified theorem matches.".to_string(),
                 None => "Verified theorems, newest first.".to_string(),
             };
@@ -306,6 +318,7 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         // Nothing found with a constant or axiom no listed theorem has: say which.
         if rows.is_empty()
             && first_page
+            && !walked
             && let Some(s) = &search
             && let Some(e) = api::unknown_name(&st, s).await?
         {

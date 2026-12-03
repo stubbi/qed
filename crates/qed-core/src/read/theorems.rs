@@ -120,12 +120,67 @@ impl RecentKey {
     }
 }
 
+/// A page of a list by date, and where to read on when the page ends early.
+#[derive(Debug, Clone)]
+pub struct DatePage {
+    pub rows: Vec<TheoremRow>,
+    /// Set when a walk ([`query::Strategy::Walk`]) read its whole stretch and found fewer rows
+    /// than asked: the next page starts after this key, the last theorem it read.
+    pub resume: Option<RecentKey>,
+}
+
 /// Listed theorems newest first by `sort`, narrowed by `filters`, after `after`. Reads the
 /// partial indexes of `migrations/0103_web_scale.sql` and `0104_web_first_verified.sql`. With
-/// `mentions:` or `axiom:`, as [`query::Strategy`] says: few matches ([`query::few`]) from the GIN
-/// indexes of `3080_statement_constants.sql`; many from a bounded walk of the date index, and from
-/// the GIN indexes when the walk does not fill the page. No step reads more than its bound or the
-/// matches.
+/// `mentions:` or `axiom:`, as [`query::Strategy`] says: at most [`query::FEW`] matches from the
+/// GIN indexes of `3080_statement_constants.sql`, or a walk of at most [`query::WALK_ROWS`]
+/// theorems by date. No page reads more, whatever the size of the registry.
+pub async fn date_page_of(
+    pool: &PgPool,
+    filters: &Filters,
+    sort: Sort,
+    after: Option<RecentKey>,
+    limit: i64,
+) -> Result<DatePage, sqlx::Error> {
+    if !filters.reads_declarations() {
+        let rows = date_page(pool, filters, sort, after, limit, Strategy::Plain).await?;
+        return Ok(DatePage { rows, resume: None });
+    }
+    if query::few(pool, filters).await? {
+        let rows = date_page(pool, filters, sort, after, limit, Strategy::Matches).await?;
+        return Ok(DatePage { rows, resume: None });
+    }
+    walk_page(pool, filters, sort, after, limit, query::WALK_ROWS).await
+}
+
+/// One page of a walk of at most `walk` theorems by date ([`query::Strategy::Walk`]).
+pub async fn walk_page(
+    pool: &PgPool,
+    filters: &Filters,
+    sort: Sort,
+    after: Option<RecentKey>,
+    limit: i64,
+    walk: i64,
+) -> Result<DatePage, sqlx::Error> {
+    let rows = date_page(pool, filters, sort, after, limit, Strategy::Walk(walk)).await?;
+    if rows.len() as i64 >= limit {
+        return Ok(DatePage { rows, resume: None });
+    }
+    let mut q: QueryBuilder<Postgres> = QueryBuilder::new("");
+    filters.push_walk_end(&mut q, sort.column(), after.map(|k| (k.at, k.id)), walk);
+    let end: Option<(Option<DateTime<Utc>>, Uuid, i64)> = q
+        .build_query_as()
+        .persistent(filters.persistent())
+        .fetch_optional(pool)
+        .await?;
+    let resume = match end {
+        Some((Some(at), id, walked)) if walked >= walk => Some(RecentKey { at, id }),
+        _ => None,
+    };
+    Ok(DatePage { rows, resume })
+}
+
+/// [`date_page_of`] for lists that never filter by `mentions:` or `axiom:` (feeds, fields, the
+/// home page): their pages always fill.
 pub async fn recent_page(
     pool: &PgPool,
     filters: &Filters,
@@ -133,16 +188,7 @@ pub async fn recent_page(
     after: Option<RecentKey>,
     limit: i64,
 ) -> Result<Vec<TheoremRow>, sqlx::Error> {
-    if !filters.reads_declarations() {
-        return date_page(pool, filters, sort, after, limit, Strategy::Plain).await;
-    }
-    if !query::few(pool, filters).await? {
-        let rows = date_page(pool, filters, sort, after, limit, Strategy::Walk).await?;
-        if rows.len() as i64 >= limit {
-            return Ok(rows);
-        }
-    }
-    date_page(pool, filters, sort, after, limit, Strategy::Matches).await
+    Ok(date_page_of(pool, filters, sort, after, limit).await?.rows)
 }
 
 async fn date_page(

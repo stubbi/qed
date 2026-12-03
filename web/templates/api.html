@@ -29,7 +29,7 @@ curl -s {{ origin }}/api/v1/theorems/{{ example }} | jq '{name, statement, statu
   <h2 id="errors">Errors</h2>
   <p>Every error is JSON with a code, a message and what to do next, and a status that matches the code:</p>
   <pre class="cmd" tabindex="0">{"error": {"code": "not_found", "message": "QED has no theorem Nat.foo in mathlib.", "next": "Search with GET /api/v1/theorems?q=Nat.foo. Only verified theorems are listed."}}</pre>
-  <p>Codes: <code>bad_request</code> 400, <code>not_found</code> 404, <code>invalid</code> 422 (with <code>fields</code>), <code>not_supported</code> 422, <code>rate_limited</code> 429, <code>unavailable</code> 503, <code>internal</code> 500.</p>
+  <p>Codes: <code>bad_request</code> 400, <code>not_found</code> 404, <code>invalid</code> 422 (with <code>fields</code>), <code>not_supported</code> 422, <code>timeout</code> 422 (a query stopped after 10 s: narrow it), <code>rate_limited</code> 429, <code>unavailable</code> 503, <code>internal</code> 500.</p>
 
   <h2 id="paging">Paging</h2>
   <p>Lists return <code>items</code>, <code>total</code> where it is cheap to count, and <code>next_cursor</code>. Pass the cursor back as <code>cursor</code> to get the next page. <code>limit</code> is at most 100.</p>

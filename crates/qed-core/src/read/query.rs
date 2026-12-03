@@ -3,7 +3,7 @@
 //! A query is words and qualifiers: `prime mentions:Real.sin mentions:Real.pi project:mathlib
 //! status:verified axiom:Classical.choice field:mathematics/number-theory`. [`parse`] splits the
 //! text; [`Filters::combine`] adds the qualifiers to the filters a caller passed as parameters;
-//! [`Filters::push_sql`] narrows `theorems t` by them; [`narrow`] decides how a list or search
+//! [`Filters::push_sql`] narrows `theorems t` by them; [`few`] and [`Strategy`] decide how a list
 //! reads them; [`explain`] says, for each result, what it matched. The site's search box,
 //! `GET /api/v1/theorems` and the MCP tool `search_theorems` all go through this module, so a
 //! qualifier means the same everywhere.
@@ -110,7 +110,7 @@ const QUALIFIERS: &str = "The qualifiers are mentions:, project:, status:, axiom
 pub const MAX_NAMES: usize = 20;
 
 /// The longest name a qualifier takes, in bytes.
-const MAX_NAME_BYTES: usize = 1024;
+pub const MAX_NAME_BYTES: usize = 1024;
 
 /// One qualifier as written: its key, one value, and where the value starts (a character
 /// position counted from 1).
@@ -146,6 +146,8 @@ pub struct QueryError {
     pub at: Option<usize>,
     pub message: String,
     pub next: String,
+    /// The next step over MCP, when it differs (a tool to call instead of a page to open).
+    pub next_mcp: Option<String>,
     pub did_you_mean: Vec<String>,
     /// True when the query is well formed and names something QED does not have (a field, a
     /// constant, an axiom): REST and MCP answer `not_found`, as for a project.
@@ -158,6 +160,7 @@ impl QueryError {
             at,
             message,
             next,
+            next_mcp: None,
             did_you_mean: Vec::new(),
             unknown: false,
         }
@@ -187,6 +190,9 @@ impl QueryError {
         };
         let mut e = QueryError::new(at, message, next);
         e.unknown = true;
+        if key == Key::Axiom {
+            e.next_mcp = Some("Give the axiom's full Lean name, such as Classical.choice or Lean.ofReduceBool. get_theorem lists the axioms a theorem rests on.".into());
+        }
         e
     }
 
@@ -271,26 +277,50 @@ fn split_outside_quotes(s: &str, sep: char) -> Vec<&str> {
 }
 
 /// A full Lean name as the export writes it: parts separated by dots, none empty, a `«…»` part
-/// closed, no space outside one.
+/// closed. Outside `«…»` a part holds no space and no punctuation an identifier cannot hold (Lean
+/// allows `_`, `'`, `!` and `?`); nowhere a control character, which no recorded name holds.
 pub fn is_lean_name(s: &str) -> bool {
-    if s.is_empty() || s.len() > MAX_NAME_BYTES {
-        return false;
+    name_problem(s).is_none()
+}
+
+/// Why `s` is not a name a qualifier takes, as the end of a sentence about it.
+fn name_problem(s: &str) -> Option<String> {
+    if s.len() > MAX_NAME_BYTES {
+        return Some(format!(
+            "is {} bytes long; QED takes names of at most 1,024 bytes",
+            s.len()
+        ));
+    }
+    let not = || Some("is not a Lean name".to_string());
+    if s.is_empty() {
+        return not();
     }
     let mut quoted = false;
     for c in s.chars() {
         match c {
-            '«' if quoted => return false,
+            c if c.is_control() => return not(),
+            '«' if quoted => return not(),
             '«' => quoted = true,
-            '»' if !quoted => return false,
+            '»' if !quoted => return not(),
             '»' => quoted = false,
-            c if !quoted && (c.is_whitespace() || c.is_control() || c == ',') => return false,
+            c if !quoted
+                && (c.is_whitespace()
+                    || (c.is_ascii_punctuation()
+                        && !matches!(c, '_' | '\'' | '!' | '?' | '.'))) =>
+            {
+                return not();
+            }
             _ => {}
         }
     }
-    !quoted
-        && split_outside_quotes(s, '.')
+    if quoted
+        || !split_outside_quotes(s, '.')
             .iter()
             .all(|p| !p.is_empty() && *p != "«»")
+    {
+        return not();
+    }
+    None
 }
 
 /// A name as the export writes it: Lean's `_root_.` prefix names the same constant without it.
@@ -448,7 +478,7 @@ fn check_value(key: Key, v: &str, at: usize) -> Result<(), QueryError> {
                     key.name()
                 )
             } else {
-                format!("{place} is not a Lean name.")
+                format!("{place} {}.", name_problem(v).unwrap_or_default())
             },
             format!(
                 "Give a full Lean name, such as {}; separate several with commas or repeat the qualifier. Write a part with spaces or commas as «…», as Lean does.",
@@ -529,9 +559,10 @@ pub struct Filters {
 /// them from the GIN indexes ([`Strategy::Matches`]).
 pub const FEW: i64 = 5000;
 
-/// With more matches than [`FEW`], a list by date first reads at most this many of the newest
-/// listed theorems for them ([`Strategy::Walk`]).
-pub const WALK_ROWS: i64 = 2000;
+/// With more matches than [`FEW`], a page of a list by date reads at most this many listed
+/// theorems in date order for them ([`Strategy::Walk`]); a page that does not fill in that stretch
+/// ends there, with a cursor that reads on.
+pub const WALK_ROWS: i64 = 20_000;
 
 /// One filter in force, as the search page shows it with a link that removes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -554,16 +585,17 @@ impl Filters {
         let mut out: Vec<String> = Vec::new();
         for v in items {
             let v = v.trim();
-            if !is_lean_name(v) {
+            if let Some(problem) = name_problem(v) {
+                let shown: String = v.chars().take(80).collect();
                 return Err(QueryError::new(
                     None,
                     if v.is_empty() {
                         format!("{} has an empty name.", key.name())
                     } else {
-                        format!("{} {v} is not a Lean name.", key.name())
+                        format!("{} {shown} {problem}.", key.name())
                     },
                     format!(
-                        "Give full Lean names, one per item or separated by commas, such as {}. Write a part with spaces or commas as «…».",
+                        "Give full Lean names, such as {}. Write a part with spaces or other punctuation as «…», as Lean does.",
                         key.example().split_once(':').map(|x| x.1).unwrap_or("")
                     ),
                 ));
@@ -652,7 +684,7 @@ impl Filters {
     }
 
     /// Whether `mentions` or `axiom` is in force: results then say what they matched, and lists
-    /// choose how to read them ([`narrow`]).
+    /// choose how to read them ([`few`], [`Strategy`]).
     pub fn reads_declarations(&self) -> bool {
         !self.mentions.is_empty() || !self.axioms.is_empty()
     }
@@ -737,8 +769,10 @@ impl Filters {
 
     /// [`Self::push_sql`] without the `mentions` and `axiom` predicates.
     fn push_base_sql(&self, b: &mut QueryBuilder<'_, Postgres>) {
+        // The project's visibility too, before any limit: a page chosen first and filtered after
+        // would come back short and end the list.
         b.push(format!(
-            " t.status in {LISTED_SQL} and t.visibility = 'public'"
+            " t.status in {LISTED_SQL} and t.visibility = 'public' and exists (select 1 from projects pv where pv.id = t.project_id and pv.visibility = 'public')"
         ));
         if let Some(s) = self
             .status
@@ -804,18 +838,19 @@ pub async fn few(pool: &PgPool, filters: &Filters) -> Result<bool, sqlx::Error> 
 
 /// How a list by date reads its filters. The planner cannot see how a constant's theorems spread
 /// over the date order: for a constant whose theorems are all old, its own plan walks the date
-/// index through nearly every listed theorem. So the walk is bounded, and the GIN indexes give
-/// the rest, at a cost that grows with the matches and never with the registry.
+/// index through nearly every listed theorem, and reading every match instead grows with the
+/// matches. So no page reads more than [`FEW`] matches or [`WALK_ROWS`] theorems.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Strategy {
     /// No `mentions` or `axiom`: one query in date order.
     Plain,
-    /// The newest [`WALK_ROWS`] listed theorems the other filters select, streamed: it stops at
-    /// the first `limit` that match. Exact when it fills the page, since the first matches in date
-    /// order are the newest.
-    Walk,
+    /// At most this many listed theorems the other filters select, in date order, streamed: it
+    /// stops at the first `limit` that match. What it returns is exact: the first matches in date
+    /// order are the newest. When it returns fewer than `limit`, [`Filters::push_walk_end`] says
+    /// where it stopped.
+    Walk(i64),
     /// Every match through the GIN indexes, the newest `limit` of them by a sort on `theorems`
-    /// alone, then their rows.
+    /// alone, then their rows. Only when [`few`] says there are at most [`FEW`].
     Matches,
 }
 
@@ -832,29 +867,20 @@ impl Filters {
         limit: i64,
         strategy: Strategy,
     ) {
-        let keyset = |b: &mut QueryBuilder<'_, Postgres>| {
-            if let Some((at, id)) = after {
-                b.push(format!(" and ({col}, t.id) < ("))
-                    .push_bind(at)
-                    .push(", ")
-                    .push_bind(id)
-                    .push(")");
-            }
-        };
         match strategy {
             Strategy::Plain => {
                 b.push(format!("{select} where"));
                 self.push_sql(b);
-                keyset(b);
+                push_keyset(b, col, after);
             }
-            Strategy::Walk => {
+            Strategy::Walk(rows) => {
                 b.push(
                     "with w as (select x.id from (select t.id, t.statement_constants, t.axioms from theorems t where",
                 );
                 self.push_base_sql(b);
-                keyset(b);
+                push_keyset(b, col, after);
                 b.push(format!(" order by {col} desc nulls last, t.id desc limit "))
-                    .push_bind(WALK_ROWS)
+                    .push_bind(rows)
                     .push(") x where true");
                 self.push_declaration_sql(b, "x");
                 b.push(" limit ")
@@ -866,7 +892,7 @@ impl Filters {
                     "with m as materialized (select t.id, {col} as at from theorems t where"
                 ));
                 self.push_sql(b);
-                keyset(b);
+                push_keyset(b, col, after);
                 b.push("), top as (select id from m order by at desc nulls last, id desc limit ")
                     .push_bind(limit)
                     .push(format!(") {select} where t.id in (select id from top)"));
@@ -874,6 +900,41 @@ impl Filters {
         }
         b.push(format!(" order by {col} desc nulls last, t.id desc limit "))
             .push_bind(limit);
+    }
+
+    /// The SQL of where a walk of `rows` theorems after `after` stops: the date and id of its last
+    /// row, and how many rows it read (fewer than `rows` at the end of the list). One read of the
+    /// date index, which covers both columns.
+    pub fn push_walk_end(
+        &self,
+        b: &mut QueryBuilder<'_, Postgres>,
+        col: &str,
+        after: Option<(DateTime<Utc>, Uuid)>,
+        rows: i64,
+    ) {
+        b.push(format!(
+            "select x.at, x.id, count(*) over () as walked from (select {col} as at, t.id from theorems t where"
+        ));
+        self.push_base_sql(b);
+        push_keyset(b, col, after);
+        b.push(format!(" order by {col} desc nulls last, t.id desc limit "))
+            .push_bind(rows)
+            .push(") x order by x.at asc nulls first, x.id asc limit 1");
+    }
+}
+
+/// Rows after `after` in the order `col` desc, id desc.
+fn push_keyset(
+    b: &mut QueryBuilder<'_, Postgres>,
+    col: &str,
+    after: Option<(DateTime<Utc>, Uuid)>,
+) {
+    if let Some((at, id)) = after {
+        b.push(format!(" and ({col}, t.id) < ("))
+            .push_bind(at)
+            .push(", ")
+            .push_bind(id)
+            .push(")");
     }
 }
 
@@ -1104,9 +1165,44 @@ mod tests {
         assert_eq!(p.qualifiers[1].value, "«a,b».c");
         assert!(is_lean_name("Nat.succ_le'"));
         assert!(is_lean_name("x₁.«a.b»"));
-        for bad in ["", ".a", "a.", "a..b", "a b", "«a", "a»", "a,b", "a.«»"] {
+        for bad in [
+            "",
+            ".a",
+            "a.",
+            "a..b",
+            "a b",
+            "«a",
+            "a»",
+            "a,b",
+            "a.«»",
+            "\"Real.sin\"",
+            "(Real.sin)",
+            "Real.sin:",
+            "Real;sin",
+            "«a\u{0}b»",
+            "a\u{7}b",
+        ] {
             assert!(!is_lean_name(bad), "{bad:?}");
         }
+        for good in [
+            "List.get!",
+            "Option.get?",
+            "Nat.succ_le'",
+            "«a, b».c",
+            "x₁",
+            "ℕ.foo",
+        ] {
+            assert!(is_lean_name(good), "{good:?}");
+        }
+        // Too long is said as too long.
+        let long = "A".repeat(3000);
+        assert_eq!(
+            name_problem(&long).unwrap(),
+            "is 3000 bytes long; QED takes names of at most 1,024 bytes"
+        );
+        assert_eq!(MAX_NAME_BYTES, 1024, "the message above names the limit");
+        let e = err(&format!("mentions:{long}"));
+        assert!(e.message.contains("at most 1,024 bytes"), "{}", e.message);
     }
 
     #[test]
@@ -1326,7 +1422,7 @@ mod tests {
             );
             b.sql().to_string()
         };
-        let walk = date(&f, Strategy::Walk);
+        let walk = date(&f, Strategy::Walk(WALK_ROWS));
         assert!(
             walk.starts_with("with w as (select x.id from (select t.id, t.statement_constants, t.axioms from theorems t where"),
             "{walk}"
