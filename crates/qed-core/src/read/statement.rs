@@ -6,10 +6,15 @@
 //! binder of its own, turns an unused hypothesis into an implication with its type in brackets,
 //! spells `Nat`, `Int`, `Rat`, `Real` and `Complex` as `ℕ`, `ℤ`, `ℚ`, `ℝ`, `ℂ` and ASCII notation
 //! as Unicode, writes `a ∉ b` as `¬a ∈ b`, drops brackets that change nothing, and writes `x.Prime`
-//! as `Nat.Prime x` when `x : ℕ`. It keeps the type of every binder (`∀`, `∃`, `fun`), and reads a
-//! binder's body as running to the end of its group, as Lean reads `∃ x, P x → Q`. A statement that
-//! is the negation of another, `¬ ∀ l, …`, has the shape `¬ ( S )` where `S` is the other's shape
-//! ([`negated`]).
+//! as `Nat.Prime x` when `x : ℕ`. It keeps the type of every binder (`∀`, `∃`, `fun`), and reads
+//! a binder's body as running to the end of its group, as Lean reads `∃ x, P x → Q`. A statement
+//! that is the negation of another, `¬ ∀ l, …`, has the shape `¬ ( S )` where `S` is the other's
+//! shape ([`negated`]).
+//!
+//! It reads Lean's `#check` forms as the engine prints them: a leading `Name :`, field notation on
+//! a list, a tuple or a term that starts with a bound variable (`(l ++ m).length` is
+//! `List.length (l ++ m)`), `max` and `min` as `Max.max` and `Min.min`, and `↑x`, `(↑x : T)` and
+//! `(x : T)` on a bound variable as one coercion, whose target is compared like a binder type.
 //!
 //! It does not unfold definitions, resolve `open` namespaces, apply coercions or infer a type the
 //! text leaves out, so equal shapes mean "the same text once these are set aside", never the same
@@ -518,7 +523,7 @@ pub fn shapes(text: &str) -> Option<Shape> {
         return None;
     }
     let all = normalise(&raw);
-    let mut t = &all[..];
+    let mut t = without_name(&all);
     let mut binders: Vec<Binder> = Vec::new();
     // Arguments before the colon.
     let mut i = 0;
@@ -529,15 +534,36 @@ pub fn shapes(text: &str) -> Option<Shape> {
         }
         i = end;
     }
-    if i > 0 {
-        if !t.get(i).is_some_and(|x| x.is(":")) {
-            return None;
-        }
+    if i > 0 && t.get(i).is_some_and(|x| x.is(":")) {
         t = &t[i + 1..];
+    } else if i > 0 {
+        // Not a telescope: a term that starts with a bracket, such as `[1, 2].length = 2`.
+        binders.clear();
     } else if t.first().is_some_and(|x| x.is(":")) {
         t = &t[1..];
     }
     shape_of(binders, t).map(|m| Shape::from_marked(&m))
+}
+
+/// `t` without a leading declaration name, as `#check` prints one: `Name : type`, `@Name : type`
+/// and `Name (x : T) : type`.
+fn without_name(t: &[Tok]) -> &[Tok] {
+    let start = usize::from(t.first().is_some_and(|x| x.is("@")));
+    if !matches!(t.get(start), Some(Tok::Ident(n)) if n != "fun") {
+        return t;
+    }
+    let mut j = start + 1;
+    while let Some(e) = t.get(j).and_then(|_| group_end(t, j)) {
+        if binder_group(&t[j..e]).is_none() {
+            return t;
+        }
+        j = e;
+    }
+    if t.get(j).is_some_and(|x| x.is(":")) {
+        &t[start + 1..]
+    } else {
+        t
+    }
 }
 
 /// The shape of a body under a telescope of binders.
@@ -833,6 +859,44 @@ fn rename(
                 continue;
             }
         }
+        if matches!(tok.text(), "(" | "[")
+            && let Some(e) = group_end(t, i)
+        {
+            if tok.is("(")
+                && let Some(c) = coercion(&t[i + 1..e - 1], &names, &types, next)
+            {
+                out.push(c);
+                i = e;
+                continue;
+            }
+            if let Some((fields, after)) = fields_after(t, e)
+                && let Some(ns) = group_namespace(&t[i..e], &types)
+            {
+                let mut cur = rename(&t[i..e], &names, &types, next);
+                for (k, f) in fields.iter().enumerate() {
+                    cur = if k == 0 {
+                        format!("{ns}.{f} {cur}")
+                    } else {
+                        format!("{ns}.{f} ( {cur} )")
+                    };
+                }
+                out.push(if is_argument(out.last()) {
+                    format!("( {cur} )")
+                } else {
+                    cur
+                });
+                i = after;
+                continue;
+            }
+        }
+        if tok.is("↑") && i + 1 < t.len() {
+            // `↑x` as Lean prints a coercion: its target is not written.
+            let e = group_end(t, i + 1).unwrap_or(i + 2);
+            let x = rename(&t[i + 1..e], &names, &types, next);
+            out.push(format!("( ↑ {x} : {} )", slot("_")));
+            i = e;
+            continue;
+        }
         match tok {
             Tok::Ident(s) => out.push(resolve(s, &names, &types, out.last())),
             Tok::Sym(s) => out.push(s.clone()),
@@ -840,6 +904,63 @@ fn rename(
         i += 1;
     }
     out.join(" ")
+}
+
+/// `↑x : T` or `x : T` with `x` bound, inside brackets: a coercion, written `( ↑ x : T )` with its
+/// target as a slot, so that Lean's `↑x`, the engine's `(↑x : T)` and `(x : T)` meet.
+fn coercion(
+    inner: &[Tok],
+    names: &HashMap<String, String>,
+    types: &HashMap<String, Option<String>>,
+    next: &mut usize,
+) -> Option<String> {
+    let c = first_top_level(inner, ":")?;
+    let (left, target) = (&inner[..c], &inner[c + 1..]);
+    let x = match left {
+        [up, rest @ ..] if up.is("↑") && !rest.is_empty() => {
+            let one = rest.len() == 1 || group_end(rest, 0) == Some(rest.len());
+            one.then_some(rest)?
+        }
+        [Tok::Ident(n)] if names.contains_key(n) => left,
+        _ => return None,
+    };
+    if target.is_empty() {
+        return None;
+    }
+    let x = rename(x, names, types, next);
+    let target = rename(target, names, types, next);
+    Some(format!("( ↑ {x} : {} )", slot(&target)))
+}
+
+/// The fields of dot notation right after a bracket group that ends at `e`: `(l ++ m).length` and
+/// `[1, 2].length`. Returns them and the index after them.
+fn fields_after(t: &[Tok], e: usize) -> Option<(Vec<String>, usize)> {
+    if !t.get(e)?.is(".") {
+        return None;
+    }
+    match t.get(e + 1)? {
+        Tok::Ident(f) if f.chars().next().is_some_and(char::is_alphabetic) => {
+            Some((f.split('.').map(String::from).collect(), e + 2))
+        }
+        _ => None,
+    }
+}
+
+/// The namespace dot notation on a bracket group resolves to, as far as QED can tell without
+/// elaborating: `List` for a list literal, `Prod` for a tuple, and the namespace of a bound
+/// variable the term starts with (`(l ++ m)` with `l : List ℕ`).
+fn group_namespace(g: &[Tok], types: &HashMap<String, Option<String>>) -> Option<String> {
+    let inner = &g[1..g.len() - 1];
+    if g[0].is("[") {
+        return Some("List".into());
+    }
+    if first_top_level(inner, ",").is_some() {
+        return Some("Prod".into());
+    }
+    match inner.first()? {
+        Tok::Ident(n) => types.get(n.split('.').next()?).cloned().flatten(),
+        _ => None,
+    }
 }
 
 /// One group of a binder: its names, its type, and a relation that bounds it (`∀ x ∈ s,`).
@@ -925,6 +1046,12 @@ fn resolve(
     if let Some(p) = names.get(s) {
         return p.clone();
     }
+    // Lean prints `max a b` and `min a b`; the engine writes the functions out.
+    match s {
+        "max" => return "Max.max".into(),
+        "min" => return "Min.min".into(),
+        _ => {}
+    }
     let Some((head, fields)) = s.split_once('.') else {
         return s.to_string();
     };
@@ -944,7 +1071,17 @@ fn resolve(
             format!("{ns}.{f} ( {cur} )")
         };
     }
-    let argument = before
+    if is_argument(before) {
+        format!("( {cur} )")
+    } else {
+        cur
+    }
+}
+
+/// Whether a term after `before` is an argument of an application, so that Lean prints brackets
+/// around an application in its place: `f (List.reverse l)`.
+fn is_argument(before: Option<&String>) -> bool {
+    before
         .and_then(|b| b.split_whitespace().last())
         .is_some_and(|w| {
             matches!(w, ")" | "]")
@@ -954,8 +1091,7 @@ fn resolve(
                     .next()
                     .is_some_and(|c| c.is_alphanumeric() || c == '_')
                     && !matches!(w, "fun" | "then" | "else" | "if" | "in"))
-        });
-    if argument { format!("( {cur} )") } else { cur }
+        })
 }
 
 /// How alike two shapes are, from 0 to 1: the Dice coefficient of their token pairs.
@@ -1131,6 +1267,43 @@ mod tests {
             "theorem «my theorem» (n : Nat) : n + 0 = n",
             "∀ (n : Nat), n + 0 = n",
         ),
+        // UX3-2: Lean's `#check` and infoview forms, beside the engine's text.
+        (
+            "∀ (l m : List Nat), (l ++ m).length = l.length + m.length",
+            "∀ (l m : List Nat), List.length (l ++ m) = List.length l + List.length m",
+        ),
+        (
+            "theorem t : [1, 2, 3].length = 3",
+            "List.length [1, 2, 3] = 3",
+        ),
+        (
+            "theorem t (x : ℕ) (f : ℕ → ℕ) : (x, f x).fst = x",
+            "∀ (x : Nat) (f : Nat → Nat), Prod.fst (x, f x) = x",
+        ),
+        (
+            "∀ (a b : Nat), max a b = max b a",
+            "∀ (a b : Nat), Max.max a b = Max.max b a",
+        ),
+        (
+            "theorem t (a b : ℕ) : min a b ≤ a",
+            "∀ (a b : Nat), Min.min a b ≤ a",
+        ),
+        (
+            "Arith.two_mul' : ∀ (n : Nat), 2 * n = n + n",
+            "∀ (n : Nat), 2 * n = n + n",
+        ),
+        (
+            "@Arith.two_mul' : ∀ (n : Nat), 2 * n = n + n",
+            "∀ (n : Nat), 2 * n = n + n",
+        ),
+        (
+            "Arith.two_mul' (n : ℕ) : 2 * n = n + n",
+            "∀ (n : Nat), 2 * n = n + n",
+        ),
+        (
+            "theorem t (n : ℕ) : -(n : ℤ) + (n : ℤ) = 0",
+            "∀ (n : Nat), -(↑n : Int) + (↑n : Int) = 0",
+        ),
     ];
 
     #[test]
@@ -1156,6 +1329,15 @@ mod tests {
         (
             "theorem t : (fun (x : ℕ) => x + 1) 0 = 1",
             "(fun x => x + 1) 0 = 1",
+        ),
+        // UX3-2: Lean prints a coercion without its target, the engine with it.
+        (
+            "theorem t (n : ℕ) : -↑n + ↑n = 0",
+            "∀ (n : Nat), -(↑n : Int) + (↑n : Int) = 0",
+        ),
+        (
+            "∀ (n : Nat) (i : Fin (n + 1)), ↑i < n + 1",
+            "∀ (n : Nat) (i : Fin (n + 1)), (↑i : Nat) < n + 1",
         ),
     ];
 
@@ -1207,6 +1389,11 @@ mod tests {
         (
             "theorem t : (fun (x : ℤ) => x + 1) 0 = 1",
             "(fun (x : Nat) => x + 1) 0 = 1",
+        ),
+        // A coercion to another type.
+        (
+            "theorem t (n : ℕ) : -(n : ℝ) + (n : ℝ) = 0",
+            "∀ (n : Nat), -(↑n : Int) + (↑n : Int) = 0",
         ),
     ];
 

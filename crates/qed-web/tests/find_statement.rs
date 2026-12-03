@@ -66,6 +66,14 @@ const STORED: &[&str] = &[
     "¬∃ n, n + 1 = 0",
     "∃ (x : Int), x < 0",
     "∃ x, x < 0",
+    // UX3-2: the engine's text of theorems Lean prints with field notation, `max`, `min` and `↑`.
+    "∀ (l m : List Nat), List.length (l ++ m) = List.length l + List.length m",
+    "List.length [1, 2, 3] = 3",
+    "∀ (x : Nat) (f : Nat → Nat), Prod.fst (x, f x) = x",
+    "∀ (a b : Nat), Max.max a b = Max.max b a",
+    "∀ (a b : Nat), Min.min a b ≤ a",
+    "∀ (n : Nat), -(↑n : Int) + (↑n : Int) = 0",
+    "∀ (n : Nat), 2 * n = n + n",
 ];
 
 /// The pair's disproof the seed turns one theorem into.
@@ -109,6 +117,22 @@ const AGREES: &[(&str, usize)] = &[
     ("theorem t : ∀ n, n + 0 = n", 4),
     ("theorem t : ∀ a b, a + b = b + a", 0),
     ("theorem t : ∀ n, n * 1 = n", 3),
+];
+
+/// UX3-2: each theorem as Lean 4.36's `#check` or infoview prints it.
+const CHECK_FORMS: &[(&str, usize)] = &[
+    (
+        "∀ (l m : List Nat), (l ++ m).length = l.length + m.length",
+        10,
+    ),
+    ("theorem t : [1, 2, 3].length = 3", 11),
+    ("theorem t (x : ℕ) (f : ℕ → ℕ) : (x, f x).fst = x", 12),
+    ("∀ (a b : Nat), max a b = max b a", 13),
+    ("theorem t (a b : ℕ) : min a b ≤ a", 14),
+    ("theorem t (n : ℕ) : -↑n + ↑n = 0", 15),
+    ("theorem t (n : ℕ) : -(n : ℤ) + (n : ℤ) = 0", 15),
+    ("Arith.two_mul' : ∀ (n : Nat), 2 * n = n + n", 16),
+    ("@Arith.two_mul' : ∀ (n : Nat), 2 * n = n + n", 16),
 ];
 
 /// SEO3-1, AGT3-1 and UX3-1: inputs that are neither the same statement as, nor the negation of,
@@ -283,6 +307,16 @@ async fn statements_as_people_write_them_find_candidates_never_claims() {
                 .unwrap_or_else(|| panic!("{how} {asked}: expected {want} in similar: {v}"));
             assert_eq!(m["match"], "similar_statement", "{how} {asked}: {v}");
             assert!(m["score"].as_f64().is_some_and(|s| s > 0.5), "{v}");
+        }
+    }
+    for (asked, k) in CHECK_FORMS {
+        let want = &picked[*k].1;
+        for (how, v) in both(asked).await {
+            assert!(
+                matched(&v, "similar", want).is_some(),
+                "{how} {asked}: expected {want} ({}): {v}",
+                STORED[*k]
+            );
         }
     }
     for (asked, k) in NEITHER {
