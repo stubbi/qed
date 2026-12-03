@@ -8,7 +8,7 @@ Status: draft of 2 Dec 2026. Decisions in `docs/decisions/`.
 | --- | --- | --- |
 | Source | Where candidates come from: a library (Mathlib), a package index (Reservoir), a public repository, direct submissions | `/s/{source}` |
 | Project | A Lean project: a git repository with a `lean-toolchain` and a Lake manifest | `/p/{project}` |
-| Build | A project at one commit, built in one environment | `/p/{project}/b/{commit}` |
+| Build | A project at one commit and toolchain; each run names the environment it used | `/p/{project}/b/{commit}?toolchain=…` |
 | Declaration | One theorem, lemma or definition in a build, with its exact type, axioms and source position | |
 | Theorem | The stable page for a named result in a project, across builds | `/t/{project}/{Lean.Name}` |
 | Pair | A challenge (a statement file) and a solution (a proof file) checked against it | `/t/{project}/{Lean.Name}` too |

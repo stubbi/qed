@@ -3,7 +3,7 @@
 <div class="stack-l">
 <header class="stack">
   <p class="eyebrow">Build of <a href="{{ project_href }}">{{ project }}</a></p>
-  <h1 class="mono">{{ commit }}</h1>
+  <h1 class="mono">{{ commit }} with {{ lean }}</h1>
   <dl class="kv small">
     <dt>Commit</dt><dd>{% if let Some(h) = commit_href %}<a href="{{ h }}"><code>{{ commit }}</code></a>{% else %}<code>{{ commit }}</code>{% endif %}</dd>
     <dt>Toolchain</dt><dd><code>{{ toolchain }}</code></dd>

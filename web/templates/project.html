@@ -74,7 +74,7 @@
   <header><h2 id="h-builds">Builds</h2></header>
   <div class="tablewrap"><table class="stackable">
     <thead><tr><th>Commit</th><th>Toolchain</th><th>Built</th></tr></thead>
-    <tbody>{% for b in builds %}<tr><td><a href="{{ b.href }}"><code>{{ b.commit }}</code></a></td><td data-l="Toolchain">{{ b.toolchain }}</td><td data-l="Built">{{ b.date }}</td></tr>{% endfor %}</tbody>
+    <tbody>{% for b in builds %}<tr><td><a href="{{ b.href }}"><code>{{ b.commit }}</code><span class="sr-only"> with {{ b.toolchain }}</span></a></td><td data-l="Toolchain">{{ b.toolchain }}</td><td data-l="Built">{{ b.date }}</td></tr>{% endfor %}</tbody>
   </table></div>
 </section>
 {%- endif %}

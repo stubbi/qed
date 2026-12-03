@@ -429,6 +429,8 @@ pub struct BuildPage {
     pub project: String,
     pub project_href: String,
     pub commit: String,
+    /// The toolchain as the heading names it: `Lean 4.36.0`.
+    pub lean: String,
     pub commit_href: Option<String>,
     pub toolchain: String,
     pub environment: String,
@@ -438,7 +440,8 @@ pub struct BuildPage {
 
 #[derive(Deserialize, Default)]
 pub struct BuildQuery {
-    /// Only for a commit built with several toolchains: which one.
+    /// The toolchain of one build of the commit, as `leanprover/lean4:v4.36.0` or `v4.36.0`.
+    /// Every link QED makes to a build carries it; a commit built with several toolchains needs it.
     pub toolchain: Option<String>,
 }
 
@@ -473,6 +476,11 @@ pub async fn build(
                     registry::BuildMatch::Commits { builds, .. } => builds,
                     registry::BuildMatch::None => vec![],
                 };
+                let commits = builds
+                    .iter()
+                    .map(|b| b.commit.as_str())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len();
                 return Err(match (&toolchain, builds.is_empty()) {
                     (Some(t), false) => PageError::not_found_choose(
                         format!(
@@ -481,7 +489,11 @@ pub async fn build(
                             util::clip(&commit, 80),
                             util::clip(t, 80)
                         ),
-                        "These are the builds of that commit.",
+                        if commits > 1 {
+                            "These are the builds of the commits that start with it."
+                        } else {
+                            "These are the builds of that commit."
+                        },
                         build_choices(&p, &builds),
                     ),
                     _ => PageError::not_found(
@@ -526,7 +538,9 @@ pub async fn build(
         // Every link QED makes to a build names its toolchain (util::build_path), and so does
         // the page's own address.
         let canonical = util::build_path(&p.slug, &b.commit, &b.toolchain);
-        let title = format!("{} at {}", p.name, util::short(&b.commit, 12));
+        // Two builds of one commit differ by their toolchain, so the title names it.
+        let lean = util::lean_version(&b.toolchain);
+        let title = format!("{} at {} with {lean}", p.name, util::short(&b.commit, 12));
         let meta = Meta::new(
             &st,
             &canonical,
@@ -542,7 +556,10 @@ pub async fn build(
         let crumbs = vec![
             ("QED".to_string(), "/".to_string()),
             (p.name.clone(), base.clone()),
-            (util::short(&b.commit, 12), canonical.clone()),
+            (
+                format!("{} with {lean}", util::short(&b.commit, 12)),
+                canonical.clone(),
+            ),
         ];
         let page = BuildPage {
             meta,
@@ -554,6 +571,7 @@ pub async fn build(
                 .as_deref()
                 .and_then(|r| util::commit_url(r, &b.commit)),
             commit: b.commit.clone(),
+            lean: lean.clone(),
             toolchain: b.toolchain.clone(),
             environment: b.environment_id.clone().unwrap_or_default(),
             packages: b
@@ -613,13 +631,14 @@ fn build_choices(p: &registry::Project, builds: &[registry::Build]) -> Vec<super
                 _ => "no public run yet".to_string(),
             };
             super::Choice {
-                label: format!("{} at {}", p.name, b.commit),
-                href: util::build_path(&p.slug, &b.commit, &b.toolchain),
-                detail: format!(
-                    "{}, recorded {}; {run}.",
-                    util::lean_version(&b.toolchain),
-                    util::day(&b.created_at)
+                label: format!(
+                    "{} at {} with {}",
+                    p.name,
+                    b.commit,
+                    util::lean_version(&b.toolchain)
                 ),
+                href: util::build_path(&p.slug, &b.commit, &b.toolchain),
+                detail: format!("Recorded {}; {run}.", util::day(&b.created_at)),
             }
         })
         .collect()

@@ -814,7 +814,15 @@ async fn several_builds_are_named_never_chosen() {
     );
     let newest = format!("href=\"/p/mathlib/b/{NEWEST}?toolchain={V436}\"");
     assert!(r.body.contains(&newest));
-    assert!(r.body.contains("Lean 4.36.0, recorded"), "{}", r.body);
+    // Each link names its toolchain, so that two builds of one commit never read alike (review
+    // round 3, R3-3).
+    assert!(
+        r.body
+            .contains(&format!("Mathlib at {NEWEST} with Lean 4.36.0</a>")),
+        "{}",
+        r.body
+    );
+    assert!(r.body.contains("Recorded "), "{}", r.body);
     assert!(
         r.body.contains("its newest run: passed on 1 Dec 2026"),
         "{}",
@@ -859,6 +867,22 @@ async fn several_builds_are_named_never_chosen() {
     assert_eq!(
         mcp["structuredContent"]["error"]["next"],
         "Call get_build with toolchain. The build whose newest run passed is toolchain \"leanprover/lean4:v4.36.0\"."
+    );
+    // The page's 404 for a toolchain no build of the digits has says whose builds it lists
+    // (R3-4): here the digits fit two commits.
+    let r = a.get("/p/mathlib/b/fc4f59e?toolchain=v9").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert!(
+        r.body
+            .contains("These are the builds of the commits that start with it."),
+        "{}",
+        r.body
+    );
+    let r = a.get(&format!("/p/mathlib/b/{NEWEST}?toolchain=v9")).await;
+    assert!(
+        r.body.contains("These are the builds of that commit."),
+        "{}",
+        r.body
     );
     assert_eq!(
         e["did_you_mean"],
@@ -1134,8 +1158,11 @@ async fn every_link_qed_makes_to_a_build_names_its_toolchain() {
         let r = a.get(row).await;
         assert_eq!(r.status, StatusCode::OK, "{row}");
     }
+    // The project page's link text names the toolchain for a screen reader (R3-3).
+    assert!(project.contains("<span class=\"sr-only\"> with Lean 4.99.0</span>"));
     // A run's subject: its own build, on the page and in the run's record, which names the
-    // toolchain so that an agent reads the build directly (R3-2).
+    // toolchain so that an agent reads the build directly (R3-2). Each build page's title and
+    // heading name its toolchain (R3-3).
     for (run, toolchain, version) in [(&run_436, V436, "v4.36.0"), (&run_499, v499, "v4.99.0")] {
         let page = a.get(&format!("/v/{run}")).await.body;
         let subject = format!("/p/mathlib/b/{NEWEST}?toolchain={toolchain}");
@@ -1143,6 +1170,18 @@ async fn every_link_qed_makes_to_a_build_names_its_toolchain() {
         let r = a.get(&subject).await;
         assert_eq!(r.status, StatusCode::OK);
         assert!(r.body.contains(&format!("leanprover/lean4:{version}")));
+        let lean = format!("Lean {}", &version[1..]);
+        assert!(
+            r.body
+                .contains(&format!("<title>Mathlib at fc4f59e577fe with {lean}")),
+            "{}",
+            r.body
+        );
+        assert!(
+            r.body.contains(&format!("{NEWEST} with {lean}</h1>")),
+            "{}",
+            r.body
+        );
         let record = json(&get(&a, &format!("/api/v1/verifications/{run}?fields=subject")).await);
         let subject = &record["subject"];
         assert_eq!(subject["toolchain"], format!("leanprover/lean4:{version}"));
