@@ -85,10 +85,11 @@ when, with the disproof and any extra axioms named.
 
 ## Use a theorem in a Lean project
 
-A listed theorem's record has `use`, the lines its page shows under "Use it": the `require` entry
-for `lakefile.toml` and for `lakefile.lean`, pinned to the verified commit, the `import` of the
-module that declares it, a `#check` line, and the `lean-toolchain` line the depending project
-needs. `note` says what to do with them.
+A listed theorem's record has `use`, the lines its page shows under "Use it": the
+`lean-toolchain` line your project needs, the `require` entry for `lakefile.toml` and for
+`lakefile.lean`, pinned to the verified commit, the `lake update` command that fetches it, the
+`import` of the module that declares the theorem, and a `#check` line. `note` says what to do with
+them, in that order, and why a line is null.
 
 ```console
 $ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_primes | jq '.use'
@@ -96,11 +97,12 @@ $ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_prim
   "package": "mathlib",
   "require_toml": "[[require]]\nname = \"mathlib\"\ngit = \"https://github.com/leanprover-community/mathlib4\"\nrev = \"fc4f59e577feb1a4956671bc04ac18aaaf8cd842\"",
   "require_lean": "require mathlib from git\n  \"https://github.com/leanprover-community/mathlib4\" @ \"fc4f59e577feb1a4956671bc04ac18aaaf8cd842\"",
+  "update": "lake update mathlib",
   "import": "import Mathlib.Data.Nat.Prime.Infinite",
   "check": "#check @Nat.exists_infinite_primes",
   "lean_toolchain": "leanprover/lean4:v4.36.0",
   "library": true,
-  "note": "Add require_toml to lakefile.toml, or require_lean to lakefile.lean, then run `lake update mathlib`. Put lean_toolchain in the project's lean-toolchain file and import in a Lean file."
+  "note": "Put lean_toolchain in your project's lean-toolchain file first. Then add require_toml to lakefile.toml, or require_lean to lakefile.lean, and run update. Write import in a Lean file; check prints the statement."
 }
 
 $ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_primes | jq -r '.use.require_toml'
@@ -110,17 +112,22 @@ git = "https://github.com/leanprover-community/mathlib4"
 rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
 ```
 
-`package` is the name the project's own lakefile declares at that commit: the `name` in
-`lakefile.toml`, or the name after `package` in `lakefile.lean`. QED's run reads it from the
-lakefile when it fetches the project and records it with the run. QED never guesses it. A run made
-before QED recorded it, or a lakefile whose name QED cannot read, has `package`, `require_toml` and
-`require_lean` null, and `note` says where to find the name. They are null too when the project has
-no repository address. `lean_toolchain` is the toolchain QED verified the project with, which is
-the line in the project's own `lean-toolchain` file: Lake builds a dependency with the depending
-project's Lean version. `import` or `check` is null when Lean source cannot spell the module or the
-name. For a challenge and solution pair, `library` is false and every line is null: the files are
-not a library, and `pair_files` or the run's files hold them. A theorem that is not listed has
-`use: null`.
+`package` is the name the project's lakefile declares at that commit, as QED's reader found it:
+the `name` in `lakefile.toml`, or the name after the `package` command in `lakefile.lean`. The
+reader runs in the sandbox of the run's fetch step, before any of the project's code runs, and the
+run records what it found ([verification.md](verification.md#the-trust-boundary)). QED never
+guesses a package name. A run made before QED recorded it, or a lakefile whose name QED cannot
+read, has `package`, `require_toml`, `require_lean` and `update` null, and `note` says where to
+find the name. They are null too when the project has no repository address. In `require_lean` a
+name is bare when Lean reads it as an identifier, and in `«»` otherwise, for example
+`require «lean4-example»`. `update` is quoted for a POSIX shell.
+
+`lean_toolchain` is the toolchain QED verified the project with, which is the line in the
+project's own `lean-toolchain` file: Lake builds a dependency with your project's Lean version, so
+set it before `update`. `import` or `check` is null when Lean source cannot spell the module or the
+name, and `note` then says so. For a challenge and solution pair, `library` is false and every line
+is null: the files are not a library, and `pair_files` or the run's files hold them. A theorem that
+is not listed has `use: null`.
 
 ## Has this been proved already?
 

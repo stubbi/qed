@@ -64,16 +64,17 @@ The page a mathematician lands on from a search. In order:
    entry. A run whose statement differed from today's says so.
 8. Proof source at the verified commit; "Uses" (listed theorems first); "Used by"; related
    statements.
-9. Use it: the `require` entry for `lakefile.toml` and for `lakefile.lean`, pinned to the verified
-   commit with the package name the project's lakefile declares, then the `import` line, a
-   `#check @Name` line and the `lean-toolchain` line, each with a copy button. The package name is
-   the one the run's fetch step read ([verification.md](verification.md#the-trust-boundary)); a run
-   made before QED recorded it, or a lakefile whose name QED cannot read, gives no `require` entry,
-   and the block says where the name is. QED never guesses it. A project with no repository
-   address gets no `require` entry either. For a challenge and solution pair the block says that
-   the files are not a library and links them. `crates/qed-web/src/lake.rs` writes the lines for
-   the page, its markdown copy, the API and MCP, and escapes every value for TOML, Lean and the
-   shell.
+9. Use it: the `lean-toolchain` line first, then the `require` entry for `lakefile.toml` and for
+   `lakefile.lean`, pinned to the verified commit with the package name the project's lakefile
+   declares, `lake update`, the `import` line and a `#check @Name` line, each block with a copy
+   button. The package name is the one QED's reader found in the run's fetch sandbox
+   ([verification.md](verification.md#the-trust-boundary)); a run made before QED recorded it, or
+   a lakefile whose name QED cannot read, gives no `require` entry, and the block says where the
+   name is. QED never guesses it. A project with no repository address gets no `require` entry
+   either, and a missing import or `#check` line comes with the reason. For a challenge and
+   solution pair the block says that the files are not a library and links them.
+   `crates/qed-web/src/lake.rs` writes the lines for the page, its markdown copy, the API and MCP,
+   and escapes every value for TOML, Lean and the shell.
 10. Check it yourself: commands that need only Lean's tools, ending with the attestation's hash.
 11. Citation (BibTeX and plain text) and the badge.
 
