@@ -296,5 +296,19 @@ async fn the_authors_docstring_is_not_in_qeds_structured_data() {
         !ld.contains("Collatz"),
         "the docstring is in QED's metadata: {v}"
     );
+    // SEO3-7: a list row names the text as the docstring it is, as the page does.
+    // The start of the name lists it; the whole name would open its page.
+    let rows = a
+        .get(&format!(
+            "/search?q={}",
+            qed_web::util::seg(&name[..name.len() - 2])
+        ))
+        .await;
+    assert!(rows.body.contains(claim), "the search lists it");
+    assert!(
+        rows.body.contains("(from the author's docstring)"),
+        "the row's label"
+    );
+    assert!(!rows.body.contains("the author's title"), "the row's label");
     db.drop().await;
 }

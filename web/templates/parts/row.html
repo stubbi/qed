@@ -2,7 +2,7 @@
   {{ row.strip|safe }}
   <div class="tn"><a href="{{ row.href }}">{{ row.name_html|safe }}</a></div>
   {%- if let Some(t) = row.title %}
-  <div class="tt">{{ t }} <span class="who">(the author's title)</span></div>
+  <div class="tt">{{ t }} <span class="who">(from the author's docstring)</span></div>
   {%- endif %}
   {%- if !row.statement.is_empty() %}
   <div class="ts">{{ row.statement }}</div>

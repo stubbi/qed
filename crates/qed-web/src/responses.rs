@@ -306,7 +306,7 @@ pub struct TheoremRecord {
     pub kind: String,
     pub type_sha256: Option<String>,
     pub statement_sha256: Option<String>,
-    /// The author's title.
+    /// The first paragraph of the author's docstring: the author's words, not QED's.
     pub title: Option<String>,
     /// The author's docstring.
     pub docstring: Option<String>,
