@@ -482,12 +482,24 @@ impl Described {
 /// cut to [`MAX_DOC_BYTES`], without following a link. A line that does not parse is an error: the
 /// file says which declarations the run lists, so it is read whole or not at all.
 pub fn read_described(path: &std::path::Path) -> Result<Vec<Described>, String> {
+    read_described_within(path, MAX_DESCRIBE_BYTES).map(|(lines, _)| lines)
+}
+
+/// [`read_described`], with the SHA-256 of the bytes it read and accepted: the digest a run seals.
+/// It comes from the same descriptor, so it is never the digest of a link's target, of a FIFO or of
+/// a file past the size cap; a file the reader refuses has no digest.
+pub fn read_described_sealed(path: &std::path::Path) -> Result<(Vec<Described>, String), String> {
     read_described_within(path, MAX_DESCRIBE_BYTES)
 }
 
-/// [`read_described`] for a file of at most `max_bytes`. What it keeps of each line is bounded too:
-/// a docstring is cut, binder names are cut, and a type with more binders than QED takes keeps none.
-fn read_described_within(path: &std::path::Path, max_bytes: u64) -> Result<Vec<Described>, String> {
+/// [`read_described_sealed`] for a file of at most `max_bytes`. What it keeps of each line is
+/// bounded too: a docstring is cut, binder names are cut, and a type with more binders than QED
+/// takes keeps none.
+fn read_described_within(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<(Vec<Described>, String), String> {
+    use sha2::{Digest, Sha256};
     use std::io::{BufRead, Read};
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
@@ -503,6 +515,7 @@ fn read_described_within(path: &std::path::Path, max_bytes: u64) -> Result<Vec<D
     let mut buf = Vec::new();
     let mut line = 0u64;
     let mut total = 0u64;
+    let mut digest = Sha256::new();
     loop {
         buf.clear();
         let n = std::io::Read::by_ref(&mut r)
@@ -525,6 +538,7 @@ fn read_described_within(path: &std::path::Path, max_bytes: u64) -> Result<Vec<D
                 "line {line} of the declaration list is longer than {MAX_DESCRIBE_LINE} bytes"
             ));
         }
+        digest.update(&buf);
         if buf.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
         }
@@ -535,7 +549,7 @@ fn read_described_within(path: &std::path::Path, max_bytes: u64) -> Result<Vec<D
         }
         out.push(d);
     }
-    Ok(out)
+    Ok((out, hex::encode(digest.finalize())))
 }
 
 /// Cut a docstring to [`MAX_DOC_BYTES`] at a character boundary, and say so.
@@ -821,7 +835,7 @@ mod tests {
         std::fs::write(&p, format!("{{\"parts\":[{deep}]}}\n")).unwrap();
         assert!(read_described(&p).unwrap_err().contains("parts"));
         std::fs::write(&p, "{\"parts\":[\"A\"]}\n".repeat(100)).unwrap();
-        assert_eq!(read_described_within(&p, 2000).unwrap().len(), 100);
+        assert_eq!(read_described_within(&p, 2000).unwrap().0.len(), 100);
         assert!(
             read_described_within(&p, 1000)
                 .unwrap_err()

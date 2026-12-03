@@ -152,6 +152,29 @@ pub fn read_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The SHA-256 of a regular file written by untrusted code, opened as [`read_capped`] opens it; an
+/// error for a link, a FIFO, anything that is not a regular file, or a file longer than `cap`.
+pub fn sha256_capped(path: &Path, cap: u64) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = open_regular(path)?.take(cap.saturating_add(1));
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > cap {
+            return Err(std::io::Error::other("longer than the cap"));
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
 /// Open a regular file written by untrusted code for reading, without following a link.
 /// `O_NONBLOCK` keeps `open` from waiting on a FIFO for a writer, and the type check then refuses
 /// it. Once the descriptor is known to be a regular file the flag is cleared, so that a file system

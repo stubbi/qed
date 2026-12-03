@@ -28,7 +28,7 @@ and kinds, and `deprecated` attribute shown with each; kinds, hashes, axioms, st
 verdicts come from the export and the kernels ([Listing](#listing)). A deprecation is metadata about
 the source: it is shown, returned and used to rank search results. It decides no verdict, no
 listing and no rename, and it is in no declaration hash. The analyze step seals the describe file's
-SHA-256 (`describe_sha256`), which witnesses compare like every `*sha256` output. Besides those
+SHA-256 (`describe_sha256`), which witnesses do not compare ([Witnesses](#witnesses)). Besides those
 three, it reads configuration, display data and one answer about the repository's history, each
 read without following a link, with a size cap, and never as a reason to pass:
 
@@ -65,7 +65,11 @@ read without following a link, with a size cap, and never as a reason to pass:
   ([Re-verification](#re-verification), ADR 0106); it makes no pass, changes no verdict and is in
   no hash QED compares. The step records both lists as its `ancestry_checked` and `descends_from`
   outputs, sealed in the attestation like every step output. A false answer could at most allow a
-  rename to the one theorem of the run that has the gone theorem's type. Like the reader, it has
+  rename to the one theorem of the run that has the gone theorem's type. Git reads each commit's
+  parents from the commit itself (`-c core.commitGraph=false`, `GIT_NO_REPLACE_OBJECTS=1`): a clone
+  of a local directory copies the source's commit-graph file, which could name other parents. The
+  answer says which commits the run's commit descends from, and nothing about branches: a commit on
+  a branch that never merges renames as any descendant does (ADR 0106). Like the reader, it has
   run only without a sandbox so far: the fetch script's test and the project attack
   `the_fetch_step_records_which_commits_the_run_descends_from` use `Sandbox::None`.
 
@@ -645,7 +649,10 @@ no hosted runner and no witness repository.
    submit-witness-run` does the same against the database). The server verifies the signature, that
    the attestation's seal holds, that the subject digest matches, and refuses duplicates.
 4. It is compared with QED's latest public run on the same subject: per step verdict and per hash
-   (each export, the declaration digest, each declaration's type and statement hash). The result is
+   (every step output whose name ends in `sha256`, which includes each export, then the
+   declaration digest and each declaration's type and statement hash). `describe_sha256` is the
+   one step output left out (`witness::DISPLAY_ONLY`): it digests the describe lines, display data
+   whose format changes with the verifier, so a run that differs only there agrees. The result is
    `agree`, `partial`, `disagree`, `different_subject` or `no_qed_run`. A private run is never
    compared; with only a private run the result is `no_qed_run`.
 

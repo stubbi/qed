@@ -894,7 +894,7 @@ async fn kernels(
                     .await;
                     continue;
                 };
-                if let Ok(h) = file_sha256(export) {
+                if let Some(h) = export_sha256(export, ctx.limits.max_bytes) {
                     outputs.insert("export_sha256".into(), json!(h));
                 }
                 let export: &Path = if k.standard_axioms_only {
@@ -1613,7 +1613,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                     outputs.insert("note".into(), json!(cmp.note));
                     outputs.insert(
                         "solution_export_sha256".into(),
-                        json!(file_sha256(&sol).unwrap_or_default()),
+                        json!(export_sha256(&sol, ctx.limits.max_bytes).unwrap_or_default()),
                     );
                     rec.exec(
                         "compare:comparator",
@@ -1859,7 +1859,9 @@ pub const COMPARATOR_PRIMITIVES: [&str; 33] = [
 /// `sh -c FETCH_SCRIPT fetch <repository> <commit> <qed-verify or ""> [<earlier commit>...]`.
 /// It clones and checks out the commit with hooks off. Then, before anything else reads the
 /// checkout, it asks git which of the earlier commits the worker named the commit descends from
-/// (`git merge-base --is-ancestor`) and writes those to `ancestry`. Then it has QED's lakefile reader
+/// (`git merge-base --is-ancestor`) and writes those to `ancestry`. Git reads each commit's parents
+/// from the commits themselves: a commit-graph file, which a clone of a local directory copies from
+/// the source, and replace refs are not used. Then it has QED's lakefile reader
 /// write the package name to `lake-package` when a reader is given, and prints the commit it checked
 /// out last. A reader that fails or times out (`timeout` exits 124 without a word) leaves no file
 /// and a line in the log that says so; the line is no commit, so the commit the trusted side reads
@@ -1870,7 +1872,7 @@ const FETCH_SCRIPT: &str = "set -e; \
              git -c core.hooksPath=/dev/null -c protocol.file.allow=always clone --no-checkout --quiet \"$1\" src; \
              cd src; git -c core.hooksPath=/dev/null checkout --quiet --detach \"$2\"; \
              reader=$3; shift 3; \
-             for c in \"$@\"; do if git merge-base --is-ancestor \"$c\" HEAD 2>/dev/null; then echo \"$c\"; fi; done > ../ancestry; \
+             for c in \"$@\"; do if GIT_NO_REPLACE_OBJECTS=1 git -c core.commitGraph=false merge-base --is-ancestor \"$c\" HEAD 2>/dev/null; then echo \"$c\"; fi; done > ../ancestry; \
              if [ -n \"$reader\" ]; then timeout 60 \"$reader\" lake-package . > ../lake-package \
              || { echo \"[qed: the lakefile reader stopped with status $?; this run records no package name]\" >&2; rm -f ../lake-package; }; fi; \
              git rev-parse HEAD";
@@ -2270,10 +2272,10 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             Ok(e) => keep_export(ctx, &export, e.bytes).await,
             Err(_) => false,
         };
-        let described = analysis::read_described(&describe);
-        // The describe lines are display data (and the deprecations search ranks by): their digest
-        // is sealed with the run, so that anyone can check what QED showed against them.
-        let describe_sha256 = file_sha256(&describe).ok();
+        // The describe lines are display data (and the deprecations search ranks by): the digest of
+        // the bytes the reader accepted is sealed with the run, so that anyone can check what QED
+        // showed against them. A file the reader refuses has none.
+        let (described, describe_sha256) = read_describe(&describe);
         let reference = ctx.reference;
         let mut l2 = Vec::new();
         let mut ex = Vec::new();
@@ -2401,6 +2403,22 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     })
 }
 
+/// The describe lines the export step wrote, and the digest of exactly the bytes read: no link is
+/// followed, a FIFO is refused without waiting, and a file past the cap is refused, each with no
+/// digest. The file is in a directory the export step could write.
+fn read_describe(path: &Path) -> (Result<Vec<analysis::Described>, String>, Option<String>) {
+    match analysis::read_described_sealed(path) {
+        Ok((lines, sha256)) => (Ok(lines), Some(sha256)),
+        Err(e) => (Err(e), None),
+    }
+}
+
+/// The SHA-256 of an export a step wrote, read as a regular file of at most `max_bytes`, without
+/// following a link or waiting on a FIFO; `None` otherwise.
+fn export_sha256(path: &Path, max_bytes: u64) -> Option<String> {
+    local::sha256_capped(path, max_bytes).ok()
+}
+
 /// The commits of `asked` that the fetch step wrote to its ancestry file: the ones the checked-out
 /// commit descends from. Read with a size cap, without following a link; a line that is not one of
 /// the commits asked about is ignored. Sorted, without repeats.
@@ -2491,6 +2509,133 @@ fn fetch_network_env(c: &mut Command, dir: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 2 (B R2-1): the describe digest is the digest of the bytes the reader accepted. A link
+    /// (even to a readable regular file), a FIFO and a link to a device give no digest, and none of
+    /// them waits.
+    #[test]
+    fn the_describe_digest_is_of_the_bytes_read_and_nothing_else() {
+        use sha2::{Digest, Sha256};
+        let t = tempfile::tempdir().unwrap();
+        let plain = t.path().join("project.jsonl");
+        std::fs::write(&plain, b"\n  \n").unwrap();
+        let (lines, digest) = read_describe(&plain);
+        assert!(lines.unwrap().is_empty());
+        assert_eq!(digest, Some(hex::encode(Sha256::digest(b"\n  \n"))));
+        let link = t.path().join("link.jsonl");
+        std::os::unix::fs::symlink(&plain, &link).unwrap();
+        let zero = t.path().join("zero.jsonl");
+        std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+        let fifo = t.path().join("fifo.jsonl");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        for p in [link, zero, fifo] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let q = p.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(read_describe(&q));
+            });
+            let (lines, digest) = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("{}: the reader waits", p.display()));
+            assert!(lines.is_err(), "{}", p.display());
+            assert_eq!(digest, None, "{}", p.display());
+        }
+    }
+
+    /// An export's digest is read the same way, within the export's size cap.
+    #[test]
+    fn an_export_digest_follows_no_link_and_keeps_to_the_cap() {
+        let t = tempfile::tempdir().unwrap();
+        let e = t.path().join("project.ndjson");
+        std::fs::write(&e, b"0123456789").unwrap();
+        assert!(export_sha256(&e, 10).is_some());
+        assert_eq!(export_sha256(&e, 9), None, "past the cap");
+        let link = t.path().join("link.ndjson");
+        std::os::unix::fs::symlink(&e, &link).unwrap();
+        assert_eq!(export_sha256(&link, 10), None, "a link");
+        let fifo = t.path().join("fifo.ndjson");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert_eq!(export_sha256(&fifo, 10), None, "a FIFO");
+    }
+
+    /// Review 2 (B R2-4): a commit-graph that a local source carries, with a forged parent, does not
+    /// change the ancestry answer: git reads the parents from the commits.
+    #[test]
+    fn the_ancestry_answer_reads_parents_from_the_commits() {
+        let git = |dir: &Path, args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}: {o:?}");
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let repo = tempfile::tempdir().unwrap();
+        let r = repo.path();
+        git(r, &["init", "-q", "-b", "main"]);
+        let mut ids = Vec::new();
+        for m in ["a", "b", "c"] {
+            git(r, &["commit", "-q", "--allow-empty", "-m", m]);
+            ids.push(git(r, &["rev-parse", "HEAD"]));
+        }
+        git(r, &["checkout", "-q", "--orphan", "other"]);
+        git(r, &["commit", "-q", "--allow-empty", "-m", "o"]);
+        let orphan = git(r, &["rev-parse", "HEAD"]);
+        git(r, &["checkout", "-q", "main"]);
+        git(r, &["commit-graph", "write", "--reachable"]);
+        // Make b's first parent the orphan in the commit-graph: chunk table, OIDL, CDAT.
+        let graph = r.join(".git/objects/info/commit-graph");
+        let mut perms = std::fs::metadata(&graph).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o644);
+        std::fs::set_permissions(&graph, perms).unwrap();
+        let mut data = std::fs::read(&graph).unwrap();
+        assert_eq!(&data[..4], b"CGPH");
+        let chunk = |id: &[u8]| -> usize {
+            (0..=data[6] as usize)
+                .map(|i| 8 + 12 * i)
+                .find(|o| &data[*o..*o + 4] == id)
+                .map(|o| u64::from_be_bytes(data[o + 4..o + 12].try_into().unwrap()) as usize)
+                .unwrap()
+        };
+        let (oidl, cdat) = (chunk(b"OIDL"), chunk(b"CDAT"));
+        let index = |hex_id: &str| -> u32 {
+            let raw = hex::decode(hex_id).unwrap();
+            (0..(cdat - oidl) / 20)
+                .find(|i| data[oidl + 20 * i..oidl + 20 * i + 20] == raw[..])
+                .unwrap() as u32
+        };
+        let (b, o) = (index(&ids[1]), index(&orphan));
+        let at = cdat + 36 * b as usize + 20;
+        data[at..at + 4].copy_from_slice(&o.to_be_bytes());
+        std::fs::write(&graph, &data).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", FETCH_SCRIPT, "fetch"])
+            .arg(r)
+            .arg(&ids[2])
+            .arg("")
+            .arg(&ids[0])
+            .arg(&orphan)
+            .current_dir(work.path())
+            .env("HOME", work.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let ancestry = std::fs::read_to_string(work.path().join("ancestry")).unwrap();
+        assert_eq!(
+            ancestry,
+            format!("{}\n", ids[0]),
+            "a forged graph is not read"
+        );
+    }
 
     /// Only commits QED asked about count as ancestors, whatever else the file holds.
     #[test]

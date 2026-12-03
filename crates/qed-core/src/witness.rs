@@ -123,6 +123,11 @@ pub enum Refusal {
 }
 
 /// The digest an attestation carries for a declaration list.
+/// Step outputs that digest display data: sealed with the run, never compared. The describe lines
+/// (docstrings, positions, binder names, deprecations) decide no verdict, and their format changes
+/// with the verifier, so an honest witness on another version would otherwise disagree.
+pub const DISPLAY_ONLY: &[&str] = &["describe_sha256"];
+
 pub fn declarations_sha256(decls: &[DeclarationHashes]) -> Result<String, CanonicalError> {
     let mut rows: Vec<&DeclarationHashes> = decls.iter().collect();
     rows.sort_by(|a, b| a.name.cmp(&b.name));
@@ -292,7 +297,7 @@ pub fn agreement(
         if let (Some(a), Some(b)) = (qs, ws) {
             let keys: BTreeSet<&String> = a.outputs.keys().chain(b.outputs.keys()).collect();
             for k in keys {
-                if !k.ends_with("sha256") {
+                if !k.ends_with("sha256") || DISPLAY_ONLY.contains(&k.as_str()) {
                     continue;
                 }
                 let av = a.outputs.get(k).and_then(|v| v.as_str()).map(String::from);
@@ -543,6 +548,28 @@ mod tests {
         assert_eq!(
             agreement(&q, &decls(), &w5, &decls()).verdict,
             AgreementVerdict::Partial
+        );
+    }
+
+    /// Review 2 (B R2-2): a run that differs only in the digest of its describe lines, or lacks it,
+    /// agrees: they are display data.
+    #[test]
+    fn the_describe_digest_is_never_compared() {
+        let mut q = att_for("qed", "qed");
+        let mut w = att_for("ed25519:0011223344556677", "witness");
+        q.steps[0]
+            .outputs
+            .insert("describe_sha256".into(), serde_json::json!("aa".repeat(32)));
+        w.steps[0]
+            .outputs
+            .insert("describe_sha256".into(), serde_json::json!("bb".repeat(32)));
+        let a = agreement(&q, &decls(), &w, &decls());
+        assert_eq!(a.verdict, AgreementVerdict::Agree, "{a:?}");
+        assert!(a.hashes.iter().all(|h| !h.what.contains("describe")));
+        w.steps[0].outputs.remove("describe_sha256");
+        assert_eq!(
+            agreement(&q, &decls(), &w, &decls()).verdict,
+            AgreementVerdict::Agree
         );
     }
 }
