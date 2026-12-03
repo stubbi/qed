@@ -32,7 +32,8 @@ create table theorem_renames (
     recorded_at          timestamptz not null default now(),
     unique (project_id, from_name, verification_id)
 );
--- Where an old address leads, and what a theorem was called before.
+-- Where an old address leads (the latest rename of a name, on every request for it), and what a
+-- theorem was called before.
 create index theorem_renames_from on theorem_renames (project_id, from_name, recorded_at desc);
 create index theorem_renames_to on theorem_renames (project_id, to_name);
 -- The API's list, oldest first, paged by (recorded_at, id).

@@ -23,14 +23,14 @@ const RECORD_SQL: &str = "
     select d.id as declaration_id, v.id as verification_id, v.finished_at,
            (select min(v2.finished_at) from declarations d2 join verifications v2 on v2.id = d2.verification_id
             left join candidates c2 on c2.id = v2.candidate_id left join builds b2 on b2.id = v2.build_id
-            where d2.statement_sha256 = $3 and (d2.name = $2 or ($4 and d2.uses @> array[$2]::text[]))
+            where d2.statement_sha256 = $3 and $NAME2
               and not ('sorryAx' = any(d2.axioms)) and v2.result = 'pass' and v2.runner = 'qed'
               and v2.visibility = 'public' and coalesce(c2.project_id, b2.project_id) = $1) as first_at
     from declarations d
     join verifications v on v.id = d.verification_id
     left join candidates c on c.id = v.candidate_id
     left join builds b on b.id = v.build_id
-    where d.statement_sha256 = $3 and (d.name = $2 or ($4 and d.uses @> array[$2]::text[]))
+    where d.statement_sha256 = $3 and $NAME
       and not ('sorryAx' = any(d.axioms))
       and v.result = 'pass' and v.runner = 'qed' and v.visibility = 'public'
       and coalesce(c.project_id, b.project_id) = $1
@@ -57,13 +57,27 @@ pub async fn record_run(
     statement: &str,
     pair: bool,
 ) -> Result<Option<Record>, sqlx::Error> {
-    sqlx::query_as(RECORD_SQL)
-        .bind(project_id)
-        .bind(name)
-        .bind(statement)
-        .bind(pair)
-        .fetch_optional(pool)
-        .await
+    sqlx::query_as(
+        &RECORD_SQL
+            .replace("$NAME2", &by_name("d2", pair))
+            .replace("$NAME", &by_name("d", pair)),
+    )
+    .bind(project_id)
+    .bind(name)
+    .bind(statement)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The declarations of `$2` in the table aliased `d`: by name, and for a pair also those that use
+/// it. Two texts, so that each query can use its index (`web_declarations_name`, and the GIN index
+/// on `uses` for a pair) in a generic plan too.
+fn by_name(d: &str, pair: bool) -> String {
+    if pair {
+        format!("({d}.name = $2 or {d}.uses @> array[$2]::text[])")
+    } else {
+        format!("{d}.name = $2")
+    }
 }
 
 /// A theorem as it was when it stated `statement`: the theorem's page data with the declaration and
@@ -130,7 +144,7 @@ pub async fn earlier(
     pair: bool,
     limit: i64,
 ) -> Result<Vec<Version>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as(&format!(
         "select statement_sha256, type_text, verification_id, finished_at, commit from (
             select distinct on (d.statement_sha256) d.statement_sha256, d.type_text, v.id as verification_id,
                    v.finished_at, b.commit
@@ -138,8 +152,7 @@ pub async fn earlier(
             join verifications v on v.id = d.verification_id
             left join candidates c on c.id = v.candidate_id
             left join builds b on b.id = v.build_id
-            where (d.name = $2 or ($4 and d.uses @> array[$2]::text[]))
-              and d.statement_sha256 is not null and d.statement_sha256 is distinct from $3
+            where {} and d.statement_sha256 is distinct from $3 and d.statement_sha256 <> ''
               and not ('sorryAx' = any(d.axioms))
               and v.result = 'pass' and v.runner = 'qed' and v.visibility = 'public'
               and coalesce(c.project_id, b.project_id) = $1
@@ -147,12 +160,12 @@ pub async fn earlier(
                               where f.subject_sha256 = v.subject_sha256 and f.environment_id = v.environment_id
                                 and f.result = 'fail' and f.runner = 'qed' and f.created_at > v.created_at)
             order by d.statement_sha256, v.finished_at desc, v.created_at desc
-         ) x order by finished_at desc limit $5",
-    )
+         ) x order by finished_at desc limit $4",
+        by_name("d", pair)
+    ))
     .bind(project_id)
     .bind(name)
     .bind(current)
-    .bind(pair)
     .bind(limit)
     .fetch_all(pool)
     .await

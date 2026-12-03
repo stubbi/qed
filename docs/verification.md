@@ -530,7 +530,12 @@ A new run never edits an earlier one. What it changes is the listing:
   run's verdicts and date, and `last_verified_at` says when it last passed;
 - a fault, or a run in another environment, changes no listing. A run in another environment than
   the one a candidate last passed in does not change the candidate's state either, so the daily
-  sample, which takes the candidates a listed theorem rests on, keeps re-checking them.
+  sample, which takes the candidates a listed theorem rests on, keeps re-checking them;
+- a public passing run of a newer commit that no longer declares a listed theorem, where the same
+  type hash continues under another name in that run, renames it: the theorem is `renamed`, rests on
+  that run, and its address redirects to the new name (`qed_core::db::renames`, ADR 0106). Its
+  declarations and verdicts are not touched, and a theorem with no successor stays listed at the
+  commit that had it.
 
 ## Attestations
 

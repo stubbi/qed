@@ -297,7 +297,6 @@ async fn links_survive_renames_and_deprecations() {
     // The renames list, page by page, over REST and MCP, and as a file.
     let (_, first) = api(&a, &format!("/api/v1/renames?project={P}&limit=1")).await;
     assert_eq!(first["total"], 2);
-    assert_eq!(first["items"][0]["from"], "Renames.add_zero'");
     assert_eq!(first["items"][0]["redirects"], true);
     let cursor = first["next_cursor"].as_str().unwrap();
     let (_, second) = api(
@@ -305,8 +304,26 @@ async fn links_survive_renames_and_deprecations() {
         &format!("/api/v1/renames?project={P}&limit=1&cursor={cursor}"),
     )
     .await;
-    assert_eq!(second["items"][0]["from"], "Renames.zero_add_old");
     assert_eq!(second["next_cursor"], Value::Null);
+    // One run's renames share their time; the cursor goes on by id.
+    let mut both = vec![
+        (
+            first["items"][0]["from"].clone(),
+            first["items"][0]["to"].clone(),
+        ),
+        (
+            second["items"][0]["from"].clone(),
+            second["items"][0]["to"].clone(),
+        ),
+    ];
+    both.sort_by_key(|p| p.0.to_string());
+    assert_eq!(
+        both,
+        [
+            (json!("Renames.add_zero'"), json!("Renames.add_zero")),
+            (json!("Renames.zero_add_old"), json!("Renames.zero_add")),
+        ]
+    );
     let (s, _) = api(&a, "/api/v1/renames?since=2026-01-01").await;
     assert_eq!(
         s,
@@ -322,7 +339,11 @@ async fn links_survive_renames_and_deprecations() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(lines.len(), 2);
-    assert_eq!(lines[1]["to"], "Renames.zero_add");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["from"] == "Renames.zero_add_old" && l["to"] == "Renames.zero_add")
+    );
     let export = a.get("/data/theorems.jsonl").await;
     let alias: Value = export
         .body

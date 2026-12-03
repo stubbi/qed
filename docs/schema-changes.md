@@ -16,7 +16,8 @@ of the improvement issues are `3NNk_*.sql`: NN the two-digit issue number, k a s
 - New table `theorem_renames` (`project_id`, `from_name`, `to_name`, `type_sha256`,
   `from_declaration_id`, `to_declaration_id`, `verification_id`, `recorded_at`; unique by project,
   old name and run): written by `qed_core::db::renames` in the transaction that records the run,
-  never edited. Indexed by old name, by new name and by `(recorded_at, id)` for the API's list.
+  never edited. Indexed by old name with the time (the latest rename of a name), by new name, and by
+  `(recorded_at, id)` for the API's list.
 
 ## 0004_engine_project_identity.sql (engine, 2 Dec 2026)
 

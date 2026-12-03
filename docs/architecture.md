@@ -10,7 +10,8 @@ Status: draft of 2 Dec 2026. Decisions in `docs/decisions/`.
 | Project | A Lean project: a git repository with a `lean-toolchain` and a Lake manifest | `/p/{project}` |
 | Build | A project at one commit, built in one environment | `/p/{project}/b/{commit}` |
 | Declaration | One theorem, lemma or definition in a build, with its exact type, axioms and source position | |
-| Theorem | The stable page for a named result in a project, across builds | `/t/{project}/{Lean.Name}` |
+| Theorem | The stable page for a named result in a project, across builds; a renamed one redirects to its new name | `/t/{project}/{Lean.Name}` |
+| Earlier statement | A statement the name had at an earlier commit (ADR 0106) | `/t/{project}/{Lean.Name}?statement={sha256}` |
 | Pair | A challenge (a statement file) and a solution (a proof file) checked against it | `/t/{project}/{Lean.Name}` too |
 | Verification | One run of the verifier on a build or a pair, with every kernel's verdict | `/v/{id}` |
 | Log entry | The sealed attestation of a verification, chained to the one before | `/log/{seq}` |

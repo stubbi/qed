@@ -84,8 +84,9 @@ async fn the_site_the_api_and_mcp() {
         .await
         .expect("submissions");
     hidden.extend(submissions.iter().map(|s| format!("/submit/{s}")));
+    // A renamed theorem's address answers 301 (tests/renames.rs); the rest have unlisted pages.
     let unlisted: Vec<String> = sqlx::query_scalar(
-        "select slug from theorems where status not in ('verified','conditional')",
+        "select slug from theorems where status not in ('verified','conditional','renamed')",
     )
     .fetch_all(&db.pool)
     .await
@@ -101,10 +102,16 @@ async fn the_site_the_api_and_mcp() {
         let r = a.get(path).await;
         check_head(path, &r, false);
     }
-    // No listed page links to an unlisted theorem.
+    let renamed: Vec<String> =
+        sqlx::query_scalar("select slug from theorems where status = 'renamed'")
+            .fetch_all(&db.pool)
+            .await
+            .expect("renamed");
+    assert!(!renamed.is_empty(), "the fixtures should include renames");
+    // No listed page links to an unlisted or a renamed theorem.
     for path in &indexable {
         let r = a.get(path).await;
-        for u in &unlisted {
+        for u in unlisted.iter().chain(&renamed) {
             assert!(
                 !r.body
                     .contains(&format!("href=\"{}\"", qed_web::util::slug_path(u))),
@@ -609,6 +616,20 @@ async fn the_site_the_api_and_mcp() {
         ("theorems_search", "select t.id from theorems t where t.status in ('verified', 'conditional')
                and t.search @@ plainto_tsquery('simple', 'prime') limit 2000".to_string()),
         ("web_declarations_uses", "select d.id from declarations d where d.uses @> array['Nat']::text[] limit 1000".to_string()),
+        // Renames and earlier statements (qed_core::read::versions, db::renames).
+        ("web_declarations_name", "select d.id from declarations d where d.name = 'Nat.Prime.two_le'
+               and d.statement_sha256 is distinct from 'x' and d.statement_sha256 <> ''".to_string()),
+        ("declarations_statement_sha", "select d.id from declarations d where d.statement_sha256 = 'x'
+               and d.name = 'Nat.Prime.two_le'".to_string()),
+        ("declarations_verification_id_name_key", "select 1 from declarations x
+             where x.verification_id = '00000000-0000-0000-0000-000000000000' and x.name = 'Nat.Prime.two_le'".to_string()),
+        ("theorem_renames_from", format!("select r.to_name from theorem_renames r where r.project_id = '{pid}'
+               and r.from_name = 'x' order by r.recorded_at desc limit 1")),
+        ("theorem_renames_to", format!("select r.from_name from theorem_renames r where r.project_id = '{pid}'
+               and r.to_name = 'x' limit 10")),
+        ("theorem_renames_recorded", "select r.id from theorem_renames r
+             where (r.recorded_at, r.id) > (now(), '00000000-0000-0000-0000-000000000000')
+             order by r.recorded_at, r.id limit 51".to_string()),
     ];
     for (index, sql) in plans {
         let plan: serde_json::Value = sqlx::query_scalar(&format!("explain (format json) {sql}"))
