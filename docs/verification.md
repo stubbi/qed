@@ -19,7 +19,7 @@ The trusted side reads exactly three things:
 
 1. the NDJSON export of the compiled environment, and the describe lines the same export step
    writes, parsed by `qed-verify` with bounded sizes;
-2. the exit code (or signal) of each kernel and of `lake comparator`;
+2. the exit code (or signal) of each kernel, of `qed-modcheck` and of `lake comparator`;
 3. hashes it computes itself over files it sealed.
 
 It never reads a verdict or a summary that untrusted code produced. The describe lines decide which
@@ -30,7 +30,8 @@ file contents, to refuse compiled files and to name the modules the kernels repl
 something that can never make a pass: `compare:comparator` reads the comparator's last `error:`
 line to tell a fault from a rejection, `build:project` makes a failure that wrote to a read-only
 file system a fault, and `fetch:source` reads the commit it checked out, which must equal the one
-asked for. The attack `n03_log_injection` prints a passing run's log while it compiles; it still
+asked for, and the list of its ancestors, which only orders a project's runs
+([Re-verification](#re-verification)). The attack `n03_log_injection` prints a passing run's log while it compiles; it still
 fails.
 
 Every verdict comes from a `qed-verify` run that QED operates. PISA is not a verdict source (see
@@ -516,7 +517,7 @@ Housekeeping in every worker queues the sweeps that are due (`sweep.rs`): once p
 the worker has, a sweep that re-verifies in that environment every verified or failed candidate
 whose latest QED run used another environment of the same toolchain; and every
 `QED_SWEEP_SAMPLE_SECS` (a day by default), a sample of `QED_SWEEP_SAMPLE_SIZE` (20) verified
-candidates, each in its own toolchain's environment. Idempotency keys make each sweep happen once
+candidates that a listed theorem rests on, each in the environment of that listing. Idempotency keys make each sweep happen once
 however many workers run, and queue each candidate once per sweep.
 
 A run chooses its environment by the toolchain the candidate's submission recorded (the site reads
@@ -527,17 +528,21 @@ environment serves, each with a reason that names the toolchains QED has.
 
 A new run never edits an earlier one. What it changes is the listing:
 
-- a passing run lists what it passed, but moves a theorem only to a run of the subject it rests on
-  now or of a newer one (a candidate created later). A re-check of an older commit, which the daily
-  sample can pick, adds a run to the theorem's history and never takes it back to that commit's
-  statement;
+- a passing run lists what it passed, but moves a theorem only to a run of the commit it rests on
+  now or of a commit that descends from it. `fetch:source` lists the commit's ancestors
+  (`git rev-list`, at most 200,000), and the theorem moves from commit A to commit B only when A is
+  one of them. Commit dates are not used: a repository sets them. An older commit, submitted again
+  or picked by the daily sample, adds a run to the theorem's history and never takes it back to
+  that commit's statement. Where either side has no commit (a pair), the theorem moves only to a
+  run of the same candidate or of one created later;
 - a failed QED run of the same subject (commit or pair) in the same environment takes back every
   theorem whose latest verification was a pass of that subject there: the theorem shows `failed`,
   points at the new run, and leaves the sitemap, search and feeds. Its record then shows the failed
   run's verdicts and date, and `last_verified_at` says when it last passed;
 - a fault, or a run in another environment, changes no listing. A run in another environment than
-  the one a candidate last passed in does not change the candidate's state either, so the daily
-  sample, which takes the candidates a listed theorem rests on, keeps re-checking them.
+  the one a candidate last passed in does not change the candidate's state either: the sweep that
+  queues it, the worker that starts it and the record that ends it leave the state as it was. So
+  the candidate's submission stays finished, and the sweeps keep picking the candidate.
 
 ## Attestations
 
