@@ -28,6 +28,8 @@ on:
       - 'scripts/sign-image.sh'
       - 'scripts/install-ci-tools.sh'
       - 'scripts/check-merged-pr.sh'
+      - 'scripts/release-images.sh'
+      - 'scripts/paths.sh'
       - '!**/*.md'
   # A merge that was behind main publishes when CI on it completes: see
   # scripts/check-merged-pr.sh. The paths above do not filter this event; the gate compares the
@@ -42,9 +44,23 @@ permissions: {}
 
 env:
   # The images of a release. Each has deploy/<name>/Dockerfile and a job `image (<name>)` in CI.
-  IMAGES: web worker
+  IMAGES: web worker verify
+  # The verify image's own inputs. Every attestation names its digest, so a release publishes it
+  # only when one of these changed since the last successful release (scripts/release-images.sh,
+  # docs/decisions/0007-verify-image-runtime.md). qed-verify is built from qed-core and itself.
+  VERIFY_PATHS: |
+    Cargo.toml
+    Cargo.lock
+    crates/qed-core/**
+    crates/qed-verify/**
+    migrations/**
+    deploy/verify/**
+    deploy/lean/**
+    .dockerignore
+    scripts/build-image.sh
+    !**/*.md
   # Every job of CI. A commit is published only when each of them succeeded on its tree.
-  REQUIRED_JOBS: '["rust", "pipeline", "image (web)", "image (worker)"]'
+  REQUIRED_JOBS: '["rust", "pipeline", "image (web)", "image (worker)", "image (verify)"]'
 
 jobs:
   gate:
@@ -94,6 +110,8 @@ jobs:
             scripts/sign-image.sh
             scripts/install-ci-tools.sh
             scripts/check-merged-pr.sh
+            scripts/release-images.sh
+            scripts/paths.sh
             !**/*.md
         run: scripts/check-merged-pr.sh "$SHA"
 
@@ -102,7 +120,8 @@ jobs:
     needs: gate
     if: needs.gate.outputs.publish == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # The verify image is about 7 GB: building, pushing, scanning and attesting it takes most of this.
+    timeout-minutes: 150
     # One release at a time, never cancelled. GitHub keeps one waiting job per group and replaces
     # it with each newer one. The job checks again inside the group, so it publishes only what is
     # still the tip and not handed off yet, and tags of later releases are later.
@@ -149,6 +168,8 @@ jobs:
             scripts/sign-image.sh
             scripts/install-ci-tools.sh
             scripts/check-merged-pr.sh
+            scripts/release-images.sh
+            scripts/paths.sh
             !**/*.md
         run: scripts/check-merged-pr.sh "$SHA"
 
@@ -158,6 +179,20 @@ jobs:
         env:
           SHA: ${{ github.sha }}
         run: echo "tag=main-$(date -u +%Y%m%d%H%M%S)-${SHA::7}" >>"$GITHUB_OUTPUT"
+
+      - name: Choose the images
+        id: images
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          DEPLOY_WORKFLOW: images.yaml
+          DEPLOY_ENVIRONMENT: image-handoff
+        run: scripts/release-images.sh "$SHA"
+
+      - name: Make room for the verify image
+        if: steps.gate.outputs.publish == 'true' && contains(steps.images.outputs.images, 'verify')
+        run: scripts/free-runner-disk.sh
 
       - name: Install buildx, cosign and syft
         if: steps.gate.outputs.publish == 'true'
@@ -176,16 +211,20 @@ jobs:
         env:
           SHA: ${{ github.sha }}
           TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_IMAGES: ${{ steps.images.outputs.images }}
         run: |
           set -euo pipefail
           digests='{}'
-          for name in $IMAGES; do
+          for name in $RELEASE_IMAGES; do
             image="ghcr.io/stubbi/qed-$name"
             digest="$(scripts/build-image.sh "$name" "$SHA" "$TAG" push)"
             scripts/smoke-image.sh "$name" "$image@$digest" "$SHA" "$TAG"
             scripts/sign-image.sh "$image@$digest" "$SHA"
             digests="$(jq -c --arg name "$name" --arg digest "$digest" '. + {($name): $digest}' <<<"$digests")"
             echo "Pushed, signed and attested \`$image:$TAG@$digest\`." >>"$GITHUB_STEP_SUMMARY"
+            # The next image needs the disk this one's build and pull took.
+            docker buildx prune --all --force >/dev/null
+            docker image rm "$image@$digest" >/dev/null
           done
           echo "digests=$digests" >>"$GITHUB_OUTPUT"
 
@@ -220,7 +259,8 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^main-[0-9]{14}-[0-9a-f]{7}$ ]]
-          for name in $IMAGES; do
+          for name in $(jq -r 'keys[]' <<<"$DIGESTS"); do
+            [[ "$name" =~ ^[a-z]+$ ]]
             digest="$(jq -er --arg name "$name" '.[$name]' <<<"$DIGESTS")"
             [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
             gh api --method POST repos/stubbi/cloud/dispatches \

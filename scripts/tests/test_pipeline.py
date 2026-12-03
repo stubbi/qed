@@ -90,6 +90,29 @@ def only_on_main(condition):
     return text.startswith(first) and (text == first or text[len(first) :].lstrip().startswith("&&")) and not top_level_or(text)
 
 
+def glob_regex(glob):
+    """A path filter of a workflow trigger as a regular expression, as scripts/paths.sh reads it."""
+    out, i = "", 0
+    while i < len(glob):
+        if glob.startswith("**/", i):
+            out, i = out + "(.*/)?", i + 3
+        elif glob.startswith("**", i):
+            out, i = out + ".*", i + 2
+        else:
+            out += {"*": "[^/]*", "?": "[^/]"}.get(glob[i], re.escape(glob[i]))
+            i += 1
+    return re.compile(f"^{out}$")
+
+
+def filtered_in(filters, path):
+    """Whether a workflow's paths filter takes `path`: the last filter that matches decides."""
+    taken = False
+    for f in filters:
+        if glob_regex(f.removeprefix("!")).match(path):
+            taken = not f.startswith("!")
+    return taken
+
+
 def commands(path):
     """The lines of a shell script that are not comments."""
     return [line for line in path.read_text().splitlines() if line.strip() and not line.strip().startswith("#")]
@@ -333,7 +356,10 @@ class Publishing(unittest.TestCase):
             self.assertLessEqual(required, set(paths), name)
             self.assertEqual(paths[-1], "!**/*.md", name)
             # A change to one of its inputs must start the workflow at all.
-            self.assertLessEqual(set(paths) - set(push), set(), name)
+            for path in paths:
+                if not path.startswith("!"):
+                    example = path.replace("**", "a/b").replace("*", "a")
+                    self.assertTrue(filtered_in(push, example), f"{name}: {path} does not start the workflow")
             for other in ("crates/**", "crates/qed-web/**", "crates/qed-worker/**", "web/**", "deploy/**"):
                 self.assertNotIn(other, paths, f"{name}: {other} is not an input of the image alone")
 

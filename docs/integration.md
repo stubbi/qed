@@ -165,10 +165,9 @@ Where cloud's manifests and the app disagree and cloud's choice is the one to ch
      16Gi), `QED_STEP_CPU=1`, `QED_VERIFY_MAX_OUTPUT_BYTES=4294967296`.
    - `QED_VERIFY_IMAGE` and the ConfigMap `qed-verify-image`: `ghcr.io/stubbi/qed-verify` by
      digest, from this repository's `deploy/verify/Dockerfile` (`/usr/local/bin/qed-verify` with
-     `collect`, and `/bin/sh` for steps that write their standard output to a file). It is not
-     published yet (`NOT_PUBLISHED` in `scripts/tests/test_pipeline.py`). Environment images
-     (`qed-verify-env-<id>`) are other images: the policy's parameter must become a list before
-     they run.
+     `collect`, and `/bin/sh` for steps that write their standard output to a file). The Images
+     workflow publishes it when one of its own inputs changes (ADR 0007). Environment images are
+     other images: the policy must admit them before they run (ADR 0008).
    - The bucket `qed-so-artifacts` keeps expiring `tmp/` after seven days; staged files live under
      `tmp/runs/<run id>/`.
    - `README.md`, "Verification Jobs": `collect` reaches the bucket host only and runs only
@@ -609,8 +608,8 @@ Rust 1.100.1; Postgres 16 on a Unix socket under `/tmp/fixr2/pg` (port 55617); b
   bounded (round 1, SEC-03), the parsed export is not. The `tools` hashes of an
   attestation are read from the worker's own disk, where the toolchains are not; the worker image
   or the environment files need them.
-- **The verifier image** is in `NOT_PUBLISHED` (scripts/tests/test_pipeline.py) until it joins the
-  pipeline as docs/deployment.md describes.
+- **The verifier image** joins the pipeline (ADR 0007); its first build on GitHub, its push and its
+  pull on a QED Lean node have not run.
 - **Pair submissions** from the site, the API and MCP are refused until the worker can derive a
   pair's target from two files.
 - **The two unmaintained advisories** above.

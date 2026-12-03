@@ -20,8 +20,9 @@ TRAIN = ".github/workflows/merge-train.yaml"
 GATE = "scripts/check-merged-pr.sh"
 SIGN = "scripts/sign-image.sh"
 PRODUCTION = "scripts/check-production.sh"
-REQUIRED = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
-FEWER = '\'["rust", "pipeline", "image (web)"]\''
+RELEASE = "scripts/release-images.sh"
+REQUIRED = '\'["rust", "pipeline", "image (web)", "image (worker)", "image (verify)"]\''
+FEWER = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
 
 # (what it weakens, file, text, replacement, test module that must fail)
 MUTATIONS = [
@@ -36,8 +37,19 @@ MUTATIONS = [
      " ||\n       (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'ship'))",
      "", "test_pipeline"),
     # Images
-    ("the verifier image is published before it passes the image checks", IMAGES,
-     "  IMAGES: web worker\n", "  IMAGES: web worker verify\n", "test_pipeline"),
+    ("CI no longer builds the verifier image", CI,
+     "        image: [web, worker, verify]\n", "        image: [web, worker]\n", "test_pipeline"),
+    ("the verifier image runs as root", "deploy/verify/Dockerfile", "USER 65534:65534", "USER 0", "test_pipeline"),
+    ("the verifier is published on every release", IMAGES,
+     "          for name in $RELEASE_IMAGES; do\n", "          for name in $IMAGES; do\n", "test_pipeline"),
+    ("the verifier's inputs leave out its own crate", IMAGES, "    crates/qed-verify/**\n", "", "test_pipeline"),
+    ("the choice of images ignores the verifier's inputs", RELEASE,
+     'if [[ -n "$since" && -n "${!inputs:-}" ]]; then', "if false; then", "test_release_images"),
+    ("the choice of images compares with a failed release", RELEASE,
+     '"$DEPLOY_WORKFLOW" success)', '"$DEPLOY_WORKFLOW")', "test_release_images"),
+    ("the hand-off sends images the release did not publish", IMAGES,
+     "          for name in $(jq -r 'keys[]' <<<\"$DIGESTS\"); do\n", "          for name in $IMAGES; do\n",
+     "test_pipeline"),
     # Production secrets
     ("the hand-off reads the dispatch key outside environment production", IMAGES,
      "    environment: production\n", "", "test_pipeline"),
@@ -128,8 +140,10 @@ def copy():
     for part in (".github", "scripts", "deploy"):
         shutil.copytree(ROOT / part, scratch / part, ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copy(ROOT / "rust-toolchain.toml", scratch / "rust-toolchain.toml")
-    (scratch / "docs").mkdir()
-    shutil.copy(ROOT / "docs" / "deployment.md", scratch / "docs" / "deployment.md")
+    shutil.copytree(ROOT / "docs" / "decisions", scratch / "docs" / "decisions")
+    for crate in ("qed-core", "qed-verify"):
+        (scratch / "crates" / crate).mkdir(parents=True)
+        shutil.copy(ROOT / "crates" / crate / "Cargo.toml", scratch / "crates" / crate / "Cargo.toml")
     return scratch
 
 

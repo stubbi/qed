@@ -144,15 +144,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [web, worker]
+        image: [web, worker, verify]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # The verify image builds two Lean toolchains' tools and qed-verify, and loads about 7 GB.
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Make room for the verify image
+        if: matrix.image == 'verify'
+        run: scripts/free-runner-disk.sh
 
       - name: Install buildx with the pinned BuildKit
         run: scripts/install-ci-tools.sh buildx

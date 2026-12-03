@@ -1,10 +1,13 @@
 # Images
 
-| Image | Dockerfile | Runs | Base |
+| Image | Dockerfile | Runs | Base and user |
 | --- | --- | --- | --- |
-| `qed-worker` | `deploy/worker/Dockerfile` | the worker Deployment | distroless `cc-debian12:nonroot`, uid 65532 |
-| `qed-verify` | `deploy/verify/Dockerfile` | every step pod | Debian bookworm-slim with `git` and CA certificates, uid 65534 |
-| `qed-verify-env-<id>` | built `FROM qed-verify` | step pods of one environment | `qed-verify` plus the library's compiled modules |
+| `qed-web` | `deploy/web/Dockerfile` | the site Deployment | distroless `cc-debian13:nonroot`, uid 65532, no shell |
+| `qed-worker` | `deploy/worker/Dockerfile` | the worker Deployment | distroless `cc-debian13:nonroot`, uid 65532, no shell |
+| `qed-verify` | `deploy/verify/Dockerfile` | every step pod | Debian bookworm-slim with `/bin/sh`, `git` and CA certificates, uid 65534 ([ADR 0007](../docs/decisions/0007-verify-image-runtime.md)) |
+
+`scripts/build-image.sh` builds each image, `scripts/smoke-image.sh` checks it, and
+`scripts/sign-image.sh` signs it and attests its SBOM; docs/deployment.md has the whole release.
 
 Every base image is pinned by the digest of its multi-platform index. The Lean release tarballs are
 checked against their SHA-256; lean4export and lean4lean are cloned at pinned commits. Debian
@@ -13,30 +16,11 @@ was built from (`DEBIAN_SNAPSHOT`), so a pinned version stays available after De
 The build stops when `DEBIAN_SNAPSHOT` is not the one the base image names; move the digest, the
 snapshot and the versions together.
 
-The verify image is public: step pods pull it without a pull secret, and anyone can run the same
-image to reproduce a run.
+Whether `qed-verify` is public is the owner's decision; ADR 0007 recommends it.
 
 ## Environment images
 
 An environment is one toolchain and, optionally, one library at one commit, for example
-`v4.33.1-mathlib-0df444a3`. Its image adds a Lake project under `/opt/env/<id>` with the pinned
-`lakefile.toml` and `lake-manifest.json`, built with the library's build cache, then the environment
-file (`env-<id>.json`) that names the image digest. The cache is untrusted input; see
-`docs/verification.md`, "Mathlib cache safety".
-
-## Build, SBOM and signature
-
-```
-docker buildx build -f deploy/verify/Dockerfile --sbom=true --provenance=mode=max \
-  -t ghcr.io/stubbi/qed-verify:<commit> --push .
-cosign sign --yes ghcr.io/stubbi/qed-verify@<digest>
-```
-
-`--sbom=true` attaches an SPDX SBOM made by BuildKit; `cosign sign` signs keyless with the CI's OIDC
-identity. `stubbi/cloud` deploys images by digest only after it verified the signature.
-
-## Not verified here
-
-No container runtime was available in the workspace where these files were written, so neither image
-has been built. The Lean binaries these Dockerfiles produce were built and tested outside a container
-with the same pinned sources (`deploy/lean/build.sh`).
+`v4.33.1-mathlib-0df444a3`. Its compiled modules are built from source by QED, never taken from a
+library's build cache (ADR 0005). How they are built, signed, handed off and admitted is
+[ADR 0008](../docs/decisions/0008-environment-images.md). None is built yet.
