@@ -241,12 +241,14 @@ pub struct VerificationArgs {
     pub detail: Option<String>,
 }
 
-/// A record by id.
+/// Arguments of `get_submission`.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct IdArgs {
-    /// The id QED gave out: a UUID.
+pub struct SubmissionArgs {
+    /// The submission_id submit_repository returned: a UUID.
     pub id: String,
+    #[schemars(extend("enum" = ["concise", "full"]))]
+    pub detail: Option<String>,
 }
 
 /// Arguments of `get_step_log`.
@@ -490,11 +492,11 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(writes("Submit a challenge and a solution (refused)")),
         Tool::new(
             "get_submission",
-            "Where a submission stands: its state, its place in the queue, its runs, the run under way (running, which get_verification and get_step_log read as it happens), the theorems it got listed, and the theorems a run checked but did not list, each with the reason. When finished is false, call again after poll_after_seconds.",
-            input::<IdArgs>(),
+            "Where a submission stands: its state, its place in the queue, its runs, the run under way (running, which get_verification and get_step_log read as it happens), the theorems it got listed, and the theorems a run checked but did not list, each with its status, the date of the run behind it and the reason. When finished is false, call again after poll_after_seconds; detail concise sends what a caller that polls needs.",
+            input_detail::<SubmissionArgs>("full", r::Submission::shape(), None),
         )
         .with_title("Get a submission")
-        .with_raw_output_schema(output::<r::Submission>(Required::AsGenerated))
+        .with_raw_output_schema(output::<r::Submission>(Required::Detail))
         .with_annotations(read_only("Get a submission")),
         Tool::new(
             "check_lean",
@@ -793,8 +795,13 @@ impl QedMcp {
                 })
             }
             "get_submission" => {
-                let a: IdArgs = read_args(name, args)?;
-                done(api::submission_json(st, &a.id).await?)
+                let a: SubmissionArgs = read_args(name, args)?;
+                let pick = Pick::detail(a.detail.as_deref(), Pick::Full);
+                trimmed(
+                    api::submission_json(st, &a.id).await?,
+                    &pick,
+                    api::trim_record::<r::Submission>,
+                )
             }
             "get_verification" => {
                 let a: VerificationArgs = read_args(name, args)?;

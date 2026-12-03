@@ -74,7 +74,7 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `list_sources` | List sources | true | Sources with verified theorems, projects and candidates by state |
 | `submit_repository` | Submit a repository | false | Queue a public repository at a full commit hash |
 | `submit_pair` | Submit a challenge and a solution (refused) | false | Refused with code `not_supported` until the worker can derive a pair's target from two files; `next` says to use `submit_repository` |
-| `get_submission` | Get a submission | true | State, queue position, runs, the run under way (`running`), listed theorems, theorems a run checked and did not list with the reason, and `poll_after_seconds` while it runs |
+| `get_submission` | Get a submission | true | State, queue position, runs, the run under way (`running`), listed theorems, theorems a run checked and did not list with the reason, each with its status and `checked_at`, and `poll_after_seconds` while it runs |
 | `check_lean` | Check a Lean file | true | PISA's check of one file. QED does not list or log the answer. Listed only on a server with a Lean checker; qed.so runs none at launch, and a call answers `not_available` |
 
 Every tool checks its arguments against its `inputSchema` before it runs: an argument of the wrong

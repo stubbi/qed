@@ -457,9 +457,14 @@ async fn fields_trim_every_read_and_refuse_unknown_names() {
             vec!["seq", "result", "logged_at"],
         ),
         (
-            format!("/api/v1/submissions/{submission}?fields=state"),
+            format!("/api/v1/submissions/{submission}?fields=id"),
             None,
-            vec!["state"],
+            vec!["id", "state", "finished"],
+        ),
+        (
+            format!("/api/v1/submissions/{submission}?fields=not_listed"),
+            None,
+            vec!["not_listed", "state", "finished"],
         ),
     ];
     for (path, at, want) in &cases {
@@ -523,6 +528,32 @@ async fn fields_trim_every_read_and_refuse_unknown_names() {
         keys(&json(&r)["exact"][0]),
         set(&["project", "match", "status", "checked_at", "polarity"])
     );
+    // Each theorem a submission names carries its status and the date of the run behind it.
+    let failed_submission: String = sqlx::query_scalar(
+        "select s.id::text from submissions s join verifications v on v.candidate_id = s.candidate_id
+         join theorems t on t.latest_verification_id = v.id where t.status = 'failed' limit 1",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("a submission with a failed theorem");
+    let v = json(
+        &send(
+            &a,
+            "GET",
+            &format!("/api/v1/submissions/{failed_submission}?fields=not_listed"),
+            None,
+            ip,
+        )
+        .await,
+    );
+    let items = v["not_listed"].as_array().expect("not_listed");
+    assert!(!items.is_empty(), "{v}");
+    for t in items {
+        assert!(
+            t["status"].is_string() && t["checked_at"].is_string(),
+            "a theorem without its run's date: {t}"
+        );
+    }
     // A near miss is named.
     let r = send(
         &a,

@@ -2129,12 +2129,13 @@ pub async fn submission_json(st: &AppState, id: &str) -> Result<r::Submission, A
         s.state.as_deref(),
         Some("verified" | "failed" | "fault" | "skipped")
     );
-    let checked = |(slug, name, status): &(String, String, String)| {
-        let project = slug.split_once('/').map(|(p, _)| p).unwrap_or("");
+    let checked = |t: &submissions::CheckedTheorem| {
+        let project = t.slug.split_once('/').map(|(p, _)| p).unwrap_or("");
         r::CheckedTheorem {
-            theorem: theorem_ref(st, project, name),
-            status: status.clone(),
-            reason: not_listed_reason(status),
+            theorem: theorem_ref(st, project, &t.name),
+            status: t.status.clone(),
+            checked_at: util::rfc3339(&t.checked_at),
+            reason: not_listed_reason(&t.status),
         }
     };
     let (listed, not_listed): (Vec<_>, Vec<_>) = theorems

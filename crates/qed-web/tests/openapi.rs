@@ -273,6 +273,10 @@ async fn answers_match_the_generated_schemas() {
         json!(r::VerificationRecord::shape().fields)
     );
     assert_eq!(fields_of("/api/v1/log/head"), Value::Null);
+    assert_eq!(
+        doc["components"]["schemas"]["Submission"]["required"],
+        json!(["state", "finished"])
+    );
 
     // Every documented operation was answered successfully at least once above, except those
     // that need data the fixtures do not have.
@@ -400,7 +404,8 @@ async fn answers_match_the_generated_schemas() {
             "list_project_theorems",
             "list_projects",
             "get_project",
-            "get_verification"
+            "get_verification",
+            "get_submission"
         ]
     );
     for (n, args) in detailed {
@@ -541,6 +546,7 @@ fn records<'a>(tool: &str, out: &'a Value) -> Vec<(&'a Value, &'static Shape)> {
         "list_projects" => each(&out["items"], r::Project::shape()),
         "get_project" => vec![(out, r::Project::shape())],
         "get_verification" => vec![(out, r::VerificationRecord::shape())],
+        "get_submission" => vec![(out, r::Submission::shape())],
         _ => vec![],
     }
 }

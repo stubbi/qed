@@ -654,11 +654,14 @@ pub struct CheckedTheorem {
     pub theorem: TheoremRef,
     #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked"]))]
     pub status: String,
+    /// When the run behind `status` finished.
+    pub checked_at: String,
     /// Why it is not listed; null when it is.
     pub reason: Option<&'static str>,
 }
 
-/// Where a submission stands.
+/// Where a submission stands. `fields` always keeps `state` and `finished`, what a caller that
+/// polls needs; each theorem it names carries its status and the date of the run behind it.
 #[derive(Serialize, JsonSchema)]
 #[schemars(extend("x-record" = "submission"))]
 pub struct Submission {
@@ -667,20 +670,28 @@ pub struct Submission {
     pub via: String,
     pub created_at: String,
     pub kind: Option<String>,
+    #[schemars(extend("x-detail" = "always"))]
     pub state: Option<String>,
+    #[schemars(extend("x-detail" = "concise"))]
     pub reason: Option<String>,
     /// True once QED has a result; stop polling then.
+    #[schemars(extend("x-detail" = "always"))]
     pub finished: bool,
     /// Its place in the queue while it waits.
+    #[schemars(extend("x-detail" = "concise"))]
     pub queue_position: Option<i64>,
     /// When not finished: ask again after this many seconds.
+    #[schemars(extend("x-detail" = "concise"))]
     pub poll_after_seconds: Option<i64>,
     /// Finished runs, newest first.
     pub runs: Vec<SubmissionRun>,
     /// The run under way, while there is one. `get_verification` (or its `api_url`) gives its
     /// steps so far with `sealed: false`, and `get_step_log` each step's output.
+    #[schemars(extend("x-detail" = "concise"))]
     pub running: Option<VerificationRef>,
+    #[schemars(extend("x-detail" = "concise"))]
     pub listed: Vec<CheckedTheorem>,
+    #[schemars(extend("x-detail" = "concise"))]
     pub not_listed: Vec<CheckedTheorem>,
     pub status_url: String,
 }
