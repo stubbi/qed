@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 /// on Lean 4.33.1, whose theorems a newer run checked since.
 const NEWEST: &str = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842";
 const OLDER: &str = "0df444a360eaa60ab8c11dca51a86af692955474";
+/// The newest build's toolchain as a query value.
+const V436: &str = "leanprover%2Flean4%3Av4.36.0";
 
 fn json(r: &Resp) -> Value {
     serde_json::from_str(&r.body).unwrap_or_else(|e| panic!("not JSON ({e}): {}", r.body))
@@ -113,10 +115,14 @@ async fn a_build_answers_its_runs_and_its_theorems_a_page_at_a_time() {
     let b = json(&r);
     assert_eq!(b["project"], "mathlib");
     assert_eq!(b["commit"], NEWEST);
-    assert_eq!(b["url"], format!("https://qed.so/p/mathlib/b/{NEWEST}"));
+    // Both addresses name the toolchain, which names this build for good.
+    assert_eq!(
+        b["url"],
+        format!("https://qed.so/p/mathlib/b/{NEWEST}?toolchain={V436}")
+    );
     assert_eq!(
         b["api_url"],
-        format!("https://qed.so/api/v1/projects/mathlib/builds/{NEWEST}")
+        format!("https://qed.so/api/v1/projects/mathlib/builds/{NEWEST}?toolchain={V436}")
     );
     assert_eq!(b["toolchain"], "leanprover/lean4:v4.36.0");
     assert_eq!(b["environment"]["toolchain"], b["toolchain"]);
@@ -759,7 +765,7 @@ async fn several_builds_are_named_never_chosen() {
         assert_eq!(
             e["message"],
             format!(
-                "{} fits the commits of 2 builds of mathlib; QED does not choose one.",
+                "{} fits 2 commits of mathlib; QED does not choose one.",
                 prefix.to_lowercase()
             )
         );
@@ -791,15 +797,32 @@ async fn several_builds_are_named_never_chosen() {
     assert_eq!(json(&r)["commit"], NEWEST);
     let r = get(&a, &format!("/api/v1/projects/mathlib/builds/{NEWEST}")).await;
     assert_eq!(json(&r)["theorems"]["total"], 385);
-    // The page lets the reader choose.
+    // The page lets the reader choose, and says what tells the builds apart (review round 2,
+    // R2-4): its toolchain, the day QED recorded it and its newest run, before the general links.
     let r = a.get("/p/mathlib/b/fc4f59e").await;
     assert_eq!(r.status, StatusCode::MULTIPLE_CHOICES);
     assert!(
-        r.body.contains(&format!("href=\"/p/mathlib/b/{twin}\"")),
+        r.body.contains("fc4f59e fits 2 commits of Mathlib"),
         "{}",
         r.body
     );
-    assert!(r.body.contains(&format!("href=\"/p/mathlib/b/{NEWEST}\"")));
+    assert!(
+        r.body
+            .contains(&format!("href=\"/p/mathlib/b/{twin}?toolchain={V436}\"")),
+        "{}",
+        r.body
+    );
+    let newest = format!("href=\"/p/mathlib/b/{NEWEST}?toolchain={V436}\"");
+    assert!(r.body.contains(&newest));
+    assert!(r.body.contains("Lean 4.36.0, recorded"), "{}", r.body);
+    assert!(
+        r.body.contains("its newest run: passed on 1 Dec 2026"),
+        "{}",
+        r.body
+    );
+    assert!(r.body.contains("no public run yet"), "{}", r.body);
+    let elsewhere = r.body.find("Elsewhere on QED").expect("general links");
+    assert!(r.body.find(&newest).is_some_and(|i| i < elsewhere));
 
     // One commit built with two toolchains: two builds, and QED does not choose either.
     sqlx::query(
@@ -1017,5 +1040,129 @@ async fn long_names_and_commit_inputs_answer_what_works() {
         schema["properties"]["commit"]["pattern"],
         "^[0-9a-fA-F]{7,64}$"
     );
+    db.drop().await;
+}
+
+/// Every link QED makes to a build names its toolchain, so none lands on the choice page when a
+/// commit is built with a second toolchain: the project page's rows, a run's subject, a
+/// project-version DOI and the addresses in an answer (review round 2, R2-1). A DOI keeps the build
+/// it was reserved for (ADR 0002). The page's 404 for a toolchain the commit was not built with
+/// names the builds it has (R2-3).
+#[tokio::test]
+async fn every_link_qed_makes_to_a_build_names_its_toolchain() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    // An address given out while the commit has one build.
+    let before = json(&get(&a, "/api/v1/projects/mathlib/builds/fc4f59e5").await);
+    let page_before = before["url"]
+        .as_str()
+        .expect("url")
+        .replace("https://qed.so", "");
+    let api_before = before["api_url"]
+        .as_str()
+        .expect("api_url")
+        .replace("https://qed.so", "");
+    let run_436: String = sqlx::query_scalar(
+        "select v.id::text from verifications v join builds b on b.id = v.build_id where b.commit = $1",
+    )
+    .bind(NEWEST)
+    .fetch_one(&db.pool)
+    .await
+    .expect("the run");
+    let doi = "10.82995/qed.2612.b01d5";
+    sqlx::query(
+        "insert into dois (id, doi, entry_kind, entry_id, subject, state, next_attempt_at,
+                           reserved_at, registered_at, updated_at)
+         select gen_random_uuid(), $1, 'project_version', id, $2, 'registered', now(), now(), now(), now()
+         from projects where slug = 'mathlib'",
+    )
+    .bind(doi)
+    .bind(NEWEST)
+    .execute(&db.pool)
+    .await
+    .expect("a project-version DOI");
+    // A second build of the same commit with Lean 4.99.0, newer, with a passing run of its own.
+    let run_499: String = sqlx::query_scalar(
+        "with b as (insert into builds (project_id, commit, toolchain, visibility)
+                    select id, $1, 'leanprover/lean4:v4.99.0', 'public' from projects where slug = 'mathlib'
+                    returning id)
+         insert into verifications (build_id, verifier_version, started_at, finished_at, result,
+                                    attestation, attestation_sha256, kind, runner, visibility)
+         select b.id, 'qed-verify test', now(), now(), 'pass', '{}', repeat('9', 64), 'project', 'qed', 'public'
+         from b returning id::text",
+    )
+    .bind(NEWEST)
+    .fetch_one(&db.pool)
+    .await
+    .expect("a second toolchain");
+    let v499 = "leanprover%2Flean4%3Av4.99.0";
+    // The commit alone is a choice now.
+    let r = a.get(&format!("/p/mathlib/b/{NEWEST}")).await;
+    assert_eq!(r.status, StatusCode::MULTIPLE_CHOICES);
+
+    // The project page's rows: one per build, each to that build's page.
+    let project = a.get("/p/mathlib").await.body;
+    let rows: Vec<String> = links(&project, "/p/mathlib/b/").into_iter().collect();
+    assert_eq!(
+        rows,
+        [
+            format!("/p/mathlib/b/{OLDER}?toolchain=leanprover%2Flean4%3Av4.33.1"),
+            format!("/p/mathlib/b/{NEWEST}?toolchain={V436}"),
+            format!("/p/mathlib/b/{NEWEST}?toolchain={v499}"),
+        ]
+    );
+    for row in &rows {
+        let r = a.get(row).await;
+        assert_eq!(r.status, StatusCode::OK, "{row}");
+    }
+    // A run's subject: its own build.
+    for (run, toolchain, version) in [(&run_436, V436, "v4.36.0"), (&run_499, v499, "v4.99.0")] {
+        let page = a.get(&format!("/v/{run}")).await.body;
+        let subject = format!("/p/mathlib/b/{NEWEST}?toolchain={toolchain}");
+        assert!(page.contains(&format!("href=\"{subject}\"")), "{run}");
+        let r = a.get(&subject).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert!(r.body.contains(&format!("leanprover/lean4:{version}")));
+    }
+    // The DOI keeps the build it was reserved for: the first with a passing run, not the newest.
+    let r = a.get(&format!("/doi/{doi}")).await;
+    assert_eq!(r.status, StatusCode::FOUND);
+    assert_eq!(
+        r.headers.get("location").and_then(|l| l.to_str().ok()),
+        Some(format!("/p/mathlib/b/{NEWEST}?toolchain={V436}").as_str())
+    );
+    // The addresses given out before still name the same build.
+    let r = a.get(&page_before).await;
+    assert_eq!(r.status, StatusCode::OK, "{page_before}");
+    let after = json(&get(&a, &api_before).await);
+    assert_eq!(after["toolchain"], "leanprover/lean4:v4.36.0");
+    assert_eq!(after["url"], before["url"]);
+    assert_eq!(after["theorems"]["total"], 385);
+
+    // A toolchain the commit was not built with: the page says so and names the builds it has.
+    let r = a.get(&format!("/p/mathlib/b/{NEWEST}?toolchain=v9")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert!(
+        r.body.contains(&format!(
+            "QED has not built Mathlib at {NEWEST} with the toolchain v9"
+        )),
+        "{}",
+        r.body
+    );
+    assert!(
+        r.body
+            .contains(&format!("href=\"/p/mathlib/b/{NEWEST}?toolchain={V436}\""))
+    );
+    assert!(
+        r.body
+            .contains(&format!("href=\"/p/mathlib/b/{NEWEST}?toolchain={v499}\""))
+    );
+
+    // docs/web.md names the address and what it answers.
+    let web = include_str!("../../../docs/web.md");
+    assert!(web.contains("`?toolchain=`"));
     db.drop().await;
 }

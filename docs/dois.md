@@ -124,7 +124,11 @@ Built in `crates/qed-worker/src/trust.rs`, run by `qed-worker serve`:
 ### The site, the API and MCP
 
 - `GET /doi/{doi}` (`crates/qed-web/src/pages/doi.rs`) looks the DOI up with `PgDoiStore::by_doi`
-  and answers 302 to the theorem page or the build page of a project version. A reserved row
+  and answers 302 to the theorem page or the build page of a project version. A project version
+  is a project at a commit; its DOI goes to the build QED reserved it for, the first public build
+  of that commit with a passing QED run, named with its toolchain
+  (`/p/{project}/b/{commit}?toolchain=…`), so that a build made later with another toolchain
+  never becomes its target. A reserved row
   redirects too, because DataCite may already resolve it. An unknown or private entry is a 404
   with code `not_found`.
 - Theorem pages, their API records and `get_theorem` carry `doi` and `doi_url` once the row is

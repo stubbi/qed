@@ -2309,21 +2309,25 @@ async fn named_build(
     let path = format!("/api/v1/projects/{}/builds", util::seg(slug));
     match registry::find_build(&st.db, p.id, commit, toolchain).await? {
         registry::BuildMatch::One(b) => Ok(*b),
-        registry::BuildMatch::Commits(commits) => {
-            let n = if commits.len() as i64 >= registry::MATCHES {
-                format!("at least {}", commits.len())
-            } else {
-                commits.len().to_string()
-            };
+        registry::BuildMatch::Commits { builds, more } => {
+            let mut commits: Vec<String> = Vec::new();
+            for b in builds {
+                if !commits.contains(&b.commit) {
+                    commits.push(b.commit);
+                }
+            }
+            let n = format!("{}{}", if more { "at least " } else { "" }, commits.len());
             let first = commits.first().cloned().unwrap_or_default();
             Err(ApiError::bad_request(
-                format!("{commit} fits the commits of {n} builds of {slug}; QED does not choose one."),
+                format!("{commit} fits {n} commits of {slug}; QED does not choose one."),
                 format!("Give more digits of the commit, such as GET {path}/{first}. did_you_mean names the newest."),
             )
             .mcp(format!("Call get_build with more digits of the commit, such as {first}. did_you_mean names the newest."))
             .suggest(commits.into_iter().map(Value::String).collect()))
         }
-        registry::BuildMatch::Toolchains(full, toolchains) => {
+        registry::BuildMatch::Toolchains(builds) => {
+            let full = builds.first().map(|b| b.commit.clone()).unwrap_or_default();
+            let toolchains: Vec<String> = builds.into_iter().map(|b| b.toolchain).collect();
             let first = toolchains.first().cloned().unwrap_or_default();
             Err(ApiError::bad_request(
                 format!(
@@ -2352,7 +2356,9 @@ async fn named_build(
             {
                 let made: Vec<String> = match other {
                     registry::BuildMatch::One(b) => vec![b.toolchain],
-                    registry::BuildMatch::Toolchains(_, ts) => ts,
+                    registry::BuildMatch::Toolchains(bs) => {
+                        bs.into_iter().map(|b| b.toolchain).collect()
+                    }
                     _ => vec![],
                 };
                 let say = if made.is_empty() {
@@ -2469,18 +2475,19 @@ pub async fn build_json(st: &AppState, req: &BuildRequest<'_>) -> Result<r::Buil
     } else {
         None
     };
-    // A caller who had to name the toolchain gets addresses that name it too.
-    let named = toolchain
-        .map(|_| format!("?toolchain={}", util::q(&b.toolchain)))
-        .unwrap_or_default();
-    let slug = util::seg(&p.slug);
+    // Both addresses name the toolchain, so that they name this build even after the commit is
+    // built with another one (util::build_path).
     Ok(r::Build {
         project: p.slug.clone(),
         commit: b.commit.clone(),
-        url: st.cfg.url(&format!("/p/{slug}/b/{}{named}", b.commit)),
+        url: st
+            .cfg
+            .url(&util::build_path(&p.slug, &b.commit, &b.toolchain)),
         api_url: st.cfg.url(&format!(
-            "/api/v1/projects/{slug}/builds/{}{named}",
-            b.commit
+            "/api/v1/projects/{}/builds/{}?toolchain={}",
+            util::seg(&p.slug),
+            b.commit,
+            util::q(&b.toolchain)
         )),
         result: newest.as_ref().map(|x| x.result.clone()),
         checked_at: newest.as_ref().map(|x| util::rfc3339(&x.finished_at)),

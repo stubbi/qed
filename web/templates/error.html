@@ -3,6 +3,14 @@
 <div class="prose stack">
   <h1>{{ heading }}</h1>
   <p>{{ message }}</p>
+  {%- if !choices.is_empty() %}
+  <ul>
+  {%- for c in choices %}
+    <li><a href="{{ c.href }}">{{ c.label }}</a><br><span class="small">{{ c.detail }}</span></li>
+  {%- endfor %}
+  </ul>
+  <h2>Elsewhere on QED</h2>
+  {%- endif %}
   <ul>
   {%- for n in next %}
     <li><a href="{{ n.1 }}">{{ n.0 }}</a></li>

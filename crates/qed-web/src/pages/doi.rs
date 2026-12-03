@@ -9,7 +9,7 @@ use qed_doi::{DoiStore, EntryKind, PgDoiStore};
 use super::PageError;
 use crate::api::ApiError;
 use crate::state::Shared;
-use crate::util::{seg, slug_path};
+use crate::util::{build_path, seg, slug_path};
 
 /// The page a DOI names, if QED still shows it publicly.
 pub async fn target(st: &Shared, doi: &str) -> Result<Option<String>, PageError> {
@@ -56,13 +56,32 @@ pub async fn target(st: &Shared, doi: &str) -> Result<Option<String>, PageError>
                 None => None,
             }
         }
-        EntryKind::ProjectVersion => sqlx::query_scalar::<_, String>(
-            "select slug from projects where id = $1 and visibility = 'public'",
-        )
-        .bind(row.entry.id)
-        .fetch_optional(&st.db)
-        .await?
-        .map(|slug| format!("/p/{}/b/{}", seg(&slug), seg(&row.entry.subject))),
+        // A project version is a project at a commit. Its target is the build the DOI was
+        // reserved for, named with its toolchain, so that a build made later with another
+        // toolchain never takes the DOI (ADR 0002: a DOI's target never changes meaning).
+        EntryKind::ProjectVersion => {
+            match sqlx::query_scalar::<_, String>(
+                "select slug from projects where id = $1 and visibility = 'public'",
+            )
+            .bind(row.entry.id)
+            .fetch_optional(&st.db)
+            .await?
+            {
+                Some(slug) => Some(
+                    match qed_core::read::registry::doi_build_toolchain(
+                        &st.db,
+                        row.entry.id,
+                        &row.entry.subject,
+                    )
+                    .await?
+                    {
+                        Some(t) => build_path(&slug, &row.entry.subject, &t),
+                        None => format!("/p/{}/b/{}", seg(&slug), seg(&row.entry.subject)),
+                    },
+                ),
+                None => None,
+            }
+        }
     };
     Ok(path)
 }

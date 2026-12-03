@@ -399,7 +399,17 @@ pub struct ErrorPage {
     pub chrome: Chrome,
     pub heading: String,
     pub message: String,
+    /// What the address may name, each with what tells them apart; shown before `next`.
+    pub choices: Vec<Choice>,
     pub next: Vec<(String, String)>,
+}
+
+/// One thing an address may name: a link and what tells it apart from the others.
+#[derive(Debug, Clone)]
+pub struct Choice {
+    pub label: String,
+    pub href: String,
+    pub detail: String,
 }
 
 /// An error a page handler returns; rendered as the error page.
@@ -411,11 +421,13 @@ pub enum PageError {
         links: Vec<(String, String)>,
     },
     BadRequest(String),
-    /// The address names several things, and the reader chooses among `links` (HTTP 300).
+    /// The address names several things (HTTP 300), or none but things near it (404): the
+    /// reader chooses among `choices`.
     Choose {
+        status: StatusCode,
         what: String,
         hint: String,
-        links: Vec<(String, String)>,
+        choices: Vec<Choice>,
     },
     Db(sqlx::Error),
 }
@@ -448,29 +460,50 @@ impl PageError {
         }
     }
 
-    /// A page that names several things and lets the reader choose one of `links`.
+    /// A page that names several things and lets the reader choose one of `choices` (300).
     pub fn choose(
         what: impl Into<String>,
         hint: impl Into<String>,
-        links: Vec<(String, String)>,
+        choices: Vec<Choice>,
     ) -> PageError {
         PageError::Choose {
+            status: StatusCode::MULTIPLE_CHOICES,
             what: what.into(),
             hint: hint.into(),
-            links,
+            choices,
+        }
+    }
+
+    /// A 404 that offers the things the reader may have meant, each with what tells them apart.
+    pub fn not_found_choose(
+        what: impl Into<String>,
+        hint: impl Into<String>,
+        choices: Vec<Choice>,
+    ) -> PageError {
+        PageError::Choose {
+            status: StatusCode::NOT_FOUND,
+            what: what.into(),
+            hint: hint.into(),
+            choices,
         }
     }
 
     pub fn render(self, st: &AppState, path: &str) -> Response {
         let mut near: Vec<(String, String)> = vec![];
+        let mut choices: Vec<Choice> = vec![];
         let (status, heading, message) = match self {
             PageError::NotFound { what, hint, links } => {
                 near = links;
                 (StatusCode::NOT_FOUND, what, hint)
             }
-            PageError::Choose { what, hint, links } => {
-                near = links;
-                (StatusCode::MULTIPLE_CHOICES, what, hint)
+            PageError::Choose {
+                status,
+                what,
+                hint,
+                choices: c,
+            } => {
+                choices = c;
+                (status, what, hint)
             }
             PageError::BadRequest(m) => (
                 StatusCode::BAD_REQUEST,
@@ -493,6 +526,7 @@ impl PageError {
             chrome: Chrome::new(st, "", vec![]),
             heading,
             message,
+            choices,
             next: near
                 .into_iter()
                 .chain([

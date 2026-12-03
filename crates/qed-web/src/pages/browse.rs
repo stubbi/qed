@@ -396,7 +396,7 @@ pub async fn project(
             builds: builds
                 .iter()
                 .map(|b| BuildRow {
-                    href: format!("{base}/b/{}", b.commit),
+                    href: util::build_path(&p.slug, &b.commit, &b.toolchain),
                     commit: util::short(&b.commit, 12),
                     toolchain: util::lean_version(&b.toolchain),
                     date: util::day(&b.created_at),
@@ -457,40 +457,74 @@ pub async fn build(
         let toolchain = ProjectQuery::clean(&q.toolchain);
         let base = format!("/p/{}", util::seg(&p.slug));
         // Digits that fit several builds name no build: the reader chooses.
-        let b = match registry::find_build(&st.db, p.id, &commit, toolchain.as_deref()).await? {
+        let found = registry::find_build(&st.db, p.id, &commit, toolchain.as_deref()).await?;
+        let b = match found {
             registry::BuildMatch::One(b) => *b,
             registry::BuildMatch::None => {
-                return Err(PageError::not_found(
-                    format!("QED has not built {} at {commit}", p.name),
-                    "The project page lists the commits QED has built.",
+                // A toolchain the commit was not built with: offer the builds it has.
+                let others = match &toolchain {
+                    Some(_) => registry::find_build(&st.db, p.id, &commit, None).await?,
+                    None => registry::BuildMatch::None,
+                };
+                let builds = match others {
+                    registry::BuildMatch::One(b) => vec![*b],
+                    registry::BuildMatch::Toolchains(bs) => bs,
+                    registry::BuildMatch::Commits { builds, .. } => builds,
+                    registry::BuildMatch::None => vec![],
+                };
+                return Err(match (&toolchain, builds.is_empty()) {
+                    (Some(t), false) => PageError::not_found_choose(
+                        format!(
+                            "QED has not built {} at {} with the toolchain {}",
+                            p.name,
+                            util::clip(&commit, 80),
+                            util::clip(t, 80)
+                        ),
+                        "These are the builds of that commit.",
+                        build_choices(&p, &builds),
+                    ),
+                    _ => PageError::not_found(
+                        format!("QED has not built {} at {}", p.name, util::clip(&commit, 80)),
+                        "The project page lists the commits QED has built.",
+                    ),
+                });
+            }
+            registry::BuildMatch::Commits { builds, more } => {
+                let commits = builds
+                    .iter()
+                    .map(|b| b.commit.as_str())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len();
+                return Err(PageError::choose(
+                    format!(
+                        "{} fits {}{} commits of {}",
+                        util::clip(&commit, 80),
+                        if more { "at least " } else { "" },
+                        commits,
+                        p.name
+                    ),
+                    "QED does not choose one. These are the builds whose commit starts with it, newest first.",
+                    build_choices(&p, &builds),
                 ));
             }
-            registry::BuildMatch::Commits(commits) => {
+            registry::BuildMatch::Toolchains(builds) => {
+                let full = builds.first().map(|b| b.commit.clone()).unwrap_or_default();
                 return Err(PageError::choose(
-                    format!("{} fits {} builds of {}", util::clip(&commit, 80), commits.len(), p.name),
-                    "QED does not choose one. These are the commits whose hash starts with it, newest first.",
-                    commits
-                        .iter()
-                        .map(|c| (format!("{} at {c}", p.name), format!("{base}/b/{c}")))
-                        .collect(),
-                ));
-            }
-            registry::BuildMatch::Toolchains(full, toolchains) => {
-                return Err(PageError::choose(
-                    format!("QED built {} at {} with {} toolchains", p.name, util::short(&full, 12), toolchains.len()),
+                    format!(
+                        "QED built {} at {} with {} toolchains",
+                        p.name,
+                        util::short(&full, 12),
+                        builds.len()
+                    ),
                     "QED does not choose one. Each toolchain is a build of its own.",
-                    toolchains
-                        .iter()
-                        .map(|t| (format!("{} with {t}", util::short(&full, 12)), format!("{base}/b/{full}?toolchain={}", util::q(t))))
-                        .collect(),
+                    build_choices(&p, &builds),
                 ));
             }
         };
         let runs = registry::build_runs(&st.db, b.id, None, None).await?;
-        let named = toolchain
-            .map(|_| format!("?toolchain={}", util::q(&b.toolchain)))
-            .unwrap_or_default();
-        let canonical = format!("{base}/b/{}{named}", b.commit);
+        // Every link QED makes to a build names its toolchain (util::build_path), and so does
+        // the page's own address.
+        let canonical = util::build_path(&p.slug, &b.commit, &b.toolchain);
         let title = format!("{} at {}", p.name, util::short(&b.commit, 12));
         let meta = Meta::new(
             &st,
@@ -561,6 +595,33 @@ pub async fn build(
     }
     .await;
     r.unwrap_or_else(|e| e.render(&st, &path))
+}
+
+/// The builds a reader chooses among, each named with its toolchain, the day QED recorded it and
+/// its newest run's result.
+fn build_choices(p: &registry::Project, builds: &[registry::Build]) -> Vec<super::Choice> {
+    builds
+        .iter()
+        .map(|b| {
+            let run = match (&b.result, &b.checked_at) {
+                (Some(r), Some(at)) => format!(
+                    "its newest run: {} on {}",
+                    result_word(r).0.to_lowercase(),
+                    util::day(at)
+                ),
+                _ => "no public run yet".to_string(),
+            };
+            super::Choice {
+                label: format!("{} at {}", p.name, b.commit),
+                href: util::build_path(&p.slug, &b.commit, &b.toolchain),
+                detail: format!(
+                    "{}, recorded {}; {run}.",
+                    util::lean_version(&b.toolchain),
+                    util::day(&b.created_at)
+                ),
+            }
+        })
+        .collect()
 }
 
 /// The word and CSS class for a verification result.

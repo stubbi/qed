@@ -14,7 +14,7 @@ thing, breadcrumbs say where it sits, and it links back to search.
 | `/` | Search first, what QED is in one paragraph, counts from the database, newly verified theorems (by first verification), fields, sources | yes |
 | `/t/{project}/{Lean.Name}` | A theorem. `.md` or `Accept: text/markdown` gives markdown | listed theorems only |
 | `/p`, `/p/{project}` | Projects; one project with its namespaces, modules and theorems by name. `?ns=Nat.Prime` or `?module=Mathlib.Data.Nat` narrows it, `?status=` filters, `?from=` jumps to a name, `?after=` continues | the project, a namespace and a module yes; `?status=`, `?from=`, `?after=` and module groups no |
-| `/p/{project}/b/{commit}` | One build of a project and its runs | no |
+| `/p/{project}/b/{commit}` | One build of a project and its runs. `?toolchain=` picks one of the builds of a commit built with several, and every link QED makes to a build carries it; digits that fit several builds answer 300 with a link to each, and a toolchain the commit was not built with a 404 that links the builds it has | no |
 | `/p/{project}/feed.xml` | Atom feed of the project's verifications | |
 | `/s`, `/s/{source}` | Sources, and one source with its candidates by state | yes; a source with no listed theorem no |
 | `/f`, `/f/{field}` | Fields; mathematics by area from module paths, physics, computer science, newest first (`?after=` continues) | the first page of a field with theorems |

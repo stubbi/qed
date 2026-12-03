@@ -400,10 +400,17 @@ pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError
             .clone()
             .unwrap_or_else(|| "a candidate".into()),
     };
-    let subject_href = v.project_slug.as_ref().map(|p| match &v.commit {
-        Some(c) => format!("/p/{}/b/{c}", util::seg(p)),
-        None => format!("/p/{}", util::seg(p)),
-    });
+    // The run's own build: its toolchain, or for a run not sealed yet the environment's, under
+    // which the run will record its build.
+    let build_toolchain = v.build_toolchain.as_ref().or(v.toolchain.as_ref());
+    let subject_href = v
+        .project_slug
+        .as_ref()
+        .map(|p| match (&v.commit, build_toolchain) {
+            (Some(c), Some(t)) => util::build_path(p, c, t),
+            (Some(c), None) => format!("/p/{}/b/{c}", util::seg(p)),
+            (None, _) => format!("/p/{}", util::seg(p)),
+        });
     let duration = (v.finished_at - v.started_at).num_milliseconds() as f64 / 1000.0;
     let short_id = util::short(&v.id.to_string(), 8);
     let attestation_json = serde_json::to_string_pretty(&v.attestation).unwrap_or_default();

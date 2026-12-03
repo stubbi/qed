@@ -42,6 +42,9 @@ pub struct Verification {
     pub prev: Option<String>,
     pub logged_at: Option<DateTime<Utc>>,
     pub declarations: i64,
+    /// The toolchain of the build the run belongs to, which a link to the build names.
+    #[sqlx(default)]
+    pub build_toolchain: Option<String>,
 }
 
 /// Load a verification by id.
@@ -52,7 +55,7 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<Verification>, sqlx::
                 (coalesce(v.attestation->>'fixture', 'false') = 'true') as fixture,
                 coalesce(v.environment_id, b.environment_id) as environment_id,
                 coalesce(e.toolchain, b.toolchain) as toolchain, e.packages, e.image_digest,
-                b.commit,
+                b.commit, b.toolchain as build_toolchain,
                 p.slug as project_slug, p.name as project_name, p.repo_url as project_repo_url,
                 coalesce(p.source_id, c.source_id) as source_id, s.name as source_name,
                 c.kind as candidate_kind, c.external_id as candidate_external_id, c.payload as candidate_payload,

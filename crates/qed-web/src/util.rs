@@ -49,6 +49,18 @@ pub fn q(s: &str) -> String {
     utf8_percent_encode(s, QUERY).to_string()
 }
 
+/// The path of a build page. It always names the toolchain: QED keeps one build per commit and
+/// toolchain, so a link that names only the commit lands on a choice once the commit is built with a
+/// second toolchain.
+pub fn build_path(project: &str, commit: &str, toolchain: &str) -> String {
+    format!(
+        "/p/{}/b/{}?toolchain={}",
+        seg(project),
+        seg(commit),
+        q(toolchain)
+    )
+}
+
 /// The path of a theorem page.
 pub fn theorem_path(project: &str, name: &str) -> String {
     format!("/t/{}/{}", seg(project), seg(name))

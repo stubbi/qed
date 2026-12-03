@@ -183,6 +183,12 @@ pub struct Build {
     pub created_at: DateTime<Utc>,
     pub packages: Option<serde_json::Value>,
     pub image_digest: Option<String>,
+    /// The result of the build's newest public run, where the query reads it.
+    #[sqlx(default)]
+    pub result: Option<String>,
+    /// When that run finished.
+    #[sqlx(default)]
+    pub checked_at: Option<DateTime<Utc>>,
 }
 
 /// The builds of a project, newest first.
@@ -209,11 +215,11 @@ pub enum BuildMatch {
     None,
     /// One build.
     One(Box<Build>),
-    /// Builds at several commits that start with the digits given: the commits, newest build
-    /// first, at most [`MATCHES`].
-    Commits(Vec<String>),
-    /// One commit built with several toolchains: the commit and the toolchains, newest first.
-    Toolchains(String, Vec<String>),
+    /// Builds at several commits that start with the digits given, newest first; `more` when QED
+    /// read [`MATCHES`] builds and there may be others.
+    Commits { builds: Vec<Build>, more: bool },
+    /// One commit built with several toolchains: its builds, newest first.
+    Toolchains(Vec<Build>),
 }
 
 /// The most builds [`find_build`] reads for one commit or prefix.
@@ -224,7 +230,7 @@ pub const MATCHES: i64 = 10;
 /// matches only a commit spelled exactly so, so a `%` or `_` is never a wildcard. `toolchain`, as
 /// `leanprover/lean4:v4.36.0` or `v4.36.0`, keeps the builds made with it. When the digits fit
 /// several commits, or the commit was built with several toolchains, QED says so and does not
-/// choose.
+/// choose. Each build carries its newest public run's result and date, for a reader who chooses.
 pub async fn find_build(
     pool: &PgPool,
     project_id: Uuid,
@@ -234,8 +240,12 @@ pub async fn find_build(
     let hex = commit.len() >= 7 && commit.bytes().all(|c| c.is_ascii_hexdigit());
     let prefix = hex.then(|| format!("{}%", commit.to_ascii_lowercase()));
     let rows: Vec<Build> = sqlx::query_as(
-        "select b.id, b.commit, b.toolchain, b.environment_id, b.manifest_sha256, b.created_at, e.packages, e.image_digest
+        "select b.id, b.commit, b.toolchain, b.environment_id, b.manifest_sha256, b.created_at, e.packages, e.image_digest,
+                r.result, r.finished_at as checked_at
          from builds b left join environments e on e.id = b.environment_id
+         left join lateral (select v.result, v.finished_at from verifications v
+                            where v.build_id = b.id and v.visibility = 'public'
+                            order by v.finished_at desc, v.id desc limit 1) r on true
          where b.project_id = $1 and b.visibility = 'public'
            and (b.commit = $2 or b.commit like $3)
            and ($4::text is null or b.toolchain = $4 or split_part(b.toolchain, ':', 2) = $4)
@@ -248,31 +258,49 @@ pub async fn find_build(
     .bind(MATCHES)
     .fetch_all(pool)
     .await?;
+    let more = rows.len() as i64 >= MATCHES;
     // A commit spelled in full is never also a prefix of another one QED should offer.
     let exact = rows.iter().any(|b| b.commit == commit);
-    let rows: Vec<Build> = rows
+    let mut rows: Vec<Build> = rows
         .into_iter()
         .filter(|b| !exact || b.commit == commit)
         .collect();
-    let mut commits: Vec<String> = Vec::new();
-    for b in &rows {
-        if !commits.contains(&b.commit) {
-            commits.push(b.commit.clone());
-        }
-    }
-    Ok(match (commits.len(), rows.len()) {
+    let commits = rows
+        .iter()
+        .map(|b| b.commit.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    Ok(match (commits, rows.len()) {
         (0, _) => BuildMatch::None,
-        (1, 1) => rows
-            .into_iter()
-            .next()
-            .map(|b| BuildMatch::One(Box::new(b)))
-            .unwrap_or(BuildMatch::None),
-        (1, _) => BuildMatch::Toolchains(
-            commits.remove(0),
-            rows.into_iter().map(|b| b.toolchain).collect(),
-        ),
-        _ => BuildMatch::Commits(commits),
+        (1, 1) => BuildMatch::One(Box::new(rows.remove(0))),
+        (1, _) => BuildMatch::Toolchains(rows),
+        _ => BuildMatch::Commits {
+            builds: rows,
+            more: more && !exact,
+        },
     })
+}
+
+/// The build a project-version DOI names (ADR 0002): of the public builds at `commit`, the first
+/// with a passing QED run, which is the one the DOI was reserved for. A build made later, with
+/// another toolchain, never becomes its target. Its toolchain, or `None` when no such build is
+/// public.
+pub async fn doi_build_toolchain(
+    pool: &PgPool,
+    project_id: Uuid,
+    commit: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select b.toolchain from builds b
+         join verifications v on v.build_id = b.id and v.result = 'pass' and v.runner = 'qed'
+                             and v.visibility = 'public'
+         where b.project_id = $1 and b.commit = $2 and b.visibility = 'public'
+         group by b.id, b.toolchain order by min(v.finished_at), b.id limit 1",
+    )
+    .bind(project_id)
+    .bind(commit)
+    .fetch_optional(pool)
+    .await
 }
 
 /// Verifications of a build.

@@ -272,14 +272,16 @@ $ curl -s http://127.0.0.1:8791/api/v1/projects/mathlib/builds/0df444a3 \
 {"toolchain":"leanprover/lean4:v4.33.1","result":"pass","latest_commit":"fc4f59e577feb1a4956671bc04ac18aaaf8cd842","theorems":0,"declarations":362}
 ```
 
-QED never chooses among builds. Digits that fit the commits of several builds answer
-`400 bad_request`, with those commits in `did_you_mean`, newest first: give more digits. QED keeps
+QED never chooses among builds. Digits that fit several commits answer `400 bad_request`, with
+those commits in `did_you_mean`, newest first: give more digits. QED keeps
 one build per commit and toolchain, so a commit built with several toolchains answers
 `400 bad_request` with the toolchains in `did_you_mean`: add `toolchain`, as
 `leanprover/lean4:v4.36.0` or `v4.36.0`, and keep it on the next pages. A commit QED has not built
 answers `404 not_found`; `did_you_mean` names the commits of the project's three newest builds. A
 private project or build answers the same as one QED does not have, and a private run is in neither
-`runs` nor `result`.
+`runs` nor `result`. `url` and `api_url` always name the toolchain, as every link QED makes to a
+build does, so that they keep naming this build if the commit is built with another toolchain
+later.
 
 ## A run and its logs
 
