@@ -73,6 +73,13 @@ minute. A refused call returns `isError` with code `rate_limited`.
 | `failed` | The latest run failed; its steps say where | No |
 | `pending` | No run has finished | No |
 
+- Read `polarity` before anything else. `disproof` means QED verified that the statement `name`
+  refers to does not hold: `statement` is its negation (`theorem QED.disproof : ¬…`), and
+  `status: verified` is the status of that disproof. Report it as "a disproof of `name`". Never
+  write that `name` was verified or proved. `proof` (a pair) or null (a project's theorem) means
+  the record proves `statement`.
+- `summary` is one sentence that says what QED verified and when, with the disproof and the
+  extra axioms named. Use it, or keep everything it says.
 - Always state the status and the date of the run behind it (`last_verified_at`). For a
   `conditional` theorem, name its extra axioms. The result holds only if they do.
 - `kernels_accepted` of `kernels` and `kernel_verdicts` say which kernels accepted it. A kernel
@@ -107,6 +114,8 @@ call a review a check or a verification.
 - Anything about entries that are not listed, or about answers of `check_lean`.
 - That credit recorded by a repository is correct.
 - That a model review is right.
+- That a statement holds when its record is a disproof (`polarity: disproof`): the record says
+  the opposite.
 
 ## Reporting to a person
 
@@ -115,6 +124,12 @@ One sentence with the facts, then the limit. For example:
 > QED verified `Nat.exists_infinite_primes` in Mathlib at commit `fc4f59e5` on 1 Dec 2026; every
 > kernel that counts for its Lean version accepted it, and it uses only the standard axioms. QED
 > checked the Lean statement, not its informal reading.
+
+For a record with `polarity: disproof`, say "a disproof of" and quote the negation:
+
+> QED verified a disproof of `Corpus.all_zero` on 3 Dec 2026: Lean checked
+> `theorem QED.disproof : ¬∀ (n : Nat), n = 0`. The statement `Corpus.all_zero` refers to does
+> not hold as written. QED checked the Lean statement, not its informal reading.
 
 ## Tools
 

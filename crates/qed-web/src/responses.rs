@@ -265,7 +265,9 @@ pub struct TheoremRecord {
     /// The declaration as Lean checked it. For a disproof, the solution's theorem, which states
     /// the negation of `name`'s statement.
     pub statement: String,
-    /// For a pair: `proof`, or `disproof` when the record refutes the statement `name` refers to.
+    /// `disproof`: QED verified that the statement `name` refers to does not hold, and
+    /// `statement` is its negation. Report it as "a disproof of {name}", never as {name} verified.
+    /// `proof` (a pair) or null (a project's theorem): the record proves `statement`.
     #[schemars(extend("enum" = ["proof", "disproof", null]))]
     pub polarity: Option<String>,
     pub module: Option<String>,
@@ -281,6 +283,8 @@ pub struct TheoremRecord {
     pub nonstandard_axioms: Vec<String>,
     pub verification: Option<VerificationSummary>,
     pub listed: bool,
+    /// One sentence to report: what QED verified and when, as search items give it.
+    pub summary: String,
     pub note: String,
     /// The record's DOI once registered.
     pub doi: Option<String>,

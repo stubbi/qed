@@ -6,6 +6,23 @@ mod common;
 use axum::http::StatusCode;
 use common::*;
 
+async fn mcp_call(a: &App, method: &str, params: serde_json::Value) -> serde_json::Value {
+    let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let r = a
+        .req(
+            "POST",
+            "/mcp",
+            &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/event-stream"),
+            ],
+            Some(&body.to_string()),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{method}: {}", r.body);
+    serde_json::from_str(&r.body).expect("json")
+}
+
 #[tokio::test]
 async fn a_disproof_says_so_everywhere_and_advisory_kernels_do_not_count() {
     let Some(db) = fresh_db().await else {
@@ -137,6 +154,120 @@ async fn a_disproof_says_so_everywhere_and_advisory_kernels_do_not_count() {
         .expect("listed");
     assert_eq!(item["polarity"], "disproof");
     assert_eq!(item["kernels"], 2);
+    // SEO2-1, SEO2-3, AGT2-2: every surface says "disproof", with the status and the date.
+    let summary = item["summary"].as_str().expect("summary");
+    assert!(
+        summary.starts_with(&format!("QED verified a disproof of {name} on ")),
+        "{summary}"
+    );
+    assert_eq!(v["summary"], item["summary"], "record and item agree");
+    assert!(
+        page.body
+            .contains("alt=\"Disproof verified by QED\" height=\"20\""),
+        "the badge image says what the badge says"
+    );
+    assert!(
+        !page.body.contains("alt=\"QED: verified\""),
+        "never verified under the refuted name"
+    );
+    assert!(
+        page.body
+            .contains("<dt>Status</dt><dd>Disproof verified</dd>"),
+        "rail status"
+    );
+    let pmd = a.get(&format!("/p/{project}.md")).await;
+    let line = pmd
+        .body
+        .lines()
+        .find(|l| l.contains(&format!("/{})", qed_web::util::seg(&name))))
+        .unwrap_or_else(|| panic!("{}", pmd.body));
+    assert!(line.starts_with(&format!("- [{label}](")), "{line}");
+    assert!(line.contains(summary), "{line}");
+    let res = mcp_call(&a, "resources/list", serde_json::json!({})).await;
+    let resource = res["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == name.as_str())
+        .expect("resource");
+    assert!(
+        resource["description"]
+            .as_str()
+            .is_some_and(|d| d.starts_with(summary)),
+        "{resource}"
+    );
+    let tools = mcp_call(&a, "tools/list", serde_json::json!({})).await;
+    for tool in ["search_theorems", "get_theorem", "find_statement"] {
+        let t = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == tool)
+            .expect("tool");
+        let d = t["description"].as_str().unwrap();
+        assert!(
+            d.contains("disproof") || d.contains("disproved"),
+            "{tool}: {d}"
+        );
+    }
+    let init = mcp_call(&a, "initialize", serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})).await;
+    assert!(
+        init["result"]["instructions"]
+            .as_str()
+            .is_some_and(|i| i.contains("polarity disproof")),
+        "{init}"
+    );
+    // The guides agents read explain polarity and never report a disproof as verified.
+    for (doc, text) in [
+        (
+            "skill/qed/SKILL.md",
+            include_str!("../../../skill/qed/SKILL.md"),
+        ),
+        ("docs/api.md", include_str!("../../../docs/api.md")),
+        ("docs/mcp.md", include_str!("../../../docs/mcp.md")),
+    ] {
+        assert!(text.contains("`polarity`"), "{doc} explains polarity");
+        assert!(
+            text.contains("a disproof of"),
+            "{doc} says how to report a disproof"
+        );
+    }
+    assert!(
+        include_str!("../../../skill/qed/SKILL.md").contains("> QED verified a disproof of"),
+        "the skill's report template has a disproof"
+    );
+    // A conditional theorem's summary names its axioms wherever it is listed.
+    let cond = a
+        .req(
+            "GET",
+            "/api/v1/theorems?status=conditional&limit=1",
+            &[],
+            None,
+        )
+        .await;
+    let c: serde_json::Value = serde_json::from_str(&cond.body).expect("json");
+    let ci = &c["items"][0];
+    let axioms: Vec<String> = ci["nonstandard_axioms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        ci["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains(&format!("conditional on {}", axioms.join(", ")))),
+        "{ci}"
+    );
+    let cmd = a
+        .get(&format!("/p/{}.md", ci["project"].as_str().unwrap()))
+        .await;
+    assert!(
+        cmd.body
+            .contains(&format!("conditional on {}", axioms.join(", "))),
+        "{}",
+        cmd.body
+    );
 
     // Badge, feed, markdown, export.
     let badge = a

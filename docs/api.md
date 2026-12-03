@@ -73,6 +73,13 @@ kernel and lean4lean on Lean 4.33.1, where the Lean 4.36 kernels run as advisory
 Every theorem record carries `status` and the date of the run behind it, and a `note` that QED checked
 the Lean statement and nothing about its informal meaning.
 
+`polarity` says what a record proves. `disproof` means QED verified that the statement `name`
+refers to does not hold: `statement` is its negation, `theorem QED.disproof : ¬…`, and `status`
+is the status of that disproof. Report such a record as "a disproof of `name`", never as `name`
+verified. `proof` (a pair) or null (a project's theorem) means the record proves `statement`.
+Every search item and record also has `summary`, one sentence that says what QED verified and
+when, with the disproof and any extra axioms named.
+
 ## Has this been proved already?
 
 ```console

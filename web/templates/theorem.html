@@ -181,7 +181,7 @@
 
 <section class="section stack" aria-labelledby="h-badge">
   <header><h2 id="h-badge">Badge</h2></header>
-  <p class="badge-preview"><img src="{{ badge_url }}" alt="QED: {% if conditional %}conditional{% else %}verified{% endif %}" height="20"></p>
+  <p class="badge-preview"><img src="{{ badge_url }}" alt="{{ badge_alt }}" height="20"></p>
   <div><div class="copyrow"><h3>Markdown</h3><button class="small copy" type="button" data-copy="bmd" aria-label="Copy the badge as Markdown" hidden>Copy</button></div>
   <pre class="cmd wrapcode" tabindex="0" id="bmd">{{ badge_md }}</pre></div>
   <div><div class="copyrow"><h3>HTML</h3><button class="small copy" type="button" data-copy="bhtml" aria-label="Copy the badge as HTML" hidden>Copy</button></div>
@@ -195,7 +195,7 @@
 <section>
   <h2 class="eyebrow">Record</h2>
   <dl class="kv">
-    <dt>Status</dt><dd>{% if conditional %}Verified, conditional{% else %}Verified{% endif %}</dd>
+    <dt>Status</dt><dd>{% if disproof %}Disproof verified{% if conditional %}, conditional{% endif %}{% else if conditional %}Verified, conditional{% else %}Verified{% endif %}</dd>
     <dt>Last run</dt><dd>{% if let Some(r) = run_href %}<a href="{{ r }}">{{ verified_on }}</a>{% else %}{{ verified_on }}{% endif %}</dd>
     <dt>First verified</dt><dd>{{ first_verified }}</dd>
     {%- if let Some(d) = doi %}<dt>DOI</dt><dd><a href="https://doi.org/{{ d }}">{{ d }}</a></dd>{% endif %}

@@ -20,6 +20,15 @@ The server is stateless (no `Mcp-Session-Id`), so any replica answers any reques
 plain JSON answers. It accepts the protocol versions `rmcp` knows; a client asking for 2026-07-28
 in `initialize` is answered with 2025-11-25.
 
+## Records and polarity
+
+Theorem records and search items carry `polarity`. `disproof` means QED verified that the
+statement `name` refers to does not hold: `statement` is its negation, and `status: verified` is
+the status of the disproof. An agent reports it as "a disproof of `name`", never as `name`
+verified. `summary` says what QED verified and when in one sentence; the MCP `instructions` and
+the `search_theorems`, `get_theorem` and `find_statement` descriptions say the same. Resources
+(`resources/list`) describe each theorem with the same sentence.
+
 ## Tools
 
 The examples were run with `curl` against a development server seeded with `qed-seed`; their

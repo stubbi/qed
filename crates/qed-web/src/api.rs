@@ -566,7 +566,9 @@ pub struct TheoremItem {
     /// The declaration as Lean checked it: `theorem Name binders : type`. For a disproof, the
     /// solution's theorem, which states the negation of `name`'s statement.
     pub statement: String,
-    /// For a pair: `proof`, or `disproof` when the record refutes the statement `name` refers to.
+    /// `disproof`: QED verified that the statement `name` refers to does not hold, and
+    /// `statement` is its negation. Report it as "a disproof of {name}", never as {name} verified.
+    /// `proof` (a pair) or null (a project's theorem): the record proves `statement`.
     #[schemars(extend("enum" = ["proof", "disproof", null]))]
     pub polarity: Option<String>,
     pub module: Option<String>,
@@ -584,6 +586,9 @@ pub struct TheoremItem {
     pub nonstandard_axioms: Vec<String>,
     /// The run behind the status.
     pub verification: Option<VerificationRef>,
+    /// One sentence to report: what QED verified and when. For a disproof it says "a disproof of
+    /// {name}", never that {name} was verified; for a conditional theorem it names the axioms.
+    pub summary: String,
 }
 
 /// A run another record points to.
@@ -632,6 +637,13 @@ pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
     let ks = kernels::from_json(r.kernels.as_ref().unwrap_or(&Value::Null));
     let tally = kernels::tally(&ks);
     let at = theorem_ref(st, &r.project_slug, &r.name);
+    let nonstandard: Vec<String> = r
+        .axioms
+        .iter()
+        .flatten()
+        .filter(|a| !read::is_standard_axiom(a))
+        .cloned()
+        .collect();
     TheoremItem {
         project: at.project,
         name: at.name,
@@ -653,14 +665,15 @@ pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
         kernels_accepted: tally.accepted,
         kernels: tally.counted,
         kernels_advisory: tally.advisory,
-        nonstandard_axioms: r
-            .axioms
-            .iter()
-            .flatten()
-            .filter(|a| !read::is_standard_axiom(a))
-            .cloned()
-            .collect(),
+        nonstandard_axioms: nonstandard.clone(),
         verification: r.verification_id.map(|v| verification_ref(st, v)),
+        summary: crate::render::record_summary(
+            &r.name,
+            &r.status,
+            r.polarity.as_deref(),
+            &util::day_opt(&r.last_verified_at),
+            &nonstandard,
+        ),
     }
 }
 
@@ -836,6 +849,17 @@ pub async fn theorem_json(
             fixture: t.fixture.unwrap_or(false),
         }),
         listed,
+        summary: crate::render::record_summary(
+            &t.name,
+            &t.status,
+            t.polarity.as_deref(),
+            &util::day_opt(&t.last_verified_at),
+            &axioms
+                .iter()
+                .filter(|a| !read::is_standard_axiom(a))
+                .cloned()
+                .collect::<Vec<_>>(),
+        ),
         note,
         doi_url: doi.as_ref().map(|d| format!("https://doi.org/{d}")),
         doi,
