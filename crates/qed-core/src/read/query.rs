@@ -196,12 +196,14 @@ impl QueryError {
         e
     }
 
+    /// `mentions:` in the text names the qualifier; a parameter or an argument is `mentions`.
     fn too_many(key: Key, n: usize, at: Option<usize>) -> QueryError {
         QueryError::new(
             at,
             format!(
-                "{}: lists {n} {}{}; the most is {MAX_NAMES}.",
+                "{}{} lists {n} {}{}; the most is {MAX_NAMES}.",
                 key.name(),
+                if at.is_some() { ":" } else { "" },
                 key.what(),
                 QueryError::place(at)
             ),
@@ -517,14 +519,29 @@ fn check_value(key: Key, v: &str, at: usize) -> Result<(), QueryError> {
     }
 }
 
+/// `at` is the place in `q`; `None` for a parameter.
 fn status_error(v: &str, at: Option<usize>) -> QueryError {
-    QueryError::new(
+    let unlisted = "Theorems that are pending, failed, incomplete or unchecked are not listed";
+    let mut e = QueryError::new(
         at,
         format!("{v}{} is not a status QED lists.", QueryError::place(at)),
-        "Use status:verified or status:conditional. Theorems that are pending, failed, incomplete or unchecked are not listed.".into(),
-    )
+        match at {
+            Some(_) => format!("Use status:verified or status:conditional. {unlisted}."),
+            None => format!(
+                "Use verified or conditional. {unlisted}; a submission's status is at GET /api/v1/submissions/{{id}}."
+            ),
+        },
+    );
+    if at.is_none() {
+        e.next_mcp = Some(format!(
+            "Use verified or conditional. {unlisted}; get_submission gives a submission's status."
+        ));
+    }
+    e
 }
 
+/// A field id QED does not have: `not_found`, with the ids it may have meant, as a parameter
+/// and as a qualifier.
 fn field_error(v: &str, at: Option<usize>) -> QueryError {
     let mut e = QueryError::new(
         at,
@@ -532,6 +549,8 @@ fn field_error(v: &str, at: Option<usize>) -> QueryError {
         "Field ids look like mathematics/number-theory. /f and GET /api/v1/fields list them."
             .into(),
     );
+    e.next_mcp =
+        Some("Field ids look like mathematics/number-theory. Call list_fields for them.".into());
     e.did_you_mean = fields::FIELDS
         .iter()
         .filter(|f| f.id.contains(v) || distance(f.id.rsplit('/').next().unwrap_or(f.id), v) <= 2)
@@ -795,7 +814,7 @@ impl Filters {
 
     /// The filters as SQL on `theorems t`: listed and public first, then each filter, all on the
     /// one table, so that the planner can combine their indexes (`migrations/0101`–`0104`,
-    /// `3080`). A theorem whose statement constants are not recorded has them null, which no
+    /// `3081`). A theorem whose statement constants are not recorded has them null, which no
     /// `@>` matches: it is never shown as matching `mentions:`.
     pub fn push_sql(&self, b: &mut QueryBuilder<'_, Postgres>) {
         self.push_base_sql(b);
@@ -1372,9 +1391,9 @@ mod tests {
         assert!(e.at.is_some());
         let params: Vec<String> = (0..60_000).map(|i| format!("C{i}")).collect();
         let e = Filters::list_param(Key::Mentions, &params.join(",")).unwrap_err();
-        assert!(
-            e.message.contains("lists 21 constants; the most is 20"),
-            "{e:?}"
+        assert_eq!(
+            e.message, "mentions lists 21 constants; the most is 20.",
+            "a parameter is named without the qualifier's colon"
         );
     }
 

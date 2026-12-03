@@ -129,11 +129,12 @@ $ curl -s 'http://127.0.0.1:8791/api/v1/theorems?q=prime+mention:Real.sin' | jq 
 {"at":7,"code":"bad_request","did_you_mean":["mentions:"],"message":"mention: (character 7) is not a qualifier.","next":"Write mentions:Real.sin. The qualifiers are mentions:, project:, status:, axiom: and field:."}
 ```
 
-When a search finds nothing, a name QED does not have is `not_found`, as an unknown project is:
-an axiom no listed theorem rests on, a field that does not exist, and a constant no listed
-statement mentions. QED says the last only when it holds the statement constants of every listed
-theorem; while `mentions_unsearched` is above 0 the answer is an empty list, because one of those
-theorems may mention it. Text that reads as a Lean statement (`∀`, `→`, ` : `, `=>`) is words: a
+A project or a field that does not exist is `not_found`, with `did_you_mean`, whether it is a
+parameter or a qualifier of `q`. A status other than `verified` or `conditional` is `bad_request`.
+When a search finds nothing, a name QED does not have is `not_found` too: an axiom no listed
+theorem rests on, and a constant no listed statement mentions. QED says the last only when it
+holds the statement constants of every listed theorem; while `mentions_unsearched` is above 0 the
+answer is an empty list, because one of those theorems may mention it. Text that reads as a Lean statement (`∀`, `→`, ` : `, `=>`) is words: a
 binder such as `field:ℕ` in it is no qualifier.
 
 ## Use a theorem in a Lean project

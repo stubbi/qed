@@ -15,6 +15,23 @@ use serde_json::json;
 use crate::state::Shared;
 use crate::util::{self, xml};
 
+/// The plain-text answer of a feed, a sitemap or an export whose database read failed: 503 with
+/// `Retry-After`. A statement the database stopped is counted as a page's.
+fn unavailable(e: &sqlx::Error) -> Response {
+    match crate::metrics::Stop::of(e) {
+        Some(stop) => crate::metrics::stopped(stop, crate::metrics::Surface::Page, e),
+        None => tracing::error!(error = %e, "database error"),
+    }
+    let mut r = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "The registry database is busy or did not answer. Send the request again in a minute.",
+    )
+        .into_response();
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+    r
+}
+
 /// At most this many URLs per sitemap (the protocol allows 50,000).
 /// Theorems per sitemap shard when the shards are cut. Below the limit of 50,000 URLs so that a
 /// shard can take the theorems verified until the shards are cut again.
@@ -66,7 +83,7 @@ pub async fn robots(State(st): State<Shared>) -> Response {
 pub async fn sitemap_index(State(st): State<Shared>) -> Response {
     let pages = match st.sitemap_bounds(SITEMAP_SIZE).await {
         Ok(b) => b.len().max(1),
-        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
+        Err(e) => return unavailable(&e),
     };
     let last = theorems::latest(&st.db, 1)
         .await
@@ -153,7 +170,7 @@ pub async fn sitemap_theorems(State(st): State<Shared>, Path(file): Path<String>
     };
     let bounds = match st.sitemap_bounds(SITEMAP_SIZE).await {
         Ok(b) => b,
-        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
+        Err(e) => return unavailable(&e),
     };
     let i = (n - 1) as usize;
     let rows = match bounds.get(i) {
@@ -162,10 +179,7 @@ pub async fn sitemap_theorems(State(st): State<Shared>, Path(file): Path<String>
                 .await
             {
                 Ok(r) => r,
-                Err(_) => {
-                    return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable")
-                        .into_response();
-                }
+                Err(e) => return unavailable(&e),
             }
         }
         None => vec![],
@@ -248,14 +262,16 @@ pub async fn feed(State(st): State<Shared>) -> Response {
             "application/atom+xml; charset=utf-8",
             600,
         ),
-        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
+        Err(e) => unavailable(&e),
     }
 }
 
 /// `/p/{slug}/feed.xml`: one project's newly verified theorems.
 pub async fn project_feed(State(st): State<Shared>, Path(slug): Path<String>) -> Response {
-    let Ok(Some(p)) = registry::project(&st.db, &slug).await else {
-        return (StatusCode::NOT_FOUND, "no such project").into_response();
+    let p = match registry::project(&st.db, &slug).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return (StatusCode::NOT_FOUND, "no such project").into_response(),
+        Err(e) => return unavailable(&e),
     };
     match theorems::recent(&st.db, Some(&p.slug), 50).await {
         Ok(rows) => {
@@ -272,7 +288,7 @@ pub async fn project_feed(State(st): State<Shared>, Path(slug): Path<String>) ->
                 600,
             )
         }
-        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response(),
+        Err(e) => unavailable(&e),
     }
 }
 
@@ -510,7 +526,14 @@ fn async_stream(
                 Some((Ok(chunk), (db, listed, origin, last, false)))
             }
             Ok(_) => None,
-            Err(e) => Some((Err(std::io::Error::other(e.to_string())), (db, listed, origin, after, true))),
+            Err(e) => {
+                // The answer has started: the stream breaks off, and the stop is counted.
+                match crate::metrics::Stop::of(&e) {
+                    Some(stop) => crate::metrics::stopped(stop, crate::metrics::Surface::Page, &e),
+                    None => tracing::error!(error = %e, "database error in the theorem export"),
+                }
+                Some((Err(std::io::Error::other(e.to_string())), (db, listed, origin, after, true)))
+            }
         }
     })
     .boxed()
@@ -521,8 +544,9 @@ pub async fn export_log(State(st): State<Shared>) -> Response {
     let mut out = String::new();
     let mut after = 0;
     loop {
-        let Ok(es) = qlog::entries_after(&st.db, after, 5000).await else {
-            return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response();
+        let es = match qlog::entries_after(&st.db, after, 5000).await {
+            Ok(es) => es,
+            Err(e) => return unavailable(&e),
         };
         if es.is_empty() {
             break;

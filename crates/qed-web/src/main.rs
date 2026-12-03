@@ -39,12 +39,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.lock_timeout_ms,
     )
     .await?;
-    let fixtures: bool = sqlx::query_scalar(
-        "select exists (select 1 from verifications where attestation->>'fixture' = 'true')",
-    )
-    .fetch_one(&db)
-    .await
-    .unwrap_or(false);
+    let fixtures = qed_web::holds_fixtures(&db, cfg.production).await?;
     if cfg.production && fixtures {
         anyhow::bail!(
             "refusing to start: QED_ENV is production and the database holds development fixtures written by qed-seed"

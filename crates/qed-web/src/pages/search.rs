@@ -316,11 +316,19 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
             };
             let count = match total {
                 Some(n) => format!("{}, newest first.", util::plural(n, "verified theorem", "verified theorems")),
-                None if walked => format!(
-                    "{} of the next {} verified theorems by date match. The next page goes on with older ones.",
-                    if rows.is_empty() { "None".to_string() } else { util::n(rows.len() as i64) },
-                    util::n(st.cfg.list_bounds.walk)
-                ),
+                None if walked => {
+                    let narrowed = filters.project.is_some() || filters.field.is_some() || filters.status.is_some();
+                    let mut line = format!(
+                        "{} of the next {} verified theorems by date{} match. The next page goes on with older ones.",
+                        if rows.is_empty() { "None".to_string() } else { util::n(rows.len() as i64) },
+                        util::n(st.cfg.list_bounds.walk),
+                        if narrowed { " that pass the other filters" } else { "" }
+                    );
+                    if rows.is_empty() && filters.project.is_none() && filters.field.is_none() {
+                        line.push_str(" Choose a project or a field to reach older matches sooner.");
+                    }
+                    line
+                }
                 None if rows.is_empty() && first_page => "No verified theorem matches.".to_string(),
                 None if rows.is_empty() => "No more verified theorems match.".to_string(),
                 None => "Verified theorems, newest first.".to_string(),
@@ -369,10 +377,26 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
             None
         };
         let base = address(&words, &filters);
-        let chips = filters
+        // A refused search keeps the address's own filters: each that reads has a chip that
+        // removes it, and the form sends the lists again as given.
+        let (chip_words, chip_filters) = if search.is_none() && !statement_mode {
+            let (mentions, axioms) = address_lists(mentions_p.as_deref(), axiom_p.as_deref()).unwrap_or_default();
+            let kept = query::Filters {
+                project: project_p.clone(),
+                field: field_p.clone().filter(|f| fields::field(f).is_some()),
+                status: status_p.clone().filter(|s| qed_core::read::LISTED.contains(&s.as_str())),
+                mentions,
+                axioms,
+                ..Default::default()
+            };
+            (text.clone(), kept)
+        } else {
+            (words.clone(), filters.clone())
+        };
+        let chips = chip_filters
             .active()
             .iter()
-            .map(|a| Chip { label: chip_label(a), remove: address(&words, &filters.without(a)) })
+            .map(|a| Chip { label: chip_label(a), remove: address(&chip_words, &chip_filters.without(a)) })
             .collect();
         let results = Results {
             searched: searched || error.is_some(),
@@ -431,8 +455,8 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
             project: filters.project.clone().or(project_p).unwrap_or_default(),
             field: filters.field.clone().or(field_p).unwrap_or_default(),
             status: filters.status.clone().or(status_p).unwrap_or_default(),
-            mentions: filters.mentions.join(","),
-            axiom: filters.axioms.join(","),
+            mentions: if search.is_some() { filters.mentions.join(",") } else { mentions_p.unwrap_or_default() },
+            axiom: if search.is_some() { filters.axioms.join(",") } else { axiom_p.unwrap_or_default() },
             projects,
             fields: fields::FIELDS.iter().map(|f| (f.id.to_string(), if f.is_top() { f.name.to_string() } else { format!("  {}", f.name) })).collect(),
             results,

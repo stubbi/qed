@@ -958,6 +958,9 @@ pub async fn read_search(
     conflict: query::Conflict,
 ) -> Result<Search, SearchRefusal> {
     let parsed = query::parse(q)?;
+    // As the qualifiers read them: ids and statuses are lower case.
+    let status = p.status.map(str::to_ascii_lowercase);
+    let field = p.field.map(str::to_ascii_lowercase);
     if let Some(slug) = p.project {
         text_in(
             "The project",
@@ -970,15 +973,18 @@ pub async fn read_search(
         )
         .map_err(SearchRefusal::BadProject)?;
     }
-    for (key, v) in [(query::Key::Status, p.status), (query::Key::Field, p.field)] {
+    for (key, v) in [
+        (query::Key::Status, status.as_deref()),
+        (query::Key::Field, field.as_deref()),
+    ] {
         if let Some(v) = v {
             query::Filters::check_param(key, v)?;
         }
     }
     let given = query::Filters {
         project: p.project.map(String::from),
-        field: p.field.map(String::from),
-        status: p.status.map(String::from),
+        field,
+        status,
         mentions: p.mentions.to_vec(),
         axioms: p.axiom.to_vec(),
         ..Default::default()
@@ -1068,23 +1074,9 @@ pub async fn theorem_page(
             mcp: "Search with fewer words, or call find_statement with a whole statement.",
         },
     )?;
-    if let Some(s) = some(&req.status)
-        && !read::LISTED.contains(&s)
-    {
-        return Err(ApiError::bad_request(
-            format!("status {s} is not listed."),
-            "Use verified or conditional. Theorems that are pending or failed are not listed; a submission's status is at GET /api/v1/submissions/{id}.",
-        ));
-    }
+    // `status` and `field` are checked with the qualifiers of `q`, in `read_search`, so that a
+    // value answers the same as a parameter and as a qualifier.
     let field = some(&req.field);
-    if let Some(f) = field
-        && fields::field(f).is_none()
-    {
-        return Err(ApiError::bad_request(
-            format!("There is no field {f}."),
-            "Field ids look like mathematics/number-theory. GET /api/v1/fields lists them.",
-        ));
-    }
     let sort = match some(&req.sort) {
         None => None,
         Some(s) => Some(theorems::Sort::parse(s).ok_or_else(|| {
@@ -1172,6 +1164,7 @@ pub async fn theorem_page(
             let more = page.rows.len() as i64 > limit;
             let resume = page.resume.filter(|_| !more);
             let rows: Vec<_> = page.rows.into_iter().take(limit as usize).collect();
+            let short = (rows.len() as i64) < limit;
             let dated = first_verified_after.is_some() || verified_after.is_some();
             let narrowed = dated || filters.reads_declarations() || filters.status.is_some();
             let total = match (&search.project, &filters.field, narrowed) {
@@ -1201,7 +1194,9 @@ pub async fn theorem_page(
                 capped: false,
                 partial: false,
                 sort: Some(sort),
-                walked: resume.map(|_| bounds.walk),
+                // A walk whose stretch held exactly `limit` matches gives a full page that reads
+                // on from its end: only a short page says it walked.
+                walked: resume.filter(|_| short).map(|_| bounds.walk),
                 matched,
                 mentions_unsearched,
                 words: words.clone(),

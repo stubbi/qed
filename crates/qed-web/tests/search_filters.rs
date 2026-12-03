@@ -725,6 +725,8 @@ async fn a_walked_page_reads_on_to_every_match() {
             assert!(rows.is_empty(), "{u}");
             assert!(
                 r.body.contains("The next page goes on with older ones.")
+                    && r.body
+                        .contains("Choose a project or a field to reach older matches sooner.")
                     && !r.body.contains("More results reads on")
                     && !r.body.contains("Try a shorter name"),
                 "{u}: {}",
@@ -772,6 +774,21 @@ async fn a_walked_page_reads_on_to_every_match() {
     }
     assert_eq!(slugs, want);
     assert!(walked > 0);
+    // A stretch that holds exactly `limit` matches gives a full page: it reads on, and does not
+    // say it is short (review round 4, a R4-4).
+    let newest: i64 = sqlx::query_scalar(
+        "select count(*) from (select t.statement_constants from theorems t join projects p on p.id = t.project_id
+         where t.status in ('verified', 'conditional') and t.visibility = 'public' and p.visibility = 'public'
+         order by t.first_verified_at desc nulls last, t.id desc limit 20) x where x.statement_constants @> '{Nat}'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(newest > 0, "Nat is among the newest 20");
+    let v = rest(&a, &format!("mentions=Nat&limit={newest}")).await;
+    assert_eq!(v["items"].as_array().unwrap().len() as i64, newest, "{v}");
+    assert!(v["next_cursor"].is_string(), "{v}");
+    assert!(v.get("walked").is_none(), "a full page: {v}");
 
     // MCP: a walked page says so in the answer, in its note and in the tool's description.
     let mut args = json!({"mentions": ["Real.pi"], "limit": 5});
@@ -786,7 +803,7 @@ async fn a_walked_page_reads_on_to_every_match() {
                 out["note"]
                     .as_str()
                     .unwrap()
-                    .contains("the list ends only when next_cursor is null"),
+                    .contains("the list ends only when next_cursor is null. Passing project or field makes each page reach further back."),
                 "{out}"
             );
             seen = true;
@@ -874,5 +891,65 @@ async fn a_control_character_in_the_query_is_refused_where_it_is() {
     let r = a.get("/search?q=prime%01").await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(r.body.contains("U+0001, at character 6"), "{}", r.body);
+    db.drop().await;
+}
+
+/// A refused query on the search page keeps the address's own filters: the hidden lists go back
+/// with the next search, and each filter has a chip (review round 4, a R4-1). A field that does
+/// not exist is `not_found` with suggestions as a parameter, as it is as a qualifier, over REST
+/// and MCP; a status reads in any letter case (a R4-3).
+#[tokio::test]
+async fn refusals_keep_the_filters_and_name_unknown_fields() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let r = a
+        .get("/search?q=prime%20mention:Nat.Prime&mentions=Real.pi&axiom=propext&project=mathlib")
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(
+        r.body
+            .contains("mention: (character 7) is not a qualifier."),
+        "{}",
+        r.body
+    );
+    for kept in [
+        "<input type=\"hidden\" name=\"mentions\" value=\"Real.pi\">",
+        "<input type=\"hidden\" name=\"axiom\" value=\"propext\">",
+        "<ul class=\"chips\"",
+        "Statement mentions Real.pi",
+        "Rests on propext",
+        "Project: mathlib",
+    ] {
+        assert!(r.body.contains(kept), "{kept}: {}", r.body);
+    }
+
+    let e = rest_error(&a, "field=math", StatusCode::NOT_FOUND).await;
+    assert_eq!(e["code"], "not_found", "{e}");
+    assert!(
+        e["did_you_mean"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("mathematics")),
+        "{e}"
+    );
+    let q = rest_error(&a, "q=field:math", StatusCode::NOT_FOUND).await;
+    assert_eq!(q["code"], e["code"]);
+    let m = mcp(&a, json!({"field": "math"})).await;
+    let me = &m["structuredContent"]["error"];
+    assert_eq!(me["code"], "not_found", "{m}");
+    assert!(me["next"].as_str().unwrap().contains("list_fields"), "{m}");
+    assert!(
+        me["did_you_mean"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("mathematics")),
+        "{m}"
+    );
+    rest(&a, "status=Verified&field=Mathematics").await;
+    let e = rest_error(&a, "status=pending", StatusCode::BAD_REQUEST).await;
+    assert!(e["next"].as_str().unwrap().contains("submissions"), "{e}");
     db.drop().await;
 }

@@ -697,7 +697,7 @@ impl QedMcp {
                     );
                 }
                 out.note = Some(if out.walked.is_some() {
-                    "This page is short because QED read its bound of theorems by date and found fewer matches: older theorems may match. Call search_theorems again with cursor set to next_cursor; the list ends only when next_cursor is null. Only theorems QED verified are listed. QED checked each Lean statement and nothing about its informal meaning."
+                    "This page is short because QED read its bound of theorems by date and found fewer matches: older theorems may match. Call search_theorems again with cursor set to next_cursor; the list ends only when next_cursor is null. Passing project or field makes each page reach further back. Only theorems QED verified are listed. QED checked each Lean statement and nothing about its informal meaning."
                 } else {
                     "Only theorems QED verified are listed. QED checked each Lean statement and nothing about its informal meaning."
                 });

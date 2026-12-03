@@ -12,6 +12,32 @@ pub const STATEMENT_TIMEOUT_MS: u64 = 10_000;
 /// search as costly.
 pub const LOCK_TIMEOUT_MS: u64 = 5_000;
 
+/// Whether the database holds development fixtures written by `qed-seed`. The scan reads every
+/// attestation, with no index, so it runs with maintenance limits. When it fails, production
+/// gets the error, and the server refuses to start rather than take the database for clean.
+pub async fn holds_fixtures(db: &sqlx::PgPool, production: bool) -> anyhow::Result<bool> {
+    let read = async {
+        let mut tx = qed_core::db::maintenance(db).await?;
+        let found: bool = sqlx::query_scalar(
+            "select exists (select 1 from verifications where attestation->>'fixture' = 'true')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.rollback().await?;
+        Ok::<bool, sqlx::Error>(found)
+    };
+    match read.await {
+        Ok(found) => Ok(found),
+        Err(e) if production => Err(anyhow::anyhow!(
+            "refusing to start: could not check the database for development fixtures: {e}"
+        )),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not check the database for development fixtures");
+            Ok(false)
+        }
+    }
+}
+
 #[cfg(test)]
 mod build_version;
 

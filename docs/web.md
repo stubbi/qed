@@ -185,7 +185,9 @@ Every list is built so that its cost does not grow with the registry.
   theorems by date (`query::WALK_ROWS`), streamed so that it stops at the first page of matches.
   A walk that ends its stretch before the page fills returns what it found, even nothing, with a
   cursor at the last theorem it read, and `walked` says so; the next page reads on. The page shows
-  "More results" and says that the next page goes on with older theorems. The walk and the read of
+  "More results" and says that the next page goes on with older theorems; an empty page without a
+  project or a field suggests choosing one, which lets each page reach further back. A full page
+  never carries `walked`, even when its stretch ended exactly at `limit` matches. The walk and the read of
   where it stopped run in one repeatable-read snapshot, so a run that commits between them cannot
   move the cursor past theorems the walk never read, or back over ones it did. No page reads more
   than 5,000 matches or 20,000 theorems that pass the other filters, whatever the size of the

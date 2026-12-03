@@ -145,10 +145,17 @@ pub fn document(origin: &str) -> Value {
         b["headers"] = rate.clone();
         b
     };
+    let retry = json!({"Retry-After": {"description": "Seconds to wait before sending the request again", "schema": {"type": "integer", "minimum": 0}}});
+    let mut busy = err(
+        "The database or PISA did not answer, was busy, or stopped a request that cannot be narrowed (code unavailable). Send it again after Retry-After seconds.",
+    );
+    busy["headers"] = retry.clone();
+    let mut limited = err("Rate limited (code rate_limited). Retry-After says when to send again.");
+    limited["headers"] = retry;
     let common = json!({
         "400": err("The request is malformed; the message says how."),
-        "429": err("Rate limited. Retry-After says when to send again."),
-        "503": err("The database or PISA did not answer. Retry later.")
+        "429": limited,
+        "503": busy
     });
     let with = |mut extra: Value| {
         if let (Some(e), Some(c)) = (extra.as_object_mut(), common.as_object()) {
@@ -202,7 +209,11 @@ pub fn document(origin: &str) -> Value {
                 query("cursor", "next_cursor from the previous page", json!({"type": "string"})),
                 fields_param::<r::TheoremItem>()
             ],
-            "responses": with(json!({"200": ok("A page of theorems", page)}))
+            "responses": with(json!({
+                "200": ok("A page of theorems", page),
+                "404": err("No such project, or no field, axiom or constant by that name (code not_found); next and did_you_mean say what exists"),
+                "422": err("A search QED stopped at the statement timeout (code timeout); next says how to narrow it. There is no Retry-After: sent again unchanged, it will likely take as long")
+            }))
         }},
         "/api/v1/theorems/batch": {"post": {
             "tags": ["theorems"], "operationId": "getTheorems", "summary": "Up to 100 theorems by project and name, one answer each",
