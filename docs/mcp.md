@@ -111,13 +111,16 @@ $ curl -s -X POST http://127.0.0.1:8791/mcp $HEADERS -d '{"jsonrpc":"2.0","id":3
 ## Errors
 
 A tool that fails returns `isError: true` with the error as structured content and as text: a code,
-what went wrong and what to do next.
+what went wrong and what to do next. A theorem or project that is not found also has
+`did_you_mean`: the closest names, each with its page and its API address. The examples on this
+page run in `crates/qed-web/tests/openapi.rs` against a seeded server, which fails when the JSON
+they print changes shape.
 
 ```console
 $ curl -s -X POST http://127.0.0.1:8791/mcp $HEADERS -d '{"jsonrpc":"2.0","id":4,"method":"tools/call",
     "params":{"name":"get_theorem","arguments":{"project":"mathlib","name":"Nat.no_such"}}}' \
-    | jq -c '.result | {isError, error: .structuredContent.error}'
-{"isError":true,"error":{"code":"not_found","message":"QED has no theorem Nat.no_such in mathlib.","next":"Search with GET /api/v1/theorems?q=Nat.no_such. Only verified theorems have records."}}
+    | jq -c '.result | {isError, error: (.structuredContent.error | {code, message, next})}'
+{"isError":true,"error":{"code":"not_found","message":"QED has no theorem Nat.no_such in mathlib.","next":"Did you mean Finset.exists_card_fiber_le_of_card_le_mul? Call search_theorems with query \"Nat.no_such\"."}}
 ```
 
 ## Resources
@@ -137,7 +140,7 @@ QED checked this Lean statement. It did not check whether the statement means wh
 ## Statement
 
 ```lean
-theorem Nat.Prime.two_le {p : ℕ} : Nat.Prime p → 2 ≤ p
+theorem Nat.Prime.two_le : ∀ {p : Nat}, Nat.Prime p → 2 ≤ p
 ```
 ```
 
