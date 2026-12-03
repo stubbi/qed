@@ -84,6 +84,10 @@ enum Cmd {
         #[arg(last = true, required = true)]
         argv: Vec<String>,
     },
+    /// Print the Lake package name the lakefile in `dir` declares, or nothing when QED cannot read
+    /// one. The `fetch:source` step runs this in its sandbox (internal).
+    #[command(hide = true)]
+    LakePackage { dir: PathBuf },
     /// Witness tools: make a key, or run a candidate and sign the result.
     #[command(subcommand)]
     Witness(WitnessCmd),
@@ -193,12 +197,20 @@ fn main() -> anyhow::Result<()> {
     if let Cmd::Measure { stats, argv } = &cli.cmd {
         qed_verify::local::measure_main(stats, argv);
     }
+    if let Cmd::LakePackage { dir } = &cli.cmd {
+        if let Some(name) = qed_verify::lakefile::package_name(dir) {
+            println!("{name}");
+        }
+        return Ok(());
+    }
     tokio::runtime::Runtime::new()?.block_on(async_main(cli))
 }
 
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
     match cli.cmd {
-        Cmd::Measure { .. } => unreachable!("handled before the runtime starts"),
+        Cmd::Measure { .. } | Cmd::LakePackage { .. } => {
+            unreachable!("handled before the runtime starts")
+        }
         Cmd::Collect {
             plan,
             plan_sha256,

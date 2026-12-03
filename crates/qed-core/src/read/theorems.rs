@@ -386,6 +386,11 @@ pub struct TheoremDetail {
     pub polarity: Option<String>,
     #[sqlx(default)]
     pub declaration_name: Option<String>,
+    /// The Lake package name the project's lakefile declares at the run's commit, as the run's
+    /// fetch step read it ([`LAKE_PACKAGE_SQL`]). Untrusted display data; null for a pair, for a
+    /// run before QED recorded it, and when the lakefile states no name QED can read.
+    #[sqlx(default)]
+    pub lake_package: Option<String>,
 }
 
 impl TheoremDetail {
@@ -434,12 +439,24 @@ pub const PAIR_ORIGIN_SQL: &str = "(select case when o.origin ? 'repo' then json
         where c.payload->'spec'->>'kind' = 'pair'
      ) o where o.origin ? 'repo' order by o.ord limit 1)";
 
+/// The `lake_package` output of a run's fetch step, from its sealed attestation: `fetch:source` in
+/// an engine run (`qed_verify::lakefile`), `fetch` in a development fixture (`qed-web`'s seed).
+pub const LAKE_PACKAGE_SQL: &str = "(select s->'outputs'->>'lake_package'
+     from jsonb_array_elements(case when jsonb_typeof(v.attestation->'steps') = 'array' then v.attestation->'steps' else '[]'::jsonb end) s
+     where (s->>'name' = 'fetch:source' or s->>'key' = 'fetch')
+       and jsonb_typeof(s->'outputs'->'lake_package') = 'string'
+     limit 1)";
+
 /// Load a theorem by its slug (`project/Lean.Name`), whatever its status.
 pub async fn detail(pool: &PgPool, slug: &str) -> Result<Option<TheoremDetail>, sqlx::Error> {
-    sqlx::query_as(&DETAIL_SQL.replace("$PAIR_ORIGIN", PAIR_ORIGIN_SQL))
-        .bind(slug)
-        .fetch_optional(pool)
-        .await
+    sqlx::query_as(
+        &DETAIL_SQL
+            .replace("$PAIR_ORIGIN", PAIR_ORIGIN_SQL)
+            .replace("$LAKE_PACKAGE", LAKE_PACKAGE_SQL),
+    )
+    .bind(slug)
+    .fetch_optional(pool)
+    .await
 }
 
 const DETAIL_SQL: &str = "select t.id, t.slug, t.name, t.title, t.status, t.fields, t.first_verified_at, t.last_verified_at,
@@ -461,7 +478,8 @@ const DETAIL_SQL: &str = "select t.id, t.slug, t.name, t.title, t.status, t.fiel
                 le.seq as log_seq,
                 c.id as candidate_id, c.kind as candidate_kind, $PAIR_ORIGIN as candidate_upstream,
                 (c.payload ? 'files') as candidate_has_files,
-                c.payload->'credit' as candidate_credit, t.polarity, d.name as declaration_name
+                c.payload->'credit' as candidate_credit, t.polarity, d.name as declaration_name,
+                $LAKE_PACKAGE as lake_package
          from theorems t
          join projects p on p.id = t.project_id and p.visibility = 'public'
          join sources s on s.id = p.source_id

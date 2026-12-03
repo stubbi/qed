@@ -1187,6 +1187,7 @@ pub async fn theorem_json(
             statement: pair_file(up, "statement_path"),
             proof: pair_file(up, "proof_path"),
         }),
+        use_it: listed.then(|| use_json(&t)),
         credit: t.candidate_credit.as_ref().map(|c| r::Credit {
             as_recorded_by_repository: c.clone(),
             note: "The repository's own record. QED did not check it.",
@@ -1245,6 +1246,34 @@ pub async fn theorem_json(
             util::seg(&t.name)
         )),
     })
+}
+
+/// A listed theorem's `use`: the lines its page shows under "Use it" (`crate::lake`).
+fn use_json(t: &theorems::TheoremDetail) -> r::UseIt {
+    use crate::lake::NoRequire;
+    let u = crate::lake::for_theorem(t);
+    let mut note = match u.no_require {
+        None => "Put lean_toolchain in your project's lean-toolchain file first. Then add require_toml at the end of lakefile.toml, or require_lean to lakefile.lean, and remove any other entry that requires package: Lake uses the last one it reads. Run update in the project's directory. Write import in a Lean file; check prints the statement.".to_string(),
+        Some(NoRequire::Pair) => "This record is a challenge and a solution checked against each other. Their files are not a Lean library, so no project can require them. pair_files or the run's files hold them.".to_string(),
+        Some(NoRequire::NoRepository) => "QED has no repository address for this project, so require_toml, require_lean and update are null.".to_string(),
+        Some(NoRequire::NoCommit) => "QED has no commit for this record, so require_toml, require_lean and update are null.".to_string(),
+        Some(NoRequire::NoPackage) => "The run behind this record has no Lake package name: it ran before QED recorded one, or QED could not read the name from the project's lakefile. QED does not guess it, so require_toml, require_lean and update are null. The name is the `name` in lakefile.toml, or the name after `package` in lakefile.lean, at the commit in `commit`.".to_string(),
+    };
+    if let Some(why) = u.missing_lines() {
+        note.push(' ');
+        note.push_str(why);
+    }
+    r::UseIt {
+        library: !u.pair(),
+        package: u.package,
+        require_toml: u.require_toml,
+        require_lean: u.require_lean,
+        update: u.update,
+        import: u.import,
+        check: u.check,
+        lean_toolchain: u.lean_toolchain,
+        note,
+    }
 }
 
 /// Model reviews as theorem records carry them: beside `status`, never part of it (ADR 0001).

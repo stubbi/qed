@@ -535,7 +535,9 @@ impl Writer {
                 41.0,
                 new_at - Duration::hours(5),
                 0,
-                json!({"commit": MATHLIB_NEW}),
+                // The package name the engine reads from Mathlib's lakefile.lean (`package mathlib`).
+                // The older run has none, as a run made before QED recorded it.
+                json!({"commit": MATHLIB_NEW, "lake_package": "mathlib"}),
             ),
             fixture_step(
                 "resolve",

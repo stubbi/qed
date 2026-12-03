@@ -985,6 +985,65 @@ mod tests {
         );
     }
 
+    /// A `fetch:source` step as the engine records it, with the package name its sandboxed reader
+    /// reported, if any.
+    fn fetch_step(package: Option<&str>) -> StepRecord {
+        let mut s = crate::attestation::tests::sample().steps[0].clone();
+        s.name = "fetch:source".into();
+        s.kind = StepKind::Fetch;
+        s.verdict = StepVerdict::Ok;
+        s.exit_code = Some(0);
+        s.outputs.clear();
+        s.outputs.insert("commit".into(), serde_json::json!("c1"));
+        if let Some(p) = package {
+            s.outputs
+                .insert("lake_package".into(), serde_json::json!(p));
+        }
+        s
+    }
+
+    async fn lake_package(pool: &sqlx::PgPool) -> Option<String> {
+        crate::read::theorems::detail(pool, "demo/Demo.t")
+            .await
+            .unwrap()
+            .expect("the theorem")
+            .lake_package
+    }
+
+    /// A theorem's record reads the package name from its run's `fetch:source` step, in an
+    /// attestation as the engine seals it, and never from another step.
+    #[tokio::test]
+    async fn a_theorem_reads_the_package_name_its_run_s_fetch_step_recorded() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let pid = setup(&pool).await;
+        let rows = [theorem_row("Demo.t", None, "True")];
+        let mut steps = vec![fetch_step(Some("demo-pkg"))];
+        steps.extend(v433(StepVerdict::Ok));
+        let v1 = record_run(&pool, pid, &project_run("c1", "v4.33.1-core", steps), &rows).await;
+        assert_eq!(
+            theorem(&pool, "Demo.t").await,
+            Some(("verified".into(), v1))
+        );
+        assert_eq!(lake_package(&pool).await.as_deref(), Some("demo-pkg"));
+
+        // A later run of the same commit without a name, with the key on a kernel step: no name.
+        let mut kernels = v433(StepVerdict::Ok);
+        kernels[0]
+            .outputs
+            .insert("lake_package".into(), serde_json::json!("decoy"));
+        let mut steps = vec![fetch_step(None)];
+        steps.extend(kernels);
+        let v2 = record_run(&pool, pid, &project_run("c1", "v4.33.1-core", steps), &rows).await;
+        assert_eq!(
+            theorem(&pool, "Demo.t").await,
+            Some(("verified".into(), v2))
+        );
+        assert_eq!(lake_package(&pool).await, None);
+    }
+
     async fn candidate(pool: &sqlx::PgPool, pid: Uuid, commit: &str, age_days: i32) -> Uuid {
         sqlx::query_scalar(
             "insert into candidates (source_id, external_id, kind, project_id, state, created_at)
