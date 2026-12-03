@@ -1061,6 +1061,75 @@ mod tests {
         );
     }
 
+    /// The copies on `theorems` that `mentions:` and `axiom:` read follow the theorem's latest
+    /// declaration through `record()`: a newer run replaces them, a re-check of an older commit
+    /// (COR2-02) leaves them, and a take-back keeps them equal to the declaration while the
+    /// theorem leaves every list.
+    #[tokio::test]
+    async fn the_statement_copies_follow_every_recorded_run() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let pid = setup(&pool).await;
+        let c1 = candidate(&pool, pid, "c1", 2).await;
+        let c2 = candidate(&pool, pid, "c2", 1).await;
+        let mut old = theorem_row("Demo.t", None, "a = a");
+        old.statement_sha256 = "11".repeat(32);
+        old.statement_constants = vec!["A".into()];
+        old.axioms = vec!["propext".into()];
+        let mut new = theorem_row("Demo.t", None, "b = b");
+        new.statement_sha256 = "22".repeat(32);
+        new.statement_constants = vec!["B".into()];
+        new.axioms = vec!["Classical.choice".into()];
+        let pass = |commit: &str| project_run(commit, "v4.33.1-core", v433(StepVerdict::Ok));
+        let copies = || async {
+            let row: (Option<Vec<String>>, Option<Vec<String>>, bool, String) = sqlx::query_as(
+                "select t.statement_constants, t.axioms,
+                        t.statement_constants is not distinct from d.statement_constants
+                          and t.axioms is not distinct from d.axioms,
+                        t.status
+                 from theorems t join declarations d on d.id = t.latest_declaration_id
+                 where t.name = 'Demo.t'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            row
+        };
+        let s = |v: &[&str]| Some(v.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+
+        record_candidate_run(&pool, pid, c1, &pass("c1"), std::slice::from_ref(&old)).await;
+        let (c, a, same, _) = copies().await;
+        assert_eq!((c, a, same), (s(&["A"]), s(&["propext"]), true));
+
+        // A newer commit's run with another statement replaces both copies.
+        record_candidate_run(&pool, pid, c2, &pass("c2"), std::slice::from_ref(&new)).await;
+        let (c, a, same, _) = copies().await;
+        assert_eq!((c, a, same), (s(&["B"]), s(&["Classical.choice"]), true));
+
+        // A re-check of the older commit leaves the theorem, and its copies, on c2.
+        record_candidate_run(&pool, pid, c1, &pass("c1"), std::slice::from_ref(&old)).await;
+        let (c, a, same, _) = copies().await;
+        assert_eq!((c, a, same), (s(&["B"]), s(&["Classical.choice"]), true));
+
+        // A rejected re-check of c2 takes the listing back: the copies still equal the
+        // declaration, and the theorem is in no list a filter reads.
+        let fail = project_run("c2", "v4.33.1-core", v433(StepVerdict::Rejected));
+        record_candidate_run(&pool, pid, c2, &fail, std::slice::from_ref(&new)).await;
+        let (c, _, same, status) = copies().await;
+        assert_eq!((c, same, status.as_str()), (s(&["B"]), true, "failed"));
+        let mut b =
+            sqlx::QueryBuilder::<sqlx::Postgres>::new("select count(*) from theorems t where");
+        crate::read::query::Filters {
+            mentions: vec!["B".into()],
+            ..Default::default()
+        }
+        .push_sql(&mut b);
+        let listed: i64 = b.build_query_scalar().fetch_one(&pool).await.unwrap();
+        assert_eq!(listed, 0);
+    }
+
     /// COR2-06: a run in another environment than the one the candidate passed in changes neither
     /// the listing nor the candidate's state; a failure in its own environment does.
     #[tokio::test]
