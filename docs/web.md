@@ -40,7 +40,8 @@ edited (`qed_core::db::renames`, `qed_core::read::versions`).
 
 - **Deprecation.** The export step reads each declaration's `deprecated` attribute: the replacement
   name and the `since` text (docs/verification.md, "Exports"). The page says "Deprecated in
-  {project} since `{since}`. Use {replacement}.", labelled as the project's own attribute. It links
+  {project} since `{since}`. The project names {replacement} instead.", labelled as the project's
+  own attribute. It links
   the replacement when QED lists it in the same project, says so when QED lists no theorem of that
   name, and says when the replacement states something else. Search ranks a deprecated theorem one
   pin class lower, and asking for its exact name also brings in its replacement, which ranks above
@@ -54,8 +55,13 @@ edited (`qed_core::db::renames`, `qed_core::read::versions`).
   and dates never decide which commit is newer; without the ancestry evidence there is no rename.
   The old address then answers 301 to the new one (pages, `.md` and the REST API) with
   `Cache-Control: public, max-age=3600`, because a later run may list the old name again and end
-  the redirect. A badge for the old name shows the new name's status. A chain of renames is followed
-  to the end. The new name's page says "Formerly {old name}" and what the old address does now. A
+  the redirect. A badge for the old name shows the new name's status. The redirect follows the type
+  the old name had: through later renames with that type, and past a name that was reused for
+  another statement, to the listed theorem that has the type now. When no listed theorem has it,
+  the old address answers 302 to the version address of its last statement, the REST API and MCP
+  answer that record, and the badge shows its status; a redirect never leads to another type. The
+  new name's page says "Formerly {old name}" once per old name, with what the old address does now
+  and a link to the old record when the statements differ. A
   renamed theorem is not listed, so it is in no list, search result, feed, count or sitemap. A
   re-check of the older commit does not list the old name again. A failed re-check that takes the
   renaming run back takes its renames back too: the old theorem goes back to the run of its own last
@@ -75,8 +81,9 @@ edited (`qed_core::db::renames`, `qed_core::read::versions`).
   statement's version address ([dois.md](dois.md)).
 - **For mirrors.** `GET /api/v1/renames`, the MCP tool `list_renames` and `/data/renames.jsonl`
   list every rename from a public run in log order, with both names, both commits, its log
-  position, whether a later failed re-check took it back (`taken_back`) and whether the old address
-  redirects now (`redirects`). A cursor is a log position, so a mirror that pages never skips a row.
+  position, whether a later failed re-check took it back (`taken_back`) and whether it is the rename
+  the old address follows now (`redirects`). A cursor is a log position, so a mirror that pages
+  never skips a row, and `after` with the last `log_seq` read returns only newer ones.
 
 Room is left for what comes after launch ([product.md](product.md)): a project page will carry a
 live map and a follow button above its theorem list, and a theorem page's "Used by" section will

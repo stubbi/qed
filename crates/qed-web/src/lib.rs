@@ -295,8 +295,9 @@ async fn badge(
         .into_response()
 }
 
-/// The status a badge shows: the theorem's, or for a renamed theorem the status of the name it
-/// continues under, so that a badge in a README keeps working after a rename.
+/// The status a badge shows: the theorem's, or for a renamed theorem the status of the name its type
+/// continues under, so that a badge in a README keeps working after a rename; when the type
+/// continues under no name, the status of the old record its address shows.
 async fn badge_status(
     st: &Shared,
     project: &str,
@@ -306,11 +307,19 @@ async fn badge_status(
     let Some(t) = theorems::detail(&st.db, &format!("{project}/{name}")).await? else {
         return Ok(("unknown".into(), None));
     };
-    if t.status == "renamed"
-        && let Some(to) = versions::current_name(&st.db, t.project_id, &t.name).await?
-        && let Some(n) = theorems::detail(&st.db, &format!("{}/{to}", t.project_slug)).await?
-    {
-        return Ok((n.status, n.polarity));
+    if t.status == "renamed" {
+        if let Some(to) = versions::current_name(&st.db, t.project_id, &t.name).await?
+            && let Some(n) = theorems::detail(&st.db, &format!("{}/{to}", t.project_slug)).await?
+        {
+            return Ok((n.status, n.polarity));
+        }
+        // The type continues under no name: the address shows the old record, and so does the badge.
+        if let Some(h) = t.current_statement_sha256.as_deref()
+            && let Some(r) =
+                versions::record_run(&st.db, t.project_id, &t.name, h, t.kind_is_pair()).await?
+        {
+            return Ok((r.status, r.polarity));
+        }
     }
     Ok((t.status, t.polarity))
 }

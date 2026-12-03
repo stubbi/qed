@@ -419,7 +419,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Get many theorems")),
         Tool::new(
             "list_renames",
-            "Renames QED found in recorded runs, in log order: a commit that descends from the one a name was listed at no longer declared it, and exactly one theorem of that run has the same type. redirects says whether the old address redirects now (to the end of a chain of renames), and taken_back whether a failed re-check took the rename back. Mirrors and agents that keep theorem names follow this list: next_cursor pages on and never skips a rename, and last_log_seq passed later as after reads only newer ones.",
+            "Renames QED found in recorded runs, in log order: a commit that descends from the one a name was listed at no longer declared it, and exactly one theorem of that run has the same type. redirects says whether this is the rename the old address follows now (get_theorem on the old name says where it leads: along later renames with the same type, or to its old record when that type is listed under no name), and taken_back whether a failed re-check took the rename back. Mirrors and agents that keep theorem names follow this list: next_cursor pages on and never skips a rename, and last_log_seq passed later as after reads only newer ones.",
             input_detail::<RenamesArgs>("concise", r::Rename::shape(), None),
         )
         .with_title("List renames")

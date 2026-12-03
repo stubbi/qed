@@ -160,7 +160,7 @@ async fn links_survive_renames_and_deprecations() {
     // A deprecated alias: the page says so in the project's words and links the replacement;
     // items and records carry it.
     let page = a.get(&format!("/t/{P}/Renames.mul_one%27")).await;
-    assert!(page.body.contains("<b>Deprecated</b> in QED renames example since <code>2026-11-25</code>. Use <a href=\"/t/qed-dev-renames/Renames.mul_one\"><code>Renames.mul_one</code></a>. <span"), "{}", page.body);
+    assert!(page.body.contains("<b>Deprecated</b> in QED renames example since <code>2026-11-25</code>. The project names <a href=\"/t/qed-dev-renames/Renames.mul_one\"><code>Renames.mul_one</code></a> instead. <span"), "{}", page.body);
     let (_, rec) = api(&a, &format!("/api/v1/theorems/{P}/Renames.mul_one%27")).await;
     assert_eq!(
         rec["deprecated"],
@@ -293,7 +293,7 @@ async fn links_survive_renames_and_deprecations() {
     let md = a.get(&format!("/t/{P}/Renames.mul_one%27.md")).await;
     assert!(
         md.body.contains(
-            "Deprecated in QED renames example since `2026-11-25`. Use `Renames.mul_one`"
+            "Deprecated in QED renames example since `2026-11-25`. The project names `Renames.mul_one`"
         ),
         "{}",
         md.body
@@ -461,7 +461,7 @@ async fn history_follows_the_listing_rule_and_the_current_state() {
     let page = a.get(&format!("/t/{P}/Renames.mul_one%27")).await;
     assert!(
         page.body.contains(
-            "Use <code>Renames.nothing</code>. QED lists no theorem of that name in QED renames example."
+            "The project names <code>Renames.nothing</code> instead. QED lists no theorem of that name in QED renames example."
         ),
         "{}",
         page.body
@@ -516,11 +516,25 @@ async fn history_follows_the_listing_rule_and_the_current_state() {
             .contains("/og/t/qed-dev-renames/Renames.two_eq.png")
     );
     assert!(old.body.contains("this record</span>"));
+    // Review 2 (A R2-6): its description and note name the axiom too.
+    assert!(
+        attr(&old.body, "<meta name=\"description\" content=\"")
+            .is_some_and(|d| d.contains("Conditional on Lean.ofReduceBool.")),
+        "{}",
+        old.body
+    );
     let (_, v) = api(
         &a,
         &format!("/api/v1/theorems/{P}/Renames.two_eq?statement={h}"),
     )
     .await;
+    assert!(
+        v["version"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("verified, conditional on Lean.ofReduceBool, by QED on"),
+        "{v}"
+    );
     assert_eq!(v["status"], "conditional");
     // Its use lines, as its page shows them, are for its own run's commit.
     assert!(v["use"].is_object(), "{v}");
@@ -567,5 +581,278 @@ async fn history_follows_the_listing_rule_and_the_current_state() {
         "{}",
         page.body
     );
+    db.drop().await;
+}
+
+/// A run and its log entry, copied from the run `like` rests on and logged after every run so far:
+/// what `db::record` writes for a later commit, without its rows.
+async fn later_run(pool: &sqlx::PgPool, like: &str) -> (uuid::Uuid, i64) {
+    let run: uuid::Uuid = sqlx::query_scalar(
+        "insert into verifications (candidate_id, build_id, environment_id, verifier_version,
+                                    started_at, finished_at, result, reason, kernels, stats,
+                                    attestation, attestation_sha256, visibility)
+         select v.candidate_id, v.build_id, v.environment_id, v.verifier_version,
+                v.started_at + interval '1 day', v.finished_at + interval '1 day', v.result, v.reason,
+                v.kernels, v.stats, v.attestation, md5(random()::text), v.visibility
+         from theorems t join verifications v on v.id = t.latest_verification_id
+         where t.name = $1 returning id",
+    )
+    .bind(like)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let seq: i64 = sqlx::query_scalar(
+        "insert into log_entries (seq, prev, verification_id, attestation_sha256, entry_sha256, created_at)
+         select max(seq) + 1, repeat('0', 64), $1, md5(random()::text), md5(random()::text), now()
+         from log_entries returning seq",
+    )
+    .bind(run)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (run, seq)
+}
+
+/// A cursor from the first page of the renames list.
+async fn first_cursor(a: &App) -> String {
+    let (_, page) = api(a, "/api/v1/renames?limit=1").await;
+    page["next_cursor"].as_str().unwrap_or_default().to_string()
+}
+
+/// Review 2 (A R2-1, R2-3, R2-4, R2-5, R2-7): an old address redirects only while a listed theorem
+/// has the old name's type, through later renames and past a reused name; otherwise it shows its
+/// old record, and the page, REST, MCP, badge and DOI agree. The list resumes after a log position,
+/// `redirects` marks the rename an address follows, and former names appear once each.
+#[tokio::test]
+async fn a_redirect_follows_the_type_and_never_leads_to_another_statement() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let pool = db.pool.clone();
+    let exec = |q: String| {
+        let pool = pool.clone();
+        async move { sqlx::query(&q).execute(&pool).await.unwrap() }
+    };
+    let old_h: String = sqlx::query_scalar(
+        "select statement_sha256 from theorems where name = 'Renames.zero_add_old'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into dois (id, doi, entry_kind, entry_id, subject, state, next_attempt_at, reserved_at,
+                           registered_at, updated_at)
+         select gen_random_uuid(), '10.82995/qed.2612.ren03', 'theorem', t.id, $1, 'registered',
+                now(), now(), now(), now()
+         from theorems t where t.name = 'Renames.zero_add_old'",
+    )
+    .bind(&old_h)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (v3, s3) = later_run(&pool, "Renames.zero_add").await;
+    let (v4, s4) = later_run(&pool, "Renames.zero_add").await;
+
+    // 1. A later commit gives Renames.zero_add another statement: the type zero_add_old had is
+    // listed under no name, so its address shows its old record everywhere.
+    exec(format!(
+        "with d as (
+           insert into declarations (verification_id, name, kind, module, file, line, type_text,
+                                     type_sha256, statement_sha256, value_sha256, axioms, uses, listing)
+           select '{v4}', name, kind, module, file, line, '∀ (n : Nat), n + 0 = 0 + n',
+                  repeat('c', 64), repeat('d', 64), value_sha256, axioms, uses, 'verified'
+           from declarations where id = (select latest_declaration_id from theorems
+                                         where name = 'Renames.zero_add')
+           returning id)
+         update theorems set latest_declaration_id = (select id from d), latest_verification_id = '{v4}',
+                             statement_sha256 = repeat('d', 64)
+         where name = 'Renames.zero_add'"
+    ))
+    .await;
+    let version = format!("/t/{P}/Renames.zero_add_old?statement={old_h}");
+    let r = a.get(&format!("/t/{P}/Renames.zero_add_old")).await;
+    assert_eq!(
+        (r.status, location(&r)),
+        (StatusCode::FOUND, Some(version.as_str()))
+    );
+    let old = a.get(&version).await;
+    assert!(
+        old.body.contains(
+            "<code>Renames.zero_add_old</code> was renamed to <code>Renames.zero_add</code>, which states something else now."
+        ),
+        "{}",
+        old.body
+    );
+    let (s, rec) = api(&a, &format!("/api/v1/theorems/{P}/Renames.zero_add_old")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(rec["name"], "Renames.zero_add_old");
+    assert_eq!(rec["version"]["statement_sha256"], old_h.as_str());
+    let m = mcp_tool(
+        &a,
+        "get_theorem",
+        json!({"project": P, "name": "Renames.zero_add_old"}),
+    )
+    .await;
+    assert_eq!(
+        (&m["name"], &m["redirected_from"], &m["statement_sha256"]),
+        (&json!("Renames.zero_add_old"), &Value::Null, &json!(old_h))
+    );
+    let badge = a.get(&format!("/badge/{P}/Renames.zero_add_old.svg")).await;
+    assert!(badge.body.contains("QED: verified"), "{}", badge.body);
+    let r = a.get("/doi/10.82995/qed.2612.ren03").await;
+    assert_eq!(location(&r), Some(version.as_str()));
+    let (_, b) = api(&a, &format!("/api/v1/theorems/{P}/Renames.zero_add")).await;
+    assert_eq!(b["former_names"][0]["old_address"], "old_record");
+    assert!(
+        b["former_names"][0]["old_record_url"]
+            .as_str()
+            .is_some_and(|u| u.ends_with(&version)),
+        "{b}"
+    );
+
+    // 2. An earlier run renamed zero_add to zero_add2 with that type: the old address follows the
+    // type there, past the reused name, on every surface.
+    exec(format!(
+        "with d as (
+           insert into declarations (verification_id, name, kind, module, file, line, type_text,
+                                     type_sha256, statement_sha256, value_sha256, axioms, uses, listing)
+           select '{v3}', 'Renames.zero_add2', kind, module, file, line, type_text, type_sha256,
+                  statement_sha256, value_sha256, axioms, uses, 'verified'
+           from declarations
+           where id = (select from_declaration_id from theorem_renames
+                       where from_name = 'Renames.zero_add_old')
+           returning id, type_sha256, statement_sha256),
+         t as (
+           insert into theorems (project_id, name, slug, status, latest_declaration_id,
+                                 latest_verification_id, statement_sha256, first_verified_at, last_verified_at)
+           select project_id, 'Renames.zero_add2', 'qed-dev-renames/Renames.zero_add2', 'verified',
+                  (select id from d), '{v3}', (select statement_sha256 from d), now(), now()
+           from theorems where name = 'Renames.zero_add'
+           returning project_id)
+         insert into theorem_renames (project_id, from_name, to_name, type_sha256, from_declaration_id,
+                                      to_declaration_id, verification_id, log_seq)
+         select (select project_id from t), 'Renames.zero_add', 'Renames.zero_add2',
+                (select type_sha256 from d), r.to_declaration_id, (select id from d), '{v3}', {s3}
+         from theorem_renames r where r.from_name = 'Renames.zero_add_old'"
+    ))
+    .await;
+    let r = a.get(&format!("/t/{P}/Renames.zero_add_old")).await;
+    assert_eq!(
+        (r.status, location(&r)),
+        (
+            StatusCode::MOVED_PERMANENTLY,
+            Some("/t/qed-dev-renames/Renames.zero_add2")
+        )
+    );
+    let r = a
+        .req(
+            "GET",
+            &format!("/api/v1/theorems/{P}/Renames.zero_add_old"),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::MOVED_PERMANENTLY);
+    let moved: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(moved["to"]["name"], "Renames.zero_add2");
+    assert!(
+        moved["note"]
+            .as_str()
+            .unwrap()
+            .contains("That type continues as Renames.zero_add2 now."),
+        "{moved}"
+    );
+    let m = mcp_tool(
+        &a,
+        "get_theorem",
+        json!({"project": P, "name": "Renames.zero_add_old"}),
+    )
+    .await;
+    assert_eq!(
+        (&m["name"], &m["redirected_from"]["name"]),
+        (&json!("Renames.zero_add2"), &json!("Renames.zero_add_old"))
+    );
+    let r = a.get("/doi/10.82995/qed.2612.ren03").await;
+    assert_eq!(location(&r), Some("/t/qed-dev-renames/Renames.zero_add2"));
+    let (_, b) = api(&a, &format!("/api/v1/theorems/{P}/Renames.zero_add")).await;
+    assert_eq!(b["former_names"][0]["old_address"], "redirects_elsewhere");
+
+    // R2-4: a second rename of add_zero' into add_zero, from a run that is not the one it rests
+    // on: add_zero shows the old name once, and only the rename the address follows redirects.
+    exec(format!(
+        "insert into theorem_renames (project_id, from_name, to_name, type_sha256, from_declaration_id,
+                                      to_declaration_id, verification_id, log_seq)
+         select project_id, from_name, to_name, type_sha256, from_declaration_id, to_declaration_id,
+                '{v4}', {s4}
+         from theorem_renames where from_name = 'Renames.add_zero'''"
+    ))
+    .await;
+    let (_, b) = api(&a, &format!("/api/v1/theorems/{P}/Renames.add_zero")).await;
+    assert_eq!(b["former_names"].as_array().map(Vec::len), Some(1), "{b}");
+    let (_, list) = api(&a, &format!("/api/v1/renames?project={P}&limit=100")).await;
+    let flags: Vec<(i64, bool)> = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["from"] == "Renames.add_zero'")
+        .map(|i| {
+            (
+                i["log_seq"].as_i64().unwrap(),
+                i["redirects"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(flags, [(3, true), (s4, false)]);
+
+    // R2-3: a mirror resumes after the last log position it read.
+    let (_, all) = api(&a, &format!("/api/v1/renames?project={P}&after=0")).await;
+    assert_eq!(all["items"].as_array().map(Vec::len), Some(4));
+    assert_eq!(all["last_log_seq"], s4);
+    let (_, newer) = api(&a, &format!("/api/v1/renames?project={P}&after=3")).await;
+    assert_eq!(
+        newer["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["log_seq"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        [s3, s4]
+    );
+    let (_, none) = api(&a, &format!("/api/v1/renames?project={P}&after={s4}")).await;
+    assert_eq!(
+        (
+            none["items"].as_array().map(Vec::len),
+            &none["last_log_seq"]
+        ),
+        (Some(0), &Value::Null)
+    );
+    let cursor = first_cursor(&a).await;
+    let (s, e) = api(&a, &format!("/api/v1/renames?after=0&cursor={cursor}")).await;
+    assert_eq!(
+        (s, e["error"]["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("bad_request"))
+    );
+
+    // R2-5: a declaration that is not a theorem has no version record.
+    exec(
+        "update declarations set kind = 'def' where name = 'Renames.two_eq' and type_text = '2 = 1 + 1'"
+            .into(),
+    )
+    .await;
+    let (_, two) = api(&a, &format!("/api/v1/theorems/{P}/Renames.two_eq")).await;
+    assert_eq!(two["earlier_statements"], json!([]));
+
+    // R2-7: a repeated or unknown parameter still gets a page, never a bare 400.
+    let r = a
+        .get(&format!(
+            "/t/{P}/Renames.two_eq?utm_source=x&statement=a&statement=b"
+        ))
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert!(r.body.contains("is not a statement hash"), "{}", r.body);
+    let r = a.get(&format!("/t/{P}/Renames.two_eq?utm_source=x")).await;
+    assert_eq!(r.status, StatusCode::OK);
     db.drop().await;
 }

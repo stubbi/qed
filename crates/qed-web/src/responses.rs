@@ -370,10 +370,12 @@ pub struct FormerName {
     pub commit: Option<String>,
     pub renamed_at: String,
     /// What the old name's address does now: `redirects_here`, `redirects_elsewhere` (a later
-    /// rename of the old name), `listed` (QED lists the old name again) or `not_listed`.
-    #[schemars(extend("enum" = ["redirects_here", "redirects_elsewhere", "listed", "not_listed"]))]
+    /// rename of the old name), `old_record` (the type continues under no name now, so the address
+    /// shows the old record), `listed` (QED lists the old name again) or `not_listed`.
+    #[schemars(extend("enum" = ["redirects_here", "redirects_elsewhere", "old_record", "listed", "not_listed"]))]
     pub old_address: &'static str,
-    /// The old record's version address, when the old name's address shows something else now.
+    /// The old record's version address, when the old name's address or this record shows
+    /// another statement now.
     pub old_record_url: Option<String>,
 }
 
@@ -449,8 +451,11 @@ pub struct Rename {
     /// no longer counts.
     #[schemars(extend("x-detail" = "always"))]
     pub taken_back: bool,
-    /// True while `from_url` redirects: to `to_url`, or, after a later rename of `to`, to the end
-    /// of the chain. False once taken back or once QED lists `from` again.
+    /// True while this is the rename `from_url` follows: the old name rests on this rename's run
+    /// and it was not taken back. The address leads to `to_url`, or along later renames with the
+    /// same type to where that type is now; when the type continues under no name, it shows the old
+    /// record. GET `from_url` for where it leads now. False once taken back, once QED lists `from`
+    /// again, or once a later rename of `from` replaces this one.
     #[schemars(extend("x-detail" = "concise"))]
     pub redirects: bool,
 }

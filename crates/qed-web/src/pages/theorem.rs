@@ -3,14 +3,13 @@
 use std::collections::HashMap;
 
 use askama::Template;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use qed_core::read::kernels;
 use qed_core::read::theorems::{self, TheoremDetail, TheoremLink};
 use qed_core::read::versions;
 use qed_core::read::{fields, is_standard_axiom};
-use serde::Deserialize;
 
 use super::{
     Chrome, Mark, Meta, PageError, PageResult, breadcrumb_ld, html, markdown, marks, redirect,
@@ -113,8 +112,10 @@ pub struct VersionView {
     /// The current record of the name, or of the name it continues under.
     pub current_href: String,
     pub current_name: String,
-    /// The name the theorem continues under, after a rename.
+    /// The name the theorem's type continues under, after a rename.
     pub renamed_to: Option<String>,
+    /// The name it was renamed to, when that type continues under no name now.
+    pub renamed_first: Option<String>,
     /// The name is listed now (with another statement).
     pub listed: bool,
 }
@@ -122,10 +123,15 @@ pub struct VersionView {
 impl VersionView {
     /// One sentence on the name today, with names written by `code`.
     pub fn now(&self, name: &str, code: &dyn Fn(&str) -> String) -> String {
-        match (&self.renamed_to, self.listed) {
-            (Some(to), _) => format!("{} is now called {}.", code(name), code(to)),
-            (None, true) => format!("{} states something else now.", code(name)),
-            (None, false) => format!("QED does not list {} now.", code(name)),
+        match (&self.renamed_to, &self.renamed_first, self.listed) {
+            (Some(to), _, _) => format!("{} is now called {}.", code(name), code(to)),
+            (None, Some(first), _) => format!(
+                "{} was renamed to {}, which states something else now.",
+                code(name),
+                code(first)
+            ),
+            (None, None, true) => format!("{} states something else now.", code(name)),
+            (None, None, false) => format!("QED does not list {} now.", code(name)),
         }
     }
 }
@@ -247,10 +253,13 @@ pub struct UnlistedPage {
     pub reason: Option<String>,
 }
 
-/// The query a theorem address takes: `statement` names an earlier statement by its SHA-256.
-#[derive(Debug, Default, Deserialize)]
-pub struct TheoremQuery {
-    pub statement: Option<String>,
+/// The `statement` a theorem address names, the first if a link repeats it: an earlier statement
+/// by its SHA-256. Every other parameter (a tracking tag, say) is ignored, so a link that carries
+/// one still shows the page.
+pub fn statement_of(query: Option<&str>) -> Option<String> {
+    url::form_urlencoded::parse(query?.as_bytes())
+        .find(|(k, _)| k == "statement")
+        .map(|(_, v)| v.into_owned())
 }
 
 /// How long a client keeps a redirect from a renamed address: a later commit may declare the old
@@ -260,11 +269,12 @@ pub const RENAMED_MAX_AGE: u32 = 3600;
 pub async fn get(
     State(st): State<Shared>,
     Path((project, name)): Path<(String, String)>,
-    Query(q): Query<TheoremQuery>,
+    RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
     let path = util::theorem_path(&project, &name);
-    match inner(&st, &project, &name, q.statement.as_deref(), &headers).await {
+    let statement = statement_of(query.as_deref());
+    match inner(&st, &project, &name, statement.as_deref(), &headers).await {
         Ok(r) => r,
         Err(e) => e.render(&st, &path),
     }
@@ -322,19 +332,37 @@ async fn inner(
     if let Some(h) = statement {
         return version(st, &t, h, as_markdown).await;
     }
-    // A renamed address answers 301 to the name the same type continues under.
+    // A renamed address answers 301 to the name the same type continues under. When the type
+    // continues under no name now, it shows the old record at its version address.
     if t.status == "renamed"
-        && let Some(to) = versions::current_name(&st.db, t.project_id, &t.name).await?
+        && let Some(l) = versions::leads(&st.db, t.project_id, &t.name).await?
     {
-        let mut to_path = util::theorem_path(&t.project_slug, &to);
-        if md_suffix {
-            to_path.push_str(".md");
+        if let Some(to) = l.end {
+            let mut to_path = util::theorem_path(&t.project_slug, &to);
+            if md_suffix {
+                to_path.push_str(".md");
+            }
+            return Ok(redirect(
+                StatusCode::MOVED_PERMANENTLY,
+                &to_path,
+                RENAMED_MAX_AGE,
+            ));
         }
-        return Ok(redirect(
-            StatusCode::MOVED_PERMANENTLY,
-            &to_path,
-            RENAMED_MAX_AGE,
-        ));
+        if let Some(h) = t.current_statement_sha256.as_deref()
+            && versions::record_run(&st.db, t.project_id, &t.name, h, t.kind_is_pair())
+                .await?
+                .is_some()
+        {
+            let mut to_path = version_path(&t.project_slug, &t.name, h);
+            if md_suffix {
+                to_path = format!(
+                    "{}.md?statement={}",
+                    util::theorem_path(&t.project_slug, &t.name),
+                    util::q(h)
+                );
+            }
+            return Ok(redirect(StatusCode::FOUND, &to_path, RENAMED_MAX_AGE));
+        }
     }
     let listed = t.status == "verified" || t.status == "conditional";
     if !listed {
@@ -379,16 +407,25 @@ async fn version(st: &Shared, t: &TheoremDetail, statement: &str, as_markdown: b
             links: vec![(format!("{} in {}", t.name, t.project_name), path)],
         });
     };
-    let renamed_to = match t.status.as_str() {
-        "renamed" => versions::current_name(&st.db, t.project_id, &t.name).await?,
+    let leads = match t.status.as_str() {
+        "renamed" => versions::leads(&st.db, t.project_id, &t.name).await?,
         _ => None,
     };
-    let current_name = renamed_to.clone().unwrap_or_else(|| t.name.clone());
+    let renamed_to = leads.as_ref().and_then(|l| l.end.clone());
+    let renamed_first = match &leads {
+        Some(l) if l.end.is_none() => Some(l.first.clone()),
+        _ => None,
+    };
+    let current_name = renamed_to
+        .clone()
+        .or_else(|| renamed_first.clone())
+        .unwrap_or_else(|| t.name.clone());
     let view = VersionView {
         statement_sha256: h,
         current_href: util::theorem_path(&t.project_slug, &current_name),
         current_name,
         renamed_to,
+        renamed_first,
         listed,
     };
     let page = build(st, &v, Some(view)).await?;
@@ -507,21 +544,27 @@ pub async fn history(
     rows.truncate(HISTORY_LIMIT as usize);
     for row in rows {
         let (old_address, leads_to) = match row.from_status.as_deref() {
-            Some("renamed") => {
-                match versions::current_name(&st.db, t.project_id, &row.from_name).await? {
-                    Some(n) if n == t.name => ("redirects_here", None),
-                    Some(n) => ("redirects_elsewhere", Some(n)),
-                    None => ("not_listed", None),
+            Some("renamed") => match versions::leads(&st.db, t.project_id, &row.from_name).await? {
+                Some(versions::Leads { end: Some(n), .. }) if n == t.name => {
+                    ("redirects_here", None)
                 }
-            }
+                Some(versions::Leads { end: Some(n), .. }) => ("redirects_elsewhere", Some(n)),
+                Some(versions::Leads { end: None, .. }) => ("old_record", None),
+                None => ("not_listed", None),
+            },
             Some("verified" | "conditional") => ("listed", None),
             _ => ("not_listed", None),
         };
-        // The old record keeps its version address when the old address shows something else.
+        // The old record keeps its version address; it is linked whenever the old address, or this
+        // page, shows another statement than the old one.
         let shows_something_else = match old_address {
             "listed" => row.from_current_statement_sha256 != row.from_statement_sha256,
-            "not_listed" => true,
-            _ => false,
+            "redirects_here" => {
+                t.current_statement_sha256.is_some()
+                    && row.from_statement_sha256 != t.current_statement_sha256
+            }
+            "redirects_elsewhere" => false,
+            _ => true,
         };
         let old_record = match &row.from_statement_sha256 {
             Some(h)
@@ -924,6 +967,9 @@ pub async fn build(
             verified_on,
             util::clip(t.type_text.as_deref().unwrap_or(""), 140)
         );
+        if t.status == "conditional" {
+            description.push_str(&format!(" Conditional on {}.", other_axioms.join(", ")));
+        }
     }
     let mut meta = Meta::new(st, &path, &heading, &description);
     meta.title = match &version {
@@ -1477,6 +1523,10 @@ fn former_sentence(f: &FormerNameView, project: &str, code: &dyn Fn(&str) -> Str
             format!("The old address leads to {} now.", code(n))
         }
         ("listed", _) => format!("QED lists {} again.", code(&f.name)),
+        ("old_record", _) => format!(
+            "Its type continues under no name now, so the old address shows the old record of {}.",
+            code(&f.name)
+        ),
         _ => format!("QED does not list {} now.", code(&f.name)),
     };
     format!("Formerly {} in {project}{at}. {now}", code(&f.name))
@@ -1500,7 +1550,8 @@ fn md_code(s: &str) -> String {
     format!("{fence}{pad}{s}{pad}{fence}")
 }
 
-/// "Deprecated in Mathlib since `2025-01-15`. Use `Nat.foo`." for the markdown form.
+/// "Deprecated in Mathlib since `2025-01-15`. The project names `Nat.foo` instead." for the
+/// markdown form.
 fn deprecation_sentence(
     project: &str,
     d: &DeprecationView,
@@ -1512,11 +1563,11 @@ fn deprecation_sentence(
     }
     out.push('.');
     if let Some(r) = &d.replacement {
-        out.push_str(&format!(" Use {}", md_code(r)));
+        out.push_str(&format!(" The project names {}", md_code(r)));
         if let Some(h) = &d.replacement_href {
             out.push_str(&format!(" ({})", url(h)));
         }
-        out.push('.');
+        out.push_str(" instead.");
         match (&d.replacement_href, d.same_type) {
             (None, _) => out.push_str(&format!(" QED lists no theorem of that name in {project}.")),
             (Some(_), false) => {

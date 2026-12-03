@@ -223,7 +223,7 @@ pub fn document(origin: &str) -> Value {
         }},
         "/api/v1/renames": {"get": {
             "tags": ["theorems"], "operationId": "listRenames", "summary": "Renames QED found in recorded runs, in log order",
-            "description": "A commit that descends from the one a name was listed at no longer declared it, and exactly one theorem of that run has the same type. redirects says whether the old address redirects now, and taken_back whether a failed re-check took the rename back. The cursor is a log position, so a mirror that pages never skips a rename; to follow the list later, pass the last log_seq read as after. /data/renames.jsonl holds all of it in the same order.",
+            "description": "A commit that descends from the one a name was listed at no longer declared it, and exactly one theorem of that run has the same type. redirects says whether this is the rename the old address follows now, and taken_back whether a failed re-check took the rename back. The cursor is a log position, so a mirror that pages never skips a rename; to follow the list later, pass the last log_seq read as after. /data/renames.jsonl holds all of it in the same order.",
             "parameters": [
                 query("project", "A project slug, such as mathlib", json!({"type": "string"})),
                 query("limit", "At most 100", json!({"type": "integer", "minimum": 1, "maximum": 100, "default": 50})),

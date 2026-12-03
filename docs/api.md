@@ -15,7 +15,7 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/theorems` | Listed theorems. `q` searches names and words; `project`, `field`, `status` filter; `sort`, `first_verified_after` and `verified_after` order and narrow a list; `limit` (1 to 100) and `cursor` page |
 | `POST /api/v1/theorems/batch` | Up to 100 theorems by project and name: one answer per reference, in order, each the record `GET /api/v1/theorems/{project}/{name}` gives or an error |
 | `GET /api/v1/theorems/{project}/{name}` | One theorem: statement, type and statement hashes, docstring (the author's), axioms, each kernel's verdict and whether it counted, environment, runs, dependencies, `use` (how to depend on it from a Lake project), the project's deprecation of the name, its former names and its earlier statements. `statement` (a SHA-256 from `earlier_statements`) gives that earlier statement's record. A renamed theorem answers 301 to its new name |
-| `GET /api/v1/renames` | Renames QED found in recorded runs, in log order: `project` filters, `limit` (1 to 100) and `cursor` page |
+| `GET /api/v1/renames` | Renames QED found in recorded runs, in log order: `project` filters, `limit` (1 to 100) and `cursor` page, `after` (a log position) starts after it |
 | `GET /api/v1/statements/find`, `POST /api/v1/statements/find` | Whether a statement has been proved already: exact matches by statement hash and type hash, then the same statement once the name, bound variable names and notation are set aside, then close statements with a score from 0 to 1. QED compares text and does not elaborate. `limit` is 1 to 50 |
 | `POST /api/v1/statements/find/batch` | The same for up to 50 statements or hashes: one answer per statement, in order, with at most `limit` close statements each (3 by default) |
 | `GET /api/v1/verifications/{id}` | One run: subject, environment, kernels, steps, attestation, log entry, signed head, witnesses, and its `files` |
@@ -104,9 +104,13 @@ to the new record and a body that says so (`{"from", "to", "to_status", "to_last
 "reason": "renamed", "note"}`); `curl -L` follows it. The new record's `former_names` lists the old
 name with what its address does now (`old_address`). `GET /api/v1/renames` lists every rename from
 a public run in log order, with both names, both commits, the type hash that continues, the run's
-log position (`log_seq`), whether a failed re-check took it back (`taken_back`) and whether the old
-address redirects now (`redirects`). Its cursor is a log position, so a mirror that pages never
-skips a rename. `/data/renames.jsonl` holds all of them in the same order.
+log position (`log_seq`), whether a failed re-check took it back (`taken_back`) and whether it is
+the rename the old address follows now (`redirects`). The old address follows the type: through
+later renames with it, and to the record of its last statement when that type is listed under no
+name; `GET` on it says where it leads. Its cursor is a log position, so a mirror that pages never
+skips a rename. To follow the list later, keep `last_log_seq` and pass it as `after`: the answer
+holds only renames of runs logged after it, since every rename of a run shares the run's log
+position and becomes visible with it. `/data/renames.jsonl` holds all of them in the same order.
 
 A statement the name had at an earlier commit keeps a record when the listing rule listed it in
 that run: `earlier_statements` lists the newest ten, each with its `statement_sha256`, `status`

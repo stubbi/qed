@@ -4,8 +4,11 @@
 //! The attribute is metadata about the source, written by the project's authors, and the compiled
 //! module it is read from is untrusted. QED shows it beside a theorem, returns it over the API and
 //! MCP, and ranks a deprecated theorem below others in search. It decides no verdict, no listing
-//! and no rename, and it is in no hash or attestation. What a source may put in it is bounded here,
-//! and every page escapes it like any other text from a source.
+//! and no rename, and it is in no declaration hash; the digest of the describe file that carries it
+//! is sealed with the run (`describe_sha256`). Its replacement is the authors' word: QED says which
+//! name they give and whether QED lists it with the same type, and never that it is the one to use.
+//! What a source may put in it is bounded here, and every page escapes it like any other text from
+//! a source.
 
 use serde::{Deserialize, Serialize};
 

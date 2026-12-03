@@ -1105,14 +1105,18 @@ async fn followed(
 }
 
 /// What the address of `t` answers: its record, the record of one of its earlier statements
-/// (`statement`, a SHA-256), or, for a renamed theorem, where it continues.
+/// (`statement`, a SHA-256), or, for a renamed theorem, where its type continues. A renamed theorem
+/// whose type no longer continues answers the record of its last statement.
 pub async fn address_answer(
     st: &AppState,
     t: theorems::TheoremDetail,
     statement: Option<&str>,
     pick: &Pick,
 ) -> Result<AddressAnswer, ApiError> {
-    let listed = read::LISTED.contains(&t.status.as_str());
+    let leads = match t.status.as_str() {
+        "renamed" => versions::leads(&st.db, t.project_id, &t.name).await?,
+        _ => None,
+    };
     if let Some(h) = statement {
         let h = h.trim().to_ascii_lowercase();
         if !search::is_sha256(&h) {
@@ -1122,8 +1126,9 @@ pub async fn address_answer(
             ));
         }
         if !(t.status != "renamed" && t.current_statement_sha256.as_deref() == Some(h.as_str())) {
-            let Some(v) = versions::version_detail(&st.db, &t.slug, &h).await? else {
-                return Err(ApiError::not_found(
+            return match version_record(st, &t, &h, leads.as_ref(), pick).await? {
+                Some(rec) => Ok(AddressAnswer::Record(Box::new(rec))),
+                None => Err(ApiError::not_found(
                     format!(
                         "QED has no earlier statement {h} of {} in {}.",
                         t.name, t.project_slug
@@ -1137,65 +1142,108 @@ pub async fn address_answer(
                 .mcp(format!(
                     "Call get_theorem without statement for the current record of {}; its earlier_statements list the statements with records.",
                     t.name
-                )));
+                ))),
             };
-            let current_name = match t.status.as_str() {
-                "renamed" => versions::current_name(&st.db, t.project_id, &t.name)
-                    .await?
-                    .unwrap_or_else(|| t.name.clone()),
-                _ => t.name.clone(),
-            };
-            let now = if current_name != t.name {
-                format!("{} is now called {current_name}.", t.name)
-            } else if listed {
-                format!("{} states something else now.", t.name)
-            } else {
-                format!("QED does not list {} now.", t.name)
-            };
-            let version = r::VersionOf {
-                statement_sha256: h.clone(),
-                current: theorem_ref(st, &t.project_slug, &current_name),
-                note: format!(
-                    "This is an earlier statement of {}, verified by QED on {}{}. {now} `current` is the current record.",
-                    t.name,
-                    util::day_opt(&v.last_verified_at),
-                    v.commit()
-                        .map(|c| format!(" at commit {}", util::short(&c, 12)))
-                        .unwrap_or_default()
-                ),
-            };
-            return Ok(AddressAnswer::Record(Box::new(
-                theorem_record_as(st, v, pick, Some(version)).await?,
-            )));
         }
     }
-    if t.status == "renamed"
-        && let Some(to) = versions::current_name(&st.db, t.project_id, &t.name).await?
-    {
-        let target = theorems::detail(&st.db, &format!("{}/{to}", t.project_slug)).await?;
-        let (to_status, to_last) = target
-            .map(|x| (x.status, x.last_verified_at))
-            .unwrap_or_else(|| ("pending".into(), None));
-        return Ok(AddressAnswer::Moved(Box::new(r::Moved {
-            from: theorem_ref(st, &t.project_slug, &t.name),
-            to: theorem_ref(st, &t.project_slug, &to),
-            reason: "renamed",
-            note: format!(
-                "A commit of {} that descends from the one QED listed {} at no longer declares it, and exactly one theorem of that run has its type: {to}. {to} is {to_status}{}.",
-                t.project_name,
-                t.name,
-                to_last
-                    .as_ref()
-                    .map(|d| format!(", last run on {}", util::day(d)))
-                    .unwrap_or_default()
-            ),
-            to_status,
-            to_last_verified_at: to_last.as_ref().map(util::rfc3339),
-        })));
+    if let Some(l) = &leads {
+        if let Some(to) = &l.end {
+            let target = theorems::detail(&st.db, &format!("{}/{to}", t.project_slug)).await?;
+            let (to_status, to_last) = target
+                .map(|x| (x.status, x.last_verified_at))
+                .unwrap_or_else(|| ("pending".into(), None));
+            let path = if *to == l.first {
+                format!("exactly one theorem of that run has its type: {to}.")
+            } else {
+                format!(
+                    "exactly one theorem of that run had its type: {}. That type continues as {to} now.",
+                    l.first
+                )
+            };
+            return Ok(AddressAnswer::Moved(Box::new(r::Moved {
+                from: theorem_ref(st, &t.project_slug, &t.name),
+                to: theorem_ref(st, &t.project_slug, to),
+                reason: "renamed",
+                note: format!(
+                    "A commit of {} that descends from the one QED listed {} at no longer declares it, and {path} {to} is {to_status}{}.",
+                    t.project_name,
+                    t.name,
+                    to_last
+                        .as_ref()
+                        .map(|d| format!(", last run on {}", util::day(d)))
+                        .unwrap_or_default()
+                ),
+                to_status,
+                to_last_verified_at: to_last.as_ref().map(util::rfc3339),
+            })));
+        }
+        // The type does not continue under any name: the old address shows its old record.
+        if let Some(h) = t.current_statement_sha256.clone()
+            && let Some(rec) = version_record(st, &t, &h, Some(l), pick).await?
+        {
+            return Ok(AddressAnswer::Record(Box::new(rec)));
+        }
     }
     Ok(AddressAnswer::Record(Box::new(
         theorem_record(st, t, pick).await?,
     )))
+}
+
+/// The record of the statement `h` that `t`'s name had, with `version` saying what the name is
+/// now; `None` when no public run listed it.
+async fn version_record(
+    st: &AppState,
+    t: &theorems::TheoremDetail,
+    h: &str,
+    leads: Option<&versions::Leads>,
+    pick: &Pick,
+) -> Result<Option<r::TheoremRecord>, ApiError> {
+    let Some(v) = versions::version_detail(&st.db, &t.slug, h).await? else {
+        return Ok(None);
+    };
+    let listed = read::LISTED.contains(&t.status.as_str());
+    let (current_name, now) = match leads {
+        Some(versions::Leads { end: Some(to), .. }) => {
+            (to.clone(), format!("{} is now called {to}.", t.name))
+        }
+        Some(versions::Leads { first, end: None }) => (
+            first.clone(),
+            format!(
+                "{} was renamed to {first}, which states something else now.",
+                t.name
+            ),
+        ),
+        None if listed => (
+            t.name.clone(),
+            format!("{} states something else now.", t.name),
+        ),
+        None => (t.name.clone(), format!("QED does not list {} now.", t.name)),
+    };
+    let axioms: Vec<String> = v
+        .axioms
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| !read::is_standard_axiom(a))
+        .collect();
+    let how = if axioms.is_empty() {
+        "verified".to_string()
+    } else {
+        format!("verified, conditional on {},", axioms.join(", "))
+    };
+    let version = r::VersionOf {
+        statement_sha256: h.to_string(),
+        current: theorem_ref(st, &t.project_slug, &current_name),
+        note: format!(
+            "This is an earlier statement of {}, {how} by QED on {}{}. {now} `current` is the current record.",
+            t.name,
+            util::day_opt(&v.last_verified_at),
+            v.commit()
+                .map(|c| format!(" at commit {}", util::short(&c, 12)))
+                .unwrap_or_default()
+        ),
+    };
+    Ok(Some(theorem_record_as(st, v, pick, Some(version)).await?))
 }
 
 /// Refuse a theorem name QED cannot look up, before the lookup and the search for near names.
@@ -1763,7 +1811,7 @@ pub fn rename_json(st: &AppState, x: &versions::RenameRow) -> r::Rename {
         log_seq: x.log_seq,
         recorded_at: util::rfc3339(&x.recorded_at),
         taken_back: x.taken_back,
-        redirects: !x.taken_back && x.from_status.as_deref() == Some("renamed"),
+        redirects: !x.taken_back && x.standing,
     }
 }
 

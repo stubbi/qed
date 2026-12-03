@@ -380,7 +380,6 @@ pub fn markdown(body: String, canonical: &str, robots: Option<&str>) -> Response
     (StatusCode::OK, headers, body).into_response()
 }
 
-/// True when the client asked for markdown in `Accept`.
 /// A redirect to a path on this site. `max_age` bounds how long clients keep it: an address that
 /// moved can be taken again by a later commit (docs/web.md, "Renames and earlier statements").
 pub fn redirect(status: StatusCode, location: &str, max_age: u32) -> Response {
@@ -394,6 +393,7 @@ pub fn redirect(status: StatusCode, location: &str, max_age: u32) -> Response {
     r
 }
 
+/// True when the client asked for markdown in `Accept`.
 pub fn wants_markdown(headers: &HeaderMap) -> bool {
     headers
         .get(header::ACCEPT)
