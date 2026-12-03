@@ -41,7 +41,7 @@ pub(crate) const ROW_SELECT: &str = "
     select t.id, t.slug, t.name, t.title, t.status, t.fields, t.first_verified_at, t.last_verified_at,
            p.slug as project_slug, p.name as project_name,
            d.type_text, d.kind, d.module, d.axioms, t.polarity, d.name as declaration_name,
-           case when d.kernels is not null and d.kernels <> '{}'::jsonb
+           case when d.kernels is not null and d.kernels <> '{}'::jsonb and d.verification_id = v.id
                 then jsonb_build_object('run', v.kernels, 'declaration', d.kernels) else v.kernels end as kernels,
            v.id as verification_id
     from theorems t
@@ -387,7 +387,7 @@ pub async fn detail(pool: &PgPool, slug: &str) -> Result<Option<TheoremDetail>, 
                 d.axioms, d.docstring, d.uses,
                 v.id as verification_id, v.result as verification_result, v.reason as verification_reason,
                 v.verifier_version, v.started_at, v.finished_at,
-                case when d.kernels is not null and d.kernels <> '{}'::jsonb
+                case when d.kernels is not null and d.kernels <> '{}'::jsonb and d.verification_id = v.id
                 then jsonb_build_object('run', v.kernels, 'declaration', d.kernels) else v.kernels end as kernels,
                 v.stats, v.attestation_sha256,
                 (coalesce(v.attestation->>'fixture', 'false') = 'true') as fixture,

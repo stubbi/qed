@@ -70,8 +70,9 @@ minute. A refused call returns `isError` with code `rate_limited`.
 | `failed` | The latest run failed; its steps say where | No |
 | `pending` | No run has finished | No |
 
-- Always state the status and the date of the run behind it (`last_verified_at`). For a
-  `conditional` theorem, name its extra axioms. The result holds only if they do.
+- Always state the status and the date of the run behind it (`verification.finished_at`). For a
+  `failed` theorem, `last_verified_at` says when it last passed. For a `conditional` theorem, name
+  its extra axioms. The result holds only if they do.
 - `kernels_accepted` of `kernels` and `kernel_verdicts` say which kernels accepted it. A kernel
   with `counts: false` is advisory: its verdict is recorded and does not decide. Which kernels
   count depends on the Lean version.
