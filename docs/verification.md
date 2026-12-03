@@ -39,8 +39,11 @@ data, each read without following a link, with a size cap, and never as a reason
   sandbox, after the checkout and before any project code runs, `qed-verify lake-package`
   (`crates/qed-verify/src/lakefile.rs`) reads `lakefile.lean`, or else `lakefile.toml` as Lake
   chooses (256 KiB, a regular file only), and writes the one name it finds, or nothing, to
-  `fetch-tmp/lake-package`. It is given a minute; a reader that fails leaves no file and the step
-  goes on. The trusted side then reads that file, a regular file of at most 512 bytes, and keeps
+  `fetch-tmp/lake-package`. It is given a minute; a reader that fails or times out leaves no file
+  and a line in the step's log that says so, and the step goes on. The tests run the fetch script
+  with stub readers and the subcommand itself, and the project attacks run the whole step, all
+  without a sandbox (`Sandbox::None`, on a machine without bubblewrap); the reader has not yet run
+  under bubblewrap or in a Job. The trusted side then reads that file, a regular file of at most 512 bytes, and keeps
   the name only if it is one part of at most 100 ASCII letters, digits, `_`, `-`, `'`, `!` and
   `?`, not only digits (`qed_core::project::lake_package_ok`); anything else records no name. The
   step records it as its `lake_package` output. It decides no verdict, and it is in no hash QED

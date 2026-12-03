@@ -1852,18 +1852,21 @@ pub const COMPARATOR_PRIMITIVES: [&str; 33] = [
     "outParam",
 ];
 
-/// Verify a project at a commit.
 /// The `fetch:source` command: `sh -c FETCH_SCRIPT fetch <repository> <commit> <qed-verify or "">`.
 /// It clones and checks out the commit with hooks off, has QED's lakefile reader write the package
-/// name to `lake-package` when a reader is given, and prints the commit it checked out last.
+/// name to `lake-package` when a reader is given, and prints the commit it checked out last. A
+/// reader that fails or times out (`timeout` exits 124 without a word) leaves no file and a line in
+/// the log that says so; the line is no commit, so the commit the trusted side reads is unchanged.
 const FETCH_SCRIPT: &str = "set -e; \
              if [ -d \"$1\" ]; then printf '[safe]\\n\\tdirectory = %s\\n\\tdirectory = %s/.git\\n' \"$1\" \"$1\" > gitconfig; \
              export GIT_CONFIG_GLOBAL=\"$PWD/gitconfig\"; fi; \
              git -c core.hooksPath=/dev/null -c protocol.file.allow=always clone --no-checkout --quiet \"$1\" src; \
              cd src; git -c core.hooksPath=/dev/null checkout --quiet --detach \"$2\"; \
-             if [ -n \"$3\" ]; then timeout 60 \"$3\" lake-package . > ../lake-package || rm -f ../lake-package; fi; \
+             if [ -n \"$3\" ]; then timeout 60 \"$3\" lake-package . > ../lake-package \
+             || { echo \"[qed: the lakefile reader stopped with status $?; this run records no package name]\" >&2; rm -f ../lake-package; }; fi; \
              git rev-parse HEAD";
 
+/// Verify a project at a commit.
 pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Result<RunOutput> {
     let started = now();
     let mut rec = Recorder::new(ctx);
@@ -2484,14 +2487,17 @@ mod tests {
             "[ \"$1\" = lake-package ] && [ -f \"$2/lakefile.toml\" ] && echo stub-name",
         );
         let failing = stub("failing", "printf partial; exit 3");
-        for (reader, want) in [
-            (good.as_str(), Some("stub-name\n")),
-            (failing.as_str(), None),
-            ("", None),
+        let stopped =
+            "[qed: the lakefile reader stopped with status 3; this run records no package name]";
+        for (reader, want, says) in [
+            (good.as_str(), Some("stub-name\n"), None),
+            (failing.as_str(), None, Some(stopped)),
+            ("", None, None),
         ] {
             let work = tempfile::tempdir().unwrap();
+            // Standard output and error together, as the step's log holds them.
             let o = std::process::Command::new("/bin/sh")
-                .args(["-c", FETCH_SCRIPT, "fetch"])
+                .args(["-c", &format!("exec 2>&1; {FETCH_SCRIPT}"), "fetch"])
                 .arg(repo.path())
                 .arg(&commit)
                 .arg(reader)
@@ -2503,6 +2509,20 @@ mod tests {
             assert!(o.status.success(), "{reader:?}: {o:?}");
             let out = String::from_utf8_lossy(&o.stdout);
             assert_eq!(out.lines().last(), Some(commit.as_str()), "{reader:?}");
+            assert_eq!(
+                out.lines().rev().find(|l| l.len() == 40),
+                Some(commit.as_str()),
+                "the line the trusted side reads"
+            );
+            assert_eq!(
+                out.lines()
+                    .any(|l| l.starts_with("[qed: the lakefile reader")),
+                says.is_some(),
+                "{reader:?}: {out}"
+            );
+            if let Some(line) = says {
+                assert!(out.contains(line), "{out}");
+            }
             let report = std::fs::read_to_string(work.path().join("lake-package")).ok();
             assert_eq!(report.as_deref(), want, "{reader:?}");
             assert!(work.path().join("src/lakefile.toml").is_file());
