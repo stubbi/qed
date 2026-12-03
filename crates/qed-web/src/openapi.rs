@@ -254,7 +254,7 @@ pub fn document(origin: &str) -> Value {
             "parameters": [
                 path_param("slug", "Project slug, in any letter case"),
                 {"name": "commit", "in": "path", "required": true, "description": "The full commit hash, or its first 7 or more hexadecimal digits", "schema": {"type": "string", "pattern": "^[0-9a-fA-F]{7,64}$"}},
-                query("toolchain", "Only for a commit built with several toolchains: one of them, such as leanprover/lean4:v4.36.0 or v4.36.0", json!({"type": "string", "maxLength": 200})),
+                query("toolchain", "The toolchain of one build of the commit, such as leanprover/lean4:v4.36.0 or v4.36.0. QED's own addresses (url, api_url) always carry it; a commit built with several toolchains needs it", json!({"type": "string", "maxLength": 200})),
                 query("limit", "Theorems per page, at most 100", json!({"type": "integer", "minimum": 1, "maximum": 100, "default": 20})),
                 query("cursor", "theorems.next_cursor from the previous page", json!({"type": "string"})),
                 query("runs_cursor", "runs.next_cursor from the previous page: the next 20 runs", json!({"type": "string"})),

@@ -281,7 +281,8 @@ answers `404 not_found`; `did_you_mean` names the commits of the project's three
 private project or build answers the same as one QED does not have, and a private run is in neither
 `runs` nor `result`. `url` and `api_url` always name the toolchain, as every link QED makes to a
 build does, so that they keep naming this build if the commit is built with another toolchain
-later.
+later. A run's record names its build in `subject`: `project`, `commit` and `toolchain`. When a
+commit was built with several toolchains, the refusal gives each build's newest run and date.
 
 ## A run and its logs
 

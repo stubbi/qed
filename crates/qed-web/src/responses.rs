@@ -421,6 +421,9 @@ pub struct TheoremRecord {
 pub struct Subject {
     pub project: Option<String>,
     pub commit: Option<String>,
+    /// For a build, its toolchain: with `project` and `commit`, the build `get_build` and
+    /// `GET /api/v1/projects/{slug}/builds/{commit}?toolchain=` read. Null for a pair.
+    pub toolchain: Option<String>,
     pub candidate: Option<String>,
     pub kind: String,
 }

@@ -76,8 +76,8 @@ you pass `detail: "concise"`.
    `not_listed` holds the rest, each with its status and the reason it is not listed. While a run
    is under way, `running.id` names it: `get_verification` with that id gives the steps so far
    (`result: "running"`, `sealed: false`), and `get_step_log` the output of each. `listed` and
-   `not_listed` name at most 100 theorems together: `get_build` with the project and the commit
-   (a run's `subject` names both) pages through every theorem the build lists. If a call answers
+   `not_listed` name at most 100 theorems together: `get_build` with the project, the commit and
+   the toolchain (a run's `subject` names all three) pages through every theorem the build lists. If a call answers
    `unavailable`, or a submission waits far longer than `poll_after_seconds`, `get_status` says
    whether QED's database, queue and workers are up.
 3. If a run failed, call `get_verification` with the run's id and read `steps`. Call

@@ -1711,17 +1711,24 @@ pub async fn verification_json(
         started_at: util::rfc3339(&v.started_at),
         finished_at: util::rfc3339(&v.finished_at),
         verifier: v.verifier_version.clone(),
-        subject: r::Subject {
-            project: v.project_slug.clone(),
-            commit: v.commit.clone(),
-            candidate: v.candidate_external_id.clone(),
-            kind: v.candidate_kind.clone().unwrap_or_else(|| {
+        subject: {
+            let kind = v.candidate_kind.clone().unwrap_or_else(|| {
                 if v.build_id.is_some() {
                     "build".into()
                 } else {
                     "pair".into()
                 }
-            }),
+            });
+            r::Subject {
+                project: v.project_slug.clone(),
+                commit: v.commit.clone(),
+                // A run not sealed yet records its build under its environment's toolchain.
+                toolchain: (kind == "build")
+                    .then(|| v.build_toolchain.clone().or_else(|| v.toolchain.clone()))
+                    .flatten(),
+                candidate: v.candidate_external_id.clone(),
+                kind,
+            }
         },
         environment: r::Environment {
             id: v.environment_id.clone(),
@@ -2322,23 +2329,57 @@ async fn named_build(
         }
         registry::BuildMatch::Toolchains(builds) => {
             let full = builds.first().map(|b| b.commit.clone()).unwrap_or_default();
-            let toolchains: Vec<String> = builds.into_iter().map(|b| b.toolchain).collect();
-            let first = toolchains.first().cloned().unwrap_or_default();
+            // Each build with its newest run, which is what tells them apart: a run in an
+            // environment whose toolchain is not the commit's faults, so one of them may hold no
+            // pass at all.
+            let each: Vec<String> = builds
+                .iter()
+                .map(|b| match (&b.result, &b.checked_at) {
+                    (Some(r), Some(at)) => format!(
+                        "{} (newest run: {r} on {})",
+                        b.toolchain,
+                        at.format("%Y-%m-%d")
+                    ),
+                    _ => format!("{} (no public run)", b.toolchain),
+                })
+                .collect();
+            // The example is a build whose newest run passed, where there is one: the newest
+            // build is no better a guess than any other.
+            let example = builds
+                .iter()
+                .find(|b| b.result.as_deref() == Some("pass"))
+                .or(builds.first())
+                .map(|b| b.toolchain.clone())
+                .unwrap_or_default();
+            let passed = builds
+                .iter()
+                .filter(|b| b.result.as_deref() == Some("pass"))
+                .count();
+            let which = match passed {
+                0 => "For example,",
+                1 => "The build whose newest run passed is",
+                _ => "One whose newest run passed is",
+            };
             Err(ApiError::bad_request(
                 format!(
                     "QED built {slug} at {full} with {} toolchains: {}. QED does not choose one.",
-                    toolchains.len(),
-                    crate::select::words(&toolchains)
+                    builds.len(),
+                    crate::select::words(&each)
                 ),
                 format!(
-                    "Name one with toolchain, such as GET {path}/{full}?toolchain={}.",
-                    util::q(&first)
+                    "Name one with toolchain. {which} GET {path}/{full}?toolchain={}.",
+                    util::q(&example)
                 ),
             )
             .mcp(format!(
-                "Call get_build with toolchain, such as \"{first}\"."
+                "Call get_build with toolchain. {which} toolchain \"{example}\"."
             ))
-            .suggest(toolchains.into_iter().map(Value::String).collect()))
+            .suggest(
+                builds
+                    .into_iter()
+                    .map(|b| Value::String(b.toolchain))
+                    .collect(),
+            ))
         }
         registry::BuildMatch::None => {
             // A toolchain the commit was not built with names the ones it was.

@@ -299,8 +299,9 @@ pub struct BuildArgs {
     /// newest build in latest_commit.
     #[schemars(length(min = 7, max = 64), regex(pattern = r"^[0-9a-fA-F]{7,64}$"))]
     pub commit: String,
-    /// Only when the commit was built with several toolchains: one of them, such as
-    /// leanprover/lean4:v4.36.0 or v4.36.0.
+    /// The toolchain of one build of the commit, such as leanprover/lean4:v4.36.0 or v4.36.0: a
+    /// run's subject.toolchain, or a build's toolchain. Needed when the commit was built with
+    /// several toolchains.
     #[schemars(length(max = 200))]
     pub toolchain: Option<String>,
     /// Theorems per page: 1 to 100, 20 by default.

@@ -836,11 +836,29 @@ async fn several_builds_are_named_never_chosen() {
     let r = get(&a, &format!("/api/v1/projects/mathlib/builds/{NEWEST}")).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
     let e = &json(&r)["error"];
+    // Each build with its newest run, and an example that is not the newest build by default but
+    // the one whose newest run passed (review round 3, R3-1).
     assert_eq!(
         e["message"],
         format!(
-            "QED built mathlib at {NEWEST} with 2 toolchains: leanprover/lean4:v4.99.0 and leanprover/lean4:v4.36.0. QED does not choose one."
+            "QED built mathlib at {NEWEST} with 2 toolchains: leanprover/lean4:v4.99.0 (no public run) and leanprover/lean4:v4.36.0 (newest run: pass on 2026-12-01). QED does not choose one."
         )
+    );
+    assert_eq!(
+        e["next"],
+        format!(
+            "Name one with toolchain. The build whose newest run passed is GET /api/v1/projects/mathlib/builds/{NEWEST}?toolchain={V436}."
+        )
+    );
+    let mcp = tool(
+        &a,
+        "get_build",
+        json!({"project": "mathlib", "commit": NEWEST}),
+    )
+    .await;
+    assert_eq!(
+        mcp["structuredContent"]["error"]["next"],
+        "Call get_build with toolchain. The build whose newest run passed is toolchain \"leanprover/lean4:v4.36.0\"."
     );
     assert_eq!(
         e["did_you_mean"],
@@ -1116,7 +1134,8 @@ async fn every_link_qed_makes_to_a_build_names_its_toolchain() {
         let r = a.get(row).await;
         assert_eq!(r.status, StatusCode::OK, "{row}");
     }
-    // A run's subject: its own build.
+    // A run's subject: its own build, on the page and in the run's record, which names the
+    // toolchain so that an agent reads the build directly (R3-2).
     for (run, toolchain, version) in [(&run_436, V436, "v4.36.0"), (&run_499, v499, "v4.99.0")] {
         let page = a.get(&format!("/v/{run}")).await.body;
         let subject = format!("/p/mathlib/b/{NEWEST}?toolchain={toolchain}");
@@ -1124,6 +1143,21 @@ async fn every_link_qed_makes_to_a_build_names_its_toolchain() {
         let r = a.get(&subject).await;
         assert_eq!(r.status, StatusCode::OK);
         assert!(r.body.contains(&format!("leanprover/lean4:{version}")));
+        let record = json(&get(&a, &format!("/api/v1/verifications/{run}?fields=subject")).await);
+        let subject = &record["subject"];
+        assert_eq!(subject["toolchain"], format!("leanprover/lean4:{version}"));
+        let b = tool(
+            &a,
+            "get_build",
+            json!({"project": subject["project"], "commit": subject["commit"],
+                   "toolchain": subject["toolchain"], "limit": 1}),
+        )
+        .await;
+        assert_ne!(b["isError"], true, "{b}");
+        assert_eq!(
+            b["structuredContent"]["runs"]["items"][0]["verification"]["id"],
+            json!(run)
+        );
     }
     // The DOI keeps the build it was reserved for: the first with a passing run, not the newest.
     let r = a.get(&format!("/doi/{doi}")).await;
