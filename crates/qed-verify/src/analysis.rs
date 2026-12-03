@@ -64,8 +64,38 @@ pub struct PairVerdict {
     pub target_statement_sha256: String,
     /// Whether `lake comparator` can judge this pair once the theorem is named as the target.
     pub comparator_applicable: bool,
-    /// The constants the solution's theorem states, as its `statement_sha256` covers them.
-    pub statement_constants: Vec<String>,
+}
+
+/// The constants of the statement a pair's page shows (`pipeline::pair_statement`): for a
+/// `def … : Prop` target, the constants of its value, with `Not` for a disproof, whichever way the
+/// solution wrote its type; otherwise the constants of the type, the challenge's for a proof (the
+/// solution's type is the same) and the solution's theorem's for a disproof. `statement_sha256`
+/// covers them: directly, or through the def's closure.
+pub fn shown_constants(
+    challenge: &Export,
+    solution: &Export,
+    target: &str,
+    theorem: &str,
+    disproof: bool,
+) -> Vec<String> {
+    let Some(t) = challenge.index_of(target) else {
+        return Vec::new();
+    };
+    if matches!(challenge.consts[t].kind, Kind::Def | Kind::Opaque) {
+        let mut c = challenge.value_constants(t);
+        if disproof && !c.iter().any(|n| n == "Not") {
+            c.push("Not".into());
+            c.sort();
+        }
+        return c;
+    }
+    if disproof {
+        return solution
+            .index_of(theorem)
+            .map(|i| solution.statement_constants(i))
+            .unwrap_or_default();
+    }
+    challenge.statement_constants(t)
 }
 
 /// Check a statement-style pair: the solution declares one of `candidates` as a theorem whose type
@@ -220,7 +250,6 @@ pub fn check_pair(
         statement_sha256: hx(&solution.statement_hash(ci)),
         target_statement_sha256: hx(&challenge.statement_hash(ti)),
         comparator_applicable,
-        statement_constants: solution.statement_constants(ci),
     })
 }
 
@@ -298,7 +327,6 @@ fn same_name_one(
         statement_sha256: hx(&solution.statement_hash(ci)),
         target_statement_sha256: hx(&challenge.statement_hash(ti)),
         comparator_applicable: true,
-        statement_constants: solution.statement_constants(ci),
     })
 }
 
@@ -524,8 +552,9 @@ pub struct Listed {
     pub doc: Option<String>,
     /// Constants the type and the value mention: the statement's and the proof's.
     pub uses: Vec<String>,
-    /// Constants the statement mentions, from the exported type ([`Export::statement_constants`]):
-    /// what `mentions:` searches. Display and search data, never hashed and never part of a verdict.
+    /// Constants the statement mentions, from the export ([`Export::statement_constants`], and
+    /// [`shown_constants`] for a pair): what `mentions:` searches. Search data: not hashed on their
+    /// own (`statement_sha256` covers them) and never part of a verdict.
     pub statement_constants: Vec<String>,
 }
 
@@ -672,6 +701,44 @@ mod tests {
 {"ie":2,"const":{"name":2,"us":[]}}
 {"thm":{"name":3,"levelParams":[],"type":1,"value":2,"all":[3]}}
 "#;
+
+    /// `axiom P : Prop`, `def H : Prop := P`, `axiom p : P` and `theorem s : H := p`.
+    const DEF_TARGET: &str = r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.33.1"}}}
+{"in":1,"str":{"pre":0,"str":"P"}}
+{"in":2,"str":{"pre":0,"str":"H"}}
+{"in":3,"str":{"pre":0,"str":"s"}}
+{"in":4,"str":{"pre":0,"str":"p"}}
+{"ie":0,"sort":0}
+{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}
+{"ie":1,"const":{"name":1,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":1,"hints":"abbrev","safety":"safe","all":[2]}}
+{"ie":2,"const":{"name":2,"us":[]}}
+{"axiom":{"name":4,"levelParams":[],"type":1,"isUnsafe":false}}
+{"ie":3,"const":{"name":4,"us":[]}}
+{"thm":{"name":3,"levelParams":[],"type":2,"value":3,"all":[3]}}
+"#;
+
+    /// A pair whose target is `def H : Prop := P` shows `P` on its page, so `mentions:` reads `P`'s
+    /// constants whether the solution states `H` or `P`; the solution's own type mentions only `H`.
+    #[test]
+    fn a_def_target_pair_records_the_constants_its_page_shows() {
+        let e = Export::parse(DEF_TARGET.as_bytes(), crate::export::Limits::default()).unwrap();
+        let s = e.index_of("s").unwrap();
+        assert_eq!(e.statement_constants(s), vec!["H".to_string()]);
+        assert_eq!(
+            shown_constants(&e, &e, "H", "s", false),
+            vec!["P".to_string()]
+        );
+        assert_eq!(
+            shown_constants(&e, &e, "H", "s", true),
+            vec!["Not".to_string(), "P".to_string()]
+        );
+        // A theorem target: the type's constants.
+        assert_eq!(
+            shown_constants(&e, &e, "s", "s", false),
+            vec!["H".to_string()]
+        );
+    }
 
     /// A project lists only declarations of the modules the run built, whatever the describe
     /// lines say: a constant of a dependency or of `Init` is never listed as the project's.

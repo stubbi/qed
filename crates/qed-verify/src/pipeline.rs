@@ -1637,9 +1637,8 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                 type_text: st.text,
                 doc: st.doc,
                 uses: vec![spec.target.clone()],
-                // The statement Lean checked is the solution's theorem: the same constants its
-                // statement_sha256 covers, also when the page shows a `def … : Prop` target's value.
-                statement_constants: p.statement_constants.clone(),
+                // The constants of the statement the page shows (`analysis::shown_constants`).
+                statement_constants: st.constants,
             }]
         }
         None => vec![],
@@ -1713,6 +1712,8 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
 #[derive(Debug, Default)]
 struct PairStatement {
     text: String,
+    /// The constants of `text`: `analysis::shown_constants`.
+    constants: Vec<String>,
     module: String,
     line: u64,
     doc: Option<String>,
@@ -1768,6 +1769,7 @@ fn pair_statement(
     };
     PairStatement {
         text,
+        constants: analysis::shown_constants(ce, se, target, &v.theorem, disproof),
         module: module.to_string(),
         line: desc.as_ref().map(|d| d.line).unwrap_or(0),
         doc: if disproof {

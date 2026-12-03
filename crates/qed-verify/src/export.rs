@@ -708,6 +708,16 @@ impl Export {
         set.into_iter().collect()
     }
 
+    /// The constants the value of `i` mentions directly, sorted by name: for a `def … : Prop`,
+    /// the constants of the proposition it stands for.
+    pub fn value_constants(&self, i: usize) -> Vec<String> {
+        let set: BTreeSet<String> = self.a().value_refs[i]
+            .iter()
+            .map(|&j| self.consts[j].name.clone())
+            .collect();
+        set.into_iter().collect()
+    }
+
     /// Hash of `Not t` as the export would write it, for disproofs.
     pub fn not_of(&self, ty: Hash) -> Hash {
         let not_const = h(&[&[0x22], &lp(b"Not"), &0u64.to_be_bytes()]);
