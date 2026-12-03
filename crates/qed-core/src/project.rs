@@ -280,8 +280,10 @@ pub fn is_registered_slug(slug: &str) -> bool {
 /// Longest Lake package name QED records.
 pub const MAX_LAKE_PACKAGE: usize = 100;
 
-/// Whether `name` is a Lake package name QED records and shows: one name part of letters, digits,
-/// `_`, `-`, `'`, `!` and `?`, at most [`MAX_LAKE_PACKAGE`] characters, not only digits.
+/// Whether `name` is a Lake package name QED records and shows: one name part of ASCII letters,
+/// digits, `_`, `-`, `'`, `!` and `?`, at most [`MAX_LAKE_PACKAGE`] characters, not only digits.
+/// ASCII keeps combining marks and right-to-left letters, which change how text around them looks,
+/// out of every place the name is shown.
 ///
 /// Such a name means the same simple Lean name in every form a reader writes it: `name = "…"` in
 /// lakefile.toml (Lake reads it with `stringToLegalOrSimpleName`, and without a dot or `«` the
@@ -293,7 +295,7 @@ pub fn lake_package_ok(name: &str) -> bool {
         && name.chars().count() <= MAX_LAKE_PACKAGE
         && name
             .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '\'' | '!' | '?'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '\'' | '!' | '?'))
         && !name.bytes().all(|b| b.is_ascii_digit())
 }
 
@@ -311,7 +313,7 @@ mod tests {
             "foo'",
             "PhysLean",
             "4ever",
-            "théorèmes",
+            "foo!",
         ] {
             assert!(lake_package_ok(ok), "{ok}");
         }
@@ -326,6 +328,11 @@ mod tests {
             "line\nbreak",
             "x»",
             "$(touch pwned)",
+            "théorèmes",
+            "a\u{345}\u{345}",
+            "a\u{5b0}",
+            "\u{5d0}\u{5d1}",
+            "a\u{202e}b",
             &"a".repeat(MAX_LAKE_PACKAGE + 1),
         ] {
             assert!(!lake_package_ok(bad), "{bad:?}");
