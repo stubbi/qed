@@ -518,7 +518,7 @@ kernels count.
 | COR2-06 (Medium) | `9ab984a` | A run in another environment than the candidate's last pass changes neither listing nor candidate; the sample takes candidates a listed theorem rests on | `a_run_in_another_environment_leaves_the_candidate_alone`; fails without the fix |
 | COR2-04 (Medium) | `94bbeda` | The lease release takes the job's new state from `released` | the lease path of `a_failed_job_leaves_a_recorded_state`; fails without the fix (`queued`) |
 | SEC2-06 (Low), COR2-11 (Low) | `689959b` | `dev-db.sh` puts its socket in `/tmp/qed-dev-db-<uid>`; the worker test accepts a URL with a query | `dev-db.sh` run: socket answers, TCP refused; `shellcheck` clean |
-| COR2-09 (Low), docs | this commit | docs/verification.md says how a run chooses its environment; ADR 0005; the rest of the round's design | |
+| COR2-09 (Low), docs | `7f86695` and this commit | docs/verification.md says how a run chooses its environment; ADR 0005; the rest of the round's design | |
 
 SEC2-05, COR2-09's code, and the rest of COR2-10 are in the follow-up list (`lows.md`).
 
@@ -539,11 +539,16 @@ bubblewrap. "Before" ran the new attack tests and fixtures on a scratch checkout
 Variants tried against the design, beyond `n14` and `n15` (a compiled file written during the build
 under a name QED accepts):
 
-- **`moreLeanArgs`, `--load-dynlib`, `--plugin`, `precompileModules`, `extern`.** They change what
-  `lean` does during the build: they run native code there, as `#eval` already can. The kernels and
-  the exporter are separate steps with QED's own command line and environment (`--clearenv`), so
-  none reaches them. What the build can do is write files, which the rules above check; a committed
-  native library is refused before the build.
+- **`moreLeanArgs = ["-Ddebug.skipKernelTC=true"]`** with a module whose `#eval` adds
+  `K.bad : False` through `addDecl`, which skips the kernel under that option, and
+  `K.one_eq_two : 1 = 2` from it (`qed-verify run` on v4.33.1): fail,
+  `kernel:lean-4.33.1: … while replaying declaration 'K.bad'`. The option reaches the build only;
+  the counted kernels replay every run module.
+- **`moreLeanArgs = ["--load-dynlib=libplug.so"]`** with the library committed (`qed-verify run` on
+  v4.33.1): fault at `fetch:source`, "libplug.so is a native library or object". A plugin or
+  `precompileModules` library made during the build runs code in the build only, as `#eval` can;
+  the kernels and the exporter are separate steps with QED's own command line and environment
+  (`--clearenv`).
 - **An environment variable set from the lakefile.** It reaches Lake and `lean` in the build step
   only, for the same reason.
 - **A single-part module written during the build with an unchecked `False`.** It is a run module,
@@ -553,7 +558,8 @@ under a name QED accepts):
   reference to a constant the export does not declare (`an_undeclared_reference_is_refused`), so it
   never reaches a listing.
 
-None beat the design, so none was added beyond `n12`–`n15`.
+None beat the design, so none was added beyond `n12`–`n15`; `n14` and `n15` are the first variant,
+a compiled file written during the build under a name QED accepts.
 
 ### Whole-closure replay on v4.33.1, evaluated
 
@@ -581,9 +587,11 @@ Rust 1.100.1; Postgres 16 on a Unix socket under `/tmp/fixr2/pg` (port 55617); b
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | clean |
 | `cargo test --workspace --locked --no-fail-fast` against Postgres 16 | 383 pass, 0 fail, in 43 binaries: qed-core 83, qed-doi 45, qed-review 41, qed-verify 100, qed-web 79, qed-worker 35 (`attacks` and `statements` skip without `QED_TEST_ENV`) |
 | the new tests with each fix taken out | `a_recheck_of_an_older_commit…`, `a_run_in_another_environment…`, `a_failed_job_leaves_a_recorded_state`, `dois_resolve_and_reviews_stay_opinions`, `a_taken_back_theorem…` each fail with the reviewer's symptom |
-| CORPUS_433 | CORPUS_433_RESULT |
-| CORPUS_436 | CORPUS_436_RESULT |
+| `QED_TEST_ENV=…/envs-r1/env-test-v4.33.1-core.json cargo test -p qed-verify --test attacks --test statements -- --test-threads=1`, at `689959b` | attacks 59 of 59 (the 53 of round 1, `n12`–`n15`, `a_prop_definition_is_shown_by_its_value`, `a_disproof_names_the_solutions_module`) in 200 s; statements 1 of 1, 50 statements read back as the same term |
+| the same with `env-test-v4.36.0-core.json` | attacks 59 of 59 in 224 s; statements 1 of 1 |
+| `qed-verify run --env env-test-v4.36.0-core.json` on a project with `instance (priority := high) N.two : OfNat Nat 2 := ⟨1⟩` and `theorem N.one_eq_two : (1 : Nat) = 2 := rfl` (SEC2-04, the reviewer's case) | pass; listed `N.one_eq_two : 1 = @OfNat.ofNat Nat (nat_lit 2) N.two`, statement hash `083f2a2073c8dad9…`. At `bcc6ea0` the same run listed `1 = 2` with the same hash |
 | `tests/statements.rs` with M7 (arrow's left operand at 25) or M8 (`^` left-associative) | fails: `((p → q) → r)` printed `p → q → r`; `(a ^ b) ^ c` printed `a ^ b ^ c` |
+| pipeline tests (`python-ci -m unittest discover -s scripts/tests`) | 88 pass |
 | `shellcheck scripts/dev-db.sh scripts/dev.sh`; `PG_PORT=55618 scripts/dev-db.sh` | clean; the socket in `/tmp/qed-dev-db-0` answers, TCP to 127.0.0.1:55618 is refused |
 
 ## What remains
