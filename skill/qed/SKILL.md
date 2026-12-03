@@ -34,6 +34,9 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    - "Probably": `match: "same_statement"`. The text is the same once names, bound variable names
      and spellings such as `Nat` for `ℕ` are set aside. Compare the type hash, imports and
      toolchain before relying on it.
+   - "Probably disproved": `disproved` lists theorems QED verified that state the negation of
+     your statement (`match: "negation"`). The statement does not hold as written. Read the
+     disproof's `statement` before you rely on it, and do not try to prove the statement.
    - "No match": QED compared text only. This is not evidence that the statement is unproved.
      `similar` lists close statements with a score from 0 to 1.
    - `parsed: false`: the input does not read as Lean. Fix it and ask again.

@@ -251,7 +251,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Search verified theorems")),
         Tool::new(
             "find_statement",
-            "Has this been proved already? Give a Lean statement, or the SHA-256 of a statement or of its exported type. QED looks for the same statement hash, then the same type hash, then for the same statement once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside, then for close statements with a score. QED compares statements as text and does not elaborate them, so no match does not mean unproved. Call this before spending compute on a statement.",
+            "Has this been proved already? Give a Lean statement, or the SHA-256 of a statement or of its exported type. QED looks for the same statement hash, then the same type hash, then for the same statement once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside, then for close statements with a score. disproved lists theorems QED verified that state the negation of the statement: it does not hold as written. QED compares statements as text and does not elaborate them, so no match does not mean unproved. Call this before spending compute on a statement.",
             input::<FindArgs>(),
         )
         .with_title("Has this been proved already?")

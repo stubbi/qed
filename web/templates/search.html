@@ -37,10 +37,15 @@
 </header>
 {%- if let Some(f) = found %}
 <section class="section stack" aria-labelledby="h-found">
-  <header><h2 id="h-found">{% if statement_mode %}Answer{% else %}This statement, verified{% endif %}</h2></header>
+  <header><h2 id="h-found">{% if statement_mode %}Answer{% else if f.exact.is_empty() %}This statement, disproved{% else %}This statement, verified{% endif %}</h2></header>
   <p class="answer">{{ f.answer }}</p>
   {%- if !f.exact.is_empty() %}
   <ul class="tlist">{% for e in f.exact %}{% let row = e.0 %}{% include "parts/row.html" %}{% endfor %}</ul>
+  {%- endif %}
+  {%- if !f.disproved.is_empty() %}
+  <h3 class="mt" id="h-disproved">Disproofs of this statement</h3>
+  <p class="small dim">QED verified each of these. Each states the negation of the statement you gave.</p>
+  <ul class="tlist" aria-labelledby="h-disproved">{% for row in f.disproved %}{% include "parts/row.html" %}{% endfor %}</ul>
   {%- endif %}
   {%- if statement_mode && !f.similar.is_empty() %}
   <h3 class="mt">Closest verified statements</h3>

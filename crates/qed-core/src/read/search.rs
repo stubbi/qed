@@ -435,26 +435,51 @@ pub struct StatementMatches {
     pub by_shape: Vec<TheoremRow>,
     /// Close listed statements with their similarity from 0 to 1, best first.
     pub similar: Vec<(TheoremRow, f64)>,
+    /// Listed theorems that state the negation of this statement, or whose statement this one
+    /// negates, by shape: QED verified that it does not hold as written.
+    pub disproved: Vec<TheoremRow>,
 }
 
 /// The least similarity a close statement needs to be shown.
 pub const SIMILAR_AT_LEAST: f64 = 0.5;
 
-/// The statement part of a Lean declaration, without `theorem Name` and with whitespace collapsed:
-/// `theorem foo (n : ℕ) : n = n := by simp` gives `(n : ℕ) : n = n`.
+/// The statement part of a Lean declaration, without its doc comment, attributes, modifiers,
+/// `theorem Name` and proof, and with whitespace collapsed: `@[simp] theorem foo (n : ℕ) : n = n :=
+/// by simp` gives `(n : ℕ) : n = n`.
 pub fn statement_key(text: &str) -> String {
     let mut t = text.trim();
-    for kw in ["theorem ", "lemma ", "example "] {
-        if let Some(rest) = t.strip_prefix(kw) {
-            t = rest.trim_start();
-            if kw != "example " {
-                // Drop the name, up to the first space or binder.
-                let end = t
-                    .find(|c: char| {
-                        c.is_whitespace() || c == '(' || c == '{' || c == '[' || c == ':'
-                    })
-                    .unwrap_or(t.len());
-                t = t[end..].trim_start();
+    loop {
+        if let Some(rest) = t.strip_prefix("/--").or_else(|| t.strip_prefix("/-!")) {
+            match rest.find("-/") {
+                Some(e) => t = rest[e + 2..].trim_start(),
+                None => break,
+            }
+        } else if let Some(rest) = t.strip_prefix("@[") {
+            match rest.find(']') {
+                Some(e) => t = rest[e + 1..].trim_start(),
+                None => break,
+            }
+        } else if let Some(rest) = [
+            "private",
+            "protected",
+            "noncomputable",
+            "nonrec",
+            "unsafe",
+            "partial",
+        ]
+        .iter()
+        .find_map(|m| keyword(t, m))
+        {
+            t = rest;
+        } else {
+            break;
+        }
+    }
+    for kw in ["theorem", "lemma", "example"] {
+        if let Some(rest) = keyword(t, kw) {
+            t = rest;
+            if kw != "example" {
+                t = t[name_end(t)..].trim_start();
             }
             break;
         }
@@ -467,17 +492,43 @@ pub fn statement_key(text: &str) -> String {
     collapsed.trim_start_matches(": ").to_string()
 }
 
+/// `t` after the word `kw` and the whitespace that must follow it.
+fn keyword<'a>(t: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = t.strip_prefix(kw)?;
+    rest.starts_with(char::is_whitespace)
+        .then(|| rest.trim_start())
+}
+
+/// Where a declaration name at the start of `t` ends: at whitespace, a binder or a colon outside
+/// `«»`, so that `«my theorem» (n : ℕ)` loses all of its name.
+fn name_end(t: &str) -> usize {
+    let mut quoted = false;
+    for (i, c) in t.char_indices() {
+        match c {
+            '«' => quoted = true,
+            '»' => quoted = false,
+            c if !quoted && (c.is_whitespace() || matches!(c, '(' | '{' | '[' | ':' | '⦃')) => {
+                return i;
+            }
+            _ => {}
+        }
+    }
+    t.len()
+}
+
 /// Is this a SHA-256 in hex?
 pub fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// "Has this been proved already?": exact matches by type hash, then theorems whose statement
-/// has the same shape, then close statements with a score. At most `limit` of each.
+/// has the same shape, then close statements with a score, and theorems that refute it. At most
+/// `limit` of each.
 ///
-/// Candidates come from two indexes: `web_declarations_statement_key` for the same text, and the
-/// GIN index on `theorems.search` for theorems that share the statement's words (at most
-/// `MATCH_CAP`). Shapes are computed for those candidates only.
+/// Candidates come from three indexes: `web_declarations_statement_key` for the same text,
+/// `statement_shapes` for the same shape and for negations, and the GIN index on
+/// `theorems.search` for close statements that share the statement's words (at most `MATCH_CAP`;
+/// shapes are computed for those candidates only).
 pub async fn find_statement(
     pool: &PgPool,
     statement: Option<&str>,
@@ -542,6 +593,25 @@ pub async fn find_statement(
         .map(|r| r.id)
         .collect();
     exact.retain(|i| !known.contains(i));
+    let mut disproved: Vec<Uuid> = Vec::new();
+    if let Some(w) = &wanted {
+        super::shapes::index_pending(pool, PENDING_PER_LOOKUP).await?;
+        for id in by_shape(pool, "shape_md5", w, limit).await? {
+            if !known.contains(&id) && !exact.contains(&id) {
+                exact.push(id);
+            }
+        }
+        disproved = by_shape(pool, "negates_md5", w, limit).await?;
+        if let Some(inner) = super::statement::negated(w) {
+            for id in by_shape(pool, "shape_md5", &inner, limit).await? {
+                if !disproved.contains(&id) {
+                    disproved.push(id);
+                }
+            }
+        }
+        disproved.truncate(limit as usize);
+    }
+    m.disproved = rows_in_order(pool, &disproved).await?;
     let mut close: Vec<(Uuid, f64)> = Vec::new();
     let words = match &wanted {
         Some(w) => super::statement::words(w),
@@ -566,7 +636,11 @@ pub async fn find_statement(
         .fetch_all(pool)
         .await?;
         for (id, ty) in found {
-            if known.contains(&id) || exact.contains(&id) || close.iter().any(|(c, _)| *c == id) {
+            if known.contains(&id)
+                || exact.contains(&id)
+                || disproved.contains(&id)
+                || close.iter().any(|(c, _)| *c == id)
+            {
                 continue;
             }
             let theirs = super::statement::shape(&ty);
@@ -596,6 +670,31 @@ pub async fn find_statement(
         })
         .collect();
     Ok(m)
+}
+
+/// Queued shapes a lookup computes first, so that a theorem recorded a moment ago is found.
+const PENDING_PER_LOOKUP: i64 = 500;
+
+/// Listed theorems whose stored shape (`column` of `statement_shapes`) is `shape`, newest first.
+async fn by_shape(
+    pool: &PgPool,
+    column: &str,
+    shape: &str,
+    limit: i64,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    let column = match column {
+        "negates_md5" => "negates_md5",
+        _ => "shape_md5",
+    };
+    sqlx::query_scalar(&format!(
+        "select t.id from statement_shapes s join theorems t on t.latest_declaration_id = s.declaration_id
+         where s.{column} = md5($1) and t.status in {LISTED_SQL} and t.visibility = 'public'
+         order by t.first_verified_at desc nulls last, t.id limit $2"
+    ))
+    .bind(shape)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
 }
 
 /// The words of a statement that say what it is about: names and words of three or more letters

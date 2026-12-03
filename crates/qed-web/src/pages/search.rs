@@ -33,6 +33,8 @@ pub struct Found {
     pub answer: String,
     pub exact: Vec<(Row, &'static str)>,
     pub similar: Vec<Row>,
+    /// Theorems that state the negation of the statement.
+    pub disproved: Vec<Row>,
 }
 
 /// Does a search look like a Lean statement rather than words?
@@ -63,9 +65,10 @@ async fn find(st: &Shared, text: &str) -> Result<Found, sqlx::Error> {
         })
         .collect();
     Ok(Found {
-        answer: crate::api::answer_text(&m),
+        answer: crate::api::answer_text(&m, true),
         exact,
         similar,
+        disproved: m.disproved.iter().map(Row::from).collect(),
     })
 }
 
@@ -106,7 +109,7 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         let found = if statement_mode && !statement.trim().is_empty() {
             Some(find(&st, &statement).await?)
         } else if !statement_mode && looks_like_statement(&text) {
-            Some(find(&st, &text).await?).filter(|f| !f.exact.is_empty())
+            Some(find(&st, &text).await?).filter(|f| !f.exact.is_empty() || !f.disproved.is_empty())
         } else {
             None
         };

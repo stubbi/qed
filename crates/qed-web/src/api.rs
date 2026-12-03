@@ -1984,26 +1984,41 @@ pub async fn find_statement_json(
         }
     };
     let m = search::find_statement(&st.db, statement, hash, statement_hash, limit).await?;
-    Ok(statement_answer(st, &m))
+    Ok(statement_answer(st, &m, statement.is_some()))
 }
 
 /// What "has this been proved already?" answers, the same on the site, over REST and over MCP.
-pub fn answer_text(m: &search::StatementMatches) -> String {
+pub fn answer_text(m: &search::StatementMatches, text_given: bool) -> String {
     if let Some(p) = &m.problem {
         return format!("This does not read as a Lean statement: {p} QED compared nothing.");
     }
-    if !m.by_statement.is_empty() {
-        "Yes. QED has verified a theorem with exactly this statement: the same type about the same definitions.".into()
+    let found = if !m.by_statement.is_empty() {
+        "Yes. QED has verified a theorem with exactly this statement: the same type about the same definitions."
     } else if !m.by_hash.is_empty() {
-        "Yes. QED has verified a theorem with exactly this type.".into()
+        "Yes. QED has verified a theorem with exactly this type."
     } else if !m.by_shape.is_empty() {
-        "Probably. QED has verified a theorem whose statement is the same once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside. QED compared the statements as text, so compare the type hash to be sure.".into()
+        "Probably. QED has verified a theorem whose statement is the same once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside. QED compared the statements as text, so compare the type hash to be sure."
+    } else if !m.disproved.is_empty() {
+        return "Probably disproved. QED has verified a theorem that states the negation of this statement, once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside: see disproved. QED compared the statements as text, so read the disproof's statement to be sure.".into();
+    } else if text_given {
+        "No match. QED compared the statement as text, so this does not mean it is unproved."
     } else {
-        "No match. QED compared the statement as text, so this does not mean it is unproved.".into()
+        "No match. QED lists no verified theorem with this hash."
+    };
+    if m.disproved.is_empty() {
+        found.into()
+    } else {
+        format!(
+            "{found} QED has also verified the negation of a statement of the same shape: see disproved."
+        )
     }
 }
 
-fn statement_answer(st: &AppState, m: &search::StatementMatches) -> r::StatementMatches {
+fn statement_answer(
+    st: &AppState,
+    m: &search::StatementMatches,
+    text_given: bool,
+) -> r::StatementMatches {
     let exact = m
         .by_statement
         .iter()
@@ -2025,12 +2040,22 @@ fn statement_answer(st: &AppState, m: &search::StatementMatches) -> r::Statement
             score: Some((score * 100.0).round() / 100.0),
         })
         .collect();
+    let disproved = m
+        .disproved
+        .iter()
+        .map(|x| r::MatchedItem {
+            item: item(st, x),
+            how: "negation",
+            score: None,
+        })
+        .collect();
     r::StatementMatches {
-        answer: answer_text(m),
+        answer: answer_text(m, text_given),
         parsed: m.problem.is_none(),
         exact,
         similar,
-        note: "QED matches by the statement's SHA-256 (the type and every definition it uses), then by the exported type's SHA-256, then by the statement's text once the theorem name, the names of bound variables and notation such as Nat for ℕ are set aside, then by text similarity with a score from 0 to 1. QED does not elaborate the statement. Only theorems QED verified are searched.",
+        disproved,
+        note: "QED matches by the statement's SHA-256 (the type and every definition it uses), then by the exported type's SHA-256, then by the statement's text once the theorem name, the names of bound variables and notation such as Nat for ℕ are set aside, then by text similarity with a score from 0 to 1. disproved lists theorems that state the negation of this statement, found the same way: their polarity is disproof for a pair, and their statement starts with ¬. QED does not elaborate the statement. Only theorems QED verified are searched.",
     }
 }
 

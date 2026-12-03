@@ -82,8 +82,19 @@ $ curl -s -X POST http://127.0.0.1:8791/api/v1/statements/find -H 'content-type:
 {"answer":"Probably. QED has verified a theorem whose statement is the same once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside. QED compared the statements as text, so compare the type hash to be sure.","exact":[{"name":"Nat.exists_infinite_primes","match":"same_statement"}],"similar":["Nat.Prime.two_le","Nat.Prime.one_lt"]}
 ```
 
+The statement may come with or without `theorem name`, attributes and its proof; binders before
+the colon and `∀` binders, `ℕ` and `Nat`, and the names of bound variables do not count. QED stores
+each statement as Lean prints it (`∀ (n : Nat), n + 0 = n`) and looks the input's shape up in an
+index, so short statements such as `theorem t (n : ℕ) : n + 0 = n` are found as well as long ones.
+
+`disproved` lists theorems QED verified that state the negation of the statement (a pair's record
+with `polarity: "disproof"`, or a theorem whose statement is `¬` and the same statement). Each has
+`"match": "negation"`. When only `disproved` has items, the answer starts with "Probably
+disproved": the statement does not hold as written.
+
 `statement_sha256` or `type_sha256` instead of `statement` looks up a hash directly; a match there
-is `"match": "statement_sha256"` or `"match": "type_sha256"`, and the answer starts with "Yes". A
+is `"match": "statement_sha256"` or `"match": "type_sha256"`, and the answer starts with "Yes".
+A hash that matches nothing answers "No match. QED lists no verified theorem with this hash." A
 `limit` outside 1 to 50 is refused with `bad_request`. The site asks the same at
 `/search?mode=statement`, and the MCP tool is `find_statement`.
 

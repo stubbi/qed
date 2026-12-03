@@ -75,7 +75,7 @@ pub struct MatchedItem {
     pub item: TheoremItem,
     /// How it matched.
     #[serde(rename = "match")]
-    #[schemars(extend("enum" = ["statement_sha256", "type_sha256", "same_statement", "similar_statement", "similar_in_meaning"]))]
+    #[schemars(extend("enum" = ["statement_sha256", "type_sha256", "same_statement", "similar_statement", "similar_in_meaning", "negation"]))]
     pub how: &'static str,
     /// Text similarity from 0 to 1, for `similar_statement`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -85,12 +85,17 @@ pub struct MatchedItem {
 /// What "has this been proved already?" answers.
 #[derive(Serialize, JsonSchema)]
 pub struct StatementMatches {
-    /// One sentence: Yes, Probably, No match, or why the input could not be compared.
+    /// Yes, Probably, Probably disproved, No match, or why the input could not be compared, in a
+    /// few sentences.
     pub answer: String,
     /// False when the input does not read as a Lean statement.
     pub parsed: bool,
     pub exact: Vec<MatchedItem>,
     pub similar: Vec<MatchedItem>,
+    /// Theorems QED verified that state the negation of this statement (`polarity: disproof` for
+    /// a pair), or whose statement this one negates: the statement does not hold as written. Each
+    /// has `match: negation`.
+    pub disproved: Vec<MatchedItem>,
     pub note: &'static str,
 }
 

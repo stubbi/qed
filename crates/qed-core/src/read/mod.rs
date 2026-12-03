@@ -17,6 +17,7 @@ pub mod log;
 pub mod registry;
 pub mod runs;
 pub mod search;
+pub mod shapes;
 pub mod statement;
 pub mod stats;
 pub mod submissions;
