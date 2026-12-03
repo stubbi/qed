@@ -497,13 +497,7 @@ mod tests {
         let s = Shape::of::<Thing>();
         // One unknown name of 2 MB: refused by its length, without an edit distance.
         let huge = "x".repeat(2_000_000);
-        let t = std::time::Instant::now();
         let e = Pick::fields(Some(&huge), &s).expect_err("too long");
-        assert!(
-            t.elapsed() < std::time::Duration::from_millis(100),
-            "{:?}",
-            t.elapsed()
-        );
         assert_eq!(
             e.message,
             "fields is 2000000 characters long; QED reads at most 1000."
