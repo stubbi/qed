@@ -131,8 +131,8 @@ fn fields_param<T: Selectable>() -> Value {
     };
     json!({
         "name": "fields", "in": "query", "required": false, "style": "form", "explode": false,
-        "description": format!("Comma-separated fields of each {} to send; every field when left out. An unknown field is refused with 400 bad_request, and next lists the fields.{always}", shape.record),
-        "schema": {"type": "array", "items": {"type": "string", "enum": shape.fields}}
+        "description": format!("Comma-separated fields of each {} to send; every field when left out. Name at least one: an empty value sends every field too, while an empty array in a JSON body sends only the fields every answer keeps. An unknown field is refused with 400 bad_request, and next lists the fields.{always}", shape.record),
+        "schema": {"type": "array", "minItems": 1, "items": {"type": "string", "enum": shape.fields}}
     })
 }
 

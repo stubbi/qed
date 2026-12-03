@@ -282,6 +282,28 @@ async fn answers_match_the_generated_schemas() {
         json!(r::VerificationRecord::shape().fields)
     );
     assert_eq!(fields_of("/api/v1/log/head"), Value::Null);
+    // A query's empty fields= sends every field, and a JSON body's empty array only what every
+    // answer keeps, so the parameter asks for at least one name and says why (review round 4,
+    // R4-3).
+    let mut params = 0;
+    for ops in doc["paths"].as_object().expect("paths").values() {
+        for op in ops.as_object().expect("operations").values() {
+            for p in op["parameters"].as_array().into_iter().flatten() {
+                if p["name"] == "fields" {
+                    params += 1;
+                    assert_eq!(p["schema"]["minItems"], 1, "{p}");
+                    assert!(
+                        p["description"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("an empty value sends every field"),
+                        "{p}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(params >= 10, "{params} fields parameters");
     // A batch body's fields take a string or an array of the record's field names.
     assert_eq!(
         doc["components"]["schemas"]["TheoremBatchBody"]["properties"]["fields"]["anyOf"][0]["anyOf"]

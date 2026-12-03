@@ -143,9 +143,11 @@ with `detail: "full"`. It needs no query of its own.
 ## Fewer fields, many at once
 
 `fields` names the fields of each record to send, comma-separated. Every read of records takes it:
-theorems, statements, verifications, projects, sources, fields, log entries and submissions. The
-JSON bodies take it as the same comma-separated string or as an array that names each field once,
-without commas; an empty array sends only the fields every answer keeps. Each record keeps
+theorems, statements, verifications, projects, sources, fields, log entries, submissions and the
+theorems of a build. The JSON bodies take it as the same comma-separated string or as an array that
+names each field once, without commas; an empty array sends only the fields every answer keeps. An
+empty `fields=` in a query sends every field, as leaving it out does, so the OpenAPI document asks
+for at least one name (`minItems: 1`). Each record keeps
 its status and the date of the run behind it whatever `fields` names: a theorem keeps `status`,
 `checked_at` and `polarity`, a verification `result` and `finished_at`, a log entry `result` and
 `logged_at`, a submission `state` and `finished` (and each theorem it names carries `status` and
