@@ -17,9 +17,9 @@ of the improvement issues are `3NNk_*.sql`: NN the two-digit issue number, k a s
   none, so they have no version address.
 - `theorems.status` may be `renamed`: a public passing run whose commit descends from the theorem's
   commit no longer declares the name, and exactly one theorem of that run has its type. Not listed;
-  the address answers 301. Added `not valid` and validated in a second statement, so the check
-  scans the table without blocking writes. Index `theorems_renamed_run` on the run of each renamed
-  theorem, for the take-back.
+  the address answers 301. The check is added `not valid` and validated in the same migration,
+  which runs in one transaction, so the scan holds the table's lock; QED has no production rows
+  yet. Index `theorems_renamed_run` on the run of each renamed theorem, for the take-back.
 - New table `theorem_renames` (`project_id`, `from_name`, `to_name`, `type_sha256`,
   `from_declaration_id`, `to_declaration_id`, `verification_id`, `log_seq`, `recorded_at`; unique
   by project, old name and run): written by `qed_core::db::renames` in the transaction that records

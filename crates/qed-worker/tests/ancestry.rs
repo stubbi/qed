@@ -6,7 +6,8 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-async fn pool() -> Option<PgPool> {
+/// A pool on a schema of its own, and the schema's name, for [`drop_schema`].
+async fn pool() -> Option<(PgPool, String)> {
     let url = std::env::var("DATABASE_URL").ok()?;
     let admin = qed_core::db::connect(&url, 2, 60_000)
         .await
@@ -26,7 +27,18 @@ async fn pool() -> Option<PgPool> {
     .await
     .unwrap();
     qed_core::db::migrate(&pool).await.unwrap();
-    Some(pool)
+    Some((pool, schema))
+}
+
+/// Drop the test's schema, so that runs leave nothing behind.
+async fn drop_schema(pool: &PgPool, schema: &str) {
+    pool.close().await;
+    let url = std::env::var("DATABASE_URL").unwrap();
+    let admin = qed_core::db::connect(&url, 1, 60_000).await.unwrap();
+    sqlx::query(&format!("drop schema {schema} cascade"))
+        .execute(&admin)
+        .await
+        .unwrap();
 }
 
 /// A commit as a full hash: `n` repeated.
@@ -84,7 +96,7 @@ async fn theorem(
 
 #[tokio::test]
 async fn a_project_run_asks_about_the_commits_of_listed_public_theorems_only() {
-    let Some(pool) = pool().await else {
+    let Some((pool, schema)) = pool().await else {
         eprintln!("DATABASE_URL is not set: skipping the database tests");
         return;
     };
@@ -205,4 +217,5 @@ async fn a_project_run_asks_about_the_commits_of_listed_public_theorems_only() {
         !p.ancestry.contains(&commit(169)),
         "the oldest are left out"
     );
+    drop_schema(&pool, &schema).await;
 }

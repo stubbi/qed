@@ -20,7 +20,9 @@ alter table declarations add column deprecated boolean not null default false,
 -- `renamed`: a public passing run of a commit that descends from the commit the theorem rests on no
 -- longer declares the name, and exactly one theorem of that run has its type (theorem_renames). The
 -- address answers 301 to the new name. Not listed, so it leaves lists, search, feeds, counts and
--- sitemaps like any status that is not listed. Checked without a long lock on a large table.
+-- sitemaps like any status that is not listed. The migration runs in one transaction, so the
+-- validation scans the table under the lock the `alter table` took; QED has no production rows yet.
+-- A later change to this check on a large table belongs in a migration of its own.
 alter table theorems drop constraint theorems_status_check;
 alter table theorems add constraint theorems_status_check
     check (status in ('verified', 'conditional', 'failed', 'pending', 'incomplete', 'unchecked', 'renamed'))

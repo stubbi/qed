@@ -122,12 +122,12 @@ pub enum Refusal {
     Canonical(String),
 }
 
-/// The digest an attestation carries for a declaration list.
 /// Step outputs that digest display data: sealed with the run, never compared. The describe lines
 /// (docstrings, positions, binder names, deprecations) decide no verdict, and their format changes
 /// with the verifier, so an honest witness on another version would otherwise disagree.
 pub const DISPLAY_ONLY: &[&str] = &["describe_sha256"];
 
+/// The digest an attestation carries for a declaration list.
 pub fn declarations_sha256(decls: &[DeclarationHashes]) -> Result<String, CanonicalError> {
     let mut rows: Vec<&DeclarationHashes> = decls.iter().collect();
     rows.sort_by(|a, b| a.name.cmp(&b.name));
