@@ -1,0 +1,21 @@
+QED
+Copyright 2026 the QED authors. Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party content
+-------------------
+crates/qed-web/fixtures/pairs-sample.json, the development seed's sample of pairs, holds statements
+and proof records from Left to Solve (https://lefttosolve.com,
+https://github.com/lefttosolve2/open-math-agents), Copyright 2026 Guillaume Baud and the Left to
+Solve contributors. Lean files there are published under Apache-2.0. Each proof remains credited to
+the GitHub account named for it. Left to Solve's own NOTICE states that proofs and other files merged
+before 29 November 2026 were submitted without an explicit licence line and are published under the
+same terms, and that an author who disagrees can ask Left to Solve to remove a file.
+
+Formal statements in that sample that come from google-deepmind/formal-conjectures are Apache-2.0,
+Copyright The Formal Conjectures Authors.
+
+crates/qed-web/fixtures/mathlib-theorems.json holds names, signatures, docstrings and axioms of
+theorems in Mathlib (https://github.com/leanprover-community/mathlib4), Apache-2.0, Copyright the
+Mathlib contributors.
+
+Model and agent names in the sample are declared by each solver and are not verified.
