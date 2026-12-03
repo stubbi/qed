@@ -1,0 +1,188 @@
+//! An agent follows a run while it happens, as a person does on the run page: the submission
+//! names the run, and REST and MCP read its steps and logs before it is sealed (AGT2-5). Needs
+//! `DATABASE_URL`.
+
+mod common;
+
+use std::collections::BTreeMap;
+
+use axum::http::StatusCode;
+use common::*;
+use qed_core::db::runs as dbruns;
+use qed_core::run::{StepKind, StepRecord, StepVerdict};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+async fn tool(a: &App, name: &str, args: Value) -> Value {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": args}});
+    let r = a
+        .req(
+            "POST",
+            "/mcp",
+            &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/event-stream"),
+            ],
+            Some(&body.to_string()),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let v: Value = serde_json::from_str(&r.body).expect("json");
+    v["result"].clone()
+}
+
+#[tokio::test]
+async fn a_running_run_reads_over_rest_and_mcp() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let pool = &db.pool;
+    let submission = "00000000-0000-4000-8000-000000000001";
+    let (candidate, env): (Uuid, String) = sqlx::query_as(
+        "select s.candidate_id, (select id from environments order by id limit 1)
+         from submissions s where s.id = $1::uuid",
+    )
+    .bind(submission)
+    .fetch_one(pool)
+    .await
+    .expect("the seeded submission");
+    let run = Uuid::new_v4();
+    dbruns::create_run(pool, run, Some(candidate), None, "project", "qed", &env)
+        .await
+        .expect("create run");
+    sqlx::query("update runs set state = 'running' where id = $1")
+        .bind(run)
+        .execute(pool)
+        .await
+        .expect("running");
+    dbruns::step_started(
+        pool,
+        run,
+        0,
+        "fetch:source",
+        StepKind::Fetch,
+        &["git".into()],
+    )
+    .await
+    .expect("step 1");
+    dbruns::step_finished(
+        pool,
+        run,
+        &StepRecord {
+            idx: 0,
+            name: "fetch:source".into(),
+            kind: StepKind::Fetch,
+            command: vec!["git".into()],
+            image: "local:test".into(),
+            sandbox: "none".into(),
+            started_at: "2026-12-03T10:00:00Z".into(),
+            finished_at: "2026-12-03T10:00:03Z".into(),
+            wall_ms: 3000,
+            cpu_ms: 2000,
+            peak_memory_bytes: 1 << 20,
+            exit_code: Some(0),
+            signal: None,
+            verdict: StepVerdict::Ok,
+            counts: true,
+            reason: String::new(),
+            log: None,
+            outputs: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("step 1 finished");
+    dbruns::step_started(
+        pool,
+        run,
+        1,
+        "build:project",
+        StepKind::Build,
+        &["lake".into()],
+    )
+    .await
+    .expect("step 2");
+    dbruns::append_log(pool, run, 1, 0, b"Building Demo.Basic\n")
+        .await
+        .expect("log");
+
+    // The submission names the run under way.
+    let r = a
+        .req(
+            "GET",
+            &format!("/api/v1/submissions/{submission}"),
+            &[],
+            None,
+        )
+        .await;
+    let v: Value = serde_json::from_str(&r.body).expect("json");
+    assert_eq!(v["running"]["id"], run.to_string(), "{v}");
+    let m = tool(&a, "get_submission", json!({ "id": submission })).await;
+    assert_eq!(
+        m["structuredContent"]["running"]["id"],
+        run.to_string(),
+        "{m}"
+    );
+
+    // Its steps so far, over REST and MCP.
+    let r = a
+        .req("GET", &format!("/api/v1/verifications/{run}"), &[], None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let v: Value = serde_json::from_str(&r.body).expect("json");
+    let m = tool(&a, "get_verification", json!({ "id": run.to_string() })).await;
+    assert_ne!(m["isError"], true, "{m}");
+    for v in [&v, &m["structuredContent"]] {
+        assert_eq!(v["result"], "running", "{v}");
+        assert_eq!(v["sealed"], false, "{v}");
+        assert_eq!(v["poll_after_seconds"], 15, "{v}");
+        let steps: Vec<(&str, &str)> = v["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (s["key"].as_str().unwrap(), s["status"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            steps,
+            [("fetch:source", "passed"), ("build:project", "running")],
+            "{v}"
+        );
+    }
+    let log = a
+        .req(
+            "GET",
+            &format!("/api/v1/verifications/{run}/steps/2/log"),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(log.status, StatusCode::OK, "{}", log.body);
+    assert!(log.body.contains("Building Demo.Basic"), "{}", log.body);
+    let m = tool(
+        &a,
+        "get_step_log",
+        json!({ "id": run.to_string(), "step": 2 }),
+    )
+    .await;
+    assert!(m.to_string().contains("Building Demo.Basic"), "{m}");
+
+    // A sealed verification is still sealed, with its files.
+    let sealed: Uuid = sqlx::query_scalar(
+        "select id from verifications where visibility = 'public' order by finished_at desc limit 1",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let r = a
+        .req("GET", &format!("/api/v1/verifications/{sealed}"), &[], None)
+        .await;
+    let v: Value = serde_json::from_str(&r.body).expect("json");
+    assert_eq!(v["sealed"], true, "{v}");
+    assert!(
+        v.get("poll_after_seconds").is_none_or(|p| p.is_null()),
+        "{v}"
+    );
+    db.drop().await;
+}

@@ -55,7 +55,9 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    same repository and commit twice joins the existing run.
 2. Keep the `submission_id`. Call `get_submission` with it until `finished` is true, waiting
    `poll_after_seconds` (30 s) between calls. `listed` holds the theorems QED verified;
-   `not_listed` holds the rest, each with its status and the reason it is not listed.
+   `not_listed` holds the rest, each with its status and the reason it is not listed. While a run
+   is under way, `running.id` names it: `get_verification` with that id gives the steps so far
+   (`result: "running"`, `sealed: false`), and `get_step_log` the output of each.
 3. If a run failed, call `get_verification` with the run's id and read `steps`. Call
    `get_step_log` for the failing step's output.
 4. `check_lean` checks one file without a listing, on a server that runs a Lean checker. qed.so

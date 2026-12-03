@@ -374,11 +374,14 @@ pub struct VerificationRecord {
     #[schemars(with = "String", extend("format" = "uuid"))]
     pub id: Uuid,
     pub url: String,
-    #[schemars(extend("enum" = ["pass", "fail", "fault"]))]
+    /// `running` while the run is under way (then `sealed` is false and `steps` grow as they
+    /// start), `fault` for a run whose worker stopped before sealing it.
+    #[schemars(extend("enum" = ["pass", "fail", "fault", "running"]))]
     pub result: String,
     pub reason: Option<String>,
     pub fixture: bool,
     pub started_at: String,
+    /// For a run under way: when it last changed.
     pub finished_at: String,
     pub verifier: String,
     pub subject: Subject,
@@ -393,8 +396,12 @@ pub struct VerificationRecord {
     pub head: Option<LogHead>,
     pub witnesses: Vec<WitnessSummary>,
     /// Files QED keeps for this run: `spec.json` and `env.json` for a witness, and a submitted
-    /// pair's `Challenge.lean` and `Solution.lean`.
+    /// pair's `Challenge.lean` and `Solution.lean`. Empty until the run is sealed.
     pub files: Vec<RunFile>,
+    /// False for a run QED has not sealed: it has no attestation, kernels or log entry yet.
+    pub sealed: bool,
+    /// For a run under way: ask again after this many seconds.
+    pub poll_after_seconds: Option<i64>,
 }
 
 /// A file QED serves for a run.
@@ -580,7 +587,11 @@ pub struct Submission {
     pub queue_position: Option<i64>,
     /// When not finished: ask again after this many seconds.
     pub poll_after_seconds: Option<i64>,
+    /// Finished runs, newest first.
     pub runs: Vec<SubmissionRun>,
+    /// The run under way, while there is one. `get_verification` (or its `api_url`) gives its
+    /// steps so far with `sealed: false`, and `get_step_log` each step's output.
+    pub running: Option<VerificationRef>,
     pub listed: Vec<CheckedTheorem>,
     pub not_listed: Vec<CheckedTheorem>,
     pub status_url: String,

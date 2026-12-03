@@ -44,7 +44,7 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `list_projects` | List projects | true | Every project with verified theorems: slug, repository, licence, latest commit and toolchain, counts |
 | `get_project` | Get a project | true | One project, by slug in any letter case |
 | `list_fields` | List fields | true | Field and area ids with counts, for `search_theorems`'s `field` |
-| `get_verification` | Get a verification run | true | Steps with status, exit code and duration; kernels; attestation; log entry; signed head; witnesses; the run's files |
+| `get_verification` | Get a verification run | true | Steps with status, exit code and duration; kernels; attestation; log entry; signed head; witnesses; the run's files. A run under way answers with `result: running`, `sealed: false` and its steps so far |
 | `get_step_log` | Get a step's log | true | One step's output, `max_lines` lines from `start_line`, and whether more follow |
 | `get_run_file` | Get a run's file | true | `spec.json` and `environment.json`, which a witness needs to repeat the run, or a submitted pair's sources |
 | `get_log_head` | Get the log head | true | Position, hash, signature, whether it checks out, Rekor entry |
@@ -52,7 +52,7 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `list_sources` | List sources | true | Sources with verified theorems, projects and candidates by state |
 | `submit_repository` | Submit a repository | false | Queue a public repository at a full commit hash |
 | `submit_pair` | Submit a challenge and a solution (refused) | false | Refused with code `not_supported` until the worker can derive a pair's target from two files; `next` says to use `submit_repository` |
-| `get_submission` | Get a submission | true | State, queue position, runs, listed theorems, theorems a run checked and did not list with the reason, and `poll_after_seconds` while it runs |
+| `get_submission` | Get a submission | true | State, queue position, runs, the run under way (`running`), listed theorems, theorems a run checked and did not list with the reason, and `poll_after_seconds` while it runs |
 | `check_lean` | Check a Lean file | true | PISA's check of one file. QED does not list or log the answer. Listed only on a server with a Lean checker; qed.so runs none at launch, and a call answers `not_available` |
 
 Every tool checks its arguments against its `inputSchema` before it runs: an argument of the wrong

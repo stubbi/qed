@@ -1009,9 +1009,10 @@ pub async fn get_theorem(
     ok(theorem_json(&st, &project, &name).await?)
 }
 
-/// The full JSON of a verification, shared with MCP.
+/// The full JSON of a verification, or of a run QED has not sealed yet, shared with MCP.
 pub async fn verification_json(st: &AppState, id: &str) -> Result<r::VerificationRecord, ApiError> {
-    let v = sealed_verification(st, id).await?;
+    let v = verification_or_run(st, id).await?;
+    let sealed = !v.attestation_sha256.is_empty();
     let steps = runs::steps(&st.db, v.id, &v.attestation).await?;
     let head = match v.log_seq {
         Some(s) => qlog::head_covering(&st.db, s).await?,
@@ -1090,8 +1091,32 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<r::Verificatio
                 agreement: w.agreement.clone(),
             })
             .collect(),
-        files: run_files(st, &v),
+        files: if sealed { run_files(st, &v) } else { vec![] },
+        sealed,
+        poll_after_seconds: (v.result == "running").then_some(15),
     })
+}
+
+/// A public verification by id, a run that has been sealed since its id was handed out (as its
+/// verification), or a run QED has not sealed yet: running, or left by a worker that stopped.
+async fn verification_or_run(
+    st: &AppState,
+    id: &str,
+) -> Result<verifications::Verification, ApiError> {
+    match sealed_verification(st, id).await {
+        Err(e) if e.code == "not_found" => {
+            let Ok(uuid) = Uuid::parse_str(id) else {
+                return Err(e);
+            };
+            if let Some(sealed) = verifications::of_run(&st.db, uuid).await?
+                && let Some(v) = verifications::get(&st.db, sealed).await?
+            {
+                return Ok(v);
+            }
+            verifications::unsealed_run(&st.db, uuid).await?.ok_or(e)
+        }
+        other => other,
+    }
 }
 
 /// A public, sealed verification by id, with errors for people and agents.
@@ -1216,20 +1241,7 @@ pub async fn get_verification(State(st): State<Shared>, Path(id): Path<String>) 
 
 /// One step's log as text, and whether it was cut. Shared with MCP.
 pub async fn step_log_text(st: &AppState, id: &str, n: usize) -> Result<(String, bool), ApiError> {
-    let uuid = Uuid::parse_str(id).map_err(|_| {
-        ApiError::bad_request(
-            format!("{id} is not a verification id."),
-            "Verification ids are UUIDs.",
-        )
-        .mcp("Pass the verification.id that get_theorem or search_theorems returned.")
-    })?;
-    let Some(v) = verifications::get(&st.db, uuid).await? else {
-        return Err(ApiError::not_found(
-            format!("QED has no verification {id}."),
-            "GET /api/v1/log/entries lists every sealed verification.",
-        )
-        .mcp("Call get_theorem; its verification.id names the run behind the theorem."));
-    };
+    let v = verification_or_run(st, id).await?;
     let steps = runs::steps(&st.db, v.id, &v.attestation).await?;
     let Some(s) = steps.iter().find(|s| s.index == n) else {
         return Err(ApiError::not_found(
@@ -1648,6 +1660,10 @@ pub async fn submission_json(st: &AppState, id: &str) -> Result<r::Submission, A
         None => vec![],
     };
     let position = submissions::queue_position(&st.db, s.candidate_id.unwrap_or_default()).await?;
+    let running = match s.candidate_id {
+        Some(c) => runs::running_for_candidate(&st.db, c).await?,
+        None => None,
+    };
     let finished = matches!(
         s.state.as_deref(),
         Some("verified" | "failed" | "fault" | "skipped")
@@ -1683,6 +1699,7 @@ pub async fn submission_json(st: &AppState, id: &str) -> Result<r::Submission, A
                 finished_at: util::rfc3339(&x.finished_at),
             })
             .collect(),
+        running: running.map(|id| verification_ref(st, id)),
         listed,
         not_listed,
         status_url: st.cfg.url(&format!("/submit/{}", s.id)),

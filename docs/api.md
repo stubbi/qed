@@ -165,7 +165,10 @@ The answer is `202 Accepted`. The same repository and commit sent again gives
 challenge and a solution sent as text: `{"kind": "pair", …}` is refused with `422` and code
 `not_supported`. Push both files to a public repository and submit that. QED sends no email: follow
 a submission with `GET /api/v1/submissions/{id}` or the MCP tool `get_submission`. Its `not_listed`
-names each theorem a run checked and did not list, with the reason.
+names each theorem a run checked and did not list, with the reason. While a run is under way,
+`running` names it: `GET /api/v1/verifications/{running.id}` answers with `result: "running"`,
+`sealed: false` and the steps so far, and `.../steps/{n}/log` with each step's output, as the run
+page shows them. Once the run is sealed, the same id answers with its verification.
 
 ## Errors
 

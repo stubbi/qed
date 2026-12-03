@@ -309,7 +309,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("List fields")),
         Tool::new(
             "get_verification",
-            "One verification run: result, each step with its status, exit code and duration, the kernels' verdicts, the sealed attestation, its log entry, the signed head that covers it, witness runs, and the files a witness needs to repeat it. get_step_log returns a step's output and get_run_file a file.",
+            "One verification run: result, each step with its status, exit code and duration, the kernels' verdicts, the sealed attestation, its log entry, the signed head that covers it, witness runs, and the files a witness needs to repeat it. get_step_log returns a step's output and get_run_file a file. A run under way (get_submission's running.id) answers with result running, sealed false and its steps so far.",
             input::<IdArgs>(),
         )
         .with_title("Get a verification run")
@@ -373,7 +373,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(writes("Submit a challenge and a solution (refused)")),
         Tool::new(
             "get_submission",
-            "Where a submission stands: its state, its place in the queue, its runs, the theorems it got listed, and the theorems a run checked but did not list, each with the reason. When finished is false, call again after poll_after_seconds.",
+            "Where a submission stands: its state, its place in the queue, its runs, the run under way (running, which get_verification and get_step_log read as it happens), the theorems it got listed, and the theorems a run checked but did not list, each with the reason. When finished is false, call again after poll_after_seconds.",
             input::<IdArgs>(),
         )
         .with_title("Get a submission")
