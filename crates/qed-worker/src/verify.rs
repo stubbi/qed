@@ -256,8 +256,16 @@ async fn run_created(
     app.blobs.put(bytes).await?;
     let mut tx = app.pool.begin().await?;
     let rows = declaration_rows(&out);
-    let recorded =
-        record::record(&mut tx, run_id, Some(candidate_id), project_id, att, &rows).await?;
+    let recorded = record::record(
+        &mut tx,
+        run_id,
+        Some(candidate_id),
+        project_id,
+        att,
+        &rows,
+        &out.ancestry,
+    )
+    .await?;
     let finished = if att.claim.result == qed_core::run::RunResult::Fault {
         jobs::retry_fault(&mut *tx, job.id, &app.config.worker_id, &att.claim.reason).await?
     } else {

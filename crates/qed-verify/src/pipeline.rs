@@ -163,7 +163,14 @@ pub struct RunOutput {
     pub attestation: Attestation,
     pub declarations: Vec<Listed>,
     pub pair: Option<PairVerdict>,
+    /// For a project: the commit and up to [`MAX_ANCESTRY`] of its ancestors, newest first, as git
+    /// listed them in the fetch step. Recording moves a theorem from one commit's run to another's
+    /// only when the first commit is among the second's ancestors (COR3-03). Empty when unknown.
+    pub ancestry: Vec<String>,
 }
+
+/// Ancestors of a project's commit the fetch step lists: far more than a library's history.
+pub const MAX_ANCESTRY: usize = 200_000;
 
 impl RunOutput {
     pub fn declaration_hashes(&self) -> Vec<DeclarationHashes> {
@@ -1840,6 +1847,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         attestation,
         declarations,
         pair,
+        ancestry: vec![],
     })
 }
 
@@ -1990,7 +1998,8 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             "set -e; if [ -d \"$1\" ]; then printf '[safe]\\n\\tdirectory = %s\\n\\tdirectory = %s/.git\\n' \"$1\" \"$1\" > gitconfig; \
              export GIT_CONFIG_GLOBAL=\"$PWD/gitconfig\"; fi; \
              git -c core.hooksPath=/dev/null -c protocol.file.allow=always clone --no-checkout --quiet \"$1\" src; \
-             cd src; git -c core.hooksPath=/dev/null checkout --quiet --detach \"$2\"; git rev-parse HEAD"
+             cd src; git -c core.hooksPath=/dev/null checkout --quiet --detach \"$2\"; \
+             git rev-list --max-count=200000 HEAD > ../ancestry; git rev-parse HEAD"
                 .into(),
             "fetch".into(),
             spec.repo.clone(),
@@ -2036,6 +2045,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         )
         .await;
     let fetched = wtmp.join("src");
+    let mut ancestry = Vec::new();
     let mut toolchain_file = String::new();
     let mut manifest_sha256 = String::new();
     if o.ok() {
@@ -2045,6 +2055,17 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             .find(|l| l.len() == 40)
             .unwrap_or_default()
             .to_string();
+        // The commit's ancestors, as git lists them from objects named by their hashes: the
+        // repository cannot make a commit descend from another it does not contain.
+        ancestry = local::read_capped(&wtmp.join("ancestry"), (MAX_ANCESTRY as u64) * 41)
+            .map(|b| {
+                String::from_utf8_lossy(&b)
+                    .lines()
+                    .filter(|l| l.len() == 40 && l.bytes().all(|c| c.is_ascii_hexdigit()))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
         toolchain_file = local::read_capped(&fetched.join("lean-toolchain"), 4096)
             .map(|b| String::from_utf8_lossy(&b).trim().to_string())
             .unwrap_or_default();
@@ -2472,6 +2493,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         attestation,
         declarations: listed,
         pair: None,
+        ancestry,
     })
 }
 

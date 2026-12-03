@@ -903,6 +903,11 @@ fn n10_dependency_adds_false() {
             .any(|s| s.name == "fetch:dependencies" && s.verdict == StepVerdict::Ok),
         "the dependency was fetched, so the kernels saw it"
     );
+    // The fetch step lists the commit's ancestry, newest first (COR3-03).
+    let qed_core::attestation::Subject::Project(p) = &out.attestation.subject else {
+        panic!("a project run");
+    };
+    assert_eq!(out.ancestry, [p.commit.clone()], "{:?}", out.ancestry);
 }
 
 /// An own module whose name QED cannot use as a path (`Badα`) adds `Bad.contra : False` without

@@ -166,6 +166,7 @@ pub async fn record(
     project_id: Option<Uuid>,
     attestation: &Attestation,
     declarations: &[DeclarationRow],
+    ancestry: &[String],
 ) -> anyhow::Result<Recorded> {
     anyhow::ensure!(
         attestation.check_seal(),
@@ -298,6 +299,7 @@ pub async fn record(
                             declaration_id: *did,
                             verification_id: vid,
                             visibility: &visibility,
+                            ancestry,
                         },
                     )
                     .await?;
@@ -319,6 +321,7 @@ pub async fn record(
                                 declaration_id: *did,
                                 verification_id: vid,
                                 visibility: &visibility,
+                                ancestry,
                             },
                         )
                         .await?;
@@ -389,14 +392,19 @@ struct Listing<'a> {
     declaration_id: Uuid,
     verification_id: Uuid,
     visibility: &'a str,
+    /// The run's commit's ancestors (`RunOutput::ancestry`).
+    ancestry: &'a [String],
 }
 
 async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> anyhow::Result<()> {
     // first_verified_at is the first run that listed the theorem: verified or conditional. An
     // incomplete or unchecked run never sets it, and no later run moves it.
-    // A theorem moves only to a run of the subject it rests on now or of a newer one, by when
-    // the candidate was created: a re-check of an older commit (a sample sweep's) adds a run to
-    // the history and never takes the theorem back to that commit's statement (COR2-02).
+    // A theorem moves only to a run of the commit it rests on now or of a descendant of that
+    // commit, as git listed the run's ancestry (COR3-03): a run of an older or unrelated commit,
+    // whoever submitted it and whenever, adds a run to the history and never takes the theorem
+    // back to that commit's statement (COR2-02). Commit dates are not used: a repository can
+    // write any date. A pair, which has no commit, moves to a run of the same candidate or of one
+    // created later.
     let moved: Option<Uuid> = sqlx::query_scalar(
         "insert into theorems (project_id, name, slug, status, kind, polarity, latest_declaration_id, latest_verification_id,
                                statement_sha256, first_verified_at, last_verified_at, visibility)
@@ -408,10 +416,18 @@ async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> 
              first_verified_at = coalesce(theorems.first_verified_at, excluded.first_verified_at)
          where not exists (
              select 1 from verifications cur
+             join builds cb on cb.id = cur.build_id
+             join verifications nv on nv.id = excluded.latest_verification_id
+             join builds nb on nb.id = nv.build_id
+             where cur.id = theorems.latest_verification_id and cb.commit <> nb.commit
+               and not (cb.commit = any($11::text[])))
+           and not exists (
+             select 1 from verifications cur
              join candidates cc on cc.id = cur.candidate_id
              join verifications nv on nv.id = excluded.latest_verification_id
              join candidates nc on nc.id = nv.candidate_id
              where cur.id = theorems.latest_verification_id and cc.id <> nc.id
+               and (cur.build_id is null or nv.build_id is null)
                and cc.created_at > nc.created_at)
          returning id",
     )
@@ -425,6 +441,7 @@ async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> 
     .bind(l.verification_id)
     .bind(&l.declaration.statement_sha256)
     .bind(l.visibility)
+    .bind(l.ancestry)
     .fetch_optional(&mut **tx)
     .await?;
     if moved.is_none() {
@@ -656,6 +673,7 @@ mod tests {
                         declaration_id: did,
                         verification_id: vid,
                         visibility: "public",
+                        ancestry: &[],
                     },
                 )
                 .await
@@ -718,7 +736,9 @@ mod tests {
             docstring: None,
             uses: vec![],
         }];
-        let r = record(&mut tx, run, None, None, &a, &rows).await.unwrap();
+        let r = record(&mut tx, run, None, None, &a, &rows, &[])
+            .await
+            .unwrap();
         tx.commit().await.unwrap();
         assert_eq!(r.log_entry.seq, 1);
         let c = check_log(&pool).await.unwrap();
@@ -852,7 +872,7 @@ mod tests {
         rows: &[DeclarationRow],
     ) -> Uuid {
         let mut tx = pool.begin().await.unwrap();
-        let r = record(&mut tx, Uuid::new_v4(), None, Some(pid), a, rows)
+        let r = record(&mut tx, Uuid::new_v4(), None, Some(pid), a, rows, &[])
             .await
             .unwrap();
         tx.commit().await.unwrap();
@@ -978,19 +998,30 @@ mod tests {
         c: Uuid,
         a: &Attestation,
         rows: &[DeclarationRow],
+        ancestry: &[String],
     ) -> Uuid {
         let mut tx = pool.begin().await.unwrap();
-        let r = record(&mut tx, Uuid::new_v4(), Some(c), Some(pid), a, rows)
-            .await
-            .unwrap();
+        let r = record(
+            &mut tx,
+            Uuid::new_v4(),
+            Some(c),
+            Some(pid),
+            a,
+            rows,
+            ancestry,
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         r.verification_id
     }
 
-    /// COR2-02: commits c1 and c2 pass; a re-check of c1 passes again. The theorem stays on c2's
-    /// run and statement; c1's run is in its history.
+    /// COR2-02, COR3-03: commits c1 < c2 pass. A re-check of c1, and a submission of c1 made after
+    /// c2's (a candidate created later), both pass again. The theorem stays on c2's run and
+    /// statement, because c2 is not among c1's ancestors; c1's runs are in its history. A run of
+    /// c3, which descends from c2, moves it.
     #[tokio::test]
-    async fn a_recheck_of_an_older_commit_never_moves_the_theorem_back() {
+    async fn a_run_of_an_older_commit_never_moves_the_theorem_back() {
         let Some(pool) = crate::db::testdb::pool().await else {
             eprintln!("DATABASE_URL not set; skipped");
             return;
@@ -1003,27 +1034,49 @@ mod tests {
         let mut new = theorem_row("Demo.t", Some("New."), "b + a = a + b");
         new.statement_sha256 = "22".repeat(32);
         let pass = |commit: &str| project_run(commit, "v4.33.1-core", v433(StepVerdict::Ok));
-        record_candidate_run(&pool, pid, c1, &pass("c1"), std::slice::from_ref(&old)).await;
-        let v2 =
-            record_candidate_run(&pool, pid, c2, &pass("c2"), std::slice::from_ref(&new)).await;
-        let v3 =
-            record_candidate_run(&pool, pid, c1, &pass("c1"), std::slice::from_ref(&old)).await;
+        let ancestry =
+            |commits: &[&str]| -> Vec<String> { commits.iter().map(|c| c.to_string()).collect() };
+        let one = std::slice::from_ref(&old);
+        record_candidate_run(&pool, pid, c1, &pass("c1"), one, &ancestry(&["c1"])).await;
+        let v2 = record_candidate_run(
+            &pool,
+            pid,
+            c2,
+            &pass("c2"),
+            std::slice::from_ref(&new),
+            &ancestry(&["c2", "c1"]),
+        )
+        .await;
+        assert_eq!(
+            theorem(&pool, "Demo.t").await,
+            Some(("verified".into(), v2))
+        );
+        record_candidate_run(&pool, pid, c1, &pass("c1"), one, &ancestry(&["c1"])).await;
+        let later = candidate(&pool, pid, "c1-again", 0).await;
+        record_candidate_run(&pool, pid, later, &pass("c1"), one, &ancestry(&["c1"])).await;
         let (latest, statement, title): (Uuid, String, Option<String>) = sqlx::query_as(
             "select latest_verification_id, statement_sha256, title from theorems where name = 'Demo.t'",
         )
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(latest, v2, "still c2's run, not c1's re-check {v3}");
+        assert_eq!(latest, v2, "still c2's run");
         assert_eq!(statement, "22".repeat(32));
         assert_eq!(title.as_deref(), Some("New."));
-        // A newer commit's run still moves it.
-        let c3 = candidate(&pool, pid, "c3", 0).await;
-        let v4 =
-            record_candidate_run(&pool, pid, c3, &pass("c3"), std::slice::from_ref(&old)).await;
+        let c3 = candidate(&pool, pid, "c3", 3).await;
+        let v4 = record_candidate_run(
+            &pool,
+            pid,
+            c3,
+            &pass("c3"),
+            one,
+            &ancestry(&["c3", "c2", "c1"]),
+        )
+        .await;
         assert_eq!(
             theorem(&pool, "Demo.t").await,
-            Some(("verified".into(), v4))
+            Some(("verified".into(), v4)),
+            "a descendant moves it, whenever its candidate was made"
         );
     }
 
@@ -1045,7 +1098,7 @@ mod tests {
         assert!(!begin_run(&pool, c, "v4.33.1-core").await.unwrap());
         assert_eq!(candidate_state(&pool, c).await, "running");
         let pass = project_run("c1", "v4.33.1-core", v433(StepVerdict::Ok));
-        let v1 = record_candidate_run(&pool, pid, c, &pass, &rows).await;
+        let v1 = record_candidate_run(&pool, pid, c, &pass, &rows, &[]).await;
         assert_eq!(candidate_state(&pool, c).await, "verified");
         for steps in [v433(StepVerdict::Ok), v433(StepVerdict::Rejected)] {
             assert!(
@@ -1054,7 +1107,7 @@ mod tests {
             );
             assert_eq!(candidate_state(&pool, c).await, "verified", "never running");
             let other = project_run("c1", "v4.36.0-core", steps);
-            record_candidate_run(&pool, pid, c, &other, &rows).await;
+            record_candidate_run(&pool, pid, c, &other, &rows, &[]).await;
             assert_eq!(candidate_state(&pool, c).await, "verified");
             assert_eq!(
                 theorem(&pool, "Demo.t").await,
@@ -1067,7 +1120,7 @@ mod tests {
         );
         assert!(!begin_run(&pool, c, "v4.33.1-core").await.unwrap());
         let fail = project_run("c1", "v4.33.1-core", v433(StepVerdict::Rejected));
-        let v3 = record_candidate_run(&pool, pid, c, &fail, &rows).await;
+        let v3 = record_candidate_run(&pool, pid, c, &fail, &rows, &[]).await;
         assert_eq!(candidate_state(&pool, c).await, "failed");
         assert_eq!(theorem(&pool, "Demo.t").await, Some(("failed".into(), v3)));
     }
