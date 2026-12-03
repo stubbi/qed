@@ -111,14 +111,43 @@ fn default_timeout() -> u64 {
 }
 
 impl Environment {
+    /// Read an environment file and check that every file it names is here. The trusted side
+    /// lists the libraries for the module roots a run may not use ([`Environment::module_roots`])
+    /// and hashes the tools for the attestation, so an environment with a library or a tool
+    /// missing is refused instead of checking less. In a cluster the worker reads them from the
+    /// verify image, mounted at the paths the image has (docs/decisions/0008-environment-images.md).
     pub fn load(path: &Path) -> anyhow::Result<Environment> {
         let text = std::fs::read_to_string(path)?;
         let env: Environment = serde_json::from_str(&text)?;
-        anyhow::ensure!(
-            env.toolchain_dir.join("bin/lean").exists(),
-            "no lean in {}",
-            env.toolchain_dir.display()
+        let missing = |what: &str, p: &Path| {
+            anyhow::anyhow!(
+                "environment {} ({}): {what} {} is not there; mount what the environment names at \
+                 the same path, or remove the file",
+                env.id,
+                path.display(),
+                p.display()
+            )
+        };
+        let mut dirs = env.library_dirs();
+        dirs.extend(env.packages_dir.iter().cloned());
+        for d in &dirs {
+            if !d.is_dir() {
+                return Err(missing("the directory", d));
+            }
+        }
+        let mut files = vec![env.lean(), env.exporter.clone()];
+        files.extend(
+            env.kernels
+                .iter()
+                .filter_map(|k| k.argv.first().map(PathBuf::from))
+                .filter(|p| p.is_absolute()),
         );
+        files.extend(env.comparator.iter().map(|c| c.lake.clone()));
+        for f in &files {
+            if !f.is_file() {
+                return Err(missing("the file", f));
+            }
+        }
         Ok(env)
     }
 
@@ -250,6 +279,139 @@ mod tests {
             images: BTreeMap::new(),
             step_timeout_secs: 1,
         }
+    }
+
+    /// A toolchain with `bin/lean` and `lib/lean`, an exporter and one kernel, under `root`.
+    fn complete_env(root: &Path) -> (PathBuf, Environment) {
+        let tc = root.join("lean");
+        std::fs::create_dir_all(tc.join("bin")).unwrap();
+        std::fs::create_dir_all(tc.join("lib/lean")).unwrap();
+        for f in ["bin/lean", "bin/leanchecker", "bin/lake"] {
+            std::fs::write(tc.join(f), b"").unwrap();
+        }
+        let lib = root.join("mathlib/lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(root.join("packages")).unwrap();
+        std::fs::write(root.join("qed-export"), b"").unwrap();
+        let mut e = env_at(&tc, vec![lib]);
+        e.exporter = root.join("qed-export");
+        e.packages_dir = Some(root.join("packages"));
+        e.kernels = vec![KernelSpec {
+            name: "lean".into(),
+            input: KernelInput::Export,
+            argv: vec![
+                tc.join("bin/leanchecker").display().to_string(),
+                "{export}".into(),
+            ],
+            from: "t".into(),
+            version: "t".into(),
+            counts: true,
+            note: String::new(),
+            toolchain_dir: None,
+            standard_axioms_only: false,
+            family: None,
+            own: true,
+        }];
+        e.comparator = Some(ComparatorSpec {
+            lake: tc.join("bin/lake"),
+            toolchain_dir: tc.clone(),
+            from: "t".into(),
+            counts: true,
+            note: String::new(),
+        });
+        let file = root.join("env-t.json");
+        std::fs::write(&file, serde_json::to_vec(&e).unwrap()).unwrap();
+        (file, e)
+    }
+
+    #[test]
+    fn a_complete_environment_loads() {
+        let t = tempfile::tempdir().unwrap();
+        let (file, e) = complete_env(t.path());
+        assert_eq!(Environment::load(&file).unwrap(), e);
+    }
+
+    /// The trusted side lists the libraries for the module roots a run may not use, and the worker
+    /// hashes the tools. An environment whose files are not all there must not load: it would
+    /// silently allow roots it cannot see.
+    #[test]
+    fn an_environment_with_a_file_missing_is_refused() {
+        for missing in [
+            "mathlib/lib",
+            "lean/lib/lean",
+            "packages",
+            "qed-export",
+            "lean/bin/leanchecker",
+            "lean/bin/lake",
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let (file, _) = complete_env(t.path());
+            let path = t.path().join(missing);
+            if path.is_dir() {
+                std::fs::remove_dir_all(&path).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let err = Environment::load(&file).unwrap_err().to_string();
+            assert!(
+                err.contains(&path.display().to_string()),
+                "{missing}: {err}"
+            );
+            assert!(err.contains("environment t"), "{missing}: {err}");
+        }
+    }
+
+    /// The environments the verify image carries (deploy/verify/environments) name the paths its
+    /// Dockerfile puts there, and the worker reads them from the same paths.
+    #[test]
+    fn the_verify_images_environments_name_its_paths() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/verify/environments");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let Some(id) = name
+                .strip_prefix("env-")
+                .and_then(|n| n.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            let e: Environment = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let version = id
+                .strip_prefix('v')
+                .and_then(|v| v.strip_suffix("-core"))
+                .unwrap();
+            assert_eq!(e.id, id);
+            assert_eq!(e.toolchain, format!("leanprover/lean4:v{version}"));
+            assert_eq!(
+                e.toolchain_dir,
+                PathBuf::from(format!("/opt/lean/v{version}"))
+            );
+            assert_eq!(
+                e.exporter,
+                PathBuf::from(format!("/opt/qed-export/v{version}/bin/qed-export"))
+            );
+            assert_eq!(
+                e.reference,
+                PathBuf::from(format!("/opt/qed/environments/reference-v{version}.json"))
+            );
+            assert!(e.lean_path.is_empty() && e.packages.is_empty() && e.packages_dir.is_none());
+            assert_eq!(e.roots, CORE_ROOTS.map(String::from).to_vec());
+            assert!(e.kernels.iter().any(|k| k.counts && k.own));
+            for k in &e.kernels {
+                assert!(
+                    k.argv[0].starts_with("/opt/lean/v")
+                        || k.argv[0].starts_with("/opt/lean4lean/"),
+                    "{id}: {}",
+                    k.argv[0]
+                );
+            }
+            for d in e.mounts() {
+                assert!(d.starts_with("/opt/"), "{id}: {}", d.display());
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 2, "the two core environments");
     }
 
     #[test]
