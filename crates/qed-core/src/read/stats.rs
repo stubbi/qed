@@ -25,40 +25,23 @@ const LOCK: i64 = 0x5145_445f_7374_6174;
 ///
 /// This writes only the summary views, which are derived from the registry and hold no verdict.
 /// Each refresh is concurrent, so readers see the previous numbers until the new ones are ready.
+/// One maintenance transaction ([`crate::db::maintenance`]) holds the lock and lifts the site's
+/// statement timeout to a bound: whatever fails, the lock and the limits end with it.
 pub async fn refresh(pool: &PgPool) -> Result<bool, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    let got: bool = sqlx::query_scalar("select pg_try_advisory_lock($1)")
+    let mut tx = crate::db::maintenance(pool).await?;
+    let got: bool = sqlx::query_scalar("select pg_try_advisory_xact_lock($1)")
         .bind(LOCK)
-        .fetch_one(&mut *conn)
+        .fetch_one(&mut *tx)
         .await?;
     if !got {
         return Ok(false);
     }
-    // The site's connections stop long statements; a refresh at millions of theorems takes
-    // longer, so it lifts the limit on this connection and puts it back after.
-    let timeout: String = sqlx::query_scalar("select current_setting('statement_timeout')")
-        .fetch_one(&mut *conn)
-        .await?;
-    sqlx::query("select set_config('statement_timeout', '0', false)")
-        .execute(&mut *conn)
-        .await?;
-    let mut result = Ok(true);
     for view in VIEWS {
         let sql = format!("refresh materialized view concurrently {view}");
-        if let Err(e) = sqlx::query(&sql).execute(&mut *conn).await {
-            result = Err(e);
-            break;
-        }
+        sqlx::query(&sql).execute(&mut *tx).await?;
     }
-    sqlx::query("select set_config('statement_timeout', $1, false)")
-        .bind(&timeout)
-        .execute(&mut *conn)
-        .await?;
-    sqlx::query("select pg_advisory_unlock($1)")
-        .bind(LOCK)
-        .execute(&mut *conn)
-        .await?;
-    result
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// When the summaries were last computed.
@@ -222,4 +205,44 @@ pub async fn is_module(pool: &PgPool, project_id: Uuid, module: &str) -> Result<
     .bind(module)
     .fetch_one(pool)
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    /// A refresh that fails leaves nothing behind: the next one takes the lock and runs, on the
+    /// same connection. While another session holds the lock, a refresh does nothing.
+    #[tokio::test]
+    async fn a_failed_refresh_leaves_the_lock_free() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        assert!(super::refresh(&pool).await.expect("refresh"));
+        sqlx::query("alter materialized view web_registry_stats rename to web_registry_stats_away")
+            .execute(&pool)
+            .await
+            .expect("rename");
+        assert!(super::refresh(&pool).await.is_err(), "a view is missing");
+        sqlx::query("alter materialized view web_registry_stats_away rename to web_registry_stats")
+            .execute(&pool)
+            .await
+            .expect("rename back");
+        assert!(super::refresh(&pool).await.expect("refresh again"));
+
+        let mut other = pool.acquire().await.expect("connection");
+        sqlx::query("select pg_advisory_lock($1)")
+            .bind(super::LOCK)
+            .execute(&mut *other)
+            .await
+            .expect("lock");
+        assert!(
+            !super::refresh(&pool).await.expect("refresh"),
+            "another holds it"
+        );
+        sqlx::query("select pg_advisory_unlock($1)")
+            .bind(super::LOCK)
+            .execute(&mut *other)
+            .await
+            .expect("unlock");
+    }
 }

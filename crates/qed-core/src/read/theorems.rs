@@ -136,7 +136,7 @@ pub struct DatePage {
 /// partial indexes of `migrations/0103_web_scale.sql` and `0104_web_first_verified.sql`. With
 /// `mentions:` or `axiom:`, as [`query::Strategy`] says: at most [`query::FEW`] matches from the
 /// GIN indexes of `3080_statement_constants.sql`, or a walk of at most [`query::WALK_ROWS`]
-/// theorems by date. No page reads more, whatever the size of the registry.
+/// theorems by date that pass the other filters.
 pub async fn date_page_of(
     pool: &PgPool,
     filters: &Filters,
@@ -144,18 +144,33 @@ pub async fn date_page_of(
     after: Option<RecentKey>,
     limit: i64,
 ) -> Result<DatePage, sqlx::Error> {
+    date_page_within(pool, filters, sort, after, limit, query::Bounds::default()).await
+}
+
+/// [`date_page_of`] within other [`query::Bounds`].
+pub async fn date_page_within(
+    pool: &PgPool,
+    filters: &Filters,
+    sort: Sort,
+    after: Option<RecentKey>,
+    limit: i64,
+    bounds: query::Bounds,
+) -> Result<DatePage, sqlx::Error> {
     if !filters.reads_declarations() {
         let rows = date_page(pool, filters, sort, after, limit, Strategy::Plain).await?;
         return Ok(DatePage { rows, resume: None });
     }
-    if query::few(pool, filters).await? {
+    if query::few_within(pool, filters, bounds.few).await? {
         let rows = date_page(pool, filters, sort, after, limit, Strategy::Matches).await?;
         return Ok(DatePage { rows, resume: None });
     }
-    walk_page(pool, filters, sort, after, limit, query::WALK_ROWS).await
+    walk_page(pool, filters, sort, after, limit, bounds.walk).await
 }
 
-/// One page of a walk of at most `walk` theorems by date ([`query::Strategy::Walk`]).
+/// One page of a walk of at most `walk` theorems by date ([`query::Strategy::Walk`]). The walk
+/// and, for a short page, where it stopped are read in one snapshot (a repeatable-read, read-only
+/// transaction): a run that commits between them cannot move the resume key past rows the walk
+/// never read, or back over rows it did.
 pub async fn walk_page(
     pool: &PgPool,
     filters: &Filters,
@@ -164,8 +179,28 @@ pub async fn walk_page(
     limit: i64,
     walk: i64,
 ) -> Result<DatePage, sqlx::Error> {
-    let rows = date_page(pool, filters, sort, after, limit, Strategy::Walk(walk)).await?;
+    walk_page_then(pool, filters, sort, after, limit, walk, async {}).await
+}
+
+/// [`walk_page`], awaiting `between` after the walk and before its end is read. Tests commit
+/// changes there.
+async fn walk_page_then(
+    pool: &PgPool,
+    filters: &Filters,
+    sort: Sort,
+    after: Option<RecentKey>,
+    limit: i64,
+    walk: i64,
+    between: impl std::future::Future<Output = ()>,
+) -> Result<DatePage, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("set transaction isolation level repeatable read, read only")
+        .execute(&mut *tx)
+        .await?;
+    let rows = date_page(&mut *tx, filters, sort, after, limit, Strategy::Walk(walk)).await?;
+    between.await;
     if rows.len() as i64 >= limit {
+        tx.commit().await?;
         return Ok(DatePage { rows, resume: None });
     }
     let mut q: QueryBuilder<Postgres> = QueryBuilder::new("");
@@ -173,8 +208,9 @@ pub async fn walk_page(
     let end: Option<(Option<DateTime<Utc>>, Uuid, i64)> = q
         .build_query_as()
         .persistent(filters.persistent())
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?;
+    tx.commit().await?;
     let resume = match end {
         Some((Some(at), id, walked)) if walked >= walk => Some(RecentKey { at, id }),
         _ => None,
@@ -194,8 +230,8 @@ pub async fn recent_page(
     Ok(date_page_of(pool, filters, sort, after, limit).await?.rows)
 }
 
-async fn date_page(
-    pool: &PgPool,
+async fn date_page<'e, E: sqlx::PgExecutor<'e>>(
+    exec: E,
     filters: &Filters,
     sort: Sort,
     after: Option<RecentKey>,
@@ -213,7 +249,7 @@ async fn date_page(
     );
     q.build_query_as()
         .persistent(filters.persistent())
-        .fetch_all(pool)
+        .fetch_all(exec)
         .await
 }
 
@@ -744,7 +780,129 @@ pub async fn related(
 
 #[cfg(test)]
 mod tests {
-    use super::RecentKey;
+    use super::{RecentKey, Sort};
+    use crate::read::query::Filters;
+    use uuid::Uuid;
+
+    /// A project `slug` with listed theorems `T1` (oldest) to `Tn`, a minute apart; `T{i}` for
+    /// each `i` in `matches` states `C`, the others `Other`.
+    async fn theorems(pool: &sqlx::PgPool, slug: &str, n: i32, matches: &[i32]) {
+        sqlx::query("insert into sources (id, name, kind) values ($1, $1, 'library')")
+            .bind(slug)
+            .execute(pool)
+            .await
+            .unwrap();
+        let pid: Uuid = sqlx::query_scalar(
+            "insert into projects (slug, source_id, name) values ($1, $1, $1) returning id",
+        )
+        .bind(slug)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        add(pool, pid, slug, 1, n).await;
+        sqlx::query(
+            "update theorems set statement_constants = case when substr(name, 2)::int = any($2) then '{C}'::text[] else '{Other}'::text[] end
+             where project_id = $1",
+        )
+        .bind(pid)
+        .bind(matches)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// Listed theorems `T{from}` to `T{to}` of project `pid`, stating `Other`.
+    async fn add(pool: &sqlx::PgPool, pid: Uuid, slug: &str, from: i32, to: i32) {
+        sqlx::query(
+            "insert into theorems (project_id, name, slug, status, first_verified_at, last_verified_at)
+             select $1, 'T' || g, $2 || '/T' || g, 'verified',
+                    timestamptz '2026-01-01 00:00Z' + make_interval(mins => g),
+                    timestamptz '2026-01-01 00:00Z' + make_interval(mins => g)
+             from generate_series($3::int, $4::int) g",
+        )
+        .bind(pid)
+        .bind(slug)
+        .bind(from)
+        .bind(to)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "update theorems set statement_constants = '{Other}' where project_id = $1 and statement_constants is null",
+        )
+        .bind(pid)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// Every page of a walk of 10 in pages of 5, the first with `between` committed between the
+    /// walk and its end: the names, in order.
+    async fn follow(
+        pool: &sqlx::PgPool,
+        project: &str,
+        between: impl std::future::Future<Output = ()>,
+    ) -> Vec<String> {
+        let f = Filters {
+            project: Some(project.into()),
+            mentions: vec!["C".into()],
+            ..Default::default()
+        };
+        let mut p =
+            super::walk_page_then(pool, &f, Sort::FirstVerified, None, 5, 10, between).await;
+        let mut names = vec![];
+        for _ in 0..100 {
+            let page = p.unwrap();
+            names.extend(page.rows.iter().map(|r| r.name.clone()));
+            let after = if page.rows.len() == 5 {
+                page.rows
+                    .last()
+                    .and_then(|r| RecentKey::of(r, Sort::FirstVerified))
+            } else {
+                page.resume
+            };
+            let Some(after) = after else {
+                return names;
+            };
+            p = super::walk_page(pool, &f, Sort::FirstVerified, Some(after), 5, 10).await;
+        }
+        panic!("the walk never ended");
+    }
+
+    /// A run that commits between the walk and the read of its end neither skips a match nor
+    /// shows one twice (review round 3, R3-3). In two statements, a take-back of T36 to T39 moved
+    /// the end of the first stretch from T31 to T27, past T29, which was never read; eight new
+    /// theorems moved it from T31 to T39, so the next page showed T38 again.
+    #[tokio::test]
+    async fn a_commit_during_a_walk_skips_and_repeats_nothing() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        theorems(&pool, "back", 40, &[3, 12, 17, 22, 29, 35]).await;
+        let other = pool.clone();
+        let take_back = async move {
+            sqlx::query(
+                "update theorems set status = 'failed' where slug in ('back/T36', 'back/T37', 'back/T38', 'back/T39')",
+            )
+            .execute(&other)
+            .await
+            .unwrap();
+        };
+        assert_eq!(
+            follow(&pool, "back", take_back).await,
+            ["T35", "T29", "T22", "T17", "T12", "T3"]
+        );
+
+        theorems(&pool, "new", 40, &[5, 25, 38]).await;
+        let pid: Uuid = sqlx::query_scalar("select id from projects where slug = 'new'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let other = pool.clone();
+        let arrive = async move { add(&other, pid, "new", 41, 48).await };
+        assert_eq!(follow(&pool, "new", arrive).await, ["T38", "T25", "T5"]);
+    }
 
     #[test]
     fn recent_keys_round_trip() {

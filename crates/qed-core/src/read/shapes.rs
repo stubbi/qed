@@ -53,12 +53,9 @@ pub async fn index_pending(pool: &PgPool, limit: i64) -> Result<usize, sqlx::Err
 
 /// Queue again every row an older [`VERSION`] computed. Returns how many it queued.
 /// One update over every row: at millions of rows it outlasts the site's statement timeout, so it
-/// lifts the timeout for its own transaction.
+/// runs in a maintenance transaction ([`crate::db::maintenance`]).
 pub async fn requeue_stale(pool: &PgPool) -> Result<u64, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("set local statement_timeout = 0")
-        .execute(&mut *tx)
-        .await?;
+    let mut tx = crate::db::maintenance(pool).await?;
     let n = sqlx::query(
         "update statement_shapes set pending = true where version <> $1 and not pending",
     )

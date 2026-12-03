@@ -31,7 +31,8 @@ async fn main() -> anyhow::Result<()> {
     // cannot hold every connection. `stats::refresh` and `shapes::requeue_stale` lift the limit
     // for their own work.
     let db =
-        qed_core::db::connect_with(&cfg.database_url, 16, 5, qed_web::STATEMENT_TIMEOUT_MS).await?;
+        qed_core::db::connect_with(&cfg.database_url, 16, 5, qed_web::STATEMENT_TIMEOUT_MS, 0)
+            .await?;
     let fixtures: bool = sqlx::query_scalar(
         "select exists (select 1 from verifications where attestation->>'fixture' = 'true')",
     )

@@ -13,18 +13,23 @@ pub mod runs;
 pub mod witness;
 
 use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::{Postgres, Transaction};
 
 /// Open a pool. `max` connections; every statement times out after `statement_timeout_ms`.
 pub async fn connect(url: &str, max: u32, statement_timeout_ms: u64) -> anyhow::Result<PgPool> {
-    connect_with(url, max, 10, statement_timeout_ms).await
+    connect_with(url, max, 10, statement_timeout_ms, 0).await
 }
 
-/// [`connect`], waiting at most `acquire_secs` for a free connection.
+/// [`connect`], waiting at most `acquire_secs` for a free connection, and at most
+/// `lock_timeout_ms` for a lock (0: as long as the statement may run). A lock wait shorter than
+/// the statement timeout ends in SQLSTATE 55P03, so a caller can tell a busy table from a costly
+/// query.
 pub async fn connect_with(
     url: &str,
     max: u32,
     acquire_secs: u64,
     statement_timeout_ms: u64,
+    lock_timeout_ms: u64,
 ) -> anyhow::Result<PgPool> {
     let pool = PgPoolOptions::new()
         .max_connections(max)
@@ -32,7 +37,10 @@ pub async fn connect_with(
         .after_connect(move |conn, _| {
             Box::pin(async move {
                 sqlx::query(&format!("set statement_timeout = {statement_timeout_ms}"))
-                    .execute(conn)
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query(&format!("set lock_timeout = {lock_timeout_ms}"))
+                    .execute(&mut *conn)
                     .await?;
                 Ok(())
             })
@@ -40,6 +48,24 @@ pub async fn connect_with(
         .connect(url)
         .await?;
     Ok(pool)
+}
+
+/// How long one maintenance statement may run or wait for a lock: a refresh of every summary or
+/// an update of every row takes longer than the site's statement timeout at millions of
+/// theorems, and nothing waits forever.
+pub const MAINTENANCE_TIMEOUT: &str = "10min";
+
+/// A transaction for maintenance on a pool whose statements stop early: its statements may run,
+/// and wait for a lock, for [`MAINTENANCE_TIMEOUT`]. The limits end with the transaction.
+pub async fn maintenance(pool: &PgPool) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "select set_config('statement_timeout', $1, true), set_config('lock_timeout', $1, true)",
+    )
+    .bind(MAINTENANCE_TIMEOUT)
+    .execute(&mut *tx)
+    .await?;
+    Ok(tx)
 }
 
 /// Apply the migrations in `migrations/`. A database that a later release migrated further still
@@ -166,5 +192,48 @@ pub(crate) mod testdb {
         migrate(&pool)
             .await
             .expect("an unknown later migration does not stop the start");
+    }
+}
+
+#[cfg(test)]
+mod maintenance_tests {
+    /// A maintenance transaction lifts the site's short limits to a bound, never to none, and
+    /// puts them back when it ends (review round 3, R3-7).
+    #[tokio::test]
+    async fn maintenance_lifts_the_limits_to_a_bound() {
+        let Some(pool) = super::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let url = std::env::var("DATABASE_URL").expect("set");
+        let site = super::connect_with(&url, 1, 10, 10_000, 5_000)
+            .await
+            .expect("pool");
+        let setting = |name: &'static str| {
+            let site = site.clone();
+            async move {
+                let v: String = sqlx::query_scalar("select current_setting($1)")
+                    .bind(name)
+                    .fetch_one(&site)
+                    .await
+                    .expect("setting");
+                v
+            }
+        };
+        assert_eq!(setting("statement_timeout").await, "10s");
+        assert_eq!(setting("lock_timeout").await, "5s");
+        let mut tx = super::maintenance(&site).await.expect("begin");
+        for name in ["statement_timeout", "lock_timeout"] {
+            let v: String = sqlx::query_scalar("select current_setting($1)")
+                .bind(name)
+                .fetch_one(&mut *tx)
+                .await
+                .expect("setting");
+            assert_eq!(v, "10min", "{name}");
+        }
+        tx.rollback().await.expect("rollback");
+        assert_eq!(setting("statement_timeout").await, "10s");
+        assert_eq!(setting("lock_timeout").await, "5s");
+        drop(pool);
     }
 }

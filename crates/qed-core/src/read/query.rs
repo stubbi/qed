@@ -390,6 +390,23 @@ fn looks_like_lean(q: &str) -> bool {
 /// statement. Values are checked for form here; whether QED has the project, constant or axiom is
 /// the caller's to ask.
 pub fn parse(q: &str) -> Result<Parsed, QueryError> {
+    // No name or word holds a control character, and Postgres stores no NUL: refuse it here,
+    // where the place is known, before any query.
+    if let Some((i, c)) = q
+        .chars()
+        .enumerate()
+        .find(|(_, c)| c.is_control() && !c.is_whitespace())
+    {
+        let at = i + 1;
+        return Err(QueryError::new(
+            Some(at),
+            format!(
+                "The query holds a control character, U+{:04X}, at character {at}.",
+                c as u32
+            ),
+            "Remove it: no Lean name or word holds one.".to_string(),
+        ));
+    }
     if looks_like_lean(q) {
         return Ok(Parsed {
             words: q.trim().to_string(),
@@ -563,6 +580,24 @@ pub const FEW: i64 = 5000;
 /// theorems in date order for them ([`Strategy::Walk`]); a page that does not fill in that stretch
 /// ends there, with a cursor that reads on.
 pub const WALK_ROWS: i64 = 20_000;
+
+/// What one page of a list by date may read: at most `few` matches through the GIN indexes, or a
+/// walk of at most `walk` theorems by date. [`FEW`] and [`WALK_ROWS`] in production; tests make
+/// them small to reach the walk on a small registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bounds {
+    pub few: i64,
+    pub walk: i64,
+}
+
+impl Default for Bounds {
+    fn default() -> Bounds {
+        Bounds {
+            few: FEW,
+            walk: WALK_ROWS,
+        }
+    }
+}
 
 /// One filter in force, as the search page shows it with a link that removes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -824,16 +859,21 @@ fn push_unique(v: &mut Vec<String>, s: &str) {
 /// Whether `mentions` and `axiom`, with the other filters, select at most [`FEW`] listed
 /// theorems: one lookup through the GIN indexes on `theorems`, bounded by the cap.
 pub async fn few(pool: &PgPool, filters: &Filters) -> Result<bool, sqlx::Error> {
+    few_within(pool, filters, FEW).await
+}
+
+/// [`few`] with another cap.
+pub async fn few_within(pool: &PgPool, filters: &Filters, cap: i64) -> Result<bool, sqlx::Error> {
     let mut b: QueryBuilder<Postgres> =
         QueryBuilder::new("select count(*) from (select 1 from theorems t where");
     filters.push_sql(&mut b);
-    b.push(" limit ").push_bind(FEW + 1).push(") x");
+    b.push(" limit ").push_bind(cap + 1).push(") x");
     let n: i64 = b
         .build_query_scalar()
         .persistent(false)
         .fetch_one(pool)
         .await?;
-    Ok(n <= FEW)
+    Ok(n <= cap)
 }
 
 /// How a list by date reads its filters. The planner cannot see how a constant's theorems spread
@@ -874,16 +914,18 @@ impl Filters {
                 push_keyset(b, col, after);
             }
             Strategy::Walk(rows) => {
-                b.push(
-                    "with w as (select x.id from (select t.id, t.statement_constants, t.axioms from theorems t where",
-                );
+                // The outer order is the inner one, stated: SQL keeps no order through a
+                // subquery, and the planner reuses the inner sort, so the walk still streams.
+                b.push(format!(
+                    "with w as (select x.id from (select t.id, {col} as at, t.statement_constants, t.axioms from theorems t where"
+                ));
                 self.push_base_sql(b);
                 push_keyset(b, col, after);
                 b.push(format!(" order by {col} desc nulls last, t.id desc limit "))
                     .push_bind(rows)
                     .push(") x where true");
                 self.push_declaration_sql(b, "x");
-                b.push(" limit ")
+                b.push(" order by x.at desc nulls last, x.id desc limit ")
                     .push_bind(limit)
                     .push(format!(") {select} where t.id in (select id from w)"));
             }
@@ -903,8 +945,9 @@ impl Filters {
     }
 
     /// The SQL of where a walk of `rows` theorems after `after` stops: the date and id of its last
-    /// row, and how many rows it read (fewer than `rows` at the end of the list). One read of the
-    /// date index, which covers both columns.
+    /// row, and how many rows it read (fewer than `rows` at the end of the list). It reads the
+    /// date index and the rows behind it, for their visibility and project, as the walk did; run
+    /// it in the walk's snapshot ([`crate::read::theorems::walk_page`]).
     pub fn push_walk_end(
         &self,
         b: &mut QueryBuilder<'_, Postgres>,
@@ -1424,7 +1467,7 @@ mod tests {
         };
         let walk = date(&f, Strategy::Walk(WALK_ROWS));
         assert!(
-            walk.starts_with("with w as (select x.id from (select t.id, t.statement_constants, t.axioms from theorems t where"),
+            walk.starts_with("with w as (select x.id from (select t.id, t.first_verified_at as at, t.statement_constants, t.axioms from theorems t where"),
             "{walk}"
         );
         let inner = &walk[..walk.find(") x where").unwrap()];
@@ -1437,8 +1480,8 @@ mod tests {
             "{walk}"
         );
         assert!(
-            walk.contains(") x where true and x.statement_constants @> $2::text[] and x.axioms @> $3::text[] limit $4)"),
-            "the walk stops at the first page of matches: {walk}"
+            walk.contains(") x where true and x.statement_constants @> $2::text[] and x.axioms @> $3::text[] order by x.at desc nulls last, x.id desc limit $4)"),
+            "the walk stops at the first page of matches, newest first by its own order: {walk}"
         );
         let matches = date(&f, Strategy::Matches);
         assert!(
@@ -1552,5 +1595,20 @@ mod tests {
             let back = Filters::default().combine(&p, Conflict::Refuse).unwrap();
             assert_eq!(back, f, "{text:?}");
         }
+    }
+
+    /// A control character anywhere in the text is refused where it is, words included; tabs and
+    /// newlines are spaces (review round 3, b R3-2).
+    #[test]
+    fn control_characters_are_refused_where_they_are() {
+        let e = parse("prime x\u{0}y").unwrap_err();
+        assert_eq!(e.at, Some(8));
+        assert!(
+            e.message.contains("U+0000, at character 8"),
+            "{}",
+            e.message
+        );
+        assert_eq!(parse("\u{1}").unwrap_err().at, Some(1));
+        assert!(parse("prime\tnumbers\nmentions:Nat").is_ok());
     }
 }

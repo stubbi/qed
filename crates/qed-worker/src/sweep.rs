@@ -84,7 +84,18 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
             .collect::<Result<_, _>>()?
         }
         ("statement_constants", _) => {
-            constants_candidates(&app.pool, job.payload["size"].as_i64().unwrap_or(0)).await?
+            let toolchains: Vec<String> = app
+                .environments
+                .by_id
+                .values()
+                .map(|(e, _, _)| e.toolchain.clone())
+                .collect();
+            constants_candidates(
+                &app.pool,
+                job.payload["size"].as_i64().unwrap_or(0),
+                &toolchains,
+            )
+            .await?
         }
         _ => {
             let size = job.payload["size"].as_i64().unwrap_or(20);
@@ -113,31 +124,40 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Up to `size` verified candidates, in random order, behind listed theorems whose statement
-/// constants are not recorded and that no declaration with the same statement hash could fill
-/// (`backfill`): a new run records them. A candidate with a QED run newer than such a theorem's
-/// run is left out, whatever that run's result: it was re-run already, and a re-run that did not
-/// list the theorem again must not hold the budget day after day. Read through
-/// `web_theorems_constants_missing`.
+/// Up to `size` candidates, in random order, behind listed theorems whose statement constants are
+/// not recorded and that no declaration with the same statement hash could fill (`backfill`): a
+/// new run records them. Read through `web_theorems_constants_missing`.
+///
+/// - Only candidates whose run used a toolchain in `toolchains`, the ones this worker's
+///   environments serve: a candidate of a retired toolchain would be skipped, and a skipped
+///   candidate leaves every later sweep.
+/// - A candidate with a newer QED run that passed or failed is left out: it was re-run already,
+///   and a re-run that did not list the theorem again must not hold the budget day after day.
+/// - A candidate whose newer runs faulted is picked again, three times at most: a fault records no
+///   constants, and a fault that repeats is for an operator.
 pub async fn constants_candidates(
     pool: &sqlx::PgPool,
     size: i64,
+    toolchains: &[String],
 ) -> anyhow::Result<Vec<uuid::Uuid>> {
     Ok(sqlx::query_scalar(
         "select c.id from candidates c
-         where c.state = 'verified'
+         where c.state in ('verified', 'fault')
            and c.id in (
              select v.candidate_id from theorems t
              join verifications v on v.id = t.latest_verification_id
+             join environments e on e.id = v.environment_id
              where t.statement_constants is null and t.status in ('verified', 'conditional')
                and t.visibility = 'public' and v.candidate_id is not null
-               and not exists (
-                 select 1 from verifications v2
-                 where v2.candidate_id = v.candidate_id and v2.runner = 'qed' and v2.id <> v.id
-                   and v2.finished_at >= v.finished_at))
+               and e.toolchain = any($2)
+               and (select count(*) filter (where v2.result in ('pass', 'fail')) = 0 and count(*) < 3
+                    from verifications v2
+                    where v2.candidate_id = v.candidate_id and v2.runner = 'qed' and v2.id <> v.id
+                      and v2.finished_at >= v.finished_at))
          order by random() limit $1",
     )
     .bind(size)
+    .bind(toolchains)
     .fetch_all(pool)
     .await?)
 }

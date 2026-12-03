@@ -46,9 +46,15 @@ async fn run(pool: &PgPool, kind: &str) -> (Uuid, Uuid) {
     .fetch_one(pool)
     .await
     .unwrap();
+    sqlx::query(
+        "insert into environments (id, toolchain) values ('env-a', 'lean-a') on conflict do nothing",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
     let v: Uuid = sqlx::query_scalar(
-        "insert into verifications (candidate_id, verifier_version, started_at, finished_at, result, attestation, attestation_sha256, kind, visibility)
-         values ($1, 'test', now(), now(), 'pass', '{}', $2, $3, $4) returning id",
+        "insert into verifications (candidate_id, verifier_version, started_at, finished_at, result, attestation, attestation_sha256, kind, visibility, environment_id)
+         values ($1, 'test', now(), now(), 'pass', '{}', $2, $3, $4, 'env-a') returning id",
     )
     .bind(c)
     .bind(Uuid::new_v4().to_string())
@@ -222,27 +228,68 @@ async fn statement_constants_are_copied_only_where_exact() {
         other,
     )
     .await;
-    let mut both = sweep::constants_candidates(&pool, 10).await.unwrap();
-    both.sort();
+    let served = ["lean-a".to_string()];
+    let pick = |n: i64| {
+        let pool = pool.clone();
+        let served = served.clone();
+        async move {
+            let mut ids = sweep::constants_candidates(&pool, n, &served)
+                .await
+                .unwrap();
+            ids.sort();
+            ids
+        }
+    };
     let mut want = vec![old_c, other_c];
     want.sort();
-    assert_eq!(both, want);
-    let first = sweep::constants_candidates(&pool, 1).await.unwrap();
+    assert_eq!(pick(10).await, want);
+    // A toolchain no environment of this worker serves: its candidates would only be skipped.
+    assert!(
+        sweep::constants_candidates(&pool, 10, &["lean-b".to_string()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let first = pick(1).await;
     assert_eq!(first.len(), 1);
-    sqlx::query(
-        "insert into verifications (candidate_id, verifier_version, started_at, finished_at, result, attestation, attestation_sha256, kind)
-         values ($1, 'test', now(), now() + interval '1 minute', 'pass', '{}', $2, 'project')",
-    )
-    .bind(first[0])
-    .bind(Uuid::new_v4().to_string())
-    .execute(&pool)
-    .await
-    .unwrap();
-    let next = sweep::constants_candidates(&pool, 1).await.unwrap();
-    assert_eq!(next.len(), 1);
-    assert_ne!(
-        next[0], first[0],
-        "the second day picks the other candidate"
+    let rerun = |c: Uuid, result: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "insert into verifications (candidate_id, verifier_version, started_at, finished_at, result, attestation, attestation_sha256, kind, environment_id)
+                 values ($1, 'test', now(), now() + interval '1 minute', $2, '{}', $3, 'project', 'env-a')",
+            )
+            .bind(c)
+            .bind(result)
+            .bind(Uuid::new_v4().to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+            let state = if result == "pass" { "verified" } else { result };
+            sqlx::query("update candidates set state = $2 where id = $1")
+                .bind(c)
+                .bind(state)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+    rerun(first[0], "pass").await;
+    let left: Vec<Uuid> = want.iter().copied().filter(|c| *c != first[0]).collect();
+    assert_eq!(
+        pick(10).await,
+        left,
+        "a re-run that passed is not picked again"
+    );
+    // A re-run that faulted recorded nothing: the candidate is picked again, three times at most.
+    for _ in 0..2 {
+        rerun(left[0], "fault").await;
+        assert_eq!(pick(10).await, left, "picked again after a fault");
+    }
+    rerun(left[0], "fault").await;
+    assert!(
+        pick(10).await.is_empty(),
+        "three faults: left to an operator"
     );
 
     // A job queues one successor, however often it runs.
