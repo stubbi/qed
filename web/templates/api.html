@@ -23,16 +23,23 @@ curl -s {{ origin }}/api/v1/theorems/{{ example }} | jq '{name, statement, statu
   <pre class="cmd" tabindex="0">curl -s -X POST {{ origin }}/api/v1/submissions -H 'content-type: application/json' \
   -d '{"kind": "repository", "repository": "https://github.com/owner/project", "commit": "0123456789abcdef0123456789abcdef01234567"}'</pre>
 
+  <h2 id="fields">Fewer fields, many at once</h2>
+  <p>Every read of records takes <code>fields</code>, a comma-separated list of the fields of each record to send. Each theorem keeps {% for f in always %}{% if loop.last %} and {% else %}{% if !loop.first %}, {% endif %}{% endif %}<code>{{ f }}</code>{% endfor %} whatever <code>fields</code> names, where <code>checked_at</code> is when the run behind the status finished. An unknown field answers <code>400</code> with the list of fields. A request body is at most 2 MB.</p>
+  <pre class="cmd" tabindex="0">curl -s '{{ origin }}/api/v1/theorems?q=prime&amp;fields=name,statement'</pre>
+  <p><code>POST /api/v1/theorems/batch</code> reads up to 100 theorems by project and name, and <code>POST /api/v1/statements/find/batch</code> asks about up to 50 statements. Each answers once per item, in order: the record, or an error with a code, a message and what to do next.</p>
+  <pre class="cmd" tabindex="0">curl -s -X POST {{ origin }}/api/v1/theorems/batch -H 'content-type: application/json' \
+  -d '{"theorems": [{"project": "mathlib", "name": "Nat.Prime.two_le"}], "fields": "name,statement"}'</pre>
+
   <h2 id="errors">Errors</h2>
   <p>Every error is JSON with a code, a message and what to do next, and a status that matches the code:</p>
   <pre class="cmd" tabindex="0">{"error": {"code": "not_found", "message": "QED has no theorem Nat.foo in mathlib.", "next": "Search with GET /api/v1/theorems?q=Nat.foo. Only verified theorems are listed."}}</pre>
-  <p>Codes: <code>bad_request</code> 400, <code>not_found</code> 404, <code>invalid</code> 422 (with <code>fields</code>), <code>not_supported</code> 422, <code>rate_limited</code> 429, <code>unavailable</code> 503, <code>internal</code> 500.</p>
+  <p>Codes: <code>bad_request</code> 400, <code>not_found</code> 404, <code>method_not_allowed</code> 405, <code>invalid</code> 422 (with <code>fields</code>), <code>not_supported</code> 422, <code>rate_limited</code> 429, <code>unavailable</code> 503, <code>internal</code> 500.</p>
 
   <h2 id="paging">Paging</h2>
   <p>Lists return <code>items</code>, <code>total</code> where it is cheap to count, and <code>next_cursor</code>. Pass the cursor back as <code>cursor</code> to get the next page. <code>limit</code> is at most 100.</p>
 
   <h2 id="limits">Rate limits</h2>
-  <p>Per client address: 600 reads a minute, 20 submissions an hour, 10 Lean checks a minute. Every response carries <code>RateLimit-Limit</code>, <code>RateLimit-Remaining</code> and <code>RateLimit-Reset</code>. A refused request gets <code>429</code> with <code>Retry-After</code> in seconds.</p>
+  <p>Per client address: 600 reads a minute, 20 submissions an hour, 10 Lean checks a minute. A batch counts one read per reference or statement; one that does not fit in what is left of the minute is refused whole. Every response carries <code>RateLimit-Limit</code>, <code>RateLimit-Remaining</code> and <code>RateLimit-Reset</code>. A refused request gets <code>429</code> with <code>Retry-After</code> in seconds.</p>
 
   <h2 id="cors">Browsers</h2>
   <p>GET requests answer any origin (<code>Access-Control-Allow-Origin: *</code>). POST requests are for servers and agents and carry no CORS headers.</p>
@@ -44,7 +51,7 @@ curl -s {{ origin }}/api/v1/theorems/{{ example }} | jq '{name, statement, statu
   <section>
     <h2 class="eyebrow">On this page</h2>
     <ul class="links plain">
-      <li><a href="#endpoints">Endpoints</a></li><li><a href="#examples">Examples</a></li><li><a href="#errors">Errors</a></li>
+      <li><a href="#endpoints">Endpoints</a></li><li><a href="#examples">Examples</a></li><li><a href="#fields">Fewer fields</a></li><li><a href="#errors">Errors</a></li>
       <li><a href="#paging">Paging</a></li><li><a href="#limits">Rate limits</a></li><li><a href="#cors">Browsers</a></li><li><a href="#markdown">Pages as markdown</a></li>
     </ul>
   </section>

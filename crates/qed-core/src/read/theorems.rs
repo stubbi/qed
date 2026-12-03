@@ -38,6 +38,9 @@ pub struct TheoremRow {
     /// The source marks the declaration deprecated ([`Deprecated`]).
     #[sqlx(flatten)]
     pub deprecated: Deprecated,
+    /// When the run behind `status` (`verification_id`) finished.
+    #[sqlx(default)]
+    pub checked_at: Option<DateTime<Utc>>,
 }
 
 /// A declaration's `deprecated` attribute as the run recorded it: data about the source
@@ -104,7 +107,7 @@ pub(crate) const ROW_SELECT: &str = concat!(
     ",
            case when d.kernels is not null and d.kernels <> '{}'::jsonb and d.verification_id = v.id
                 then jsonb_build_object('run', v.kernels, 'declaration', d.kernels) else v.kernels end as kernels,
-           v.id as verification_id
+           v.id as verification_id, v.finished_at as checked_at
     from theorems t
     join projects p on p.id = t.project_id and p.visibility = 'public'
     left join declarations d on d.id = t.latest_declaration_id
@@ -489,16 +492,32 @@ pub const LAKE_PACKAGE_SQL: &str = "(select s->'outputs'->>'lake_package'
 
 /// Load a theorem by its slug (`project/Lean.Name`), whatever its status.
 pub async fn detail(pool: &PgPool, slug: &str) -> Result<Option<TheoremDetail>, sqlx::Error> {
-    sqlx::query_as(&detail_sql(
-        "t.latest_declaration_id",
-        "t.latest_verification_id",
+    sqlx::query_as(&format!(
+        "{} where t.slug = $1 and t.visibility = 'public'",
+        detail_sql("t.latest_declaration_id", "t.latest_verification_id")
     ))
     .bind(slug)
     .fetch_optional(pool)
     .await
 }
 
-/// [`DETAIL_SQL`] with the declaration and the run it shows.
+/// Load the theorems with these slugs in one query, whatever their status, in no particular
+/// order. A slug QED does not have is left out.
+pub async fn details(pool: &PgPool, slugs: &[String]) -> Result<Vec<TheoremDetail>, sqlx::Error> {
+    if slugs.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(&format!(
+        "{} where t.slug = any($1) and t.visibility = 'public'",
+        detail_sql("t.latest_declaration_id", "t.latest_verification_id")
+    ))
+    .bind(slugs)
+    .fetch_all(pool)
+    .await
+}
+
+/// The select of [`detail`] and [`details`], before its `where` clause, with the declaration and
+/// the run it shows: the theorem's own, or an earlier statement's (`read::versions`).
 pub(crate) fn detail_sql(declaration: &str, verification: &str) -> String {
     DETAIL_SQL
         .replace("$REPLACEMENT_JOIN", REPLACEMENT_JOIN)
@@ -541,8 +560,7 @@ const DETAIL_SQL: &str = "select t.id, t.slug, t.name, t.title, t.status, t.fiel
          left join environments e on e.id = coalesce(v.environment_id, b.environment_id)
          left join log_entries le on le.verification_id = v.id
          left join candidates c on c.id = v.candidate_id
-         $REPLACEMENT_JOIN
-         where t.slug = $1 and t.visibility = 'public'";
+         $REPLACEMENT_JOIN";
 
 /// One verification run that produced (or tried to produce) this theorem.
 #[derive(Debug, Clone, FromRow, Serialize)]

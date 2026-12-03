@@ -103,12 +103,15 @@ pub async fn version_detail(
     let Some(r) = record_run(pool, t.project_id, &t.name, statement, pair).await? else {
         return Ok(None);
     };
-    let found: Option<TheoremDetail> = sqlx::query_as(&detail_sql("$2::uuid", "$3::uuid"))
-        .bind(slug)
-        .bind(r.declaration_id)
-        .bind(r.verification_id)
-        .fetch_optional(pool)
-        .await?;
+    let found: Option<TheoremDetail> = sqlx::query_as(&format!(
+        "{} where t.slug = $1 and t.visibility = 'public'",
+        detail_sql("$2::uuid", "$3::uuid")
+    ))
+    .bind(slug)
+    .bind(r.declaration_id)
+    .bind(r.verification_id)
+    .fetch_optional(pool)
+    .await?;
     Ok(found.map(|mut v| {
         v.status = r.status.clone();
         if pair {
@@ -304,6 +307,15 @@ impl RenameKey {
         RenameKey {
             seq: r.log_seq,
             id: r.id,
+        }
+    }
+
+    /// The key after every rename of the runs logged at or before `seq`: every rename of one run
+    /// shares its log position and becomes visible with it.
+    pub fn after_log(seq: i64) -> RenameKey {
+        RenameKey {
+            seq,
+            id: Uuid::max(),
         }
     }
 

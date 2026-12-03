@@ -13,9 +13,11 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | Request | Returns |
 | --- | --- |
 | `GET /api/v1/theorems` | Listed theorems. `q` searches names and words; `project`, `field`, `status` filter; `sort`, `first_verified_after` and `verified_after` order and narrow a list; `limit` (1 to 100) and `cursor` page |
+| `POST /api/v1/theorems/batch` | Up to 100 theorems by project and name: one answer per reference, in order, each the record `GET /api/v1/theorems/{project}/{name}` gives or an error |
 | `GET /api/v1/theorems/{project}/{name}` | One theorem: statement, type and statement hashes, docstring (the author's), axioms, each kernel's verdict and whether it counted, environment, runs, dependencies, `use` (how to depend on it from a Lake project), the project's deprecation of the name, its former names and its earlier statements. `statement` (a SHA-256 from `earlier_statements`) gives that earlier statement's record. A renamed theorem answers 301 to its new name |
 | `GET /api/v1/renames` | Renames QED found in recorded runs, in log order: `project` filters, `limit` (1 to 100) and `cursor` page |
 | `GET /api/v1/statements/find`, `POST /api/v1/statements/find` | Whether a statement has been proved already: exact matches by statement hash and type hash, then the same statement once the name, bound variable names and notation are set aside, then close statements with a score from 0 to 1. QED compares text and does not elaborate. `limit` is 1 to 50 |
+| `POST /api/v1/statements/find/batch` | The same for up to 50 statements or hashes: one answer per statement, in order, with at most `limit` close statements each (3 by default) |
 | `GET /api/v1/verifications/{id}` | One run: subject, environment, kernels, steps, attestation, log entry, signed head, witnesses, and its `files` |
 | `GET /api/v1/verifications/{id}/steps/{n}/log` | One step's log as text; `X-QED-Log-Truncated` says whether QED kept all of it |
 | `GET /api/v1/verifications/{id}/files/{name}` | A file of a run: `spec.json` (what the run checked) and `environment.json` (the toolchain, packages, images and kernels it used, read from its sealed attestation: each kernel's command, version and binary hash as it ran), which a witness needs, or a submitted pair's `Challenge.lean` and `Solution.lean`. A pair read from a repository links its files at the commit in the theorem's `pair_files` |
@@ -34,9 +36,9 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/status` | Database, PISA, queue, workers, candidates and the log head |
 | `GET /api/v1/version` | The version and commit the server was built from, and the images the deployment runs |
 
-Theorem pages and project pages also come as markdown: add `.md`, or send `Accept: text/markdown`.
-The whole registry is at `/data/theorems.jsonl`, the log at `/data/log.jsonl` and every rename at
-`/data/renames.jsonl`.
+Every read of records takes `fields` (below). Theorem pages and project pages also come as
+markdown: add `.md`, or send `Accept: text/markdown`. The whole registry is at
+`/data/theorems.jsonl`, the log at `/data/log.jsonl` and every rename at `/data/renames.jsonl`.
 
 ## Search and read
 
@@ -164,6 +166,83 @@ is null: the files are not a library, and `pair_files` or the run's files hold t
 is not listed has `use: null`. An earlier statement's record has the lines for the commit of its
 own run, as its page does.
 
+`use` is a field of the record like any other: `fields=use` sends it alone with the fields every
+theorem keeps, a batch sends it for each record, and MCP's `get_theorem` and `get_theorems` send it
+with `detail: "full"`. It needs no query of its own.
+
+## Fewer fields, many at once
+
+`fields` names the fields of each record to send, comma-separated. Every read of records takes it:
+theorems, statements, verifications, projects, sources, fields, log entries, submissions and
+renames. The
+JSON bodies take it as the same comma-separated string or as an array that names each field once,
+without commas; an empty array sends only the fields every answer keeps. Each record keeps
+its status and the date of the run behind it whatever `fields` names: a theorem keeps `status`,
+`checked_at` and `polarity`, a verification `result` and `finished_at`, a log entry `result` and
+`logged_at`, a submission `state` and `finished` (and each theorem it names carries `status` and
+`checked_at`), a rename `log_seq`, `recorded_at` and `taken_back`. A theorem's `version` (set on an
+earlier statement's record) and `redirected_from` (set when a batch follows a rename) are sent
+when `fields` names them. The list around the records (`total`, `next_cursor`, a statement's `answer`) stays
+whole. `fields` selects top-level fields only, and is at most 1,000 characters long. `/api/v1/log/head`,
+`/api/v1/status` and `/api/v1/version` do not take it: they are small, and the head's shape is
+shared with the head inside every verification. The OpenAPI document lists each record's fields in
+the enum of its `fields` parameter, generated from the type QED sends. Since December 2026 its record
+schemas require only the fields each record always sends, because `fields` may leave out any
+other; without `fields` every field is sent, as before.
+
+`checked_at` is when the run behind `status` finished. For a listed theorem it is the run that
+listed it; for a `failed` theorem it is the run that failed, while `last_verified_at` keeps the last
+pass.
+
+```console
+$ curl -s 'http://127.0.0.1:8791/api/v1/theorems?q=infinitely+many+primes&limit=2&fields=name,statement' | jq -c '.items'
+[{"checked_at":"2026-12-01T22:40:00Z","name":"Nat.exists_infinite_primes","polarity":null,"statement":"theorem Nat.exists_infinite_primes : ∀ (n : Nat), ∃ p, n ≤ p ∧ Nat.Prime p","status":"verified"},{"checked_at":"2026-12-01T22:40:00Z","name":"Nat.not_bddAbove_setOf_prime","polarity":null,"statement":"theorem Nat.not_bddAbove_setOf_prime : ¬BddAbove {p | Nat.Prime p}","status":"verified"}]
+```
+
+A field the record does not have is refused with `400 bad_request`. `next` lists every field the
+record has and those it always sends, and `did_you_mean` names close ones:
+
+```console
+$ curl -s 'http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_primes?fields=name,verified_at' | jq -c '.error | {code, message, did_you_mean}'
+{"code":"bad_request","message":"There is no field verified_at in a theorem.","did_you_mean":["first_verified_at","last_verified_at"]}
+```
+
+The code follows the table under Errors: a value the endpoint does not take, in the query or in a
+body, is `bad_request`, as for `sort`, `status` and `limit`. `invalid` (422) with `error.fields` is
+the answer to a submission whose fields fail their checks.
+
+`POST /api/v1/theorems/batch` reads up to 100 theorems by project and name. It answers one item per
+reference, in the order sent: the record, the same one `GET /api/v1/theorems/{project}/{name}`
+gives, or `{"error": {"code", "message", "next"}}` for a reference QED has no theorem for, with
+`did_you_mean` where QED can tell: a theorem by `project` and `name`, a project by its slug. A
+project is found in any letter case, as everywhere. A project slug longer than 200 characters, a
+name longer than 1,000, or one holding a NUL character answers that reference's `bad_request`; the
+others are answered. A miss longer than a search query searches near names with its last parts,
+and `next` names that same search.
+
+```console
+$ curl -s -X POST http://127.0.0.1:8791/api/v1/theorems/batch -H 'content-type: application/json' \
+    -d '{"theorems": [{"project": "mathlib", "name": "Nat.exists_infinite_primes"}, {"project": "mathlib", "name": "Nat.infinite_primes"}], "fields": "name,statement"}' \
+    | jq -c '{found: .items[0], missing: .items[1].error | {code, message, next}}'
+{"found":{"checked_at":"2026-12-01T22:40:00Z","name":"Nat.exists_infinite_primes","polarity":null,"statement":"theorem Nat.exists_infinite_primes : ∀ (n : Nat), ∃ p, n ≤ p ∧ Nat.Prime p","status":"verified"},"missing":{"code":"not_found","message":"QED has no theorem Nat.infinite_primes in mathlib.","next":"Did you mean Nat.exists_infinite_primes? Search with GET /api/v1/theorems?q=Nat.infinite_primes. QED keeps a record of every theorem it has run, listed or not."}}
+```
+
+`POST /api/v1/statements/find/batch` asks "has this been proved already?" for up to 50 statements
+or hashes, each `{"statement": …}`, `{"statement_sha256": …}` or `{"type_sha256": …}`. Each answer
+is what `POST /api/v1/statements/find` answers, or an error for a statement QED cannot look up.
+`limit`, the close statements per answer, is 3 by default here and 1 to 50, so that 50 answers stay
+a size an agent can read.
+
+```console
+$ curl -s -X POST http://127.0.0.1:8791/api/v1/statements/find/batch -H 'content-type: application/json' \
+    -d '{"statements": [{"statement": "theorem t : 2 ^ 10 = 1024"}, {}], "fields": "name,project"}' \
+    | jq -c '{first: .items[0].exact[0], second: .items[1].error.message}'
+{"first":{"checked_at":"2026-12-02T09:41:12Z","match":"same_statement","name":"QedExamples.two_pow_ten","polarity":null,"project":"qed-dev-examples","status":"verified"},"second":"Give a Lean statement or a hash."}
+```
+
+A batch with no items or more than its limit, a body with an unknown key, an unknown field and a
+body over 2 MB are refused whole with `400 bad_request`; they count one read, as a `GET` does.
+
 ## Has this been proved already?
 
 ```console
@@ -259,7 +338,8 @@ page shows them. Once the run is sealed, the same id answers with its verificati
 ## Errors
 
 Every error is JSON with a code, a message and what to do next. The status matches the code:
-`bad_request` 400, `not_found` 404, `invalid` 422, `not_supported` 422, `rate_limited` 429,
+`bad_request` 400, `not_found` 404, `method_not_allowed` 405 (with the methods the endpoint takes in
+`next`), `invalid` 422, `not_supported` 422, `rate_limited` 429,
 `unavailable` 503, `internal` 500. The first example below shows only the status line and the rate limit headers.
 
 ```console
@@ -291,9 +371,19 @@ $ curl -s -X POST http://127.0.0.1:8791/api/v1/submissions -H 'content-type: app
 - Each list item carries `verification` (its `id`, `url` and `api_url`) and `nonstandard_axioms`,
   so that one search call says what is proved, under which axioms, and where the evidence is.
 - Per client address: 600 reads a minute, 20 submissions an hour, 10 Lean checks a minute, 120
-  witness runs an hour. Every response carries `RateLimit-Limit`, `RateLimit-Remaining` and
-  `RateLimit-Reset`; a 429 adds `Retry-After`. Each server process counts on its own, so with two
-  replicas a client can get up to twice a limit.
+  witness runs an hour. Every `GET`, and every `POST` to `/statements/find`, `/statements/find/batch`
+  and `/theorems/batch`, counts one read before QED reads its body. A batch counts one read per
+  reference or statement, the one its request counted included, so 100 references cost what 100
+  calls of `GET /api/v1/theorems/{project}/{name}` cost. The server does no more work for them: one query
+  reads every record of a theorem batch, and a record's other queries (its runs, dependencies, the
+  theorems that use it, its DOI and model reviews) run only for the fields asked for; a statement
+  batch runs the lookup of `statements/find` once per statement, one after the other. A batch that
+  does not fit in what is left of the minute is refused whole with 429, takes nothing beyond its
+  request's one read, and its message says how many reads are left. A search query (`q`) is at most
+  300 characters, as the schema's `maxLength` counts them. A request body is at most 2 MB. Every
+  response carries `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`; a 429 adds
+  `Retry-After`. Each server process counts on its own, so with two replicas a client can get up to
+  twice a limit.
 - GET answers any origin (`Access-Control-Allow-Origin: *`). POST carries no CORS headers.
 
 ## PISA
