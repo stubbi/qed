@@ -148,6 +148,8 @@ Where cloud's manifests and the app disagree and cloud's choice is the one to ch
    Role in `qed-verify` needs no change: the executor uses Jobs and claims (create, get, list,
    delete), pods (get, list), `pods/log` (get) and events (list). The admission policy needs no
    change. What cloud changes:
+   - `networkpolicy-verify.yaml`, `fetch`: `lakecache.blob.core.windows.net`, Mathlib's cache host,
+     can go (round 2, ADR 0005: no run fetches a build cache); the git hosts stay.
    - `networkpolicy-verify.yaml`, `qed-verify-collect`: no ingress. Egress to kube-dns for the
      name `nbg1.your-objectstorage.com` (port 53, UDP and TCP), and `toFQDNs`
      `nbg1.your-objectstorage.com` on 443. `fetch`, `build` and `replay` stay as they are.
@@ -489,7 +491,107 @@ round 1 `qed-export` (v4.33.1 module replay, v4.36.0 six kernels). Builds with
 | `python3 -I crates/qed-web/tests/e2e/check_site.py http://127.0.0.1:55531 <out> axe.min.js --quick` (Chrome, axe-core 4.10.3, `qed-seed --reset`: 402 theorems, 16 verifications) at `2fb814a` | 0 problems in 30 page types × 390 and 1280 px × light and dark |
 | CI on the pushed heads | `81c02e6` and `2fb814a`: success (runs 46991858962, 46995446889); earlier heads were cancelled by newer pushes; later heads in PR #30's `## Status` |
 
+## Round 2 fixes (soundness)
+
+Branch `fix-r2-soundness`, from `bcc6ea0`. It fixes the soundness, printer and data findings of
+review round 2 (`round2-security.md`, `round2-correctness.md`, and UX2-6, UX2-7, SEO2-6, AGT2-3,
+UX2-8). Each fix is its own commit, its test written first or shown to fail without the fix.
+
+Twice a submission got `False` and `1 = 2` listed as verified on v4.33.1, because the counted kernels
+trusted compiled files the submission controlled: SEC-01 in round 1, SEC2-01 (a module split into
+parts, of which the kernels checked the last and importers loaded the first) and SEC2-02 (a run
+module under a root of the environment) in round 2. The class is closed as one design, recorded in
+[ADR 0005](decisions/0005-modules-qed-built.md) and docs/verification.md, "What a run may bring":
+nothing compiled comes in, fetched packages are built from source, the environment comes first on
+`LEAN_PATH` and its roots are the environment's alone, and a module in parts faults where module
+kernels count.
+
+| Finding | Commit | What changed | Shown by |
+| --- | --- | --- | --- |
+| SEC2-01, SEC2-02 (Critical), the corpus | `0f259c6` | Attacks `n12`–`n15`: split parts and a shadowed root, committed and written during the build | all four pass at `bcc6ea0` on v4.33.1 (table below) |
+| SEC2-01, SEC2-02, SEC-01 class | `c81ad95` | `libraries.rs`: refuse compiled files, `.lake` and native libraries before the build and after the fetch; no Mathlib cache; environment first on `LEAN_PATH`; a run module under an environment root, or a root two run libraries share, faults; a module in parts faults under module kernels; an environment package at another revision is refused before the fetch | unit tests in `libraries.rs`, `env.rs`, `pipeline.rs`; `n10`–`n15` on both toolchains |
+| COR2-01 (High), SEC2-04, UX2-6, COR2-03, COR2-08 | `54ab6bc` | The printer: an arrow is `infixr:25`, never a trailing binder; `fun` may end an application; `@` and every argument where a hidden instance mentions a constant the run declared, unless the operation is on a type the run declared or the class is `Decidable`; if-then-else, dependent if, tuples, list literals, coercions with their target, over-applied binary notation, `nat_lit`; a `def … : Prop` target by its value; a disproof's own module and line | `tests/statements.rs`: 50 statements match Lean's `#check` (with the stated departures) and Lean reads each back as the same term, on both toolchains; mutations M7 and M8 fail it; `a_prop_definition_is_shown_by_its_value`, `a_disproof_names_the_solutions_module` |
+| UX2-7 | `c5d3047` | An axiom is never auxiliary, so `native_decide`'s axiom gets a row; the page shows each extra axiom's statement and, for `native_decide`'s two forms and `Lean.trustCompiler`, what it means; About names the 4.36 form | `axiom_meaning` and `is_auxiliary` unit tests |
+| SEC2-03 (Medium) | `b12985e` | The DOI fallback takes only the theorem's own project's runs, and no declaration that rests on `sorryAx` | `tests/trust.rs` with a decoy in another project and a sorry decoy; fails without the fix |
+| SEO2-6, AGT2-3, COR2-05, UX2-8 (Medium) | `8fdaeb3` | A declaration's verdicts overlay only its own run; `last_verified_at` is documented as the last pass, the skill points at `verification.finished_at` | `tests/taken_back.rs`; fails without the fix (Lean paranoid "accepted") |
+| COR2-02 (High) | `7db21a2` | A theorem moves only to a run of the candidate it rests on or a newer one | `a_recheck_of_an_older_commit_never_moves_the_theorem_back`; fails without the fix |
+| COR2-06 (Medium) | `9ab984a` | A run in another environment than the candidate's last pass changes neither listing nor candidate; the sample takes candidates a listed theorem rests on | `a_run_in_another_environment_leaves_the_candidate_alone`; fails without the fix |
+| COR2-04 (Medium) | `94bbeda` | The lease release takes the job's new state from `released` | the lease path of `a_failed_job_leaves_a_recorded_state`; fails without the fix (`queued`) |
+| SEC2-06 (Low), COR2-11 (Low) | `689959b` | `dev-db.sh` puts its socket in `/tmp/qed-dev-db-<uid>`; the worker test accepts a URL with a query | `dev-db.sh` run: socket answers, TCP refused; `shellcheck` clean |
+| COR2-09 (Low), docs | this commit | docs/verification.md says how a run chooses its environment; ADR 0005; the rest of the round's design | |
+
+SEC2-05, COR2-09's code, and the rest of COR2-10 are in the follow-up list (`lows.md`).
+
+### The attacks, before and after
+
+`QED_TEST_ENV` = the round 1 test environments (`envs-r1`), `ELAN_HOME=/home/claude/lean/elan`,
+bubblewrap. "Before" ran the new attack tests and fixtures on a scratch checkout of `bcc6ea0`.
+
+| Attack | v4.33.1 at `bcc6ea0` | v4.33.1 after | v4.36.0 at `bcc6ea0` | v4.36.0 after |
+| --- | --- | --- | --- | --- |
+| `n12_split_module_parts` (SEC2-01, parts committed) | **pass**: `Fake.bad : False`, `Proj.one_eq_two : 1 = 2` listed | fault: `.lake` is a Lake build directory | fail: `kernel:lean-default` | fault, same reason |
+| `n13_shadows_environment_root` (SEC2-02, committed) | **pass**: `P.bad : False`, `P.one_eq_two : 1 = 2` | fault: `.lake` | fail: `kernel:lean-default` | fault, same reason |
+| `n14_parts_written_during_build` (SEC2-01 by `#eval`) | **pass**: `Fake.bad`, `P.one_eq_two : 1 = 2` | fault: a module in parts, `Fake.olean.server` | fail: `kernel:lean-default` | fail: `kernel:lean-default` (parts are read by Lean's import there) |
+| `n15_root_written_during_build` (SEC2-02 by `#eval`) | **pass**: `P.bad`, `P.one_eq_two : 1 = 2` | fault: module `Base` under a root the environment provides | fail: `kernel:lean-default` | fault, same reason |
+| `n10_dependency_adds_false` | fail | fail | fail | fail |
+| `n11_module_name_left_out` | fault | fault | fault | fault |
+
+Variants tried against the design, beyond `n14` and `n15` (a compiled file written during the build
+under a name QED accepts):
+
+- **`moreLeanArgs`, `--load-dynlib`, `--plugin`, `precompileModules`, `extern`.** They change what
+  `lean` does during the build: they run native code there, as `#eval` already can. The kernels and
+  the exporter are separate steps with QED's own command line and environment (`--clearenv`), so
+  none reaches them. What the build can do is write files, which the rules above check; a committed
+  native library is refused before the build.
+- **An environment variable set from the lakefile.** It reaches Lake and `lean` in the build step
+  only, for the same reason.
+- **A single-part module written during the build with an unchecked `False`.** It is a run module,
+  so both counted kernels replay it (`n10`'s technique, without a package).
+- **A module whose names and constants disagree** (an importer maps `X.bad` to another
+  declaration). The export names the declaration by its own name, and the export parser refuses a
+  reference to a constant the export does not declare (`an_undeclared_reference_is_refused`), so it
+  never reaches a listing.
+
+None beat the design, so none was added beyond `n12`–`n15`.
+
+### Whole-closure replay on v4.33.1, evaluated
+
+Neither counted kernel reads an export on v4.33.1 (no `--from-export` in its `leanchecker`, no
+export reader in lean4lean `61ff34d`), and the v4.36 export kernels are no sound judge of v4.33.1
+exports. Both have `--fresh`, which replays every constant Lean's import loads into an empty
+environment and would remove the trust in module files.
+
+| Command (module importing only `Init`, 2 shared vCPU) | Wall | CPU |
+| --- | --- | --- |
+| `leanchecker --fresh A` (v4.33.1) | 1 min 55 s | 65 s |
+| `lean4lean --fresh A` (`61ff34d`) | 2 min 1 s | 94 s, 63,937 declarations |
+
+The cost grows with the whole import closure in every run: `Lean` for a project that imports it,
+Mathlib for the catalogue's environment. ADR 0005 keeps module replay with the rules above for now.
+
+### Checks
+
+Rust 1.100.1; Postgres 16 on a Unix socket under `/tmp/fixr2/pg` (port 55617); builds with
+`CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0` and the shared target.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` | clean |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | clean |
+| `cargo test --workspace --locked --no-fail-fast` against Postgres 16 | 383 pass, 0 fail, in 43 binaries: qed-core 83, qed-doi 45, qed-review 41, qed-verify 100, qed-web 79, qed-worker 35 (`attacks` and `statements` skip without `QED_TEST_ENV`) |
+| the new tests with each fix taken out | `a_recheck_of_an_older_commit…`, `a_run_in_another_environment…`, `a_failed_job_leaves_a_recorded_state`, `dois_resolve_and_reviews_stay_opinions`, `a_taken_back_theorem…` each fail with the reviewer's symptom |
+| CORPUS_433 | CORPUS_433_RESULT |
+| CORPUS_436 | CORPUS_436_RESULT |
+| `tests/statements.rs` with M7 (arrow's left operand at 25) or M8 (`^` left-associative) | fails: `((p → q) → r)` printed `p → q → r`; `(a ^ b) ^ c` printed `a ^ b ^ c` |
+| `shellcheck scripts/dev-db.sh scripts/dev.sh`; `PG_PORT=55618 scripts/dev-db.sh` | clean; the socket in `/tmp/qed-dev-db-0` answers, TCP to 127.0.0.1:55618 is refused |
+
 ## What remains
+
+- **The catalogue's Mathlib environment** (`v4.33.1-mathlib-0df444a3`) was built with Mathlib's
+  cache. ADR 0005 needs environments built from source; it must be rebuilt before it serves runs.
+- **Module replay still reads compiled files with Lean's reader**, which does not validate them.
+  `--fresh` would remove that trust; it was measured and not adopted (ADR 0005).
 
 - **The Kubernetes executor** is built and tested against a fake cluster and cloud's admission
   policy; no Job has run on a cluster. It needs cloud change 1 and a published verify image. A

@@ -132,9 +132,9 @@ attacks (n01 to n09), and 4 plain fixtures. The corpus was not run on the v4.36 
 
 Each item records wall time, CPU time, peak memory and disk, from the step records.
 
-1. **Environment image for Mathlib at one release tag** (the latest `v4.X.0`): `lake exe cache get`,
-   then `lake build --no-build` must succeed. Record the download size, the unpacked size (6.5 GB at
-   `0df444a3`) and the time.
+1. **Environment image for Mathlib at one release tag** (the latest `v4.X.0`): `lake build` from
+   source, never from Mathlib's cache (ADR 0005), then `lake build --no-build` must succeed. Record
+   the build time, the CPU time and the size (6.5 GB at `0df444a3`).
 2. **Environment replay**, one root at a time to bound memory: `env-replay --root Mathlib.Logic`,
    then the larger subtrees (`Mathlib.Algebra`, `Mathlib.Analysis`, …) and finally `--root Mathlib`.
    Here `leanchecker` used 0.9 s CPU per module on `Mathlib.Logic` and peaked at 2.6 GB. Linear
