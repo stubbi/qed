@@ -147,8 +147,8 @@ and that a listed theorem proves its Lean statement and nothing about what it is
 ## Limits
 
 300 MCP requests a minute per client address, and inside them the REST API's limits: 20 submissions
-an hour and 10 Lean checks a minute. A refused call returns `isError` with code `rate_limited`;
-a refused HTTP request is a 429 with `Retry-After`.
+an hour and 10 Lean checks a minute. Every HTTP request to `/mcp` counts one, a tool call included.
+A request over the limit is refused with HTTP 429, `Retry-After` and the error as JSON.
 
 ## The MCP Registry
 

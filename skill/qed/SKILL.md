@@ -67,7 +67,7 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    Submit a repository instead.
 
 Limits per client address: 300 MCP requests a minute, 20 submissions an hour, 10 Lean checks a
-minute. A refused call returns `isError` with code `rate_limited`.
+minute. A request over the limit gets HTTP 429 with `Retry-After`.
 
 ## Reading a record
 

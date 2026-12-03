@@ -26,7 +26,6 @@ use crate::api::{self, ApiError, SubmissionBody};
 use crate::net::client_ip;
 use crate::openapi;
 use crate::pisa::CheckRequest;
-use crate::ratelimit;
 use crate::responses as r;
 use crate::schema_check;
 use crate::state::Shared;
@@ -728,11 +727,9 @@ impl ServerHandler for QedMcp {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        // The HTTP request that carries the call has counted against the MCP limit already
+        // (`mcp_dispatch`).
         let ip = self.client(&ctx);
-        let d = self.st.limiter.hit(ratelimit::MCP, &ip);
-        if !d.allowed {
-            return Ok(tool_error(ApiError::limited(&d, "MCP requests a minute")).into());
-        }
         let args = request.arguments.clone().unwrap_or_default();
         let name: Cow<'static, str> = request.name.clone();
         Ok(match self.call(&name, args, &ip).await {
