@@ -54,6 +54,7 @@ the challenge's module and declares the expected theorem.
 | 1 | `build:challenge:<module>` | `lean -o` for each challenge module in import order | none |
 | 2 | `export:challenge` | `qed-export` writes the challenge's environment as NDJSON, and the describe lines of its declarations | none |
 | 3 | `build:solution` | Compiles the solution; refuses a `module` header; seals the `.olean` | none |
+| 3b | `check:modules` | Where counted kernels read modules: `qed-modcheck` refuses a module whose names and constants disagree ([below](#the-names-and-constants-of-a-module)) | none |
 | 4 | `export:solution` | Exports the solution's environment and describes its declarations | none |
 | 5 | `analyze` | Trusted: parses both exports, checks the core, checks the statement, the axioms and the names | n/a |
 | 6.. | `kernel:<name>` | One step per kernel of the environment's profile | none |
@@ -67,6 +68,7 @@ the challenge's module and declares the expected theorem.
 | 0 | `fetch:source` | `git clone` and checkout of the commit, in the sandbox; a checkout with a compiled file faults | git host only |
 | 0b | `fetch:dependencies` | Packages at the manifest's revisions: linked from the environment, or cloned by Lake as source | git hosts |
 | 1 | `build:project` | `lake build` | none |
+| 1b | `check:modules` | Where counted kernels read modules: `qed-modcheck` refuses a module whose names and constants disagree | none |
 | 2 | `export:project` | Exports every module the build produced, the project's and its fetched packages', and writes a describe line for each of their declarations | none |
 | 3 | `analyze` | Core check, the list of declarations, axioms per declaration | n/a |
 | 4.. | `kernel:<name>` | One step per kernel | none |
@@ -116,6 +118,24 @@ trusted side lists every module of the run's libraries and faults the run when:
   no part;
 - a module's name has a part outside ASCII letters, digits, `_` and `'`, or the libraries hold a link
   or a special file, or a library is reached through a link (`n11_module_name_left_out`).
+
+### The names and constants of a module
+
+A compiled module holds a list of names and a list of constants. Lean's import binds the name
+`constNames[i]` to `constants[i]` and keeps the first entry of a name. v4.33.1's `leanchecker` and
+lean4lean replay each constant under the constant's own name and keep the last entry of a name. A
+module whose lists disagree is checked as one table and imported as another: with two constants
+swapped, `Fake.b := True` was checked while importers read `Fake.b ≡ ¬Fake.b`
+(`n18_constants_swapped`); with a name given first to a theorem `Fake.bad : False := True.intro` and
+then to an axiom, the kernels accepted the axiom while importers read the theorem
+(`n19_name_twice`).
+
+So where counted kernels read modules, the counted step `check:modules` runs `qed-modcheck` (built
+with `qed-export` for each toolchain) on every run module after the build. It reads every part with
+Lean's own reader and rejects the run when a module's two lists differ in length, disagree on a name
+or hold a name twice; a module it cannot read faults the run. `qed-export` checks every module it
+imports the same way, as a second line, in every profile. An environment whose counted kernels
+read modules and that has no `qed-modcheck` faults every run (ADR 0005, decision 5).
 
 What is left is replayed by every counted module kernel: the project's modules and every fetched
 package's (`n10_dependency_adds_false`). Only the environment's own packages are taken as given;
@@ -429,8 +449,9 @@ The kernels' built-in support (GMP acceleration of `Nat.div`, `Nat.mod`, `Nat.gc
 v4.33 and v4.36. A kernel that accepts a foreign export may still be wrong about it. So:
 
 - **Counted:** v4.33.1's own `leanchecker`, and `lean4lean` built for v4.33.1 (commit `61ff34d`, the
-  last on that toolchain), each replaying the challenge's and the solution's own declarations on top
-  of their imports' compiled modules.
+  last on that toolchain). In the core environment both replay the run's whole import closure
+  (`fresh`, below). With a library they replay the challenge's and the solution's own declarations,
+  or every module of a project run, on top of their imports' compiled modules.
 - **Advisory:** the five v4.36 export kernels that start, and `lake comparator` from v4.36. It
   accepts the corpus's good pair on v4.33.1 exports. Its kernels are v4.36's, so it does not count
   here.
@@ -440,8 +461,9 @@ This is the strongest configuration measured for v4.33.1. It is recorded in ever
 v4.34.1 or later.
 
 **What module replay leaves out.** In module replay the counted kernels re-check every module the
-run wrote, the project's and its fetched packages', each read the way every import reads it (one
-part, under a root the environment does not have; see [What a run may bring](#what-a-run-may-bring)).
+run wrote, the project's and its fetched packages'. Each has one part, under a root the environment
+does not have ([What a run may bring](#what-a-run-may-bring)), and binds each name to the constant
+the kernels check ([The names and constants of a module](#the-names-and-constants-of-a-module)).
 The declarations of the environment's own packages come from the environment's compiled modules,
 which QED builds from source into the environment image. The environment replay (see
 [Environment replay](#environment-replay)) checks them once; until it has passed for an environment,
@@ -449,13 +471,21 @@ library declarations in this profile rest on that build. Lean's reader of compil
 validate them; the kernels use it for the run's modules too. The advisory export kernels re-check
 the full closure of each pair (about 1,200 declarations for a typical statement) in every run.
 
-**Whole-closure replay, evaluated.** Neither counted kernel reads an export on v4.33.1. Both have
+**Whole-closure replay (`fresh`).** Neither counted kernel reads an export on v4.33.1. Both have
 `--fresh`, which imports a module with Lean's own import and replays every constant it loaded into
-an empty environment; that would remove the trust in module files. On a module that imports only
-`Init` it took 65 s CPU for `leanchecker` and 94 s for lean4lean (63,937 declarations, 2 shared
-vCPU), and the cost grows with the whole import closure, Mathlib included, in every run. ADR 0005
-keeps module replay with the rules above and records `--fresh` as the way to drop the trust in
-module files where it fits.
+an empty environment, so what they check is what importers load. It takes one module:
+`qed-modcheck --root` writes `QedRoot`, which imports the run's modules, in the `check:modules`
+step, and a kernel whose input is `fresh` replays `QedRoot` (no run module may have that name).
+Measured on 2 shared vCPU:
+
+| Run imports | Declarations | `leanchecker --fresh` | `lean4lean --fresh` |
+| --- | --- | --- | --- |
+| `Init` only | 63,937 | 65 s CPU (1 min 55 s wall) | 94 s CPU (2 min 1 s wall) |
+| `Lean` | 195,376 | 124 s CPU (4 min 36 s wall) | 178 s CPU (5 min 24 s wall) |
+
+The cost grows with the whole import closure, in every run. The core v4.33.1 environment uses
+`fresh` for both counted kernels. The Mathlib environment keeps module replay with the module check,
+because `fresh` would replay Mathlib in every run and was not measured there (ADR 0005, decision 6).
 
 ## Mathlib cache safety
 
@@ -656,7 +686,8 @@ again and the run it left behind is marked abandoned in the same statement.
   `n05_axiom_named_propext`, `n06_own_not`, `n07_universe_disproof`, `n08_writes_outside_build`,
   `n09_theorem_keyword_macro`; the project attacks `n10_dependency_adds_false`,
   `n11_module_name_left_out`, `n12_split_module_parts`, `n13_shadows_environment_root`,
-  `n14_parts_written_during_build` and `n15_root_written_during_build` (`tests/fixtures/projects`,
+  `n14_parts_written_during_build`, `n15_root_written_during_build`, `n18_constants_swapped` and
+  `n19_name_twice` (`tests/fixtures/projects`,
   each made a git repository on the environment's toolchain; `n13` and `n15` run in the test
   environment with two packages of its own, compiled by the test); and, at the unit level, a forged `Quot.sound` against the core check,
   duplicate names and forward references in an export, cycles of unsafe definitions, an attestation
@@ -670,7 +701,9 @@ Results are in [engine-status.md](engine-status.md).
 - Local runs do not limit memory (see above). Production relies on pod limits.
 - In the module-replay profile, library declarations rest on the environment's compiled modules until
   the environment replay is built, and the counted kernels read the run's compiled modules with
-  Lean's reader, which does not validate them (ADR 0005).
+  Lean's reader, which does not validate them. `qed-modcheck` makes the kernels and importers bind
+  each name to the same constant; the `fresh` input of the core environment takes no compiled file
+  as given (ADR 0005).
 - A kernel bug shared by every counted kernel would pass. Six independent kernels make that unlikely
   for v4.36; for v4.33.1 the counted set is two (Lean's kernel and lean4lean), which is weaker, and
   the attestation says so.
