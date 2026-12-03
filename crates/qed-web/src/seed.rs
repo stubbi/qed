@@ -107,6 +107,7 @@ pub async fn run(pool: &PgPool, opts: &Options) -> anyhow::Result<Summary> {
     let mut w = Writer {
         tx,
         runs: Vec::new(),
+        renames: Vec::new(),
     };
     w.sources().await?;
     w.environments().await?;
@@ -125,6 +126,7 @@ pub async fn run(pool: &PgPool, opts: &Options) -> anyhow::Result<Summary> {
     s.candidates += cand;
     s.verifications = w.runs.len();
     s.log_entries = w.log().await?;
+    w.rename_rows().await?;
     w.jobs_and_submissions().await?;
     w.tx.commit().await?;
     qed_core::read::stats::refresh(pool).await?;
@@ -135,6 +137,20 @@ struct Writer {
     tx: Transaction<'static, Postgres>,
     /// Every verification written, for the log: (finished_at, id, attestation_sha256).
     runs: Vec<(DateTime<Utc>, Uuid, String)>,
+    /// Renames to record once the log holds the runs they come from.
+    renames: Vec<RenameFixture>,
+}
+
+/// A row of `theorem_renames` before its run's log entry exists.
+struct RenameFixture {
+    project: Uuid,
+    from: String,
+    to: String,
+    type_sha256: String,
+    from_declaration: Uuid,
+    to_declaration: Uuid,
+    verification: Uuid,
+    at: DateTime<Utc>,
 }
 
 struct Projects {
@@ -691,11 +707,20 @@ impl Writer {
             ("a83d1f07c2e94b6d5f0a1b2c3d4e5f6a7b8c9d0f", new_at),
         ];
         let mut runs = Vec::new();
+        let mut earlier: Vec<&str> = Vec::new();
         for (commit, at) in commits {
             let b = self
                 .build(p.renames, commit, env, tc, at - Duration::minutes(20))
                 .await?;
             let kernels = kernels_all("4.36.0", 2.0);
+            // The fetch step records which earlier commits this one descends from: the evidence a
+            // rename needs.
+            let fetched = if earlier.is_empty() {
+                json!({"commit": commit})
+            } else {
+                json!({"commit": commit, "ancestry_checked": earlier, "descends_from": earlier})
+            };
+            earlier.push(commit);
             let mut steps = vec![
                 fixture_step(
                     "fetch",
@@ -703,7 +728,7 @@ impl Writer {
                     1.2,
                     at - Duration::minutes(20),
                     0,
-                    json!({"commit": commit}),
+                    fetched,
                 ),
                 fixture_step(
                     "build",
@@ -800,8 +825,9 @@ impl Writer {
             let id: Uuid = sqlx::query_scalar(
                 "insert into declarations (verification_id, name, kind, module, file, line, type_text, type_sha256,
                                            statement_sha256, value_sha256, axioms, docstring, uses, deprecated,
-                                           deprecated_since, deprecated_replacement)
-                 values ($1, $2, 'theorem', 'Renames', 'Renames.lean', $3, $4, $5, $6, $7, '{}', null, '{}', $8, $9, $10)
+                                           deprecated_since, deprecated_replacement, listing)
+                 values ($1, $2, 'theorem', 'Renames', 'Renames.lean', $3, $4, $5, $6, $7, '{}', null, '{}', $8, $9, $10,
+                         'verified')
                  returning id",
             )
             .bind(v)
@@ -875,21 +901,16 @@ impl Writer {
                 ty,
             )
             .await?;
-            sqlx::query(
-                "insert into theorem_renames (project_id, from_name, to_name, type_sha256, from_declaration_id,
-                                              to_declaration_id, verification_id, recorded_at)
-                 values ($1, $2, $3, $4, $5, $6, $7, $8)",
-            )
-            .bind(p.renames)
-            .bind(from)
-            .bind(to)
-            .bind(sha256_hex(format!("type\n{ty}").as_bytes()))
-            .bind(d)
-            .bind(ids[&(v_new, to)])
-            .bind(v_new)
-            .bind(new_at)
-            .execute(&mut *self.tx)
-            .await?;
+            self.renames.push(RenameFixture {
+                project: p.renames,
+                from: from.to_string(),
+                to: to.to_string(),
+                type_sha256: sha256_hex(format!("type\n{ty}").as_bytes()),
+                from_declaration: d,
+                to_declaration: ids[&(v_new, to)],
+                verification: v_new,
+                at: new_at,
+            });
         }
         sqlx::query(
             "update theorems t set statement_sha256 = d.statement_sha256
@@ -1537,6 +1558,36 @@ impl Writer {
             prev = entry;
         }
         Ok(n)
+    }
+
+    /// The renames, each at the log entry of the run it comes from, and the listing rule's
+    /// judgement of each declaration a theorem rests on, as `db::record` stores it.
+    async fn rename_rows(&mut self) -> anyhow::Result<()> {
+        for r in std::mem::take(&mut self.renames) {
+            sqlx::query(
+                "insert into theorem_renames (project_id, from_name, to_name, type_sha256, from_declaration_id,
+                                              to_declaration_id, verification_id, log_seq, recorded_at)
+                 select $1, $2, $3, $4, $5, $6, $7, seq, $8 from log_entries where verification_id = $7",
+            )
+            .bind(r.project)
+            .bind(&r.from)
+            .bind(&r.to)
+            .bind(&r.type_sha256)
+            .bind(r.from_declaration)
+            .bind(r.to_declaration)
+            .bind(r.verification)
+            .bind(r.at)
+            .execute(&mut *self.tx)
+            .await?;
+        }
+        sqlx::query(
+            "update declarations d set listing = t.status from theorems t
+             where t.latest_declaration_id = d.id and d.listing is null
+               and t.status in ('verified', 'conditional', 'incomplete', 'unchecked')",
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
     }
 
     async fn jobs_and_submissions(&mut self) -> anyhow::Result<()> {

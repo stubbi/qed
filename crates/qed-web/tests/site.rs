@@ -624,12 +624,14 @@ async fn the_site_the_api_and_mcp() {
         ("declarations_verification_id_name_key", "select 1 from declarations x
              where x.verification_id = '00000000-0000-0000-0000-000000000000' and x.name = 'Nat.Prime.two_le'".to_string()),
         ("theorem_renames_from", format!("select r.to_name from theorem_renames r where r.project_id = '{pid}'
-               and r.from_name = 'x' order by r.recorded_at desc limit 1")),
+               and r.from_name = 'x' order by r.log_seq desc, r.id desc limit 1")),
         ("theorem_renames_to", format!("select r.from_name from theorem_renames r where r.project_id = '{pid}'
                and r.to_name = 'x' limit 10")),
-        ("theorem_renames_recorded", "select r.id from theorem_renames r
-             where (r.recorded_at, r.id) > (now(), '00000000-0000-0000-0000-000000000000')
-             order by r.recorded_at, r.id limit 51".to_string()),
+        ("theorem_renames_seq", "select r.id from theorem_renames r
+             where (r.log_seq, r.id) > (0, '00000000-0000-0000-0000-000000000000')
+             order by r.log_seq, r.id limit 51".to_string()),
+        ("theorems_renamed_run", "select t.id from theorems t where t.status = 'renamed'
+               and t.latest_verification_id = '00000000-0000-0000-0000-000000000000'".to_string()),
     ];
     for (index, sql) in plans {
         let plan: serde_json::Value = sqlx::query_scalar(&format!("explain (format json) {sql}"))

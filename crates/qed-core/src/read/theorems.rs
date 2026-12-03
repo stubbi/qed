@@ -50,7 +50,40 @@ pub struct Deprecated {
     pub deprecated_since: Option<String>,
     #[sqlx(default)]
     pub deprecated_replacement: Option<String>,
+    /// The replacement's slug, when QED lists it in the same project.
+    #[sqlx(default)]
+    pub replacement_slug: Option<String>,
+    /// Whether the listed replacement's type hash is this declaration's; null when it is not listed.
+    #[sqlx(default)]
+    pub replacement_same_type: Option<bool>,
 }
+
+/// The columns of [`Deprecated`] for a query with `t` (the theorem) and `d` (its declaration), read
+/// with [`REPLACEMENT_JOIN`].
+macro_rules! deprecated_columns {
+    () => {
+        "d.deprecated, d.deprecated_since, d.deprecated_replacement,
+           rep.slug as replacement_slug, rep.same_type as replacement_same_type"
+    };
+}
+
+/// The replacement of a deprecated declaration, looked up only for a deprecated one, in the same
+/// project, among listed public theorems: the attribute's name is the source's word and may name
+/// anything.
+macro_rules! replacement_join {
+    () => {
+        "left join lateral (
+        select rt.slug, rd.type_sha256 = d.type_sha256 as same_type from theorems rt
+        join declarations rd on rd.id = rt.latest_declaration_id
+        where d.deprecated and rt.project_id = t.project_id and rt.name = d.deprecated_replacement
+          and rt.status in ('verified', 'conditional') and rt.visibility = 'public' limit 1) rep on true"
+    };
+}
+
+/// [`deprecated_columns!`] as a string, for queries elsewhere (the data export).
+pub const DEPRECATED_COLUMNS: &str = deprecated_columns!();
+/// [`replacement_join!`] as a string.
+pub const REPLACEMENT_JOIN: &str = replacement_join!();
 
 impl Deprecated {
     /// The deprecation, when the declaration has one.
@@ -62,18 +95,23 @@ impl Deprecated {
     }
 }
 
-pub(crate) const ROW_SELECT: &str = "
+pub(crate) const ROW_SELECT: &str = concat!(
+    "
     select t.id, t.slug, t.name, t.title, t.status, t.fields, t.first_verified_at, t.last_verified_at,
            p.slug as project_slug, p.name as project_name,
-           d.type_text, d.kind, d.module, d.axioms, t.polarity, d.name as declaration_name,
-           d.deprecated, d.deprecated_since, d.deprecated_replacement,
+           d.type_text, d.kind, d.module, d.axioms, t.polarity, d.name as declaration_name, ",
+    deprecated_columns!(),
+    ",
            case when d.kernels is not null and d.kernels <> '{}'::jsonb and d.verification_id = v.id
                 then jsonb_build_object('run', v.kernels, 'declaration', d.kernels) else v.kernels end as kernels,
            v.id as verification_id
     from theorems t
     join projects p on p.id = t.project_id and p.visibility = 'public'
     left join declarations d on d.id = t.latest_declaration_id
-    left join verifications v on v.id = t.latest_verification_id";
+    left join verifications v on v.id = t.latest_verification_id
+    ",
+    replacement_join!()
+);
 
 fn listed() -> Vec<String> {
     LISTED.iter().map(|s| s.to_string()).collect()
@@ -450,6 +488,8 @@ pub async fn detail(pool: &PgPool, slug: &str) -> Result<Option<TheoremDetail>, 
 /// [`DETAIL_SQL`] with the declaration and the run it shows.
 pub(crate) fn detail_sql(declaration: &str, verification: &str) -> String {
     DETAIL_SQL
+        .replace("$REPLACEMENT_JOIN", REPLACEMENT_JOIN)
+        .replace("$DEPRECATED_COLUMNS", DEPRECATED_COLUMNS)
         .replace("$PAIR_ORIGIN", PAIR_ORIGIN_SQL)
         .replace("$DECLARATION", declaration)
         .replace("$VERIFICATION", verification)
@@ -475,7 +515,7 @@ const DETAIL_SQL: &str = "select t.id, t.slug, t.name, t.title, t.status, t.fiel
                 c.id as candidate_id, c.kind as candidate_kind, $PAIR_ORIGIN as candidate_upstream,
                 (c.payload ? 'files') as candidate_has_files,
                 c.payload->'credit' as candidate_credit, t.polarity, d.name as declaration_name,
-                d.deprecated, d.deprecated_since, d.deprecated_replacement,
+                $DEPRECATED_COLUMNS,
                 t.statement_sha256 as current_statement_sha256
          from theorems t
          join projects p on p.id = t.project_id and p.visibility = 'public'
@@ -486,6 +526,7 @@ const DETAIL_SQL: &str = "select t.id, t.slug, t.name, t.title, t.status, t.fiel
          left join environments e on e.id = coalesce(v.environment_id, b.environment_id)
          left join log_entries le on le.verification_id = v.id
          left join candidates c on c.id = v.candidate_id
+         $REPLACEMENT_JOIN
          where t.slug = $1 and t.visibility = 'public'";
 
 /// One verification run that produced (or tried to produce) this theorem.

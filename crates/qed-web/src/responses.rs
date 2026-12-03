@@ -253,20 +253,34 @@ pub struct ModelReviews {
 }
 
 /// A declaration's `deprecated` attribute, as the project's source wrote it: metadata about the
-/// source, never part of a verdict. Report the replacement instead of the deprecated name.
+/// source. It decides no status. The project names `replacement` instead; it may state something
+/// else, or not be listed: check its record (`replacement_url`) before you use it.
 #[derive(Serialize, JsonSchema, Clone, Debug, PartialEq)]
 pub struct Deprecation {
     /// The attribute's `since` text, as the source wrote it (usually a date).
     pub since: Option<String>,
-    /// The name the attribute points to instead.
+    /// The name the attribute points to instead, as the source wrote it.
     pub replacement: Option<String>,
+    /// The replacement's record, when QED lists it in the same project; null otherwise.
+    pub replacement_url: Option<String>,
+    /// Whether the listed replacement's type hash equals this theorem's: the same statement shape.
+    /// Null when the replacement is not listed.
+    pub same_type: Option<bool>,
 }
 
 impl Deprecation {
-    pub fn of(d: &qed_core::read::theorems::Deprecated) -> Option<Deprecation> {
-        d.get().map(|d| Deprecation {
-            since: d.since,
-            replacement: d.replacement,
+    pub fn of(
+        st: &crate::state::AppState,
+        d: &qed_core::read::theorems::Deprecated,
+    ) -> Option<Deprecation> {
+        d.get().map(|x| Deprecation {
+            since: x.since,
+            replacement: x.replacement,
+            replacement_url: d
+                .replacement_slug
+                .as_deref()
+                .map(|s| st.cfg.url(&crate::util::slug_path(s))),
+            same_type: d.replacement_same_type,
         })
     }
 }
@@ -278,7 +292,11 @@ pub struct FormerName {
     /// The commit that no longer declared the old name: the rename happened there.
     pub commit: Option<String>,
     pub renamed_at: String,
-    /// The old record's version address, when the old name names another statement now.
+    /// What the old name's address does now: `redirects_here`, `redirects_elsewhere` (a later
+    /// rename of the old name), `listed` (QED lists the old name again) or `not_listed`.
+    #[schemars(extend("enum" = ["redirects_here", "redirects_elsewhere", "listed", "not_listed"]))]
+    pub old_address: &'static str,
+    /// The old record's version address, when the old name's address shows something else now.
     pub old_record_url: Option<String>,
 }
 
@@ -288,6 +306,9 @@ pub struct EarlierStatement {
     pub statement_sha256: String,
     /// The Lean statement as that run recorded it.
     pub statement: String,
+    /// The listing rule's judgement of it in that run.
+    #[schemars(extend("enum" = ["verified", "conditional"]))]
+    pub status: String,
     pub url: String,
     pub api_url: String,
     /// The last run that listed it, and the commit it checked.
@@ -311,13 +332,17 @@ pub struct VersionOf {
 pub struct Moved {
     pub from: TheoremRef,
     pub to: TheoremRef,
+    /// `to`'s status now, and when QED last ran it.
+    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked", "renamed"]))]
+    pub to_status: String,
+    pub to_last_verified_at: Option<String>,
     #[schemars(extend("enum" = ["renamed"]))]
     pub reason: &'static str,
     pub note: String,
 }
 
-/// A rename QED derived from recorded runs: a newer commit no longer declared `from`, and the same
-/// type continues as `to`.
+/// A rename QED derived from recorded runs: a commit that descends from the one `from` was listed
+/// at no longer declared it, and exactly one theorem of its run has the same type: `to`.
 #[derive(Serialize, JsonSchema)]
 pub struct Rename {
     pub project: String,
@@ -332,17 +357,21 @@ pub struct Rename {
     pub from_commit: Option<String>,
     pub commit: Option<String>,
     pub verification: VerificationRef,
+    /// The log position of that run: the list's order.
+    pub log_seq: i64,
     pub recorded_at: String,
-    /// True while `from_url` redirects to `to_url`; false once a later commit declares `from`
-    /// again.
+    /// A later failed run of the same commit in the same environment took the run back: the rename
+    /// no longer counts.
+    pub taken_back: bool,
+    /// True while `from_url` redirects: to `to_url`, or, after a later rename of `to`, to the end
+    /// of the chain. False once taken back or once QED lists `from` again.
     pub redirects: bool,
 }
 
-/// Renames, oldest first.
+/// Renames in log order.
 #[derive(Serialize, JsonSchema)]
 pub struct RenameList {
     pub items: Vec<Rename>,
-    pub total: i64,
     /// Pass back as `cursor` for the next page; null on the last one.
     pub next_cursor: Option<String>,
     pub note: &'static str,
@@ -415,14 +444,19 @@ pub struct TheoremRecord {
     pub uses_listed: Vec<TheoremRef>,
     pub used_by: UsedBy,
     pub runs: Vec<TheoremRun>,
-    /// The SVG badge of the theorem's status.
+    /// The SVG badge of the theorem's current status, also on an earlier statement's record.
     pub badge: String,
     /// The project's own `deprecated` attribute on the declaration; null when it has none.
     pub deprecated: Option<Deprecation>,
-    /// Names the theorem had at earlier commits.
+    /// Names the theorem had at earlier commits, newest first, at most 10.
     pub former_names: Vec<FormerName>,
-    /// Statements the name had at earlier commits, each with its version address.
+    /// True when it had more former names than `former_names` holds.
+    pub former_names_truncated: bool,
+    /// Statements the name had at earlier commits, each with its version address, newest first,
+    /// at most 10.
     pub earlier_statements: Vec<EarlierStatement>,
+    /// True when it had more earlier statements than `earlier_statements` holds.
+    pub earlier_statements_truncated: bool,
     /// Set when this record is an earlier statement (a version address); null for the current one.
     pub version: Option<VersionOf>,
     /// MCP only: the renamed theorem the request named, whose record this is now.

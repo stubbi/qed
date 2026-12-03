@@ -591,7 +591,8 @@ pub struct TheoremItem {
     /// One sentence to report: what QED verified and when. For a disproof it says "a disproof of
     /// {name}", never that {name} was verified; for a conditional theorem it names the axioms.
     pub summary: String,
-    /// The project's own `deprecated` attribute; null when it has none. Use the replacement.
+    /// The project's own `deprecated` attribute; null when it has none. Check the replacement's
+    /// record before you use it.
     pub deprecated: Option<r::Deprecation>,
 }
 
@@ -678,7 +679,7 @@ pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
             &util::day_opt(&r.last_verified_at),
             &nonstandard,
         ),
-        deprecated: r::Deprecation::of(&r.deprecated),
+        deprecated: r::Deprecation::of(st, &r.deprecated),
     }
 }
 
@@ -766,7 +767,11 @@ pub async fn theorem_json(
                             "Search with GET /api/v1/theorems?q={}.",
                             util::q(&m.to.name)
                         ),
-                    ));
+                    )
+                    .mcp(format!(
+                        "Call search_theorems with query \"{}\".",
+                        m.to.name
+                    )));
                 }
             };
             rec.redirected_from = Some(m.from);
@@ -809,7 +814,7 @@ pub async fn theorem_answer(
                 "Give statement as 64 hexadecimal digits: a statement_sha256 from earlier_statements, or leave it out for the current record.",
             ));
         }
-        if !(listed && t.current_statement_sha256.as_deref() == Some(h.as_str())) {
+        if !(t.status != "renamed" && t.current_statement_sha256.as_deref() == Some(h.as_str())) {
             let Some(v) = versions::version_detail(&st.db, &t.slug, &h).await? else {
                 return Err(ApiError::not_found(
                     format!("QED has no earlier statement {h} of {} in {}.", t.name, p.slug),
@@ -857,14 +862,25 @@ pub async fn theorem_answer(
     if t.status == "renamed"
         && let Some(to) = versions::current_name(&st.db, t.project_id, &t.name).await?
     {
+        let target = theorems::detail(&st.db, &format!("{}/{to}", t.project_slug)).await?;
+        let (to_status, to_last) = target
+            .map(|x| (x.status, x.last_verified_at))
+            .unwrap_or_else(|| ("pending".into(), None));
         return Ok(TheoremAnswer::Moved(Box::new(r::Moved {
             from: theorem_ref(st, &t.project_slug, &t.name),
             to: theorem_ref(st, &t.project_slug, &to),
             reason: "renamed",
             note: format!(
-                "A newer commit of {} no longer declares {}, and the same type continues as {to}. Use {to}.",
-                t.project_name, t.name
+                "A commit of {} that descends from the one QED listed {} at no longer declares it, and exactly one theorem of that run has its type: {to}. {to} is {to_status}{}.",
+                t.project_name,
+                t.name,
+                to_last
+                    .as_ref()
+                    .map(|d| format!(", last run on {}", util::day(d)))
+                    .unwrap_or_default()
             ),
+            to_status,
+            to_last_verified_at: to_last.as_ref().map(util::rfc3339),
         })));
     }
     Ok(TheoremAnswer::Record(Box::new(
@@ -987,17 +1003,26 @@ async fn record_of(
             fixture: t.fixture.unwrap_or(false),
         }),
         listed,
-        summary: crate::render::record_summary(
-            &t.name,
-            &t.status,
-            t.polarity.as_deref(),
-            &util::day_opt(&t.last_verified_at),
-            &axioms
-                .iter()
-                .filter(|a| !read::is_standard_axiom(a))
-                .cloned()
-                .collect::<Vec<_>>(),
-        ),
+        summary: {
+            let s = crate::render::record_summary(
+                &t.name,
+                &t.status,
+                t.polarity.as_deref(),
+                &util::day_opt(&t.last_verified_at),
+                &axioms
+                    .iter()
+                    .filter(|a| !read::is_standard_axiom(a))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+            match &version {
+                Some(_) => format!(
+                    "{s} That was an earlier statement of {}; version.current is its current record.",
+                    t.name
+                ),
+                None => s,
+            }
+        },
         note,
         doi_url: doi.as_ref().map(|d| format!("https://doi.org/{d}")),
         doi,
@@ -1093,22 +1118,26 @@ async fn record_of(
             util::seg(&t.project_slug),
             util::seg(&t.name)
         )),
-        deprecated: r::Deprecation::of(&t.deprecated),
+        deprecated: r::Deprecation::of(st, &t.deprecated),
         former_names: hist
             .former
             .iter()
             .map(|f| r::FormerName {
-                name: f.from_name.clone(),
-                commit: f.commit.clone(),
-                renamed_at: util::rfc3339(&f.recorded_at),
-                old_record_url: match (&f.from_status, &f.from_statement_sha256) {
-                    (Some(s), Some(h)) if s != "renamed" => Some(st.cfg.url(
-                        &crate::pages::theorem::version_path(&t.project_slug, &f.from_name, h),
-                    )),
-                    _ => None,
-                },
+                name: f.row.from_name.clone(),
+                commit: f.row.commit.clone(),
+                renamed_at: util::rfc3339(&f.row.recorded_at),
+                old_address: f.old_address,
+                old_record_url: f.old_record.as_deref().map(|h| {
+                    st.cfg.url(&crate::pages::theorem::version_path(
+                        &t.project_slug,
+                        &f.row.from_name,
+                        h,
+                    ))
+                }),
             })
             .collect(),
+        former_names_truncated: hist.former_more,
+        earlier_statements_truncated: hist.earlier_more,
         earlier_statements: hist
             .earlier
             .iter()
@@ -1121,6 +1150,7 @@ async fn record_of(
                 r::EarlierStatement {
                     statement_sha256: e.statement_sha256.clone(),
                     statement: crate::render::lean_statement("theorem", &t.name, &e.type_text),
+                    status: e.status.clone(),
                     url: st.cfg.url(&page),
                     api_url: st.cfg.url(&format!(
                         "/api/v1/theorems{}",
@@ -1217,7 +1247,7 @@ pub struct RenamesQuery {
     pub limit: Option<i64>,
 }
 
-/// Renames QED derived from recorded runs, oldest first, in one project or all. Shared with MCP.
+/// Renames QED derived from recorded runs, in log order, in one project or all. Shared with MCP.
 pub async fn renames_json(
     st: &AppState,
     project: Option<&str>,
@@ -1244,10 +1274,9 @@ pub async fn renames_json(
         None
     };
     Ok(r::RenameList {
-        total: versions::count(&st.db, pid).await?,
         items: rows.iter().map(|x| rename_json(st, x)).collect(),
         next_cursor,
-        note: "Each rename comes from recorded runs: a newer commit no longer declared from, and the same type continues as to. from_url redirects to to_url while redirects is true.",
+        note: "Each rename comes from recorded runs: a commit that descends from the one from was listed at no longer declared it, and exactly one theorem of its run has the same type. Items come in log order; redirects and taken_back say what holds now.",
     })
 }
 
@@ -1267,8 +1296,10 @@ pub fn rename_json(st: &AppState, x: &versions::RenameRow) -> r::Rename {
         from_commit: x.from_commit.clone(),
         commit: x.commit.clone(),
         verification: verification_ref(st, x.verification_id),
+        log_seq: x.log_seq,
         recorded_at: util::rfc3339(&x.recorded_at),
-        redirects: x.from_status.as_deref() == Some("renamed"),
+        taken_back: x.taken_back,
+        redirects: !x.taken_back && x.from_status.as_deref() == Some("renamed"),
     }
 }
 

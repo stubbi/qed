@@ -92,7 +92,13 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
         return Ok(());
     }
-    let spec: Spec = serde_json::from_value(payload["spec"].clone())?;
+    let mut spec: Spec = serde_json::from_value(payload["spec"].clone())?;
+    // A project run asks its fetch step whether its commit descends from the commits the project's
+    // listed theorems rest on; the answer, sealed in the attestation, is the only evidence a rename
+    // takes (qed_core::db::renames).
+    if let (Spec::Project(p), Some(pid)) = (&mut spec, project_id) {
+        p.ancestry = qed_core::db::renames::commits_to_compare(&app.pool, pid, &p.commit).await?;
+    }
     let prov: Option<Value> =
         sqlx::query_scalar("select claim from provenance where candidate_id = $1 limit 1")
             .bind(candidate_id)

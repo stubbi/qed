@@ -285,7 +285,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Has this been proved already?")),
         Tool::new(
             "get_theorem",
-            "One theorem: the fields search_theorems returns, and the exact Lean statement QED checked, each kernel's verdict and whether it counted, the axioms, the environment, its runs, the constants it uses and the listed theorems that use it. Every reference carries project and name. For polarity: disproof, statement is the negation of the named statement, and the record is a disproof of it. deprecated is the project's own deprecation of the name: use its replacement instead. A renamed theorem answers with the record of the name it continues under, and redirected_from names the old one. earlier_statements lists statements the name had at earlier commits; pass one's statement_sha256 as statement for its record. QED checked the Lean statement only.",
+            "One theorem: the fields search_theorems returns, and the exact Lean statement QED checked, each kernel's verdict and whether it counted, the axioms, the environment, its runs, the constants it uses and the listed theorems that use it. Every reference carries project and name. For polarity: disproof, statement is the negation of the named statement, and the record is a disproof of it. deprecated is the project's own deprecation of the name: the project names replacement instead, which may state something else or not be listed, so check its record (replacement_url, same_type) before you use it. A renamed theorem answers with the record of the name it continues under, and redirected_from names the old one. earlier_statements lists statements the name had at earlier commits; pass one's statement_sha256 as statement for its record. QED checked the Lean statement only.",
             input::<TheoremArgs>(),
         )
         .with_title("Get a theorem")
@@ -293,7 +293,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Get a theorem")),
         Tool::new(
             "list_renames",
-            "Renames QED found in recorded runs, oldest first: a newer commit of a project no longer declared a name, and the same type continues under another name. The old name's address redirects to the new one while redirects is true. Mirrors and agents that keep theorem names follow this list. next_cursor gives the next page.",
+            "Renames QED found in recorded runs, in log order: a commit that descends from the one a name was listed at no longer declared it, and exactly one theorem of that run has the same type. redirects says whether the old address redirects now (to the end of a chain of renames), and taken_back whether a failed re-check took the rename back. Mirrors and agents that keep theorem names follow this list; next_cursor is a log position, so paging never skips a rename.",
             input::<RenamesArgs>(),
         )
         .with_title("List renames")

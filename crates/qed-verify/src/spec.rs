@@ -55,6 +55,35 @@ pub struct ProjectSpec {
     /// A git URL (https), or for local runs a directory holding a git repository.
     pub repo: String,
     pub commit: String,
+    /// Commits the fetch step asks whether `commit` descends from (`git merge-base --is-ancestor`):
+    /// the worker passes the commits the project's listed theorems rest on. The answer is in the
+    /// step's outputs (`descends_from`) and decides renames, never a verdict. Full hashes only; at
+    /// most [`MAX_ANCESTRY`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestry: Vec<String>,
+}
+
+/// The most commits a run asks about ancestry.
+pub const MAX_ANCESTRY: usize = 64;
+
+impl ProjectSpec {
+    /// The commits to ask about: full hashes (40 or 64 hexadecimal digits) other than `commit`, at
+    /// most [`MAX_ANCESTRY`], in order and without repeats. Anything else is left out, so nothing
+    /// reaches git that could read as an option.
+    pub fn ancestry_to_check(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for c in &self.ancestry {
+            let c = c.trim().to_ascii_lowercase();
+            let full = (c.len() == 40 || c.len() == 64) && c.chars().all(|x| x.is_ascii_hexdigit());
+            if full && c != self.commit.to_ascii_lowercase() && !out.contains(&c) {
+                out.push(c);
+            }
+            if out.len() == MAX_ANCESTRY {
+                break;
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,5 +156,38 @@ mod tests {
         ] {
             assert!(check_challenge_module(bad, &roots).is_err(), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod ancestry_tests {
+    use super::*;
+
+    #[test]
+    fn only_full_hashes_are_asked_about() {
+        let spec = ProjectSpec {
+            source: "s".into(),
+            external_id: "e".into(),
+            repo: "r".into(),
+            commit: "a".repeat(40),
+            ancestry: vec![
+                "B".repeat(40),
+                "--upload-pack=x".into(),
+                "a".repeat(40),
+                "c".repeat(39),
+                "d".repeat(64),
+                "b".repeat(40),
+                "e".repeat(40) + " ",
+            ],
+        };
+        assert_eq!(
+            spec.ancestry_to_check(),
+            vec!["b".repeat(40), "d".repeat(64), "e".repeat(40)]
+        );
+        let many = ProjectSpec {
+            ancestry: (0..200).map(|i| format!("{i:040x}")).collect(),
+            ..spec
+        };
+        assert_eq!(many.ancestry_to_check().len(), MAX_ANCESTRY);
     }
 }

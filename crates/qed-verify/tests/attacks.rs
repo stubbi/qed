@@ -822,6 +822,7 @@ fn attempt_project_in(
         external_id: name.into(),
         repo: proj.display().to_string(),
         commit,
+        ancestry: vec![],
     };
     let blobs_dir = tempfile::tempdir().unwrap();
     let blobs = LocalBlobStore::new(blobs_dir.path());
@@ -855,6 +856,79 @@ fn attempt_project_in(
         );
     }
     Some(out)
+}
+
+/// The fetch step says which of the commits the worker names the checked-out commit descends from
+/// (issue 6: a rename needs that evidence). A parent counts; a commit with the same tree and no
+/// shared history does not; a name that is not a full hash is never passed to git. The project asks
+/// for a toolchain no environment has, so the run stops after the fetch.
+#[test]
+fn the_fetch_step_records_which_commits_the_run_descends_from() {
+    let Some((env, reference, reference_sha256, sandbox)) = setup() else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let repo = readable_tempdir("qed-attack-repo-");
+    let proj = repo.path().join("src");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v0.0.0\n").unwrap();
+    std::fs::write(proj.join("A.lean"), "theorem A.t : True := trivial\n").unwrap();
+    git(&proj, &["init", "-q"]);
+    git(&proj, &["add", "-A"]);
+    git(&proj, &["commit", "-qm", "first"]);
+    let first = git(&proj, &["rev-parse", "HEAD"]);
+    let tree = git(&proj, &["rev-parse", "HEAD^{tree}"]);
+    let unrelated = git(&proj, &["commit-tree", &tree, "-m", "same tree, no parent"]);
+    std::fs::write(proj.join("B.lean"), "theorem B.t : True := trivial\n").unwrap();
+    git(&proj, &["add", "-A"]);
+    git(&proj, &["commit", "-qm", "second"]);
+    let second = git(&proj, &["rev-parse", "HEAD"]);
+    let spec = qed_verify::spec::ProjectSpec {
+        source: "attacks".into(),
+        external_id: "ancestry".into(),
+        repo: proj.display().to_string(),
+        commit: second.clone(),
+        ancestry: vec![
+            first.clone(),
+            unrelated.clone(),
+            "--upload-pack=touch /tmp/x".into(),
+        ],
+    };
+    let work = readable_tempdir("qed-attack-");
+    let blobs_dir = tempfile::tempdir().unwrap();
+    let blobs = LocalBlobStore::new(blobs_dir.path());
+    let executor = LocalExecutor::new(sandbox);
+    let ctx = Context {
+        env: &env,
+        reference: &reference,
+        reference_sha256,
+        executor: &executor,
+        blobs: &blobs,
+        observer: &NoObserver,
+        work: work.path().to_path_buf(),
+        run_id: "test".into(),
+        runner: "qed".into(),
+        operated_by: "qed".into(),
+        keep_exports_up_to: 0,
+        limits: Default::default(),
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = rt.block_on(pipeline::run_project(&ctx, &spec)).unwrap();
+    let fetch = out
+        .attestation
+        .steps
+        .iter()
+        .find(|s| s.name == "fetch:source")
+        .unwrap();
+    assert_eq!(fetch.outputs["descends_from"], serde_json::json!([first]));
+    let mut asked = vec![first, unrelated];
+    asked.sort();
+    let mut checked: Vec<String> =
+        serde_json::from_value(fetch.outputs["ancestry_checked"].clone()).unwrap();
+    checked.sort();
+    assert_eq!(checked, asked, "only full hashes are asked about");
+    assert_ne!(out.attestation.claim.result, RunResult::Pass);
 }
 
 /// A Lake dependency adds `Dep.bad : False` without the kernel, and the project proves `1 = 2`

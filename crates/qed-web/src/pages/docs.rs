@@ -249,7 +249,6 @@ pub struct DataPage {
     pub origin: String,
     pub listed: String,
     pub entries: String,
-    pub renames: String,
 }
 
 /// `/data`: the registry export, with the one `Dataset` description on the site.
@@ -304,11 +303,6 @@ pub async fn data(State(st): State<Shared>) -> Response {
             origin: st.cfg.origin.clone(),
             listed: util::n(listed),
             entries: util::n(c.log_entries),
-            renames: util::n(
-                qed_core::read::versions::count(&st.db, None)
-                    .await
-                    .unwrap_or(0),
-            ),
         },
         None,
     )

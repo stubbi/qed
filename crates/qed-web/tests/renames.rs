@@ -92,8 +92,18 @@ async fn links_survive_renames_and_deprecations() {
     );
     let moved: Value = serde_json::from_str(&r.body).unwrap();
     assert_eq!(
-        (moved["reason"].as_str(), moved["to"]["name"].as_str()),
-        (Some("renamed"), Some("Renames.zero_add"))
+        (
+            moved["reason"].as_str(),
+            moved["to"]["name"].as_str(),
+            moved["to_status"].as_str(),
+            moved["to_last_verified_at"].as_str()
+        ),
+        (
+            Some("renamed"),
+            Some("Renames.zero_add"),
+            Some("verified"),
+            Some("2026-11-28T10:00:00Z")
+        )
     );
     let r = a.get(&format!("/badge/{P}/Renames.add_zero%27.svg")).await;
     assert!(
@@ -110,6 +120,7 @@ async fn links_survive_renames_and_deprecations() {
         "{}",
         page.body
     );
+    assert!(page.body.contains("The old address leads here."));
     let (_, list) = api(&a, &format!("/api/v1/theorems?project={P}&limit=100")).await;
     let listed = names(&list);
     assert!(
@@ -149,11 +160,13 @@ async fn links_survive_renames_and_deprecations() {
     // A deprecated alias: the page says so in the project's words and links the replacement;
     // items and records carry it.
     let page = a.get(&format!("/t/{P}/Renames.mul_one%27")).await;
-    assert!(page.body.contains("<b>Deprecated</b> in QED renames example since 2026-11-25. Use <a href=\"/t/qed-dev-renames/Renames.mul_one\"><code>Renames.mul_one</code></a>."), "{}", page.body);
+    assert!(page.body.contains("<b>Deprecated</b> in QED renames example since <code>2026-11-25</code>. Use <a href=\"/t/qed-dev-renames/Renames.mul_one\"><code>Renames.mul_one</code></a>. <span"), "{}", page.body);
     let (_, rec) = api(&a, &format!("/api/v1/theorems/{P}/Renames.mul_one%27")).await;
     assert_eq!(
         rec["deprecated"],
-        json!({"since": "2026-11-25", "replacement": "Renames.mul_one"})
+        json!({"since": "2026-11-25", "replacement": "Renames.mul_one",
+               "replacement_url": "https://qed.so/t/qed-dev-renames/Renames.mul_one",
+               "same_type": true})
     );
     let (_, rec) = api(&a, &format!("/api/v1/theorems/{P}/Renames.mul_one")).await;
     assert_eq!(rec["deprecated"], Value::Null);
@@ -201,7 +214,7 @@ async fn links_survive_renames_and_deprecations() {
     check_head(&version, &old, false);
     assert!(
         old.body
-            .contains("This is an earlier statement of Renames.two_eq")
+            .contains("This is an earlier statement of <code>Renames.two_eq</code> in QED renames example, verified by QED on")
     );
     assert!(
         old.body
@@ -323,10 +336,13 @@ async fn links_survive_renames_and_deprecations() {
     .await;
     assert_eq!(rec["version"]["statement_sha256"], h.as_str());
 
-    // The renames list, page by page, over REST and MCP, and as a file.
+    // The renames list, page by page in log order, over REST and MCP, and as a file. No page
+    // counts the whole table.
     let (_, first) = api(&a, &format!("/api/v1/renames?project={P}&limit=1")).await;
-    assert_eq!(first["total"], 2);
+    assert_eq!(first.get("total"), None);
     assert_eq!(first["items"][0]["redirects"], true);
+    assert_eq!(first["items"][0]["taken_back"], false);
+    assert!(first["items"][0]["log_seq"].as_i64().unwrap() > 0);
     let cursor = first["next_cursor"].as_str().unwrap();
     let (_, second) = api(
         &a,
@@ -410,5 +426,144 @@ async fn links_survive_renames_and_deprecations() {
     assert_eq!(location(&r), Some("/t/qed-dev-renames/Renames.add_zero"));
     let r = a.get("/doi/10.82995/qed.2612.ren02").await;
     assert_eq!(location(&r), Some(version.as_str()));
+    db.drop().await;
+}
+
+/// The first review of issue 6: what a page and a record say about a replacement, an earlier
+/// statement and a former name follows the current state and the listing rule.
+#[tokio::test]
+async fn history_follows_the_listing_rule_and_the_current_state() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let sql = |q: &'static str| {
+        let pool = db.pool.clone();
+        async move { sqlx::query(q).execute(&pool).await.unwrap() }
+    };
+
+    // R1-4 (B): a replacement QED does not list has no link and no URL, and one that states
+    // something else says so.
+    sql(
+        "update declarations set deprecated_replacement = 'Renames.nothing'
+         where name = 'Renames.mul_one''' and deprecated",
+    )
+    .await;
+    let (_, rec) = api(&a, &format!("/api/v1/theorems/{P}/Renames.mul_one%27")).await;
+    assert_eq!(
+        (
+            &rec["deprecated"]["replacement_url"],
+            &rec["deprecated"]["same_type"]
+        ),
+        (&Value::Null, &Value::Null)
+    );
+    let page = a.get(&format!("/t/{P}/Renames.mul_one%27")).await;
+    assert!(
+        page.body.contains(
+            "Use <code>Renames.nothing</code>. QED lists no theorem of that name in QED renames example."
+        ),
+        "{}",
+        page.body
+    );
+    // A replacement QED has a record of but does not list (here a renamed name) has no URL either.
+    sql(
+        "update declarations set deprecated_replacement = 'Renames.zero_add_old'
+         where name = 'Renames.mul_one''' and deprecated",
+    )
+    .await;
+    let (_, rec) = api(&a, &format!("/api/v1/theorems/{P}/Renames.mul_one%27")).await;
+    assert_eq!(rec["deprecated"]["replacement_url"], Value::Null);
+    sql(
+        "update declarations set deprecated_replacement = 'Renames.two_eq'
+         where name = 'Renames.mul_one''' and deprecated",
+    )
+    .await;
+    let (_, rec) = api(&a, &format!("/api/v1/theorems/{P}/Renames.mul_one%27")).await;
+    assert_eq!(rec["deprecated"]["same_type"], false);
+    let page = a.get(&format!("/t/{P}/Renames.mul_one%27")).await;
+    assert!(
+        page.body
+            .contains("It states something else; read its statement before you use it.")
+    );
+
+    // R1-5 (A): an earlier statement shows the listing rule's judgement of it, and R1-8: its
+    // record and page describe that statement.
+    sql(
+        "update declarations set listing = 'conditional', axioms = '{Lean.ofReduceBool}'
+         where name = 'Renames.two_eq' and type_text = '2 = 1 + 1'",
+    )
+    .await;
+    let (_, rec) = api(&a, &format!("/api/v1/theorems/{P}/Renames.two_eq")).await;
+    let e = &rec["earlier_statements"][0];
+    assert_eq!(e["status"], "conditional");
+    assert_eq!(rec["earlier_statements_truncated"], false);
+    let h = e["statement_sha256"].as_str().unwrap().to_string();
+    let page = a.get(&format!("/t/{P}/Renames.two_eq")).await;
+    assert!(
+        page.body.contains("verified, conditional <time"),
+        "{}",
+        page.body
+    );
+    let version = format!("/t/{P}/Renames.two_eq?statement={h}");
+    let old = a.get(&version).await;
+    assert!(old.body.contains("verified, conditional, by QED on"));
+    assert!(old.body.contains(&format!(
+        "href=\"/api/v1/theorems/{P}/Renames.two_eq?statement={h}\">JSON from the REST API"
+    )));
+    assert!(
+        !old.body
+            .contains("/og/t/qed-dev-renames/Renames.two_eq.png")
+    );
+    assert!(old.body.contains("this record</span>"));
+    let (_, v) = api(
+        &a,
+        &format!("/api/v1/theorems/{P}/Renames.two_eq?statement={h}"),
+    )
+    .await;
+    assert_eq!(v["status"], "conditional");
+    assert!(
+        v["summary"]
+            .as_str()
+            .unwrap()
+            .contains("That was an earlier statement of Renames.two_eq"),
+        "{v}"
+    );
+    let md = a
+        .get(&format!("/t/{P}/Renames.two_eq.md?statement={h}"))
+        .await;
+    assert!(
+        md.body
+            .contains("This is an earlier statement of `Renames.two_eq`"),
+        "{}",
+        md.body
+    );
+
+    // R1-2 (A): a declaration the listing rule did not list has no version record.
+    sql("update declarations set listing = 'unchecked'
+         where name = 'Renames.two_eq' and type_text = '2 = 1 + 1'")
+    .await;
+    assert_eq!(a.get(&version).await.status, StatusCode::NOT_FOUND);
+    let (_, rec) = api(&a, &format!("/api/v1/theorems/{P}/Renames.two_eq")).await;
+    assert_eq!(rec["earlier_statements"], json!([]));
+
+    // R1-7 (A): a former name that QED lists again, with the statement it had, has no old
+    // record to point to, and the notice says what its address shows now.
+    sql("update theorems set status = 'verified' where name = 'Renames.zero_add_old'").await;
+    let (_, rec) = api(&a, &format!("/api/v1/theorems/{P}/Renames.zero_add")).await;
+    assert_eq!(
+        (
+            &rec["former_names"][0]["old_address"],
+            &rec["former_names"][0]["old_record_url"]
+        ),
+        (&json!("listed"), &Value::Null)
+    );
+    let page = a.get(&format!("/t/{P}/Renames.zero_add")).await;
+    assert!(
+        page.body
+            .contains("QED lists <code>Renames.zero_add_old</code> again.</p>"),
+        "{}",
+        page.body
+    );
     db.drop().await;
 }

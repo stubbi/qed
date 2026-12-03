@@ -69,6 +69,7 @@ fn candidate(
             external_id: format!("{repo}@{commit}"),
             repo: repo.into(),
             commit: commit.into(),
+            ancestry: vec![],
         }),
         environment: None,
         provenance,

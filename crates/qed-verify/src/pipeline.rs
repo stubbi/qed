@@ -1849,21 +1849,25 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     }
     // 1. Fetch the source at its commit. A remote repository is the only step with a network.
     let remote = spec.repo.starts_with("https://");
-    let mut c = ctx.base_cmd(
-        vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            "set -e; if [ -d \"$1\" ]; then printf '[safe]\\n\\tdirectory = %s\\n\\tdirectory = %s/.git\\n' \"$1\" \"$1\" > gitconfig; \
-             export GIT_CONFIG_GLOBAL=\"$PWD/gitconfig\"; fi; \
-             git -c core.hooksPath=/dev/null -c protocol.file.allow=always clone --no-checkout --quiet \"$1\" src; \
-             cd src; git -c core.hooksPath=/dev/null checkout --quiet --detach \"$2\"; git rev-parse HEAD"
-                .into(),
-            "fetch".into(),
-            spec.repo.clone(),
-            spec.commit.clone(),
-        ],
-        w,
-    );
+    // After the checkout, the step asks git whether the commit descends from each commit the worker
+    // named, and writes the ones it does to `ancestry`, beside the checkout. No code of the
+    // repository has run yet (hooks are off), and git writes nothing else to that file.
+    let ancestry = spec.ancestry_to_check();
+    let mut argv: Vec<String> = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "set -e; if [ -d \"$1\" ]; then printf '[safe]\\n\\tdirectory = %s\\n\\tdirectory = %s/.git\\n' \"$1\" \"$1\" > gitconfig; \
+         export GIT_CONFIG_GLOBAL=\"$PWD/gitconfig\"; fi; \
+         git -c core.hooksPath=/dev/null -c protocol.file.allow=always clone --no-checkout --quiet \"$1\" src; \
+         cd src; git -c core.hooksPath=/dev/null checkout --quiet --detach \"$2\"; git rev-parse HEAD; \
+         shift 2; for c in \"$@\"; do if git merge-base --is-ancestor \"$c\" HEAD 2>/dev/null; then echo \"$c\"; fi; done > ../ancestry"
+            .into(),
+        "fetch".into(),
+        spec.repo.clone(),
+        spec.commit.clone(),
+    ];
+    argv.extend(ancestry.iter().cloned());
+    let mut c = ctx.base_cmd(argv, w);
     c.env = vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
         ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
@@ -1923,6 +1927,11 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             .insert("lean_toolchain".into(), json!(toolchain_file));
         s.outputs
             .insert("manifest_sha256".into(), json!(manifest_sha256));
+        if !ancestry.is_empty() {
+            let found = read_ancestry(&wtmp.join("ancestry"), &ancestry);
+            s.outputs.insert("ancestry_checked".into(), json!(ancestry));
+            s.outputs.insert("descends_from".into(), json!(found));
+        }
         if head != spec.commit && !spec.commit.is_empty() && !head.starts_with(&spec.commit) {
             s.verdict = StepVerdict::Fault;
             s.reason = format!("checked out {head}, not {}", spec.commit);
@@ -2212,6 +2221,9 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             Err(_) => false,
         };
         let described = analysis::read_described(&describe);
+        // The describe lines are display data (and the deprecations search ranks by): their digest
+        // is sealed with the run, so that anyone can check what QED showed against them.
+        let describe_sha256 = file_sha256(&describe).ok();
         let reference = ctx.reference;
         let mut l2 = Vec::new();
         let mut ex = Vec::new();
@@ -2225,6 +2237,9 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             };
             ex.push(export_ref("project", &pe, keep));
             out.insert("project_export_sha256".into(), json!(pe.sha256));
+            if let Some(h) = &describe_sha256 {
+                out.insert("describe_sha256".into(), json!(h));
+            }
             match analysis::check_core(&pe, reference) {
                 Ok(n) => rc = n,
                 Err(Finding::Rejected(m)) | Err(Finding::Fault(m)) => return (StepVerdict::Rejected, m, out),
@@ -2336,6 +2351,24 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     })
 }
 
+/// The commits of `asked` that the fetch step wrote to its ancestry file: the ones the checked-out
+/// commit descends from. Read with a size cap, without following a link; a line that is not one of
+/// the commits asked about is ignored. Sorted, without repeats.
+fn read_ancestry(path: &Path, asked: &[String]) -> Vec<String> {
+    let Ok(bytes) = local::read_capped(path, 64 << 10) else {
+        return Vec::new();
+    };
+    let mut found: Vec<String> = String::from_utf8_lossy(&bytes)
+        .lines()
+        .map(str::trim)
+        .filter(|l| asked.iter().any(|a| a == l))
+        .map(String::from)
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
 /// A package the project's manifest pins.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Package {
@@ -2408,6 +2441,31 @@ fn fetch_network_env(c: &mut Command, dir: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only commits QED asked about count as ancestors, whatever else the file holds.
+    #[test]
+    fn ancestry_is_read_from_the_fetch_steps_file_and_only_for_commits_asked() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("ancestry");
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        std::fs::write(
+            &p,
+            format!("{b}\nnot-asked\n{a}\n{a}\n{}\n", "c".repeat(40)),
+        )
+        .unwrap();
+        assert_eq!(
+            read_ancestry(&p, &[a.clone(), b.clone(), "d".repeat(40)]),
+            vec![a.clone(), b.clone()]
+        );
+        assert!(read_ancestry(&t.path().join("missing"), std::slice::from_ref(&a)).is_empty());
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(&p, &link).unwrap();
+        assert!(
+            read_ancestry(&link, &[a]).is_empty(),
+            "a link is not followed"
+        );
+    }
 
     #[test]
     fn first_error_takes_only_compiler_shaped_lines() {

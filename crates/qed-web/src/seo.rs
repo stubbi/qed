@@ -444,9 +444,7 @@ pub async fn manifest(State(st): State<Shared>) -> Response {
 /// `/data/theorems.jsonl`: every listed theorem, one JSON object a line, streamed.
 pub async fn export_theorems(State(st): State<Shared>) -> Response {
     let listed: Vec<String> = LISTED.iter().map(|s| s.to_string()).collect();
-    let origin = st.cfg.origin.clone();
-    let db = st.db.clone();
-    let stream = async_stream(db, listed, origin);
+    let stream = async_stream(st, listed);
     let mut r = Response::new(Body::from_stream(stream));
     r.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -482,25 +480,29 @@ struct ExportRow {
 }
 
 fn async_stream(
-    db: sqlx::PgPool,
+    st: Shared,
     listed: Vec<String>,
-    origin: String,
 ) -> impl futures::Stream<Item = Result<String, std::io::Error>> {
-    futures::stream::unfold((db, listed, origin, None::<uuid::Uuid>, false), |(db, listed, origin, after, done)| async move {
+    let sql = format!(
+        "select t.id, t.slug, t.name, t.status, d.type_text, d.module, d.axioms, t.last_verified_at,
+                t.latest_verification_id as verification_id, v.attestation_sha256, t.polarity,
+                {}
+         from theorems t left join declarations d on d.id = t.latest_declaration_id left join verifications v on v.id = t.latest_verification_id
+         {}
+         where t.status = any($1) and t.visibility = 'public' and ($2::uuid is null or t.id > $2) order by t.id limit 2000",
+        qed_core::read::theorems::DEPRECATED_COLUMNS,
+        qed_core::read::theorems::REPLACEMENT_JOIN
+    );
+    futures::stream::unfold((st, sql, listed, None::<uuid::Uuid>, false), |(st, sql, listed, after, done)| async move {
         if done {
             return None;
         }
-        let rows: Result<Vec<ExportRow>, _> = sqlx::query_as(
-            "select t.id, t.slug, t.name, t.status, d.type_text, d.module, d.axioms, t.last_verified_at,
-                    t.latest_verification_id as verification_id, v.attestation_sha256, t.polarity,
-                    d.deprecated, d.deprecated_since, d.deprecated_replacement
-             from theorems t left join declarations d on d.id = t.latest_declaration_id left join verifications v on v.id = t.latest_verification_id
-             where t.status = any($1) and t.visibility = 'public' and ($2::uuid is null or t.id > $2) order by t.id limit 2000",
-        )
+        let rows: Result<Vec<ExportRow>, _> = sqlx::query_as(&sql)
         .bind(&listed)
         .bind(after)
-        .fetch_all(&db)
+        .fetch_all(&st.db)
         .await;
+        let origin = st.cfg.origin.clone();
         match rows {
             Ok(rows) if !rows.is_empty() => {
                 let last = rows.last().map(|r| r.id);
@@ -509,14 +511,14 @@ fn async_stream(
                     chunk.push_str(&json!({"slug": r.slug, "name": r.name, "status": r.status, "polarity": r.polarity, "type": r.type_text,
                         "module": r.module, "axioms": r.axioms, "verified_at": r.last_verified_at.as_ref().map(util::rfc3339),
                         "verification_id": r.verification_id, "attestation_sha256": r.attestation_sha256,
-                        "deprecated": crate::responses::Deprecation::of(&r.deprecated),
+                        "deprecated": crate::responses::Deprecation::of(&st, &r.deprecated),
                         "url": format!("{origin}{}", util::slug_path(&r.slug))}).to_string());
                     chunk.push('\n');
                 }
-                Some((Ok(chunk), (db, listed, origin, last, false)))
+                Some((Ok(chunk), (st, sql, listed, last, false)))
             }
             Ok(_) => None,
-            Err(e) => Some((Err(std::io::Error::other(e.to_string())), (db, listed, origin, after, true))),
+            Err(e) => Some((Err(std::io::Error::other(e.to_string())), (st, sql, listed, after, true))),
         }
     })
     .boxed()

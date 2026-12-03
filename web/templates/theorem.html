@@ -23,20 +23,28 @@
     {%- if fixture %}<span class="tag fix">Development fixture</span>{% endif %}
   </div>
   {%- if let Some(v) = version %}
-  <p class="note warn mt" role="note">This is an earlier statement of {{ name }} in {{ project }}, last verified by QED on <time datetime="{{ verified_iso }}">{{ verified_on }}</time>{% if !commit_short.is_empty() %} at commit <code>{{ commit_short }}</code>{% endif %}. {{ v.now }} <a href="{{ v.current_href }}">The current record of <code>{{ v.current_name }}</code></a></p>
+  <p class="note warn mt" role="note">This is an earlier statement of <code>{{ name }}</code> in {{ project }}, {% if conditional %}verified, conditional,{% else %}verified{% endif %} by QED on <time datetime="{{ verified_iso }}">{{ verified_on }}</time>{% if !commit_short.is_empty() %} at commit <code>{{ commit_short }}</code>{% endif %}. {% if let Some(to) = v.renamed_to %}<code>{{ name }}</code> is now called <code>{{ to }}</code>.{% else if v.listed %}<code>{{ name }}</code> states something else now.{% else %}QED does not list <code>{{ name }}</code> now.{% endif %} <a href="{{ v.current_href }}">The current record of <code>{{ v.current_name }}</code></a></p>
   {%- endif %}
   {%- if let Some(d) = deprecation %}
-  <p class="note warn mt" role="note"><b>Deprecated</b> in {{ project }}{% if let Some(since) = d.since %} since {{ since }}{% endif %}.{% if let Some(r) = d.replacement %} Use {% if let Some(h) = d.replacement_href %}<a href="{{ h }}"><code>{{ r }}</code></a>{% else %}<code>{{ r }}</code>{% endif %}.{% endif %} <span class="small muted">From the project's own <code>deprecated</code> attribute.</span></p>
+  <p class="note warn mt" role="note"><b>Deprecated</b> in {{ project }}{% if let Some(since) = d.since %} since <code>{{ since }}</code>{% endif %}.{% if let Some(r) = d.replacement %} Use {% if let Some(h) = d.replacement_href %}<a href="{{ h }}"><code>{{ r }}</code></a>{% else %}<code>{{ r }}</code>{% endif %}.{% if d.replacement_href.is_none() %} QED lists no theorem of that name in {{ project }}.{% else if !d.same_type %} It states something else; read its statement before you use it.{% endif %}{% endif %} <span class="small muted">From the project's own <code>deprecated</code> attribute.</span></p>
   {%- endif %}
   {%- for f in former_names %}
-  <p class="note plain mt" role="note">Formerly <code>{{ f.name }}</code> in {{ project }}{% if let Some(c) = f.commit_short %}, renamed at commit <code>{{ c }}</code>{% endif %}. {% if let Some(h) = f.href %}<code>{{ f.name }}</code> now names another statement, and <a href="{{ h }}">the old record</a> keeps its page.{% else %}The old address leads here.{% endif %}</p>
+  <p class="note plain mt" role="note">Formerly <code>{{ f.name }}</code> in {{ project }}{% if let Some(c) = f.commit_short %}, renamed at commit <code>{{ c }}</code>{% endif %}.
+    {%- if f.old_address == "redirects_here" %} The old address leads here.
+    {%- else if let Some(e) = f.elsewhere %} The old address leads to <a href="{{ e.1 }}"><code>{{ e.0 }}</code></a> now.
+    {%- else if f.old_address == "listed" %} QED lists <code>{{ f.name }}</code> again.
+    {%- else %} QED does not list <code>{{ f.name }}</code> now.{% endif %}
+    {%- if let Some(h) = f.old_record_href %} <a href="{{ h }}">The old record</a> keeps its page.{% endif %}</p>
   {%- endfor %}
+  {%- if former_more %}
+  <p class="small muted">These are its newest ten former names. It had more.</p>
+  {%- endif %}
   {%- if !earlier.is_empty() %}
   <div class="note plain mt" role="note">
-    <p>{{ name }} stated something else at earlier commits. Each earlier statement keeps its page.</p>
+    <p><code>{{ name }}</code> stated something else at earlier commits. Each earlier statement keeps its page.{% if earlier_more %} It had more than ten; these are the newest ten.{% endif %}</p>
     <ul class="links">
     {%- for e in earlier %}
-      <li><a href="{{ e.href }}"><code>{{ e.statement }}</code></a> <span class="small muted">verified <time datetime="{{ e.date_iso }}">{{ e.date }}</time>{% if let Some(c) = e.commit_short %}, commit <code>{{ c }}</code>{% endif %}</span></li>
+      <li><a href="{{ e.href }}"><code>{{ e.statement }}</code></a> <span class="small muted">{{ e.status }} <time datetime="{{ e.date_iso }}">{{ e.date }}</time>{% if let Some(c) = e.commit_short %}, commit <code>{{ c }}</code>{% endif %}</span></li>
     {%- endfor %}
     </ul>
   </div>
@@ -116,7 +124,7 @@
     <tbody>
     {%- for r in runs %}
       <tr>
-        <td><a href="{{ r.href }}" class="result {{ r.result_class }} small">{{ r.result }}</a>{% if r.is_latest %} <span class="small muted">latest</span>{% endif %}</td>
+        <td><a href="{{ r.href }}" class="result {{ r.result_class }} small">{{ r.result }}</a>{% if r.is_latest %} <span class="small muted">{% if version.is_some() %}this record{% else %}latest{% endif %}</span>{% endif %}</td>
         <td data-l="Kernels">{{ r.strip|safe }}</td>
         <td data-l="Finished"><time datetime="{{ r.date_iso }}">{{ r.date }}</time></td>
         <td data-l="Environment">{{ r.env }}</td>
