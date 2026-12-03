@@ -137,7 +137,10 @@ the production check reads `commit`, which is all it needs.
 ## The verify image
 
 `deploy/verify/Dockerfile` builds what every step pod runs: Lean v4.33.1 and v4.36.0 from their
-release tarballs by SHA-256, `qed-export` for each, lean4lean for v4.33.1, and `qed-verify`. It runs
+release tarballs by SHA-256, `qed-export` for each, lean4lean for v4.33.1, and `qed-verify`. Its
+`/opt/qed/environments` holds the core environments (`deploy/verify/environments`) and each
+toolchain's reference table, built with the image; the worker reads them, with the toolchains, from
+the same image mounted read-only at `/opt` (ADR 0008). It runs
 on Debian bookworm-slim with `/bin/sh` and git as uid 65534, because the steps run shell scripts and
 git and step pods run as 65534 ([ADR 0007](decisions/0007-verify-image-runtime.md)). It needs no
 root: the step pod is the sandbox, and no step runs bubblewrap
@@ -149,8 +152,11 @@ Open before it can serve runs:
 - **Package visibility.** Public is recommended, so that step pods pull it without a credential and
   anyone can run the image an attestation names (ADR 0007). That is an owner setting and a decision.
 - **Environment images.** stubbi/cloud's admission policy in `qed-verify` admits exactly one image,
-  the pinned verifier, and the worker cannot load an environment whose files it does not have.
-  [ADR 0008](decisions/0008-environment-images.md) is the design.
+  the pinned verifier. [ADR 0008](decisions/0008-environment-images.md) is the design; until then
+  QED verifies in the core environments only.
+- **The worker's mount.** stubbi/cloud mounts the verify image's `/opt` into the worker (ADR 0008).
+  Without it the worker refuses to start, since it cannot load an environment whose files it does
+  not have.
 - **Size.** The image is about 7 GB unpacked. CI and the Images workflow make room on the runner
   first (`scripts/free-runner-disk.sh`); the build, push and pull times are not measured on GitHub
   yet.

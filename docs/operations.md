@@ -73,16 +73,23 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 ## What the Kubernetes manifests need
 
 - **Namespaces.** `qed` for the worker and the site; `qed-verify` for step pods.
-- **RBAC.** A Role in `qed-verify` for the worker's service account: `pods` create, get, list, delete;
-  `pods/log` get. Nothing else, and no ClusterRole.
-- **Step pods.** No service account token, no secrets, public verify image (no pull secret),
-  RuntimeClass `gvisor-qed` on the tainted node pool, label `qed.so/step` (`fetch`, `build` or
-  `replay`). Requests and limits for CPU, memory and
-  `ephemeral-storage` (1 GiB request, 8 GiB limit); every `emptyDir` has a `sizeLimit`.
-- **Work volume.** One per run, mounted at `/work` by the orchestrator and the step pods; step pods
-  are pinned to the orchestrator's node.
+- **RBAC.** A Role in `qed-verify` for the worker's service account: Jobs and PersistentVolumeClaims
+  create, get, list, watch, delete; pods get, list, watch; `pods/log` and events get. Nothing else,
+  and no ClusterRole.
+- **Step pods.** One Job per step (docs/verification.md, "Kubernetes"): no service account token, no
+  secrets, the verify image with no pull secret (ADR 0007), RuntimeClass `gvisor-qed` on the tainted
+  node pool, label `qed.so/step` (`fetch`, `build`, `replay` or `collect`). Requests and limits for
+  CPU, memory and `ephemeral-storage` (1 GiB request, 8 GiB limit); every `emptyDir` has a
+  `sizeLimit`.
+- **Volumes.** One PersistentVolumeClaim per run, which the worker makes and deletes; a step mounts
+  the paths it reads and writes by `subPath`.
+- **The worker's environments.** The worker mounts the verify image's `/opt` read-only at `/opt`
+  (an image volume, the same digest as `QED_VERIFY_IMAGE`), and `QED_ENVIRONMENTS` is
+  `/opt/qed/environments`. The trusted side reads the toolchains, the core environments and the
+  reference tables there (ADR 0008); without them the worker does not start.
 - **NetworkPolicies.** Default deny in `qed-verify`. Pods labelled `qed.so/step: fetch` may reach
-  the git hosts and the Mathlib cache by FQDN; `build` and `replay` pods reach nothing.
+  the git hosts by FQDN; `collect` pods reach the artifacts bucket; `build` and `replay` pods reach
+  nothing.
 - **Secrets** (1Password items, as stubbi/cloud names them): the database URL from CloudNativePG
   (`qed-db-app`), `qed-log-signing` (worker only), `qed-object-storage` (the S3 keys of the
   artifacts bucket), `qed-app` (`QED_SECRET`); with DOIs or reviews on, `qed-datacite`,
