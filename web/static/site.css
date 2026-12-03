@@ -43,6 +43,9 @@
 @media (min-width: 1500px) { :root { --w: 1320px; } }
 
 * { box-sizing: border-box; }
+/* Controls the script reveals (copy buttons, find in a log) stay out of sight and out of the tab
+   order without it, whatever display their own rules give them. */
+[hidden] { display: none !important; }
 html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 html, body { margin: 0; }
 body { background: var(--paper); color: var(--ink); font: 400 16px/1.55 var(--body); overflow-wrap: break-word; }

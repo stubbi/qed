@@ -269,7 +269,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Has this been proved already?")),
         Tool::new(
             "get_theorem",
-            "One theorem: the fields search_theorems returns, and the exact Lean statement QED checked, each kernel's verdict and whether it counted, the axioms, the environment, its runs, the constants it uses and the listed theorems that use it. Every reference carries project and name. For polarity: disproof, statement is the negation of the named statement, and the record is a disproof of it. QED checked the Lean statement only.",
+            "One theorem: the fields search_theorems returns, and the exact Lean statement QED checked, each kernel's verdict and whether it counted, the axioms, the environment, its runs, the constants it uses and the listed theorems that use it, and use: the lean-toolchain line, the require entries for lakefile.toml and lakefile.lean pinned to the verified commit, lake update, the import and #check lines. use.require_toml is null when QED has no package name for the project; use.note says why, and QED never guesses one. Every reference carries project and name. For polarity: disproof, statement is the negation of the named statement, and the record is a disproof of it. QED checked the Lean statement only.",
             input::<TheoremArgs>(),
         )
         .with_title("Get a theorem")

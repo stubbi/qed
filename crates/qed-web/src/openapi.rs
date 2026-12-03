@@ -172,7 +172,7 @@ pub fn document(origin: &str) -> Value {
             "responses": with(json!({"200": ok("A page of theorems", page)}))
         }},
         "/api/v1/theorems/{project}/{name}": {"get": {
-            "tags": ["theorems"], "operationId": "getTheorem", "summary": "One theorem with its statement, kernels, axioms, environment and runs",
+            "tags": ["theorems"], "operationId": "getTheorem", "summary": "One theorem with its statement, kernels, axioms, environment, runs, and how to use it in a Lake project",
             "parameters": [path_param("project", "Project slug"), path_param("name", "Full Lean name, percent-encoded")],
             "responses": with(json!({"200": ok("The theorem", record), "404": err("QED has no theorem by that name in that project")}))
         }},

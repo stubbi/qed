@@ -825,7 +825,9 @@ fn attempt_project_in(
     };
     let blobs_dir = tempfile::tempdir().unwrap();
     let blobs = LocalBlobStore::new(blobs_dir.path());
-    let executor = LocalExecutor::new(sandbox);
+    let mut executor = LocalExecutor::new(sandbox);
+    // The fetch step runs QED's lakefile reader in its sandbox: the binary this crate builds.
+    executor.verifier = Some(PathBuf::from(env!("CARGO_BIN_EXE_qed-verify")));
     let ctx = Context {
         env: &env,
         reference: &reference,
@@ -914,6 +916,18 @@ fn n11_module_name_left_out() {
         return;
     };
     non_pass(&out.attestation, Some(RunResult::Fault), "Badα");
+    // The fetch step's sandboxed reader reports the package name the lakefile declares, and the
+    // step records it as display data only.
+    let fetch = out
+        .attestation
+        .steps
+        .iter()
+        .find(|s| s.name == "fetch:source")
+        .expect("a fetch:source step");
+    assert_eq!(
+        fetch.outputs.get("lake_package"),
+        Some(&serde_json::json!("proj5"))
+    );
 }
 
 /// Compile `src` (under `root`) with the environment's `lean` into `out`, with `lean_path` before
