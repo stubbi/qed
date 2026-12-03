@@ -355,7 +355,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "search_theorems",
-            format!("Search Lean theorems that QED verified, by a Lean name (whole, its start or its last part) or by words in names, statements and docstrings. mentions lists constants the statement must mention, every one: the statement's constants as Lean checked them, never the proof's. axiom lists axioms it must rest on. The query may also hold qualifiers: mentions:Real.sin, project:, status:, axiom:, field:. Without words, theorems come newest first. Each result has {}; checked_at is the date of the run behind the status. detail full adds the ids, dates and kernel counts, the verification behind it, matched_by (how its name matched, where it has each word, and the constants and axioms of the filters it has), and summary: one sentence to report. mentions_unsearched counts listed theorems whose statement constants QED has not recorded; mentions never lists them. polarity: disproof means QED verified that the statement the name refers to does not hold; report it as a disproof of that name, never as the name verified. QED ranks at most 2,000 matches by words; total_is_lower_bound says when more match, and next_cursor gives the next page.", words(&r::TheoremItem::shape().concise_fields())),
+            format!("Search Lean theorems that QED verified, by a Lean name (whole, its start or its last part) or by words in names, statements and docstrings. mentions lists constants the statement must mention, every one: the statement's constants as Lean checked them, never the proof's. axiom lists axioms it must rest on. The query may also hold qualifiers: mentions:Real.sin, project:, status:, axiom:, field:. Without words, theorems come newest first. Each result has {}; checked_at is the date of the run behind the status. detail full adds the ids, dates and kernel counts, the verification behind it, matched_by (how its name matched, where it has each word, and the constants and axioms of the filters it has), and summary: one sentence to report. mentions_unsearched counts listed theorems whose statement constants QED has not recorded; mentions never lists them. polarity: disproof means QED verified that the statement the name refers to does not hold; report it as a disproof of that name, never as the name verified. QED ranks at most 2,000 matches by words; total_is_lower_bound says when more match. next_cursor gives the next page. A page narrowed by mentions or axiom can be short or empty and still have next_cursor, with walked set: an empty page is not the end of the list until next_cursor is null.", words(&r::TheoremItem::shape().concise_fields())),
             input_detail::<SearchArgs>("concise", r::TheoremItem::shape(), None),
         )
         .with_title("Search verified theorems")
@@ -696,9 +696,11 @@ impl QedMcp {
                         api::similar_in_meaning(st, &page.words, &page.filters, &page.rows).await?,
                     );
                 }
-                out.note = Some(
-                    "Only theorems QED verified are listed. QED checked each Lean statement and nothing about its informal meaning.",
-                );
+                out.note = Some(if out.walked.is_some() {
+                    "This page is short because QED read its bound of theorems by date and found fewer matches: older theorems may match. Call search_theorems again with cursor set to next_cursor; the list ends only when next_cursor is null. Only theorems QED verified are listed. QED checked each Lean statement and nothing about its informal meaning."
+                } else {
+                    "Only theorems QED verified are listed. QED checked each Lean statement and nothing about its informal meaning."
+                });
                 trimmed(out, &pick, api::trim_list)
             }
             "find_statement" => {

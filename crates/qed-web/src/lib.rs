@@ -7,6 +7,11 @@ pub const VERSION: &str = env!("QED_VERSION");
 /// The statement timeout of the site's database connections, in milliseconds.
 pub const STATEMENT_TIMEOUT_MS: u64 = 10_000;
 
+/// How long a statement of the site waits for a lock, in milliseconds: shorter than the statement
+/// timeout, so that a busy table (a migration, a maintenance task) answers as busy and a costly
+/// search as costly.
+pub const LOCK_TIMEOUT_MS: u64 = 5_000;
+
 #[cfg(test)]
 mod build_version;
 

@@ -60,8 +60,15 @@ pub struct TheoremList {
     #[schemars(extend("enum" = ["every word", "some words", null]))]
     pub matched: Option<&'static str>,
     /// Pass back as `cursor`, with the same query and filters, for the next page. A cursor is a
-    /// keyset position and stays valid as theorems are added.
+    /// keyset position and stays valid as theorems are added. A page narrowed by `mentions` or
+    /// `axiom` can be short, or empty, and still have a `next_cursor` (see `walked`): the list
+    /// ends only when `next_cursor` is null.
     pub next_cursor: Option<String>,
+    /// Set when this page is short because QED stopped reading at its bound: it read this many
+    /// listed theorems by date for `mentions` or `axiom` and found fewer matches than `limit`.
+    /// Older theorems may match: follow `next_cursor`. Absent on every other page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub walked: Option<i64>,
     /// With a query, on the first page, on a server that runs a Lean checker: theorems found by
     /// meaning, with the same filters. Left out when the server has none (`GET /api/v1/status`,
     /// `pisa.status` "not configured").

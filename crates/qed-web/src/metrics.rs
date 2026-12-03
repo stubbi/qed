@@ -13,12 +13,14 @@ use axum::response::{IntoResponse, Response};
 
 use crate::state::Shared;
 
-/// Statements the database stopped at the site's statement timeout (SQLSTATE 57014), answered
-/// to REST and MCP, and to pages.
+/// Statements the database stopped at the site's statement timeout (SQLSTATE 57014), and waits
+/// for a lock it stopped at the lock timeout (55P03), answered to REST and MCP, and to pages.
 static TIMEOUTS_API: AtomicU64 = AtomicU64::new(0);
 static TIMEOUTS_PAGE: AtomicU64 = AtomicU64::new(0);
+static LOCK_TIMEOUTS_API: AtomicU64 = AtomicU64::new(0);
+static LOCK_TIMEOUTS_PAGE: AtomicU64 = AtomicU64::new(0);
 
-/// Where a request stopped by the statement timeout came from.
+/// Where a request the database stopped came from.
 #[derive(Debug, Clone, Copy)]
 pub enum Surface {
     /// REST and MCP.
@@ -26,24 +28,59 @@ pub enum Surface {
     Page,
 }
 
+/// Why the database stopped a statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// It ran past the statement timeout: a costly query, or a database too busy to finish it.
+    Statement,
+    /// It waited for a lock past the lock timeout: a table another task holds.
+    Lock,
+}
+
+impl Stop {
+    /// Why the database stopped `e`, if it did.
+    pub fn of(e: &sqlx::Error) -> Option<Stop> {
+        match e {
+            sqlx::Error::Database(d) => match d.code().as_deref() {
+                Some("57014") => Some(Stop::Statement),
+                Some("55P03") => Some(Stop::Lock),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 /// Whether `e` is a statement the database stopped at the statement timeout.
 pub fn is_statement_timeout(e: &sqlx::Error) -> bool {
-    matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("57014"))
+    Stop::of(e) == Some(Stop::Statement)
 }
 
-/// Count a statement stopped at the timeout.
-pub fn statement_timeout(surface: Surface) {
-    match surface {
-        Surface::Api => TIMEOUTS_API.fetch_add(1, Ordering::Relaxed),
-        Surface::Page => TIMEOUTS_PAGE.fetch_add(1, Ordering::Relaxed),
+/// Count a statement the database stopped, and log it.
+pub fn stopped(stop: Stop, surface: Surface, e: &sqlx::Error) {
+    tracing::warn!(error = %e, ?stop, ?surface, "the database stopped a statement");
+    let counter = match (stop, surface) {
+        (Stop::Statement, Surface::Api) => &TIMEOUTS_API,
+        (Stop::Statement, Surface::Page) => &TIMEOUTS_PAGE,
+        (Stop::Lock, Surface::Api) => &LOCK_TIMEOUTS_API,
+        (Stop::Lock, Surface::Page) => &LOCK_TIMEOUTS_PAGE,
     };
+    counter.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Statements stopped at the timeout so far: (REST and MCP, pages).
+/// Statements stopped at the statement timeout so far: (REST and MCP, pages).
 pub fn statement_timeouts() -> (u64, u64) {
     (
         TIMEOUTS_API.load(Ordering::Relaxed),
         TIMEOUTS_PAGE.load(Ordering::Relaxed),
+    )
+}
+
+/// Waits stopped at the lock timeout so far: (REST and MCP, pages).
+pub fn lock_timeouts() -> (u64, u64) {
+    (
+        LOCK_TIMEOUTS_API.load(Ordering::Relaxed),
+        LOCK_TIMEOUTS_PAGE.load(Ordering::Relaxed),
     )
 }
 
@@ -102,7 +139,9 @@ impl Metrics {
             }
         }
         let (api, page) = statement_timeouts();
-        out.push_str(&format!("# HELP qed_statement_timeouts_total Database statements stopped at the {} ms statement timeout, by where the request came from.\n# TYPE qed_statement_timeouts_total counter\nqed_statement_timeouts_total{{surface=\"api\"}} {api}\nqed_statement_timeouts_total{{surface=\"page\"}} {page}\n", crate::STATEMENT_TIMEOUT_MS));
+        out.push_str(&format!("# HELP qed_statement_timeouts_total Database statements stopped at the site's statement timeout, by where the request came from.\n# TYPE qed_statement_timeouts_total counter\nqed_statement_timeouts_total{{surface=\"api\"}} {api}\nqed_statement_timeouts_total{{surface=\"page\"}} {page}\n"));
+        let (api, page) = lock_timeouts();
+        out.push_str(&format!("# HELP qed_lock_timeouts_total Database statements stopped waiting for a lock at the site's lock timeout, by where the request came from.\n# TYPE qed_lock_timeouts_total counter\nqed_lock_timeouts_total{{surface=\"api\"}} {api}\nqed_lock_timeouts_total{{surface=\"page\"}} {page}\n"));
         for ((method, route), s) in by_route {
             for (i, b) in BUCKETS.iter().enumerate() {
                 out.push_str(&format!("qed_http_request_duration_seconds_bucket{{method=\"{method}\",route=\"{route}\",le=\"{b}\"}} {}\n", s.buckets[i]));

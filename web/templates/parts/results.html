@@ -13,6 +13,8 @@
 {%- if !rows.is_empty() %}
 {% include "parts/legend.html" %}
 <ul class="tlist">{% for row in rows %}{% include "parts/row.html" %}{% endfor %}</ul>
+{%- endif %}
+{%- if prev.is_some() || next.is_some() %}
 <nav class="pager" aria-label="Result pages">{% if let Some(p) = prev %}<a href="{{ p }}" rel="first">First results</a>{% else %}<span></span>{% endif %}{% if let Some(n) = next %}<a href="{{ n }}" rel="next">More results</a>{% endif %}</nav>
 {%- endif %}
 {%- if !semantic.is_empty() %}
@@ -22,7 +24,7 @@
 </section>
 {%- endif %}
 {%- if let Some(n) = semantic_note %}<p class="small muted mt">{{ n }}</p>{% endif %}
-{%- if rows.is_empty() && semantic.is_empty() %}
+{%- if rows.is_empty() && semantic.is_empty() && prev.is_none() && !walked %}
 <p class="empty"><span class="sq" aria-hidden="true"></span>Try a shorter name, fewer words, fewer filters, or another field. Theorems that QED has not verified are not listed.</p>
 {%- endif %}
 {%- endif %}

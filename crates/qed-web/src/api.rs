@@ -50,6 +50,9 @@ pub struct Hints {
     pub at: Option<usize>,
     /// Response headers, such as the rate limit or `Retry-After`.
     pub headers: Vec<(&'static str, String)>,
+    /// Set when the database stopped the request's statement: a search may then say how to
+    /// narrow it ([`ApiError::narrowed`]).
+    pub stopped: Option<crate::metrics::Stop>,
 }
 
 impl ApiError {
@@ -206,6 +209,126 @@ impl ApiError {
             next,
         )
     }
+    /// For a search the database stopped at the statement timeout: `timeout`, with how to narrow
+    /// it, when `n` can. Any other error, a lock wait included, stays as it is.
+    pub fn narrowed(self, n: &Narrowing, timeout_ms: u64) -> ApiError {
+        let stopped = self.hints.as_ref().and_then(|h| h.stopped);
+        match (stopped, n.steps()) {
+            (Some(crate::metrics::Stop::Statement), Some(steps)) => ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "timeout",
+                format!("QED stopped this search after {}.", duration(timeout_ms)),
+                format!(
+                    "Narrow it: {}. Sent again unchanged, it will likely take as long.",
+                    steps.rest
+                ),
+            )
+            .mcp(format!(
+                "Narrow it: {}. Called again unchanged, it will likely take as long.",
+                steps.mcp
+            )),
+            _ => self,
+        }
+    }
+}
+
+/// `10 s`, or `300 ms` below a second.
+pub fn duration(ms: u64) -> String {
+    if ms >= 1000 && ms.is_multiple_of(1000) {
+        format!("{} s", ms / 1000)
+    } else {
+        format!("{ms} ms")
+    }
+}
+
+/// What a search can do to read less: add a word, pass a project or a field, or name a rarer
+/// constant. A list with no words, `mentions` or `axiom` reads one index in date order and has
+/// nothing to narrow.
+#[derive(Debug, Clone, Default)]
+pub struct Narrowing {
+    words: bool,
+    project: bool,
+    field: bool,
+    mentions: bool,
+    costly: bool,
+}
+
+/// The ways to narrow a search, as REST, MCP and the search page name them.
+pub struct NarrowSteps {
+    pub rest: String,
+    pub mcp: String,
+    pub page: String,
+}
+
+impl Narrowing {
+    pub fn of(words: &str, f: &query::Filters) -> Narrowing {
+        let words = !words.trim().is_empty();
+        Narrowing {
+            words,
+            project: f.project.is_some(),
+            field: f.field.is_some(),
+            mentions: !f.mentions.is_empty(),
+            costly: words || !f.mentions.is_empty() || !f.axioms.is_empty(),
+        }
+    }
+
+    /// The steps that narrow this search, or `None` when none would.
+    pub fn steps(&self) -> Option<NarrowSteps> {
+        if !self.costly {
+            return None;
+        }
+        let pick = |w: &'static str, p: &'static str, f: &'static str, m: &'static str| {
+            let mut v = vec![];
+            if self.words {
+                v.push(w);
+            }
+            if !self.project {
+                v.push(p);
+            }
+            if !self.field {
+                v.push(f);
+            }
+            if self.mentions {
+                v.push(m);
+            }
+            v
+        };
+        let rest = pick(
+            "add a word to q",
+            "pass project",
+            "pass field",
+            "name a rarer constant in mentions",
+        );
+        if rest.is_empty() {
+            return None;
+        }
+        let mcp = pick(
+            "add a word to query",
+            "pass project",
+            "pass field",
+            "name a rarer constant in mentions",
+        );
+        let page = pick(
+            "add a word",
+            "choose a project",
+            "choose a field",
+            "use a rarer constant",
+        );
+        Some(NarrowSteps {
+            rest: or_list(&rest),
+            mcp: or_list(&mcp),
+            page: or_list(&page),
+        })
+    }
+}
+
+/// `a`, `a or b`, `a, b or c`.
+fn or_list(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [init @ .., last] => format!("{} or {last}", init.join(", ")),
+    }
 }
 
 impl From<sqlx::Error> for ApiError {
@@ -222,20 +345,27 @@ impl From<sqlx::Error> for ApiError {
                 "Send names, statements and queries without control characters.",
             );
         }
-        // The database answered: the query was too costly. Sending it again takes as long.
-        if crate::metrics::is_statement_timeout(&e) {
-            tracing::warn!(error = %e, "a statement was stopped at the statement timeout");
-            crate::metrics::statement_timeout(crate::metrics::Surface::Api);
-            return ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "timeout",
-                format!(
-                    "QED stopped this request: its database query took longer than {} s.",
-                    crate::STATEMENT_TIMEOUT_MS / 1000
-                ),
-                "Narrow it: add a word to q, or a project, a field or a rarer constant in mentions. Sent again unchanged, it takes as long.",
+        // The database stopped the statement. Nothing says the request was costly: a busy
+        // database stops cheap statements too. A search that can be narrowed says how
+        // (`ApiError::narrowed`); everything else is told to come back.
+        if let Some(stop) = crate::metrics::Stop::of(&e) {
+            crate::metrics::stopped(stop, crate::metrics::Surface::Api, &e);
+            let message = match stop {
+                crate::metrics::Stop::Lock => {
+                    "The registry database is busy: this request waited too long for a table another task holds."
+                }
+                crate::metrics::Stop::Statement => {
+                    "QED stopped this request: the registry database did not answer in time. It may be busy."
+                }
+            };
+            let mut a = ApiError::unavailable(
+                message,
+                "Send the request again in a minute. GET /api/v1/status says whether the database is up.",
             )
-            .mcp("Narrow it: add words to query, or pass project, field or a rarer constant in mentions. Called again unchanged, it takes as long.");
+            .mcp("Call the tool again in a minute.");
+            a.header("retry-after", "60".into());
+            a.hints.get_or_insert_default().stopped = Some(stop);
+            return a;
         }
         tracing::error!(error = %e, "database error in the API");
         let mut a = ApiError::unavailable(
@@ -639,6 +769,9 @@ pub struct TheoremPage {
     pub partial: bool,
     pub sort: Option<theorems::Sort>,
     pub next_cursor: Option<String>,
+    /// Set when the page came from a walk that stopped at its bound: it read this many listed
+    /// theorems by date and found fewer matches than asked. The list goes on at `next_cursor`.
+    pub walked: Option<i64>,
 }
 
 /// What a caller asked for, as the REST API and the MCP tools receive it.
@@ -985,97 +1118,107 @@ pub async fn theorem_page(
     let search = read_search(st, &q, params, query::Conflict::Refuse)
         .await
         .map_err(SearchRefusal::into_api)?;
-    let mut filters = search.filters.clone();
-    filters.first_verified_after = first_verified_after;
-    filters.verified_after = verified_after;
-    let words = search.parsed.words.clone();
-    let cursor = some(&req.cursor);
-    let mentions_unsearched = if filters.mentions.is_empty() {
-        None
-    } else {
-        Some(query::unsearched(&st.db, filters.project.as_deref()).await?)
-    };
-    let page = if !words.is_empty() && sort.is_none() {
-        let after = match cursor_decode(cursor, 's')? {
-            Some(k) => Some(search::SearchKey::decode(&k).ok_or_else(bad_cursor)?),
-            None => None,
-        };
-        let r = search::search(&st.db, &words, &filters, after, limit).await?;
-        TheoremPage {
-            total: Some(r.total),
-            capped: r.capped,
-            partial: r.partial,
-            sort: None,
-            next_cursor: r.next.map(|k| cursor_encode('s', &k.encode())),
-            rows: r.rows,
-            matched: r.matched,
-            mentions_unsearched,
-            words: words.clone(),
-            filters: filters.clone(),
-        }
-    } else {
-        if !words.is_empty() {
-            return Err(ApiError::bad_request(
-                "sort applies to lists without q.",
-                "Leave out sort to rank matches for q, or leave out q to list theorems by date.",
-            ));
-        }
-        let sort = sort.unwrap_or_default();
-        let kind = match sort {
-            theorems::Sort::FirstVerified => 'n',
-            theorems::Sort::LastVerified => 'r',
-        };
-        let after = match cursor_decode(cursor, kind)? {
-            Some(k) => Some(theorems::RecentKey::decode(&k).ok_or_else(bad_cursor)?),
-            None => None,
-        };
-        let page = theorems::date_page_of(&st.db, &filters, sort, after, limit + 1).await?;
-        let more = page.rows.len() as i64 > limit;
-        let resume = page.resume;
-        let rows: Vec<_> = page.rows.into_iter().take(limit as usize).collect();
-        let dated = first_verified_after.is_some() || verified_after.is_some();
-        let narrowed = dated || filters.reads_declarations() || filters.status.is_some();
-        let total = match (&search.project, &filters.field, narrowed) {
-            (Some(p), None, false) => Some(p.theorems),
-            (None, Some(f), false) => Some(stats::field(&st.db, f).await?),
-            (None, None, false) => st.counts().await.ok().map(|c| c.verified + c.conditional),
-            _ => None,
-        };
-        let matched = if filters.reads_declarations() {
-            let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
-            query::explain(&st.db, &ids, &[], &filters).await?
+    let narrowing = Narrowing::of(&search.parsed.words, &search.filters);
+    let page: Result<TheoremPage, ApiError> = async {
+        let mut filters = search.filters.clone();
+        filters.first_verified_after = first_verified_after;
+        filters.verified_after = verified_after;
+        let words = search.parsed.words.clone();
+        let cursor = some(&req.cursor);
+        let mentions_unsearched = if filters.mentions.is_empty() {
+            None
         } else {
-            HashMap::new()
+            Some(query::unsearched(&st.db, filters.project.as_deref()).await?)
         };
-        TheoremPage {
-            // A walk that read its whole stretch without filling the page reads on from where it
-            // stopped: the list continues even when this page is short or empty.
-            next_cursor: if more {
-                rows.last()
-                    .and_then(|r| theorems::RecentKey::of(r, sort))
-                    .map(|k| cursor_encode(kind, &k.encode()))
+        let page = if !words.is_empty() && sort.is_none() {
+            let after = match cursor_decode(cursor, 's')? {
+                Some(k) => Some(search::SearchKey::decode(&k).ok_or_else(bad_cursor)?),
+                None => None,
+            };
+            let r = search::search(&st.db, &words, &filters, after, limit).await?;
+            TheoremPage {
+                total: Some(r.total),
+                capped: r.capped,
+                partial: r.partial,
+                sort: None,
+                walked: None,
+                next_cursor: r.next.map(|k| cursor_encode('s', &k.encode())),
+                rows: r.rows,
+                matched: r.matched,
+                mentions_unsearched,
+                words: words.clone(),
+                filters: filters.clone(),
+            }
+        } else {
+            if !words.is_empty() {
+                return Err(ApiError::bad_request(
+                    "sort applies to lists without q.",
+                    "Leave out sort to rank matches for q, or leave out q to list theorems by date.",
+                ));
+            }
+            let sort = sort.unwrap_or_default();
+            let kind = match sort {
+                theorems::Sort::FirstVerified => 'n',
+                theorems::Sort::LastVerified => 'r',
+            };
+            let after = match cursor_decode(cursor, kind)? {
+                Some(k) => Some(theorems::RecentKey::decode(&k).ok_or_else(bad_cursor)?),
+                None => None,
+            };
+            let bounds = st.cfg.list_bounds;
+            let page =
+                theorems::date_page_within(&st.db, &filters, sort, after, limit + 1, bounds)
+                    .await?;
+            let more = page.rows.len() as i64 > limit;
+            let resume = page.resume.filter(|_| !more);
+            let rows: Vec<_> = page.rows.into_iter().take(limit as usize).collect();
+            let dated = first_verified_after.is_some() || verified_after.is_some();
+            let narrowed = dated || filters.reads_declarations() || filters.status.is_some();
+            let total = match (&search.project, &filters.field, narrowed) {
+                (Some(p), None, false) => Some(p.theorems),
+                (None, Some(f), false) => Some(stats::field(&st.db, f).await?),
+                (None, None, false) => st.counts().await.ok().map(|c| c.verified + c.conditional),
+                _ => None,
+            };
+            let matched = if filters.reads_declarations() {
+                let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+                query::explain(&st.db, &ids, &[], &filters).await?
             } else {
-                resume.map(|k| cursor_encode(kind, &k.encode()))
-            },
-            rows,
-            total,
-            capped: false,
-            partial: false,
-            sort: Some(sort),
-            matched,
-            mentions_unsearched,
-            words: words.clone(),
-            filters: filters.clone(),
+                HashMap::new()
+            };
+            TheoremPage {
+                // A walk that read its whole stretch without filling the page reads on from where it
+                // stopped: the list continues even when this page is short or empty.
+                next_cursor: if more {
+                    rows.last()
+                        .and_then(|r| theorems::RecentKey::of(r, sort))
+                        .map(|k| cursor_encode(kind, &k.encode()))
+                } else {
+                    resume.map(|k| cursor_encode(kind, &k.encode()))
+                },
+                rows,
+                total,
+                capped: false,
+                partial: false,
+                sort: Some(sort),
+                walked: resume.map(|_| bounds.walk),
+                matched,
+                mentions_unsearched,
+                words: words.clone(),
+                filters: filters.clone(),
+            }
+        };
+        if page.rows.is_empty()
+            && cursor.is_none()
+            && page.next_cursor.is_none()
+            && let Some(e) = unknown_name(st, &search).await?
+        {
+            return Err(SearchRefusal::Query(e).into_api());
         }
-    };
-    if page.rows.is_empty()
-        && cursor.is_none()
-        && page.next_cursor.is_none()
-        && let Some(e) = unknown_name(st, &search).await?
-    {
-        return Err(SearchRefusal::Query(e).into_api());
+        Ok(page)
     }
-    Ok(page)
+    .await;
+    page.map_err(|e| e.narrowed(&narrowing, st.cfg.statement_timeout_ms))
 }
 
 fn bad_cursor() -> ApiError {
@@ -1129,6 +1272,7 @@ pub fn page_json(st: &AppState, page: &TheoremPage) -> r::TheoremList {
         similar_in_meaning: None,
         note: None,
         mentions_unsearched: page.mentions_unsearched,
+        walked: page.walked,
     }
 }
 

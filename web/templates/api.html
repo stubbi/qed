@@ -36,10 +36,11 @@ curl -s {{ origin }}/api/v1/theorems/{{ example }} | jq '{name, statement, statu
   <h2 id="errors">Errors</h2>
   <p>Every error is JSON with a code, a message and what to do next, and a status that matches the code:</p>
   <pre class="cmd" tabindex="0">{"error": {"code": "not_found", "message": "QED has no theorem Nat.foo in mathlib.", "next": "Search with GET /api/v1/theorems?q=Nat.foo. Only verified theorems are listed."}}</pre>
-  <p>Codes: <code>bad_request</code> 400, <code>not_found</code> 404, <code>method_not_allowed</code> 405, <code>invalid</code> 422 (with <code>fields</code>), <code>not_supported</code> 422, <code>timeout</code> 422 (a query stopped after 10 s: narrow it), <code>rate_limited</code> 429, <code>unavailable</code> 503, <code>internal</code> 500.</p>
+  <p>Codes: <code>bad_request</code> 400, <code>not_found</code> 404, <code>method_not_allowed</code> 405, <code>invalid</code> 422 (with <code>fields</code>), <code>not_supported</code> 422, <code>timeout</code> 422 (a search stopped after 10 s: narrow it as <code>next</code> says), <code>rate_limited</code> 429, <code>unavailable</code> 503 (with <code>Retry-After</code>: the database was busy or stopped a request that cannot be narrowed; send it again in a minute), <code>internal</code> 500.</p>
 
   <h2 id="paging">Paging</h2>
   <p>Lists return <code>items</code>, <code>total</code> where it is cheap to count, and <code>next_cursor</code>. Pass the cursor back as <code>cursor</code> to get the next page. <code>limit</code> is at most 100.</p>
+  <p>A list narrowed by <code>mentions</code> or <code>axiom</code> reads at most 20,000 theorems by date for a page. A page can then be short, or empty, with <code>walked</code> and a <code>next_cursor</code>: it is not the end of the list. The list ends when <code>next_cursor</code> is null.</p>
 
   <h2 id="limits">Rate limits</h2>
   <p>Per client address: 600 reads a minute, 20 submissions an hour, 10 Lean checks a minute. A batch counts one read per reference or statement; one that does not fit in what is left of the minute is refused whole. Every response carries <code>RateLimit-Limit</code>, <code>RateLimit-Remaining</code> and <code>RateLimit-Reset</code>. A refused request gets <code>429</code> with <code>Retry-After</code> in seconds.</p>

@@ -28,11 +28,17 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let cfg = Config::from_env()?;
     // No page or API read takes long; a query that does is stopped, so that a few such requests
-    // cannot hold every connection. `stats::refresh` and `shapes::requeue_stale` lift the limit
-    // for their own work.
-    let db =
-        qed_core::db::connect_with(&cfg.database_url, 16, 5, qed_web::STATEMENT_TIMEOUT_MS, 0)
-            .await?;
+    // cannot hold every connection, and a wait for a lock stops sooner, so that a busy table is
+    // told apart from a costly query. `stats::refresh` and `shapes::requeue_stale` raise both
+    // limits for their own work (`qed_core::db::maintenance`).
+    let db = qed_core::db::connect_with(
+        &cfg.database_url,
+        16,
+        5,
+        cfg.statement_timeout_ms,
+        cfg.lock_timeout_ms,
+    )
+    .await?;
     let fixtures: bool = sqlx::query_scalar(
         "select exists (select 1 from verifications where attestation->>'fixture' = 'true')",
     )

@@ -45,7 +45,9 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    objects the result is about, pass them in `mentions` as full Lean names
    (`["Real.sin", "Real.pi"]`): every one must appear in the statement Lean checked, and the
    proof's constants never count. `axiom` keeps theorems that rest on the axioms you name.
-   Filter with `project`, `field` and `status`; page with `cursor`. `query` also takes these as
+   Filter with `project`, `field` and `status`; page with `cursor`. A page narrowed by
+   `mentions` or `axiom` can be short or empty and still have `next_cursor`, with `walked` set:
+   it is not the end of the list. Call again with `cursor` until `next_cursor` is null. `query` also takes these as
    qualifiers: `mentions:Real.sin project:mathlib`. With `detail: "full"`, each result's
    `matched_by` says how it matched: its name, where it has each word, the constants and axioms
    of your filters.

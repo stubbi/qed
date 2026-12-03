@@ -649,3 +649,230 @@ async fn a_walk_reads_at_most_its_bound_and_reads_on() {
     );
     db.drop().await;
 }
+
+/// Unescape what askama escapes in an attribute.
+fn unescape(s: &str) -> String {
+    s.replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#38;", "&")
+        .replace("&amp;", "&")
+}
+
+/// The theorem links of a results page, and its `rel="next"` link.
+fn page_links(html: &str) -> (Vec<String>, Option<String>) {
+    let rows = html
+        .split("<div class=\"tn\"><a href=\"")
+        .skip(1)
+        .filter_map(|r| r.split('"').next())
+        .map(unescape)
+        .collect();
+    let next = html.find("\" rel=\"next\"").and_then(|end| {
+        let start = html[..end].rfind("href=\"")? + "href=\"".len();
+        Some(unescape(&html[start..end]))
+    });
+    (rows, next)
+}
+
+/// A walk that stops at its bound gives a short or empty page. The search page says plainly
+/// why, offers "More results", and following it reaches every match once. REST and MCP mark such
+/// a page with `walked`, and MCP's note and description say that it is not the end of the list
+/// (review round 3, R3-1, R3-2 and R3-5). Small bounds reach the walk on the seed.
+#[tokio::test]
+async fn a_walked_page_reads_on_to_every_match() {
+    use qed_core::read::query::Bounds;
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    let bounds = Bounds { few: 2, walk: 20 };
+    let a = app_seeded(&db.pool, |st| st.cfg.list_bounds = bounds).await;
+    let want: Vec<String> = sqlx::query_scalar(
+        "select t.slug from theorems t join projects p on p.id = t.project_id
+         where t.status in ('verified', 'conditional') and t.visibility = 'public'
+           and p.visibility = 'public' and t.statement_constants @> '{Real.pi}'
+         order by t.first_verified_at desc nulls last, t.id desc",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert!(want.len() > 2, "more matches than the bound of few");
+    let want: Vec<String> = want.iter().map(|s| qed_web::util::slug_path(s)).collect();
+
+    // The page: every match once, in order, and no page without a way on while matches remain.
+    let (mut got, mut walked_empty, mut pages) = (Vec::new(), 0, 0);
+    let mut url = Some("/search?q=&mentions=Real.pi".to_string());
+    while let Some(u) = url.take() {
+        pages += 1;
+        assert!(pages < 200, "the pages never end");
+        let r = a.get(&u).await;
+        assert_eq!(r.status, StatusCode::OK, "{u}");
+        let (rows, next) = page_links(&r.body);
+        let remaining = want.len() - got.len().min(want.len());
+        if rows.is_empty() && remaining > 0 {
+            assert!(
+                next.is_some(),
+                "{u}: an empty page with matches left has no link"
+            );
+        }
+        if r.body
+            .contains("None of the next 20 verified theorems by date match.")
+        {
+            walked_empty += 1;
+            assert!(rows.is_empty(), "{u}");
+            assert!(
+                r.body.contains("The next page goes on with older ones.")
+                    && !r.body.contains("More results reads on")
+                    && !r.body.contains("Try a shorter name"),
+                "{u}: {}",
+                r.body
+            );
+        }
+        if rows.is_empty() && next.is_none() && pages > 1 {
+            assert!(
+                r.body.contains("No more verified theorems match."),
+                "{u}: the last, empty page says so"
+            );
+            assert!(!r.body.contains("Verified theorems, newest first."), "{u}");
+        }
+        got.extend(rows);
+        url = next;
+    }
+    assert_eq!(got, want);
+    assert!(walked_empty > 0, "some stretch of 20 held no match");
+
+    // REST: the same matches, and every short page with a cursor says it walked.
+    let mut cursor: Option<String> = None;
+    let (mut slugs, mut walked) = (Vec::new(), 0);
+    for _ in 0..200 {
+        let q = match &cursor {
+            Some(c) => format!("mentions=Real.pi&limit=5&cursor={c}"),
+            None => "mentions=Real.pi&limit=5".to_string(),
+        };
+        let v = rest(&a, &q).await;
+        let items = v["items"].as_array().unwrap();
+        slugs.extend(
+            items
+                .iter()
+                .map(|i| qed_web::util::slug_path(i["slug"].as_str().unwrap())),
+        );
+        cursor = v["next_cursor"].as_str().map(String::from);
+        if items.len() < 5 && cursor.is_some() {
+            assert_eq!(v["walked"], json!(20), "{v}");
+            walked += 1;
+        } else {
+            assert!(v.get("walked").is_none(), "{v}");
+        }
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(slugs, want);
+    assert!(walked > 0);
+
+    // MCP: a walked page says so in the answer, in its note and in the tool's description.
+    let mut args = json!({"mentions": ["Real.pi"], "limit": 5});
+    let mut seen = false;
+    for _ in 0..200 {
+        let res = mcp(&a, args.clone()).await;
+        let out = &res["structuredContent"];
+        let n = out["items"].as_array().map(Vec::len).unwrap_or(0);
+        if n < 5 && out["next_cursor"].is_string() {
+            assert_eq!(out["walked"], json!(20), "{out}");
+            assert!(
+                out["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("the list ends only when next_cursor is null"),
+                "{out}"
+            );
+            seen = true;
+        }
+        match out["next_cursor"].as_str() {
+            Some(c) => args["cursor"] = json!(c),
+            None => break,
+        }
+    }
+    assert!(seen, "some MCP page walked");
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let r = a
+        .req(
+            "POST",
+            "/mcp",
+            &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/event-stream"),
+            ],
+            Some(&body.to_string()),
+        )
+        .await;
+    let tools = parse(&r);
+    let search = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "search_theorems")
+        .unwrap()
+        .clone();
+    assert!(
+        search["description"]
+            .as_str()
+            .unwrap()
+            .contains("an empty page is not the end of the list until next_cursor is null"),
+        "{search}"
+    );
+    assert!(
+        search["outputSchema"]["properties"]["next_cursor"]["description"]
+            .as_str()
+            .unwrap_or("")
+            .replace('\n', " ")
+            .contains("the list ends only when `next_cursor` is null"),
+        "{search}"
+    );
+    for (doc, text) in [
+        (
+            "skill/qed/SKILL.md",
+            include_str!("../../../skill/qed/SKILL.md"),
+        ),
+        ("docs/mcp.md", include_str!("../../../docs/mcp.md")),
+        (
+            "web/templates/api.html",
+            include_str!("../../../web/templates/api.html"),
+        ),
+    ] {
+        assert!(
+            text.contains("is not the end of the list"),
+            "{doc} says an empty page with next_cursor is not the end"
+        );
+    }
+    db.drop().await;
+}
+
+/// A control character anywhere in `q` is refused where it is, before any query (review round
+/// 3, b R3-2).
+#[tokio::test]
+async fn a_control_character_in_the_query_is_refused_where_it_is() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    // REST bounds every text input before it parses it: a NUL is refused there, as a NUL.
+    let r = a.get("/api/v1/theorems?q=x%00y").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert!(r.headers.get("retry-after").is_none());
+    assert!(r.body.contains("NUL"), "{}", r.body);
+    let e = rest_error(&a, "q=x%01y", StatusCode::BAD_REQUEST).await;
+    assert_eq!(e["at"], 2, "{e}");
+    assert!(e["message"].as_str().unwrap().contains("U+0001"), "{e}");
+    let r = a.get("/search?q=prime%00").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("U+0000, at character 6"), "{}", r.body);
+    let r = a.get("/search?q=prime%01").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("U+0001, at character 6"), "{}", r.body);
+    db.drop().await;
+}

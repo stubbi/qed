@@ -34,6 +34,12 @@ pub struct Config {
     pub repo_url: String,
     /// Where finished step logs are.
     pub blobs: Option<Blobs>,
+    /// The statement timeout of the site's connections, as the pool was opened with it.
+    pub statement_timeout_ms: u64,
+    /// The lock timeout of the site's connections.
+    pub lock_timeout_ms: u64,
+    /// What one page of a list by date may read. The defaults in production; tests lower them.
+    pub list_bounds: qed_core::read::query::Bounds,
 }
 
 /// The blob store the worker writes logs, exports and attestations to.
@@ -152,6 +158,9 @@ impl Config {
                 }),
                 None => var("QED_BLOB_DIR").map(|d| Blobs::Local(d.into())),
             },
+            statement_timeout_ms: crate::STATEMENT_TIMEOUT_MS,
+            lock_timeout_ms: crate::LOCK_TIMEOUT_MS,
+            list_bounds: Default::default(),
         })
     }
 
@@ -179,6 +188,9 @@ impl Config {
             ip_salt: "test".into(),
             repo_url: "https://github.com/stubbi/qed".into(),
             blobs: None,
+            statement_timeout_ms: crate::STATEMENT_TIMEOUT_MS,
+            lock_timeout_ms: crate::LOCK_TIMEOUT_MS,
+            list_bounds: Default::default(),
         }
     }
 

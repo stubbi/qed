@@ -414,6 +414,11 @@ pub enum PageError {
         links: Vec<(String, String)>,
     },
     BadRequest(String),
+    /// A search the database stopped at the statement timeout, with the ways to narrow it.
+    SearchStopped {
+        after: String,
+        steps: String,
+    },
     Db(sqlx::Error),
 }
 
@@ -447,6 +452,7 @@ impl PageError {
 
     pub fn render(self, st: &AppState, path: &str) -> Response {
         let mut near: Vec<(String, String)> = vec![];
+        let mut retry = false;
         let (status, heading, message) = match self {
             PageError::NotFound { what, hint, links } => {
                 near = links;
@@ -457,27 +463,41 @@ impl PageError {
                 "The request could not be read".into(),
                 m,
             ),
-            PageError::Db(e) if crate::metrics::is_statement_timeout(&e) => {
-                tracing::warn!(error = %e, path, "a statement was stopped at the statement timeout");
-                crate::metrics::statement_timeout(crate::metrics::Surface::Page);
-                (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "This search took too long".into(),
-                    format!(
-                        "QED stopped it after {} s. Narrow it: add a word, a project or a field, or a rarer constant. Sent again unchanged, it takes as long.",
-                        crate::STATEMENT_TIMEOUT_MS / 1000
-                    ),
-                )
-            }
-            PageError::Db(e) => {
-                tracing::error!(error = %e, path, "database error");
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "The registry database did not answer".into(),
-                    "Try again in a minute. The status page says whether the database is up."
-                        .into(),
-                )
-            }
+            PageError::SearchStopped { after, steps } => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "This search took too long".into(),
+                format!(
+                    "QED stopped it after {after}. Narrow it: {steps}. Sent again unchanged, it will likely take as long."
+                ),
+            ),
+            PageError::Db(e) => match crate::metrics::Stop::of(&e) {
+                Some(stop) => {
+                    crate::metrics::stopped(stop, crate::metrics::Surface::Page, &e);
+                    retry = true;
+                    let message = match stop {
+                        crate::metrics::Stop::Lock => {
+                            "This page waited too long for a table another task holds. Try again in a minute."
+                        }
+                        crate::metrics::Stop::Statement => {
+                            "It did not answer in time, so QED stopped this page. Try again in a minute. The status page says whether the database is up."
+                        }
+                    };
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "The registry database is busy".into(),
+                        message.into(),
+                    )
+                }
+                None => {
+                    tracing::error!(error = %e, path, "database error");
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "The registry database did not answer".into(),
+                        "Try again in a minute. The status page says whether the database is up."
+                            .into(),
+                    )
+                }
+            },
         };
         let meta = Meta::new(st, path, &heading, &message).noindex();
         let page = ErrorPage {
@@ -494,7 +514,14 @@ impl PageError {
                 ])
                 .collect(),
         };
-        html_status(&page, Some("noindex, follow"), status)
+        let mut resp = html_status(&page, Some("noindex, follow"), status);
+        if retry {
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("60"),
+            );
+        }
+        resp
     }
 }
 

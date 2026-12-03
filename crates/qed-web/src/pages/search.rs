@@ -10,7 +10,7 @@ use qed_core::read::theorems::{self, RecentKey, Sort};
 use qed_core::read::{fields, query, registry, search, stats};
 use serde::Deserialize;
 
-use super::{Chrome, Meta, PageResult, Row, html};
+use super::{Chrome, Meta, PageError, PageResult, Row, html};
 use crate::api;
 use crate::state::Shared;
 use crate::util;
@@ -131,6 +131,9 @@ pub struct Results {
     pub error: Option<Refused>,
     /// With `mentions:`: how many listed theorems it could not search.
     pub unsearched: Option<String>,
+    /// The page came from a walk that stopped at its bound: it may be short or empty, and the
+    /// next page reads on.
+    pub walked: bool,
 }
 
 /// The address of a search: its words and its filters as parameters, in a fixed order.
@@ -220,6 +223,8 @@ fn address_lists(
 }
 
 pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Response {
+    // How the search could read less, once it is read: a search the database stops says so.
+    let mut narrowing = api::Narrowing::default();
     let r: PageResult = async {
         let statement_mode = q.mode.as_deref() == Some("statement");
         let partial = q.partial.as_deref() == Some("1");
@@ -250,6 +255,7 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         };
         let filters = search.as_ref().map(|s| s.filters.clone()).unwrap_or_default();
         let words = search.as_ref().map(|s| s.parsed.words.clone()).unwrap_or_default();
+        narrowing = api::Narrowing::of(&words, &filters);
         // Qualifiers typed in the box move to the address, where the form's lists and the
         // removable filters read them.
         if let Some(s) = &search
@@ -288,7 +294,7 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
             };
             (r.rows, count, r.next.map(|k| k.encode()))
         } else {
-            let page = theorems::date_page_of(&st.db, &filters, Sort::FirstVerified, after.as_deref().and_then(RecentKey::decode), PAGE + 1).await?;
+            let page = theorems::date_page_within(&st.db, &filters, Sort::FirstVerified, after.as_deref().and_then(RecentKey::decode), PAGE + 1, st.cfg.list_bounds).await?;
             let more = page.rows.len() as i64 > PAGE;
             walked = page.resume.is_some() && !more;
             let rows: Vec<_> = page.rows.into_iter().take(PAGE as usize).collect();
@@ -311,11 +317,12 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
             let count = match total {
                 Some(n) => format!("{}, newest first.", util::plural(n, "verified theorem", "verified theorems")),
                 None if walked => format!(
-                    "{} of the next {} verified theorems by date match. More results reads on.",
+                    "{} of the next {} verified theorems by date match. The next page goes on with older ones.",
                     if rows.is_empty() { "None".to_string() } else { util::n(rows.len() as i64) },
-                    util::n(query::WALK_ROWS)
+                    util::n(st.cfg.list_bounds.walk)
                 ),
                 None if rows.is_empty() && first_page => "No verified theorem matches.".to_string(),
+                None if rows.is_empty() => "No more verified theorems match.".to_string(),
                 None => "Verified theorems, newest first.".to_string(),
             };
             (rows, count, next)
@@ -385,6 +392,7 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
             chips,
             error,
             unsearched,
+            walked,
         };
         if partial {
             let body = results.render().unwrap_or_default();
@@ -436,6 +444,23 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         Ok(html(&page_view, robots))
     }
     .await;
+    let r = r.map_err(|e| match e {
+        PageError::Db(db) if crate::metrics::is_statement_timeout(&db) => match narrowing.steps() {
+            Some(steps) => {
+                crate::metrics::stopped(
+                    crate::metrics::Stop::Statement,
+                    crate::metrics::Surface::Page,
+                    &db,
+                );
+                PageError::SearchStopped {
+                    after: api::duration(st.cfg.statement_timeout_ms),
+                    steps: steps.page,
+                }
+            }
+            None => PageError::Db(db),
+        },
+        e => e,
+    });
     r.unwrap_or_else(|e| e.render(&st, "/search"))
 }
 
