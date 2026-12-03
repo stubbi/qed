@@ -95,6 +95,14 @@ pub struct McpPage {
     pub origin: String,
     /// Every tool: its name and what it does.
     pub tools: Vec<(String, String)>,
+    /// What `detail: concise` sends of a theorem, from the marks on its type.
+    pub concise: Vec<&'static str>,
+}
+
+/// What `detail: concise` sends of a theorem, from the marks on its type.
+pub fn concise_theorem() -> Vec<&'static str> {
+    use crate::select::Selectable;
+    crate::responses::TheoremItem::shape().concise_fields()
 }
 
 /// Every MCP tool this server offers with its description, in the order `tools/list` gives them.
@@ -128,6 +136,7 @@ pub async fn mcp_page(st: &Shared) -> Response {
             chrome: Chrome::new(st, "api", vec![]),
             origin: st.cfg.origin.clone(),
             tools: mcp_tools(st),
+            concise: concise_theorem(),
         },
         None,
     )
@@ -341,7 +350,8 @@ pub async fn page_markdown(
                 md.push_str(&format!("- {name}: {description}\n"));
             }
             md.push_str(&format!(
-                "\nEvery tool checks its arguments against its input schema and answers with structured content that matches its output schema. A failed call sets isError and returns error with code, message and next.\n\nThe tools that return theorems, runs and projects take detail, concise or full. Lists are concise unless asked otherwise, single reads full; each tool's input schema says what concise sends. Every theorem keeps status, checked_at and polarity. A batch counts one request per item against the 300 MCP requests a minute.\n\nResources: {o}/t/{{project}}/{{name}} as markdown.\n"
+                "\nEvery tool checks its arguments against its input schema and answers with structured content that matches its output schema. A failed call sets isError and returns error with code, message and next.\n\nThe tools that return theorems, runs, projects and submissions take detail, concise or full. Lists are concise unless asked otherwise, single reads full; each tool's input schema says what concise sends. A concise theorem has {concise}. Since issue #7 the list tools answer concise items: pass detail full for the earlier shape, with slug, verification, summary, the dates and kernel counts. A batch counts one request per item against the 300 MCP requests a minute.\n\nResources: {o}/t/{{project}}/{{name}} as markdown.\n",
+                concise = crate::select::words(&concise_theorem())
             ));
             md
         }

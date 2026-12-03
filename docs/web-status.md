@@ -75,8 +75,8 @@ Not done for scale:
   not fit, naming the argument and what it must be. The REST API refuses unknown query parameters
   and names the ones it takes.
 - Field selection (issue #7): every REST read of records takes `fields`, and the MCP tools that
-  return theorems, runs and projects take `detail` (`concise` for lists, `full` for single reads by
-  default). Status, `checked_at` and `polarity` stay in every theorem shape. A record type marks on
+  return theorems, runs, projects and submissions take `detail` (`concise` for lists, `full` for
+  single reads by default). Status, `checked_at` and `polarity` stay in every theorem shape. A record type marks on
   its own fields which are always sent and which are concise (`crates/qed-web/src/select.rs`); the
   valid names, the OpenAPI `fields` parameter, the `required` lists and the MCP output schemas
   follow from those marks, so a new field needs no other change to be selectable.

@@ -1307,3 +1307,42 @@ async fn batch_bodies_take_field_arrays_and_keep_misses_small() {
     assert!(json(&r)["error"]["did_you_mean"][0]["api_url"].is_string());
     db.drop().await;
 }
+
+/// A theorem's concise and always-sent fields are the same in a list item and in a record, and
+/// the docs agents read name each concise field (review round 1, R1-8).
+#[test]
+fn concise_fields_agree_and_the_docs_name_them() {
+    let item = r::TheoremItem::shape();
+    let record = r::TheoremRecord::shape();
+    assert_eq!(item.concise_fields(), record.concise_fields());
+    assert_eq!(item.always, record.always);
+    let mcp = include_str!("../../../docs/mcp.md");
+    let skill = include_str!("../../../skill/qed/SKILL.md");
+    let detail = mcp
+        .split("## Detail")
+        .nth(1)
+        .and_then(|s| s.split("\n## ").next())
+        .expect("docs/mcp.md has a Detail section");
+    for (shape, docs) in [
+        (
+            item,
+            vec![("docs/mcp.md", detail), ("skill/qed/SKILL.md", skill)],
+        ),
+        (
+            r::VerificationRecord::shape(),
+            vec![("docs/mcp.md", detail)],
+        ),
+        (r::Project::shape(), vec![("docs/mcp.md", detail)]),
+        (r::Submission::shape(), vec![("docs/mcp.md", detail)]),
+    ] {
+        for f in shape.concise_fields() {
+            for (doc, text) in &docs {
+                assert!(
+                    text.contains(&format!("`{f}`")),
+                    "{doc} does not name the concise field {f} of a {}",
+                    shape.record
+                );
+            }
+        }
+    }
+}

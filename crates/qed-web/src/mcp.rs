@@ -349,7 +349,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "search_theorems",
-            "Search Lean theorems that QED verified, by a Lean name (whole, its start or its last part) or by words in names, statements and docstrings. Without a query, theorems come newest first. Each result has its name, project, page, statement, status, polarity, checked_at (the date of the run behind the status) and non-standard axioms; detail full adds the ids, dates and kernel counts, the verification behind it, and summary: one sentence to report. polarity: disproof means QED verified that the statement the name refers to does not hold; report it as a disproof of that name, never as the name verified. QED ranks at most 2,000 matches by words; total_is_lower_bound says when more match, and next_cursor gives the next page.",
+            format!("Search Lean theorems that QED verified, by a Lean name (whole, its start or its last part) or by words in names, statements and docstrings. Without a query, theorems come newest first. Each result has {}; checked_at is the date of the run behind the status. detail full adds the ids, dates and kernel counts, the verification behind it, and summary: one sentence to report. polarity: disproof means QED verified that the statement the name refers to does not hold; report it as a disproof of that name, never as the name verified. QED ranks at most 2,000 matches by words; total_is_lower_bound says when more match, and next_cursor gives the next page.", words(&r::TheoremItem::shape().concise_fields())),
             input_detail::<SearchArgs>("concise", r::TheoremItem::shape(), None),
         )
         .with_title("Search verified theorems")
@@ -405,7 +405,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("List a project's theorems")),
         Tool::new(
             "list_projects",
-            "Every project with verified theorems: its slug, name, page and counts; detail full adds its repository, licence, source, and latest verified commit and toolchain.",
+            format!("Every project with verified theorems, each with {}; detail full adds its repository, licence, source, and latest verified commit and toolchain.", words(&r::Project::shape().concise_fields())),
             input_detail::<ProjectsArgs>("concise", r::Project::shape(), None),
         )
         .with_title("List projects")
