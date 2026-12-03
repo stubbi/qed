@@ -898,6 +898,7 @@ pub async fn theorem_json(
             statement: pair_file(up, "statement_path"),
             proof: pair_file(up, "proof_path"),
         }),
+        use_it: listed.then(|| use_json(&t)),
         credit: t.candidate_credit.as_ref().map(|c| r::Credit {
             as_recorded_by_repository: c.clone(),
             note: "The repository's own record. QED did not check it.",
@@ -956,6 +957,35 @@ pub async fn theorem_json(
             util::seg(&t.name)
         )),
     })
+}
+
+/// A listed theorem's `use`: the lines its page shows under "Use it" (`crate::lake`).
+fn use_json(t: &theorems::TheoremDetail) -> r::UseIt {
+    use crate::lake::NoRequire;
+    let u = crate::lake::for_theorem(t);
+    let mut note = match u.no_require {
+        None => format!(
+            "Add require_toml to lakefile.toml, or require_lean to lakefile.lean, then run `{}`. Put lean_toolchain in the project's lean-toolchain file and import in a Lean file.",
+            u.update.as_deref().unwrap_or("lake update")
+        ),
+        Some(NoRequire::Pair) => "This record is a challenge and a solution checked against each other. Their files are not a Lean library, so no project can require them. pair_files or the run's files hold them.".to_string(),
+        Some(NoRequire::NoRepository) => "QED has no repository address for this project, so require_toml and require_lean are null.".to_string(),
+        Some(NoRequire::NoCommit) => "QED has no commit for this record, so require_toml and require_lean are null.".to_string(),
+        Some(NoRequire::NoPackage) => "The run behind this record has no Lake package name: it ran before QED recorded one, or QED could not read the name from the project's lakefile. QED does not guess it, so require_toml and require_lean are null. The name is the `name` in lakefile.toml, or the name after `package` in lakefile.lean, at the commit in `commit`.".to_string(),
+    };
+    if !u.pair() && (u.import.is_none() || u.check.is_none()) {
+        note.push_str(" A null import or check means that Lean source cannot spell the module or the name, or that QED has no module for it.");
+    }
+    r::UseIt {
+        library: !u.pair(),
+        package: u.package,
+        require_toml: u.require_toml,
+        require_lean: u.require_lean,
+        import: u.import,
+        check: u.check,
+        lean_toolchain: u.lean_toolchain,
+        note,
+    }
 }
 
 /// Model reviews as theorem records carry them: beside `status`, never part of it (ADR 0001).

@@ -143,6 +143,10 @@ pub struct TheoremPage {
     pub badge_md: String,
     pub badge_html: String,
     pub check: String,
+    /// How to depend on it from another Lake project (`crate::lake`).
+    pub use_it: crate::lake::Use,
+    /// For a pair: its files, each with a label, a path and the address to read it at.
+    pub use_files: Vec<(String, String, String)>,
     pub api_href: String,
     pub md_href: String,
     pub pair: bool,
@@ -574,6 +578,30 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         "<a href=\"{url}\"><img src=\"{badge_url}\" alt=\"{badge_alt}\" height=\"20\"></a>"
     );
     let check = check_commands(st, t, &toolchain, pair);
+    let use_it = crate::lake::for_theorem(t);
+    let use_files: Vec<(String, String, String)> = if !use_it.pair() {
+        vec![]
+    } else if t.candidate_has_files == Some(true) {
+        let v = t.verification_id.map(|v| v.to_string()).unwrap_or_default();
+        [
+            ("Statement file", "Challenge.lean"),
+            ("Proof file", "Solution.lean"),
+        ]
+        .iter()
+        .map(|(label, f)| {
+            (
+                label.to_string(),
+                f.to_string(),
+                format!("/api/v1/verifications/{v}/files/{f}"),
+            )
+        })
+        .collect()
+    } else {
+        pair_files
+            .iter()
+            .filter_map(|(label, path, href)| Some((label.clone(), path.clone(), href.clone()?)))
+            .collect()
+    };
     let title_text = t
         .title
         .clone()
@@ -733,6 +761,8 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         badge_md,
         badge_html,
         check,
+        use_it,
+        use_files,
         api_href: format!(
             "/api/v1/theorems/{}/{}",
             util::seg(&t.project_slug),
@@ -1007,10 +1037,68 @@ fn theorem_markdown(st: &Shared, t: &TheoremDetail, p: &TheoremPage) -> String {
             md.push_str(&format!("- {}{}\n", st.cfg.origin, d.href));
         }
     }
+    md.push_str(&use_markdown(st, p));
     md.push_str(&format!(
         "\n## Cite\n\n```bibtex\n{}\n```\n\n## Check it yourself\n\n```sh\n{}```\n",
         p.bibtex, p.check
     ));
+    md
+}
+
+/// The "Use it" section of the markdown form, with the lines the page shows.
+fn use_markdown(st: &Shared, p: &TheoremPage) -> String {
+    let u = &p.use_it;
+    let mut md = String::from("\n## Use it\n\n");
+    if u.pair() {
+        md.push_str("This record is a challenge and a solution that QED checked against each other. Their files are not a Lean library, so another project cannot require them.\n");
+        for (label, path, href) in &p.use_files {
+            md.push_str(&format!("\n- {label}: {path}, {}", st.cfg.url(href)));
+        }
+        if !p.use_files.is_empty() {
+            md.push('\n');
+        }
+        return md;
+    }
+    if let (Some(toml), Some(lean)) = (&u.require_toml, &u.require_lean) {
+        md.push_str(&format!(
+            "Add {} to your Lake project at the commit QED verified.\n\nlakefile.toml:\n\n```toml\n{toml}\n```\n\nlakefile.lean:\n\n```lean\n{lean}\n```\n",
+            p.project
+        ));
+        if let Some(up) = &u.update {
+            md.push_str(&format!("\nThen `{up}` fetches it.\n"));
+        }
+    }
+    match u.why() {
+        "no_package" => md.push_str(&format!(
+            "The run behind this record has no package name for {}: it ran before QED recorded one, or QED could not read the name from the project's lakefile. QED does not guess it, so there is no require entry here. The name is the `name` in lakefile.toml, or the name after `package` in lakefile.lean, at commit {}.\n",
+            p.project,
+            p.commit.as_deref().unwrap_or_default()
+        )),
+        "no_repository" => md.push_str(&format!(
+            "QED has no repository address for {}, so it shows no require entry.\n",
+            p.project
+        )),
+        "no_commit" => {
+            md.push_str("QED has no commit for this record, so it shows no require entry.\n")
+        }
+        _ => {}
+    }
+    let file: Vec<&str> = [&u.import, &u.check]
+        .into_iter()
+        .filter_map(|l| l.as_deref())
+        .collect();
+    if !file.is_empty() {
+        md.push_str(&format!(
+            "\nIn a Lean file of your project:\n\n```lean\n{}\n```\n",
+            file.join("\n")
+        ));
+    }
+    if let Some(tc) = &u.lean_toolchain {
+        md.push_str(&format!(
+            "\nLake builds a dependency with your project's Lean version. {} at this commit needs `{tc}`, the line in its own lean-toolchain file, so put the same line in yours.\n",
+            p.project
+        ));
+    }
     md
 }
 

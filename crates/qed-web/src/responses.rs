@@ -180,6 +180,32 @@ pub struct PairFiles {
     pub proof: Option<PairFile>,
 }
 
+/// The lines that put a listed theorem to use in another Lake project, as the theorem page shows
+/// them. A line is null when QED cannot write it; `note` says why.
+#[derive(Serialize, JsonSchema)]
+pub struct UseIt {
+    /// The Lake package name the project's lakefile declares at `commit`, as QED's run read it.
+    /// Null for a pair, for a run made before QED recorded it, and when QED could not read it from
+    /// the lakefile. QED never guesses it.
+    pub package: Option<String>,
+    /// A `[[require]]` table for lakefile.toml with `name`, `git` and `rev`, pinned to `commit`.
+    pub require_toml: Option<String>,
+    /// The same for lakefile.lean: `require <package> from git "<repository>" @ "<commit>"`.
+    pub require_lean: Option<String>,
+    /// `import <module>`: the module that declares the theorem.
+    pub import: Option<String>,
+    /// `#check @<name>`, which prints the statement once the module is imported.
+    pub check: Option<String>,
+    /// The line for the depending project's `lean-toolchain` file: the toolchain QED verified the
+    /// project with, which is the line in the project's own `lean-toolchain`. Null for a pair.
+    pub lean_toolchain: Option<String>,
+    /// False for a challenge and solution pair: its files are not a library, and `pair_files` or
+    /// the run's files hold them.
+    pub library: bool,
+    /// What to do with the lines, or why a line is null.
+    pub note: String,
+}
+
 /// Who a repository credits for a pair, as it records it.
 #[derive(Serialize, JsonSchema)]
 pub struct Credit {
@@ -311,6 +337,10 @@ pub struct TheoremRecord {
     pub environment: Environment,
     pub commit: Option<String>,
     pub pair_files: Option<PairFiles>,
+    /// How to depend on the theorem from another Lake project, pinned to `commit`. Null when the
+    /// theorem is not listed.
+    #[serde(rename = "use")]
+    pub use_it: Option<UseIt>,
     pub credit: Option<Credit>,
     pub project_info: ProjectInfo,
     pub source: SourceInfo,
