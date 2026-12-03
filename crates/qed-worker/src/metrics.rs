@@ -6,7 +6,7 @@ use prometheus::{
     Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
     TextEncoder,
 };
-use qed_core::run::StepRecord;
+use qed_core::run::{StepRecord, StepVerdict};
 
 pub static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::new);
 
@@ -58,6 +58,18 @@ static JOBS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
         .expect("valid metric"),
     )
 });
+static LAKE_PACKAGE: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register(
+        IntCounterVec::new(
+            Opts::new(
+                "qed_lake_package_total",
+                "Project runs whose fetch step passed, by whether the sandboxed lakefile reader gave a package name",
+            ),
+            &["outcome"],
+        )
+        .expect("valid metric"),
+    )
+});
 static HEAD: LazyLock<IntGauge> = LazyLock::new(|| {
     register(
         IntGauge::new(
@@ -75,6 +87,7 @@ pub fn init() {
     LazyLock::force(&RUN_SECONDS);
     LazyLock::force(&STEP_SECONDS);
     LazyLock::force(&JOBS);
+    LazyLock::force(&LAKE_PACKAGE);
     LazyLock::force(&HEAD);
 }
 
@@ -91,6 +104,28 @@ pub fn step_finished(s: &StepRecord) {
     STEP_SECONDS
         .with_label_values(&[kind.as_str(), s.verdict.as_str()])
         .observe(s.wall_ms as f64 / 1000.0);
+}
+
+/// Count whether a project run's `fetch:source` step recorded the package name its lakefile
+/// declares. A theorem page writes a `require` entry only with one, so a reader that fails in every
+/// run (an image without the subcommand, a sandbox that refuses it) shows here before users notice.
+pub fn lake_package(steps: &[StepRecord]) {
+    if let Some(outcome) = lake_package_outcome(steps) {
+        LAKE_PACKAGE.with_label_values(&[outcome]).inc();
+    }
+}
+
+/// `named` or `none` for a project run whose `fetch:source` step passed; nothing for a run that
+/// never fetched.
+fn lake_package_outcome(steps: &[StepRecord]) -> Option<&'static str> {
+    let fetch = steps
+        .iter()
+        .find(|s| s.name == "fetch:source" && s.verdict == StepVerdict::Ok)?;
+    Some(if fetch.outputs.contains_key("lake_package") {
+        "named"
+    } else {
+        "none"
+    })
 }
 
 pub fn head_signed(seq: u64) {
@@ -114,7 +149,14 @@ pub fn render() -> String {
 /// Serve `/metrics` and `/healthz` on `addr`.
 pub async fn serve(addr: String) -> anyhow::Result<()> {
     use axum::{Router, routing::get};
-    let _ = (&*RUNS, &*RUN_SECONDS, &*STEP_SECONDS, &*JOBS, &*HEAD);
+    let _ = (
+        &*RUNS,
+        &*RUN_SECONDS,
+        &*STEP_SECONDS,
+        &*JOBS,
+        &*LAKE_PACKAGE,
+        &*HEAD,
+    );
     let app = Router::new()
         .route("/metrics", get(|| async { render() }))
         .route("/healthz", get(|| async { "ok" }));
@@ -141,5 +183,49 @@ mod tests {
         let text = super::render();
         assert!(text.contains("qed_runs_total{result=\"pass\"} 1"));
         assert!(text.contains("qed_log_head_seq 3"));
+    }
+
+    #[test]
+    fn project_fetches_count_whether_they_named_the_package() {
+        use qed_core::run::{StepKind, StepRecord, StepVerdict};
+        let step = |name: &str, verdict: StepVerdict, package: Option<&str>| StepRecord {
+            idx: 0,
+            name: name.into(),
+            kind: StepKind::Fetch,
+            command: vec![],
+            image: String::new(),
+            sandbox: "none".into(),
+            started_at: String::new(),
+            finished_at: String::new(),
+            wall_ms: 0,
+            cpu_ms: 0,
+            peak_memory_bytes: 0,
+            exit_code: Some(0),
+            signal: None,
+            verdict,
+            counts: true,
+            reason: String::new(),
+            log: None,
+            outputs: package
+                .map(|p| [("lake_package".to_string(), serde_json::json!(p))].into())
+                .unwrap_or_default(),
+        };
+        let outcome = |steps: &[StepRecord]| super::lake_package_outcome(steps);
+        assert_eq!(
+            outcome(&[step("fetch:source", StepVerdict::Ok, Some("mathlib"))]),
+            Some("named")
+        );
+        assert_eq!(
+            outcome(&[step("fetch:source", StepVerdict::Ok, None)]),
+            Some("none")
+        );
+        // A fetch that failed never ran the reader to the end; a run with no fetch step is no project.
+        assert_eq!(
+            outcome(&[step("fetch:source", StepVerdict::Fault, None)]),
+            None
+        );
+        assert_eq!(outcome(&[step("build", StepVerdict::Ok, None)]), None);
+        super::lake_package(&[step("fetch:source", StepVerdict::Ok, None)]);
+        assert!(super::render().contains("qed_lake_package_total{outcome=\"none\"} 1"));
     }
 }

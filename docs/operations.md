@@ -99,10 +99,14 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 | `qed_step_seconds` | histogram | `kind`, `verdict` |
 | `qed_jobs` | gauge | `kind`, `state` |
 | `qed_log_head_seq` | gauge | |
+| `qed_lake_package_total` | counter | `outcome`: `named` or `none`, for each project run whose fetch step passed |
 
 Alerts to add in `stubbi/cloud`: no head signed for two intervals; `qed_jobs{state="queued"}`
 growing for an hour with no `qed_runs_total` increase; a run share of `fault` above 20 % over an
-hour; `verify-log` failing (run it as a CronJob).
+hour; `verify-log` failing (run it as a CronJob); a share of `qed_lake_package_total{outcome="none"}`
+above 50 % over an hour with at least 10 project runs. A project's lakefile almost always names its
+package, so that share means the sandboxed lakefile reader fails in most runs, and new theorem pages
+show no `require` entry. The fetch step's log says why (`[qed: the lakefile reader stopped …]`).
 
 Logs are JSON lines from `tracing`. OpenTelemetry traces are not wired yet.
 

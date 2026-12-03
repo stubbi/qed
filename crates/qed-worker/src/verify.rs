@@ -272,6 +272,9 @@ async fn run_created(
     }
     tx.commit().await?;
     crate::metrics::run_finished(att.claim.result.as_str(), started.elapsed().as_secs_f64());
+    if matches!(att.subject, qed_core::attestation::Subject::Project(_)) {
+        crate::metrics::lake_package(&att.steps);
+    }
     tracing::info!(candidate = %external_id, run = %run_id, result = att.claim.result.as_str(), seq = recorded.log_entry.seq,
         attestation = %att.attestation_sha256, "recorded");
     Ok(())
