@@ -285,7 +285,9 @@ pub const MAX_LAKE_PACKAGE: usize = 100;
 /// ASCII keeps combining marks and right-to-left letters, which change how text around them looks,
 /// out of every place the name is shown. A name may not start with `?`: Lake writes such a name
 /// into `lake-manifest.json` without `«»` (Lean's `Name.toString` takes it for pseudo-syntax) and
-/// then cannot read its own manifest back, so no project can depend on it.
+/// then cannot read its own manifest back, so no project can depend on it. Nor may it be `_hyg`:
+/// Lean reads a name whose last part is `_hyg` as one with macro scopes (`Name.hasMacroScopes`), and
+/// a lakefile.lean that requires it stops with an internal error, bare or in `«»`.
 ///
 /// Such a name means the same simple Lean name in every form a reader writes it: `name = "…"` in
 /// lakefile.toml (Lake reads it with `stringToLegalOrSimpleName`, and without a dot or `«` the
@@ -300,6 +302,7 @@ pub fn lake_package_ok(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '\'' | '!' | '?'))
         && !name.bytes().all(|b| b.is_ascii_digit())
         && !name.starts_with('?')
+        && name != "_hyg"
 }
 
 #[cfg(test)]
@@ -318,6 +321,9 @@ mod tests {
             "4ever",
             "foo!",
             "x?",
+            "_x",
+            "_inaccessible",
+            "_hyg2",
         ] {
             assert!(lake_package_ok(ok), "{ok}");
         }
@@ -339,6 +345,7 @@ mod tests {
             "a\u{202e}b",
             "?",
             "?x",
+            "_hyg",
             &"a".repeat(MAX_LAKE_PACKAGE + 1),
         ] {
             assert!(!lake_package_ok(bad), "{bad:?}");
