@@ -78,6 +78,21 @@ pub fn declaration_rows(out: &RunOutput) -> Vec<record::DeclarationRow> {
         .collect()
 }
 
+/// The spec a verify job runs: the candidate's own. A project run also asks its fetch step whether
+/// its commit descends from the commits the project's listed public theorems rest on; the answer,
+/// sealed in the attestation, is the only evidence a rename takes (`qed_core::db::renames`).
+pub async fn spec_for(
+    pool: &sqlx::PgPool,
+    payload: &Value,
+    project_id: Option<Uuid>,
+) -> anyhow::Result<Spec> {
+    let mut spec: Spec = serde_json::from_value(payload["spec"].clone())?;
+    if let (Spec::Project(p), Some(pid)) = (&mut spec, project_id) {
+        p.ancestry = qed_core::db::renames::commits_to_compare(pool, pid, &p.commit).await?;
+    }
+    Ok(spec)
+}
+
 /// Run a verify job. Errors are infrastructure failures: the job is retried with backoff. Every run
 /// that finished is recorded. A pass or fail completes the job; a fault is recorded too, and the job
 /// is tried again after a backoff until its attempts run out.
@@ -92,13 +107,7 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
         return Ok(());
     }
-    let mut spec: Spec = serde_json::from_value(payload["spec"].clone())?;
-    // A project run asks its fetch step whether its commit descends from the commits the project's
-    // listed theorems rest on; the answer, sealed in the attestation, is the only evidence a rename
-    // takes (qed_core::db::renames).
-    if let (Spec::Project(p), Some(pid)) = (&mut spec, project_id) {
-        p.ancestry = qed_core::db::renames::commits_to_compare(&app.pool, pid, &p.commit).await?;
-    }
+    let spec = spec_for(&app.pool, &payload, project_id).await?;
     let prov: Option<Value> =
         sqlx::query_scalar("select claim from provenance where candidate_id = $1 limit 1")
             .bind(candidate_id)
