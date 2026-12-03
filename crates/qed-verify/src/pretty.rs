@@ -3,10 +3,18 @@
 //! The text on a theorem page is the claim, so it is printed here, on the trusted side, from the
 //! same expressions QED hashes: nothing a submission compiled or registered runs to produce it.
 //! It follows Lean's pretty printer with its default options for core notation (`=`, `≠`, `<`,
-//! `≤`, `+`, `-`, `*`, `/`, `%`, `^`, `∣`, `∈`, `::`, `[]`, `¬`, `∧`, `∨`, `↔`, `→`, `∀`, `∃`,
-//! `fun`, numerals), hides implicit and instance arguments, and writes everything else as an
-//! application of the constant's full name. Notation a library or project defines is not applied:
-//! its constants appear by name, so the text never shows what the export does not contain.
+//! `≤`, `+`, `-`, `*`, `/`, `%`, `^`, `∣`, `∈`, `∘`, `::`, `[a, b]`, `(a, b)`, `¬`, `∧`, `∨`, `↔`,
+//! `→`, `∀`, `∃`, `fun`, `if … then … else`, numerals), hides implicit and instance arguments, and
+//! writes everything else as an application of the constant's full name. Notation a library or
+//! project defines is not applied: its constants appear by name, so the text never shows what the
+//! export does not contain. Two departures from Lean's defaults make the text read back as the
+//! same term in Lean (`tests/statements.rs` checks that for every fixture): a coercion shows its
+//! target, `(↑n : Int)`, and field notation (`l.length`) is not used.
+//!
+//! A hidden instance argument can change what notation means: with a project's
+//! `instance : OfNat Nat 2 := ⟨1⟩`, Lean prints `1 = 2` for a true statement. So an application
+//! whose hidden instance mentions a constant the run declared is printed with `@` and every
+//! argument, `1 = @OfNat.ofNat Nat 2 N.two`; see [`Printer::run_meaning`].
 //!
 //! The export shares expressions up to alpha-equivalence, so the binder names and kinds it holds
 //! for a type can be another declaration's. The exporter therefore also writes each declaration's
@@ -16,9 +24,9 @@
 //!
 //! The hashes are untouched: they come from `export.rs`, never from this text.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::export::{Export, Expr, Level};
+use crate::export::{Export, Expr, Kind, Level};
 
 /// Text longer than this ends with `…`. Exports share subterms, so a type printed as a tree can be
 /// far larger than the export.
@@ -28,6 +36,19 @@ const MAX_DEPTH: usize = 400;
 
 const MAX_PREC: u32 = 1024;
 const APP_PREC: u32 = 1023;
+/// Lean's `leadPrec`: a term that starts with a keyword and runs to the end of its group (`∀`,
+/// `∃`, `fun`, `let`, `if`) may stand where this precedence is asked, never as an argument.
+const LEAD_PREC: u32 = 1022;
+
+/// Classes with at most one instance up to equality: an instance of one cannot change a value.
+const SUBSINGLETON_CLASSES: [&str; 6] = [
+    "Decidable",
+    "DecidableEq",
+    "DecidablePred",
+    "DecidableRel",
+    "DecidableLT",
+    "DecidableLE",
+];
 
 /// A binder of a declaration's type as the exporter read it from the environment: its name and its
 /// kind (0 default, 1 implicit, 2 strict implicit, 3 instance), in pre-order.
@@ -38,15 +59,27 @@ pub struct Binder {
 }
 
 /// The type of constant `i` of the export, as Lean would print it, with the declaration's own
-/// binders when they fit.
-pub fn type_text(x: &Export, i: usize, own: Option<&[Binder]>) -> String {
-    let root = x.type_root(i);
+/// binders when they fit. `run` names the constants the run declared (its own modules' and its
+/// fetched packages'); an instance among them is never hidden behind notation.
+pub fn type_text(x: &Export, i: usize, own: Option<&[Binder]>, run: &HashSet<String>) -> String {
+    print_root(x, x.type_root(i), own, run)
+}
+
+/// The value of definition `i`, for a statement that is a `def … : Prop`: what a proof of it
+/// proves.
+pub fn value_text(x: &Export, i: usize, run: &HashSet<String>) -> Option<String> {
+    Some(print_root(x, x.value_root(i)?, None, run))
+}
+
+fn print_root(x: &Export, root: u32, own: Option<&[Binder]>, run: &HashSet<String>) -> String {
     let mut p = Printer {
         x,
         used: 0,
         depth: 0,
         counts: HashMap::new(),
         own: None,
+        run,
+        mentions: HashMap::new(),
     };
     if let Some(b) = own
         && p.count(root) == b.len()
@@ -83,6 +116,9 @@ struct Printer<'a> {
     depth: usize,
     counts: HashMap<u32, usize>,
     own: Option<&'a [Binder]>,
+    run: &'a HashSet<String>,
+    /// Whether an expression mentions a constant of `run`, by expression index.
+    mentions: HashMap<u32, bool>,
 }
 
 /// A bound variable: its display name and its binder's type.
@@ -102,31 +138,84 @@ fn taken(scope: &Scope, n: &str) -> bool {
 enum View {
     Atom,
     App(Sub, Vec<Sub>),
+    /// `@f a b c`: every argument shown.
+    Explicit(Sub, Vec<Sub>),
     Infix {
         op: &'static str,
         prec: u32,
         lhs: (Sub, u32),
         rhs: (Sub, u32),
     },
+    /// Binary notation applied to more arguments: `(f ∘ g) x`.
+    OverApplied {
+        op: &'static str,
+        lhs: (Sub, u32),
+        rhs: (Sub, u32),
+        extra: Vec<Sub>,
+    },
     Prefix {
         op: &'static str,
         prec: u32,
         arg: (Sub, u32),
     },
+    /// A non-dependent `∀`, written `a → b` (`infixr:25`).
+    Arrow,
+    /// `∀`, `let`: a leading term that runs to the end of its group.
     Binder,
+    /// `fun x => b`: leading too, but Lean takes it as an argument (`P fun x => b`).
+    Lambda,
     Exists(Sub),
+    /// `if c then t else e`.
+    Ite(Sub, Sub, Sub),
+    /// `if h : c then t else e`, from `dite c (fun h => t) (fun h => e)`.
+    Dite(Sub, Sub, Sub),
+    /// `(a, b, c)`.
+    Tuple(Vec<Sub>),
+    /// `[a, b, c]`.
+    List(Vec<Sub>),
+    /// `(↑a : T)`: the coerced term, and its target as a term or a name.
+    Coe(Sub, Target),
+    /// A raw natural number literal outside a numeral, `nat_lit 2`: where a numeral would read
+    /// back as `OfNat.ofNat 2`.
+    RawNat(u32),
+}
+
+enum Target {
+    Term(Sub),
+    Name(&'static str),
 }
 
 impl View {
     fn prec(&self) -> u32 {
         match self {
-            View::Atom => MAX_PREC,
-            View::App(..) => APP_PREC,
+            View::Atom | View::Tuple(_) | View::List(_) | View::Coe(..) => MAX_PREC,
+            View::App(..) | View::Explicit(..) | View::OverApplied { .. } | View::RawNat(_) => {
+                APP_PREC
+            }
             View::Infix { prec, .. } | View::Prefix { prec, .. } => *prec,
-            View::Binder | View::Exists(_) => 0,
+            View::Arrow => 25,
+            View::Lambda => MAX_PREC,
+            View::Binder | View::Exists(_) | View::Ite(..) | View::Dite(..) => LEAD_PREC,
         }
     }
+
+    /// A leading term runs to the end of its group, so it needs parentheses wherever something
+    /// follows it.
+    fn leading(&self) -> bool {
+        matches!(
+            self,
+            View::Binder | View::Lambda | View::Exists(_) | View::Ite(..) | View::Dite(..)
+        )
+    }
 }
+
+/// Coercion functions Lean marks `@[coe]` in its core and prints as `↑`: the arity, the coerced
+/// argument, and the target, an argument or a name.
+const COERCIONS: &[(&str, usize, usize, Result<usize, &str>)] = &[
+    ("Nat.cast", 3, 2, Ok(0)),
+    ("Int.cast", 3, 2, Ok(0)),
+    ("Fin.val", 2, 1, Err("Nat")),
+];
 
 /// Binary notation: constant, arity, the two explicit arguments, symbol, precedence, associativity
 /// (`l`, `r` or `n`), as Lean's `Init` declares it.
@@ -225,9 +314,25 @@ impl Printer<'_> {
         matches!(self.x.expr(self.strip(s).0), Expr::Binder { lam: true, .. })
     }
 
-    fn view(&mut self, s: Sub) -> View {
-        match self.x.expr(s.0) {
-            Expr::Binder { .. } | Expr::Let(..) => return View::Binder,
+    fn view(&mut self, s: Sub, scope: &Scope) -> View {
+        match *self.x.expr(s.0) {
+            Expr::Binder {
+                lam: false,
+                name,
+                bi,
+                ty,
+                body,
+            } => {
+                let (_, kind, hygienic) = self.binder_at(s.1, name, bi);
+                return if self.arrow(kind, hygienic, ty, body, scope) {
+                    View::Arrow
+                } else {
+                    View::Binder
+                };
+            }
+            Expr::Binder { lam: true, .. } => return View::Lambda,
+            Expr::Let(..) => return View::Binder,
+            Expr::NatLit(k) => return View::RawNat(k),
             Expr::App(..) => {}
             _ => return View::Atom,
         }
@@ -235,13 +340,26 @@ impl Printer<'_> {
         let Some(c) = self.head_const(f) else {
             return View::App(f, args);
         };
+        let c = c.to_string();
+        if self.run_meaning(&c, &args) {
+            return View::Explicit(f, args);
+        }
+        let c = c.as_str();
         for &(name, arity, l, r, op, prec, assoc) in INFIX {
-            if c == name && args.len() == arity {
+            if c == name && args.len() >= arity {
                 let (lp, rp) = match assoc {
                     'l' => (prec, prec + 1),
                     'r' => (prec + 1, prec),
                     _ => (prec + 1, prec + 1),
                 };
+                if args.len() > arity {
+                    return View::OverApplied {
+                        op,
+                        lhs: (args[l], lp),
+                        rhs: (args[r], rp),
+                        extra: args[arity..].to_vec(),
+                    };
+                }
                 return View::Infix {
                     op,
                     prec,
@@ -249,6 +367,52 @@ impl Printer<'_> {
                     rhs: (args[r], rp),
                 };
             }
+        }
+        for &(name, arity, arg, target) in COERCIONS {
+            if c == name && args.len() == arity {
+                let target = match target {
+                    Ok(k) => Target::Term(args[k]),
+                    Err(n) => Target::Name(n),
+                };
+                return View::Coe(args[arg], target);
+            }
+        }
+        match (c, args.len()) {
+            ("ite", 5) => return View::Ite(args[1], args[3], args[4]),
+            ("dite", 5) if self.is_lambda(args[3]) && self.is_lambda(args[4]) => {
+                return View::Dite(args[1], args[3], args[4]);
+            }
+            ("Prod.mk", 4) => {
+                let mut items = vec![args[2]];
+                let mut rest = args[3];
+                loop {
+                    let (g, more) = self.spine(rest);
+                    if self.head_const(g) == Some("Prod.mk") && more.len() == 4 {
+                        items.push(more[2]);
+                        rest = more[3];
+                    } else {
+                        break;
+                    }
+                }
+                items.push(rest);
+                return View::Tuple(items);
+            }
+            ("List.cons", 3) => {
+                let mut items = vec![args[1]];
+                let mut rest = args[2];
+                loop {
+                    let (g, more) = self.spine(rest);
+                    match (self.head_const(g), more.len()) {
+                        (Some("List.cons"), 3) => {
+                            items.push(more[1]);
+                            rest = more[2];
+                        }
+                        (Some("List.nil"), 1) => return View::List(items),
+                        _ => break,
+                    }
+                }
+            }
+            _ => {}
         }
         match (c, args.len()) {
             ("Membership.mem", 5) => View::Infix {
@@ -293,9 +457,15 @@ impl Printer<'_> {
         // Every node costs at least one, so a shared subterm printed many times stops the printer.
         self.used += 1;
         self.depth += 1;
-        let v = self.view(s);
-        let binder = matches!(v, View::Binder | View::Exists(_));
-        let paren = v.prec() < prec && !(binder && tail);
+        let v = self.view(s, scope);
+        // A leading term (`∀ x, p`, `if c then a else b`) at the end of its group needs no
+        // parentheses where its precedence fits; anywhere else it would take in what follows. An
+        // application whose last argument is a `fun` ends in one, as Lean prints it.
+        let paren = if v.leading() || self.ends_in_lambda(&v) {
+            prec > v.prec() || !tail
+        } else {
+            v.prec() < prec
+        };
         let text = self.show(s, v, scope, paren || tail);
         self.depth -= 1;
         if paren { format!("({text})") } else { text }
@@ -313,14 +483,204 @@ impl Printer<'_> {
                 let b = self.at(rhs.0, scope, rhs.1, tail);
                 format!("{a} {op} {b}")
             }
+            View::OverApplied {
+                op,
+                lhs,
+                rhs,
+                extra,
+            } => {
+                let a = self.at(lhs.0, scope, lhs.1, false);
+                let b = self.at(rhs.0, scope, rhs.1, true);
+                let mut out = format!("({a} {op} {b})");
+                let last = extra.len().saturating_sub(1);
+                for (k, e) in extra.into_iter().enumerate() {
+                    out.push(' ');
+                    out.push_str(&self.at(e, scope, MAX_PREC, tail && k == last));
+                }
+                out
+            }
             View::Prefix { op, arg, .. } => {
                 let a = self.at(arg.0, scope, arg.1, tail);
                 format!("{op}{a}")
             }
             View::App(f, args) => self.app(f, &args, scope, tail),
+            View::Explicit(f, args) => {
+                let mut out = format!("@{}", self.at(f, scope, MAX_PREC, false));
+                let last = args.len().saturating_sub(1);
+                for (k, a) in args.into_iter().enumerate() {
+                    out.push(' ');
+                    out.push_str(&self.at(a, scope, MAX_PREC, tail && k == last));
+                }
+                out
+            }
             View::Exists(lam) => self.exists(lam, scope),
-            View::Binder => self.binder(s, scope),
+            View::Arrow | View::Binder | View::Lambda => self.binder(s, scope, tail),
+            View::Ite(c, t, e) => {
+                let c = self.at(c, scope, 0, true);
+                let t = self.at(t, scope, 0, true);
+                let e = self.at(e, scope, 0, true);
+                format!("if {c} then {t} else {e}")
+            }
+            View::Dite(c, t, e) => self.dite(c, t, e, scope),
+            View::Tuple(items) => {
+                let parts: Vec<String> = items
+                    .into_iter()
+                    .map(|i| self.at(i, scope, 0, true))
+                    .collect();
+                format!("({})", parts.join(", "))
+            }
+            View::List(items) => {
+                let parts: Vec<String> = items
+                    .into_iter()
+                    .map(|i| self.at(i, scope, 0, true))
+                    .collect();
+                format!("[{}]", parts.join(", "))
+            }
+            View::RawNat(k) => format!("nat_lit {}", self.x.literal(k)),
+            View::Coe(a, target) => {
+                let a = self.at(a, scope, MAX_PREC, false);
+                let t = match target {
+                    Target::Term(t) => self.at(t, scope, 0, true),
+                    Target::Name(n) => n.to_string(),
+                };
+                format!("(↑{a} : {t})")
+            }
         }
+    }
+
+    /// Whether an application's last shown argument is a `fun`, which Lean prints without
+    /// parentheses there.
+    fn ends_in_lambda(&self, v: &View) -> bool {
+        let (f, args) = match v {
+            View::App(f, args) => (*f, args),
+            View::Explicit(_, args) => return args.last().is_some_and(|a| self.is_lambda(*a)),
+            _ => return false,
+        };
+        let infos = match self.x.expr(f.0) {
+            Expr::Const(n) => self.binder_infos(*n, args.len()),
+            _ => vec![0; args.len()],
+        };
+        args.iter()
+            .zip(infos)
+            .rev()
+            .find(|(_, bi)| *bi == 0)
+            .is_some_and(|(a, _)| self.is_lambda(*a))
+    }
+
+    /// `if h : c then t else e`: both branches bind `h`, to `c` and to `¬c`.
+    fn dite(&mut self, c: Sub, t: Sub, e: Sub, scope: &mut Scope) -> String {
+        let cond = self.at(c, scope, 0, true);
+        let (h, then) = self.branch(t, scope);
+        let (_, els) = self.branch(e, scope);
+        format!("if {h} : {cond} then {then} else {els}")
+    }
+
+    /// A branch of `dite`, `fun h => b`: the name `h` is shown as, and `b`.
+    fn branch(&mut self, lam: Sub, scope: &mut Scope) -> (String, String) {
+        let lam = self.strip(lam);
+        let Expr::Binder {
+            name, bi, ty, body, ..
+        } = *self.x.expr(lam.0)
+        else {
+            return ("h".into(), "…".into());
+        };
+        let (base, _, _) = self.binder_at(lam.1, name, bi);
+        let n = self.fresh(base, scope);
+        scope.push(Var {
+            name: n.clone(),
+            ty: Some(ty),
+        });
+        let next = lam.1 + 1 + self.count(ty);
+        let b = self.at((body, next), scope, 0, true);
+        scope.pop();
+        (n, b)
+    }
+
+    /// Whether the application of `head` to `args` hides an instance that makes its meaning the
+    /// run's: an instance argument mentions a constant the run declared, and the operation is on
+    /// no type the run declared (where the run's instance is the only meaning there is).
+    /// Instances of [`SUBSINGLETON_CLASSES`] cannot change a value and stay hidden. Such an
+    /// application is printed with `@` and every argument (SEC2-04).
+    fn run_meaning(&mut self, head: &str, args: &[Sub]) -> bool {
+        if self.run.is_empty() || self.run.contains(head) {
+            return false;
+        }
+        let Some(n) = self.x.index_of(head) else {
+            return false;
+        };
+        let binders = self.binders_of(self.x.type_root(n), args.len());
+        let on_run_type = args
+            .iter()
+            .zip(&binders)
+            .any(|(a, (bi, _))| matches!(bi, 1 | 2) && self.is_run_type(*a));
+        if on_run_type {
+            return false;
+        }
+        args.iter().zip(&binders).any(|(a, (bi, ty))| {
+            *bi == 3
+                && !ty.is_some_and(|t| {
+                    self.class_of(t)
+                        .is_some_and(|c| SUBSINGLETON_CLASSES.contains(&c))
+                })
+                && self.mentions_run(a.0)
+        })
+    }
+
+    /// Whether `a` is a type the run declared: an inductive of the run, applied or not.
+    fn is_run_type(&mut self, a: Sub) -> bool {
+        let (h, _) = self.spine(a);
+        match self.head_const(h) {
+            Some(n) => {
+                self.run.contains(n) && self.x.find(n).is_some_and(|c| c.kind == Kind::Inductive)
+            }
+            None => false,
+        }
+    }
+
+    /// The class an instance binder's type names, under its own binders: `DecidableEq` for
+    /// `[DecidableEq α]` and for `[∀ a b, Decidable (a = b)]` alike up to the class.
+    fn class_of(&self, ty: u32) -> Option<&str> {
+        let mut t = ty;
+        loop {
+            match self.x.expr(t) {
+                Expr::Binder {
+                    lam: false, body, ..
+                } => t = *body,
+                Expr::MData(i) => t = *i,
+                Expr::App(f, _) => t = *f,
+                Expr::Const(n) => return Some(self.x.name_str(*n)),
+                _ => return None,
+            }
+        }
+    }
+
+    /// Whether `e` mentions a constant of `run`, memoised. Export expressions refer only to earlier
+    /// ones, so the walk ends; it visits each node once.
+    fn mentions_run(&mut self, e: u32) -> bool {
+        let mut stack = vec![(e, false)];
+        while let Some((e, ready)) = stack.pop() {
+            if self.mentions.contains_key(&e) {
+                continue;
+            }
+            let children: Vec<u32> = match *self.x.expr(e) {
+                Expr::App(f, a) => vec![f, a],
+                Expr::Binder { ty, body, .. } => vec![ty, body],
+                Expr::Let(t, v, b) => vec![t, v, b],
+                Expr::Proj(_, _, i) | Expr::MData(i) => vec![i],
+                _ => vec![],
+            };
+            if ready {
+                let m = match *self.x.expr(e) {
+                    Expr::Const(n) => self.run.contains(self.x.name_str(n)),
+                    _ => children.iter().any(|c| self.mentions[c]),
+                };
+                self.mentions.insert(e, m);
+            } else {
+                stack.push((e, true));
+                stack.extend(children.into_iter().map(|c| (c, false)));
+            }
+        }
+        self.mentions[&e]
     }
 
     fn atom(&mut self, s: Sub, scope: &mut Scope) -> String {
@@ -382,21 +742,35 @@ impl Printer<'_> {
     /// The binder kinds of the first `n` arguments of constant `name`, from its type in the export.
     /// Arguments past the type's leading binders are shown.
     fn binder_infos(&self, name: u32, n: usize) -> Vec<u8> {
+        match self.x.const_type_by_name(self.x.name_str(name)) {
+            Some(t) => self
+                .binders_of(t, n)
+                .into_iter()
+                .map(|(bi, _)| bi)
+                .collect(),
+            None => vec![0; n],
+        }
+    }
+
+    /// The kinds and types of the first `n` binders of type `t`; past its leading binders, shown
+    /// arguments of unknown type.
+    fn binders_of(&self, t: u32, n: usize) -> Vec<(u8, Option<u32>)> {
         let mut out = Vec::with_capacity(n);
-        let mut t = self.x.const_type_by_name(self.x.name_str(name));
+        let mut t = Some(t);
         while out.len() < n {
             match t.map(|t| *self.x.expr(t)) {
                 Some(Expr::Binder {
                     lam: false,
                     bi,
+                    ty,
                     body,
                     ..
                 }) => {
-                    out.push(bi);
+                    out.push((bi, Some(ty)));
                     t = Some(body);
                 }
                 Some(Expr::MData(i)) => t = Some(i),
-                _ => out.push(0),
+                _ => out.push((0, None)),
             }
         }
         out
@@ -459,7 +833,7 @@ impl Printer<'_> {
         format!("∃ {}, {b}", names.join(" "))
     }
 
-    fn binder(&mut self, s: Sub, scope: &mut Scope) -> String {
+    fn binder(&mut self, s: Sub, scope: &mut Scope, tail: bool) -> String {
         let pushed = scope.len();
         let out = match *self.x.expr(s.0) {
             Expr::Let(ty, val, body) => {
@@ -520,7 +894,7 @@ impl Printer<'_> {
                         ty: Some(ty),
                     });
                     let bpos = s.1 + 1 + self.count(ty);
-                    let b = self.at((body, bpos), scope, 25, true);
+                    let b = self.at((body, bpos), scope, 25, tail);
                     format!("{a} → {b}")
                 } else {
                     self.forall(s, scope)

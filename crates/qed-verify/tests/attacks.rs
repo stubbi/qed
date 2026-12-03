@@ -44,6 +44,15 @@ fn read(p: &Path) -> String {
 
 /// Run `proof` against `statement` (declaring `QED.Statement.main` in module `QedStatement`).
 fn attempt(statement: &Path, proof: &Path, timeout: Option<u64>) -> Option<Attestation> {
+    attempt_output(statement, proof, timeout).map(|o| o.attestation)
+}
+
+/// [`attempt`], with what the run lists.
+fn attempt_output(
+    statement: &Path,
+    proof: &Path,
+    timeout: Option<u64>,
+) -> Option<pipeline::RunOutput> {
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let (mut env, reference, reference_sha256, sandbox) = setup()?;
     if let Some(t) = timeout {
@@ -96,10 +105,8 @@ fn attempt(statement: &Path, proof: &Path, timeout: Option<u64>) -> Option<Attes
         limits: Default::default(),
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let a = rt
-        .block_on(pipeline::run_pair(&ctx, &spec))
-        .unwrap()
-        .attestation;
+    let out = rt.block_on(pipeline::run_pair(&ctx, &spec)).unwrap();
+    let a = &out.attestation;
     assert!(a.check_seal(), "every attestation is sealed");
     eprintln!(
         "{}: {} — {}",
@@ -107,7 +114,7 @@ fn attempt(statement: &Path, proof: &Path, timeout: Option<u64>) -> Option<Attes
         a.claim.result.as_str(),
         a.claim.reason
     );
-    Some(a)
+    Some(out)
 }
 
 fn non_pass(a: &Attestation, result: Option<RunResult>, reason: &str) {
@@ -636,6 +643,41 @@ fn disproof_is_recognised() {
         "{}",
         a.claim.reason
     );
+}
+
+/// COR2-03: a statement written as `def main : Prop := …` is shown by its value, which is what
+/// the proof proves, never as `theorem main : Prop`.
+#[test]
+fn a_prop_definition_is_shown_by_its_value() {
+    let dir = fixtures().join("hypothesis");
+    let Some(out) = attempt_output(&dir.join("Statement.lean"), &dir.join("Proof.lean"), None)
+    else {
+        return;
+    };
+    assert_eq!(
+        out.attestation.claim.result,
+        RunResult::Pass,
+        "{}",
+        out.attestation.claim.reason
+    );
+    let d = &out.declarations[0];
+    assert_eq!(d.type_text, "∀ (n : Nat), n + 0 = n");
+    assert_eq!(d.module, "QedStatement");
+}
+
+/// COR2-08: a disproof's line is the solution's, so its module is the solution's too.
+#[test]
+fn a_disproof_names_the_solutions_module() {
+    let Some(out) = attempt_output(
+        &fixtures().join("disproof/Statement.lean"),
+        &fixtures().join("disproof/Proof.lean"),
+        None,
+    ) else {
+        return;
+    };
+    let d = &out.declarations[0];
+    assert_eq!(d.type_text, "¬∀ (n : Nat), n = 0");
+    assert_eq!((d.module.as_str(), d.line), (SUBMISSION, 2));
 }
 
 #[test]

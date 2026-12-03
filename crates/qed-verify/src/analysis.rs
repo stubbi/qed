@@ -555,15 +555,19 @@ pub fn is_auxiliary(name: &str, kind: Kind) -> bool {
 /// The declarations a project run lists: the own declarations the export step named (its describe
 /// lines), each found in the export by name, without Lean's auxiliary ones. Kinds, hashes and axioms
 /// come from the export, the statement text from [`crate::pretty`]. A named declaration the export
-/// does not contain, or one placed in a module outside `modules` (the run's own), is an error: the
-/// two files come from one process, which describes only those modules.
+/// does not contain, or one placed in a module the run did not build, is an error: the two files
+/// come from one process, which describes only those modules. Declarations of `packages` (the
+/// modules of the packages the run fetched and built) are not listed; with the own ones they are
+/// the constants the run declared, which the statement text never hides behind notation.
 pub fn list(
     export: &Export,
     described: &[Described],
     modules: &[String],
+    packages: &[String],
 ) -> Result<Vec<Listed>, String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let run = run_names(described);
     for d in described {
         let Some(name) = d.name() else {
             return Err("the declaration list names a declaration without a name".into());
@@ -574,7 +578,11 @@ pub fn list(
             ));
         };
         // Lean escapes a module part such as `fun` as `«fun»`; QED's module names are unescaped.
-        if !modules.contains(&d.module.replace(['«', '»'], "")) {
+        let module = d.module.replace(['«', '»'], "");
+        if packages.contains(&module) {
+            continue;
+        }
+        if !modules.contains(&module) {
             return Err(format!(
                 "the declaration list puts {name} in module {}, which this run did not build",
                 d.module
@@ -596,13 +604,18 @@ pub fn list(
             value_sha256: export.value_hash(c).map(|h| hx(&h)),
             module: d.module.clone(),
             line: d.line,
-            type_text: crate::pretty::type_text(export, i, binders.as_deref()),
+            type_text: crate::pretty::type_text(export, i, binders.as_deref(), &run),
             doc: d.doc.clone(),
             uses: export.uses(i),
         });
     }
     out.sort_by(|a, b| a.hashes.name.cmp(&b.hashes.name));
     Ok(out)
+}
+
+/// The names of the declarations the describe lines name: the constants the run declared.
+pub fn run_names(described: &[Described]) -> std::collections::HashSet<String> {
+    described.iter().filter_map(|d| d.name()).collect()
 }
 
 /// Status of a listed theorem from its axioms.
@@ -657,18 +670,18 @@ mod tests {
             ..Default::default()
         }];
         let own = ["Proj".to_string(), "Proj.Sub".to_string()];
-        let l = list(&e, &d, &own).unwrap();
+        let l = list(&e, &d, &own, &[]).unwrap();
         assert_eq!(
             (l[0].hashes.name.as_str(), l[0].module.as_str()),
             ("t", "Proj.Sub")
         );
-        let err = list(&e, &d, &own[..1]).unwrap_err();
+        let err = list(&e, &d, &own[..1], &[]).unwrap_err();
         assert!(err.contains("t") && err.contains("Proj.Sub"), "{err}");
         let escaped = vec![Described {
             module: "Proj.«fun»".into(),
             ..d[0].clone()
         }];
-        assert!(list(&e, &escaped, &["Proj.fun".to_string()]).is_ok());
+        assert!(list(&e, &escaped, &["Proj.fun".to_string()], &[]).is_ok());
     }
 
     #[test]

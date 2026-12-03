@@ -1483,7 +1483,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                     );
                     out.insert("type_sha256".into(), json!(v.type_sha256));
                     out.insert("statement_sha256".into(), json!(v.statement_sha256));
-                    shown = Some(pair_statement(&ce, &se, &ch_desc, &sol_desc, &target, &v));
+                    shown = Some(pair_statement(&ce, &se, &ch_desc, &sol_desc, spec, &v));
                     pv = Some(v);
                     (StepVerdict::Ok, String::new(), out)
                 }
@@ -1628,7 +1628,11 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                     axioms: p.axioms.clone(),
                 },
                 value_sha256: None,
-                module: spec.target_module.clone(),
+                module: if st.module.is_empty() {
+                    spec.target_module.clone()
+                } else {
+                    st.module
+                },
                 line: st.line,
                 type_text: st.text,
                 doc: st.doc,
@@ -1706,39 +1710,64 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
 #[derive(Debug, Default)]
 struct PairStatement {
     text: String,
+    module: String,
     line: u64,
     doc: Option<String>,
 }
 
 /// A proof shows the target as the challenge states it, with the challenge's binder names, line and
-/// docstring. A disproof shows the solution's theorem, the target's negation, with no docstring:
-/// the challenge's would describe the claim it refutes.
+/// docstring. A disproof shows the solution's theorem, the target's negation, with the solution's
+/// module and line and no docstring: the challenge's would describe the claim it refutes. A target
+/// that is a `def … : Prop` is shown by its value, which is what a proof of it proves (COR2-03).
 fn pair_statement(
     ce: &Export,
     se: &Export,
     ch_desc: &[Described],
     sol_desc: &[Described],
-    target: &str,
+    spec: &PairSpec,
     v: &PairVerdict,
 ) -> PairStatement {
+    let target = spec.target.as_str();
     let find = |d: &[Described], name: &str| {
         d.iter()
             .find(|x| x.name().as_deref() == Some(name))
             .cloned()
     };
-    let (x, name, desc) = if v.polarity == "disproof" {
-        (se, v.theorem.as_str(), find(sol_desc, &v.theorem))
+    let mut run = analysis::run_names(ch_desc);
+    run.extend(analysis::run_names(sol_desc));
+    let disproof = v.polarity == "disproof";
+    let (x, name, desc, module) = if disproof {
+        (
+            se,
+            v.theorem.as_str(),
+            find(sol_desc, &v.theorem),
+            SUBMISSION,
+        )
     } else {
-        (ce, target, find(ch_desc, target))
+        (
+            ce,
+            target,
+            find(ch_desc, target),
+            spec.target_module.as_str(),
+        )
     };
     let Some(i) = x.index_of(name) else {
         return PairStatement::default();
     };
     let binders = desc.as_ref().and_then(|d| d.own_binders());
+    let def_target = ce
+        .index_of(target)
+        .filter(|&t| matches!(ce.consts[t].kind, Kind::Def | Kind::Opaque));
+    let text = match def_target.and_then(|t| crate::pretty::value_text(ce, t, &run)) {
+        Some(value) if disproof => format!("¬({value})"),
+        Some(value) => value,
+        None => crate::pretty::type_text(x, i, binders.as_deref(), &run),
+    };
     PairStatement {
-        text: crate::pretty::type_text(x, i, binders.as_deref()),
+        text,
+        module: module.to_string(),
         line: desc.as_ref().map(|d| d.line).unwrap_or(0),
-        doc: if v.polarity == "disproof" {
+        doc: if disproof {
             None
         } else {
             desc.and_then(|d| d.doc)
@@ -2091,12 +2120,14 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         env_roots: &env_roots,
     };
     let mut modules = Vec::new();
+    let mut packages = Vec::new();
     let mut replay = Vec::new();
     let mut libs = vec![build_lib.clone()];
     if !rec.decided() {
         match libraries::run_modules(&fetched, &build_lib, &run_libs, &rules) {
             Ok(m) => {
                 modules = m.own;
+                packages = m.packages;
                 replay = m.replay;
                 libs.extend(m.libs);
             }
@@ -2111,7 +2142,9 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     }
     let export = w.join("exports/project.ndjson");
     // The export step also names the project's own declarations, with their positions,
-    // docstrings and binders (`--describe-out`); it runs no code the modules registered.
+    // docstrings and binders (`--describe-out`); it runs no code the modules registered. The
+    // fetched packages' modules are exported and described too: their constants are the run's,
+    // and the statement text never hides one of their instances (`pretty::Printer::run_meaning`).
     let described_dir = w.join("exports/describe");
     let describe = described_dir.join("project.jsonl");
     let lp = ctx.env.lean_path(&env_libs, &libs);
@@ -2140,6 +2173,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             describe.display().to_string(),
         ];
         argv.extend(modules.iter().cloned());
+        argv.extend(packages.iter().cloned());
         let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
         c.env = ctx.lean_env(&lp);
         c.ro.push(fetched.clone());
@@ -2193,7 +2227,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
                 Err(Finding::Rejected(m)) | Err(Finding::Fault(m)) => return (StepVerdict::Rejected, m, out),
             }
             ax = pe.consts.iter().filter(|c| c.kind == Kind::Axiom).map(|c| c.name.clone()).collect();
-            let listed = described.and_then(|d| analysis::list(&pe, &d, &modules));
+            let listed = described.and_then(|d| analysis::list(&pe, &d, &modules, &packages));
             l2 = match listed {
                 Ok(l) => l,
                 Err(e) => return (StepVerdict::Fault, e, out),
