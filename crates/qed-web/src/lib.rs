@@ -9,6 +9,7 @@ mod build_version;
 
 pub mod api;
 pub mod assets;
+pub mod cite;
 pub mod config;
 pub mod lake;
 pub mod mcp;
