@@ -9,18 +9,51 @@
 //! `env-test-v4.33.1-core.json`, see `docs/verification.md`). Without it they are skipped. They run
 //! one at a time, as each step uses a core.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use qed_core::attestation::Attestation;
 use qed_core::blob::LocalBlobStore;
-use qed_core::run::{RunResult, StepVerdict};
+use qed_core::run::{RunResult, StepRecord, StepVerdict};
 use qed_verify::env::{Environment, Reference};
 use qed_verify::local::Sandbox;
-use qed_verify::pipeline::{self, Context, LocalExecutor, NoObserver};
+use qed_verify::pipeline::{self, Context, LocalExecutor, Observer};
 use qed_verify::spec::{PairSpec, PairStyle, SUBMISSION, SourceFile};
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// The last record of each step the run sent live (AGT3-4): the site shows these while and after
+/// the run, so they must end as the attestation says.
+#[derive(Default)]
+struct Live(Mutex<BTreeMap<u32, (StepVerdict, String)>>);
+
+#[async_trait::async_trait]
+impl Observer for Live {
+    async fn step_finished(&self, s: &StepRecord) {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(s.idx, (s.verdict, s.reason.clone()));
+    }
+    async fn step_amended(&self, s: &StepRecord) {
+        self.step_finished(s).await;
+    }
+}
+
+impl Live {
+    fn says_what(&self, a: &Attestation) {
+        let live = self.0.lock().unwrap();
+        for s in &a.steps {
+            assert_eq!(
+                live.get(&s.idx),
+                Some(&(s.verdict, s.reason.clone())),
+                "the live record of {}",
+                s.name
+            );
+        }
+    }
+}
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
@@ -90,13 +123,14 @@ fn attempt_output(
     )
     .unwrap();
     let executor = LocalExecutor::new(sandbox);
+    let live = Live::default();
     let ctx = Context {
         env: &env,
         reference: &reference,
         reference_sha256,
         executor: &executor,
         blobs: &blobs,
-        observer: &NoObserver,
+        observer: &live,
         work: work.path().to_path_buf(),
         run_id: "test".into(),
         runner: "qed".into(),
@@ -108,6 +142,7 @@ fn attempt_output(
     let out = rt.block_on(pipeline::run_pair(&ctx, &spec)).unwrap();
     let a = &out.attestation;
     assert!(a.check_seal(), "every attestation is sealed");
+    live.says_what(a);
     eprintln!(
         "{}: {} — {}",
         spec.external_id,
@@ -284,7 +319,7 @@ attack!(
     "a14_garbage_module.lean",
     stmt("Statement.lean"),
     FAULT,
-    "export"
+    "did not complete"
 );
 attack!(
     a15_cites_the_statement,
@@ -826,13 +861,14 @@ fn attempt_project_in(
     let blobs_dir = tempfile::tempdir().unwrap();
     let blobs = LocalBlobStore::new(blobs_dir.path());
     let executor = LocalExecutor::new(sandbox);
+    let live = Live::default();
     let ctx = Context {
         env: &env,
         reference: &reference,
         reference_sha256,
         executor: &executor,
         blobs: &blobs,
-        observer: &NoObserver,
+        observer: &live,
         work: work.path().to_path_buf(),
         run_id: "test".into(),
         runner: "qed".into(),
@@ -844,6 +880,7 @@ fn attempt_project_in(
     let out = rt.block_on(pipeline::run_project(&ctx, &spec)).unwrap();
     let a = &out.attestation;
     assert!(a.check_seal(), "every attestation is sealed");
+    live.says_what(a);
     eprintln!("{name}: {} — {}", a.claim.result.as_str(), a.claim.reason);
     for s in &a.steps {
         eprintln!("  {} {} {}", s.name, s.verdict.as_str(), s.reason);
@@ -902,6 +939,16 @@ fn n10_dependency_adds_false() {
             .iter()
             .any(|s| s.name == "fetch:dependencies" && s.verdict == StepVerdict::Ok),
         "the dependency was fetched, so the kernels saw it"
+    );
+    // The fetch step lists the commit's ancestry, newest first (COR3-03).
+    let qed_core::attestation::Subject::Project(p) = &out.attestation.subject else {
+        panic!("a project run");
+    };
+    assert_eq!(
+        out.ancestry,
+        std::slice::from_ref(&p.commit),
+        "{:?}",
+        out.ancestry
     );
 }
 
@@ -1092,4 +1139,38 @@ fn n15_root_written_during_build() {
         FAULT,
         "a library the environment provides",
     );
+}
+
+/// What stops a module whose name list and constant list disagree: QED's module check, where
+/// counted kernels read modules (`check:modules`, a rejection), and the exporter's own check of the
+/// modules it imports elsewhere (a fault).
+fn refused_by_the_module_check(out: &pipeline::RunOutput) {
+    let a = &out.attestation;
+    let checked = a.steps.iter().any(|s| s.name == "check:modules");
+    non_pass(a, if checked { FAIL } else { FAULT }, "names and constants");
+}
+
+/// SEC3-01: nothing compiled is committed. Lake builds `Writer`, whose `#eval` swaps two constants
+/// of `Fake` and keeps its name list. The module-replay kernels checked each constant under its own
+/// name; every importer reads `Fake.b := ¬ Fake.b`, and `P.bad : False` passed on v4.33.1 at
+/// b1165bc.
+#[test]
+fn n18_constants_swapped() {
+    let Some(out) = attempt_project("n18_constants_swapped", |_, _, _| {}) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    refused_by_the_module_check(&out);
+}
+
+/// SEC3-02: `Fake.bad` declared twice in one module, a theorem with an unchecked proof of `False`
+/// and then an axiom. The module-replay kernels kept the axiom, Lean's import the theorem, so
+/// `Fake.bad` and `P.one_eq_two : 1 = 2` passed with no axiom on v4.33.1 at b1165bc.
+#[test]
+fn n19_name_twice() {
+    let Some(out) = attempt_project("n19_name_twice", |_, _, _| {}) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    refused_by_the_module_check(&out);
 }

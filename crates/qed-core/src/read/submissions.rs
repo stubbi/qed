@@ -74,6 +74,22 @@ pub async fn listed_theorems(
 }
 
 /// The position of a candidate's job in the queue, if it is queued.
+/// Seconds until QED runs the candidate again, while a job for it is queued or running: after a
+/// fault, QED tries the run again until its last attempt. `None` when no job is pending.
+pub async fn next_attempt_in(
+    pool: &PgPool,
+    candidate_id: Uuid,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select ceil(greatest(0, extract(epoch from min(run_after) - now())))::bigint from jobs
+          where state in ('queued', 'running') and payload->>'candidate' = $1::text
+         having count(*) > 0",
+    )
+    .bind(candidate_id)
+    .fetch_optional(pool)
+    .await
+}
+
 pub async fn queue_position(pool: &PgPool, candidate_id: Uuid) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "with mine as (select priority, run_after from jobs

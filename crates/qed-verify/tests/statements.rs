@@ -67,7 +67,9 @@ fn statements_read_as_lean_prints_them() {
     assert!(list(&x, &described, &["Other".to_string()], &[]).is_err());
     let expected = [
         ("Stmt.add_comm'", "∀ (a b : Nat), a + b = b + a"),
-        ("Stmt.uses_exists", "∃ n, n > 5"),
+        // Lean writes `∃ n, n > 5`: QED shows the type of every `∃` variable, which nothing else in
+        // the text need fix.
+        ("Stmt.uses_exists", "∃ (n : Nat), n > 5"),
         ("Stmt.not_all_zero", "¬∀ (n : Nat), n = 0"),
         ("Stmt.mem", "∀ (l : List Nat) (x : Nat), x ∈ l → x ∈ l"),
         ("Stmt.notmem", "∀ (x : Nat), ¬x ∈ []"),
@@ -110,7 +112,7 @@ fn statements_read_as_lean_prints_them() {
             "Stmt.forall_imp",
             "∀ (p : Nat → Prop), (∀ (n : Nat), p n) → ∀ (n : Nat), p n → p n",
         ),
-        ("Stmt.exists2", "∃ a b, a + b = 2"),
+        ("Stmt.exists2", "∃ (a b : Nat), a + b = 2"),
         ("Stmt.cons", "∀ (a : Nat) (l : List Nat), a :: l ≠ []"),
         ("Stmt.dvd", "∀ (a b : Nat), a ∣ b → a ∣ b * 2"),
         (
@@ -150,7 +152,7 @@ fn statements_read_as_lean_prints_them() {
         ),
         (
             "Stmt.exists_and",
-            "∀ (p : Nat → Prop), (∃ n, p n) ∧ True → (∃ n, p n) ∧ True",
+            "∀ (p : Nat → Prop), (∃ (n : Nat), p n) ∧ True → (∃ (n : Nat), p n) ∧ True",
         ),
         (
             "Stmt.forall_arg",
@@ -184,11 +186,30 @@ fn statements_read_as_lean_prints_them() {
         ),
         ("Stmt.triple", "(1, 2, 3) = (1, 2, 3)"),
         // Lean writes `-↑n + ↑n = 0`, which it cannot read back: QED names the coercion's target.
-        ("Stmt.int_neg", "∀ (n : Nat), -(↑n : Int) + (↑n : Int) = 0"),
+        (
+            "Stmt.int_neg",
+            "∀ (n : Nat), -(↑n : Int) + (↑n : Int) = (0 : Int)",
+        ),
         (
             "Stmt.fin_lt",
             "∀ (n : Nat) (i : Fin (n + 1)), (↑i : Nat) < n + 1",
         ),
+        // COR3-02: as Lean writes them.
+        (
+            "Stmt.capture",
+            "∀ (id : Nat → Nat), id = _root_.id → id 1 = 1",
+        ),
+        (
+            "Stmt.capture_part",
+            "∀ (Nat : Prop) (i : Fin 2), (↑i : _root_.Nat) < _root_.Nat.succ 1",
+        ),
+        // COR3-04: Lean writes `1 = 2`, which it reads back as a statement about `Nat`. QED shows
+        // the type of a numeral that is not a `Nat`, as Lean's `pp.numericTypes` does.
+        ("Stmt.fin_one", "(1 : Fin 1) = (2 : Fin 1)"),
+        ("Stmt.int_sub", "(0 : Int) - (1 : Int) ≠ (0 : Int)"),
+        ("Stmt.exists_int", "∃ (x : Int), x < (0 : Int)"),
+        ("Stmt.uint8", "(300 : UInt8) = (44 : UInt8)"),
+        ("Stmt.exists_dep", "∃ (α : Type) (a b : α), a = b"),
         // SEC2-04: an instance on the project's own type keeps its notation; a project's instance
         // on a library type is shown. Lean writes `1 = 2`.
         ("Stmt.v_add", "∀ (a b : Stmt.V), a + b = b + a"),

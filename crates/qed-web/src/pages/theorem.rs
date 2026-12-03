@@ -427,15 +427,38 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         }
         _ => vec![],
     };
+    let parents: Vec<String> = other_axioms
+        .iter()
+        .filter_map(|a| qed_core::read::native_decide_parent(a).map(str::to_string))
+        .collect();
+    let parent_rows = match t.verification_id {
+        Some(v) => theorems::lines_using(&st.db, v, &parents, &other_axioms).await?,
+        None => vec![],
+    };
     let axiom_views: Vec<AxiomView> = other_axioms
         .iter()
-        .map(|a| AxiomView {
-            name: a.clone(),
-            statement: declared_axioms
+        .map(|a| {
+            let d = declared_axioms
                 .iter()
-                .find(|d| &d.name == a && d.kind == "axiom")
-                .map(|d| crate::render::lean_statement(&d.kind, &d.name, &d.type_text)),
-            meaning: qed_core::read::axiom_meaning(a),
+                .find(|d| &d.name == a && d.kind == "axiom");
+            let parent = qed_core::read::native_decide_parent(a).and_then(|p| {
+                parent_rows
+                    .iter()
+                    .find(|(n, _, _)| n == p)
+                    .map(|(_, line, uses)| (*line, *uses))
+            });
+            AxiomView {
+                name: a.clone(),
+                statement: d.map(|d| crate::render::lean_statement(&d.kind, &d.name, &d.type_text)),
+                meaning: qed_core::read::axiom_meaning(
+                    a,
+                    d.map(|d| qed_core::read::AxiomSource {
+                        statement: &d.type_text,
+                        line: d.line,
+                        parent,
+                    }),
+                ),
+            }
         })
         .collect();
     let deps_other_more = deps_other.len().saturating_sub(60);

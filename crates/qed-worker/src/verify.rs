@@ -47,6 +47,12 @@ impl Observer for DbObserver {
             tracing::warn!(run = %self.run, step = %step.name, error = %e, "could not record a step");
         }
     }
+
+    async fn step_amended(&self, step: &StepRecord) {
+        if let Err(e) = runs::step_finished(&self.pool, self.run, step).await {
+            tracing::warn!(run = %self.run, step = %step.name, error = %e, "could not record a step");
+        }
+    }
 }
 
 /// Convert listed declarations for the database.
@@ -145,7 +151,7 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         },
     )
     .await?;
-    registry::set_candidate_state(&app.pool, candidate_id, "running", None).await?;
+    registry::begin_run(&app.pool, candidate_id, &env.id).await?;
     let run_id = Uuid::new_v4();
     let kind = match spec {
         Spec::Pair(_) => "pair",
@@ -256,8 +262,16 @@ async fn run_created(
     app.blobs.put(bytes).await?;
     let mut tx = app.pool.begin().await?;
     let rows = declaration_rows(&out);
-    let recorded =
-        record::record(&mut tx, run_id, Some(candidate_id), project_id, att, &rows).await?;
+    let recorded = record::record(
+        &mut tx,
+        run_id,
+        Some(candidate_id),
+        project_id,
+        att,
+        &rows,
+        &out.ancestry,
+    )
+    .await?;
     let finished = if att.claim.result == qed_core::run::RunResult::Fault {
         jobs::retry_fault(&mut *tx, job.id, &app.config.worker_id, &att.claim.reason).await?
     } else {

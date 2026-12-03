@@ -595,9 +595,10 @@ pub struct Submission {
     pub kind: Option<String>,
     pub state: Option<String>,
     pub reason: Option<String>,
-    /// True once QED has a result; stop polling then.
+    /// True once QED has a result; stop polling then. A run that ends in a fault is tried again,
+    /// up to five attempts: `state` is `fault` and `finished` stays false until the last one.
     pub finished: bool,
-    /// Its place in the queue while it waits.
+    /// Its place in the queue while it waits, also for a fault QED tries again.
     pub queue_position: Option<i64>,
     /// When not finished: ask again after this many seconds.
     pub poll_after_seconds: Option<i64>,

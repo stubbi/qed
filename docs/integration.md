@@ -556,7 +556,8 @@ under a name QED accepts):
 - **A module whose names and constants disagree** (an importer maps `X.bad` to another
   declaration). The export names the declaration by its own name, and the export parser refuses a
   reference to a constant the export does not declare (`an_undeclared_reference_is_refused`), so it
-  never reaches a listing.
+  never reaches a listing. This was wrong: round 3 listed `False` this way (SEC3-01, SEC3-02; see
+  [Round 3 fixes (soundness and data)](#round-3-fixes-soundness-and-data)).
 
 None beat the design, so none was added beyond `n12`–`n15`; `n14` and `n15` are the first variant,
 a compiled file written during the build under a name QED accepts.
@@ -671,6 +672,107 @@ Postgres 16 on a Unix socket under `/tmp/fixr2w/pg` (port 55671); builds with
 | `statement_shapes` on the seeded site | 403 rows, 0 pending, 400 shapes, 8 negations |
 | MCP `tools/list` on the seeded site (no `QED_PISA_URL`) | 16 tools, no `check_lean` |
 
+## Round 3 fixes (soundness and data)
+
+Branch `fix-r3-soundness`, from `b1165bc`. It fixes the soundness and data findings of review
+round 3: SEC3-01, SEC3-02 and SEC3-04 (`round3-security.md`), COR3-01 to COR3-04
+(`round3-correctness.md`), the printer part of UX3-1, UX3-3 and UX3-4 (`round3-people.md`), AGT3-2
+and AGT3-4 (`round3-agents.md`), and SEO3-2 and SEO3-9 (`round3-seo-copy.md`). Each fix is its own
+commit, its test written first or shown to fail without the fix.
+
+A submission got `False` and `1 = 2` listed as verified on v4.33.1 twice more, through the table
+inside one module: v4.33.1's `leanchecker` and lean4lean check each constant under its own name and
+keep the last entry of a name, while Lean's import binds `constNames[i]` to `constants[i]` and keeps
+the first. ADR 0005 said each module was read "the way every import reads it"; that was wrong. Its
+decisions 5 and 6 close the class: `qed-modcheck` refuses a module whose names and constants
+disagree, before the export, and the core v4.33.1 environment replays the whole import closure
+(`fresh`), so its kernels check what importers load.
+
+| Finding | Commit | What changed | Shown by |
+| --- | --- | --- | --- |
+| SEC3-01, SEC3-02 (Critical), the corpus | `12c6e8c` | Attacks `n18_constants_swapped` and `n19_name_twice`, rebuilt from the review's "swap" and "dup" | both pass at `12c6e8c` on v4.33.1 (table below) |
+| SEC3-01, SEC3-02 | `0a7ac93`, `8f772f0` | `qed-modcheck` (`deploy/lean/qed-export/QedModcheck.lean`), built with `qed-export` per toolchain and shipped in the verify image: the counted step `check:modules` after the build, before the export, wherever counted kernels read modules; a second line in `qed-export`; kernel input `fresh` with a root module `QedRoot` that no run module may take | `n18`, `n19` on both toolchains and both v4.33.1 profiles; `a14_garbage_module` faults at `check:modules` |
+| COR3-01, UX3-4 (High) | `e4ad067` | A run elsewhere leaves the candidate's state when the sweep queues it (`enqueue_verify`), when the worker starts it (`registry::begin_run`) and when it is recorded, and leaves the listing; the sample takes candidates a listing rests on, in the listing's environment (`sample_candidates`) | `a_run_in_another_environment_leaves_the_candidate_alone`, through `begin_run` and `sample_candidates`; fails with the listing gate removed |
+| COR3-03 (High) | `e49fedf` | `fetch:source` lists the commit's ancestors (`git rev-list --max-count=200000`); a theorem moves from commit A to B only when A is one of them; candidate creation time decides only for pairs | `a_run_of_an_older_commit_never_moves_the_theorem_back` (an older commit submitted later, then a descendant); fails with the round 2 rule ("still c2's run"); `n10` checks the ancestry a run reports |
+| COR3-02 (High) | `f59e898` | A constant whose name, or first part, is a variable in scope is printed `_root_.name`, also as a coercion's target | `Stmt.capture`, `Stmt.capture_part` |
+| COR3-04 (Medium), UX3-1 (printer) | `1dc19e3` | A numeral that is not a `Nat` is printed `(1 : Fin 1)`; every `∃` variable shows its type, grouped as `∀` groups them; the statement shape still matches the new form; the seed's texts follow | `tests/statements.rs`: 57 statements match the expectations and read back as the same term on both toolchains; the round 2 printer fails 11 of them |
+| AGT3-2 (Medium) | `b1c996c` | A submission whose run faulted is `finished: false` while QED will try again, with `poll_after_seconds` set to the next attempt; the page says when; the skill and docs/api.md say so | `a_fault_qed_tries_again_is_not_finished`; fails before the fix (`finished: true`, `queue_position: 3`) |
+| UX3-3 (Medium) | `c0008a2` | The `native_decide` explanation needs the compiler's shape: `Decidable.decide p = Bool.true`, a parent `T` that uses the axiom, and a line inside `T` (Lean 4.36's export of a real use: theorem line 4, axiom line 5); any other declared axiom reads "The run's source declares this axiom." | `axiom_meaning` unit tests (the review's case and two more forgeries, each accepted by Lean 4.36); `only_the_compilers_axiom_reads_as_native_decide` on the page |
+| AGT3-4 (Low) | `cad7523` | A step the trusted side changes after it finished (a compiled file found after `fetch:source`) is sent again before the seal, so `get_verification` names the failed step | every corpus run checks that the live record of each step ends as the attestation says; `n12` fails without the fix |
+| SEO3-2, SEO3-9, SEC3-04 | `1993d26` | About, the submit page, the skill, docs/architecture.md, docs/operations.md and deploy/README.md: no Mathlib cache, what the v4.33.1 kernels read, what QED trusts, and what a repository must not hold | |
+| docs | `3582b51`, `3363190` | Run order by ancestry and runs elsewhere; ADR 0005 decisions 5 and 6, and docs/verification.md, "The names and constants of a module" and "Whole-closure replay (`fresh`)" | |
+
+The other Lows of these lenses are in `lows.md`, "From round 3".
+
+### The attacks, before and after
+
+"Before" is `12c6e8c`, the new attacks on the round 2 pipeline, with the round 1 environment files
+(`envs-r1`). "After" is the final head with `envs-r3`.
+
+| Attack | v4.33.1 before | v4.33.1 after, `fresh` (core) | v4.33.1 after, module replay | v4.36.0 before | v4.36.0 after |
+| --- | --- | --- | --- | --- | --- |
+| `n18_constants_swapped` (SEC3-01) | **pass**: `P.bad : False`, `P.one_eq_two : 1 = 2`, no axioms | fail: `check:modules`, as in module replay | fail: `check:modules`, "name 0 is Fake.b, and constant 0 is Fake.a" | fail: `kernel:lean-default` | fault: `export:project`, "the names and constants of the module disagree at Fake.b" (`qed-export`) |
+| `n19_name_twice` (SEC3-02) | **pass**: `Fake.bad : False`, `P.one_eq_two : 1 = 2`, no axioms | fail: `check:modules`, as in module replay | fail: `check:modules`, "Fake.bad is declared twice" | fail: `kernel:lean-default` | fault: `export:project`, the same at `Fake.bad` |
+
+Variants tried, each built by `n19`'s writer with one change and checked by hand on v4.33.1
+(`qed-modcheck Fake P`, `leanchecker` and lean4lean on `Fake` and on `P`, and a file that imports
+`P`):
+
+- **The duplicate the other way round** (the axiom first, then the theorem `Fake.bad : False :=
+  True.intro`). Lean's import keeps the theorem, which subsumes the axiom. Both kernels take the
+  theorem and reject `Fake` (`leanchecker` exit 1). `qed-modcheck`: "Fake.bad is declared twice",
+  exit 1.
+- **Lists of different length** (one more constant than names). Both kernels reject `Fake`.
+  `qed-modcheck`: "2 names but 3 constants", exit 1.
+
+In both, `P` alone passes both kernels, as in `n19`: the pipeline replays every run module, `Fake`
+included, and `qed-modcheck` refuses before that. Neither beat the design, so neither was added to
+the corpus.
+
+### Whole-closure replay, measured
+
+| Command (2 shared vCPU) | Declarations | Wall | CPU |
+| --- | --- | --- | --- |
+| `leanchecker --fresh` (v4.33.1), a module that imports only `Init` | 63,937 | 1 min 55 s | 65 s |
+| `lean4lean --fresh` (`61ff34d`), the same | 63,937 | 2 min 1 s | 94 s |
+| `leanchecker --fresh`, a module that imports `Lean` | 195,376 | 4 min 36 s | 124 s |
+| `lean4lean --fresh`, the same | 195,376 | 5 min 24 s | 178 s |
+
+The core v4.33.1 environment (`env-test-v4.33.1-core.json` in `envs-r3`) uses `fresh` for both
+counted kernels. The Mathlib environment keeps module replay with `qed-modcheck`: `fresh` would
+replay Mathlib in every run, and Mathlib was not downloaded here to measure it.
+
+### Checks
+
+Rust 1.100.1; Postgres 16 on a Unix socket under `/tmp/fixr3/pg` (port 55621); builds with
+`CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0` in the shared target;
+`ELAN_HOME=/home/claude/lean/elan`; bubblewrap. Environment files in
+`/home/claude/qed-tools/envs-r3`: `env-test-v4.33.1-core.json` (`fresh`),
+`env-test-v4.33.1-replay.json` (module replay with `qed-modcheck`), `env-test-v4.36.0-core.json`,
+each naming `qed-export` and `qed-modcheck` built by `deploy/lean/build.sh` at this branch.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` | clean |
+| `cargo clippy --workspace --all-targets -- -D warnings` | clean |
+| `cargo test --workspace` against Postgres 16 | 407 pass, 0 fail, in 48 binaries (`attacks` and `statements` skip their Lean runs without `QED_TEST_ENV`) |
+| `QED_TEST_ENV=…/env-test-v4.36.0-core.json cargo test -p qed-verify --test statements`; the same with `env-test-v4.33.1-core.json` | 1 of 1 each: 57 statements read back as the same term |
+| the corpus (`attacks`, `--test-threads=1`) with `env-test-v4.36.0-core.json` | 61 of 61 in 5 min 1 s |
+| the same with `env-test-v4.33.1-replay.json` | 61 of 61 in 3 min 44 s |
+| the same with `env-test-v4.33.1-core.json` (`fresh`) | 61 of 61 in 21 min 14 s; the good pairs pass with both counted kernels on `fresh` |
+| the new tests with each fix taken out | `a_run_of_an_older_commit…` ("still c2's run"), `a_run_in_another_environment…`, `a_fault_qed_tries_again_is_not_finished`, `an_axiom_the_source_wrote_is_the_sources`, `statements` (11 expectations), `n12`'s live record each fail |
+
+### Not verified
+
+- The production environment files are not in this repository. Each one whose counted kernels read
+  modules must name `module_check` (`/opt/qed-export/<toolchain>/bin/qed-modcheck` in the verify
+  image), or every run faults; the core v4.33.1 one must set `input: fresh` for both counted
+  kernels, with the arguments `--fresh {root}`.
+- `fresh` was measured on 2 shared vCPU here, not on the qed-lean node. A core v4.33.1 run that
+  imports `Lean` needs about 5.5 minutes of wall time per counted kernel.
+- The verify image with `qed-modcheck` was not built here (hadolint is clean); the tools were built
+  with `deploy/lean/build.sh` for both toolchains.
+
 ## Round 3 fixes (experience)
 
 `fix-r3-experience`, from `integration` at `b1165bc`, fixes the statement lookup and the site's
@@ -720,7 +822,10 @@ candidates, 16 log entries, all fixtures).
 - **The catalogue's Mathlib environment** (`v4.33.1-mathlib-0df444a3`) was built with Mathlib's
   cache. ADR 0005 needs environments built from source; it must be rebuilt before it serves runs.
 - **Module replay still reads compiled files with Lean's reader**, which does not validate them.
-  `--fresh` would remove that trust; it was measured and not adopted (ADR 0005).
+  The core v4.33.1 environment replays the whole import closure (`fresh`) instead; the Mathlib
+  environment keeps module replay with `qed-modcheck` (ADR 0005, decisions 5 and 6).
+- **The production environment files** must name `module_check` and, for the core v4.33.1
+  environment, set `input: fresh` (Round 3, "Not verified").
 
 - **The Kubernetes executor** is built and tested against a fake cluster and cloud's admission
   policy; no Job has run on a cluster. It needs cloud change 1 and a published verify image. A
