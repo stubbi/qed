@@ -370,8 +370,9 @@ pub struct FormerName {
     pub commit: Option<String>,
     pub renamed_at: String,
     /// What the old name's address does now: `redirects_here`, `redirects_elsewhere` (a later
-    /// rename of the old name), `old_record` (the type continues under no name now, so the address
-    /// shows the old record), `listed` (QED lists the old name again) or `not_listed`.
+    /// rename of the old name), `old_record` (no later rename carries its type to a listed theorem,
+    /// so the address shows the old record), `listed` (QED lists the old name again) or
+    /// `not_listed`.
     #[schemars(extend("enum" = ["redirects_here", "redirects_elsewhere", "old_record", "listed", "not_listed"]))]
     pub old_address: &'static str,
     /// The old record's version address, when the old name's address or this record shows
@@ -453,8 +454,8 @@ pub struct Rename {
     pub taken_back: bool,
     /// True while this is the rename `from_url` follows: the old name rests on this rename's run
     /// and it was not taken back. The address leads to `to_url`, or along later renames with the
-    /// same type to where that type is now; when the type continues under no name, it shows the old
-    /// record. GET `from_url` for where it leads now. False once taken back, once QED lists `from`
+    /// same type to the listed theorem they carry it to; when no later rename carries it to a listed
+    /// theorem, it shows the old record. GET `from_url` for where it leads now. False once taken back, once QED lists `from`
     /// again, or once a later rename of `from` replaces this one.
     #[schemars(extend("x-detail" = "concise"))]
     pub redirects: bool,
@@ -466,9 +467,11 @@ pub struct RenameList {
     pub items: Vec<Rename>,
     /// Pass back as `cursor` for the next page; null on the last one.
     pub next_cursor: Option<String>,
-    /// The log position of the last item: pass it as `after` later to read only newer renames.
-    /// Null when the page is empty.
-    pub last_log_seq: Option<i64>,
+    /// Where this answer ends, on every page: keep it, and pass it as `cursor` later to read only
+    /// the renames after it. It names the last item (its log position and its id), so a run whose
+    /// renames span pages is never cut; on an empty page it is the place the request started from.
+    /// Null only when the list is empty and the request named no place.
+    pub resume_cursor: Option<String>,
     pub note: &'static str,
 }
 
@@ -571,9 +574,13 @@ pub struct TheoremRecord {
     /// True when it had more earlier statements than `earlier_statements` holds.
     pub earlier_statements_truncated: bool,
     /// Set when this record is an earlier statement (a version address); null for the current one.
+    /// Sent whatever `fields` or `detail` names, since it says whose status `status` is.
+    #[schemars(extend("x-detail" = "always"))]
     pub version: Option<VersionOf>,
     /// The renamed theorem a request named, whose record this is now: set by MCP and by batches,
-    /// which have no redirect; null otherwise.
+    /// which have no redirect; null otherwise. Sent whatever `fields` or `detail` names, since it
+    /// says why `name` is not the name asked for.
+    #[schemars(extend("x-detail" = "always"))]
     pub redirected_from: Option<TheoremRef>,
 }
 

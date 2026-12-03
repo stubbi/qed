@@ -222,8 +222,9 @@ pub struct RenamesArgs {
     pub limit: Option<i64>,
     /// next_cursor from a previous call with the same project.
     pub cursor: Option<String>,
-    /// A log position, such as last_log_seq from an earlier call: only renames of runs logged after
-    /// it. Not with cursor.
+    /// A log position, such as a log entry's seq: only renames of runs logged after it, every rename
+    /// of a run being at its run's position. Not with cursor. To follow the list, use
+    /// resume_cursor instead.
     #[schemars(range(min = 0))]
     pub after: Option<i64>,
     #[schemars(extend("enum" = ["concise", "full"]))]
@@ -419,7 +420,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Get many theorems")),
         Tool::new(
             "list_renames",
-            "Renames QED found in recorded runs, in log order: a commit that descends from the one a name was listed at no longer declared it, and exactly one theorem of that run has the same type. redirects says whether this is the rename the old address follows now (get_theorem on the old name says where it leads: along later renames with the same type, or to its old record when that type is listed under no name), and taken_back whether a failed re-check took the rename back. Mirrors and agents that keep theorem names follow this list: next_cursor pages on and never skips a rename, and last_log_seq passed later as after reads only newer ones.",
+            "Renames QED found in recorded runs, in log order: a commit that descends from the one a name was listed at no longer declared it, and exactly one theorem of that run has the same type. redirects says whether this is the rename the old address follows now (get_theorem on the old name says where it leads: along later renames with the same type, or to its old record when no later rename carries that type to a listed theorem), and taken_back whether a failed re-check took the rename back. Mirrors and agents that keep theorem names follow this list: page with next_cursor until it is null, then keep resume_cursor and pass it as cursor on the next call to read only newer renames. Each cursor names one rename (its log position and id), so no rename is skipped.",
             input_detail::<RenamesArgs>("concise", r::Rename::shape(), None),
         )
         .with_title("List renames")

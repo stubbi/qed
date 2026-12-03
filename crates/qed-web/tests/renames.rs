@@ -426,6 +426,13 @@ async fn links_survive_renames_and_deprecations() {
     assert_eq!(location(&r), Some("/t/qed-dev-renames/Renames.add_zero"));
     let r = a.get("/doi/10.82995/qed.2612.ren02").await;
     assert_eq!(location(&r), Some(version.as_str()));
+    // R3-9: the agents' entry page names the renames.
+    let llms = a.get("/llms.txt").await;
+    assert!(
+        llms.body.contains("/data/renames.jsonl") && llms.body.contains("list_renames"),
+        "{}",
+        llms.body
+    );
     db.drop().await;
 }
 
@@ -680,7 +687,7 @@ async fn a_redirect_follows_the_type_and_never_leads_to_another_statement() {
     let old = a.get(&version).await;
     assert!(
         old.body.contains(
-            "<code>Renames.zero_add_old</code> was renamed to <code>Renames.zero_add</code>, which states something else now."
+            "<code>Renames.zero_add_old</code> was renamed to <code>Renames.zero_add</code> at commit <code>a83d1f07c2e9</code>, and no later rename carries its type to a listed theorem."
         ),
         "{}",
         old.body
@@ -698,6 +705,59 @@ async fn a_redirect_follows_the_type_and_never_leads_to_another_statement() {
     assert_eq!(
         (&m["name"], &m["redirected_from"], &m["statement_sha256"]),
         (&json!("Renames.zero_add_old"), &Value::Null, &json!(old_h))
+    );
+    // R3-6: the MCP resource of the old address is the old record's page, as the address shows.
+    let body = json!({"jsonrpc": "2.0", "id": 2, "method": "resources/read",
+                      "params": {"uri": format!("https://qed.so/t/{P}/Renames.zero_add_old")}});
+    let r = a
+        .req(
+            "POST",
+            "/mcp",
+            &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/event-stream"),
+            ],
+            Some(&body.to_string()),
+        )
+        .await;
+    let v: Value = serde_json::from_str(&r.body).expect("json");
+    let text = v["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        text.contains("This is an earlier statement of `Renames.zero_add_old`"),
+        "{}",
+        r.body
+    );
+    // R3-2: the concise answers say so too: get_theorems by default, get_theorem concise, and a
+    // REST batch that names one field.
+    let asked = json!([{"project": P, "name": "Renames.zero_add_old"}]);
+    let m = mcp_tool(&a, "get_theorems", json!({"theorems": asked})).await;
+    assert_eq!(
+        m["items"][0]["version"]["statement_sha256"],
+        old_h.as_str(),
+        "{m}"
+    );
+    let m = mcp_tool(
+        &a,
+        "get_theorem",
+        json!({"project": P, "name": "Renames.zero_add_old", "detail": "concise"}),
+    )
+    .await;
+    assert_eq!(m["version"]["statement_sha256"], old_h.as_str(), "{m}");
+    let r = a
+        .req(
+            "POST",
+            "/api/v1/theorems/batch",
+            &[("content-type", "application/json")],
+            Some(&json!({"theorems": asked, "fields": ["status"]}).to_string()),
+        )
+        .await;
+    let batch: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(
+        batch["items"][0]["version"]["statement_sha256"],
+        old_h.as_str(),
+        "{batch}"
     );
     let badge = a.get(&format!("/badge/{P}/Renames.zero_add_old.svg")).await;
     assert!(badge.body.contains("QED: verified"), "{}", badge.body);
@@ -774,6 +834,28 @@ async fn a_redirect_follows_the_type_and_never_leads_to_another_statement() {
         (&m["name"], &m["redirected_from"]["name"]),
         (&json!("Renames.zero_add2"), &json!("Renames.zero_add_old"))
     );
+    let m = mcp_tool(&a, "get_theorems", json!({"theorems": asked})).await;
+    assert_eq!(
+        (
+            &m["items"][0]["name"],
+            &m["items"][0]["redirected_from"]["name"]
+        ),
+        (&json!("Renames.zero_add2"), &json!("Renames.zero_add_old")),
+        "{m}"
+    );
+    // R3-5: a 301 keeps the fields asked for.
+    let r = a
+        .req(
+            "GET",
+            &format!("/api/v1/theorems/{P}/Renames.zero_add_old?fields=status"),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(
+        location(&r),
+        Some("https://qed.so/api/v1/theorems/qed-dev-renames/Renames.zero_add2?fields=status")
+    );
     let r = a.get("/doi/10.82995/qed.2612.ren03").await;
     assert_eq!(location(&r), Some("/t/qed-dev-renames/Renames.zero_add2"));
     let (_, b) = api(&a, &format!("/api/v1/theorems/{P}/Renames.zero_add")).await;
@@ -806,10 +888,40 @@ async fn a_redirect_follows_the_type_and_never_leads_to_another_statement() {
         .collect();
     assert_eq!(flags, [(3, true), (s4, false)]);
 
-    // R2-3: a mirror resumes after the last log position it read.
-    let (_, all) = api(&a, &format!("/api/v1/renames?project={P}&after=0")).await;
-    assert_eq!(all["items"].as_array().map(Vec::len), Some(4));
-    assert_eq!(all["last_log_seq"], s4);
+    // R2-3, R3-1: a mirror pages with next_cursor and resumes with resume_cursor, which names one
+    // rename, so a run whose renames span pages is never cut. The fixture's first run renamed two
+    // theorems at one log position.
+    let mut read = Vec::new();
+    let mut cursor: Option<String> = None;
+    let resume = loop {
+        let path = match &cursor {
+            Some(c) => format!("/api/v1/renames?project={P}&limit=1&cursor={c}"),
+            None => format!("/api/v1/renames?project={P}&limit=1"),
+        };
+        let (_, page) = api(&a, &path).await;
+        for i in page["items"].as_array().unwrap() {
+            read.push((i["log_seq"].as_i64().unwrap(), i["from"].clone()));
+        }
+        match page["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_string()),
+            None => break page["resume_cursor"].clone(),
+        }
+    };
+    assert_eq!(read.len(), 4, "{read:?}");
+    assert_eq!(read[0].0, 3);
+    assert_eq!(read[1].0, 3, "the second rename of the first run");
+    // Polling later from resume_cursor: nothing new, and the same place to resume from.
+    let r = resume.as_str().unwrap().to_string();
+    let (_, later) = api(&a, &format!("/api/v1/renames?project={P}&cursor={r}")).await;
+    assert_eq!(later["items"], json!([]));
+    assert_eq!(later["resume_cursor"], resume);
+    // A page that ends inside a run resumes inside it.
+    let (_, first) = api(&a, &format!("/api/v1/renames?project={P}&limit=1")).await;
+    let r1 = first["resume_cursor"].as_str().unwrap().to_string();
+    let (_, rest) = api(&a, &format!("/api/v1/renames?project={P}&cursor={r1}")).await;
+    assert_eq!(rest["items"][0]["log_seq"], 3, "{rest}");
+    assert_eq!(rest["items"].as_array().map(Vec::len), Some(3));
+    // after starts after whole runs.
     let (_, newer) = api(&a, &format!("/api/v1/renames?project={P}&after=3")).await;
     assert_eq!(
         newer["items"]
@@ -821,13 +933,8 @@ async fn a_redirect_follows_the_type_and_never_leads_to_another_statement() {
         [s3, s4]
     );
     let (_, none) = api(&a, &format!("/api/v1/renames?project={P}&after={s4}")).await;
-    assert_eq!(
-        (
-            none["items"].as_array().map(Vec::len),
-            &none["last_log_seq"]
-        ),
-        (Some(0), &Value::Null)
-    );
+    assert_eq!(none["items"], json!([]));
+    assert!(none["resume_cursor"].is_string(), "{none}");
     let cursor = first_cursor(&a).await;
     let (s, e) = api(&a, &format!("/api/v1/renames?after=0&cursor={cursor}")).await;
     assert_eq!(
@@ -854,5 +961,339 @@ async fn a_redirect_follows_the_type_and_never_leads_to_another_statement() {
     assert!(r.body.contains("is not a statement hash"), "{}", r.body);
     let r = a.get(&format!("/t/{P}/Renames.two_eq?utm_source=x")).await;
     assert_eq!(r.status, StatusCode::OK);
+    db.drop().await;
+}
+
+/// Review 3 (A R3-3): a name renamed and later used again for another statement still leads, from
+/// the statement it had, to the theorem a rename carried that type to: the DOI of that statement
+/// and its version page and record.
+#[tokio::test]
+async fn a_reused_name_still_leads_from_its_old_statement() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let pool = db.pool.clone();
+    let exec = |q: String| {
+        let pool = pool.clone();
+        async move { sqlx::query(&q).execute(&pool).await.unwrap() }
+    };
+    let (v3, s3) = later_run(&pool, "Renames.add_zero").await;
+    let (v4, _) = later_run(&pool, "Renames.add_zero").await;
+    let (v5, _) = later_run(&pool, "Renames.add_zero").await;
+    // add_zero is renamed to add_zero2 with the same type and statement.
+    exec(format!(
+        "with d as (
+           insert into declarations (verification_id, name, kind, module, file, line, type_text,
+                                     type_sha256, statement_sha256, value_sha256, axioms, uses, listing)
+           select '{v3}', 'Renames.add_zero2', kind, module, file, line, type_text, type_sha256,
+                  statement_sha256, value_sha256, axioms, uses, 'verified'
+           from declarations where id = (select latest_declaration_id from theorems
+                                         where name = 'Renames.add_zero')
+           returning id, type_sha256, statement_sha256),
+         t as (
+           insert into theorems (project_id, name, slug, status, latest_declaration_id,
+                                 latest_verification_id, statement_sha256, first_verified_at, last_verified_at)
+           select project_id, 'Renames.add_zero2', 'qed-dev-renames/Renames.add_zero2', 'verified',
+                  (select id from d), '{v3}', (select statement_sha256 from d), now(), now()
+           from theorems where name = 'Renames.add_zero'
+           returning project_id)
+         insert into theorem_renames (project_id, from_name, to_name, type_sha256, from_declaration_id,
+                                      to_declaration_id, verification_id, log_seq)
+         select (select project_id from t), 'Renames.add_zero', 'Renames.add_zero2',
+                (select type_sha256 from d), th.latest_declaration_id, (select id from d), '{v3}', {s3}
+         from theorems th where th.name = 'Renames.add_zero'"
+    ))
+    .await;
+    // add_zero is used again at v4, and add_zero' at v5, each for another statement.
+    for (run, name, ty) in [
+        (v4, "Renames.add_zero", "∀ (n : Nat), n + 0 = n + 0"),
+        (v5, "Renames.add_zero'", "∀ (n : Nat), n + 1 = Nat.succ n"),
+    ] {
+        let tag = qed_core::sha256_hex(ty.as_bytes());
+        exec(format!(
+            "with d as (
+               insert into declarations (verification_id, name, kind, module, file, line, type_text,
+                                         type_sha256, statement_sha256, value_sha256, axioms, uses, listing)
+               select '{run}', name, kind, module, file, line, '{ty}', '{tag}', '{tag}', value_sha256,
+                      axioms, uses, 'verified'
+               from declarations where id = (select latest_declaration_id from theorems
+                                             where name = '{}')
+               returning id)
+             update theorems set status = 'verified', latest_declaration_id = (select id from d),
+                                 latest_verification_id = '{run}', statement_sha256 = '{tag}'
+             where name = '{}'",
+            name.replace('\'', "''"),
+            name.replace('\'', "''"),
+        ))
+        .await;
+    }
+    let old_h = qed_core::sha256_hex("statement\n∀ (n : Nat), n + 0 = n".as_bytes());
+    sqlx::query(
+        "insert into dois (id, doi, entry_kind, entry_id, subject, state, next_attempt_at, reserved_at,
+                           registered_at, updated_at)
+         select gen_random_uuid(), '10.82995/qed.2612.ren04', 'theorem', t.id, $1, 'registered',
+                now(), now(), now(), now()
+         from theorems t where t.name = 'Renames.add_zero'''",
+    )
+    .bind(&old_h)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = a.get("/doi/10.82995/qed.2612.ren04").await;
+    assert_eq!(location(&r), Some("/t/qed-dev-renames/Renames.add_zero2"));
+    let version = format!("/t/{P}/Renames.add_zero%27?statement={old_h}");
+    let page = a.get(&version).await;
+    assert!(
+        page.body.contains(
+            "<code>Renames.add_zero&#39;</code> was renamed to <code>Renames.add_zero</code> at commit <code>a83d1f07c2e9</code>; its type continues as <code>Renames.add_zero2</code> now."
+        ),
+        "{}",
+        page.body
+    );
+    assert!(
+        page.body
+            .contains("href=\"/t/qed-dev-renames/Renames.add_zero2\"")
+    );
+    let (_, rec) = api(
+        &a,
+        &format!("/api/v1/theorems/{P}/Renames.add_zero%27?statement={old_h}"),
+    )
+    .await;
+    assert_eq!(rec["version"]["current"]["name"], "Renames.add_zero2");
+    assert!(
+        rec["version"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("its type continues as Renames.add_zero2 now"),
+        "{rec}"
+    );
+    db.drop().await;
+}
+
+/// Review 3 (B R3-2): a private run of a public project, which declares a public theorem's name
+/// with another statement, and a rename from a private run, reach no public read: no earlier
+/// statement, no version address, no DOI target, no badge change, no rename in the list, the file,
+/// the former names or a redirect.
+#[tokio::test]
+async fn private_runs_reach_no_version_or_rename_read() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let pool = db.pool.clone();
+    let exec = |q: String| {
+        let pool = pool.clone();
+        async move { sqlx::query(&q).execute(&pool).await.unwrap() }
+    };
+    let (secret_run, secret_seq) = later_run(&pool, "Renames.two_eq").await;
+    exec(format!(
+        "update verifications set visibility = 'private' where id = '{secret_run}'"
+    ))
+    .await;
+    let secret_h = "e".repeat(64);
+    exec(format!(
+        "insert into declarations (verification_id, name, kind, module, file, line, type_text, type_sha256,
+                                   statement_sha256, value_sha256, axioms, uses, listing)
+         select '{secret_run}', name, kind, module, file, line, 'SECRET_PRIVATE_STATEMENT', '{secret_h}',
+                '{secret_h}', value_sha256, axioms, uses, 'verified'
+         from declarations where id = (select latest_declaration_id from theorems
+                                       where name = 'Renames.two_eq')"
+    ))
+    .await;
+    // Renames from the private run: into a public theorem, out of one (which then rests on the
+    // private run, as P-1 allows), and onward from a public theorem that was renamed in public and
+    // then stated something else, to a theorem with the type the public rename carried.
+    let (relisted, _) = later_run(&pool, "Renames.zero_add").await;
+    exec(format!(
+        "with d as (
+           insert into declarations (verification_id, name, kind, module, file, line, type_text,
+                                     type_sha256, statement_sha256, value_sha256, axioms, uses, listing)
+           select '{relisted}', name, kind, module, file, line, '∀ (n : Nat), n + 0 = 0 + n',
+                  repeat('c', 64), repeat('d', 64), value_sha256, axioms, uses, 'verified'
+           from declarations where id = (select latest_declaration_id from theorems
+                                         where name = 'Renames.zero_add')
+           returning id)
+         update theorems set latest_declaration_id = (select id from d),
+                             latest_verification_id = '{relisted}', statement_sha256 = repeat('d', 64)
+         where name = 'Renames.zero_add'"
+    ))
+    .await;
+    exec(format!(
+        "insert into theorem_renames (project_id, from_name, to_name, type_sha256, from_declaration_id,
+                                      to_declaration_id, verification_id, log_seq)
+         select t.project_id, x.from_name, x.to_name, d.type_sha256, d.id, d.id, '{secret_run}',
+                {secret_seq}
+         from (values ('Renames.secret_old', 'Renames.add_zero', 'Renames.add_zero'),
+                      ('Renames.mul_one', 'Renames.secret_new', 'Renames.mul_one')) as x(from_name, to_name, of)
+         join theorems t on t.name = x.of
+         join declarations d on d.id = t.latest_declaration_id"
+    ))
+    .await;
+    exec(format!(
+        "with r as (select * from theorem_renames where from_name = 'Renames.zero_add_old')
+         insert into theorem_renames (project_id, from_name, to_name, type_sha256, from_declaration_id,
+                                      to_declaration_id, verification_id, log_seq)
+         select project_id, 'Renames.zero_add', 'Renames.secret_next', type_sha256, from_declaration_id,
+                from_declaration_id, '{secret_run}', {secret_seq}
+         from r"
+    ))
+    .await;
+    exec(format!(
+        "insert into theorems (project_id, name, slug, status, latest_declaration_id,
+                               latest_verification_id, statement_sha256)
+         select project_id, 'Renames.secret_next', 'qed-dev-renames/Renames.secret_next', 'verified',
+                from_declaration_id, '{secret_run}', repeat('f', 64)
+         from theorem_renames where from_name = 'Renames.zero_add_old'"
+    ))
+    .await;
+    exec(format!(
+        "update theorems set status = 'renamed', latest_verification_id = '{secret_run}'
+         where name = 'Renames.mul_one'"
+    ))
+    .await;
+    sqlx::query(
+        "insert into dois (id, doi, entry_kind, entry_id, subject, state, next_attempt_at, reserved_at,
+                           registered_at, updated_at)
+         select gen_random_uuid(), '10.82995/qed.2612.ren05', 'theorem', t.id, $1, 'registered',
+                now(), now(), now(), now()
+         from theorems t where t.name = 'Renames.two_eq'",
+    )
+    .bind(&secret_h)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (_, rec) = api(&a, &format!("/api/v1/theorems/{P}/Renames.two_eq")).await;
+    assert!(!rec.to_string().contains("SECRET"), "{rec}");
+    assert!(
+        rec["earlier_statements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["statement_sha256"] != secret_h.as_str())
+    );
+    for path in [
+        format!("/t/{P}/Renames.two_eq"),
+        format!("/t/{P}/Renames.two_eq.md"),
+    ] {
+        assert!(!a.get(&path).await.body.contains("SECRET"), "{path}");
+    }
+    let r = a
+        .get(&format!("/t/{P}/Renames.two_eq?statement={secret_h}"))
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let (s, _) = api(
+        &a,
+        &format!("/api/v1/theorems/{P}/Renames.two_eq?statement={secret_h}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "get_theorem",
+                                 "arguments": {"project": P, "name": "Renames.two_eq", "statement": secret_h}}});
+    let r = a
+        .req(
+            "POST",
+            "/mcp",
+            &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/event-stream"),
+            ],
+            Some(&body.to_string()),
+        )
+        .await;
+    assert!(!r.body.contains("SECRET"), "{}", r.body);
+    assert!(r.body.contains("isError"), "{}", r.body);
+    assert_eq!(
+        a.get("/doi/10.82995/qed.2612.ren05").await.status,
+        StatusCode::NOT_FOUND
+    );
+    let badge = a.get(&format!("/badge/{P}/Renames.two_eq.svg")).await;
+    assert!(badge.body.contains("QED: verified"), "{}", badge.body);
+    // A public run's rename whose old declaration is the private one (what P-1 could leave): its
+    // statement and commit reach no list.
+    let (public_run, public_seq) = later_run(&pool, "Renames.add_zero").await;
+    exec(format!(
+        "insert into theorem_renames (project_id, from_name, to_name, type_sha256, from_declaration_id,
+                                      to_declaration_id, verification_id, log_seq)
+         select t.project_id, 'Renames.two_eq_gone', 'Renames.add_zero', d.type_sha256, d.id,
+                t.latest_declaration_id, '{public_run}', {public_seq}
+         from declarations d, theorems t
+         where d.verification_id = '{secret_run}' and t.name = 'Renames.add_zero'"
+    ))
+    .await;
+    let (_, list) = api(&a, "/api/v1/renames?limit=100").await;
+    assert!(!list.to_string().contains(&secret_h), "{list}");
+    // The private renames: in no list or file, no former name, no redirect.
+    let (_, list) = api(&a, "/api/v1/renames?limit=100").await;
+    assert!(!list.to_string().contains("secret"), "{list}");
+    assert!(!a.get("/data/renames.jsonl").await.body.contains("secret"));
+    let (_, add_zero) = api(&a, &format!("/api/v1/theorems/{P}/Renames.add_zero")).await;
+    assert!(!add_zero["former_names"].to_string().contains("secret"));
+    // The version address of mul_one's statement names no private rename either.
+    let mul_h: String =
+        sqlx::query_scalar("select statement_sha256 from theorems where name = 'Renames.mul_one'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let page = a
+        .get(&format!("/t/{P}/Renames.mul_one?statement={mul_h}"))
+        .await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        !page.body.contains("renamed to <code>Renames.secret")
+            && !page
+                .body
+                .contains("The current record of <code>Renames.secret"),
+        "{}",
+        page.body
+    );
+    let (_, rec) = api(
+        &a,
+        &format!("/api/v1/theorems/{P}/Renames.mul_one?statement={mul_h}"),
+    )
+    .await;
+    assert!(!rec["version"].to_string().contains("secret"), "{rec}");
+    // `Renames.secret_next` is a listed theorem of the project, so it may appear in lists; it must
+    // not be where an old address or its notice leads.
+    for old in ["Renames.mul_one", "Renames.zero_add_old"] {
+        let r = a.get(&format!("/t/{P}/{old}")).await;
+        let to = location(&r).unwrap_or_default().to_string();
+        assert!(!to.contains("secret"), "{old}: {to}");
+        if !to.is_empty() {
+            let body = a.get(&to).await.body;
+            assert!(
+                !body.contains("renamed to <code>Renames.secret")
+                    && !body.contains("continues as <code>Renames.secret")
+                    && !body.contains("The current record of <code>Renames.secret"),
+                "{old} → {to}"
+            );
+        }
+        let (_, rec) = api(&a, &format!("/api/v1/theorems/{P}/{old}")).await;
+        for f in ["name", "version", "redirected_from", "former_names"] {
+            assert!(!rec[f].to_string().contains("secret"), "{old}: {f}: {rec}");
+        }
+    }
+    // R3-7: a renamed theorem with nowhere to lead and no old record says so, and promises nothing.
+    exec("update declarations set listing = null where name = 'Renames.mul_one'".into()).await;
+    let (_, mul) = api(&a, &format!("/api/v1/theorems/{P}/Renames.mul_one")).await;
+    assert_eq!(mul["status"], "renamed");
+    assert!(
+        mul["note"]
+            .as_str()
+            .unwrap()
+            .contains("No later rename carries its type to a listed theorem"),
+        "{mul}"
+    );
+    // R3-8: a 404 for a long statement parameter does not repeat it.
+    let long = "x".repeat(30_000);
+    let r = a
+        .get(&format!("/t/{P}/Renames.two_eq?statement={long}"))
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert!(r.body.len() < 30_000, "{} bytes", r.body.len());
     db.drop().await;
 }

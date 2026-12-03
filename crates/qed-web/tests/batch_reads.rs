@@ -202,7 +202,15 @@ async fn a_theorem_batch_answers_each_reference_in_order() {
     for i in [0, 1, 5, 6] {
         assert_eq!(
             keys(&picked[i]),
-            set(&["name", "runs", "status", "checked_at", "polarity"]),
+            set(&[
+                "name",
+                "runs",
+                "status",
+                "checked_at",
+                "polarity",
+                "version",
+                "redirected_from"
+            ]),
             "{}",
             picked[i]
         );
@@ -234,9 +242,11 @@ async fn a_theorem_batch_answers_each_reference_in_order() {
             "nonstandard_axioms",
             "polarity",
             "project",
+            "redirected_from",
             "statement",
             "status",
-            "url"
+            "url",
+            "version"
         ])
     );
     for i in [0, 1, 5, 6] {
@@ -347,7 +357,16 @@ async fn every_field_alone_reads_as_in_the_full_record() {
     let shape = r::TheoremRecord::shape();
     assert_eq!(keys(&full), shape.fields.iter().cloned().collect());
     let always: BTreeSet<String> = shape.always.iter().cloned().collect();
-    assert_eq!(always, set(&["checked_at", "polarity", "status"]));
+    assert_eq!(
+        always,
+        set(&[
+            "checked_at",
+            "polarity",
+            "status",
+            "version",
+            "redirected_from"
+        ])
+    );
     let (project, name) = slug.split_once('/').expect("slug");
     for f in &shape.fields {
         let one = json(&send(&a, "GET", &format!("{path}?fields={f}"), None, ip).await);
@@ -418,7 +437,15 @@ async fn fields_trim_every_read_and_refuse_unknown_names() {
         (
             "/api/v1/theorems/mathlib/Nat.exists_infinite_primes?fields=name,%20statement".into(),
             None,
-            vec!["name", "statement", "status", "checked_at", "polarity"],
+            vec![
+                "name",
+                "statement",
+                "status",
+                "checked_at",
+                "polarity",
+                "version",
+                "redirected_from",
+            ],
         ),
         (
             format!("/api/v1/statements/find?{statement}&fields=name"),
@@ -1278,7 +1305,15 @@ async fn batch_bodies_take_field_arrays_and_keep_misses_small() {
     let items = json(&r)["items"].clone();
     assert_eq!(
         keys(&items[0]),
-        set(&["name", "statement", "status", "checked_at", "polarity"])
+        set(&[
+            "name",
+            "statement",
+            "status",
+            "checked_at",
+            "polarity",
+            "version",
+            "redirected_from"
+        ])
     );
     let near = items[1]["error"]["did_you_mean"]
         .as_array()
@@ -1307,14 +1342,34 @@ async fn batch_bodies_take_field_arrays_and_keep_misses_small() {
     db.drop().await;
 }
 
-/// A theorem's concise and always-sent fields are the same in a list item and in a record, and
-/// the docs agents read name each concise field (review round 1, R1-8).
+/// A theorem's concise and always-sent fields are the same in a list item and in a record, but for
+/// the two that only a record can carry and that say whose record it is (`version`,
+/// `redirected_from`, issue 6), and the docs agents read name each concise field (review round 1,
+/// R1-8).
 #[test]
 fn concise_fields_agree_and_the_docs_name_them() {
     let item = r::TheoremItem::shape();
     let record = r::TheoremRecord::shape();
-    assert_eq!(item.concise_fields(), record.concise_fields());
-    assert_eq!(item.always, record.always);
+    let only_records = ["redirected_from", "version"];
+    let record_concise: Vec<&str> = record
+        .concise_fields()
+        .into_iter()
+        .filter(|f| !only_records.contains(f))
+        .collect();
+    assert_eq!(item.concise_fields(), record_concise);
+    let record_always: Vec<String> = record
+        .always
+        .iter()
+        .filter(|f| !only_records.contains(&f.as_str()))
+        .cloned()
+        .collect();
+    assert_eq!(item.always, record_always);
+    for f in only_records {
+        assert!(
+            record.always.iter().any(|a| a == f),
+            "a record always sends {f}"
+        );
+    }
     let mcp = include_str!("../../../docs/mcp.md");
     let skill = include_str!("../../../skill/qed/SKILL.md");
     let api = include_str!("../../../docs/api.md");
@@ -1704,7 +1759,13 @@ async fn round_three_edges_answer_clear_errors() {
     .await;
     assert_eq!(
         keys(&json(&r)["items"][0]),
-        set(&["status", "checked_at", "polarity"])
+        set(&[
+            "status",
+            "checked_at",
+            "polarity",
+            "version",
+            "redirected_from"
+        ])
     );
 
     // R3-7: a statement over 20,000 characters is its own item's error over MCP, as over REST.

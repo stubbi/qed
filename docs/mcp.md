@@ -44,17 +44,20 @@ or `summary` from `search_theorems` must pass it.
 
 A concise theorem has `project`, `name`, `url` (its page), `statement`, `status`, `checked_at`
 (the date of the run behind the status), `polarity`, `nonstandard_axioms` and `deprecated` (the
-project's own deprecation, or null). `full` adds the ids and evidence that follow-up calls take,
-and for a record everything `get_theorem` gives, with `version` and `redirected_from`: a renamed
-name in `get_theorems` answers the record of the name it continues under, whose `name` differs from
-the one asked for. A concise rename has `project`, `from`, `to`, `to_url`, `redirects`, `log_seq`,
+project's own deprecation, or null). A concise record also has `version` and
+`redirected_from`: a renamed name in `get_theorems` answers the record of the name it continues
+under, with `redirected_from` naming the one asked for, and an old name whose old record answers
+has `version` set. `full` adds the ids and evidence that follow-up calls take, and for a record
+everything `get_theorem` gives. A concise rename has `project`, `from`, `to`, `to_url`, `redirects`, `log_seq`,
 `recorded_at` and `taken_back`. A concise
 verification has `id`, `url`, `result`, `reason`, `finished_at`, `subject`, `kernels`, `sealed`
 and `poll_after_seconds`. A concise project has `slug`, `name`, `page`, `verified_theorems`,
 `conditional` and `last_verified_at`. A concise submission has `state`, `finished`, `reason`,
 `queue_position`, `poll_after_seconds`, `running`, `listed` and `not_listed`. A concise answer of
 `find_statement` leaves out `note`. Every record keeps its status and the date of the run behind
-it, and every theorem record and list item its `polarity`. The description of each tool's `detail` argument lists what `concise` sends; it is
+it, and every theorem record and list item its `polarity`. A theorem record keeps `version` and
+`redirected_from` in every detail, null unless set: `version` says the record is an earlier
+statement, and `redirected_from` names the renamed name a call asked for. The description of each tool's `detail` argument lists what `concise` sends; it is
 generated from the same marks on the Rust types as the output schema
 (`crates/qed-web/src/select.rs`), and `crates/qed-web/tests/batch_reads.rs` fails when this
 paragraph or the skill leaves out a concise field. The REST API offers the same records with
@@ -87,7 +90,7 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `find_statements` | Have these been proved already? | true | `find_statement` for up to 50 statements or hashes: one answer per statement, in order, or an error with `code`, `message` and `next` for one QED cannot look up. `limit` (close statements per answer) is 3 by default. A statement over 20,000 characters answers its own item's error |
 | `get_theorem` | Get a theorem | true | The search item and the statement, hashes, author's docstring, each kernel's verdict and whether it counted, axioms, environment, runs, the constants it uses and the listed theorems that use it, `use`: the `lean-toolchain` line, the `require` entries for `lakefile.toml` and `lakefile.lean` pinned to the verified commit, `lake update`, the `import` and `#check` lines ([api.md](api.md#use-a-theorem-in-a-lean-project)), and the project's deprecation, former names and earlier statements. `statement` gives an earlier statement's record. A renamed name answers with the new name's record and `redirected_from` |
 | `get_theorems` | Get many theorems | true | Up to 100 theorems by `project` and `name`: one answer per reference, in order, the record or an error with `code`, `message`, `next` and `did_you_mean` (a theorem by `project` and `name`, a project by its slug) |
-| `list_renames` | List renames | true | Renames QED found in recorded runs, in log order, with both names, both commits, whether a failed re-check took each back and whether it is the rename the old address follows now. `project`, `limit` (1 to 100), `cursor`, or `after` (a log position) to read only newer ones |
+| `list_renames` | List renames | true | Renames QED found in recorded runs, in log order, with both names, both commits, whether a failed re-check took each back and whether it is the rename the old address follows now. `project`, `limit` (1 to 100), `cursor`: page with `next_cursor` until it is null, then pass `resume_cursor` later to read only newer renames; `after` (a log position) starts after whole runs |
 | `list_project_theorems` | List a project's theorems | true | A project's theorems by first verification or last run, with the date filters |
 | `list_projects` | List projects | true | Every project with verified theorems: slug, name, page and counts; with `detail: full` also repository, licence, source, latest commit and toolchain |
 | `get_project` | Get a project | true | One project, by slug in any letter case |

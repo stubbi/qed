@@ -270,7 +270,13 @@ async fn answers_match_the_generated_schemas() {
     assert!(!text.contains("x-detail") && !text.contains("x-record"));
     assert_eq!(
         doc["components"]["schemas"]["TheoremRecord"]["required"],
-        json!(["status", "checked_at", "polarity"])
+        json!([
+            "status",
+            "checked_at",
+            "polarity",
+            "version",
+            "redirected_from"
+        ])
     );
     let fields_of = |path: &str| -> Value {
         doc["paths"][path]["get"]["parameters"]

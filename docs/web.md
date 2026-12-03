@@ -56,10 +56,14 @@ edited (`qed_core::db::renames`, `qed_core::read::versions`).
   The old address then answers 301 to the new one (pages, `.md` and the REST API) with
   `Cache-Control: public, max-age=3600`, because a later run may list the old name again and end
   the redirect. A badge for the old name shows the new name's status. The redirect follows the type
-  the old name had: through later renames with that type, and past a name that was reused for
-  another statement, to the listed theorem that has the type now. When no listed theorem has it,
-  the old address answers 302 to the version address of its last statement, the REST API and MCP
-  answer that record, and the badge shows its status; a redirect never leads to another type. The
+  the old name had along renames: through later renames with that type, and past a name that was
+  reused for another statement, to the listed theorem a rename carried the type to. Only renames
+  count: a theorem with the same type under another name, without a rename to it, is not followed.
+  When no later rename carries the type to a listed theorem, the old address answers 302 to the
+  version address of its last statement, the REST API and MCP answer that record, and the badge
+  shows its status; a redirect never leads to another type. The version page and record of a
+  statement a name had before a rename say where the rename took it, even after the name is used
+  again, and the DOI of that statement follows it there while that theorem states it. The
   new name's page says "Formerly {old name}" once per old name, with what the old address does now
   and a link to the old record when the statements differ. A
   renamed theorem is not listed, so it is in no list, search result, feed, count or sitemap. A
@@ -82,8 +86,9 @@ edited (`qed_core::db::renames`, `qed_core::read::versions`).
 - **For mirrors.** `GET /api/v1/renames`, the MCP tool `list_renames` and `/data/renames.jsonl`
   list every rename from a public run in log order, with both names, both commits, its log
   position, whether a later failed re-check took it back (`taken_back`) and whether it is the rename
-  the old address follows now (`redirects`). A cursor is a log position, so a mirror that pages
-  never skips a row, and `after` with the last `log_seq` read returns only newer ones.
+  the old address follows now (`redirects`). A cursor names one rename by its log position and id,
+  so a mirror that pages never skips a row; `resume_cursor`, passed later as `cursor`, returns only
+  newer ones.
 
 Room is left for what comes after launch ([product.md](product.md)): a project page will carry a
 live map and a follow button above its theorem list, and a theorem page's "Used by" section will

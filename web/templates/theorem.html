@@ -23,7 +23,7 @@
     {%- if fixture %}<span class="tag fix">Development fixture</span>{% endif %}
   </div>
   {%- if let Some(v) = version %}
-  <p class="note warn mt" role="note">This is an earlier statement of <code>{{ name }}</code> in {{ project }}, {% if conditional %}verified, conditional,{% else %}verified{% endif %} by QED on <time datetime="{{ verified_iso }}">{{ verified_on }}</time>{% if !commit_short.is_empty() %} at commit <code>{{ commit_short }}</code>{% endif %}. {% if let Some(to) = v.renamed_to %}<code>{{ name }}</code> is now called <code>{{ to }}</code>.{% else if let Some(first) = v.renamed_first %}<code>{{ name }}</code> was renamed to <code>{{ first }}</code>, which states something else now.{% else if v.listed %}<code>{{ name }}</code> states something else now.{% else %}QED does not list <code>{{ name }}</code> now.{% endif %} <a href="{{ v.current_href }}">The current record of <code>{{ v.current_name }}</code></a></p>
+  <p class="note warn mt" role="note">This is an earlier statement of <code>{{ name }}</code> in {{ project }}, {% if conditional %}verified, conditional,{% else %}verified{% endif %} by QED on <time datetime="{{ verified_iso }}">{{ verified_on }}</time>{% if !commit_short.is_empty() %} at commit <code>{{ commit_short }}</code>{% endif %}. {% if let Some(r) = v.rename %}<code>{{ name }}</code> was renamed to <code>{{ r.first }}</code>{% if let Some(c) = r.commit_short %} at commit <code>{{ c }}</code>{% endif %}{% if let Some(e) = r.end %}{% if *e == r.first %}, which has its type now{% else %}; its type continues as <code>{{ e }}</code> now{% endif %}{% else %}, and no later rename carries its type to a listed theorem{% endif %}.{% else if v.listed %}<code>{{ name }}</code> states something else now.{% else %}QED does not list <code>{{ name }}</code> now.{% endif %} <a href="{{ v.current_href }}">The current record of <code>{{ v.current_name }}</code></a></p>
   {%- endif %}
   {%- if let Some(d) = deprecation %}
   <p class="note warn mt" role="note"><b>Deprecated</b> in {{ project }}{% if let Some(since) = d.since %} since <code>{{ since }}</code>{% endif %}.{% if let Some(r) = d.replacement %} The project names {% if let Some(h) = d.replacement_href %}<a href="{{ h }}"><code>{{ r }}</code></a>{% else %}<code>{{ r }}</code>{% endif %} instead.{% if d.replacement_href.is_none() %} QED lists no theorem of that name in {{ project }}.{% else if !d.same_type %} It states something else; read its statement before you use it.{% endif %}{% endif %} <span class="small muted">From the project's own <code>deprecated</code> attribute.</span></p>
@@ -33,7 +33,7 @@
     {%- if f.old_address == "redirects_here" %} The old address leads here.
     {%- else if let Some(e) = f.elsewhere %} The old address leads to <a href="{{ e.1 }}"><code>{{ e.0 }}</code></a> now.
     {%- else if f.old_address == "listed" %} QED lists <code>{{ f.name }}</code> again.
-    {%- else if f.old_address == "old_record" %} Its type continues under no name now, so the old address shows the old record of <code>{{ f.name }}</code>.
+    {%- else if f.old_address == "old_record" %} No later rename carries its type to a listed theorem, so the old address shows the old record of <code>{{ f.name }}</code>.
     {%- else %} QED does not list <code>{{ f.name }}</code> now.{% endif %}
     {%- if let Some(h) = f.old_record_href %} <a href="{{ h }}">The old record</a> keeps its page.{% endif %}</p>
   {%- endfor %}

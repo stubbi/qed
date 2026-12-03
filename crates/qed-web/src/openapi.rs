@@ -228,7 +228,7 @@ pub fn document(origin: &str) -> Value {
                 query("project", "A project slug, such as mathlib", json!({"type": "string"})),
                 query("limit", "At most 100", json!({"type": "integer", "minimum": 1, "maximum": 100, "default": 50})),
                 query("cursor", "next_cursor from the previous page; not with after", json!({"type": "string"})),
-                query("after", "A log position, such as last_log_seq from an earlier page: only renames of runs logged after it; not with cursor", json!({"type": "integer", "minimum": 0})),
+                query("after", "A log position, such as a log entry's seq: only renames of runs logged after it; not with cursor. To follow the list, pass resume_cursor as cursor instead", json!({"type": "integer", "minimum": 0})),
                 fields_param::<r::Rename>()
             ],
             "responses": with(json!({"200": ok("A page of renames", renames), "400": err("A cursor or after QED cannot read, both at once, or a field a rename does not have"), "404": err("No such project")}))

@@ -109,29 +109,86 @@ pub struct EarlierView {
 /// What a version page says about the record it shows.
 pub struct VersionView {
     pub statement_sha256: String,
-    /// The current record of the name, or of the name it continues under.
+    /// The current record of the name, or of the name its type continues under.
     pub current_href: String,
     pub current_name: String,
-    /// The name the theorem's type continues under, after a rename.
-    pub renamed_to: Option<String>,
-    /// The name it was renamed to, when that type continues under no name now.
-    pub renamed_first: Option<String>,
+    /// The rename this statement went through, when there is one ([`RenameNow`]).
+    pub rename: Option<RenameNow>,
     /// The name is listed now (with another statement).
     pub listed: bool,
+}
+
+/// A rename of a name that once had a statement, and where its type is now, for a version page and
+/// record: from [`versions::statement_leads`], or for a renamed name [`versions::leads`].
+pub struct RenameNow {
+    /// The name it was renamed to.
+    pub first: String,
+    /// The commit of the run that showed the rename, shortened.
+    pub commit_short: Option<String>,
+    /// The listed theorem later renames with the same type carry it to; `None` when none does.
+    pub end: Option<String>,
+}
+
+impl RenameNow {
+    pub fn of(l: versions::Leads) -> RenameNow {
+        RenameNow {
+            first: l.first,
+            commit_short: l.commit.as_deref().map(|c| util::short(c, 12)),
+            end: l.end,
+        }
+    }
+
+    /// The name a reader should go to: where the type is, else the name it was renamed to.
+    pub fn current(&self) -> &str {
+        self.end.as_deref().unwrap_or(&self.first)
+    }
+
+    /// "`A` was renamed to `B` at commit `c`; its type continues as `C` now.", names written by
+    /// `code`.
+    pub fn sentence(&self, name: &str, code: &dyn Fn(&str) -> String) -> String {
+        let at = self
+            .commit_short
+            .as_deref()
+            .map(|c| format!(" at commit {}", code(c)))
+            .unwrap_or_default();
+        let now = match &self.end {
+            Some(e) if *e == self.first => ", which has its type now".to_string(),
+            Some(e) => format!("; its type continues as {} now", code(e)),
+            None => ", and no later rename carries its type to a listed theorem".to_string(),
+        };
+        format!(
+            "{} was renamed to {}{at}{now}.",
+            code(name),
+            code(&self.first)
+        )
+    }
+}
+
+/// Where the statement `h` of `t`'s name went: its own rename, else, for a renamed name, the
+/// name's rename.
+pub async fn rename_now(
+    st: &crate::state::AppState,
+    t: &TheoremDetail,
+    h: &str,
+) -> Result<Option<RenameNow>, sqlx::Error> {
+    if let Some(l) = versions::statement_leads(&st.db, t.project_id, &t.name, h).await? {
+        return Ok(Some(RenameNow::of(l)));
+    }
+    if t.status == "renamed" {
+        return Ok(versions::leads(&st.db, t.project_id, &t.name)
+            .await?
+            .map(RenameNow::of));
+    }
+    Ok(None)
 }
 
 impl VersionView {
     /// One sentence on the name today, with names written by `code`.
     pub fn now(&self, name: &str, code: &dyn Fn(&str) -> String) -> String {
-        match (&self.renamed_to, &self.renamed_first, self.listed) {
-            (Some(to), _, _) => format!("{} is now called {}.", code(name), code(to)),
-            (None, Some(first), _) => format!(
-                "{} was renamed to {}, which states something else now.",
-                code(name),
-                code(first)
-            ),
-            (None, None, true) => format!("{} states something else now.", code(name)),
-            (None, None, false) => format!("QED does not list {} now.", code(name)),
+        match (&self.rename, self.listed) {
+            (Some(r), _) => r.sentence(name, code),
+            (None, true) => format!("{} states something else now.", code(name)),
+            (None, false) => format!("QED does not list {} now.", code(name)),
         }
     }
 }
@@ -333,7 +390,8 @@ async fn inner(
         return version(st, &t, h, as_markdown).await;
     }
     // A renamed address answers 301 to the name the same type continues under. When the type
-    // continues under no name now, it shows the old record at its version address.
+    // is carried by no later rename to a listed theorem, it shows the old record at its version
+    // address.
     if t.status == "renamed"
         && let Some(l) = versions::leads(&st.db, t.project_id, &t.name).await?
     {
@@ -386,7 +444,7 @@ async fn version(st: &Shared, t: &TheoremDetail, statement: &str, as_markdown: b
     let path = util::theorem_path(&t.project_slug, &t.name);
     if !qed_core::read::search::is_sha256(&h) {
         return Err(PageError::NotFound {
-            what: format!("{h} is not a statement hash"),
+            what: format!("{} is not a statement hash", util::clip(&h, 80)),
             hint: format!(
                 "A version address names a statement by its SHA-256, 64 hexadecimal digits. The current record of {} is linked below.",
                 t.name
@@ -400,35 +458,13 @@ async fn version(st: &Shared, t: &TheoremDetail, statement: &str, as_markdown: b
     if t.status != "renamed" && t.current_statement_sha256.as_deref() == Some(h.as_str()) {
         return Ok(redirect(StatusCode::FOUND, &path, 300));
     }
-    let Some(v) = versions::version_detail(&st.db, &t.slug, &h).await? else {
+    let Some((v, page)) = version_page(st, t, &h, listed).await? else {
         return Err(PageError::NotFound {
             what: format!("QED has no earlier statement of {} with this hash", t.name),
             hint: "Only statements that a passing run of the project listed under this name have version addresses. The current record is linked below.".into(),
             links: vec![(format!("{} in {}", t.name, t.project_name), path)],
         });
     };
-    let leads = match t.status.as_str() {
-        "renamed" => versions::leads(&st.db, t.project_id, &t.name).await?,
-        _ => None,
-    };
-    let renamed_to = leads.as_ref().and_then(|l| l.end.clone());
-    let renamed_first = match &leads {
-        Some(l) if l.end.is_none() => Some(l.first.clone()),
-        _ => None,
-    };
-    let current_name = renamed_to
-        .clone()
-        .or_else(|| renamed_first.clone())
-        .unwrap_or_else(|| t.name.clone());
-    let view = VersionView {
-        statement_sha256: h,
-        current_href: util::theorem_path(&t.project_slug, &current_name),
-        current_name,
-        renamed_to,
-        renamed_first,
-        listed,
-    };
-    let page = build(st, &v, Some(view)).await?;
     if as_markdown {
         return Ok(markdown(
             theorem_markdown(st, &v, &page),
@@ -437,6 +473,33 @@ async fn version(st: &Shared, t: &TheoremDetail, statement: &str, as_markdown: b
         ));
     }
     Ok(html(&page, Some("noindex, follow")))
+}
+
+/// The page of the statement `h` the name of `t` had, with what the name is now; `None` when no
+/// public run listed it.
+async fn version_page(
+    st: &Shared,
+    t: &TheoremDetail,
+    h: &str,
+    listed: bool,
+) -> Result<Option<(TheoremDetail, TheoremPage)>, PageError> {
+    let Some(v) = versions::version_detail(&st.db, &t.slug, h).await? else {
+        return Ok(None);
+    };
+    let rename = rename_now(st, t, h).await?;
+    let current_name = rename
+        .as_ref()
+        .map(|r| r.current().to_string())
+        .unwrap_or_else(|| t.name.clone());
+    let view = VersionView {
+        statement_sha256: h.to_string(),
+        current_href: util::theorem_path(&t.project_slug, &current_name),
+        current_name,
+        rename,
+        listed,
+    };
+    let page = build(st, &v, Some(view)).await?;
+    Ok(Some((v, page)))
 }
 
 fn unlisted(st: &Shared, t: &TheoremDetail) -> Response {
@@ -1524,7 +1587,7 @@ fn former_sentence(f: &FormerNameView, project: &str, code: &dyn Fn(&str) -> Str
         }
         ("listed", _) => format!("QED lists {} again.", code(&f.name)),
         ("old_record", _) => format!(
-            "Its type continues under no name now, so the old address shows the old record of {}.",
+            "No later rename carries its type to a listed theorem, so the old address shows the old record of {}.",
             code(&f.name)
         ),
         _ => format!("QED does not list {} now.", code(&f.name)),
@@ -1684,12 +1747,21 @@ pub async fn markdown_for(
     let Some(mut t) = theorems::detail(&st.db, &format!("{project}/{name}")).await? else {
         return Ok(None);
     };
-    // A renamed address gives the new name's page, as the page's 301 would.
-    if t.status == "renamed"
-        && let Some(to) = versions::current_name(&st.db, t.project_id, &t.name).await?
-        && let Some(n) = theorems::detail(&st.db, &format!("{}/{to}", t.project_slug)).await?
-    {
-        t = n;
+    // A renamed address gives the new name's page, as the page's 301 would; when no rename carries
+    // its type on, the old record's page, as the page's 302 would.
+    if t.status == "renamed" {
+        if let Some(to) = versions::current_name(&st.db, t.project_id, &t.name).await?
+            && let Some(n) = theorems::detail(&st.db, &format!("{}/{to}", t.project_slug)).await?
+        {
+            t = n;
+        } else if let Some(h) = t.current_statement_sha256.clone() {
+            return match version_page(st, &t, &h, false).await {
+                Ok(Some((v, page))) => Ok(Some(theorem_markdown(st, &v, &page))),
+                Ok(None) => Ok(None),
+                Err(PageError::Db(e)) => Err(e),
+                Err(_) => Ok(None),
+            };
+        }
     }
     if t.status != "verified" && t.status != "conditional" {
         return Ok(None);

@@ -297,7 +297,8 @@ async fn badge(
 
 /// The status a badge shows: the theorem's, or for a renamed theorem the status of the name its type
 /// continues under, so that a badge in a README keeps working after a rename; when the type
-/// continues under no name, the status of the old record its address shows.
+/// is carried by no later rename to a listed theorem, the status of the old record its address
+/// shows.
 async fn badge_status(
     st: &Shared,
     project: &str,
@@ -313,7 +314,7 @@ async fn badge_status(
         {
             return Ok((n.status, n.polarity));
         }
-        // The type continues under no name: the address shows the old record, and so does the badge.
+        // No rename carries the type on: the address shows the old record, and so does the badge.
         if let Some(h) = t.current_statement_sha256.as_deref()
             && let Some(r) =
                 versions::record_run(&st.db, t.project_id, &t.name, h, t.kind_is_pair()).await?

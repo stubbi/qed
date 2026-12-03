@@ -243,13 +243,17 @@ fn rename_select() -> String {
 /// Where a renamed theorem's address leads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Leads {
-    /// The name its standing rename gives: the theorem is `renamed` and rests on that rename's run,
-    /// which is public and not taken back.
+    /// The name the rename gives: for an address, its standing rename (the theorem is `renamed`
+    /// and rests on that rename's run, which is public and not taken back).
     pub first: String,
-    /// The name the theorem's type continues under now: a listed theorem with that type, reached
-    /// from `first` through later renames with that type. `None` when the type does not continue
-    /// (a name on the way states something else now, or is not listed, and has no later rename with
-    /// the type): the old address then shows its own record.
+    /// The commit of the run that recorded that rename.
+    pub commit: Option<String>,
+    /// The name a later rename with the same type carries it to, as far as renames go: a listed
+    /// theorem with that type, reached from `first` through later renames with that type. `None`
+    /// when no rename carries the type to a listed theorem (a name on the way states something
+    /// else now, or is not listed, and no later rename with the type leaves it): the old address
+    /// then shows its own record. Only renames count; a theorem that has the type under another
+    /// name without a rename is not followed.
     pub end: Option<String>,
 }
 
@@ -260,9 +264,10 @@ pub async fn leads(
     project_id: Uuid,
     name: &str,
 ) -> Result<Option<Leads>, sqlx::Error> {
-    let standing: Option<(String, String, i64)> = sqlx::query_as(&format!(
-        "select r.to_name, r.type_sha256, r.log_seq from theorem_renames r
+    let standing: Option<(String, String, i64, Option<String>)> = sqlx::query_as(&format!(
+        "select r.to_name, r.type_sha256, r.log_seq, b.commit from theorem_renames r
          join verifications v on v.id = r.verification_id and v.visibility = 'public'
+         left join builds b on b.id = v.build_id
          join theorems ft on ft.project_id = r.project_id and ft.name = r.from_name
               and ft.visibility = 'public' and ft.status = 'renamed'
               and ft.latest_verification_id = r.verification_id
@@ -273,9 +278,58 @@ pub async fn leads(
     .bind(name)
     .fetch_optional(pool)
     .await?;
-    let Some((first, type_sha256, mut seq)) = standing else {
-        return Ok(None);
-    };
+    match standing {
+        Some((first, ty, seq, commit)) => Ok(Some(
+            follow(pool, project_id, name, first, &ty, seq, commit).await?,
+        )),
+        None => Ok(None),
+    }
+}
+
+/// Where the statement `statement` that `name` had continues after a rename, whatever `name` is
+/// now (a later commit may use the name again): the latest rename of `name` from a public run, not
+/// taken back, whose old declaration (in a public run) stated it, followed as [`leads`] follows.
+/// `None` when no such rename exists.
+pub async fn statement_leads(
+    pool: &PgPool,
+    project_id: Uuid,
+    name: &str,
+    statement: &str,
+) -> Result<Option<Leads>, sqlx::Error> {
+    let row: Option<(String, String, i64, Option<String>)> = sqlx::query_as(&format!(
+        "select r.to_name, r.type_sha256, r.log_seq, b.commit from theorem_renames r
+         join verifications v on v.id = r.verification_id and v.visibility = 'public'
+         left join builds b on b.id = v.build_id
+         join declarations fd on fd.id = r.from_declaration_id
+         join verifications fv on fv.id = fd.verification_id and fv.visibility = 'public'
+         where r.project_id = $1 and r.from_name = $2 and fd.statement_sha256 = $3
+           and not {TAKEN_BACK_SQL}
+         order by r.log_seq desc, r.id desc limit 1"
+    ))
+    .bind(project_id)
+    .bind(name)
+    .bind(statement)
+    .fetch_optional(pool)
+    .await?;
+    match row {
+        Some((first, ty, seq, commit)) => Ok(Some(
+            follow(pool, project_id, name, first, &ty, seq, commit).await?,
+        )),
+        None => Ok(None),
+    }
+}
+
+/// From the rename of `name` to `first` (type `type_sha256`, log position `seq`), the listed
+/// theorem that has the type, through later renames with it.
+async fn follow(
+    pool: &PgPool,
+    project_id: Uuid,
+    name: &str,
+    first: String,
+    type_sha256: &str,
+    mut seq: i64,
+    commit: Option<String>,
+) -> Result<Leads, sqlx::Error> {
     let here_sql = "select t.status, d.type_sha256 from theorems t
          left join declarations d on d.id = t.latest_declaration_id
          where t.project_id = $1 and t.name = $2 and t.visibility = 'public'";
@@ -296,17 +350,18 @@ pub async fn leads(
             .await?;
         if let Some((status, Some(ty))) = &here
             && super::LISTED.contains(&status.as_str())
-            && *ty == type_sha256
+            && ty == type_sha256
         {
-            return Ok(Some(Leads {
+            return Ok(Leads {
                 first,
+                commit,
                 end: Some(at),
-            }));
+            });
         }
         let next: Option<(String, i64)> = sqlx::query_as(&next_sql)
             .bind(project_id)
             .bind(&at)
-            .bind(&type_sha256)
+            .bind(type_sha256)
             .bind(seq)
             .fetch_optional(pool)
             .await?;
@@ -319,7 +374,11 @@ pub async fn leads(
             _ => break,
         }
     }
-    Ok(Some(Leads { first, end: None }))
+    Ok(Leads {
+        first,
+        commit,
+        end: None,
+    })
 }
 
 /// Where a renamed theorem's address redirects: [`Leads::end`]. `None` when it has no standing

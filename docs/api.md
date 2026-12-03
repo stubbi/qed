@@ -105,12 +105,15 @@ to the new record and a body that says so (`{"from", "to", "to_status", "to_last
 name with what its address does now (`old_address`). `GET /api/v1/renames` lists every rename from
 a public run in log order, with both names, both commits, the type hash that continues, the run's
 log position (`log_seq`), whether a failed re-check took it back (`taken_back`) and whether it is
-the rename the old address follows now (`redirects`). The old address follows the type: through
-later renames with it, and to the record of its last statement when that type is listed under no
-name; `GET` on it says where it leads. Its cursor is a log position, so a mirror that pages never
-skips a rename. To follow the list later, keep `last_log_seq` and pass it as `after`: the answer
-holds only renames of runs logged after it, since every rename of a run shares the run's log
-position and becomes visible with it. `/data/renames.jsonl` holds all of them in the same order.
+the rename the old address follows now (`redirects`). The old address follows the type through
+later renames with it; when no later rename carries that type to a listed theorem, it shows the
+record of its last statement. `GET` on it says where it leads. To read the list, page with
+`next_cursor` until it is null. To follow it later, keep `resume_cursor` from the last answer and
+pass it as `cursor`: the answer holds only the renames after it. Both cursors name one rename, by
+its log position and its id, so a run whose renames span pages is never cut, and rows become
+visible in that order (a run's renames commit with its log entry). `after`, a log position such as
+a log entry's `seq`, starts after every rename of the runs logged up to it. `/data/renames.jsonl`
+holds all of them in the same order.
 
 A statement the name had at an earlier commit keeps a record when the listing rule listed it in
 that run: `earlier_statements` lists the newest ten, each with its `statement_sha256`, `status`
@@ -184,9 +187,10 @@ without commas; an empty array sends only the fields every answer keeps. Each re
 its status and the date of the run behind it whatever `fields` names: a theorem keeps `status`,
 `checked_at` and `polarity`, a verification `result` and `finished_at`, a log entry `result` and
 `logged_at`, a submission `state` and `finished` (and each theorem it names carries `status` and
-`checked_at`), a rename `log_seq`, `recorded_at` and `taken_back`. A theorem's `version` (set on an
-earlier statement's record) and `redirected_from` (set when a batch follows a rename) are sent
-when `fields` names them. The list around the records (`total`, `next_cursor`, a statement's `answer`) stays
+`checked_at`), a rename `log_seq`, `recorded_at` and `taken_back`. A theorem record (not a list
+item) also keeps `version` and `redirected_from`, null unless set: `version` is set on an earlier
+statement's record and says whose status `status` is, and `redirected_from` is set when a batch or
+MCP follows a rename and says why `name` is not the name asked for. The list around the records (`total`, `next_cursor`, a statement's `answer`) stays
 whole. `fields` selects top-level fields only, and is at most 1,000 characters long. `/api/v1/log/head`,
 `/api/v1/status` and `/api/v1/version` do not take it: they are small, and the head's shape is
 shared with the head inside every verification. The OpenAPI document lists each record's fields in
@@ -228,7 +232,7 @@ and `next` names that same search.
 $ curl -s -X POST http://127.0.0.1:8791/api/v1/theorems/batch -H 'content-type: application/json' \
     -d '{"theorems": [{"project": "mathlib", "name": "Nat.exists_infinite_primes"}, {"project": "mathlib", "name": "Nat.infinite_primes"}], "fields": "name,statement"}' \
     | jq -c '{found: .items[0], missing: .items[1].error | {code, message, next}}'
-{"found":{"checked_at":"2026-12-01T22:40:00Z","name":"Nat.exists_infinite_primes","polarity":null,"statement":"theorem Nat.exists_infinite_primes : ∀ (n : Nat), ∃ p, n ≤ p ∧ Nat.Prime p","status":"verified"},"missing":{"code":"not_found","message":"QED has no theorem Nat.infinite_primes in mathlib.","next":"Did you mean Nat.exists_infinite_primes? Search with GET /api/v1/theorems?q=Nat.infinite_primes. QED keeps a record of every theorem it has run, listed or not."}}
+{"found":{"checked_at":"2026-12-01T22:40:00Z","name":"Nat.exists_infinite_primes","polarity":null,"redirected_from":null,"statement":"theorem Nat.exists_infinite_primes : ∀ (n : Nat), ∃ p, n ≤ p ∧ Nat.Prime p","status":"verified","version":null},"missing":{"code":"not_found","message":"QED has no theorem Nat.infinite_primes in mathlib.","next":"Did you mean Nat.exists_infinite_primes? Search with GET /api/v1/theorems?q=Nat.infinite_primes. QED keeps a record of every theorem it has run, listed or not."}}
 ```
 
 `POST /api/v1/statements/find/batch` asks "has this been proved already?" for up to 50 statements

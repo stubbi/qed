@@ -1113,10 +1113,6 @@ pub async fn address_answer(
     statement: Option<&str>,
     pick: &Pick,
 ) -> Result<AddressAnswer, ApiError> {
-    let leads = match t.status.as_str() {
-        "renamed" => versions::leads(&st.db, t.project_id, &t.name).await?,
-        _ => None,
-    };
     if let Some(h) = statement {
         let h = h.trim().to_ascii_lowercase();
         if !search::is_sha256(&h) {
@@ -1126,7 +1122,7 @@ pub async fn address_answer(
             ));
         }
         if !(t.status != "renamed" && t.current_statement_sha256.as_deref() == Some(h.as_str())) {
-            return match version_record(st, &t, &h, leads.as_ref(), pick).await? {
+            return match version_record(st, &t, &h, pick).await? {
                 Some(rec) => Ok(AddressAnswer::Record(Box::new(rec))),
                 None => Err(ApiError::not_found(
                     format!(
@@ -1146,6 +1142,10 @@ pub async fn address_answer(
             };
         }
     }
+    let leads = match t.status.as_str() {
+        "renamed" => versions::leads(&st.db, t.project_id, &t.name).await?,
+        _ => None,
+    };
     if let Some(l) = &leads {
         if let Some(to) = &l.end {
             let target = theorems::detail(&st.db, &format!("{}/{to}", t.project_slug)).await?;
@@ -1179,7 +1179,7 @@ pub async fn address_answer(
         }
         // The type does not continue under any name: the old address shows its old record.
         if let Some(h) = t.current_statement_sha256.clone()
-            && let Some(rec) = version_record(st, &t, &h, Some(l), pick).await?
+            && let Some(rec) = version_record(st, &t, &h, pick).await?
         {
             return Ok(AddressAnswer::Record(Box::new(rec)));
         }
@@ -1195,23 +1195,17 @@ async fn version_record(
     st: &AppState,
     t: &theorems::TheoremDetail,
     h: &str,
-    leads: Option<&versions::Leads>,
     pick: &Pick,
 ) -> Result<Option<r::TheoremRecord>, ApiError> {
     let Some(v) = versions::version_detail(&st.db, &t.slug, h).await? else {
         return Ok(None);
     };
     let listed = read::LISTED.contains(&t.status.as_str());
-    let (current_name, now) = match leads {
-        Some(versions::Leads { end: Some(to), .. }) => {
-            (to.clone(), format!("{} is now called {to}.", t.name))
-        }
-        Some(versions::Leads { first, end: None }) => (
-            first.clone(),
-            format!(
-                "{} was renamed to {first}, which states something else now.",
-                t.name
-            ),
+    let rename = crate::pages::theorem::rename_now(st, t, h).await?;
+    let (current_name, now) = match &rename {
+        Some(r) => (
+            r.current().to_string(),
+            r.sentence(&t.name, &|x| x.to_string()),
         ),
         None if listed => (
             t.name.clone(),
@@ -1408,6 +1402,7 @@ async fn theorem_record_as(
             _ => "QED's latest run of this theorem did not pass, so it is not listed. The run says which step failed.".to_string(),
         },
         "incomplete" => "The proof uses sorry, so QED does not list this theorem.".to_string(),
+        "renamed" => "A later commit renamed this theorem, so QED does not list it under this name. No later rename carries its type to a listed theorem, and QED has no record of its last statement to show.".to_string(),
         "unchecked" => {
             "Fewer kernels accepted this theorem than QED's listing rule needs (docs/verification.md), so it is not listed. The run shows each kernel's verdict.".to_string()
         }
@@ -1720,7 +1715,12 @@ pub async fn get_theorem(
         AddressAnswer::Record(rec) => picked(*rec, &pick, trim_record::<r::TheoremRecord>),
         AddressAnswer::Moved(m) => {
             let mut resp = (StatusCode::MOVED_PERMANENTLY, Json(&m)).into_response();
-            if let Ok(v) = HeaderValue::from_str(&m.to.api_url) {
+            // The fields asked for go with the move, so that a client that follows it gets them.
+            let location = match &q.fields {
+                Some(f) => format!("{}?fields={}", m.to.api_url, util::q(f)),
+                None => m.to.api_url.clone(),
+            };
+            if let Ok(v) = HeaderValue::from_str(&location) {
                 resp.headers_mut().insert(header::LOCATION, v);
             }
             resp.headers_mut().insert(
@@ -1778,17 +1778,14 @@ pub async fn renames_json(
     let mut rows = versions::page(&st.db, pid, from, limit + 1).await?;
     let more = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
-    let next_cursor = if more {
-        rows.last()
-            .map(|r| cursor_encode('m', &versions::RenameKey::of(r).encode()))
-    } else {
-        None
-    };
+    let end = rows.last().map(versions::RenameKey::of).or(from);
+    let resume_cursor = end.map(|k| cursor_encode('m', &k.encode()));
+    let next_cursor = if more { resume_cursor.clone() } else { None };
     Ok(r::RenameList {
-        last_log_seq: rows.last().map(|r| r.log_seq),
         items: rows.iter().map(|x| rename_json(st, x)).collect(),
         next_cursor,
-        note: "Each rename comes from recorded runs: a commit that descends from the one from was listed at no longer declared it, and exactly one theorem of its run has the same type. Items come in log order; redirects and taken_back say what holds now. To follow the list, keep the last log_seq you read and pass it as after.",
+        resume_cursor,
+        note: "Each rename comes from recorded runs: a commit that descends from the one from was listed at no longer declared it, and exactly one theorem of its run has the same type. Items come in log order; redirects and taken_back say what holds now. Page with next_cursor until it is null; to follow the list later, keep resume_cursor from the last answer and pass it as cursor.",
     })
 }
 
@@ -2757,7 +2754,7 @@ pub fn not_listed_reason(status: &str) -> Option<&'static str> {
             "Fewer kernels accepted it than QED's listing rule needs. The run shows each kernel's verdict.",
         ),
         "renamed" => Some(
-            "A commit that descends from the one QED listed this name at no longer declares it, and exactly one theorem of that run has its type. The address leads there.",
+            "A commit that descends from the one QED listed this name at no longer declares it, and exactly one theorem of that run has its type. The theorem's address says where it leads now.",
         ),
         _ => Some("QED has not finished a run that judges it."),
     }

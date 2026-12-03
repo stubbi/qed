@@ -129,10 +129,11 @@ call a review a check or a verification.
 
 - When an item has `deprecated`, the project names `replacement` instead. Read that record
   (`replacement_url`) before you use it: it may state something else (`same_type` false) or not be
-  listed (`replacement_url` null). When
-  `get_theorem` answers with `redirected_from`, the name you asked for was renamed: use the
-  record's `name`. A record with `version` set is an earlier statement of the name, not the
-  current one.
+  listed (`replacement_url` null).
+- Every theorem record has `redirected_from` and `version`, in every `detail`. When
+  `redirected_from` is set (in `get_theorem` or `get_theorems`), the name you asked for was
+  renamed: use the record's `name`. When `version` is set, the record is an earlier statement of
+  the name, not the current one: `version.current` is the record to read now.
 - When `get_theorem` returns a `doi` (with `doi_url`), cite the DOI. It resolves through
   `https://qed.so/doi/{doi}` to the theorem page.
 - Otherwise cite the theorem page, `https://qed.so/t/{project}/{name}`, with the verification id
@@ -172,7 +173,7 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `search_theorems` | Find theorems by name or words |
 | `get_theorem` | One theorem with statement, axioms, kernels, environment, runs, uses, used-by, `doi`, `model_reviews`, `use` (the `lean-toolchain`, `require`, `lake update` and `import` lines that put it in a Lake project), `deprecated`, `former_names` and `earlier_statements` |
 | `get_theorems` | Up to 100 theorems by project and name |
-| `list_renames` | Renames QED found, in log order: old name, new name, both commits, whether each was taken back |
+| `list_renames` | Renames QED found, in log order: old name, new name, both commits, whether each was taken back. Page with `next_cursor`; keep `resume_cursor` to read newer ones later |
 | `list_project_theorems` | A project's theorems by date |
 | `list_projects`, `get_project` | Projects with verified theorems |
 | `list_fields` | Field ids for `search_theorems` |

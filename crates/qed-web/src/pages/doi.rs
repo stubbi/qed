@@ -60,23 +60,31 @@ async fn theorem_target(
     let Some((project_id, project, name, status, now, kind)) = found else {
         return Ok(None);
     };
-    if status == "renamed" {
-        if let Some(to) = versions::current_name(&st.db, project_id, &name).await? {
-            let states: Option<Option<String>> = sqlx::query_scalar(&format!(
-                "select statement_sha256 from theorems where project_id = $1 and name = $2
-                   and status in {} and visibility = 'public'",
-                qed_core::read::LISTED_SQL
-            ))
-            .bind(project_id)
-            .bind(&to)
-            .fetch_optional(&st.db)
-            .await?;
-            if states.flatten().as_deref() == Some(statement) {
-                return Ok(Some(theorem_path(&project, &to)));
-            }
-        }
-    } else if now.as_deref() == Some(statement) {
+    if status != "renamed" && now.as_deref() == Some(statement) {
         return Ok(Some(theorem_path(&project, &name)));
+    }
+    // The statement may continue under another name: the name's own redirect, or a rename of the
+    // name while it stated this statement (a later commit may have used the name again).
+    let renamed_to = match status.as_str() {
+        "renamed" => versions::current_name(&st.db, project_id, &name).await?,
+        _ => None,
+    };
+    let carried = versions::statement_leads(&st.db, project_id, &name, statement)
+        .await?
+        .and_then(|l| l.end);
+    for to in [renamed_to, carried].into_iter().flatten() {
+        let states: Option<Option<String>> = sqlx::query_scalar(&format!(
+            "select statement_sha256 from theorems where project_id = $1 and name = $2
+               and status in {} and visibility = 'public'",
+            qed_core::read::LISTED_SQL
+        ))
+        .bind(project_id)
+        .bind(&to)
+        .fetch_optional(&st.db)
+        .await?;
+        if states.flatten().as_deref() == Some(statement) {
+            return Ok(Some(theorem_path(&project, &to)));
+        }
     }
     let pair = kind == "pair";
     Ok(

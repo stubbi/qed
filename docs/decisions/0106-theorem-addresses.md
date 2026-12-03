@@ -30,17 +30,22 @@ says that a changed statement is a new entry with a new DOI.
   writes the answer to a file in the step's work directory; the trusted side reads it, keeps only
   commits it asked about, and seals them in the step's outputs (`ancestry_checked`,
   `descends_from`). The answer is git's reading of the fetched commits, with parents read from the
-  commits themselves (no commit-graph file, no replace refs), so it can only make a rename; it
+  commits themselves (no commit-graph file, no replace refs) and every object hashed as it arrives
+  (a local directory is cloned with `--no-local`), so it can only make a rename; it
   never changes a verdict. Descent is necessary for a rename and not sufficient for it to be the
   project's own history: QED verifies any commit a submission names, so a commit on a branch that
   descends from the listed commit and never merges renames as any descendant does, until a run
   that lists the old name again ends the redirect. The row stays in the list. Asking that the
   commit also be reachable from the default branch or a release tag is a follow-up.
-- **The redirect follows the type.** The old address redirects while a listed theorem has the type
-  the old name had: the new name, or, when the new name was renamed again or reused for another
-  statement, the name a later rename with that type leads to. When that type is listed under no
-  name, the old address shows the record of its last statement at its version address, and its
-  notice names the name it was renamed to. A redirect never leads to another statement's type.
+- **The redirect follows the type along renames.** The old address redirects while renames carry
+  the type the old name had to a listed theorem: the new name, or, when the new name was renamed
+  again or reused for another statement, the name a later rename with that type leads to. Only
+  rename rows count; a theorem with the same type under another name, without a rename, is not
+  followed, since a type alone is no evidence that one theorem continues another. When no later
+  rename carries the type to a listed theorem, the old address shows the record of its last
+  statement at its version address, and its notice names the name it was renamed to. A redirect
+  never leads to another statement's type. A statement's version record, and its DOI, follow the
+  rename that statement went through even after its name is used again.
 - **A rename is derived from recorded runs.** When a public passing run no longer declares a listed
   public theorem, the run's commit descends from the commit that theorem rests on, and exactly one
   theorem of that run has the same `type_sha256`, the worker records a rename in the transaction
