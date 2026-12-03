@@ -1637,6 +1637,9 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                 type_text: st.text,
                 doc: st.doc,
                 uses: vec![spec.target.clone()],
+                // The statement Lean checked is the solution's theorem: the same constants its
+                // statement_sha256 covers, also when the page shows a `def … : Prop` target's value.
+                statement_constants: p.statement_constants.clone(),
             }]
         }
         None => vec![],

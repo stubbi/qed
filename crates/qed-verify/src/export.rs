@@ -697,6 +697,17 @@ impl Export {
         self.a().type_refs[i].clone()
     }
 
+    /// The constants the statement of `i` mentions, sorted by name: exactly the names that
+    /// [`Self::statement_hash`] covers, read from the exported type and never from printed text.
+    /// The proof's constants are not among them; [`Self::uses`] has both.
+    pub fn statement_constants(&self, i: usize) -> Vec<String> {
+        let set: BTreeSet<String> = self.a().type_refs[i]
+            .iter()
+            .map(|&j| self.consts[j].name.clone())
+            .collect();
+        set.into_iter().collect()
+    }
+
     /// Hash of `Not t` as the export would write it, for disproofs.
     pub fn not_of(&self, ty: Hash) -> Hash {
         let not_const = h(&[&[0x22], &lp(b"Not"), &0u64.to_be_bytes()]);
@@ -1338,6 +1349,12 @@ mod tests {
         let t = e.index_of("t").unwrap();
         assert_eq!(e.axioms(t), vec!["P".to_string(), "p".to_string()]);
         assert_eq!(e.uses(t), vec!["P".to_string(), "p".to_string()]);
+        // `theorem t : P := p`: the statement mentions `P`; `p` is the proof's.
+        assert_eq!(e.statement_constants(t), vec!["P".to_string()]);
+        assert_eq!(
+            e.statement_constants(e.index_of("P").unwrap()),
+            Vec::<String>::new()
+        );
         assert_eq!(e.meta.lean_version, "4.33.1");
         assert_eq!(e.sha256, hex::encode(Sha256::digest(SMALL.as_bytes())));
     }

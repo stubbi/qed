@@ -64,6 +64,8 @@ pub struct PairVerdict {
     pub target_statement_sha256: String,
     /// Whether `lake comparator` can judge this pair once the theorem is named as the target.
     pub comparator_applicable: bool,
+    /// The constants the solution's theorem states, as its `statement_sha256` covers them.
+    pub statement_constants: Vec<String>,
 }
 
 /// Check a statement-style pair: the solution declares one of `candidates` as a theorem whose type
@@ -218,6 +220,7 @@ pub fn check_pair(
         statement_sha256: hx(&solution.statement_hash(ci)),
         target_statement_sha256: hx(&challenge.statement_hash(ti)),
         comparator_applicable,
+        statement_constants: solution.statement_constants(ci),
     })
 }
 
@@ -295,6 +298,7 @@ fn same_name_one(
         statement_sha256: hx(&solution.statement_hash(ci)),
         target_statement_sha256: hx(&challenge.statement_hash(ti)),
         comparator_applicable: true,
+        statement_constants: solution.statement_constants(ci),
     })
 }
 
@@ -518,7 +522,11 @@ pub struct Listed {
     pub line: u64,
     pub type_text: String,
     pub doc: Option<String>,
+    /// Constants the type and the value mention: the statement's and the proof's.
     pub uses: Vec<String>,
+    /// Constants the statement mentions, from the exported type ([`Export::statement_constants`]):
+    /// what `mentions:` searches. Display and search data, never hashed and never part of a verdict.
+    pub statement_constants: Vec<String>,
 }
 
 /// Names Lean generates for its own bookkeeping, which are checked but not listed. A part quoted
@@ -612,6 +620,7 @@ pub fn list(
             type_text: crate::pretty::type_text(export, i, binders.as_deref(), &run),
             doc: d.doc.clone(),
             uses: export.uses(i),
+            statement_constants: export.statement_constants(i),
         });
     }
     out.sort_by(|a, b| a.hashes.name.cmp(&b.hashes.name));
