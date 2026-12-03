@@ -1,29 +1,12 @@
-//! The statement constants job fills only what stored data says exactly: a declaration with the
-//! same statement hash, or the run's stored export whose statement hash matches. Needs
-//! `DATABASE_URL`; skipped without it.
+//! Statement constants of theorems recorded before QED kept them: the daily job copies them only
+//! from a declaration of a project run with the same statement hash, never twice, and queues one
+//! successor per job; the sweep picks the candidates whose theorems still have none; and a theorem
+//! always carries its latest declaration's constants. Needs `DATABASE_URL`; skipped without it.
 
-use qed_core::blob::{BlobStore, LocalBlobStore};
-use qed_verify::export::{Export, Limits, hx};
-use qed_worker::backfill;
+use qed_worker::{backfill, sweep};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
-
-/// `theorem t : P := p` and `theorem u : P := p`: each statement mentions `P`; `p` is the proof's.
-const EXPORT: &str = r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.33.1"}}}
-{"in":1,"str":{"pre":0,"str":"P"}}
-{"in":2,"str":{"pre":0,"str":"p"}}
-{"in":3,"str":{"pre":0,"str":"u"}}
-{"in":4,"str":{"pre":0,"str":"t"}}
-{"il":1,"succ":0}
-{"ie":0,"sort":0}
-{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}
-{"ie":1,"const":{"name":1,"us":[]}}
-{"axiom":{"name":2,"levelParams":[],"type":1,"isUnsafe":false}}
-{"ie":2,"const":{"name":2,"us":[]}}
-{"thm":{"name":4,"levelParams":[],"type":1,"value":2,"all":[4]}}
-{"thm":{"name":3,"levelParams":[],"type":1,"value":2,"all":[3]}}
-"#;
 
 async fn pool() -> Option<PgPool> {
     let url = std::env::var("DATABASE_URL").ok()?;
@@ -48,77 +31,74 @@ async fn pool() -> Option<PgPool> {
     Some(pool)
 }
 
-/// A run whose attestation lists one project export, stored or not.
-async fn run(pool: &PgPool, export_sha: &str, stored: bool) -> Uuid {
-    let att = json!({"evidence": {"exports": [
-        {"role": "project", "sha256": export_sha, "bytes": 1, "format_version": "3.1.0", "declarations": 4, "stored": stored}
-    ]}});
-    sqlx::query_scalar(
-        "insert into verifications (verifier_version, started_at, finished_at, result, attestation, attestation_sha256)
-         values ('test', now(), now(), 'pass', $1, $2) returning id",
+/// A run of `kind` (`project` or `pair`) of a verified candidate.
+async fn run(pool: &PgPool, kind: &str) -> (Uuid, Uuid) {
+    let c: Uuid = sqlx::query_scalar(
+        "insert into candidates (source_id, external_id, kind, payload, state)
+         values ('s', $1, 'build', '{}', 'verified') returning id",
     )
-    .bind(att)
     .bind(Uuid::new_v4().to_string())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let v: Uuid = sqlx::query_scalar(
+        "insert into verifications (candidate_id, verifier_version, started_at, finished_at, result, attestation, attestation_sha256, kind)
+         values ($1, 'test', now(), now(), 'pass', '{}', $2, $3) returning id",
+    )
+    .bind(c)
+    .bind(Uuid::new_v4().to_string())
+    .bind(kind)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (c, v)
+}
+
+async fn declaration(pool: &PgPool, vid: Uuid, stmt: &str, constants: Option<Vec<String>>) -> Uuid {
+    sqlx::query_scalar(
+        "insert into declarations (verification_id, name, kind, type_text, type_sha256, statement_sha256, axioms, uses, statement_constants)
+         values ($1, $2, 'theorem', 'P', 'ab', $3, '{propext}', '{P,p}', $4) returning id",
+    )
+    .bind(vid)
+    .bind(format!("n{}", Uuid::new_v4().simple()))
+    .bind(stmt)
+    .bind(constants)
     .fetch_one(pool)
     .await
     .unwrap()
 }
 
-/// A listed theorem whose latest declaration is `name` in run `vid`, recorded before QED kept
-/// statement constants (none) or with `constants`.
-async fn theorem(
-    pool: &PgPool,
-    project: Uuid,
-    vid: Uuid,
-    name: &str,
-    statement_sha256: &str,
-    constants: Option<Vec<String>>,
-) -> Uuid {
-    let did: Uuid = sqlx::query_scalar(
-        "insert into declarations (verification_id, name, kind, type_text, type_sha256, statement_sha256, uses, statement_constants)
-         values ($1, $2, 'theorem', 'P', 'ab', $3, '{P,p}', $4) returning id",
-    )
-    .bind(vid)
-    .bind(name)
-    .bind(statement_sha256)
-    .bind(constants)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    sqlx::query(
+/// A listed theorem whose latest declaration is `did`.
+async fn theorem(pool: &PgPool, project: Uuid, did: Uuid, vid: Uuid) -> Uuid {
+    let name = format!("t{}", Uuid::new_v4().simple());
+    sqlx::query_scalar(
         "insert into theorems (project_id, name, slug, status, latest_declaration_id, latest_verification_id, first_verified_at, last_verified_at)
-         values ($1, $2, $3, 'verified', $4, $5, now(), now())",
+         values ($1, $2, $3, 'verified', $4, $5, now(), now()) returning id",
     )
     .bind(project)
-    .bind(name)
-    .bind(format!("p/{name}/{}", Uuid::new_v4().simple()))
+    .bind(&name)
+    .bind(format!("p/{name}"))
     .bind(did)
     .bind(vid)
-    .execute(pool)
+    .fetch_one(pool)
     .await
-    .unwrap();
-    did
+    .unwrap()
 }
 
-async fn constants(pool: &PgPool, did: Uuid) -> Option<Vec<String>> {
-    sqlx::query_scalar("select statement_constants from declarations where id = $1")
-        .bind(did)
+async fn on_theorem(pool: &PgPool, tid: Uuid) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    sqlx::query_as("select statement_constants, axioms from theorems where id = $1")
+        .bind(tid)
         .fetch_one(pool)
         .await
         .unwrap()
 }
 
 #[tokio::test]
-async fn fills_only_what_stored_data_says_exactly() {
+async fn statement_constants_are_copied_only_where_exact() {
     let Some(pool) = pool().await else {
         eprintln!("DATABASE_URL not set; skipped");
         return;
     };
-    let dir = tempfile::tempdir().unwrap();
-    let blobs = LocalBlobStore::new(dir.path());
-    let sha = blobs.put(EXPORT.as_bytes().to_vec()).await.unwrap();
-    let e = Export::parse(EXPORT.as_bytes(), Limits::default()).unwrap();
-    let t_stmt = hx(&e.statement_hash(e.index_of("t").unwrap()));
     sqlx::query("insert into sources (id, name, kind) values ('s', 's', 'library')")
         .execute(&pool)
         .await
@@ -129,63 +109,115 @@ async fn fills_only_what_stored_data_says_exactly() {
     .fetch_one(&pool)
     .await
     .unwrap();
+    let (old_c, old) = run(&pool, "project").await;
+    let (_, new) = run(&pool, "project").await;
+    let (_, pair) = run(&pool, "pair").await;
 
-    let stored = run(&pool, &sha, true).await;
-    let not_stored = run(&pool, &sha, false).await;
-    // From the stored export, whose statement hash for `t` matches.
-    let a = theorem(&pool, project, stored, "t", &t_stmt, None).await;
-    // In the stored export too, but recorded with another statement hash: left alone.
-    let b = theorem(&pool, project, stored, "u", &"0".repeat(64), None).await;
-    // Its run kept no export, and no other declaration has its statement: left alone.
-    let c = theorem(&pool, project, not_stored, "v", &"1".repeat(64), None).await;
-    // Its run kept no export, but another declaration with the same statement hash has them.
+    // A theorem carries its latest declaration's constants and axioms (the trigger of 3080).
+    let d = declaration(&pool, new, &"9".repeat(64), Some(vec!["Q".into()])).await;
+    let recorded = theorem(&pool, project, d, new).await;
+    assert_eq!(
+        on_theorem(&pool, recorded).await,
+        (
+            Some(vec!["Q".to_string()]),
+            Some(vec!["propext".to_string()])
+        )
+    );
+
+    // Recorded before 3080, with a peer of a project run: filled.
     let peer = "2".repeat(64);
-    let d = theorem(&pool, project, not_stored, "w", &peer, None).await;
-    let _with = theorem(
+    let a = theorem(
         &pool,
         project,
-        not_stored,
-        "x",
-        &peer,
-        Some(vec!["Q".into()]),
+        declaration(&pool, old, &peer, None).await,
+        old,
     )
     .await;
-    // An empty list is recorded: it is copied as it is, never taken for missing.
-    let empty = "3".repeat(64);
-    let f = theorem(&pool, project, not_stored, "y", &empty, None).await;
-    let _with_empty = theorem(&pool, project, not_stored, "z", &empty, Some(vec![])).await;
+    declaration(&pool, new, &peer, Some(vec!["R".into()])).await;
+    // A peer of a pair run only: left alone (a pair records the statement its page shows).
+    let pair_only = "3".repeat(64);
+    let b = theorem(
+        &pool,
+        project,
+        declaration(&pool, old, &pair_only, None).await,
+        old,
+    )
+    .await;
+    declaration(&pool, pair, &pair_only, Some(vec!["S".into()])).await;
+    // No peer at all: left alone, for the sweep.
+    let c = theorem(
+        &pool,
+        project,
+        declaration(&pool, old, &"4".repeat(64), None).await,
+        old,
+    )
+    .await;
+    // A peer that mentions no constant: an empty list, copied as it is.
+    let empty = "5".repeat(64);
+    let e = theorem(
+        &pool,
+        project,
+        declaration(&pool, old, &empty, None).await,
+        old,
+    )
+    .await;
+    declaration(&pool, new, &empty, Some(vec![])).await;
 
-    // Two theorems per batch: the chain walks them all, and running it again changes nothing.
-    let mut after = None;
-    let mut total = backfill::Batch::default();
-    let mut batches = 0;
+    // Two theorems per batch: the walk covers all of them.
+    let (mut after, mut seen, mut filled, mut batches) = (None, 0, 0, 0);
     loop {
-        let b = backfill::fill_batch(&pool, &blobs, after, 2).await.unwrap();
-        let Some(last) = b.last else { break };
-        after = Some(last);
-        total.seen += b.seen;
-        total.by_statement += b.by_statement;
-        total.by_export += b.by_export;
-        batches += 1;
+        let x = backfill::fill_batch(&pool, after, 2).await.unwrap();
+        let Some(last) = x.last else { break };
+        (after, seen, filled, batches) =
+            (Some(last), seen + x.seen, filled + x.filled, batches + 1);
     }
-    assert!(batches >= 3, "{batches} batches");
+    assert!(batches >= 2, "{batches} batches");
+    assert_eq!((seen, filled), (4, 2));
+    assert_eq!(on_theorem(&pool, a).await.0, Some(vec!["R".to_string()]));
+    assert_eq!(on_theorem(&pool, b).await.0, None);
+    assert_eq!(on_theorem(&pool, c).await.0, None);
+    assert_eq!(on_theorem(&pool, e).await.0, Some(vec![]));
+    let fixed: Option<Vec<String>> = sqlx::query_scalar(
+        "select d.statement_constants from declarations d join theorems t on t.latest_declaration_id = d.id where t.id = $1",
+    )
+    .bind(a)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(
-        (
-            total.seen,
-            total.by_statement,
-            total.by_export,
-            total.left()
-        ),
-        (5, 2, 1, 2)
+        fixed,
+        Some(vec!["R".to_string()]),
+        "the declaration is filled too"
     );
-    assert_eq!(constants(&pool, a).await, Some(vec!["P".to_string()]));
-    assert_eq!(constants(&pool, b).await, None);
-    assert_eq!(constants(&pool, c).await, None);
-    assert_eq!(constants(&pool, d).await, Some(vec!["Q".to_string()]));
-    assert_eq!(constants(&pool, f).await, Some(vec![]));
 
-    let again = backfill::fill_batch(&pool, &blobs, None, 100)
-        .await
-        .unwrap();
-    assert_eq!((again.seen, again.by_statement, again.by_export), (2, 0, 0));
+    // A second walk changes nothing.
+    let again = backfill::fill_batch(&pool, None, 100).await.unwrap();
+    assert_eq!((again.seen, again.filled), (2, 0));
+
+    // The sweep re-runs the candidate behind what is left.
+    assert_eq!(
+        sweep::constants_candidates(&pool, 10).await.unwrap(),
+        vec![old_c]
+    );
+
+    // A job queues one successor, however often it runs.
+    let current = Uuid::new_v4();
+    for _ in 0..2 {
+        let mut tx = pool.begin().await.unwrap();
+        backfill::enqueue_next(&mut tx, current, a, 1, 2)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let (n, payload): (i64, serde_json::Value) = sqlx::query_as(
+        "select count(*), min(payload::text)::jsonb from jobs where idempotency_key = $1",
+    )
+    .bind(format!("{}:after:{current}", backfill::KIND))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (n, payload),
+        (1, json!({"after": a, "filled": 1, "left": 2}))
+    );
 }

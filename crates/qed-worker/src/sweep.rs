@@ -83,6 +83,9 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
             .map(|r| r.try_get("id"))
             .collect::<Result<_, _>>()?
         }
+        ("statement_constants", _) => {
+            constants_candidates(&app.pool, job.payload["size"].as_i64().unwrap_or(0)).await?
+        }
         _ => {
             let size = job.payload["size"].as_i64().unwrap_or(20);
             // Candidates a listed theorem rests on: what the site shows is what gets re-checked.
@@ -110,8 +113,30 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Up to `size` verified candidates behind listed theorems whose statement constants are not
+/// recorded and that no declaration with the same statement hash could fill (`backfill`): a new
+/// run records them. Read through `web_theorems_constants_missing`.
+pub async fn constants_candidates(
+    pool: &sqlx::PgPool,
+    size: i64,
+) -> anyhow::Result<Vec<uuid::Uuid>> {
+    Ok(sqlx::query_scalar(
+        "select c.id from candidates c
+         where c.state = 'verified' and c.id in (
+             select v.candidate_id from theorems t
+             join verifications v on v.id = t.latest_verification_id
+             where t.statement_constants is null and t.status in ('verified', 'conditional')
+               and t.visibility = 'public' and v.candidate_id is not null)
+         limit $1",
+    )
+    .bind(size)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Queue the sweeps that are due: one per environment this worker has, the first time it sees
-/// it, and a sample every `QED_SWEEP_SAMPLE_SECS` (a day by default). Idempotency keys make each
+/// it, and every `QED_SWEEP_SAMPLE_SECS` (a day by default) a sample and the candidates whose
+/// listed theorems have no statement constants (`QED_SWEEP_CONSTANTS_SIZE`). Idempotency keys make each
 /// one happen once however many workers call this.
 pub async fn schedule(app: &App) -> anyhow::Result<usize> {
     let mut n = 0;
@@ -132,5 +157,17 @@ pub async fn schedule(app: &App) -> anyhow::Result<usize> {
     j.cost_class = "S";
     j.priority = 300;
     n += usize::from(jobs::enqueue_new(&app.pool, j).await?.1);
+    // Theorems recorded before QED kept statement constants, re-run within a daily budget so that
+    // `mentions:` can find them (docs/operations.md).
+    if app.config.sweep_constants_size > 0 {
+        let mut j = NewJob::new(
+            "sweep",
+            json!({"reason": "statement_constants", "size": app.config.sweep_constants_size}),
+        );
+        j.idempotency_key = Some(format!("sweep:statement_constants:{every}:{slot}"));
+        j.cost_class = "S";
+        j.priority = 350;
+        n += usize::from(jobs::enqueue_new(&app.pool, j).await?.1);
+    }
     Ok(n)
 }

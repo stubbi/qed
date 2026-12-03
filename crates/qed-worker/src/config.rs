@@ -27,6 +27,9 @@ pub struct Config {
     pub sweep_sample_secs: u64,
     /// Candidates per sample (`QED_SWEEP_SAMPLE_SIZE`, 20 by default).
     pub sweep_sample_size: i64,
+    /// Candidates re-run per day so that theorems recorded before QED kept statement constants
+    /// get them (`QED_SWEEP_CONSTANTS_SIZE`, 20 by default; 0 turns it off).
+    pub sweep_constants_size: i64,
     pub blobs: Blobs,
     /// The log signing key, from `QED_LOG_SIGNING_KEY_FILE` (PKCS#8 PEM, as stubbi/cloud mounts
     /// it) or `QED_LOG_KEY` (base64 of the 32-byte seed). Without either the worker signs nothing.
@@ -107,6 +110,10 @@ impl Config {
                 .transpose()?
                 .unwrap_or(86_400),
             sweep_sample_size: var("QED_SWEEP_SAMPLE_SIZE")
+                .map(|s| s.parse())
+                .transpose()?
+                .unwrap_or(20),
+            sweep_constants_size: var("QED_SWEEP_CONSTANTS_SIZE")
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(20),

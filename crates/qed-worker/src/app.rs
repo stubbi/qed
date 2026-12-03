@@ -220,7 +220,7 @@ pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %format!("{e:#}"), "queueing sweeps failed"),
             }
-            match crate::backfill::schedule(&app.pool).await {
+            match crate::backfill::schedule(&app.pool, app.config.sweep_sample_secs).await {
                 Ok(true) => tracing::info!("statement constants job queued"),
                 Ok(false) => {}
                 Err(e) => {
