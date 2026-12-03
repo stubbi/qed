@@ -378,6 +378,10 @@ pub struct TheoremDetail {
     pub declaration_name: Option<String>,
     #[sqlx(flatten)]
     pub deprecated: Deprecated,
+    /// The statement the theorem lists now (`theorems.statement_sha256`), which the DOI resolver
+    /// and version addresses compare with. `statement_sha256` is the shown declaration's.
+    #[sqlx(default)]
+    pub current_statement_sha256: Option<String>,
 }
 
 impl TheoremDetail {
@@ -471,7 +475,8 @@ const DETAIL_SQL: &str = "select t.id, t.slug, t.name, t.title, t.status, t.fiel
                 c.id as candidate_id, c.kind as candidate_kind, $PAIR_ORIGIN as candidate_upstream,
                 (c.payload ? 'files') as candidate_has_files,
                 c.payload->'credit' as candidate_credit, t.polarity, d.name as declaration_name,
-                d.deprecated, d.deprecated_since, d.deprecated_replacement
+                d.deprecated, d.deprecated_since, d.deprecated_replacement,
+                t.statement_sha256 as current_statement_sha256
          from theorems t
          join projects p on p.id = t.project_id and p.visibility = 'public'
          join sources s on s.id = p.source_id

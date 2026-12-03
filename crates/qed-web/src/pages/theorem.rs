@@ -329,7 +329,7 @@ async fn version(st: &Shared, t: &TheoremDetail, statement: &str, as_markdown: b
         });
     }
     let listed = t.status == "verified" || t.status == "conditional";
-    if listed && t.statement_sha256.as_deref() == Some(h.as_str()) {
+    if listed && t.current_statement_sha256.as_deref() == Some(h.as_str()) {
         return Ok(redirect(StatusCode::FOUND, &path, 300));
     }
     let Some(v) = versions::version_detail(&st.db, &t.slug, &h).await? else {
@@ -466,7 +466,9 @@ pub async fn history(
             &st.db,
             t.project_id,
             &t.name,
-            t.statement_sha256.as_deref(),
+            t.current_statement_sha256
+                .as_deref()
+                .or(t.statement_sha256.as_deref()),
             t.kind_is_pair(),
             10,
         )

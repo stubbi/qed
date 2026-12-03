@@ -809,7 +809,7 @@ pub async fn theorem_answer(
                 "Give statement as 64 hexadecimal digits: a statement_sha256 from earlier_statements, or leave it out for the current record.",
             ));
         }
-        if !(listed && t.statement_sha256.as_deref() == Some(h.as_str())) {
+        if !(listed && t.current_statement_sha256.as_deref() == Some(h.as_str())) {
             let Some(v) = versions::version_detail(&st.db, &t.slug, &h).await? else {
                 return Err(ApiError::not_found(
                     format!("QED has no earlier statement {h} of {} in {}.", t.name, p.slug),
