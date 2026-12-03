@@ -241,6 +241,13 @@ async fn what_the_first_review_found() {
         &a.get("/api/v1/theorems/mathlib/Nat.exists_infinite_primes")
             .await,
     );
+    // `matched_by` says how a search found the theorem, as `match` does for find_statement; a
+    // record is no search result. Everything a search item says about the theorem is in it.
+    let mut base = base;
+    assert!(
+        base.remove("matched_by"),
+        "search items say what they matched"
+    );
     assert!(
         base.is_subset(&keys(&t)),
         "get_theorem lacks {:?}",

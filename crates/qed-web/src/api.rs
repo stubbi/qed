@@ -804,7 +804,7 @@ pub struct TheoremItem {
     /// {name}", never that {name} was verified; for a conditional theorem it names the axioms.
     pub summary: String,
     /// In a search, or a list narrowed by `mentions` or `axiom`: what this theorem matched.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Null in other lists and in `find_statement`, whose items say how they matched in `match`.
     pub matched_by: Option<r::MatchedBy>,
 }
 

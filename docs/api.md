@@ -90,7 +90,8 @@ checked: the constants of the exported type, which `statement_sha256` covers. Th
 constants never count, and neither do the words of names and docstrings. `axiom` keeps theorems
 that rest on every axiom it lists. Each item's `matched_by` says what it matched: how its name
 matched the query (`exact`, `prefix`, `last_part` or null), where it has each word of the query
-(`name`, `title`, `docstring`, `statement`), and the constants and axioms of the filters.
+(`name`, `title`, `docstring`, `statement`), and the constants and axioms of the filters. In a
+list without words or these filters, and in `find_statement`, it is null.
 
 ```console
 $ curl -s 'http://127.0.0.1:8791/api/v1/theorems?mentions=Real.sin,Real.pi' \
