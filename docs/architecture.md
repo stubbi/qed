@@ -23,10 +23,10 @@ earlier ones, and the environment each ran in.
 ## What a verification checks
 
 1. **Sandboxed build.** The project is fetched at its commit; Lake resolves dependencies from the
-   manifest with network access limited to the git hosts and the Mathlib cache; the build runs with no
-   network, as an unprivileged user, in a pod of its own under gVisor, with CPU, memory, time and
-   disk limits (ADR 0006). Building runs the project's own code (lakefiles, macros, `initialize`),
-   so nothing the build prints or writes is trusted.
+   manifest with network access limited to the git hosts, and fetches no build cache (ADR 0005); the
+   build runs with no network, as an unprivileged user, in a pod of its own under gVisor, with CPU,
+   memory, time and disk limits (ADR 0006). Building runs the project's own code (lakefiles, macros,
+   `initialize`), so nothing the build prints or writes is trusted.
 2. **Export.** `lean4export` writes the compiled environment of each module. The export is the object
    every later step reads.
 3. **Kernel replay.** From Lean v4.36 every kernel QED runs re-checks every declaration of the
