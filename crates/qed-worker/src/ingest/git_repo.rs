@@ -94,9 +94,9 @@ fn candidate(
         Some(dir) => format!("{repo}@{commit}:{dir}"),
         None => format!("{repo}@{commit}"),
     };
-    Ok(Found {
-        external_id: external_id.clone(),
-        spec: Spec::Project(ProjectSpec {
+    let mut f = Found::new(
+        external_id.clone(),
+        Spec::Project(ProjectSpec {
             source: source.into(),
             external_id,
             repo: repo.into(),
@@ -104,11 +104,10 @@ fn candidate(
             path,
             comparators: comparators.to_vec(),
         }),
-        environment: None,
         provenance,
-        skip: None,
-        project: Some(project),
-    })
+    );
+    f.project = Some(project);
+    Ok(f)
 }
 
 /// Release tags of one repository, listed with `git ls-remote --tags` (no checkout, no code run).
@@ -203,6 +202,7 @@ impl SourceAdapter for ReleaseTags {
             candidates: found,
             catalogue: vec![],
             cursor: json!({"tags": all}),
+            refused: vec![],
         })
     }
 }

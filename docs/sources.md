@@ -38,6 +38,19 @@ CS verification projects (Cedar, ArkLib, VCV-io, Veil, SampCert), Anthropic's FL
 (after the complete proof is public), Palomar (when entries can be listed by machine), benchmark
 statement sets (only with the maintainers' consent; see below).
 
+## Adapters for the day-one queue (3 Dec 2026)
+
+Internal: the registry's name appears here and in code only. Candidates are stored under neutral
+sources, and each is listed under its repository's own project (or its directory's, ADR 0006) with
+the repository's licence. Both adapters have a dry run that needs no database
+(`qed-worker ingest-… --dry-run [--list] [--environments <env files or list>]`) and can answer from
+recorded responses (`--recorded <dir>`; `crates/qed-worker/tests/record_responses.py` records
+them, with each URL in the directory's `index.json`).
+
+| Adapter | Internal label, public source | Reads | Candidate | Live dry run, 3 Dec 2026, with `v4.33.1-mathlib-0df444a3` and `v4.36.0-core` |
+| --- | --- | --- | --- | --- |
+| `ingest::palomar`, `qed-worker ingest-formalizations` | Palomar; source `formalizations`, "Formalizations in public repositories" | `GET data.palomar-registry.org/api/v1/results` page by page (a 409 lists again once), then each `/entries/<id>-v<n>.json`; 500 ms between requests by default, `Retry-After` and backoff on 429 and 5xx, 60 s timeout | One project per repository, commit and `source.project_path`, with every entry's `comparator_config_path` (relative to the directory); entries that share a subject are merged, and the cursor keeps the merge; the registry's trust level and review stay in internal provenance (`index_says`); authors as credit | 1,826 entries, 1,736 candidates: 22 to queue (12 on v4.33.1 with Mathlib `0df444a3`, 10 on v4.36.0 without Mathlib; 8 in a directory), 1,714 stored as skipped because no environment matches their toolchain and Mathlib, 0 refused. About 1,900 requests, 15 minutes |
+
 ## Libraries
 
 | Source | Owner, repository | Licence and redistribution | Toolchain, Mathlib (2 Dec 2026) | Size (measured) | Fetch | Candidate | Updates | Special |

@@ -1,0 +1,214 @@
+{
+ "responses": {
+  "https://data.palomar-registry.org/api/v1/results": {
+   "bytes": 58752,
+   "fetched_at": "2026-12-03T04:07:29Z",
+   "file": "d1e4446140fed531cc84.body",
+   "sha256": "892f8d413ac65944132ec87b85d393624dcff257ccfd325f25deea320cf3b1d0",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-09-14-000007-v1.json": {
+   "bytes": 14998,
+   "fetched_at": "2026-12-03T04:15:03Z",
+   "file": "594d9b114e91db35880d.body",
+   "sha256": "6abe4c02f877270f6e1267d0a5bccad9153c4dc9a3857531fd0bec80159eecf9",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-09-20-000008-v1.json": {
+   "bytes": 12321,
+   "fetched_at": "2026-12-03T04:15:02Z",
+   "file": "1c0d301428079110d37c.body",
+   "sha256": "795e3dd27d989d192e6f8af2e0d3af3709abdffd50b9ca2b7c4d2163bebaad4a",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-11-22-000027-v4.json": {
+   "bytes": 19100,
+   "fetched_at": "2026-12-03T04:07:32Z",
+   "file": "bfd481956828e00f621c.body",
+   "sha256": "9a7c197d7848226c4a76fdfd5b959d39fe346323204dce40f2b90bb4a2cbff66",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-11-26-000042-v1.json": {
+   "bytes": 7749,
+   "fetched_at": "2026-12-03T04:15:02Z",
+   "file": "e07629e4ed59c7c4cd76.body",
+   "sha256": "ecf4e66f268aa0d5f6141a7622e4b94da65715160297a385c4b8174a75d0190a",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-11-29-000104-v1.json": {
+   "bytes": 7870,
+   "fetched_at": "2026-12-03T04:15:01Z",
+   "file": "6544cf220ba682fb9542.body",
+   "sha256": "5bdf0973cc2aa30f19ead209a08c6c84b88e1eab7f5d977315d3a4bdce8699ec",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-11-29-000116-v2.json": {
+   "bytes": 12596,
+   "fetched_at": "2026-12-03T04:07:41Z",
+   "file": "3dccd2dab8824aca13f2.body",
+   "sha256": "3d2be9d0c747231c834b7ad9e955ad9c254de0c42ada483ee10a355b6552fb3b",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-11-29-000141-v2.json": {
+   "bytes": 16165,
+   "fetched_at": "2026-12-03T04:07:33Z",
+   "file": "dfd6591fff1060154178.body",
+   "sha256": "eaef2fd2a5b0ce744f45895b32dad39e06fd234ba1e6815d58040cd86bff8883",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-11-30-000036-v1.json": {
+   "bytes": 12204,
+   "fetched_at": "2026-12-03T04:07:42Z",
+   "file": "04df5d96eef8b115eb36.body",
+   "sha256": "3c0ec812dbaef5a3ad9a6f1f792e964f4d5ac2ef0da9a7f4c299532620030734",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-11-30-000037-v1.json": {
+   "bytes": 21818,
+   "fetched_at": "2026-12-03T04:07:42Z",
+   "file": "9ee401386bbb27acf3dd.body",
+   "sha256": "b0d021e9b5df794178dc6df8d958d502bd5a28b1d9aacad5638d6d150efbc4ea",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-11-30-000038-v1.json": {
+   "bytes": 12553,
+   "fetched_at": "2026-12-03T04:07:41Z",
+   "file": "cbe6725bd1665f2870bd.body",
+   "sha256": "feac834edb231b21dd03d8f07353165a8113fed386c5724870ac52693333aef4",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-11-30-000039-v1.json": {
+   "bytes": 11994,
+   "fetched_at": "2026-12-03T04:07:40Z",
+   "file": "4f41bbdd1547d0a4be60.body",
+   "sha256": "f2cabfaad958c1f15fbb10a8cf4d2ed19b202d4bbd9cd408390f0790fb389e97",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-11-30-000040-v1.json": {
+   "bytes": 13773,
+   "fetched_at": "2026-12-03T04:07:40Z",
+   "file": "425e9188bd1578658062.body",
+   "sha256": "71bc5d36f36cff3ab2e40fe9cce938eec98e292e2f8ec6d6b8c5d31f95b86af2",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-11-30-000041-v1.json": {
+   "bytes": 11807,
+   "fetched_at": "2026-12-03T04:07:39Z",
+   "file": "2034d325a2eb5d1671b3.body",
+   "sha256": "bd332853abd04bd1057492c5ae87df34b937b4d05eef2cb30373cd0642d5275d",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-11-30-000042-v1.json": {
+   "bytes": 11677,
+   "fetched_at": "2026-12-03T04:07:39Z",
+   "file": "1fffe000398ea6b84490.body",
+   "sha256": "5ee7024d4e029d7ced2d0f5feb550c1f3c5743f018f6a0a25c1b5ddea580b657",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-11-30-000043-v1.json": {
+   "bytes": 18081,
+   "fetched_at": "2026-12-03T04:07:38Z",
+   "file": "81d3c81369ca327e04f7.body",
+   "sha256": "a14a5b463e651a7bdee7b3f88d5160dc2ff4b03a78058e231924e560e08871d8",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-11-30-000044-v1.json": {
+   "bytes": 10221,
+   "fetched_at": "2026-12-03T04:07:38Z",
+   "file": "8912154826b1391a8cf9.body",
+   "sha256": "ccd80f3968bfc3dc1eb3dd51091891e0f437c215917c8a1848dbf45adaa2f2f3",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-11-30-000045-v1.json": {
+   "bytes": 12087,
+   "fetched_at": "2026-12-03T04:07:37Z",
+   "file": "94f4a5f37d1633bf0340.body",
+   "sha256": "ce5548c4c942ec2fd351532cc4853f4dcf8c985d74fa2086b5608696a04169ba",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-11-30-000046-v1.json": {
+   "bytes": 13810,
+   "fetched_at": "2026-12-03T04:07:37Z",
+   "file": "de76c8a5651dcc32a555.body",
+   "sha256": "46c2426b6fde3e21dac7fedd6204306767bc1da749aa1b20902bd54f4276a6e7",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-12-01-000001-v1.json": {
+   "bytes": 11714,
+   "fetched_at": "2026-12-03T04:07:36Z",
+   "file": "d159d0395444b606190d.body",
+   "sha256": "2b82eb6c801023a3793c30b0b91ef94d3d54d2d7de9e3e3d0d894f8139106d17",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-12-02-000001-v1.json": {
+   "bytes": 11356,
+   "fetched_at": "2026-12-03T04:07:36Z",
+   "file": "1e4715fbf08879d26001.body",
+   "sha256": "8662decce3522d5a358d0776a4aba724b4cf8cf917ad45c2ccbbfe1df5237cd8",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-12-02-000002-v1.json": {
+   "bytes": 11526,
+   "fetched_at": "2026-12-03T04:07:35Z",
+   "file": "d828dfa4016c33401026.body",
+   "sha256": "e5550840cc9526a876399456c156122fda823f7bd57e5b3726009d53eb4f1ed4",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-12-02-000003-v1.json": {
+   "bytes": 11362,
+   "fetched_at": "2026-12-03T04:07:35Z",
+   "file": "761a03d28f78d947ebef.body",
+   "sha256": "25148ecbfcbfab874caa3555d2583c6147ba74f3f8e6c262bc37d6519d51af18",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-12-02-000004-v1.json": {
+   "bytes": 13772,
+   "fetched_at": "2026-12-03T04:07:34Z",
+   "file": "d5efd13fde83d6f03329.body",
+   "sha256": "78c61d72b75dddcb43854d58eff6e68627af3acdab360202d335e53e281a2664",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-12-02-000005-v1.json": {
+   "bytes": 12814,
+   "fetched_at": "2026-12-03T04:07:34Z",
+   "file": "be21a241005a21f59a31.body",
+   "sha256": "38eaf162fdf43cc4202677625927c75f96e7dfeea224e7f31ac9ae3d9e66dae8",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-12-02-000006-v1.json": {
+   "bytes": 23550,
+   "fetched_at": "2026-12-03T04:07:33Z",
+   "file": "7f1589e967066048def6.body",
+   "sha256": "2a17d9d2cee1cd240971ff8e10ba6b48d1af2b427c95c72f9c08cca0cd61ea9d",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-12-02-000007-v1.json": {
+   "bytes": 16392,
+   "fetched_at": "2026-12-03T04:07:32Z",
+   "file": "d5d436818d87b24cd80b.body",
+   "sha256": "267c82c4557ddef957db7ef2e169da7d32b33ffe2e8756901ca0a1e60fb951a9",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-12-02-000008-v1.json": {
+   "bytes": 8427,
+   "fetched_at": "2026-12-03T04:07:31Z",
+   "file": "f7ad6e46948fe5248de7.body",
+   "sha256": "af830b076a4a27522e3d6a79208ebf2658409a5d22b72c9c9c2d2b493bc34a2e",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-12-02-000009-v1.json": {
+   "bytes": 11594,
+   "fetched_at": "2026-12-03T04:07:31Z",
+   "file": "50da74886b2efe6ce921.body",
+   "sha256": "9802a2ad13ae239d301ce522fa28d1b50ea575ff34de53273c6c14e7a72ca12d",
+   "status": 200
+  },
+  "https://data.palomar-registry.org/entries/PALOMAR-2026-12-02-000010-v1.json": {
+   "bytes": 13898,
+   "fetched_at": "2026-12-03T04:07:30Z",
+   "file": "844ebe9acf826d81e892.body",
+   "sha256": "f99857d9c7d38d26ebd89d029064a4c42f3ac6e314e8ef8b9531c3ec5670b270",
+   "status": 200
+  }
+ }
+}

@@ -59,6 +59,14 @@ enum Cmd {
         #[arg(long)]
         dry: bool,
     },
+    /// Read the formalizations a public registry lists (internal label: palomar; docs/sources.md)
+    /// and enqueue each entry as a project at its pinned commit, in its directory, with its
+    /// comparator configuration.
+    #[command(name = "ingest-formalizations")]
+    IngestPalomar {
+        #[command(flatten)]
+        run: IngestRun,
+    },
     /// List a library's release tags (git ls-remote) and enqueue each new one as a project.
     IngestReleases {
         #[arg(long)]
@@ -129,6 +137,90 @@ enum Cmd {
     },
 }
 
+/// How an ingest from a source on the network runs.
+#[derive(clap::Args, Debug, Clone)]
+struct IngestRun {
+    #[arg(long)]
+    limit: Option<usize>,
+    /// Print what would be queued, skipped and refused, and stop. Needs no database and stores
+    /// nothing.
+    #[arg(long)]
+    dry_run: bool,
+    /// With --dry-run, print every candidate too.
+    #[arg(long)]
+    list: bool,
+    /// Read every entry again, not only those the source's cursor has not seen.
+    #[arg(long)]
+    full: bool,
+    /// Answer from responses recorded in this directory (its index.json) instead of the network.
+    #[arg(long)]
+    recorded: Option<PathBuf>,
+    /// With --dry-run, the environments to match: env-*.json files in a directory or a JSON list
+    /// of {id, toolchain, packages}. Default: QED_ENVIRONMENTS, else /opt/qed/environments.
+    #[arg(long)]
+    environments: Option<PathBuf>,
+    /// Milliseconds between two requests to the source.
+    #[arg(long, default_value_t = 500)]
+    interval_ms: u64,
+}
+
+impl IngestRun {
+    /// The fetcher, and the recorded one again when there is one, to report what it lacked.
+    fn fetch(&self) -> anyhow::Result<Fetchers> {
+        match &self.recorded {
+            Some(dir) => {
+                let r = Arc::new(ingest::fetch::RecordedFetch::open(dir)?);
+                Ok((r.clone(), Some(r)))
+            }
+            None => Ok((
+                Arc::new(ingest::fetch::HttpFetch::new(
+                    std::time::Duration::from_millis(self.interval_ms),
+                )?),
+                None,
+            )),
+        }
+    }
+
+    fn dry_environments(&self) -> anyhow::Result<Vec<ingest::environments::EnvSummary>> {
+        let path = self.environments.clone().unwrap_or_else(|| {
+            PathBuf::from(
+                std::env::var("QED_ENVIRONMENTS")
+                    .unwrap_or_else(|_| "/opt/qed/environments".into()),
+            )
+        });
+        ingest::environments::EnvSummary::load(&path)
+    }
+}
+
+/// A source's fetcher, and the recorded responses behind it when it reads them.
+type Fetchers = (
+    Arc<dyn ingest::fetch::Fetch>,
+    Option<Arc<ingest::fetch::RecordedFetch>>,
+);
+
+/// Run an adapter without a database and print what it would do.
+async fn dry_run(
+    adapter: &dyn ingest::SourceAdapter,
+    run: &IngestRun,
+    recorded: Option<&ingest::fetch::RecordedFetch>,
+) -> anyhow::Result<()> {
+    let d = adapter.discover(&serde_json::json!({}), run.limit).await?;
+    print!(
+        "{}",
+        ingest::report::summary(&adapter.info().id, &d, run.list)
+    );
+    if let Some(r) = recorded {
+        let missing = r.missing();
+        if !missing.is_empty() {
+            println!("not among the recorded responses: {}", missing.len());
+            for u in missing {
+                println!("  {u}");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -151,6 +243,19 @@ async fn main() -> anyhow::Result<()> {
     init_tracing();
     metrics::init();
     let cli = Cli::parse();
+    if let Cmd::IngestPalomar { run } = &cli.cmd
+        && run.dry_run
+    {
+        let (fetch, recorded) = run.fetch()?;
+        let adapter = ingest::palomar::Registry {
+            source: ingest::palomar::source(),
+            fetch,
+            base: ingest::palomar::BASE.into(),
+            environments: run.dry_environments()?,
+            full: true,
+        };
+        return dry_run(&adapter, run, recorded.as_deref()).await;
+    }
     if let Cmd::Keygen = cli.cmd {
         let s = qed_core::log::LogSigner::generate();
         let k = qed_core::log::publish_key(&s.verifying_key())?;
@@ -312,6 +417,21 @@ async fn main() -> anyhow::Result<()> {
             };
             run_ingest(&app, &adapter, limit, dry).await?;
         }
+        Cmd::IngestPalomar { run } => {
+            anyhow::ensure!(
+                run.environments.is_none(),
+                "--environments is for --dry-run; a real run matches the worker's own environments"
+            );
+            let (fetch, _) = run.fetch()?;
+            let adapter = ingest::palomar::Registry {
+                source: ingest::palomar::source(),
+                fetch,
+                base: ingest::palomar::BASE.into(),
+                environments: ingest::environments::EnvSummary::of(&app.environments),
+                full: run.full,
+            };
+            run_ingest(&app, &adapter, run.limit, false).await?;
+        }
         Cmd::IngestReleases {
             source_id,
             name,
@@ -377,6 +497,7 @@ async fn main() -> anyhow::Result<()> {
                     candidates: vec![adapter.1.clone()],
                     catalogue: vec![],
                     cursor: serde_json::json!({}),
+                    refused: vec![],
                 },
             )
             .await?;
@@ -522,6 +643,7 @@ impl ingest::SourceAdapter for Single {
             candidates: vec![self.1.clone()],
             catalogue: vec![],
             cursor: serde_json::json!({}),
+            refused: vec![],
         })
     }
 }

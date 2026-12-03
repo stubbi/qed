@@ -420,14 +420,10 @@ impl SourceAdapter for Catalogue {
             if let Some(f) = feed.get(pid) {
                 prov["feed"] = f.clone();
             }
-            candidates.push(Found {
-                external_id: pid.clone(),
-                spec,
-                environment: Some(self.environment.clone()),
-                provenance: prov,
-                skip,
-                project: None,
-            });
+            let mut f = Found::new(pid.clone(), spec, prov);
+            f.environment = Some(self.environment.clone());
+            f.skip = skip;
+            candidates.push(f);
             catalogue.push(CatalogueItem {
                 external_id: pid.clone(),
                 kind: if step_of(pid, &reductions).is_some() {
@@ -474,6 +470,7 @@ impl SourceAdapter for Catalogue {
             candidates,
             catalogue,
             cursor: json!({"commit": commit, "proofs": ids.len()}),
+            refused: vec![],
         })
     }
 }

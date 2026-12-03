@@ -7,8 +7,12 @@
 //! `docs/verification.md`, "Sources".
 
 pub mod catalogue;
+pub mod environments;
+pub mod fetch;
 pub mod git_repo;
 pub mod lean_text;
+pub mod palomar;
+pub mod report;
 pub mod reservoir;
 
 use async_trait::async_trait;
@@ -44,6 +48,32 @@ pub struct Found {
     /// The project its theorems are listed under, when it is not the discovery's one (each package
     /// of an index, each submitted repository).
     pub project: Option<ProjectInfo>,
+    /// Who the repository credits, as the source records it (`{"authors": [...]}`); shown as the
+    /// repository's credit, never checked.
+    pub credit: Option<Value>,
+    /// The repository's licence (an SPDX identifier), recorded on its project when the project has
+    /// none yet.
+    pub licence: Option<String>,
+    /// The cost class of its runs (`S`, `M`, `L`, `XL`), when the adapter knows better than the
+    /// default.
+    pub cost_class: Option<&'static str>,
+}
+
+impl Found {
+    /// A candidate with no credit, licence or cost class of its own.
+    pub fn new(external_id: String, spec: Spec, provenance: Value) -> Found {
+        Found {
+            external_id,
+            spec,
+            environment: None,
+            provenance,
+            skip: None,
+            project: None,
+            credit: None,
+            licence: None,
+            cost_class: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +92,9 @@ pub struct Discovery {
     pub candidates: Vec<Found>,
     pub catalogue: Vec<CatalogueItem>,
     pub cursor: Value,
+    /// What the source lists that cannot become a candidate at all (no commit, a path outside the
+    /// repository), with the reason. Not stored; a dry run counts it.
+    pub refused: Vec<(String, String)>,
 }
 
 #[async_trait]
@@ -122,6 +155,9 @@ pub async fn store(
         if let Some(e) = &f.environment {
             payload["environment"] = Value::String(e.clone());
         }
+        if let Some(c) = &f.credit {
+            payload["credit"] = c.clone();
+        }
         let nc = registry::NewCandidate {
             source_id: info.id.clone(),
             external_id: f.external_id.clone(),
@@ -131,6 +167,20 @@ pub async fn store(
             provenance: f.provenance.clone(),
         };
         let (id, needs) = registry::upsert_candidate(pool, &nc).await?;
+        if let Some(class) = f.cost_class {
+            sqlx::query("update candidates set cost_class = $2 where id = $1 and cost_class <> $2")
+                .bind(id)
+                .bind(class)
+                .execute(pool)
+                .await?;
+        }
+        if let (Some(l), Some(pid)) = (&f.licence, project_id) {
+            sqlx::query("update projects set licence = $2 where id = $1 and licence is null")
+                .bind(pid)
+                .bind(l)
+                .execute(pool)
+                .await?;
+        }
         if let Some(why) = &f.skip {
             registry::set_candidate_state(pool, id, "skipped", Some(why)).await?;
         } else if needs {

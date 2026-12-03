@@ -25,7 +25,11 @@ qed-worker verify-log                    re-check every link, every stored attes
 qed-worker ingest-catalogue --repo … --feed … --source-id … --environment … --layout …
 qed-worker ingest-releases …             a library's release tags as projects
 qed-worker ingest-reservoir --index …    every buildable, OSI-licensed package version
-qed-worker submit-project --repo … --commit … --environment …
+qed-worker ingest-formalizations …       registered formalizations, each a project at its commit,
+                                         in its directory, with its comparator configuration
+                                         (--dry-run prints what would be queued, needs no database;
+                                         --recorded <dir> reads recorded responses)
+qed-worker submit-project --repo … --commit … [--path …] [--comparator …] --environment …
 qed-worker register-witness --key-id … --public-key … --name … [--url …] [--qed-operated]
 qed-worker submit-witness-run <file>
 qed-worker request-review --project … --name …   queue model reviews of one theorem
