@@ -20,14 +20,20 @@ The trusted side reads exactly three things:
 1. the NDJSON export of the compiled environment, and the describe lines the same export step
    writes, parsed by `qed-verify` with bounded sizes;
 2. the exit code (or signal) of each kernel and of `lake comparator`;
-3. hashes it computes itself over files it sealed.
+3. hashes it computes itself over files it sealed;
+4. for a project run, the commits the `fetch:source` step found the checked-out commit descends
+   from, read from a file the step writes beside the checkout, keeping only commits QED asked about.
 
 It never reads a verdict or a summary that untrusted code produced. The describe lines decide which
 of the export's theorems a project run lists, and the module, position, docstring, binder names
 and kinds, and `deprecated` attribute shown with each; kinds, hashes, axioms, statement text and
 verdicts come from the export and the kernels ([Listing](#listing)). A deprecation is metadata about
-the source: it is shown, returned and used to rank search results, and it is never part of a
-verdict, a hash, an attestation or the listing rule. It also reads directory listings of the run's tree, never
+the source: it is shown, returned and used to rank search results. It decides no verdict, no
+listing and no rename, and it is in no declaration hash. The ancestry answer (item 4) decides only
+whether a rename may be recorded ([Re-verification](#re-verification), ADR 0106); it can make no
+pass and changes no verdict. Both are sealed with the run: `fetch:source`'s outputs hold the
+commits asked about and the ones found (`ancestry_checked`, `descends_from`), and the analyze step's
+outputs hold the describe file's SHA-256 (`describe_sha256`). It also reads directory listings of the run's tree, never
 file contents, to refuse compiled files and to name the modules the kernels replay. Logs are stored and shown, and three steps read their own log for
 something that can never make a pass: `compare:comparator` reads the comparator's last `error:`
 line to tell a fault from a rejection, `build:project` makes a failure that wrote to a read-only
@@ -281,7 +287,7 @@ from the attribute's imported entries; null when there is none).
 The exporter imports the modules and reads their environment; it imports no pretty printer and
 runs no extension or initializer a module registered, so the project's code does not run in this
 step. The describe lines are display data: a name counts only when it is a constant of the export,
-and nothing in them is hashed.
+and nothing in them goes into a declaration hash. The analyze step seals the file's SHA-256.
 
 **Statement text.** The Lean statement a page shows is printed by QED from the export
 (`crates/qed-verify/src/pretty.rs`), never by Lean's delaborator, which a project can extend: a
@@ -531,11 +537,16 @@ A new run never edits an earlier one. What it changes is the listing:
 - a fault, or a run in another environment, changes no listing. A run in another environment than
   the one a candidate last passed in does not change the candidate's state either, so the daily
   sample, which takes the candidates a listed theorem rests on, keeps re-checking them;
-- a public passing run of a newer commit that no longer declares a listed theorem, where the same
-  type hash continues under another name in that run, renames it: the theorem is `renamed`, rests on
-  that run, and its address redirects to the new name (`qed_core::db::renames`, ADR 0106). Its
-  declarations and verdicts are not touched, and a theorem with no successor stays listed at the
-  commit that had it.
+- a public passing run renames a listed public theorem when the run no longer declares it, its
+  `fetch:source` step found that the run's commit descends from the commit the theorem rests on,
+  and exactly one theorem of the run has the same type hash: the theorem is `renamed`, rests on
+  that run, and its address redirects to the new name (`qed_core::db::renames`, ADR 0106). Candidate
+  times, tag names and dates never stand in for the ancestry. Before the run the worker names the
+  commits to ask about: those of the project's listed public theorems, at most 64. Its
+  declarations and verdicts are not touched, and a theorem with no successor, or with two, stays
+  listed at the commit that had it. A failed run that takes back a pass also takes back the
+  renames that pass made: each theorem it renamed goes back to the run of its own last declaration,
+  with the listing rule's judgement of that declaration.
 
 ## Attestations
 

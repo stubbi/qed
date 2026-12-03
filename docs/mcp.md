@@ -32,7 +32,8 @@ the `search_theorems`, `get_theorem` and `find_statement` descriptions say the s
 ## Deprecations and renames
 
 Items and records carry `deprecated`, the project's own deprecation of the name with its
-`replacement`: report and use the replacement. MCP has no redirect, so `get_theorem` on a renamed
+`replacement`. That name may state something else or not be listed: check its record
+(`replacement_url`, `same_type`) before you use it. MCP has no redirect, so `get_theorem` on a renamed
 name answers with the record of the name the same type continues under, and `redirected_from`
 names the one asked for. `earlier_statements` lists statements the name had at earlier commits;
 pass one's `statement_sha256` as `statement` for its record, which has `version` set. The REST API
@@ -49,7 +50,7 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `search_theorems` | Search verified theorems | true | A name (whole, its start or its last part) or words, and on a server with a Lean checker, PISA's search by meaning in `similar_in_meaning`; without `query`, newest first. `project`, `field`, `status`, `first_verified_after`, `verified_after`, `sort`, `limit` (1 to 50), `cursor`. At most 2,000 matches by words are ranked (`total_is_lower_bound`) |
 | `find_statement` | Has this been proved already? | true | A Lean statement, a statement hash or a type hash: exact matches by hash, then the same statement once the name, bound variable names and notation are set aside, then close statements with a score from 0 to 1. `disproved` lists verified theorems that state its negation (`match: negation`). `parsed: false` says the text does not read as Lean |
 | `get_theorem` | Get a theorem | true | The search item and the statement, hashes, author's docstring, each kernel's verdict and whether it counted, axioms, environment, runs, the constants it uses and the listed theorems that use it, the project's deprecation, former names and earlier statements. `statement` gives an earlier statement's record. A renamed name answers with the new name's record and `redirected_from` |
-| `list_renames` | List renames | true | Renames QED found in recorded runs, oldest first, with both names, both commits and whether the old address still redirects. `project`, `limit` (1 to 100), `cursor` |
+| `list_renames` | List renames | true | Renames QED found in recorded runs, in log order, with both names, both commits, whether a failed re-check took each back and whether the old address redirects now. `project`, `limit` (1 to 100), `cursor` |
 | `list_project_theorems` | List a project's theorems | true | A project's theorems by first verification or last run, with the date filters |
 | `list_projects` | List projects | true | Every project with verified theorems: slug, repository, licence, latest commit and toolchain, counts |
 | `get_project` | Get a project | true | One project, by slug in any letter case |

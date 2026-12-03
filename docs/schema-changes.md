@@ -9,15 +9,24 @@ of the improvement issues are `3NNk_*.sql`: NN the two-digit issue number, k a s
 - `declarations.deprecated` (boolean, false by default), `deprecated_since` and
   `deprecated_replacement` (text): the declaration's `deprecated` attribute as the export step read
   it (docs/verification.md, "Exports"), bounded by `qed_core::deprecation`. Data about the source:
-  shown, returned and used to rank search results, never part of a verdict, a hash or the listing
-  rule. Rows recorded before read as not deprecated.
-- `theorems.status` may be `renamed`: a public run of a newer commit no longer declares the name
-  and the same type continues under another name. Not listed; the address answers 301.
+  shown, returned and used to rank search results. It decides no verdict, listing or rename. Rows
+  recorded before read as not deprecated.
+- `declarations.listing` (text, null or `verified`, `conditional`, `incomplete`, `unchecked`): the
+  listing rule's judgement of the declaration in its run, written by `db::record` with the run. A
+  version address shows only `verified` and `conditional` declarations. Rows recorded before have
+  none, so they have no version address.
+- `theorems.status` may be `renamed`: a public passing run whose commit descends from the theorem's
+  commit no longer declares the name, and exactly one theorem of that run has its type. Not listed;
+  the address answers 301. Added `not valid` and validated in a second statement, so the check
+  scans the table without blocking writes. Index `theorems_renamed_run` on the run of each renamed
+  theorem, for the take-back.
 - New table `theorem_renames` (`project_id`, `from_name`, `to_name`, `type_sha256`,
-  `from_declaration_id`, `to_declaration_id`, `verification_id`, `recorded_at`; unique by project,
-  old name and run): written by `qed_core::db::renames` in the transaction that records the run,
-  never edited. Indexed by old name with the time (the latest rename of a name), by new name, and by
-  `(recorded_at, id)` for the API's list.
+  `from_declaration_id`, `to_declaration_id`, `verification_id`, `log_seq`, `recorded_at`; unique
+  by project, old name and run): written by `qed_core::db::renames` in the transaction that records
+  the run, never edited. `log_seq` is the run's log position, so rows come in the order their
+  transactions committed. Indexed by old name with the log position (the latest rename of a name),
+  by new name, and by `(log_seq, id)` for the API's list. A row whose run a later failed run took
+  back stays and is marked `taken_back` when read.
 
 ## 0004_engine_project_identity.sql (engine, 2 Dec 2026)
 

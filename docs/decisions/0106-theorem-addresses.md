@@ -16,38 +16,65 @@ says that a changed statement is a new entry with a new DOI.
 - **The deprecation is data about the source.** `qed-export` reads each declaration's `deprecated`
   attribute (replacement and `since`) from the attribute's imported entries, in the export step,
   with no module code running. The trusted side bounds it (`qed_core::deprecation`) and stores it
-  on the declaration. It is shown, returned and used to rank search results; it is never part of a
-  verdict, a hash, an attestation or the listing rule (docs/verification.md, "The trust boundary").
-- **A rename is derived from recorded runs.** When a public passing run of a newer commit no longer
-  declares a listed theorem, and a theorem of that run has the same `type_sha256`, the worker
-  records a rename in the transaction that records the run, and the old theorem's status becomes
-  `renamed`. The successor is the name the old declaration's deprecation points to, else the only
-  one with that type that is not deprecated, else the only one. With two candidates and nothing to
-  choose between them there is no rename.
-- **A renamed address answers 301** to the new name, on pages, `.md`, badges and the REST API, with
-  `Cache-Control: public, max-age=3600`. A later commit that declares the old name again lists it
-  again, so a client must not keep the redirect for ever. MCP has no redirect; `get_theorem` answers
-  with the new record and `redirected_from`.
+  on the declaration. It is shown, returned and used to rank search results. It decides no verdict,
+  no listing and no rename, and it is in no hash or attestation (docs/verification.md, "The trust
+  boundary").
+- **A rename needs evidence of commit order.** QED never infers that one commit is newer than
+  another from the time a candidate was made, from tag names or from dates. Before a project run,
+  the worker names the commits of the project's listed public theorems (at most 64). The fetch step
+  asks the clone which of them the run's commit descends from (`git merge-base --is-ancestor`) and
+  writes the answer to a file in the step's work directory; the trusted side reads it, keeps only
+  commits it asked about, and seals them in the step's outputs (`ancestry_checked`,
+  `descends_from`). The answer is the source's history, so it can only make a rename; it never
+  changes a verdict.
+- **A rename is derived from recorded runs.** When a public passing run no longer declares a listed
+  public theorem, the run's commit descends from the commit that theorem rests on, and exactly one
+  theorem of that run has the same `type_sha256`, the worker records a rename in the transaction
+  that records the run, and the old theorem's status becomes `renamed`. With no successor or with
+  two there is no rename. The rule reads only public runs and only theorems that rest on a public
+  run.
+- **A rename goes when its run goes.** A failed re-check of the same subject in the same
+  environment takes the run back (docs/verification.md, "Listing"); the theorems it renamed go back
+  to the run of their own last declaration, with the listing rule's judgement of it. The rename row
+  stays, and the list marks it `taken_back`. Every row is recomputable: replaying the recorded runs
+  in log order through `db::record` writes the same rows and statuses.
+- **A renamed address answers 301** to the new name, on pages, `.md` and the REST API, with
+  `Cache-Control: public, max-age=3600`. A badge for the old name shows the new name's status. A
+  later run that lists the old name again ends the redirect, so a client must not keep it for ever.
+  MCP has no redirect; `get_theorem` answers with the new record and `redirected_from`.
 - **An earlier statement keeps a version address**, `/t/{project}/{name}?statement={statement_sha256}`,
   in the manner of an old revision's `oldid`. It shows the newest passing public run of the
-  theorem's own project that listed the name with that statement, without `sorry` and not taken
-  back by a later failed run of the same subject in the same environment. It is `noindex, follow`
-  with its own canonical address; the current statement's version address answers 302 to the
-  theorem's address.
+  theorem's own project in which the listing rule listed the name with that statement (verified or
+  conditional, stored per declaration as `declarations.listing`), not taken back by a later failed
+  run of the same subject in the same environment. The page and record show that status and that
+  run's date. It is `noindex, follow` with its own canonical address; the current statement's
+  version address answers 302 to the theorem's address.
 - **DOIs resolve by the same rule** (`read::versions::record_run` serves both): the theorem's address
   while it states the DOI's statement, the new name after a rename while that name states it, else
   the version address.
 - **Sitemaps hold current addresses only.** A renamed theorem is not listed; version addresses are
   never in a sitemap.
+- **Mirrors read in log order.** `GET /api/v1/renames` and `/data/renames.jsonl` page by the run's
+  log position, which follows commit order of the recording transactions, so a cursor never skips a
+  row that commits later.
 
 ## Alternatives
 
+- **Order commits by candidate time, tag names or commit dates.** A submission of an old commit, or
+  an adapter that stores tags in name order, makes an older commit look newer; a commit date is the
+  author's claim. Each would let an old commit rename current names back to old ones, with a
+  permanent row in the published list. Ancestry from the repository is the one order QED can show.
+- **Let the deprecation choose among successors.** The attribute is the author's word and is not
+  sealed. Letting it pick a successor would make it decide a listing. With two successors of the
+  same type there is no rename, and the page shows the deprecation.
 - **Rename by `statement_sha256`.** Stricter: a definition the statement uses that changed in the
   same release would hide the rename. The issue asks for the type hash, and a renamed lemma keeps
   its type. When the new name's statement hash differs, the old DOI goes to the version address,
   so no DOI leads to a statement it does not name.
-- **A redirect by deprecation alone.** The attribute is the source's word; a replacement with
-  another type is shown and linked, never followed by a redirect.
+- **A redirect by deprecation alone.** A replacement with another type is shown and linked, never
+  followed by a redirect.
+- **Version status from the axioms alone.** A declaration the listing rule judged `unchecked` would
+  read as verified. The judgement is stored when the run is recorded.
 - **A path suffix for versions** (`/t/{project}/{name}/v/{hash}`). A Lean name may hold `/` in a
   `«»` part, and the address takes the name as one decoded segment, so a suffix is ambiguous. A
   query parameter is not.
@@ -63,8 +90,13 @@ says that a changed statement is a new entry with a new DOI.
 
 ## Consequences
 
-- `migrations/3060_theorem_renames.sql`: deprecation columns on `declarations`, the `renamed` status,
-  the `theorem_renames` table.
+- `migrations/3060_theorem_renames.sql`: deprecation columns and `listing` on `declarations`, the
+  `renamed` status, the `theorem_renames` table with each row's log position.
+- The fetch step of a project run takes the commits to compare and records which of them the commit
+  descends from. A run without that evidence renames nothing.
+- The listing half of the same order problem predates this change: a run of an older commit whose
+  candidate is newer still moves a theorem back to that commit's statement (COR2-02). It needs the
+  same evidence and is its own issue.
 - `GET /api/v1/renames`, the MCP tool `list_renames` and `/data/renames.jsonl` publish every rename
   for mirrors; issue 10's dated snapshots read them.
 - A version page and the current page link each other; the current page lists former names and

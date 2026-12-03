@@ -40,35 +40,43 @@ edited (`qed_core::db::renames`, `qed_core::read::versions`).
 
 - **Deprecation.** The export step reads each declaration's `deprecated` attribute: the replacement
   name and the `since` text (docs/verification.md, "Exports"). The page says "Deprecated in
-  {project} since {since}. Use {replacement}.", labelled as the project's own attribute, and links
-  the replacement when QED lists it in the same project. Search ranks a deprecated theorem one pin
-  class lower, and asking for its exact name also brings in its replacement, which ranks above it;
-  statement lookups put deprecated theorems after the others. The attribute is metadata about the
-  source and never changes a status.
-- **Renames.** When a public passing run of a newer commit no longer declares a listed theorem, and
-  the same type hash continues under another name in that run, the worker records a rename
-  (`theorem_renames`) and the old theorem's status becomes `renamed`. The successor is the name the
-  old declaration's deprecation points to, else the only one with that type that is not
-  deprecated, else the only one; with two and nothing to choose between them there is no rename.
-  The old address then answers 301 to the new one (pages, `.md`, badges and the REST API) with
-  `Cache-Control: public, max-age=3600`, because a later commit may declare the old name again; the
-  run of that commit lists it again and the redirect stops. A chain of renames is followed to the
-  end. The new name's page says "Formerly {old name}". A renamed theorem is not listed, so it is in
-  no list, search result, feed, count or sitemap. A re-check of the older commit does not list the
-  old name again. A theorem deleted with no successor stays listed at the commit that had it.
-- **Earlier statements.** A statement the name had in a passing public run of its own project,
-  without `sorry` and not taken back by a later failed run of the same subject in the same
-  environment, keeps a version address: `/t/{project}/{name}?statement={statement_sha256}`. The
-  current page lists the earlier statements and links each; the version page says which commit it
-  shows and links the current record (or the new name after a rename). A version page is
-  `noindex, follow`, with its own address as canonical; the current statement's version address
-  answers 302 to the theorem's own address. The REST API and MCP take the same `statement`.
+  {project} since `{since}`. Use {replacement}.", labelled as the project's own attribute. It links
+  the replacement when QED lists it in the same project, says so when QED lists no theorem of that
+  name, and says when the replacement states something else. Search ranks a deprecated theorem one
+  pin class lower, and asking for its exact name also brings in its replacement, which ranks above
+  it; statement lookups put deprecated theorems after the others. The attribute is metadata about
+  the source. It decides no status, no listing and no rename.
+- **Renames.** A public passing run renames a listed public theorem when three things hold: the
+  run no longer declares it, the run's fetch step found that its commit descends from the commit
+  the theorem rests on (`git merge-base --is-ancestor`, sealed in the step's outputs), and exactly
+  one theorem of the run has the same type hash. The worker then records a rename
+  (`theorem_renames`) and the old theorem's status becomes `renamed`. Candidate times, tag names
+  and dates never decide which commit is newer; without the ancestry evidence there is no rename.
+  The old address then answers 301 to the new one (pages, `.md` and the REST API) with
+  `Cache-Control: public, max-age=3600`, because a later run may list the old name again and end
+  the redirect. A badge for the old name shows the new name's status. A chain of renames is followed
+  to the end. The new name's page says "Formerly {old name}" and what the old address does now. A
+  renamed theorem is not listed, so it is in no list, search result, feed, count or sitemap. A
+  re-check of the older commit does not list the old name again. A failed re-check that takes the
+  renaming run back takes its renames back too: the old theorem goes back to the run of its own last
+  declaration. A theorem deleted with no successor, or with two, stays listed at the commit that
+  had it.
+- **Earlier statements.** A statement the name had in a passing public run of its own project, which
+  the listing rule listed there (verified or conditional, `declarations.listing`) and which no later
+  failed run of the same subject in the same environment took back, keeps a version address:
+  `/t/{project}/{name}?statement={statement_sha256}`. The current page lists the newest ten earlier
+  statements with each one's status and run date, and says when there are more; the version page
+  says which commit and status it shows and links the current record (or the new name after a
+  rename). A version page is `noindex, follow`, with its own address as canonical and the site's
+  preview image; the current statement's version address answers 302 to the theorem's own address.
+  The REST API and MCP take the same `statement`.
 - **DOIs.** A DOI names a statement (ADR 0002). While the theorem states it, the DOI resolves to the
   theorem's address; after a rename, to the new name while that name states it; otherwise to the
   statement's version address ([dois.md](dois.md)).
 - **For mirrors.** `GET /api/v1/renames`, the MCP tool `list_renames` and `/data/renames.jsonl`
-  list every rename, oldest first, with both names, both commits and whether the old address still
-  redirects.
+  list every rename from a public run in log order, with both names, both commits, its log
+  position, whether a later failed re-check took it back (`taken_back`) and whether the old address
+  redirects now (`redirects`). A cursor is a log position, so a mirror that pages never skips a row.
 
 Room is left for what comes after launch ([product.md](product.md)): a project page will carry a
 live map and a follow button above its theorem list, and a theorem page's "Used by" section will

@@ -109,7 +109,9 @@ call a review a check or a verification.
 
 ## Citing
 
-- When an item has `deprecated`, use its `replacement`, not the deprecated name. When
+- When an item has `deprecated`, the project names `replacement` instead. Read that record
+  (`replacement_url`) before you use it: it may state something else (`same_type` false) or not be
+  listed (`replacement_url` null). When
   `get_theorem` answers with `redirected_from`, the name you asked for was renamed: use the
   record's `name`. A record with `version` set is an earlier statement of the name, not the
   current one.

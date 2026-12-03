@@ -128,8 +128,8 @@ Built in `crates/qed-worker/src/trust.rs`, run by `qed-worker serve`:
   statement: while the theorem states it, the DOI leads to the theorem's address; after a rename,
   to the new name while that name states it; otherwise to the statement's version address,
   `/t/{project}/{name}?statement={statement_sha256}`, which shows the newest passing public run of
-  the theorem's own project that listed the name with that statement, without `sorry` and not taken
-  back (`read::versions::record_run`, shared with the page; docs/web.md, "Renames and earlier
+  the theorem's own project in which the listing rule listed the name with that statement (verified
+  or conditional) and which no later failed run took back (`read::versions::record_run`, shared with the page; docs/web.md, "Renames and earlier
   statements"). A reserved row redirects too, because DataCite may already resolve it. An unknown or
   private entry, or a statement no such run listed, is a 404 with code `not_found`.
 - Theorem pages, their API records and `get_theorem` carry `doi` and `doi_url` once the row is
