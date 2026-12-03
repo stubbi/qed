@@ -277,9 +277,61 @@ pub fn is_registered_slug(slug: &str) -> bool {
     ok_chars && !derived_ending
 }
 
+/// Longest Lake package name QED records.
+pub const MAX_LAKE_PACKAGE: usize = 100;
+
+/// Whether `name` is a Lake package name QED records and shows: one name part of letters, digits,
+/// `_`, `-`, `'`, `!` and `?`, at most [`MAX_LAKE_PACKAGE`] characters, not only digits.
+///
+/// Such a name means the same simple Lean name in every form a reader writes it: `name = "…"` in
+/// lakefile.toml (Lake reads it with `stringToLegalOrSimpleName`, and without a dot or `«` the
+/// string is never split or unescaped; only a string of digits would read as a number), and
+/// `require …` in lakefile.lean, bare or in `«»`. The engine checks it when it reads a lakefile; the
+/// site checks it again before it writes a `require` entry.
+pub fn lake_package_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= MAX_LAKE_PACKAGE
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '\'' | '!' | '?'))
+        && !name.bytes().all(|b| b.is_ascii_digit())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lake_package_names_are_one_plain_part() {
+        for ok in [
+            "mathlib",
+            "Qq",
+            "lean4-example",
+            "my_pkg",
+            "foo'",
+            "PhysLean",
+            "4ever",
+            "théorèmes",
+        ] {
+            assert!(lake_package_ok(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "123",
+            "a.b",
+            "«mathlib»",
+            "my pkg",
+            "a\"b",
+            "a\\b",
+            "line\nbreak",
+            "x»",
+            "$(touch pwned)",
+            &"a".repeat(MAX_LAKE_PACKAGE + 1),
+        ] {
+            assert!(!lake_package_ok(bad), "{bad:?}");
+        }
+        assert!(lake_package_ok(&"a".repeat(MAX_LAKE_PACKAGE)));
+    }
 
     fn id(url: &str) -> RepoId {
         RepoId::parse(url).unwrap_or_else(|e| panic!("{e}"))

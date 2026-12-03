@@ -1914,12 +1914,18 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         manifest_sha256 = local::read_capped(&fetched.join("lake-manifest.json"), 1 << 20)
             .map(|b| qed_core::sha256_hex(&b))
             .unwrap_or_default();
+        // Display data for the theorem page's `require` entry, read before any of the project's
+        // code runs: `fetch:dependencies` runs the lakefile with write access to the checkout.
+        let lake_package = crate::lakefile::package_name(&fetched);
         let s = &mut rec.steps[idx as usize];
         s.outputs.insert("commit".into(), json!(head));
         s.outputs
             .insert("lean_toolchain".into(), json!(toolchain_file));
         s.outputs
             .insert("manifest_sha256".into(), json!(manifest_sha256));
+        if let Some(name) = lake_package {
+            s.outputs.insert("lake_package".into(), json!(name));
+        }
         if head != spec.commit && !spec.commit.is_empty() && !head.starts_with(&spec.commit) {
             s.verdict = StepVerdict::Fault;
             s.reason = format!("checked out {head}, not {}", spec.commit);

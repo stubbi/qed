@@ -914,6 +914,17 @@ fn n11_module_name_left_out() {
         return;
     };
     non_pass(&out.attestation, Some(RunResult::Fault), "Badα");
+    // The fetch step records the package name the lakefile declares, as display data only.
+    let fetch = out
+        .attestation
+        .steps
+        .iter()
+        .find(|s| s.name == "fetch:source")
+        .expect("a fetch:source step");
+    assert_eq!(
+        fetch.outputs.get("lake_package"),
+        Some(&serde_json::json!("proj5"))
+    );
 }
 
 /// Compile `src` (under `root`) with the environment's `lean` into `out`, with `lean_path` before

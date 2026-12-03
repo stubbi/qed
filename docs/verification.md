@@ -25,8 +25,23 @@ The trusted side reads exactly three things:
 It never reads a verdict or a summary that untrusted code produced. The describe lines decide which
 of the export's theorems a project run lists, and the module, position, docstring, and binder names
 and kinds shown with each; kinds, hashes, axioms, statement text and verdicts come from the export
-and the kernels ([Listing](#listing)). It also reads directory listings of the run's tree, never
-file contents, to refuse compiled files and to name the modules the kernels replay. Logs are stored and shown, and three steps read their own log for
+and the kernels ([Listing](#listing)). It also reads directory listings of the run's tree to refuse
+compiled files and to name the modules the kernels replay.
+
+From a project's checkout it reads three small files, right after `fetch:source` and before any of
+the project's code runs, each without following a link and with a size cap: `lean-toolchain`
+(4 KiB), which must name the environment's toolchain or the run faults; `lake-manifest.json`
+(1 MiB), for its SHA-256 and to decide which environment packages to link
+([Dependencies](#a-project-at-a-commit)); and the lakefile, `lakefile.lean` or else
+`lakefile.toml` as Lake chooses (256 KiB), for the package name it declares. The package name is
+display data. `fetch:source` records it as its `lake_package` output only when a strict reader
+(`crates/qed-verify/src/lakefile.rs`) finds exactly one name, of at most 100 letters, digits, `_`,
+`-`, `'`, `!` and `?` (`qed_core::project::lake_package_ok`); anything else records none. The
+theorem page and the API write it into a `require` entry after checking it again, escaped for
+TOML, Lean, HTML and the shell. It decides no verdict, is in no hash, and witnesses do not compare
+it.
+
+Logs are stored and shown, and three steps read their own log for
 something that can never make a pass: `compare:comparator` reads the comparator's last `error:`
 line to tell a fault from a rejection, `build:project` makes a failure that wrote to a read-only
 file system a fault, and `fetch:source` reads the commit it checked out, which must equal the one
@@ -63,7 +78,7 @@ the challenge's module and declares the expected theorem.
 
 | # | Step | What it does | Network |
 | --- | --- | --- | --- |
-| 0 | `fetch:source` | `git clone` and checkout of the commit, in the sandbox; a checkout with a compiled file faults | git host only |
+| 0 | `fetch:source` | `git clone` and checkout of the commit, in the sandbox; a checkout with a compiled file faults. Records the commit, `lean-toolchain`, the manifest's SHA-256 and the lakefile's package name | git host only |
 | 0b | `fetch:dependencies` | Packages at the manifest's revisions: linked from the environment, or cloned by Lake as source | git hosts |
 | 1 | `build:project` | `lake build` | none |
 | 2 | `export:project` | Exports every module the build produced, the project's and its fetched packages', and writes a describe line for each of their declarations | none |
@@ -496,6 +511,7 @@ line.
 | Log | 4 MiB head + 1 MiB tail | same |
 | Export | bounded line length and file size in the parser; the export the standard-axiom kernels check is written from the file a line at a time | same |
 | Describe lines | 64 MiB per file, 8 MiB per line, 256 name parts; docstrings cut at 16 KiB, binder names at 256 characters, and a type with more than 4,096 binders shows none | same |
+| Lakefile | 256 KiB, read for its package name only; arrays and inline tables at most 32 deep; a name of at most 100 characters | same |
 
 ## Re-verification
 
