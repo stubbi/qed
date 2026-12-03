@@ -16,7 +16,8 @@ was built from (`DEBIAN_SNAPSHOT`), so a pinned version stays available after De
 The build stops when `DEBIAN_SNAPSHOT` is not the one the base image names; move the digest, the
 snapshot and the versions together.
 
-Whether `qed-verify` is public is the owner's decision; ADR 0007 recommends it.
+All three packages are private. Step pods pull `qed-verify` with the Secret that the worker's
+`QED_VERIFY_PULL_SECRET` names, and witnesses build it from source (ADR 0007).
 
 ## Environment images
 

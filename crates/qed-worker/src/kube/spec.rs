@@ -1,7 +1,8 @@
 //! The Kubernetes objects of a run: its volume, one Job per step, and the `collect` Jobs that move
 //! its files. Each fits stubbi/cloud's rules for namespace `qed-verify` (deploy/apps/qed/verify.yaml):
-//! RuntimeClass `gvisor-qed` on the QED Lean pool, no service account token, no Secret, only
-//! emptyDir and claimed volumes, the pinned verifier image, and a `qed.so/step` label.
+//! RuntimeClass `gvisor-qed` on the QED Lean pool, no service account token, no Secret in a volume
+//! or the environment (a pull secret is for the kubelet alone), only emptyDir and claimed volumes,
+//! the pinned verifier image, and a `qed.so/step` label.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -44,6 +45,24 @@ pub struct JobSettings {
     /// The most a step's outputs may weigh, packed.
     pub max_output_bytes: u64,
     pub chunk_bytes: u64,
+    /// The Secret the kubelet pulls the private verifier image with (`QED_VERIFY_PULL_SECRET`,
+    /// ADR 0007). Pods name it in `imagePullSecrets` only, so no container can read it.
+    pub pull_secret: Option<String>,
+}
+
+/// Whether the API server accepts `name` as a Secret's name: a DNS-1123 subdomain
+/// (`IsDNS1123Subdomain` in k8s.io/apimachinery), at most 253 characters of `a-z`, `0-9`, `-` and
+/// `.`, each part between dots starting and ending with a letter or digit.
+pub fn is_secret_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
 }
 
 fn labels(run: &str, step: &str) -> Value {
@@ -108,6 +127,9 @@ fn pod_spec(
     });
     if let Some(p) = &s.priority_class {
         spec["priorityClassName"] = json!(p);
+    }
+    if let Some(name) = &s.pull_secret {
+        spec["imagePullSecrets"] = json!([{"name": name}]);
     }
     spec
 }
@@ -312,6 +334,7 @@ pub(crate) fn test_settings(work_root: &Path) -> JobSettings {
         collect_timeout: Duration::from_secs(900),
         max_output_bytes: 4 << 30,
         chunk_bytes: 64 << 20,
+        pull_secret: None,
     }
 }
 
@@ -456,6 +479,73 @@ mod tests {
             j["spec"]["template"]["metadata"]["labels"]["qed.so/step"],
             "fetch"
         );
+    }
+
+    #[test]
+    fn every_pod_names_the_pull_secret_when_one_is_set() {
+        let mut s = settings();
+        let dir = s.work_root.join("qed-run-1");
+        let cmd = build_cmd(&dir);
+        let pods = |s: &JobSettings| -> Vec<Value> {
+            [
+                step_job(s, "n", "1", "qed-run-1", &dir, 1, &cmd).unwrap(),
+                collect_job(s, "n", "1", "qed-run-1", "https://h/p", &"a".repeat(64)).unwrap(),
+            ]
+            .iter()
+            .map(|j| serde_json::to_value(j).unwrap()["spec"]["template"]["spec"].clone())
+            .collect()
+        };
+        for p in pods(&s) {
+            assert!(p.get("imagePullSecrets").is_none(), "{p}");
+        }
+        s.pull_secret = Some("ghcr-pull".into());
+        for p in pods(&s) {
+            assert_eq!(p["imagePullSecrets"], json!([{"name": "ghcr-pull"}]));
+            assert!(
+                p["volumes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|v| v.get("secret").is_none()),
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_secret_name_is_what_the_api_server_accepts() {
+        let longest = "a".repeat(253);
+        for ok in [
+            "ghcr-pull",
+            "a",
+            "0",
+            "qed.verify-pull",
+            "a-b.c-d",
+            &longest,
+        ] {
+            assert!(is_secret_name(ok), "{ok}");
+        }
+        let too_long = "a".repeat(254);
+        for bad in [
+            "",
+            "Ghcr-pull",
+            "-a",
+            "a-",
+            ".a",
+            "a.",
+            "a..b",
+            "a.-b",
+            "a-.b",
+            "a_b",
+            "a b",
+            " a",
+            "a\n",
+            "a/b",
+            "ä",
+            &too_long,
+        ] {
+            assert!(!is_secret_name(bad), "{bad:?}");
+        }
     }
 
     #[test]

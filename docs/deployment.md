@@ -87,7 +87,7 @@ digest only after cosign verified this workflow's signature.
 
 | Item | Value |
 | --- | --- |
-| Images | `ghcr.io/stubbi/qed-web`, `ghcr.io/stubbi/qed-worker` (with `qed-verify` beside it), `ghcr.io/stubbi/qed-verify` (what every step pod runs) |
+| Images | `ghcr.io/stubbi/qed-web`, `ghcr.io/stubbi/qed-worker` (with `qed-verify` beside it), `ghcr.io/stubbi/qed-verify` (what every step pod runs); all three private |
 | Definition | `deploy/<name>/Dockerfile`, built from the repository root; `.dockerignore` lists the context |
 | Tag | `main-<UTC yyyymmddhhmmss>-<first 7 characters of the commit>`; there is no `latest` |
 | Signature | keyless, identity `https://github.com/stubbi/qed/.github/workflows/images.yaml@refs/heads/main`, issuer `https://token.actions.githubusercontent.com` |
@@ -147,10 +147,28 @@ root: the step pod is the sandbox, and no step runs bubblewrap
 ([ADR 0006](decisions/0006-step-pod-is-the-sandbox.md)). It is built, smoke tested, signed and
 handed off like the other two, and published only when one of its own inputs changed.
 
+The package is private, like the other two (ADR 0007). Step and `collect` pods pull it with the
+Secret that the worker's `QED_VERIFY_PULL_SECRET` names. Anyone else reproduces a verdict without
+it:
+
+- from the attestation (`/v/<id>/attestation.json`), which records the subject's file hashes or
+  its repository and commit, the SHA-256 of every tool that ran, each step's command, image digest
+  and verdict, and each export's SHA-256;
+- from Lean's release tarballs, which hold every tool of the core environments except `qed-export`
+  and the v4.33.1 build of lean4lean, so each file's SHA-256 can be compared with the attestation;
+- from source, at the commit the image's tag names: `scripts/build-image.sh verify <commit> <tag>
+  load`, then `qed-verify witness run`, which QED compares with its own run step by step and hash by
+  hash.
+
+The source route needs access to stubbi/qed until the repository is public. ADR 0007 says what else
+a private image costs.
+
 Open before it can serve runs:
 
-- **Package visibility.** Public is recommended, so that step pods pull it without a credential and
-  anyone can run the image an attestation names (ADR 0007). That is an owner setting and a decision.
+- **The pull secret.** stubbi/cloud adds a `kubernetes.io/dockerconfigjson` Secret to `qed-verify`
+  from a 1Password item, allows one Secret in the namespace's quota (`secrets: '0'` today), and sets
+  `QED_VERIFY_PULL_SECRET` on the worker to its name. Without it, every step waits for the image
+  until its Job's deadline and faults.
 - **Environment images.** stubbi/cloud's admission policy in `qed-verify` admits exactly one image,
   the pinned verifier. [ADR 0008](decisions/0008-environment-images.md) is the design; until then
   QED verifies in the core environments only.
@@ -247,10 +265,11 @@ nothing else (step 3). The rest, in this order:
    Packages → `qed-web` → Package settings: check it is private and linked to `stubbi/qed`
    (through the source label); Manage Actions access → Add repository → `stubbi/cloud`, role Read.
    The same for `qed-worker` and `qed-verify`. Flux pulls with the token in
-   `ScienceHub/ghcr-pull`, which reads every package of the account. For `qed-verify`, decide its
-   visibility (ADR 0007): Package settings → Danger Zone → Change visibility → Public lets step
-   pods pull it without a credential. Kept private, the QED Lean nodes need a pull credential of
-   their own, a change in stubbi/cloud.
+   `ScienceHub/ghcr-pull`, which reads every package of the account. Keep `qed-verify` private
+   (ADR 0007). Its step pods pull it with a Secret of their own in namespace `qed-verify`: create
+   the 1Password item that stubbi/cloud's pull request for that Secret names, with a token that can
+   read the package, before that pull request merges. That token is within reach of code that
+   escapes gVisor on a QED Lean node, so give it no more than ghcr.io requires.
 6. **Environment `image-handoff`** appears with the first record. It needs no secret and no rule.
 7. **After QED's activation in stubbi/cloud:** a pull request here that sets `QED_PRODUCTION:
    live` in `production-check.yaml`.
@@ -271,6 +290,8 @@ These run only on GitHub, on `main`, with the owner's settings in place:
 - That environment `merge-train` admits `pull_request_target` and `workflow_run` runs, whose ref is
   `main`. If it does not, the train still runs on its schedule and on pushes to `main`.
 - stubbi/cloud's Image hand-off with these images, its CI's `image pins`, Deploy and Flux.
+- A step pod pulling the private verify image with `QED_VERIFY_PULL_SECRET`. The tests check the
+  pod specs the executor makes (`crates/qed-worker/src/kube`), not a pull from ghcr.io.
 - The production check against a live `qed.so`.
 - The times in the table above, apart from CI.
 

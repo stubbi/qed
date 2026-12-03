@@ -216,7 +216,8 @@ directory must be one of its mounts.
 
 **Every Job.** RuntimeClass `gvisor-qed`; the QED Lean pool's node selector and toleration
 (`sciencehub.sh/pool=qed-lean`, `QED_VERIFY_POOL`); priority class `qed`;
-`automountServiceAccountToken: false`; no Secret, no environment from a Secret, no pull secret;
+`automountServiceAccountToken: false`; no Secret in a volume or the environment; the image pull
+secret that `QED_VERIFY_PULL_SECRET` names, which only the kubelet uses (ADR 0007);
 only the run's claim and an `emptyDir` at `/tmp`; the pinned verifier image (`QED_VERIFY_IMAGE`);
 uid and gid 65534, `runAsNonRoot`, `fsGroup` 65534, seccomp `RuntimeDefault`,
 `readOnlyRootFilesystem`, no privilege escalation, all capabilities dropped; memory requested at

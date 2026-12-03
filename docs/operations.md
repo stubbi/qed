@@ -63,6 +63,7 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 | `QED_KEEP_EXPORTS_UP_TO` | 256 MiB | Store exports up to this many bytes in the blob store |
 | `QED_PISA_URL` | none | PISA client, off when unset; never a verdict source |
 | `QED_VERIFY_NAMESPACE`, `QED_VERIFY_IMAGE`, `QED_VERIFY_RUNTIME_CLASS` | `qed-verify`, none, `gvisor-qed` | Kubernetes executor: where Jobs run, the verifier image by digest, the RuntimeClass |
+| `QED_VERIFY_PULL_SECRET` | none | Kubernetes executor: the Secret in `QED_VERIFY_NAMESPACE` that every step and `collect` pod names in `imagePullSecrets`, to pull the private verifier image (ADR 0007). Unset, pods name none. The worker does not start when the value is not a Kubernetes Secret name |
 | `QED_VERIFY_POOL`, `QED_VERIFY_PRIORITY_CLASS` | `sciencehub.sh/pool=qed-lean`, `qed` | The node selector and toleration of the QED Lean pool; the Jobs' priority class |
 | `QED_VERIFY_VOLUME_SIZE`, `QED_VERIFY_STORAGE_CLASS` | `20Gi`, the cluster's default | Each run's PersistentVolumeClaim |
 | `QED_STEP_MEMORY`, `QED_STEP_CPU` | `14Gi`, `1` | A step's memory (requested at the limit) and CPU request |
@@ -77,7 +78,8 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
   create, get, list, watch, delete; pods get, list, watch; `pods/log` and events get. Nothing else,
   and no ClusterRole.
 - **Step pods.** One Job per step (docs/verification.md, "Kubernetes"): no service account token, no
-  secrets, the verify image with no pull secret (ADR 0007), RuntimeClass `gvisor-qed` on the tainted
+  Secret in a volume or the environment, the private verify image pulled with the Secret
+  `QED_VERIFY_PULL_SECRET` names (ADR 0007), RuntimeClass `gvisor-qed` on the tainted
   node pool, label `qed.so/step` (`fetch`, `build`, `replay` or `collect`). Requests and limits for
   CPU, memory and `ephemeral-storage` (1 GiB request, 8 GiB limit); every `emptyDir` has a
   `sizeLimit`.
@@ -93,7 +95,8 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 - **Secrets** (1Password items, as stubbi/cloud names them): the database URL from CloudNativePG
   (`qed-db-app`), `qed-log-signing` (worker only), `qed-object-storage` (the S3 keys of the
   artifacts bucket), `qed-app` (`QED_SECRET`); with DOIs or reviews on, `qed-datacite`,
-  `qed-anthropic` and `qed-openai` (worker only).
+  `qed-anthropic` and `qed-openai` (worker only). In `qed-verify`, one pull secret for the verify
+  image and nothing else (ADR 0007).
 - **Buckets.** One for blobs (logs, attestations, exports), versioned; one public bucket for the log
   mirror.
 

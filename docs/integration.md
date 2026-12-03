@@ -168,13 +168,18 @@ Where cloud's manifests and the app disagree and cloud's choice is the one to ch
      `collect`, and `/bin/sh` for steps that write their standard output to a file). The Images
      workflow publishes it when one of its own inputs changes (ADR 0007). Environment images are
      other images: the policy must admit them before they run (ADR 0008).
+   - The verify image is private (ADR 0007): a `kubernetes.io/dockerconfigjson` Secret in
+     `qed-verify` from a 1Password item, `secrets: '1'` in that namespace's quota, and
+     `QED_VERIFY_PULL_SECRET` with the Secret's name on the worker. Every step and `collect` pod
+     then names it in `imagePullSecrets`; the admission policy can require that name and no other.
    - The bucket `qed-so-artifacts` keeps expiring `tmp/` after seven days; staged files live under
      `tmp/runs/<run id>/`.
    - `README.md`, "Verification Jobs": `collect` reaches the bucket host only and runs only
      `qed-verify collect`; the TODO about the step split goes.
    - Quotas: one claim per running run (8 and 200Gi allow eight runs at 20Gi), one step Job at a
      time per run, `collect` pods at 250m CPU and 512Mi, with an `emptyDir` and an
-     `ephemeral-storage` limit of 4,608Mi each. No change needed.
+     `ephemeral-storage` limit of 4,608Mi each. No change needed for them; the pull secret above
+     needs `secrets: '1'`.
    - A test for cloud: `scripts/cloud/qed-pods.test.mjs` here runs the pods this executor makes
      through `scripts/admission.mjs` and Pod Security `restricted` (see "Fixes after the
      integration", 3).

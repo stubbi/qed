@@ -95,6 +95,7 @@ impl KubeExecutor {
                 .transpose()?
                 .unwrap_or(4 << 30),
             chunk_bytes: 64 << 20,
+            pull_secret: var("QED_VERIFY_PULL_SECRET"),
         };
         let client = kube::Client::try_default().await?;
         let cluster = Arc::new(KubeCluster::new(client, &settings.namespace));
@@ -122,6 +123,17 @@ impl KubeExecutor {
             "QED_VERIFY_MAX_OUTPUT_BYTES needs fewer than 1,024 chunks of {} bytes",
             settings.chunk_bytes
         );
+        // Refused at start-up, where the error names the setting; later a bad name would show only
+        // as faulted steps.
+        if let Some(name) = &settings.pull_secret {
+            anyhow::ensure!(
+                spec::is_secret_name(name),
+                "QED_VERIFY_PULL_SECRET is {name:?}, which is not a Kubernetes Secret name. Use \
+                 at most 253 lowercase letters, digits, '-' and '.', with a letter or digit at \
+                 each end and on each side of every '.', or leave it unset when the verifier \
+                 image is public"
+            );
+        }
         Ok(KubeExecutor {
             cluster,
             staging,
