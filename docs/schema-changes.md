@@ -15,7 +15,12 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`. Migrations of the improvemen
 ## 3080_statement_constants.sql (issue 8, 2 Dec 2026)
 
 Columns and the trigger only, so that the lock of `alter table`, which stops every read of
-`theorems`, lasts a moment. A test keeps any statement over every row out of it.
+`theorems`, lasts a moment once granted. Getting it can take longer: `alter table` waits for every
+transaction that reads the table, such as a summary refresh (6 s at 600,000 theorems), and every
+site read that comes after it waits too and answers 503 at the site's 5 s lock timeout. So the
+migration sets `lock_timeout` to 3 s: when the locks do not come, it fails, the worker's start fails
+with it, and the next start tries again, while reads go on. A test keeps any statement over every
+row out of it, and the lock timeout first.
 
 - `declarations.statement_constants` (text[], null when not recorded): the constants of the
   declaration's statement, read by `qed-verify` from the export (`Export::statement_constants`,

@@ -363,7 +363,9 @@ search that can be narrowed: words, `mentions` or `axiom`, with a word, a projec
 rarer constant still to add. `next` names what to add, and there is no `Retry-After`, because the
 same request is likely to take as long again. Anything else the database stops answers
 `unavailable` with `Retry-After: 60`: a list with nothing to narrow, a theorem, a run, and every
-wait for a lock, as while a migration holds a table. Send it again in a minute.
+wait for a lock, as while a migration holds a table. Send it again in a minute. A search with
+`mentions` or `axiom` also answers `unavailable` with `Retry-After` while a release's site runs
+before the database has taken that release's migration; every other search works then.
 
 ```console
 $ curl -s -i http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.no_such

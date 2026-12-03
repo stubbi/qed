@@ -64,7 +64,12 @@ how the name matched, where each word is (name, the author's title or docstring,
 constants and axioms of the filters. A qualifier that does not parse, or a project, constant or
 axiom QED does not have, is explained under the box with the character where it failed and what is
 valid, and the text stays in the box to be fixed; the box is marked invalid only when its text is
-at fault. With `mentions:`, the page says how many listed
+at fault. A refused search keeps the address's filters: each that reads has its chip and goes
+back with the form, and a `mentions` or `axiom` list that does not read has a chip of its own, with
+its text and a link that removes it, and is never sent again. The box takes at most 300
+characters: a longer text is refused whole, as REST refuses it, and never cut, since a cut could
+change a qualifier's value. Text that reads as a Lean statement is words, and when it holds a
+qualifier the page says that it was read as a word. With `mentions:`, the page says how many listed
 theorems have no statement constants recorded, so cannot be searched by them.
 
 Matching a pattern against a statement's conclusion or its subterms on the exported type is the

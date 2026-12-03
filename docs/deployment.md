@@ -49,6 +49,14 @@ the tip in any case, and fails if it cannot.
   replaces the reverted pin.
 - **Schema.** Migrations are additive, so the previous release runs against the newer schema.
   A release whose rollback needs a schema change is not ready to ship.
+- **Order.** Only `qed-worker serve` applies migrations, and the site and the worker roll out
+  apart, so a release's site can start on the schema before its migrations. It must serve there.
+  The site reads a column of a new migration only for the feature that needs it, and checks first
+  that the migration has run. Search by `mentions` and `axiom` answers `unavailable` with
+  `Retry-After` until `3081_statement_constants_fill.sql` has committed, and every other search
+  works as before; the summary refresh skips a view that does not exist yet.
+  `tests/search_filters.rs` (`the_site_serves_the_schema_before_its_migration`) runs the site on
+  the schema without 3080 and 3081.
 
 Do not move a tag or push an image by hand to roll back. A re-run of an Images run whose commit is
 no longer the tip fails on purpose.
