@@ -1,7 +1,22 @@
 # Schema changes
 
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
-are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
+are `00NN_*.sql`, site migrations `01NN_web_*.sql`, trust migrations `02NN_trust_*.sql`. Migrations
+of the improvement issues are `3NNk_*.sql`: NN the two-digit issue number, k a sequence digit from 0.
+
+## 3060_theorem_renames.sql (issue 6, 3 Dec 2026)
+
+- `declarations.deprecated` (boolean, false by default), `deprecated_since` and
+  `deprecated_replacement` (text): the declaration's `deprecated` attribute as the export step read
+  it (docs/verification.md, "Exports"), bounded by `qed_core::deprecation`. Data about the source:
+  shown, returned and used to rank search results, never part of a verdict, a hash or the listing
+  rule. Rows recorded before read as not deprecated.
+- `theorems.status` may be `renamed`: a public run of a newer commit no longer declares the name
+  and the same type continues under another name. Not listed; the address answers 301.
+- New table `theorem_renames` (`project_id`, `from_name`, `to_name`, `type_sha256`,
+  `from_declaration_id`, `to_declaration_id`, `verification_id`, `recorded_at`; unique by project,
+  old name and run): written by `qed_core::db::renames` in the transaction that records the run,
+  never edited. Indexed by old name, by new name and by `(recorded_at, id)` for the API's list.
 
 ## 0004_engine_project_identity.sql (engine, 2 Dec 2026)
 

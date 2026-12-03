@@ -9,6 +9,7 @@ pub mod log;
 pub mod lookup;
 pub mod record;
 pub mod registry;
+pub mod renames;
 pub mod runs;
 pub mod witness;
 

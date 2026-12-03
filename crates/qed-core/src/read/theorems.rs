@@ -35,12 +35,38 @@ pub struct TheoremRow {
     /// The name of the declaration Lean checked: for a pair, the solution's theorem.
     #[sqlx(default)]
     pub declaration_name: Option<String>,
+    /// The source marks the declaration deprecated ([`Deprecated`]).
+    #[sqlx(flatten)]
+    pub deprecated: Deprecated,
+}
+
+/// A declaration's `deprecated` attribute as the run recorded it: data about the source
+/// (`qed_core::deprecation`), never part of a verdict.
+#[derive(Debug, Clone, Default, PartialEq, Eq, FromRow, Serialize)]
+pub struct Deprecated {
+    #[sqlx(default)]
+    pub deprecated: Option<bool>,
+    #[sqlx(default)]
+    pub deprecated_since: Option<String>,
+    #[sqlx(default)]
+    pub deprecated_replacement: Option<String>,
+}
+
+impl Deprecated {
+    /// The deprecation, when the declaration has one.
+    pub fn get(&self) -> Option<crate::deprecation::Deprecation> {
+        (self.deprecated == Some(true)).then(|| crate::deprecation::Deprecation {
+            replacement: self.deprecated_replacement.clone(),
+            since: self.deprecated_since.clone(),
+        })
+    }
 }
 
 pub(crate) const ROW_SELECT: &str = "
     select t.id, t.slug, t.name, t.title, t.status, t.fields, t.first_verified_at, t.last_verified_at,
            p.slug as project_slug, p.name as project_name,
            d.type_text, d.kind, d.module, d.axioms, t.polarity, d.name as declaration_name,
+           d.deprecated, d.deprecated_since, d.deprecated_replacement,
            case when d.kernels is not null and d.kernels <> '{}'::jsonb and d.verification_id = v.id
                 then jsonb_build_object('run', v.kernels, 'declaration', d.kernels) else v.kernels end as kernels,
            v.id as verification_id
@@ -350,6 +376,8 @@ pub struct TheoremDetail {
     pub polarity: Option<String>,
     #[sqlx(default)]
     pub declaration_name: Option<String>,
+    #[sqlx(flatten)]
+    pub deprecated: Deprecated,
 }
 
 impl TheoremDetail {
@@ -366,6 +394,12 @@ impl TheoremDetail {
         self.project_repo_url
             .clone()
             .or_else(|| self.upstream("repo"))
+    }
+
+    /// Whether the record is a pair's: listed under a challenge's name, with the solution's
+    /// declaration.
+    pub fn kind_is_pair(&self) -> bool {
+        self.candidate_kind.as_deref() == Some("pair") || self.polarity.is_some()
     }
 
     /// The commit QED read: the build's, or the pair's upstream one.
@@ -400,10 +434,21 @@ pub const PAIR_ORIGIN_SQL: &str = "(select case when o.origin ? 'repo' then json
 
 /// Load a theorem by its slug (`project/Lean.Name`), whatever its status.
 pub async fn detail(pool: &PgPool, slug: &str) -> Result<Option<TheoremDetail>, sqlx::Error> {
-    sqlx::query_as(&DETAIL_SQL.replace("$PAIR_ORIGIN", PAIR_ORIGIN_SQL))
-        .bind(slug)
-        .fetch_optional(pool)
-        .await
+    sqlx::query_as(&detail_sql(
+        "t.latest_declaration_id",
+        "t.latest_verification_id",
+    ))
+    .bind(slug)
+    .fetch_optional(pool)
+    .await
+}
+
+/// [`DETAIL_SQL`] with the declaration and the run it shows.
+pub(crate) fn detail_sql(declaration: &str, verification: &str) -> String {
+    DETAIL_SQL
+        .replace("$PAIR_ORIGIN", PAIR_ORIGIN_SQL)
+        .replace("$DECLARATION", declaration)
+        .replace("$VERIFICATION", verification)
 }
 
 const DETAIL_SQL: &str = "select t.id, t.slug, t.name, t.title, t.status, t.fields, t.first_verified_at, t.last_verified_at,
@@ -425,12 +470,13 @@ const DETAIL_SQL: &str = "select t.id, t.slug, t.name, t.title, t.status, t.fiel
                 le.seq as log_seq,
                 c.id as candidate_id, c.kind as candidate_kind, $PAIR_ORIGIN as candidate_upstream,
                 (c.payload ? 'files') as candidate_has_files,
-                c.payload->'credit' as candidate_credit, t.polarity, d.name as declaration_name
+                c.payload->'credit' as candidate_credit, t.polarity, d.name as declaration_name,
+                d.deprecated, d.deprecated_since, d.deprecated_replacement
          from theorems t
          join projects p on p.id = t.project_id and p.visibility = 'public'
          join sources s on s.id = p.source_id
-         left join declarations d on d.id = t.latest_declaration_id
-         left join verifications v on v.id = t.latest_verification_id
+         left join declarations d on d.id = $DECLARATION
+         left join verifications v on v.id = $VERIFICATION
          left join builds b on b.id = v.build_id
          left join environments e on e.id = coalesce(v.environment_id, b.environment_id)
          left join log_entries le on le.verification_id = v.id

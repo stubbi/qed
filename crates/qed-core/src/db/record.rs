@@ -23,6 +23,8 @@ pub struct DeclarationRow {
     pub axioms: Vec<String>,
     pub docstring: Option<String>,
     pub uses: Vec<String>,
+    /// The `deprecated` attribute the export step read: data about the source, never a verdict.
+    pub deprecated: Option<crate::deprecation::Deprecation>,
 }
 
 pub struct Recorded {
@@ -96,6 +98,15 @@ async fn insert_declarations(
         let uses: Vec<serde_json::Value> =
             chunk.iter().map(|d| serde_json::json!(d.uses)).collect();
         let stmts = col(&|d| d.statement_sha256.clone());
+        let deprecated: Vec<bool> = chunk.iter().map(|d| d.deprecated.is_some()).collect();
+        let since: Vec<Option<String>> = chunk
+            .iter()
+            .map(|d| d.deprecated.as_ref().and_then(|x| x.since.clone()))
+            .collect();
+        let replacement: Vec<Option<String>> = chunk
+            .iter()
+            .map(|d| d.deprecated.as_ref().and_then(|x| x.replacement.clone()))
+            .collect();
         let kernels: Vec<serde_json::Value> = js
             .iter()
             .map(|j| {
@@ -107,13 +118,16 @@ async fn insert_declarations(
         // Names are unique in one export, so the returned rows are matched by name.
         let got: Vec<(String, Uuid)> = sqlx::query_as(
             "insert into declarations (verification_id, name, kind, module, line, type_text, type_sha256, value_sha256, axioms,
-                                       docstring, uses, statement_sha256, kernels)
+                                       docstring, uses, statement_sha256, kernels, deprecated, deprecated_since,
+                                       deprecated_replacement)
              select $1, u.name, u.kind, u.module, u.line, u.type_text, u.type_sha256, u.value_sha256,
                     array(select jsonb_array_elements_text(u.axioms)), u.doc,
-                    array(select jsonb_array_elements_text(u.uses)), u.stmt, u.kernels
+                    array(select jsonb_array_elements_text(u.uses)), u.stmt, u.kernels, u.deprecated, u.since,
+                    u.replacement
              from unnest($2::text[], $3::text[], $4::text[], $5::int[], $6::text[], $7::text[], $8::text[], $9::jsonb[],
-                         $10::text[], $11::jsonb[], $12::text[], $13::jsonb[])
-                  as u(name, kind, module, line, type_text, type_sha256, value_sha256, axioms, doc, uses, stmt, kernels)
+                         $10::text[], $11::jsonb[], $12::text[], $13::jsonb[], $14::bool[], $15::text[], $16::text[])
+                  as u(name, kind, module, line, type_text, type_sha256, value_sha256, axioms, doc, uses, stmt, kernels,
+                       deprecated, since, replacement)
              returning name, id",
         )
         .bind(vid)
@@ -129,6 +143,9 @@ async fn insert_declarations(
         .bind(&uses)
         .bind(&stmts)
         .bind(&kernels)
+        .bind(&deprecated)
+        .bind(&since)
+        .bind(&replacement)
         .fetch_all(&mut **tx)
         .await?;
         let by_name: std::collections::HashMap<String, Uuid> = got.into_iter().collect();
@@ -291,7 +308,7 @@ pub async fn record(
                     .await?;
                 }
             }
-            Subject::Project(_) => {
+            Subject::Project(p) => {
                 for (d, did, status) in &decl_ids {
                     if d.kind == "theorem" {
                         upsert_theorem(
@@ -312,19 +329,26 @@ pub async fn record(
                         .await?;
                     }
                 }
+                // A public run of a newer commit that no longer declares a listed name, where the
+                // same type continues under another name, renames it (db::renames).
+                if visibility == "public" {
+                    super::renames::derive(tx, pid, vid, candidate_id, &p.commit).await?;
+                }
             }
         }
     }
     // A run that a counted kernel or check rejected, of the same subject in the same environment as
     // the passing run a theorem is listed by, takes the listing back: the theorem is `failed`,
     // never listed or indexed, and its latest verification is the failed one. A fault is no verdict
-    // and changes nothing (docs/architecture.md, "Re-verification").
+    // and changes nothing (docs/architecture.md, "Re-verification"). A renamed theorem rests on the
+    // run that no longer declared it, so that run's failure says nothing about it.
     if a.claim.result == RunResult::Fail {
         sqlx::query(
             "update theorems t set status = 'failed', latest_verification_id = $1
              from verifications v
              where t.latest_verification_id = v.id and v.result = 'pass' and v.runner = 'qed'
-               and v.subject_sha256 = $2 and v.environment_id = $3 and $4 = 'qed'",
+               and v.subject_sha256 = $2 and v.environment_id = $3 and $4 = 'qed'
+               and t.status <> 'renamed'",
         )
         .bind(vid)
         .bind(a.subject.digest()?)
@@ -555,6 +579,7 @@ mod tests {
                 axioms: vec!["propext".into()],
                 docstring: None,
                 uses: vec!["True".into()],
+                deprecated: None,
             })
             .collect();
         let judgements = vec![None; rows.len()];
@@ -619,6 +644,7 @@ mod tests {
             axioms: vec![],
             docstring: None,
             uses: vec![],
+            deprecated: None,
         };
         let mut tx = pool.begin().await.unwrap();
         let did = insert_declarations(&mut tx, vid, std::slice::from_ref(&row), &[None])
@@ -721,6 +747,7 @@ mod tests {
             axioms: vec![],
             docstring: None,
             uses: vec![],
+            deprecated: None,
         }];
         let r = record(&mut tx, run, None, None, &a, &rows).await.unwrap();
         tx.commit().await.unwrap();
@@ -815,6 +842,7 @@ mod tests {
             axioms: vec![],
             docstring: doc.map(String::from),
             uses: vec![],
+            deprecated: None,
         }
     }
 
@@ -1060,6 +1088,234 @@ mod tests {
         let v3 = record_candidate_run(&pool, pid, c, &fail, &rows).await;
         assert_eq!(candidate_state(&pool, c).await, "failed");
         assert_eq!(theorem(&pool, "Demo.t").await, Some(("failed".into(), v3)));
+    }
+
+    fn typed(name: &str, type_sha256: &str, deprecated_for: Option<&str>) -> DeclarationRow {
+        let mut r = theorem_row(name, None, "True");
+        r.type_sha256 = type_sha256.repeat(32);
+        r.statement_sha256 = type_sha256.repeat(32);
+        r.deprecated = deprecated_for.map(|to| crate::deprecation::Deprecation {
+            replacement: Some(to.into()),
+            since: Some("2025-01-15".into()),
+        });
+        r
+    }
+
+    async fn renames(pool: &sqlx::PgPool) -> Vec<(String, String)> {
+        sqlx::query_as(
+            "select from_name, to_name from theorem_renames order by from_name, recorded_at",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Issue 6: a newer commit that no longer declares a name renames it when the same type
+    /// continues under one other name: the name its deprecation points to, or the only one. A
+    /// deleted theorem, or one whose type continues under two names, stays as it was. A re-check of
+    /// the older commit does not list the old name again; a newer commit that declares it again
+    /// does. A private run renames nothing, and the deprecation is stored as the run read it.
+    #[tokio::test]
+    async fn a_newer_commit_renames_a_theorem_whose_type_continues() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let pid = setup(&pool).await;
+        let pass = |commit: &str| project_run(commit, "v4.33.1-core", v433(StepVerdict::Ok));
+        let c1 = candidate(&pool, pid, "c1", 3).await;
+        let c2 = candidate(&pool, pid, "c2", 2).await;
+        let c3 = candidate(&pool, pid, "c3", 1).await;
+        let first = [
+            typed("Demo.new", "a1", None),
+            typed("Demo.old", "a1", Some("Demo.new")),
+            typed("Demo.keep", "a2", None),
+            typed("Demo.from", "a4", None),
+            typed("Demo.deleted", "a5", None),
+            typed("Demo.twice", "a6", None),
+        ];
+        let v1 = record_candidate_run(&pool, pid, c1, &pass("c1"), &first).await;
+        let (dep, since, replacement): (bool, Option<String>, Option<String>) = sqlx::query_as(
+            "select deprecated, deprecated_since, deprecated_replacement from declarations
+             where verification_id = $1 and name = 'Demo.old'",
+        )
+        .bind(v1)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (dep, since.as_deref(), replacement.as_deref()),
+            (true, Some("2025-01-15"), Some("Demo.new"))
+        );
+        assert!(
+            renames(&pool).await.is_empty(),
+            "the first run renames nothing"
+        );
+
+        let second = [
+            typed("Demo.new", "a1", None),
+            typed("Demo.keep", "a2", None),
+            typed("Demo.to", "a4", None),
+            typed("Demo.twice_a", "a6", None),
+            typed("Demo.twice_b", "a6", None),
+        ];
+        let v2 = record_candidate_run(&pool, pid, c2, &pass("c2"), &second).await;
+        assert_eq!(
+            renames(&pool).await,
+            [
+                ("Demo.from".to_string(), "Demo.to".to_string()),
+                ("Demo.old".to_string(), "Demo.new".to_string()),
+            ]
+        );
+        assert_eq!(
+            theorem(&pool, "Demo.old").await,
+            Some(("renamed".into(), v2))
+        );
+        assert_eq!(
+            theorem(&pool, "Demo.from").await,
+            Some(("renamed".into(), v2))
+        );
+        assert_eq!(
+            theorem(&pool, "Demo.deleted").await,
+            Some(("verified".into(), v1)),
+            "no successor: it stays at the commit that had it"
+        );
+        assert_eq!(
+            theorem(&pool, "Demo.twice").await,
+            Some(("verified".into(), v1)),
+            "two successors and nothing to choose"
+        );
+        let listed: Vec<String> = sqlx::query_scalar(&format!(
+            "select name from theorems where status in {} order by name",
+            crate::read::LISTED_SQL
+        ))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(!listed.contains(&"Demo.old".to_string()), "{listed:?}");
+
+        // The site follows the rename, and the new name knows its former one.
+        use crate::read::versions;
+        assert_eq!(
+            versions::current_name(&pool, pid, "Demo.old")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Demo.new")
+        );
+        assert_eq!(
+            versions::current_name(&pool, pid, "Demo.keep")
+                .await
+                .unwrap(),
+            None
+        );
+        let former = versions::former_names(&pool, pid, "Demo.new", 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            former
+                .iter()
+                .map(|r| (
+                    r.from_name.as_str(),
+                    r.from_status.as_deref(),
+                    r.commit.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            [("Demo.old", Some("renamed"), Some("c2"))]
+        );
+        assert_eq!(former[0].from_commit.as_deref(), Some("c1"));
+
+        // A re-check of the older commit lists nothing under the old names again.
+        let v1b = record_candidate_run(&pool, pid, c1, &pass("c1"), &first).await;
+        assert_eq!(
+            theorem(&pool, "Demo.old").await,
+            Some(("renamed".into(), v2))
+        );
+        assert_eq!(renames(&pool).await.len(), 2, "and finds no rename");
+
+        // A failed re-check of the newer commit takes back what it listed, not the renamed names.
+        let fail = project_run("c2", "v4.33.1-core", v433(StepVerdict::Rejected));
+        let v_fail = record_candidate_run(&pool, pid, c2, &fail, &second).await;
+        assert_eq!(
+            theorem(&pool, "Demo.new").await,
+            Some(("failed".into(), v_fail))
+        );
+        assert_eq!(
+            theorem(&pool, "Demo.old").await,
+            Some(("renamed".into(), v2))
+        );
+        let a1 = "a1".repeat(32);
+        let rec = versions::record_run(&pool, pid, "Demo.new", &a1, false)
+            .await
+            .unwrap()
+            .expect("an earlier run listed it");
+        assert_eq!(
+            rec.verification_id, v1b,
+            "the run the failed re-check took back is no record"
+        );
+
+        // A newer commit that declares the old name again lists it again.
+        let third = [typed("Demo.new", "a1", None), typed("Demo.old", "b1", None)];
+        let v3 = record_candidate_run(&pool, pid, c3, &pass("c3"), &third).await;
+        assert_eq!(
+            theorem(&pool, "Demo.old").await,
+            Some(("verified".into(), v3))
+        );
+        assert_eq!(
+            versions::current_name(&pool, pid, "Demo.old")
+                .await
+                .unwrap(),
+            Some("Demo.new".into()),
+            "the rename is history; the page decides by the status"
+        );
+        let earlier = versions::earlier(&pool, pid, "Demo.old", Some(&"b1".repeat(32)), false, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            earlier
+                .iter()
+                .map(|e| (e.statement_sha256.as_str(), e.verification_id))
+                .collect::<Vec<_>>(),
+            [(a1.as_str(), v1b)]
+        );
+        let old = versions::version_detail(&pool, "demo/Demo.old", &a1)
+            .await
+            .unwrap()
+            .expect("the earlier statement has a page");
+        assert_eq!(
+            (
+                old.status.as_str(),
+                old.statement_sha256.as_deref(),
+                old.verification_id,
+                old.build_commit.as_deref()
+            ),
+            ("verified", Some(a1.as_str()), Some(v1b), Some("c1"))
+        );
+        assert!(
+            versions::version_detail(&pool, "demo/Demo.old", &"ff".repeat(32))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // A private run of a newer commit changes no public address.
+        let c4 = candidate(&pool, pid, "c4", 0).await;
+        sqlx::query("update candidates set visibility = 'private' where id = $1")
+            .bind(c4)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let private = [typed("Demo.old_elsewhere", "b1", None)];
+        record_candidate_run(&pool, pid, c4, &pass("c4"), &private).await;
+        assert_eq!(
+            renames(&pool).await.len(),
+            2,
+            "a private run renames nothing"
+        );
+        assert_eq!(
+            theorem(&pool, "Demo.old").await,
+            Some(("verified".into(), v3))
+        );
     }
 
     /// A pair is listed under its target, with its polarity, the solution's statement hash and the

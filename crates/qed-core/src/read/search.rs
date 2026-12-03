@@ -195,6 +195,16 @@ const PIN_EXACT: i32 = 3;
 const PIN_PREFIX: i32 = 2;
 const PIN_LAST_PART: i32 = 1;
 
+/// What a deprecated theorem loses of its score: one pin class, so that it ranks below the theorems
+/// found the same way, and an exact name below the replacement it names, which that name brings in
+/// (issue 6). The deprecation is the source's metadata; it never changes a status.
+const DEPRECATED_PENALTY: i32 = 30;
+
+/// True when the theorem's latest declaration is deprecated, for `m.id` in [`ranked`].
+const DEPRECATED_SQL: &str =
+    "exists (select 1 from theorems dt join declarations dd on dd.id = dt.latest_declaration_id
+     where dt.id = m.id and dd.deprecated)";
+
 /// One ranked page for a `to_tsquery` expression: the theorems found, how many were found (at
 /// most `MATCH_CAP` by words plus the name matches), and whether the words matched more.
 ///
@@ -236,6 +246,21 @@ async fn ranked(
                 .push_bind(format!("%.{}", like_escape(q)))
                 .push(" limit 50)");
         }
+        // A deprecated theorem with exactly this name brings the replacement it names, in its
+        // project, so that the replacement ranks above it.
+        b.push(format!(
+            " union all (select t.id, t.name, t.search, {PIN_EXACT} from theorems t where"
+        ));
+        push_filters(&mut b, filters);
+        b.push(
+            " and (t.project_id, t.name) in (select a.project_id, ad.deprecated_replacement from theorems a
+               join declarations ad on ad.id = a.latest_declaration_id
+               where ad.deprecated and a.status in ",
+        )
+        .push(LISTED_SQL)
+        .push(" and a.visibility = 'public' and a.name collate \"C\" = ")
+        .push_bind(q.to_string())
+        .push(") limit 10)");
     } else {
         b.push("select null::uuid as id, null::text as name, null::tsvector as search, 0 as pin where false");
     }
@@ -265,8 +290,11 @@ async fn ranked(
         .push_bind(q.to_string())
         .push(") * 2 + (case when name ilike ")
         .push_bind(format!("%{}%", like_escape(q)))
+        .push(format!(
+            " then 1 else 0 end) - (case when {DEPRECATED_SQL} then {DEPRECATED_PENALTY} else 0 end))::float8 as score from m)"
+        ))
         .push(
-            " then 1 else 0 end))::float8 as score from m)
+            "
          select s.id, s.score, c.total, c.words
          from (select (select count(*) from m) as total, (select count(*) from w) as words) c
          left join lateral (select id, score from scored",
@@ -523,7 +551,8 @@ pub fn is_sha256(s: &str) -> bool {
 
 /// "Has this been proved already?": exact matches by type hash, then theorems whose statement
 /// has the same shape, then close statements with a score, and theorems that refute it. At most
-/// `limit` of each.
+/// `limit` of each. Within each, a deprecated theorem comes after the others, so that an alias never
+/// ranks above the replacement that states the same.
 ///
 /// Candidates come from three indexes: `web_declarations_statement_key` for the same text,
 /// `statement_shapes` for the same shape and for negations, and the GIN index on
@@ -539,9 +568,9 @@ pub async fn find_statement(
     let mut m = StatementMatches::default();
     if let Some(h) = statement_sha256.filter(|h| is_sha256(h)) {
         let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
-            "select t.id from theorems t
+            "select t.id from theorems t left join declarations d on d.id = t.latest_declaration_id
              where t.statement_sha256 = $1 and t.status in {LISTED_SQL} and t.visibility = 'public'
-             order by t.first_verified_at desc limit $2"
+             order by coalesce(d.deprecated, false), t.first_verified_at desc limit $2"
         ))
         .bind(h.to_ascii_lowercase())
         .bind(limit)
@@ -553,7 +582,7 @@ pub async fn find_statement(
         let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
             "select t.id from theorems t join declarations d on d.id = t.latest_declaration_id
              where d.type_sha256 = $1 and t.status in {LISTED_SQL} and t.visibility = 'public'
-             order by t.first_verified_at desc limit $2"
+             order by d.deprecated, t.first_verified_at desc limit $2"
         ))
         .bind(h.to_ascii_lowercase())
         .bind(limit)
@@ -580,7 +609,7 @@ pub async fn find_statement(
         "select t.id from declarations d join theorems t on t.latest_declaration_id = d.id
          where md5(regexp_replace(trim(leading ': ' from trim(d.type_text)), '\\s+', ' ', 'g')) = md5($1)
            and t.status in {LISTED_SQL} and t.visibility = 'public'
-         limit $2"
+         order by d.deprecated limit $2"
     ))
     .bind(&bare)
     .bind(limit)
@@ -669,7 +698,16 @@ pub async fn find_statement(
             Some((r, s))
         })
         .collect();
+    // A deprecated alias states what its replacement states: of two equally close, it comes second.
+    m.similar.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then(is_deprecated(&a.0).cmp(&is_deprecated(&b.0)))
+    });
     Ok(m)
+}
+
+fn is_deprecated(r: &TheoremRow) -> bool {
+    r.deprecated.deprecated == Some(true)
 }
 
 /// Queued shapes a lookup computes first, so that a theorem recorded a moment ago is found.
@@ -688,8 +726,9 @@ async fn by_shape(
     };
     sqlx::query_scalar(&format!(
         "select t.id from statement_shapes s join theorems t on t.latest_declaration_id = s.declaration_id
+         join declarations sd on sd.id = s.declaration_id
          where s.{column} = md5($1) and t.status in {LISTED_SQL} and t.visibility = 'public'
-         order by t.first_verified_at desc nulls last, t.id limit $2"
+         order by sd.deprecated, t.first_verified_at desc nulls last, t.id limit $2"
     ))
     .bind(shape)
     .bind(limit)

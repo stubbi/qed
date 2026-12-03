@@ -73,6 +73,7 @@ pub fn declaration_rows(out: &RunOutput) -> Vec<record::DeclarationRow> {
             axioms: d.hashes.axioms.clone(),
             docstring: d.doc.clone(),
             uses: d.uses.clone(),
+            deprecated: d.deprecated.clone(),
         })
         .collect()
 }

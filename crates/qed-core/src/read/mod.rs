@@ -24,6 +24,7 @@ pub mod submissions;
 pub mod theorems;
 pub mod trust;
 pub mod verifications;
+pub mod versions;
 
 use sqlx::PgPool;
 
@@ -160,6 +161,7 @@ mod tests {
             ("theorems.rs", include_str!("theorems.rs")),
             ("trust.rs", include_str!("trust.rs")),
             ("verifications.rs", include_str!("verifications.rs")),
+            ("versions.rs", include_str!("versions.rs")),
         ];
         for (file, text) in sources {
             let lower = text.to_lowercase();
