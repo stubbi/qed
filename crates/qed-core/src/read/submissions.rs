@@ -58,13 +58,23 @@ pub async fn runs(pool: &PgPool, candidate_id: Uuid) -> Result<Vec<CandidateRun>
     .await
 }
 
+/// A theorem a candidate's run checked, with its status and when that run finished.
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct CheckedTheorem {
+    pub slug: String,
+    pub name: String,
+    pub status: String,
+    /// When the run behind `status` finished.
+    pub checked_at: DateTime<Utc>,
+}
+
 /// Theorems listed from a candidate's runs.
 pub async fn listed_theorems(
     pool: &PgPool,
     candidate_id: Uuid,
-) -> Result<Vec<(String, String, String)>, sqlx::Error> {
+) -> Result<Vec<CheckedTheorem>, sqlx::Error> {
     sqlx::query_as(
-        "select t.slug, t.name, t.status from theorems t
+        "select t.slug, t.name, t.status, v.finished_at as checked_at from theorems t
          join verifications v on v.id = t.latest_verification_id
          where v.candidate_id = $1 and t.visibility = 'public' order by t.name limit 100",
     )

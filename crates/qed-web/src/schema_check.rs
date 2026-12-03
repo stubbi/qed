@@ -1,5 +1,5 @@
 //! Checks a JSON value against a JSON Schema, for the subset QED's own schemas use: `type`,
-//! `enum`, `const`, `minimum`, `maximum`, `minLength`, `maxLength`, `maxItems`, `required`, `properties`,
+//! `enum`, `const`, `minimum`, `maximum`, `minLength`, `maxLength`, `required`, `properties`,
 //! `additionalProperties`, `items`, local `$ref`, `anyOf`, `oneOf` and `allOf`. `pattern` and
 //! `format` are not checked. MCP checks every tool's arguments with it, and the tests check the
 //! API's answers against the OpenAPI document with it.
@@ -250,15 +250,6 @@ fn walk(
         }
     }
     if let Some(items) = v.as_array()
-        && let Some(m) = s.get("maxItems").and_then(|m| m.as_u64())
-        && items.len() as u64 > m
-    {
-        out.push(Violation {
-            path: path.into(),
-            message: format!("{} has {} items; the most is {m}.", name(path), items.len()),
-        });
-    }
-    if let Some(items) = v.as_array()
         && let Some(item) = s.get("items")
     {
         for (i, x) in items.iter().enumerate() {
@@ -327,15 +318,9 @@ mod tests {
         let schema = json!({"type": "object", "additionalProperties": false, "required": ["id"], "properties": {
             "id": {"type": "string"},
             "limit": {"type": ["integer", "null"], "minimum": 1, "maximum": 50},
-            "status": {"type": "string", "enum": ["verified", "conditional"]},
-            "mentions": {"type": ["array", "null"], "maxItems": 2, "items": {"type": "string"}}
+            "status": {"type": "string", "enum": ["verified", "conditional"]}
         }});
         let v = |x| check(&x, &schema, &schema, Mode::Lenient);
-        assert!(v(json!({"id": "a", "mentions": ["x", "y"]})).is_empty());
-        assert_eq!(
-            v(json!({"id": "a", "mentions": ["x", "y", "z"]}))[0].message,
-            "mentions has 3 items; the most is 2."
-        );
         assert!(v(json!({"id": "a", "limit": 5})).is_empty());
         assert!(v(json!({"id": "a", "limit": null})).is_empty());
         assert_eq!(

@@ -223,15 +223,15 @@ pub async fn status(State(st): State<Shared>, Path(id): Path<String>) -> Respons
                 .collect(),
             not_listed: listed
                 .iter()
-                .filter_map(|(slug, name, status)| {
-                    crate::api::not_listed_reason(status)
-                        .map(|why| (util::slug_path(slug), name.clone(), status.clone(), why))
+                .filter_map(|t| {
+                    crate::api::not_listed_reason(&t.status)
+                        .map(|why| (util::slug_path(&t.slug), t.name.clone(), t.status.clone(), why))
                 })
                 .collect(),
             listed: listed
                 .into_iter()
-                .filter(|(_, _, status)| qed_core::read::LISTED.contains(&status.as_str()))
-                .map(|(slug, name, status)| (util::slug_path(&slug), name, status))
+                .filter(|t| qed_core::read::LISTED.contains(&t.status.as_str()))
+                .map(|t| (util::slug_path(&t.slug), t.name, t.status))
                 .collect(),
             fixture,
         };

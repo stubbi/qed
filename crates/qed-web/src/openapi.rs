@@ -7,13 +7,15 @@ use schemars::generate::{Contract, SchemaSettings};
 use schemars::{JsonSchema, SchemaGenerator};
 use serde_json::{Value, json};
 
-use crate::api::{FindBody, SubmissionBody};
+use crate::api::{FindBody, StatementBatchBody, SubmissionBody, TheoremBatchBody};
 use crate::pisa::CheckRequest;
 use crate::responses as r;
+use crate::select::{self, Required, Selectable};
 
 /// The paths the document describes, as `(method, path)`, for the route test and the docs.
 pub const PATHS: &[(&str, &str)] = &[
     ("get", "/api/v1/theorems"),
+    ("post", "/api/v1/theorems/batch"),
     ("get", "/api/v1/theorems/{project}/{name}"),
     ("get", "/api/v1/verifications/{id}"),
     ("get", "/api/v1/verifications/{id}/steps/{n}/log"),
@@ -31,6 +33,7 @@ pub const PATHS: &[(&str, &str)] = &[
     ("post", "/api/v1/check"),
     ("get", "/api/v1/statements/find"),
     ("post", "/api/v1/statements/find"),
+    ("post", "/api/v1/statements/find/batch"),
     ("post", "/api/v1/witness-runs"),
     ("get", "/api/v1/status"),
     ("get", "/api/v1/version"),
@@ -75,9 +78,9 @@ impl Schemas {
     }
 }
 
-/// The schema of a type as a standalone JSON Schema, with its definitions inlined: what MCP's
-/// `outputSchema` and `inputSchema` hold.
-pub fn standalone<T: JsonSchema>(contract: Contract) -> Value {
+/// The schema of a type as a standalone JSON Schema, with its definitions inlined and the marks
+/// of `crate::select` still in it.
+pub fn marked<T: JsonSchema>(contract: Contract) -> Value {
     SchemaSettings::draft2020_12()
         .with(|s| {
             s.inline_subschemas = true;
@@ -87,6 +90,14 @@ pub fn standalone<T: JsonSchema>(contract: Contract) -> Value {
         .into_generator()
         .into_root_schema_for::<T>()
         .to_value()
+}
+
+/// The schema of a type as a standalone JSON Schema, with its definitions inlined: what MCP's
+/// `outputSchema` and `inputSchema` hold. `rule` says what a record's fields require.
+pub fn standalone<T: JsonSchema>(contract: Contract, rule: Required) -> Value {
+    let mut v = marked::<T>(contract);
+    select::publish(&mut v, rule);
+    v
 }
 
 fn json_body(desc: &str, schema: Value) -> Value {
@@ -107,6 +118,21 @@ fn query(name: &str, desc: &str, schema: Value) -> Value {
 
 fn request(schema: Value) -> Value {
     json!({"required": true, "content": {"application/json": {"schema": schema}}})
+}
+
+/// The `fields` parameter of a read of `T` records: the names come from `T`'s schema.
+fn fields_param<T: Selectable>() -> Value {
+    let shape = T::shape();
+    let always = if shape.always.is_empty() {
+        String::new()
+    } else {
+        format!(" {} come in every answer.", select::words(&shape.always))
+    };
+    json!({
+        "name": "fields", "in": "query", "required": false, "style": "form", "explode": false,
+        "description": format!("Comma-separated fields of each {} to send; every field when left out. An unknown field is refused with 400 bad_request, and next lists the fields.{always}", shape.record),
+        "schema": {"type": "array", "items": {"type": "string", "enum": shape.fields}}
+    })
 }
 
 pub fn document(origin: &str) -> Value {
@@ -150,9 +176,13 @@ pub fn document(origin: &str) -> Value {
     let witness = s.out::<r::WitnessPosted>();
     let status = s.out::<r::Status>();
     let version = s.out::<r::Version>();
+    let theorem_batch = s.out::<r::TheoremBatch>();
+    let statement_batch = s.out::<r::StatementBatch>();
     let submission_body = s.inp::<SubmissionBody>();
     let find_body = s.inp::<FindBody>();
     let check_body = s.inp::<CheckRequest>();
+    let theorem_batch_body = s.inp::<TheoremBatchBody>();
+    let statement_batch_body = s.inp::<StatementBatchBody>();
     let hash = json!({"type": "string", "pattern": "^[0-9a-fA-F]{64}$"});
     let paths = json!({
         "/api/v1/theorems": {"get": {
@@ -169,18 +199,25 @@ pub fn document(origin: &str) -> Value {
                 query("sort", "Without words in q only: first_verified (new results first, the default) or last_verified (latest runs first)", json!({"type": "string", "enum": ["first_verified", "last_verified"]})),
                 query("first_verified_after", "First verified at or after this day (2026-12-01) or time (RFC 3339)", json!({"type": "string"})),
                 query("verified_after", "Last run at or after this day or time", json!({"type": "string"})),
-                query("cursor", "next_cursor from the previous page", json!({"type": "string"}))
+                query("cursor", "next_cursor from the previous page", json!({"type": "string"})),
+                fields_param::<r::TheoremItem>()
             ],
             "responses": with(json!({"200": ok("A page of theorems", page)}))
         }},
+        "/api/v1/theorems/batch": {"post": {
+            "tags": ["theorems"], "operationId": "getTheorems", "summary": "Up to 100 theorems by project and name, one answer each",
+            "description": "One answer per reference, in the order sent: the theorem's record with the fields that fields names, or {\"error\": {\"code\", \"message\", \"next\"}} for a reference QED has no theorem for. The batch counts one read per reference against the read limit; a batch that does not fit in what is left of the minute is refused whole with 429, and its message says how many reads are left.",
+            "requestBody": request(theorem_batch_body),
+            "responses": with(json!({"200": ok("One answer per reference", theorem_batch)}))
+        }},
         "/api/v1/theorems/{project}/{name}": {"get": {
             "tags": ["theorems"], "operationId": "getTheorem", "summary": "One theorem with its statement, kernels, axioms, environment, runs, and how to use it in a Lake project",
-            "parameters": [path_param("project", "Project slug"), path_param("name", "Full Lean name, percent-encoded")],
+            "parameters": [path_param("project", "Project slug"), path_param("name", "Full Lean name, percent-encoded"), fields_param::<r::TheoremRecord>()],
             "responses": with(json!({"200": ok("The theorem", record), "404": err("QED has no theorem by that name in that project")}))
         }},
         "/api/v1/verifications/{id}": {"get": {
             "tags": ["verifications"], "operationId": "getVerification", "summary": "One verification run with its steps, attestation and files",
-            "parameters": [path_param("id", "Verification id (UUID)")],
+            "parameters": [path_param("id", "Verification id (UUID)"), fields_param::<r::VerificationRecord>()],
             "responses": with(json!({"200": ok("The run", verification), "404": err("No such verification")}))
         }},
         "/api/v1/verifications/{id}/steps/{n}/log": {"get": {
@@ -199,19 +236,19 @@ pub fn document(origin: &str) -> Value {
         }},
         "/api/v1/log/entries": {"get": {
             "tags": ["log"], "operationId": "listLogEntries", "summary": "Log entries after a position, oldest first",
-            "parameters": [query("after", "Return entries with seq greater than this", json!({"type": "integer", "minimum": 0, "default": 0})), query("limit", "At most 1000", json!({"type": "integer", "minimum": 1, "maximum": 1000, "default": 100}))],
+            "parameters": [query("after", "Return entries with seq greater than this", json!({"type": "integer", "minimum": 0, "default": 0})), query("limit", "At most 1000", json!({"type": "integer", "minimum": 1, "maximum": 1000, "default": 100})), fields_param::<r::LogEntry>()],
             "responses": with(json!({"200": ok("Entries", entries)}))
         }},
         "/api/v1/log/entries/{seq}": {"get": {
             "tags": ["log"], "operationId": "getLogEntry", "summary": "One log entry",
-            "parameters": [{"name": "seq", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}}],
+            "parameters": [{"name": "seq", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}}, fields_param::<r::LogEntry>()],
             "responses": with(json!({"200": ok("The entry", entry), "404": err("No such entry")}))
         }},
-        "/api/v1/sources": {"get": {"tags": ["registry"], "operationId": "listSources", "summary": "Every source", "responses": with(json!({"200": ok("Sources", sources)}))}},
-        "/api/v1/sources/{id}": {"get": {"tags": ["registry"], "operationId": "getSource", "summary": "One source", "parameters": [path_param("id", "Source id, such as mathlib")], "responses": with(json!({"200": ok("The source", source), "404": err("No such source")}))}},
-        "/api/v1/projects": {"get": {"tags": ["registry"], "operationId": "listProjects", "summary": "Projects with verified theorems", "responses": with(json!({"200": ok("Projects", projects)}))}},
-        "/api/v1/projects/{slug}": {"get": {"tags": ["registry"], "operationId": "getProject", "summary": "One project", "parameters": [path_param("slug", "Project slug")], "responses": with(json!({"200": ok("The project", project), "404": err("No such project")}))}},
-        "/api/v1/fields": {"get": {"tags": ["registry"], "operationId": "listFields", "summary": "Fields and areas with counts", "responses": with(json!({"200": ok("Fields", fields)}))}},
+        "/api/v1/sources": {"get": {"tags": ["registry"], "operationId": "listSources", "summary": "Every source", "parameters": [fields_param::<r::Source>()], "responses": with(json!({"200": ok("Sources", sources)}))}},
+        "/api/v1/sources/{id}": {"get": {"tags": ["registry"], "operationId": "getSource", "summary": "One source", "parameters": [path_param("id", "Source id, such as mathlib"), fields_param::<r::Source>()], "responses": with(json!({"200": ok("The source", source), "404": err("No such source")}))}},
+        "/api/v1/projects": {"get": {"tags": ["registry"], "operationId": "listProjects", "summary": "Projects with verified theorems", "parameters": [fields_param::<r::Project>()], "responses": with(json!({"200": ok("Projects", projects)}))}},
+        "/api/v1/projects/{slug}": {"get": {"tags": ["registry"], "operationId": "getProject", "summary": "One project", "parameters": [path_param("slug", "Project slug"), fields_param::<r::Project>()], "responses": with(json!({"200": ok("The project", project), "404": err("No such project")}))}},
+        "/api/v1/fields": {"get": {"tags": ["registry"], "operationId": "listFields", "summary": "Fields and areas with counts", "parameters": [fields_param::<r::Field>()], "responses": with(json!({"200": ok("Fields", fields)}))}},
         "/api/v1/submissions": {"post": {
             "tags": ["submissions"], "operationId": "createSubmission", "summary": "Queue a public repository at a commit",
             "description": "QED builds the repository at the commit in a sandbox, replays it through the kernels of its toolchain and checks its axioms. A challenge and a solution sent as text are refused with code not_supported.",
@@ -220,22 +257,28 @@ pub fn document(origin: &str) -> Value {
         }},
         "/api/v1/submissions/{id}": {"get": {
             "tags": ["submissions"], "operationId": "getSubmission", "summary": "Where a submission stands",
-            "parameters": [path_param("id", "submission_id")],
+            "parameters": [path_param("id", "submission_id"), fields_param::<r::Submission>()],
             "responses": with(json!({"200": ok("The submission", submission), "404": err("No such submission")}))
         }},
         "/api/v1/statements/find": {
             "get": {
                 "tags": ["theorems"], "operationId": "findStatementGet", "summary": "Has this been proved already? (query form)",
-                "parameters": [query("statement", "A Lean statement, with or without `theorem name`", json!({"type": "string", "maxLength": 20000})), query("type_sha256", "SHA-256 of the exported type", hash.clone()), query("statement_sha256", "SHA-256 of the statement: its type and every definition it uses", hash), query("limit", "Similar statements to return, at most 50", json!({"type": "integer", "minimum": 1, "maximum": 50, "default": 10}))],
+                "parameters": [query("statement", "A Lean statement, with or without `theorem name`", json!({"type": "string", "maxLength": 20000})), query("type_sha256", "SHA-256 of the exported type", hash.clone()), query("statement_sha256", "SHA-256 of the statement: its type and every definition it uses", hash), query("limit", "Similar statements to return, at most 50", json!({"type": "integer", "minimum": 1, "maximum": 50, "default": 10})), fields_param::<r::MatchedItem>()],
                 "responses": with(json!({"200": ok("Exact matches and the closest verified statements", matches.clone())}))
             },
             "post": {
                 "tags": ["theorems"], "operationId": "findStatement", "summary": "Has this been proved already?",
-                "description": "Exact matches by the statement's SHA-256, then the exported type's, then by statement text, then the closest verified statements. Check here before spending compute on a statement.",
+                "description": "Exact matches by the statement's SHA-256, then the exported type's, then by statement text, then the closest verified statements. Check here before spending compute on a statement. It counts one read against the read limit, as GET does.",
                 "requestBody": request(find_body),
                 "responses": with(json!({"200": ok("Exact matches and the closest verified statements", matches)}))
             }
         },
+        "/api/v1/statements/find/batch": {"post": {
+            "tags": ["theorems"], "operationId": "findStatements", "summary": "Have these been proved already? Up to 50 statements, one answer each",
+            "description": "One answer per statement, in the order sent: what POST /api/v1/statements/find answers for it, with at most limit similar statements (3 by default), or {\"error\": {\"code\", \"message\", \"next\"}} for a statement QED cannot look up. The batch counts one read per statement against the read limit; a batch that does not fit in what is left of the minute is refused whole with 429.",
+            "requestBody": request(statement_batch_body),
+            "responses": with(json!({"200": ok("One answer per statement", statement_batch)}))
+        }},
         "/api/v1/check": {"post": {
             "tags": ["checks"], "operationId": "checkLean", "summary": "Check one Lean file through PISA",
             "description": "A quick check by PISA. QED does not list or log the result. The result is PISA's check result with a note added. A server with no Lean checker configured answers 503 not_available; GET /api/v1/status says so in pisa.status.",
@@ -251,13 +294,13 @@ pub fn document(origin: &str) -> Value {
         "/api/v1/status": {"get": {"tags": ["registry"], "operationId": "getStatus", "summary": "Queue, workers, PISA and the log", "responses": with(json!({"200": ok("Status", status)}))}},
         "/api/v1/version": {"get": {"tags": ["registry"], "operationId": "getVersion", "summary": "What this server was built from", "responses": {"200": json_body("The version", version)}}}
     });
-    json!({
+    let mut doc = json!({
         "openapi": "3.1.0",
         "info": {
             "title": "QED REST API",
             "version": "1.0.0",
             "summary": "Lean theorems verified by QED: statements, kernel verdicts, runs and the signed log.",
-            "description": "Every theorem listed by QED was verified by QED: a sandboxed build, an export of the compiled environment, a replay through the kernels of its Lean version, and an axiom check. The kernels that count differ by Lean version: each theorem's kernel_verdicts says which counted and which were advisory. QED checks the Lean statement and nothing about its informal meaning. Reads need no key. Errors are {\"error\": {\"code\", \"message\", \"next\"}}. Lists page with next_cursor. Limits per client address: 600 reads a minute, 20 submissions an hour, 10 Lean checks a minute.",
+            "description": "Every theorem listed by QED was verified by QED: a sandboxed build, an export of the compiled environment, a replay through the kernels of its Lean version, and an axiom check. The kernels that count differ by Lean version: each theorem's kernel_verdicts says which counted and which were advisory. QED checks the Lean statement and nothing about its informal meaning. Reads need no key. Errors are {\"error\": {\"code\", \"message\", \"next\"}}. Lists page with next_cursor. Every read of records takes fields, a comma-separated list of the fields to send; status and the date of the run behind it come in every answer. Limits per client address: 600 reads a minute, where a batch counts one read per reference or statement, 20 submissions an hour, 10 Lean checks a minute.",
             "license": {"name": "Apache-2.0", "identifier": "Apache-2.0"}
         },
         "servers": [{"url": origin}],
@@ -273,7 +316,37 @@ pub fn document(origin: &str) -> Value {
             },
             "schemas": s.components()
         }
-    })
+    });
+    // A record that `fields` selects from requires only the fields it always sends.
+    select::publish(&mut doc, Required::Fields);
+    doc
+}
+
+/// The methods a path takes, with the path template that matches it, as `(method, template)`:
+/// `/api/v1/theorems/batch` gives `("post", "/api/v1/theorems/batch")`. A theorem name takes the
+/// rest of its path, slashes included.
+pub fn methods_for(path: &str) -> Vec<(&'static str, &'static str)> {
+    let got: Vec<&str> = path.split('/').collect();
+    let fits = |template: &str| {
+        let want: Vec<&str> = template.split('/').collect();
+        let same = |w: &&str, g: &&str| w.starts_with('{') || w == g;
+        if want.len() == got.len() && want.iter().zip(&got).all(|(w, g)| same(w, g)) {
+            return true;
+        }
+        template.ends_with("/{name}")
+            && got.len() > want.len()
+            && want[..want.len() - 1]
+                .iter()
+                .zip(&got)
+                .all(|(w, g)| same(w, g))
+    };
+    // A literal path (`/theorems/batch`) wins over a template (`/theorems/{project}/{name}`).
+    let mut out: Vec<(&'static str, &'static str)> =
+        PATHS.iter().filter(|(_, t)| fits(t)).copied().collect();
+    if let Some(min) = out.iter().map(|(_, t)| t.matches('{').count()).min() {
+        out.retain(|(_, t)| t.matches('{').count() == min);
+    }
+    out
 }
 
 /// The summary of each operation, as `(method, path, summary)`, for the markdown docs.
@@ -311,7 +384,8 @@ mod tests {
             let route = path.trim_start_matches("/api/v1");
             let accepted: BTreeSet<&str> = crate::api::PARAMS
                 .iter()
-                .find(|(r, _)| *r == route)
+                // The router's `{*name}` is the document's `{name}`.
+                .find(|(r, _)| r.replace("{*", "{") == route)
                 .map(|(_, ps)| ps.iter().copied().collect())
                 .unwrap_or_default();
             // A body carries a POST's input; its query may hold nothing the route refuses.

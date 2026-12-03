@@ -26,6 +26,7 @@ pub mod render;
 pub mod responses;
 pub mod schema_check;
 pub mod seed;
+pub mod select;
 pub mod seo;
 pub mod shell;
 pub mod state;
@@ -53,6 +54,7 @@ use crate::state::Shared;
 pub fn app(st: Shared) -> Router {
     let api = Router::new()
         .route("/theorems", get(api::list_theorems))
+        .route("/theorems/batch", post(api::post_theorem_batch))
         .route("/theorems/{project}/{*name}", get(api::get_theorem))
         .route("/verifications/{id}", get(api::get_verification))
         .route("/verifications/{id}/steps/{n}/log", get(api::get_step_log))
@@ -72,8 +74,10 @@ pub fn app(st: Shared) -> Router {
             "/statements/find",
             get(api::get_find_statement).post(api::post_find_statement),
         )
+        .route("/statements/find/batch", post(api::post_statement_batch))
         .route("/witness-runs", post(api::post_witness))
         .route("/status", get(api::status))
+        .method_not_allowed_fallback(api::method_not_allowed)
         .route_layer(middleware::from_fn(api::known_params))
         .fallback(api::not_found)
         .layer(middleware::from_fn_with_state(st.clone(), api::read_limits))
@@ -248,6 +252,18 @@ async fn mcp_dispatch(State(st): State<Shared>, req: Request) -> Response {
     }
     let svc = mcp::service(st.clone());
     let Ok(r) = svc.oneshot(req).await;
+    // The transport refuses a body over its limit with a plain-text 413; answer it the way every
+    // other error is answered.
+    if r.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return api::ApiError::bad_request(
+            format!(
+                "The request is larger than {} MB, the most QED's MCP server reads.",
+                mcp::MAX_BODY >> 20
+            ),
+            "Send at most 1 MB in one call: split find_statements or get_theorems into smaller calls.",
+        )
+        .into_response();
+    }
     r.map(Body::new).into_response()
 }
 

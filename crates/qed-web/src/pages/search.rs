@@ -195,6 +195,11 @@ fn refused(r: api::SearchRefusal) -> Result<Refused, sqlx::Error> {
                 None => "/p lists every project.".into(),
             },
         },
+        api::SearchRefusal::BadProject(e) => Refused {
+            in_box: false,
+            message: e.message,
+            next: "/p lists every project.".into(),
+        },
         api::SearchRefusal::Db(e) => return Err(e),
     })
 }
