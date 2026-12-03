@@ -63,6 +63,7 @@ pub fn app(st: Shared) -> Router {
         .route("/sources/{id}", get(api::get_source))
         .route("/projects", get(api::list_projects))
         .route("/projects/{slug}", get(api::get_project))
+        .route("/projects/{slug}/builds/{commit}", get(api::get_build))
         .route("/fields", get(api::list_fields))
         .route("/submissions", post(api::post_submission))
         .route("/submissions/{id}", get(api::get_submission))

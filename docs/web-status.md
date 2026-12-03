@@ -94,7 +94,9 @@ Not done for scale:
 - `get_submission`, `list_project_theorems` and `get_step_log` let an agent follow a submission,
   list what a project proved since a day, and read a step's output, all over MCP.
   `list_projects`, `get_project`, `list_fields`, `get_log_entries` and `get_run_file` read
-  projects, fields, the log's hash chain and a run's files.
+  projects, fields, the log's hash chain and a run's files. `get_build` (REST:
+  `/api/v1/projects/{slug}/builds/{commit}`) reads a project at one commit with its runs and its
+  listed theorems a page at a time.
 - Errors carry `code`, `message`, `next` and, where QED can tell, `did_you_mean`. Over MCP `next`
   names the tool to call. Project ids match in any letter case.
 
@@ -104,9 +106,9 @@ Not done for scale:
 the theorem page shows them. Runs made before QED recorded a project's package name have none, so
 their records give no `require` entry until the project is verified again.
 
-Missing: a project build over REST and MCP, and the status over MCP (issue #32). `fields` selects
-top-level fields only; a step list without commands, or a record's runs without their kernels,
-needs nested selection, which waits until an agent task shows the need.
+`fields` selects the top-level fields of each record, and for a build those of each of its
+theorems. A step list without commands, or a record's runs without their kernels, needs nested
+selection, which waits until an agent task shows the need.
 
 ### Answer sizes for four agent tasks
 

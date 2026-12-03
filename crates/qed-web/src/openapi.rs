@@ -27,6 +27,7 @@ pub const PATHS: &[(&str, &str)] = &[
     ("get", "/api/v1/sources/{id}"),
     ("get", "/api/v1/projects"),
     ("get", "/api/v1/projects/{slug}"),
+    ("get", "/api/v1/projects/{slug}/builds/{commit}"),
     ("get", "/api/v1/fields"),
     ("post", "/api/v1/submissions"),
     ("get", "/api/v1/submissions/{id}"),
@@ -168,6 +169,7 @@ pub fn document(origin: &str) -> Value {
     let source = s.out::<r::Source>();
     let projects = s.out::<r::ProjectList>();
     let project = s.out::<r::Project>();
+    let build = s.out::<r::Build>();
     let fields = s.out::<r::FieldList>();
     let created = s.out::<r::SubmissionCreated>();
     let submission = s.out::<r::Submission>();
@@ -246,6 +248,18 @@ pub fn document(origin: &str) -> Value {
         "/api/v1/sources/{id}": {"get": {"tags": ["registry"], "operationId": "getSource", "summary": "One source", "parameters": [path_param("id", "Source id, such as mathlib"), fields_param::<r::Source>()], "responses": with(json!({"200": ok("The source", source), "404": err("No such source")}))}},
         "/api/v1/projects": {"get": {"tags": ["registry"], "operationId": "listProjects", "summary": "Projects with verified theorems", "parameters": [fields_param::<r::Project>()], "responses": with(json!({"200": ok("Projects", projects)}))}},
         "/api/v1/projects/{slug}": {"get": {"tags": ["registry"], "operationId": "getProject", "summary": "One project", "parameters": [path_param("slug", "Project slug"), fields_param::<r::Project>()], "responses": with(json!({"200": ok("The project", project), "404": err("No such project")}))}},
+        "/api/v1/projects/{slug}/builds/{commit}": {"get": {
+            "tags": ["registry"], "operationId": "getBuild", "summary": "One build of a project: its environment, its runs and its listed theorems by name",
+            "description": "A project at one commit, as QED built it. runs holds the 20 newest runs, newest first, and runs_total counts them all; result and checked_at are the newest run's. theorems is one page of the listed theorems whose status comes from a run of this build, by name in byte order: pass theorems.next_cursor back as cursor for the next. The first page counts them in theorems.total, and each run's declarations; a page reached with cursor leaves both null. A theorem that a newer build's run checked is listed under that build; latest_commit names the newest. fields selects the fields of each theorem.",
+            "parameters": [
+                path_param("slug", "Project slug, in any letter case"),
+                {"name": "commit", "in": "path", "required": true, "description": "The full commit hash, or its first 7 or more hexadecimal digits", "schema": {"type": "string", "pattern": "^[0-9a-fA-F]{7,64}$"}},
+                query("limit", "Theorems per page, at most 100", json!({"type": "integer", "minimum": 1, "maximum": 100, "default": 20})),
+                query("cursor", "theorems.next_cursor from the previous page", json!({"type": "string"})),
+                fields_param::<r::TheoremItem>()
+            ],
+            "responses": with(json!({"200": ok("The build", build), "404": err("No such project, or QED has not built it at this commit")}))
+        }},
         "/api/v1/fields": {"get": {"tags": ["registry"], "operationId": "listFields", "summary": "Fields and areas with counts", "parameters": [fields_param::<r::Field>()], "responses": with(json!({"200": ok("Fields", fields)}))}},
         "/api/v1/submissions": {"post": {
             "tags": ["submissions"], "operationId": "createSubmission", "summary": "Queue a public repository at a commit",

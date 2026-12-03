@@ -474,6 +474,10 @@ const PARAMS: &[(&str, &[&str])] = &[
     ("/sources/{id}", &["fields"]),
     ("/projects", &["fields"]),
     ("/projects/{slug}", &["fields"]),
+    (
+        "/projects/{slug}/builds/{commit}",
+        &["limit", "cursor", "fields"],
+    ),
     ("/fields", &["fields"]),
     ("/submissions/{id}", &["fields"]),
 ];
@@ -564,7 +568,7 @@ fn cursor_decode(c: Option<&str>, kind: char) -> Result<Option<String>, ApiError
     let bad = || {
         ApiError::bad_request(
             "The cursor is not one QED gave out for this query.",
-            "Pass back next_cursor from the previous page exactly, with the same q and filters, or leave cursor out to start again.",
+            "Pass back next_cursor from the previous page exactly, with the same query, filters, project or commit, or leave cursor out to start again.",
         )
     };
     let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -2185,6 +2189,177 @@ pub async fn get_project(
     let pick = fields_of(&q, r::Project::shape())?;
     let p = project_json(&st, &resolve_project(&st, &slug).await?);
     picked(p, &pick, trim_record::<r::Project>)
+}
+
+/// The runs a build answer carries, newest first; `runs_total` counts them all.
+pub const BUILD_RUNS: i64 = 20;
+
+/// A commit as a caller may name it: its full hash, or its first 7 or more hexadecimal digits.
+fn commit_in(commit: &str) -> Result<String, ApiError> {
+    let c = commit.trim();
+    if (7..=64).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(c.to_ascii_lowercase());
+    }
+    Err(ApiError::bad_request(
+        format!(
+            "{} is not a commit: QED reads 7 to 64 hexadecimal digits.",
+            util::clip(commit, 80)
+        ),
+        "Give the full commit hash or its first 7 digits. GET /api/v1/projects/{slug} names the newest build in latest_commit.",
+    )
+    .mcp("Give the full commit hash or its first 7 digits. get_project names the newest build in latest_commit."))
+}
+
+/// A project at one commit with its newest runs and one page of its listed theorems, by name.
+/// Shared with MCP. A private project, build or run answers as one QED does not have.
+pub async fn build_json(
+    st: &AppState,
+    slug: &str,
+    commit: &str,
+    limit: Option<i64>,
+    cursor: Option<&str>,
+) -> Result<r::Build, ApiError> {
+    let limit = limit_of(limit, 20)?;
+    let commit = commit_in(commit)?;
+    let after = match cursor_decode(cursor, 'b')? {
+        Some(name) if name.chars().count() > MAX_NAME || name.contains('\0') => {
+            return Err(bad_cursor());
+        }
+        other => other,
+    };
+    let p = resolve_project(st, slug).await?;
+    let Some(b) = registry::build(&st.db, p.id, &commit).await? else {
+        let newest: Vec<Value> = registry::builds(&st.db, p.id, 3)
+            .await?
+            .into_iter()
+            .map(|b| Value::String(b.commit))
+            .collect();
+        let (rest, mcp) = match newest.first().and_then(|c| c.as_str()) {
+            Some(c) => (
+                format!(
+                    "QED built {} most recently at {c}: GET /api/v1/projects/{}/builds/{c}.",
+                    p.slug,
+                    util::seg(&p.slug)
+                ),
+                format!(
+                    "QED built {} most recently at {c}: call get_build with that commit.",
+                    p.slug
+                ),
+            ),
+            None => (
+                format!("QED has no build of {} yet.", p.slug),
+                format!("QED has no build of {} yet.", p.slug),
+            ),
+        };
+        return Err(ApiError::not_found(
+            format!("QED has not built {} at {commit}.", p.slug),
+            format!("{rest} POST /api/v1/submissions queues a commit QED has not built."),
+        )
+        .mcp(format!(
+            "{mcp} submit_repository queues a commit QED has not built."
+        ))
+        .suggest(newest));
+    };
+    // Counting reads every theorem of the build and every declaration of a run, which a page
+    // does not: the first page counts, and a page reached with a cursor costs only its own rows.
+    let first = after.is_none();
+    let runs = registry::build_runs(&st.db, b.id, Some(BUILD_RUNS), first).await?;
+    let runs_total = registry::build_run_count(&st.db, b.id).await?;
+    let rows = theorems::by_build(&st.db, b.id, after.as_deref(), limit + 1).await?;
+    let more = rows.len() as i64 > limit;
+    let rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
+    let total = if first {
+        Some(theorems::build_count(&st.db, b.id).await?)
+    } else {
+        None
+    };
+    let path = format!("/p/{}/b/{}", util::seg(&p.slug), b.commit);
+    let newest = runs.first();
+    Ok(r::Build {
+        project: p.slug.clone(),
+        commit: b.commit.clone(),
+        url: st.cfg.url(&path),
+        api_url: st.cfg.url(&format!(
+            "/api/v1/projects/{}/builds/{}",
+            util::seg(&p.slug),
+            b.commit
+        )),
+        result: newest.map(|x| x.result.clone()),
+        checked_at: newest.map(|x| util::rfc3339(&x.finished_at)),
+        toolchain: b.toolchain.clone(),
+        environment: r::Environment {
+            id: b.environment_id.clone(),
+            toolchain: Some(b.toolchain.clone()),
+            packages: b.packages.clone(),
+            image_digest: b.image_digest.clone(),
+            verifier: None,
+        },
+        commit_url: p
+            .repo_url
+            .as_deref()
+            .and_then(|repo| util::commit_url(repo, &b.commit)),
+        recorded_at: util::rfc3339(&b.created_at),
+        latest_commit: p.latest_commit.clone(),
+        runs: runs
+            .iter()
+            .map(|x| r::BuildRun {
+                verification: verification_ref(st, x.id),
+                result: x.result.clone(),
+                reason: x.reason.clone(),
+                started_at: util::rfc3339(&x.started_at),
+                finished_at: util::rfc3339(&x.finished_at),
+                kernels: kernels::from_json(&x.kernels)
+                    .iter()
+                    .map(|k| r::KernelBrief {
+                        name: k.name.clone(),
+                        verdict: k.verdict,
+                        counts: k.counts,
+                    })
+                    .collect(),
+                declarations: x.declarations,
+                log_seq: x.log_seq,
+                fixture: x.fixture,
+            })
+            .collect(),
+        runs_total,
+        theorems: r::BuildTheorems {
+            next_cursor: if more {
+                rows.last().map(|x| cursor_encode('b', &x.name))
+            } else {
+                None
+            },
+            items: rows.iter().map(|x| item(st, x)).collect(),
+            total,
+        },
+    })
+}
+
+/// Keep the picked fields of a build: `fields` trims each theorem; `detail: concise` sends the
+/// build's concise fields and a concise item for each theorem.
+pub fn trim_build(pick: &Pick, v: &mut Value) {
+    pick.apply(r::Build::shape(), v);
+    if let Some(page) = v.get_mut("theorems") {
+        pick.apply_in(TheoremItem::shape(), page, "items");
+    }
+}
+
+/// What `GET /api/v1/projects/{slug}/builds/{commit}` takes.
+#[derive(Deserialize, Default)]
+pub struct BuildQuery {
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
+    pub fields: Option<String>,
+}
+
+/// `GET /api/v1/projects/{slug}/builds/{commit}`
+pub async fn get_build(
+    State(st): State<Shared>,
+    Path((slug, commit)): Path<(String, String)>,
+    ApiQuery(q): ApiQuery<BuildQuery>,
+) -> ApiResult {
+    let pick = Pick::fields(q.fields.as_deref(), TheoremItem::shape())?;
+    let b = build_json(&st, &slug, &commit, q.limit, q.cursor.as_deref()).await?;
+    picked(b, &pick, trim_build)
 }
 
 /// Every field and area with its count. Shared with MCP.

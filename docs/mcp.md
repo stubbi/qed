@@ -32,10 +32,10 @@ theorem record and list item carries `polarity` whatever `detail` says, and the 
 
 ## Detail
 
-The tools that return theorems, runs, projects and submissions take `detail`, `concise` or `full`.
-Lists (`search_theorems`, `list_project_theorems`, `find_statement`, `find_statements`,
+The tools that return theorems, runs, projects, builds and submissions take `detail`, `concise` or
+`full`. Lists (`search_theorems`, `list_project_theorems`, `find_statement`, `find_statements`,
 `get_theorems`, `list_projects`) are concise unless asked otherwise; `get_theorem`,
-`get_verification`, `get_project` and `get_submission` are full.
+`get_verification`, `get_project`, `get_build` and `get_submission` are full.
 
 Since December 2026 the list tools answer concise items. Pass `detail: "full"` for the earlier shape,
 with `slug`, `api_url`, `verification`, `summary`, the dates and kernel counts (and a project's
@@ -47,7 +47,9 @@ A concise theorem has `project`, `name`, `url` (its page), `statement`, `status`
 and evidence that follow-up calls take, and for a record everything `get_theorem` gives. A concise
 verification has `id`, `url`, `result`, `reason`, `finished_at`, `subject`, `kernels`, `sealed`
 and `poll_after_seconds`. A concise project has `slug`, `name`, `page`, `verified_theorems`,
-`conditional` and `last_verified_at`. A concise submission has `state`, `finished`, `reason`,
+`conditional` and `last_verified_at`. A concise build has `project`, `commit`, `url`, `toolchain`,
+`result` and `checked_at` (the newest run's), `latest_commit`, `runs`, `runs_total` and `theorems`,
+whose items are concise theorems. A concise submission has `state`, `finished`, `reason`,
 `queue_position`, `poll_after_seconds`, `running`, `listed` and `not_listed`. A concise answer of
 `find_statement` leaves out `note`. Every record keeps its status and the date of the run behind
 it, and every theorem record and list item its `polarity`. The description of each tool's `detail` argument lists what `concise` sends; it is
@@ -76,6 +78,7 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `list_project_theorems` | List a project's theorems | true | A project's theorems by first verification or last run, with the date filters |
 | `list_projects` | List projects | true | Every project with verified theorems: slug, name, page and counts; with `detail: full` also repository, licence, source, latest commit and toolchain |
 | `get_project` | Get a project | true | One project, by slug in any letter case |
+| `get_build` | Get a build | true | A project at one commit (the full hash or its first 7 digits): toolchain, environment, the 20 newest runs with `runs_total`, `result` and `checked_at` of the newest run, and the listed theorems whose status comes from its runs, by name, `limit` (1 to 100, 20 by default) at a time with `cursor`; the first page counts them in `theorems.total`, and each run's `declarations`. A theorem that a newer build's run checked is listed under that build; `latest_commit` names the newest |
 | `list_fields` | List fields | true | Field and area ids with counts, for `search_theorems`'s `field` |
 | `get_verification` | Get a verification run | true | Steps with status, exit code and duration; kernels; attestation; log entry; signed head; witnesses; the run's files. A run under way answers with `result: running`, `sealed: false` and its steps so far |
 | `get_step_log` | Get a step's log | true | One step's output, `max_lines` lines from `start_line`, and whether more follow |
@@ -122,6 +125,7 @@ get_theorems	true	Get many theorems
 list_project_theorems	true	List a project's theorems
 list_projects	true	List projects
 get_project	true	Get a project
+get_build	true	Get a build
 list_fields	true	List fields
 get_verification	true	Get a verification run
 get_step_log	true	Get a step's log

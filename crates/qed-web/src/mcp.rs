@@ -289,6 +289,25 @@ pub struct ProjectArgs {
     pub detail: Option<String>,
 }
 
+/// Arguments of `get_build`.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BuildArgs {
+    /// Project slug, such as mathlib, in any letter case. list_projects names them.
+    pub project: String,
+    /// The full commit hash, or its first 7 or more hexadecimal digits. get_project names the
+    /// newest build in latest_commit.
+    #[schemars(length(min = 7, max = 64))]
+    pub commit: String,
+    /// Theorems per page: 1 to 100, 20 by default.
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<i64>,
+    /// theorems.next_cursor from a previous call with the same project and commit.
+    pub cursor: Option<String>,
+    #[schemars(extend("enum" = ["concise", "full"]))]
+    pub detail: Option<String>,
+}
+
 /// Arguments of `list_projects`.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -419,6 +438,14 @@ pub fn tools() -> Vec<Tool> {
         .with_title("Get a project")
         .with_raw_output_schema(output::<r::Project>(Required::Detail))
         .with_annotations(read_only("Get a project")),
+        Tool::new(
+            "get_build",
+            format!("One build of a project: the project at one commit, its toolchain and environment, its 20 newest runs with each run's result, kernels and log entry, and its listed theorems by name, a page at a time. result and checked_at are the newest run's: report them together. A theorem is listed under the build whose run its status comes from, so a theorem that a newer build's run checked is listed there; latest_commit names the newest build. Pass theorems.next_cursor back as cursor for the next page; the first page counts the theorems in theorems.total and each run's declarations, and later pages leave both null. detail concise sends {} of each theorem.", words(&r::TheoremItem::shape().concise_fields())),
+            input_detail::<BuildArgs>("full", r::TheoremItem::shape(), Some(r::Build::shape())),
+        )
+        .with_title("Get a build")
+        .with_raw_output_schema(output::<r::Build>(Required::Detail))
+        .with_annotations(read_only("Get a build")),
         Tool::new(
             "list_fields",
             "The fields and areas QED files theorems under, with their ids and counts. search_theorems takes a field id.",
@@ -760,6 +787,16 @@ impl QedMcp {
                     api::project_json(st, &p),
                     &pick,
                     api::trim_record::<r::Project>,
+                )
+            }
+            "get_build" => {
+                let a: BuildArgs = read_args(name, args)?;
+                let pick = Pick::detail(a.detail.as_deref(), Pick::Full);
+                trimmed(
+                    api::build_json(st, &a.project, &a.commit, a.limit, a.cursor.as_deref())
+                        .await?,
+                    &pick,
+                    api::trim_build,
                 )
             }
             "list_fields" => {

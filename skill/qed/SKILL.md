@@ -60,8 +60,8 @@ Lists (`search_theorems`, `list_project_theorems`, `find_statement`, `find_state
 `name`, `url` (its page), `statement`, `status`, `checked_at`, `polarity` and
 `nonstandard_axioms`. Since December 2026 this is the default for lists: pass `detail: "full"` for the
 earlier shape, with `slug`, `verification.id`, `summary`, the dates and kernel counts.
-`get_theorem`, `get_verification`, `get_project` and `get_submission` are full unless you pass
-`detail: "concise"`.
+`get_theorem`, `get_verification`, `get_project`, `get_build` and `get_submission` are full unless
+you pass `detail: "concise"`.
 
 ## After proving: submit and follow
 
@@ -75,7 +75,9 @@ earlier shape, with `slug`, `verification.id`, `summary`, the dates and kernel c
    `poll_after_seconds` (30 s) between calls. `listed` holds the theorems QED verified;
    `not_listed` holds the rest, each with its status and the reason it is not listed. While a run
    is under way, `running.id` names it: `get_verification` with that id gives the steps so far
-   (`result: "running"`, `sealed: false`), and `get_step_log` the output of each.
+   (`result: "running"`, `sealed: false`), and `get_step_log` the output of each. `listed` and
+   `not_listed` name at most 100 theorems together: `get_build` with the project and the commit
+   (a run's `subject` names both) pages through every theorem the build lists.
 3. If a run failed, call `get_verification` with the run's id and read `steps`. Call
    `get_step_log` for the failing step's output.
 4. `check_lean` checks one file without a listing, on a server that runs a Lean checker. qed.so
@@ -168,6 +170,7 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `get_theorems` | Up to 100 theorems by project and name |
 | `list_project_theorems` | A project's theorems by date |
 | `list_projects`, `get_project` | Projects with verified theorems |
+| `get_build` | A project at one commit: its runs, and its listed theorems a page at a time |
 | `list_fields` | Field ids for `search_theorems` |
 | `get_verification` | One run: steps, kernels, attestation, log entry, files |
 | `get_step_log` | One step's output |

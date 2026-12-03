@@ -1,0 +1,600 @@
+//! A project build over REST and MCP (issue #32): `GET /api/v1/projects/{slug}/builds/{commit}`
+//! and MCP `get_build`. Needs `DATABASE_URL`; without it each test prints a note and passes.
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use axum::http::StatusCode;
+use common::*;
+use qed_web::responses as r;
+use qed_web::select::Selectable;
+use serde_json::{Value, json};
+
+/// The seed's Mathlib builds: the newest, whose run lists every Mathlib theorem, and the older one
+/// on Lean 4.33.1, whose theorems a newer run checked since.
+const NEWEST: &str = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842";
+const OLDER: &str = "0df444a360eaa60ab8c11dca51a86af692955474";
+
+fn json(r: &Resp) -> Value {
+    serde_json::from_str(&r.body).unwrap_or_else(|e| panic!("not JSON ({e}): {}", r.body))
+}
+
+async fn get(a: &App, path: &str) -> Resp {
+    a.req("GET", path, &[], None).await
+}
+
+/// The `result` of an MCP tool call.
+async fn tool(a: &App, name: &str, args: Value) -> Value {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": args}});
+    let r = a
+        .req(
+            "POST",
+            "/mcp",
+            &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/event-stream"),
+                ("mcp-protocol-version", "2025-06-18"),
+            ],
+            Some(&body.to_string()),
+        )
+        .await;
+    json(&r)["result"].clone()
+}
+
+/// The names of the listed, public theorems whose run belongs to the build at `commit`.
+async fn listed_in(db: &Db, commit: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "select t.name from theorems t
+         join verifications v on v.id = t.latest_verification_id and v.visibility = 'public'
+         join builds b on b.id = v.build_id
+         where b.commit = $1 and t.status in ('verified', 'conditional') and t.visibility = 'public'
+         order by t.name collate \"C\"",
+    )
+    .bind(commit)
+    .fetch_all(&db.pool)
+    .await
+    .expect("names")
+}
+
+/// Every page of a build's theorems, `limit` at a time, by REST.
+async fn every_page(a: &App, base: &str, limit: i64) -> (Vec<String>, usize) {
+    let mut names = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let path = match &cursor {
+            Some(c) => format!("{base}?limit={limit}&cursor={c}"),
+            None => format!("{base}?limit={limit}"),
+        };
+        let r = get(a, &path).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.body);
+        let v = json(&r);
+        let items = v["theorems"]["items"].as_array().expect("items");
+        assert!(items.len() as i64 <= limit);
+        // The first page counts the build; a page reached with a cursor does not.
+        assert_eq!(v["theorems"]["total"].is_null(), cursor.is_some(), "{path}");
+        for run in v["runs"].as_array().expect("runs") {
+            assert_eq!(run["declarations"].is_null(), cursor.is_some(), "{path}");
+        }
+        names.extend(
+            items
+                .iter()
+                .map(|i| i["name"].as_str().expect("name").to_string()),
+        );
+        pages += 1;
+        match v["theorems"]["next_cursor"].as_str() {
+            Some(c) => {
+                assert_eq!(items.len() as i64, limit, "a page before the last is full");
+                cursor = Some(c.to_string());
+            }
+            None => break,
+        }
+        assert!(pages < 1_000, "the pages do not end");
+    }
+    (names, pages)
+}
+
+#[tokio::test]
+async fn a_build_answers_its_runs_and_its_theorems_a_page_at_a_time() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let want = listed_in(&db, NEWEST).await;
+    assert!(want.len() > 300, "the seed lists Mathlib's theorems");
+
+    // The project in any letter case, the commit by its first digits in any letter case.
+    let r = get(&a, "/api/v1/projects/MATHLIB/builds/FC4F59E5").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let b = json(&r);
+    assert_eq!(b["project"], "mathlib");
+    assert_eq!(b["commit"], NEWEST);
+    assert_eq!(b["url"], format!("https://qed.so/p/mathlib/b/{NEWEST}"));
+    assert_eq!(
+        b["api_url"],
+        format!("https://qed.so/api/v1/projects/mathlib/builds/{NEWEST}")
+    );
+    assert_eq!(b["toolchain"], "leanprover/lean4:v4.36.0");
+    assert_eq!(b["environment"]["toolchain"], b["toolchain"]);
+    assert_eq!(
+        b["commit_url"],
+        format!("https://github.com/leanprover-community/mathlib4/commit/{NEWEST}")
+    );
+    assert_eq!(b["latest_commit"], NEWEST);
+    // The build's status is its newest run's result, with that run's date.
+    let runs = b["runs"].as_array().expect("runs");
+    assert_eq!(runs.len() as i64, b["runs_total"].as_i64().expect("total"));
+    assert_eq!(b["result"], runs[0]["result"]);
+    assert_eq!(b["checked_at"], runs[0]["finished_at"]);
+    assert_eq!(b["result"], "pass");
+    let run = runs[0]["verification"]["id"].as_str().expect("run id");
+    assert!(runs[0]["declarations"].as_i64().expect("declarations") >= want.len() as i64);
+    assert!(runs[0]["log_seq"].is_i64());
+    // The first page: 20 theorems by name, each with its status and the date of its run.
+    let page = &b["theorems"];
+    assert_eq!(page["total"], want.len());
+    let items = page["items"].as_array().expect("items");
+    assert_eq!(items.len(), 20);
+    for (item, name) in items.iter().zip(&want) {
+        assert_eq!(item["name"], *name);
+        assert!(item["status"] == "verified" || item["status"] == "conditional");
+        assert_eq!(item["checked_at"], runs[0]["finished_at"]);
+        assert_eq!(item["verification"]["id"], run);
+    }
+    assert!(page["next_cursor"].is_string());
+
+    // Every page in turn gives every theorem once, in byte order, and the last says so.
+    let base = format!("/api/v1/projects/mathlib/builds/{NEWEST}");
+    let (names, pages) = every_page(&a, &base, 100).await;
+    assert_eq!(names, want);
+    assert_eq!(pages, want.len().div_ceil(100));
+    let (names, _) = every_page(&a, &base, 7).await;
+    assert_eq!(names, want);
+
+    // An older build lists the theorems whose status still comes from its runs: none here, since
+    // the newer build's run checked them all. latest_commit says where they are.
+    let r = get(&a, &format!("/api/v1/projects/mathlib/builds/{OLDER}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let old = json(&r);
+    assert_eq!(old["toolchain"], "leanprover/lean4:v4.33.1");
+    assert_eq!(
+        old["theorems"],
+        json!({"items": [], "total": 0, "next_cursor": null})
+    );
+    assert_eq!(old["latest_commit"], NEWEST);
+    assert!(
+        old["runs"][0]["declarations"]
+            .as_i64()
+            .expect("declarations")
+            > 0
+    );
+
+    // A build whose newest run passed after one with no verdict: both runs, newest first.
+    let r = get(&a, "/api/v1/projects/qed-dev-native/builds/52de24d4").await;
+    let native = json(&r);
+    assert_eq!(native["runs_total"], 2);
+    let results: Vec<&str> = native["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .map(|x| x["result"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(results, ["pass", "fault"]);
+    assert_eq!(native["result"], "pass");
+    assert_eq!(native["theorems"]["items"][0]["status"], "conditional");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_cursor_stays_valid_as_theorems_are_added() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let base = format!("/api/v1/projects/mathlib/builds/{NEWEST}");
+    let first = json(&get(&a, &format!("{base}?limit=5")).await);
+    let cursor = first["theorems"]["next_cursor"]
+        .as_str()
+        .expect("cursor")
+        .to_string();
+    let last = first["theorems"]["items"][4]["name"]
+        .as_str()
+        .expect("name")
+        .to_string();
+    let second = json(&get(&a, &format!("{base}?limit=5&cursor={cursor}")).await);
+    // A theorem listed from the same run, with a name before the cursor and one after it.
+    for name in ["AAA.before_every_name", "zzzz.after_every_name"] {
+        sqlx::query(
+            "insert into theorems (project_id, name, slug, fields, latest_declaration_id,
+                                   latest_verification_id, status, first_verified_at, last_verified_at)
+             select t.project_id, $1, 'mathlib/' || $1, t.fields, t.latest_declaration_id,
+                    t.latest_verification_id, 'verified', now(), now()
+             from theorems t where t.slug = 'mathlib/' || $2",
+        )
+        .bind(name)
+        .bind(&last)
+        .execute(&db.pool)
+        .await
+        .expect("insert");
+    }
+    let again = json(&get(&a, &format!("{base}?limit=5&cursor={cursor}")).await);
+    assert_eq!(again["theorems"]["items"], second["theorems"]["items"]);
+    let recount = json(&get(&a, &format!("{base}?limit=5")).await);
+    assert_eq!(
+        recount["theorems"]["total"],
+        first["theorems"]["total"].as_i64().expect("total") + 2
+    );
+    assert_eq!(
+        recount["theorems"]["items"][0]["name"],
+        "AAA.before_every_name"
+    );
+    let want = listed_in(&db, NEWEST).await;
+    let (names, _) = every_page(&a, &base, 100).await;
+    assert_eq!(names, want);
+    assert_eq!(
+        names.first().map(String::as_str),
+        Some("AAA.before_every_name")
+    );
+    assert_eq!(
+        names.last().map(String::as_str),
+        Some("zzzz.after_every_name")
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn fields_trim_each_theorem_and_wrong_inputs_say_what_works() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let base = format!("/api/v1/projects/mathlib/builds/{NEWEST}");
+    // fields selects the fields of each theorem; the build around them stays whole.
+    let r = get(&a, &format!("{base}?limit=3&fields=name,statement")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let v = json(&r);
+    for item in v["theorems"]["items"].as_array().expect("items") {
+        let keys: BTreeSet<&str> = item
+            .as_object()
+            .expect("item")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from(["checked_at", "name", "polarity", "statement", "status"])
+        );
+    }
+    let whole: BTreeSet<String> = r::Build::shape().fields.iter().cloned().collect();
+    let got: BTreeSet<String> = v.as_object().expect("build").keys().cloned().collect();
+    assert_eq!(got, whole);
+    assert!(v["theorems"]["next_cursor"].is_string());
+
+    // Each wrong input is refused with a code, a message and what to do next.
+    let other_cursor = json(&get(&a, "/api/v1/theorems?limit=1").await)["next_cursor"]
+        .as_str()
+        .expect("a list cursor")
+        .to_string();
+    for (path, status, says) in [
+        (
+            format!("{base}?fields=nme"),
+            StatusCode::BAD_REQUEST,
+            "There is no field nme in a theorem.",
+        ),
+        (
+            format!("{base}?limit=0"),
+            StatusCode::BAD_REQUEST,
+            "limit 0 is out of range.",
+        ),
+        (
+            format!("{base}?limit=101"),
+            StatusCode::BAD_REQUEST,
+            "limit 101 is out of range.",
+        ),
+        (
+            format!("{base}?cursor=nonsense"),
+            StatusCode::BAD_REQUEST,
+            "The cursor is not one QED gave out",
+        ),
+        (
+            format!("{base}?cursor={other_cursor}"),
+            StatusCode::BAD_REQUEST,
+            "The cursor is not one QED gave out",
+        ),
+        (
+            format!("{base}?after=Nat"),
+            StatusCode::BAD_REQUEST,
+            "Unknown parameter after.",
+        ),
+        (
+            "/api/v1/projects/mathlib/builds/fc4f59".into(),
+            StatusCode::BAD_REQUEST,
+            "fc4f59 is not a commit: QED reads 7 to 64 hexadecimal digits.",
+        ),
+        (
+            "/api/v1/projects/mathlib/builds/main".into(),
+            StatusCode::BAD_REQUEST,
+            "main is not a commit",
+        ),
+        // A LIKE wildcard is never one: seven % signs match no build.
+        (
+            "/api/v1/projects/mathlib/builds/%25%25%25%25%25%25%25".into(),
+            StatusCode::BAD_REQUEST,
+            "%%%%%%% is not a commit",
+        ),
+        (
+            "/api/v1/projects/mathlib/builds/0123456789abcdef".into(),
+            StatusCode::NOT_FOUND,
+            "QED has not built mathlib at 0123456789abcdef.",
+        ),
+        (
+            format!("/api/v1/projects/mathlb/builds/{NEWEST}"),
+            StatusCode::NOT_FOUND,
+            "QED has no project mathlb.",
+        ),
+    ] {
+        let r = get(&a, &path).await;
+        assert_eq!(r.status, status, "{path}: {}", r.body);
+        let e = &json(&r)["error"];
+        assert!(
+            e["message"].as_str().unwrap_or("").contains(says),
+            "{path}: {e}"
+        );
+        assert!(!e["next"].as_str().unwrap_or("").is_empty(), "{path}: {e}");
+    }
+    // A commit QED has not built names the newest builds, and where to start.
+    let e =
+        json(&get(&a, "/api/v1/projects/mathlib/builds/0123456789abcdef").await)["error"].clone();
+    assert_eq!(e["did_you_mean"], json!([NEWEST, OLDER]));
+    assert!(
+        e["next"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&format!("/api/v1/projects/mathlib/builds/{NEWEST}")),
+        "{e}"
+    );
+    // The site's build page does not take a wildcard either.
+    let r = a.get("/p/mathlib/b/%25%25%25%25%25%25%25").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn private_builds_runs_and_theorems_answer_as_absent_ones() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let absent = "0123456789abcdef0123456789abcdef01234567";
+    let missing = json(&get(&a, &format!("/api/v1/projects/mathlib/builds/{absent}")).await);
+    assert_eq!(missing["error"]["did_you_mean"], json!([NEWEST, OLDER]));
+
+    // A private run of the newest build, newer than its public one, and a theorem listed from it.
+    let private_run: uuid::Uuid = sqlx::query_scalar(
+        "insert into verifications (build_id, verifier_version, started_at, finished_at, result,
+                                    reason, attestation, attestation_sha256, kind, visibility)
+         select b.id, 'qed-verify test', now(), now(), 'fail', 'a private failure', '{}',
+                repeat('b', 64), 'project', 'private'
+         from builds b where b.commit = $1 returning id",
+    )
+    .bind(NEWEST)
+    .fetch_one(&db.pool)
+    .await
+    .expect("private run");
+    let moved: String = sqlx::query_scalar(
+        "update theorems set latest_verification_id = $1
+         where id = (select id from theorems where slug like 'mathlib/Nat.%' order by name limit 1)
+         returning name",
+    )
+    .bind(private_run)
+    .fetch_one(&db.pool)
+    .await
+    .expect("theorem moved to the private run");
+    // A private theorem listed from the public run.
+    let hidden: String = sqlx::query_scalar(
+        "update theorems set visibility = 'private'
+         where id = (select id from theorems where slug like 'mathlib/Real.%' order by name limit 1)
+         returning name",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("private theorem");
+    let b = json(
+        &get(
+            &a,
+            &format!("/api/v1/projects/mathlib/builds/{NEWEST}?limit=100"),
+        )
+        .await,
+    );
+    assert_eq!(b["runs_total"], 1, "{}", b["runs"]);
+    assert_eq!(b["result"], "pass");
+    assert!(!b.to_string().contains(&private_run.to_string()));
+    assert!(!b.to_string().contains("a private failure"));
+    let want = listed_in(&db, NEWEST).await;
+    assert!(!want.contains(&moved) && !want.contains(&hidden));
+    assert_eq!(b["theorems"]["total"], want.len());
+    let (names, _) = every_page(
+        &a,
+        &format!("/api/v1/projects/mathlib/builds/{NEWEST}"),
+        100,
+    )
+    .await;
+    assert_eq!(names, want);
+
+    // A private build answers as a commit QED never built, and is named nowhere.
+    sqlx::query("update builds set visibility = 'private' where commit = $1")
+        .bind(OLDER)
+        .execute(&db.pool)
+        .await
+        .expect("private build");
+    let r = get(&a, &format!("/api/v1/projects/mathlib/builds/{OLDER}")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let private = json(&r)["error"].clone();
+    let r = get(&a, &format!("/api/v1/projects/mathlib/builds/{absent}")).await;
+    let missing = json(&r)["error"].clone();
+    assert_eq!(
+        private["message"],
+        format!("QED has not built mathlib at {OLDER}.")
+    );
+    assert_eq!(
+        private["message"]
+            .as_str()
+            .map(|m| m.replace(OLDER, absent)),
+        missing["message"].as_str().map(String::from)
+    );
+    assert_eq!(private["next"], missing["next"]);
+    assert_eq!(private["did_you_mean"], json!([NEWEST]));
+    assert_eq!(private["did_you_mean"], missing["did_you_mean"]);
+    let r = get(
+        &a,
+        &format!("/api/v1/projects/mathlib/builds/{}", &OLDER[..7]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    // A private project answers as one QED does not have.
+    sqlx::query("update projects set visibility = 'private' where slug = 'qed-dev-native'")
+        .execute(&db.pool)
+        .await
+        .expect("private project");
+    let r = get(&a, "/api/v1/projects/qed-dev-native/builds/52de24d4").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let e = &json(&r)["error"];
+    assert_eq!(e["message"], "QED has no project qed-dev-native.");
+    assert!(!e.to_string().contains("52de24d4"), "{e}");
+    let mcp = tool(
+        &a,
+        "get_build",
+        json!({"project": "qed-dev-native", "commit": "52de24d4"}),
+    )
+    .await;
+    assert_eq!(mcp["isError"], true);
+    assert_eq!(
+        mcp["structuredContent"]["error"]["message"],
+        "QED has no project qed-dev-native."
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn mcp_reads_a_build_as_rest_does() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    // get_build is full by default: the REST answer, field for field.
+    let rest = json(
+        &get(
+            &a,
+            &format!("/api/v1/projects/mathlib/builds/{NEWEST}?limit=4"),
+        )
+        .await,
+    );
+    let full = tool(
+        &a,
+        "get_build",
+        json!({"project": "mathlib", "commit": NEWEST, "limit": 4}),
+    )
+    .await;
+    assert_ne!(full["isError"], true, "{full}");
+    assert_eq!(full["structuredContent"], rest);
+    // Concise: the build's concise fields and a concise item for each theorem.
+    let concise = tool(
+        &a,
+        "get_build",
+        json!({"project": "mathlib", "commit": &NEWEST[..7], "limit": 4, "detail": "concise"}),
+    )
+    .await["structuredContent"]
+        .clone();
+    let keys = |v: &Value| -> BTreeSet<String> {
+        v.as_object()
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let want: BTreeSet<String> = r::Build::shape()
+        .concise_fields()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(keys(&concise), want);
+    let item: BTreeSet<String> = r::TheoremItem::shape()
+        .concise_fields()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    for i in concise["theorems"]["items"].as_array().expect("items") {
+        assert_eq!(keys(i), item);
+    }
+    // The cursor of one serves the other.
+    let cursor = concise["theorems"]["next_cursor"].as_str().expect("cursor");
+    let next = tool(
+        &a,
+        "get_build",
+        json!({"project": "mathlib", "commit": NEWEST, "limit": 4, "cursor": cursor}),
+    )
+    .await["structuredContent"]
+        .clone();
+    let rest_next = json(
+        &get(
+            &a,
+            &format!("/api/v1/projects/mathlib/builds/{NEWEST}?limit=4&cursor={cursor}"),
+        )
+        .await,
+    );
+    assert_eq!(next["theorems"], rest_next["theorems"]);
+    assert_ne!(next["theorems"]["items"][0], rest["theorems"]["items"][0]);
+    // Errors name the next call.
+    let missing = tool(
+        &a,
+        "get_build",
+        json!({"project": "mathlib", "commit": "0123456789abcdef"}),
+    )
+    .await;
+    assert_eq!(missing["isError"], true);
+    let e = &missing["structuredContent"]["error"];
+    assert_eq!(e["code"], "not_found");
+    assert!(
+        e["next"]
+            .as_str()
+            .unwrap_or("")
+            .contains("call get_build with that commit"),
+        "{e}"
+    );
+    let short = tool(
+        &a,
+        "get_build",
+        json!({"project": "mathlib", "commit": "fc4f"}),
+    )
+    .await;
+    assert_eq!(short["isError"], true);
+    let e = &short["structuredContent"]["error"];
+    assert_eq!(e["code"], "bad_request");
+    assert!(
+        e["next"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("get_build takes"),
+        "{e}"
+    );
+    let bad = tool(
+        &a,
+        "get_build",
+        json!({"project": "mathlib", "commit": "zzzzzzz"}),
+    )
+    .await;
+    assert!(
+        bad["structuredContent"]["error"]["next"]
+            .as_str()
+            .unwrap_or("")
+            .contains("get_project"),
+        "{bad}"
+    );
+    db.drop().await;
+}

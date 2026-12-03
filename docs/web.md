@@ -149,6 +149,9 @@ Every list is built so that its cost does not grow with the registry.
 - A project page lists by name from `web_theorems_project_name`, by namespace as a range of that
   index, and by module through `web_declarations_module`. It shows the 60 largest namespaces and
   the modules one level down, with a form to jump to any name.
+- A build's theorems (`GET /api/v1/projects/{slug}/builds/{commit}`, MCP `get_build`) come by name
+  from `web_theorems_run_name`, one range per run of the build, and its count from the same index.
+  A page reads at most `limit` names of each run, wherever it is in the build.
 - Sitemap shards are id ranges of 45,000 listed theorems, cut from `web_theorems_listed_id` and
   cached for ten minutes.
 - "Used by" counts up to 1,000. "Has this been proved already?" finds exact text through
@@ -196,6 +199,24 @@ DOI and reviews), about 95 ms here; a batch that does not ask for those fields r
 records in one query. A miss searches near names, about 90 ms each. A statement lookup took
 0.34 s for the example of docs/api.md and 0.57 s on average for the 50 seeded statements; that
 time, not the batch, is what a statement batch multiplies.
+
+A build's theorems, measured on 3 Dec 2026 with 300,300 copies of the seed's Mathlib theorems
+added to the seed (396 MB): 154,000 of them in the newest Mathlib build, the others moved to 1,000
+other runs so that the planner's statistics look like a registry of many projects, and 300,000
+declarations added to the build's run. A debug build, warm cache, on a machine other builds were
+loading (load about 4 on 2 CPUs), three rounds:
+
+| Request | Time | Size |
+| --- | --- | --- |
+| `GET /api/v1/projects/mathlib/builds/fc4f59e5` (first page, 20, with the counts) | 73 to 186 ms | 23 kB |
+| The same with `limit=100` | 97 to 130 ms | 108 kB |
+| A page reached with `cursor`, 100 theorems, halfway or at the end | 33 to 59 ms | 90 kB |
+| The same with `fields=name` | 30 to 48 ms | 12 kB |
+| `GET /api/v1/projects/mathlib/builds/0df444a3` (a build whose theorems moved on) | 10 to 14 ms | 2 kB |
+
+The query for a page took 0.9 ms at either depth; the counts of the first page took about 50 ms
+for the 154,000 theorems and 75 ms for the 300,000 declarations. That is why only the first page
+counts.
 
 ## Running it
 

@@ -170,6 +170,11 @@ async fn answers_match_the_generated_schemas() {
         get("/api/v1/projects?fields=slug,repository"),
         get("/api/v1/projects/mathlib?fields=latest_commit"),
         get("/api/v1/projects/nope"),
+        get("/api/v1/projects/mathlib/builds/fc4f59e577feb1a4956671bc04ac18aaaf8cd842"),
+        get("/api/v1/projects/mathlib/builds/0df444a3?limit=2&fields=name,statement"),
+        get("/api/v1/projects/qed-dev-native/builds/52de24d4?limit=1"),
+        get("/api/v1/projects/mathlib/builds/0123456789abcdef"),
+        get("/api/v1/projects/mathlib/builds/main"),
         get("/api/v1/fields"),
         get("/api/v1/fields?fields=id,parent"),
         get(&format!("/api/v1/submissions/{submission}")),
@@ -370,6 +375,10 @@ async fn answers_match_the_generated_schemas() {
         ),
         ("list_projects", json!({})),
         ("get_project", json!({"project": "MATHLIB"})),
+        (
+            "get_build",
+            json!({"project": "mathlib", "commit": "fc4f59e5", "limit": 3}),
+        ),
         ("list_fields", json!({})),
         ("get_verification", json!({"id": vid})),
         (
@@ -414,6 +423,7 @@ async fn answers_match_the_generated_schemas() {
             "list_project_theorems",
             "list_projects",
             "get_project",
+            "get_build",
             "get_verification",
             "get_submission"
         ]
@@ -555,6 +565,11 @@ fn records<'a>(tool: &str, out: &'a Value) -> Vec<(&'a Value, &'static Shape)> {
         "get_theorems" => each(&out["items"], r::TheoremRecord::shape()),
         "list_projects" => each(&out["items"], r::Project::shape()),
         "get_project" => vec![(out, r::Project::shape())],
+        "get_build" => {
+            let mut v = vec![(out, r::Build::shape())];
+            v.extend(each(&out["theorems"]["items"], r::TheoremItem::shape()));
+            v
+        }
         "get_verification" => vec![(out, r::VerificationRecord::shape())],
         "get_submission" => vec![(out, r::Submission::shape())],
         _ => vec![],

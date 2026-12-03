@@ -1357,6 +1357,7 @@ fn concise_fields_agree_and_the_docs_name_them() {
             vec![("docs/mcp.md", detail)],
         ),
         (r::Project::shape(), vec![("docs/mcp.md", detail)]),
+        (r::Build::shape(), vec![("docs/mcp.md", detail)]),
         (r::Submission::shape(), vec![("docs/mcp.md", detail)]),
     ] {
         for f in shape.concise_fields() {

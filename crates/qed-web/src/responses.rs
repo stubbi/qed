@@ -642,6 +642,85 @@ pub struct ProjectList {
     pub items: Vec<Project>,
 }
 
+/// One run of a build.
+#[derive(Serialize, JsonSchema)]
+pub struct BuildRun {
+    pub verification: VerificationRef,
+    #[schemars(extend("enum" = ["pass", "fail", "fault"]))]
+    pub result: String,
+    /// Why it ended as it did, such as the step that failed.
+    pub reason: Option<String>,
+    pub started_at: String,
+    pub finished_at: String,
+    /// Each kernel's verdict for the run, and whether it counted.
+    pub kernels: Vec<KernelBrief>,
+    /// Declarations the run recorded, counted on the first page of the build; null on a page
+    /// reached with `cursor`.
+    pub declarations: Option<i64>,
+    /// The run's position in the log.
+    pub log_seq: Option<i64>,
+    /// True for a development fixture.
+    pub fixture: bool,
+}
+
+/// A page of a build's listed theorems, by name in byte order.
+#[derive(Serialize, JsonSchema)]
+pub struct BuildTheorems {
+    pub items: Vec<TheoremItem>,
+    /// The build's listed theorems, those whose status comes from one of its runs, counted on the
+    /// first page. Null on a page reached with `cursor`: a count reads the whole build, and such a
+    /// page reads only its own rows.
+    pub total: Option<i64>,
+    /// Pass back as `cursor`, with the same project and commit, for the next page; null on the
+    /// last. A cursor is the last name of the page, so it stays valid as theorems are added.
+    pub next_cursor: Option<String>,
+}
+
+/// A project at one commit, built in one environment: its runs, newest first, and its listed
+/// theorems, a page at a time. A theorem is listed under the build whose run its status comes
+/// from, so a theorem that a later commit's run checked is listed under that later build.
+/// `fields` selects the fields of each theorem; `detail: concise` sends the fields marked here and
+/// a concise item for each theorem.
+#[derive(Serialize, JsonSchema)]
+pub struct Build {
+    /// The project's slug.
+    #[schemars(extend("x-detail" = "concise"))]
+    pub project: String,
+    /// The full commit hash.
+    #[schemars(extend("x-detail" = "concise"))]
+    pub commit: String,
+    /// The build's page.
+    #[schemars(extend("x-detail" = "concise"))]
+    pub url: String,
+    pub api_url: String,
+    /// The result of the newest run: the status of the build. Null while no run is public.
+    #[schemars(extend("enum" = ["pass", "fail", "fault", null], "x-detail" = "always"))]
+    pub result: Option<String>,
+    /// When the newest run finished: the date to report with `result`.
+    #[schemars(extend("x-detail" = "always"))]
+    pub checked_at: Option<String>,
+    /// The `lean-toolchain` line the build used.
+    #[schemars(extend("x-detail" = "concise"))]
+    pub toolchain: String,
+    pub environment: Environment,
+    /// The commit in its repository; null when QED cannot link the host.
+    pub commit_url: Option<String>,
+    /// When QED recorded the build, with its first run.
+    pub recorded_at: String,
+    /// The commit of the project's newest build. A theorem's status comes from its newest run, so
+    /// a theorem that a newer build's run checked is listed under that build, not this one.
+    #[schemars(extend("x-detail" = "concise"))]
+    pub latest_commit: Option<String>,
+    /// The newest runs of the build, at most 20, newest first.
+    #[schemars(extend("x-detail" = "concise"))]
+    pub runs: Vec<BuildRun>,
+    /// Every public run of the build.
+    #[schemars(extend("x-detail" = "concise"))]
+    pub runs_total: i64,
+    #[schemars(extend("x-detail" = "concise"))]
+    pub theorems: BuildTheorems,
+}
+
 /// A field or an area within one.
 #[derive(Serialize, JsonSchema)]
 #[schemars(extend("x-record" = "field or area"))]
@@ -881,6 +960,7 @@ crate::selectable!(
     StatementMatches,
     VerificationRecord,
     Project,
+    Build,
     Source,
     Field,
     LogEntry,
