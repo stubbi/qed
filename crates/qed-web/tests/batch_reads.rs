@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use common::*;
+use qed_web::ratelimit::{Clock, RateLimiter};
 use qed_web::responses as r;
 use qed_web::select::Selectable;
 use serde_json::{Value, json};
@@ -60,19 +61,23 @@ fn remaining(r: &Resp) -> u32 {
         .unwrap_or_else(|| panic!("no ratelimit-remaining: {:?}", r.headers))
 }
 
-/// Wait for a fresh rate-limit window when less than `need` seconds are left of this one, so that
-/// a test that counts requests does not cross into the next.
-async fn fresh_window(a: &App, need: u64) {
-    let r = a.get("/api/v1/version").await;
-    let reset: u64 = r
-        .headers
-        .get("ratelimit-reset")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(60);
-    if reset < need {
-        tokio::time::sleep(Duration::from_secs(reset + 1)).await;
+/// A clock that never moves, so that a test that counts requests never crosses into a new
+/// rate-limit window.
+struct Fixed;
+
+impl Clock for Fixed {
+    fn now(&self) -> u64 {
+        // Ten seconds into a minute and into an hour.
+        1_798_000_010
     }
+}
+
+/// The seeded app with a rate limiter on the fixed clock.
+async fn app_on_fixed_clock(db: &Db) -> App {
+    app_with(&db.pool, |st| {
+        st.limiter = RateLimiter::with_clock(Box::new(Fixed))
+    })
+    .await
 }
 
 /// `count` listed theorems as batch references, by slug order.
@@ -701,7 +706,7 @@ async fn batch_sizes_and_bodies_are_checked() {
         eprintln!("DATABASE_URL is not set: skipping the database tests");
         return;
     };
-    let a = app(&db.pool).await;
+    let a = app_on_fixed_clock(&db).await;
     let ip = "10.7.0.5";
     let one = json!({"project": "mathlib", "name": "Nat.exists_infinite_primes"});
     let many = |n: usize, item: &Value| Value::Array(vec![item.clone(); n]);
@@ -802,11 +807,10 @@ async fn batches_count_one_read_per_item() {
         eprintln!("DATABASE_URL is not set: skipping the database tests");
         return;
     };
-    let a = app(&db.pool).await;
+    let a = app_on_fixed_clock(&db).await;
     let hundred = refs(&listed(&db, 100).await);
     assert_eq!(hundred.len(), 100);
     let batch = |n: usize| json!({"theorems": hundred[..n], "fields": "name"});
-    fresh_window(&a, 40).await;
 
     // REST: each reference is one read of the 600 a minute.
     let ip = "10.7.0.6";

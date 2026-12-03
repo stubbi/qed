@@ -78,12 +78,45 @@ impl Decision {
 /// (limit name, client) to (window start, count).
 type Windows = HashMap<(&'static str, String), (u64, u32)>;
 
-#[derive(Default)]
+/// Where the limiter reads the time. A server uses [`SystemClock`]; a test that counts requests
+/// uses a fixed clock, so that no window ends in the middle of it.
+pub trait Clock: Send + Sync {
+    /// Seconds since 1970.
+    fn now(&self) -> u64;
+}
+
+/// The system's clock.
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+}
+
 pub struct RateLimiter {
     windows: Mutex<Windows>,
+    clock: Box<dyn Clock>,
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        RateLimiter::with_clock(Box::new(SystemClock))
+    }
 }
 
 impl RateLimiter {
+    /// A limiter that reads the time from `clock`.
+    pub fn with_clock(clock: Box<dyn Clock>) -> Self {
+        RateLimiter {
+            windows: Mutex::new(Windows::new()),
+            clock,
+        }
+    }
+
     /// Count one request from `client` against `limit`.
     pub fn hit(&self, limit: Limit, client: &str) -> Decision {
         self.hit_n(limit, client, 1)
@@ -92,10 +125,7 @@ impl RateLimiter {
     /// Count `n` requests from `client` against `limit`, all or none: a batch that does not fit in
     /// what is left of the window takes nothing, and `remaining` says what is left.
     pub fn hit_n(&self, limit: Limit, client: &str, n: u32) -> Decision {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = self.clock.now();
         let start = now - now % limit.window;
         let reset = start + limit.window - now;
         let Ok(mut map) = self.windows.lock() else {
@@ -137,9 +167,18 @@ impl RateLimiter {
 mod tests {
     use super::*;
 
+    /// A clock that stays at one second.
+    struct Fixed(u64);
+
+    impl Clock for Fixed {
+        fn now(&self) -> u64 {
+            self.0
+        }
+    }
+
     #[test]
     fn refuses_after_the_limit() {
-        let r = RateLimiter::default();
+        let r = RateLimiter::with_clock(Box::new(Fixed(1_000_000)));
         let l = Limit {
             name: "t",
             limit: 2,
@@ -156,7 +195,7 @@ mod tests {
 
     #[test]
     fn a_batch_counts_all_or_nothing() {
-        let r = RateLimiter::default();
+        let r = RateLimiter::with_clock(Box::new(Fixed(1_000_000)));
         let l = Limit {
             name: "t",
             limit: 10,
@@ -173,5 +212,24 @@ mod tests {
         let d = r.hit(l, "a");
         assert!(!d.allowed);
         assert_eq!(d.remaining, 0);
+    }
+
+    #[test]
+    fn a_new_window_starts_counting_again() {
+        let l = Limit {
+            name: "t",
+            limit: 1,
+            window: 60,
+        };
+        let r = RateLimiter::with_clock(Box::new(Fixed(120)));
+        assert!(r.hit(l, "a").allowed);
+        assert!(!r.hit(l, "a").allowed);
+        assert_eq!(r.hit(l, "a").reset, 60);
+        // The same counts carried into a limiter whose clock is a minute later.
+        let later = RateLimiter {
+            windows: Mutex::new(r.windows.into_inner().unwrap_or_default()),
+            clock: Box::new(Fixed(180)),
+        };
+        assert!(later.hit(l, "a").allowed);
     }
 }
