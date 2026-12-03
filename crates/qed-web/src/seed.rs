@@ -113,6 +113,7 @@ pub async fn run(pool: &PgPool, opts: &Options) -> anyhow::Result<Summary> {
     let projects = w.projects().await?;
     s.theorems += w.mathlib(&projects).await?;
     s.theorems += w.genuine_runs(&projects).await?;
+    s.theorems += w.renames(&projects).await?;
     let pairs: Value = match &opts.pairs_path {
         Some(p) => serde_json::from_str(
             &std::fs::read_to_string(p).with_context(|| format!("reading {p}"))?,
@@ -142,6 +143,7 @@ struct Projects {
     examples: Uuid,
     native: Uuid,
     broken: Uuid,
+    renames: Uuid,
 }
 
 fn kernels_all(versions: &str, base: f64) -> Value {
@@ -307,6 +309,7 @@ impl Writer {
             examples: p(tx, "qed-dev-examples", "submissions", "QED development examples", None, None, "Apache-2.0", "A small core-Lean project used as a development fixture. Its run was made locally with Lean 4.36.0 and its six kernels.", &["mathematics/arithmetic"]).await?,
             native: p(tx, "qed-dev-native", "submissions", "QED native_decide example", None, None, "Apache-2.0", "A one-theorem fixture proved with native_decide, which adds the axiom Lean.ofReduceBool.", &["computer-science"]).await?,
             broken: p(tx, "qed-dev-broken", "submissions", "QED failing example", None, None, "Apache-2.0", "A fixture whose build fails, to show a failed run.", &["mathematics/arithmetic"]).await?,
+            renames: p(tx, "qed-dev-renames", "submissions", "QED renames example", None, None, "Apache-2.0", "A fixture verified at two commits: a deprecated alias, two renames and a changed statement, to show how QED's addresses follow them.", &["mathematics/arithmetic"]).await?,
         })
     }
 
@@ -670,6 +673,231 @@ impl Writer {
             .await?;
             n += 1;
         }
+        Ok(n)
+    }
+
+    /// A project verified at two commits, as `qed_core::db::record` and `db::renames` would
+    /// record them: at the later commit `Renames.add_zero'` (a deprecated alias) and
+    /// `Renames.zero_add_old` are gone and their types continue as `Renames.add_zero` and
+    /// `Renames.zero_add`; `Renames.two_eq` states something else; `Renames.mul_one'` is a
+    /// deprecated alias that is still there.
+    async fn renames(&mut self, p: &Projects) -> anyhow::Result<usize> {
+        let old_at = t("2026-11-20T10:00:00Z");
+        let new_at = t("2026-11-28T10:00:00Z");
+        let env = "v4.36.0-ca45ccf8";
+        let tc = "leanprover/lean4:v4.36.0";
+        let commits = [
+            ("6f1c2a9e4b7d3c8a0e5f1b2c3d4e5f6a7b8c9d0e", old_at),
+            ("a83d1f07c2e94b6d5f0a1b2c3d4e5f6a7b8c9d0f", new_at),
+        ];
+        let mut runs = Vec::new();
+        for (commit, at) in commits {
+            let b = self
+                .build(p.renames, commit, env, tc, at - Duration::minutes(20))
+                .await?;
+            let kernels = kernels_all("4.36.0", 2.0);
+            let mut steps = vec![
+                fixture_step(
+                    "fetch",
+                    "Fetch source",
+                    1.2,
+                    at - Duration::minutes(20),
+                    0,
+                    json!({"commit": commit}),
+                ),
+                fixture_step(
+                    "build",
+                    "Build",
+                    14.0,
+                    at - Duration::minutes(19),
+                    0,
+                    json!({}),
+                ),
+                fixture_step(
+                    "export",
+                    "Export",
+                    3.1,
+                    at - Duration::minutes(18),
+                    0,
+                    json!({}),
+                ),
+            ];
+            for k in kernels.as_array().into_iter().flatten() {
+                let n = k["name"].as_str().unwrap_or("");
+                steps.push(fixture_step(
+                    &format!("kernel:{n}"),
+                    &format!("Kernel: {n}"),
+                    k["seconds"].as_f64().unwrap_or(0.0),
+                    at - Duration::minutes(17),
+                    0,
+                    json!({}),
+                ));
+            }
+            steps.push(fixture_step(
+                "seal",
+                "Seal attestation",
+                0.2,
+                at,
+                0,
+                json!({}),
+            ));
+            let att = json!({
+                "schema": "qed.attestation/dev-fixture", "fixture": true, "note": FIXTURE_NOTE,
+                "subject": {"kind": "build", "project": "qed-dev-renames", "commit": commit},
+                "environment": {"id": env, "toolchain": tc},
+                "claim": {"result": "pass"},
+                "steps": steps
+            });
+            let v = self
+                .verification(
+                    None,
+                    Some(b),
+                    env,
+                    at - Duration::minutes(20),
+                    at,
+                    "pass",
+                    None,
+                    kernels,
+                    json!({"declarations": 5}),
+                    att,
+                )
+                .await?;
+            runs.push(v);
+        }
+        let (v_old, v_new) = (runs[0], runs[1]);
+        let dep = |to: &str, since: &str| Some((to.to_string(), since.to_string()));
+        // (run, name, statement, deprecated for: the replacement and since)
+        type Row<'a> = (Uuid, &'a str, &'a str, Option<(String, String)>);
+        let rows: Vec<Row> = vec![
+            (v_old, "Renames.add_zero", "∀ (n : Nat), n + 0 = n", None),
+            (
+                v_old,
+                "Renames.add_zero'",
+                "∀ (n : Nat), n + 0 = n",
+                dep("Renames.add_zero", "2026-11-01"),
+            ),
+            (
+                v_old,
+                "Renames.zero_add_old",
+                "∀ (n : Nat), 0 + n = n",
+                None,
+            ),
+            (v_old, "Renames.two_eq", "2 = 1 + 1", None),
+            (v_old, "Renames.mul_one", "∀ (n : Nat), n * 1 = n", None),
+            (v_new, "Renames.add_zero", "∀ (n : Nat), n + 0 = n", None),
+            (v_new, "Renames.zero_add", "∀ (n : Nat), 0 + n = n", None),
+            (v_new, "Renames.two_eq", "2 = 0 + 2", None),
+            (v_new, "Renames.mul_one", "∀ (n : Nat), n * 1 = n", None),
+            (
+                v_new,
+                "Renames.mul_one'",
+                "∀ (n : Nat), n * 1 = n",
+                dep("Renames.mul_one", "2026-11-25"),
+            ),
+        ];
+        let mut ids: HashMap<(Uuid, &str), Uuid> = HashMap::new();
+        for (i, (v, name, ty, deprecated)) in rows.iter().enumerate() {
+            let id: Uuid = sqlx::query_scalar(
+                "insert into declarations (verification_id, name, kind, module, file, line, type_text, type_sha256,
+                                           statement_sha256, value_sha256, axioms, docstring, uses, deprecated,
+                                           deprecated_since, deprecated_replacement)
+                 values ($1, $2, 'theorem', 'Renames', 'Renames.lean', $3, $4, $5, $6, $7, '{}', null, '{}', $8, $9, $10)
+                 returning id",
+            )
+            .bind(v)
+            .bind(name)
+            .bind(i as i32 + 3)
+            .bind(ty)
+            .bind(sha256_hex(format!("type\n{ty}").as_bytes()))
+            .bind(sha256_hex(format!("statement\n{ty}").as_bytes()))
+            .bind(fake_hash(&["value", name]))
+            .bind(deprecated.is_some())
+            .bind(deprecated.as_ref().map(|d| d.1.clone()))
+            .bind(deprecated.as_ref().map(|d| d.0.clone()))
+            .fetch_one(&mut *self.tx)
+            .await?;
+            ids.insert((*v, name), id);
+        }
+        let fields = vec!["mathematics/arithmetic".to_string()];
+        // Listed at the later commit.
+        let mut n = 0;
+        for (name, ty, first) in [
+            ("Renames.add_zero", "∀ (n : Nat), n + 0 = n", old_at),
+            ("Renames.zero_add", "∀ (n : Nat), 0 + n = n", new_at),
+            ("Renames.two_eq", "2 = 0 + 2", old_at),
+            ("Renames.mul_one", "∀ (n : Nat), n * 1 = n", old_at),
+            ("Renames.mul_one'", "∀ (n : Nat), n * 1 = n", new_at),
+        ] {
+            let d = ids[&(v_new, name)];
+            self.theorem(
+                p.renames,
+                "qed-dev-renames",
+                name,
+                None,
+                &fields,
+                d,
+                v_new,
+                "verified",
+                Some(first),
+                Some(new_at),
+                None,
+                ty,
+            )
+            .await?;
+            n += 1;
+        }
+        // Renamed at the later commit: they rest on its run, with the declaration they last had.
+        for (from, to, ty) in [
+            (
+                "Renames.add_zero'",
+                "Renames.add_zero",
+                "∀ (n : Nat), n + 0 = n",
+            ),
+            (
+                "Renames.zero_add_old",
+                "Renames.zero_add",
+                "∀ (n : Nat), 0 + n = n",
+            ),
+        ] {
+            let d = ids[&(v_old, from)];
+            self.theorem(
+                p.renames,
+                "qed-dev-renames",
+                from,
+                None,
+                &fields,
+                d,
+                v_new,
+                "renamed",
+                Some(old_at),
+                Some(old_at),
+                None,
+                ty,
+            )
+            .await?;
+            sqlx::query(
+                "insert into theorem_renames (project_id, from_name, to_name, type_sha256, from_declaration_id,
+                                              to_declaration_id, verification_id, recorded_at)
+                 values ($1, $2, $3, $4, $5, $6, $7, $8)",
+            )
+            .bind(p.renames)
+            .bind(from)
+            .bind(to)
+            .bind(sha256_hex(format!("type\n{ty}").as_bytes()))
+            .bind(d)
+            .bind(ids[&(v_new, to)])
+            .bind(v_new)
+            .bind(new_at)
+            .execute(&mut *self.tx)
+            .await?;
+        }
+        sqlx::query(
+            "update theorems t set statement_sha256 = d.statement_sha256
+             from declarations d where d.id = t.latest_declaration_id and t.project_id = $1",
+        )
+        .bind(p.renames)
+        .execute(&mut *self.tx)
+        .await?;
         Ok(n)
     }
 

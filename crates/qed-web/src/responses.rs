@@ -252,6 +252,102 @@ pub struct ModelReviews {
     pub items: Vec<ModelReview>,
 }
 
+/// A declaration's `deprecated` attribute, as the project's source wrote it: metadata about the
+/// source, never part of a verdict. Report the replacement instead of the deprecated name.
+#[derive(Serialize, JsonSchema, Clone, Debug, PartialEq)]
+pub struct Deprecation {
+    /// The attribute's `since` text, as the source wrote it (usually a date).
+    pub since: Option<String>,
+    /// The name the attribute points to instead.
+    pub replacement: Option<String>,
+}
+
+impl Deprecation {
+    pub fn of(d: &qed_core::read::theorems::Deprecated) -> Option<Deprecation> {
+        d.get().map(|d| Deprecation {
+            since: d.since,
+            replacement: d.replacement,
+        })
+    }
+}
+
+/// A name the theorem had at an earlier commit, from a rename QED derived from its runs.
+#[derive(Serialize, JsonSchema)]
+pub struct FormerName {
+    pub name: String,
+    /// The commit that no longer declared the old name: the rename happened there.
+    pub commit: Option<String>,
+    pub renamed_at: String,
+    /// The old record's version address, when the old name names another statement now.
+    pub old_record_url: Option<String>,
+}
+
+/// A statement the name had at an earlier commit, with its version address.
+#[derive(Serialize, JsonSchema)]
+pub struct EarlierStatement {
+    pub statement_sha256: String,
+    /// The Lean statement as that run recorded it.
+    pub statement: String,
+    pub url: String,
+    pub api_url: String,
+    /// The last run that listed it, and the commit it checked.
+    pub verification: VerificationRef,
+    pub last_verified_at: String,
+    pub commit: Option<String>,
+}
+
+/// What a version record is: an earlier statement of `current`'s name.
+#[derive(Serialize, JsonSchema)]
+pub struct VersionOf {
+    pub statement_sha256: String,
+    /// The current record of the name, or of the name it continues under after a rename.
+    pub current: TheoremRef,
+    pub note: String,
+}
+
+/// The answer to a renamed theorem's address: the name the same type continues under. The REST
+/// API answers 301 with this body and `Location` set to `to.api_url`.
+#[derive(Serialize, JsonSchema)]
+pub struct Moved {
+    pub from: TheoremRef,
+    pub to: TheoremRef,
+    #[schemars(extend("enum" = ["renamed"]))]
+    pub reason: &'static str,
+    pub note: String,
+}
+
+/// A rename QED derived from recorded runs: a newer commit no longer declared `from`, and the same
+/// type continues as `to`.
+#[derive(Serialize, JsonSchema)]
+pub struct Rename {
+    pub project: String,
+    pub from: String,
+    pub to: String,
+    pub from_url: String,
+    pub to_url: String,
+    pub type_sha256: String,
+    pub from_statement_sha256: Option<String>,
+    pub to_statement_sha256: Option<String>,
+    /// The commit `from` was last listed at, and the commit of the run that showed the rename.
+    pub from_commit: Option<String>,
+    pub commit: Option<String>,
+    pub verification: VerificationRef,
+    pub recorded_at: String,
+    /// True while `from_url` redirects to `to_url`; false once a later commit declares `from`
+    /// again.
+    pub redirects: bool,
+}
+
+/// Renames, oldest first.
+#[derive(Serialize, JsonSchema)]
+pub struct RenameList {
+    pub items: Vec<Rename>,
+    pub total: i64,
+    /// Pass back as `cursor` for the next page; null on the last one.
+    pub next_cursor: Option<String>,
+    pub note: &'static str,
+}
+
 /// One theorem with everything QED knows about it.
 #[derive(Serialize, JsonSchema)]
 pub struct TheoremRecord {
@@ -261,7 +357,7 @@ pub struct TheoremRecord {
     pub slug: String,
     pub url: String,
     pub api_url: String,
-    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked"]))]
+    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked", "renamed"]))]
     pub status: String,
     /// The declaration as Lean checked it. For a disproof, the solution's theorem, which states
     /// the negation of `name`'s statement.
@@ -321,6 +417,17 @@ pub struct TheoremRecord {
     pub runs: Vec<TheoremRun>,
     /// The SVG badge of the theorem's status.
     pub badge: String,
+    /// The project's own `deprecated` attribute on the declaration; null when it has none.
+    pub deprecated: Option<Deprecation>,
+    /// Names the theorem had at earlier commits.
+    pub former_names: Vec<FormerName>,
+    /// Statements the name had at earlier commits, each with its version address.
+    pub earlier_statements: Vec<EarlierStatement>,
+    /// Set when this record is an earlier statement (a version address); null for the current one.
+    pub version: Option<VersionOf>,
+    /// MCP only: the renamed theorem the request named, whose record this is now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirected_from: Option<TheoremRef>,
 }
 
 /// What a run checked.
@@ -569,7 +676,7 @@ pub struct SubmissionRun {
 pub struct CheckedTheorem {
     #[serde(flatten)]
     pub theorem: TheoremRef,
-    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked"]))]
+    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked", "renamed"]))]
     pub status: String,
     /// Why it is not listed; null when it is.
     pub reason: Option<&'static str>,

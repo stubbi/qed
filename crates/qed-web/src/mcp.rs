@@ -134,6 +134,22 @@ pub struct TheoremArgs {
     pub project: String,
     /// Full Lean name, such as Nat.Prime.two_le.
     pub name: String,
+    /// The SHA-256 of an earlier statement of the name, from earlier_statements: returns that
+    /// statement's record. Leave out for the current record.
+    pub statement: Option<String>,
+}
+
+/// Arguments of `list_renames`.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RenamesArgs {
+    /// A project slug, such as mathlib, in any letter case. Leave out for every project.
+    pub project: Option<String>,
+    /// Renames per page: 1 to 100, 50 by default.
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<i64>,
+    /// next_cursor from a previous call with the same project.
+    pub cursor: Option<String>,
 }
 
 /// Arguments of `list_project_theorems`.
@@ -253,7 +269,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "search_theorems",
-            "Search Lean theorems that QED verified, by a Lean name (whole, its start or its last part) or by words in names, statements and docstrings. Without a query, theorems come newest first. Each result has its statement, status, polarity, dates, non-standard axioms, the verification behind it, and summary: one sentence to report. polarity: disproof means QED verified that the statement the name refers to does not hold; report it as a disproof of that name, never as the name verified. QED ranks at most 2,000 matches by words; total_is_lower_bound says when more match, and next_cursor gives the next page.",
+            "Search Lean theorems that QED verified, by a Lean name (whole, its start or its last part) or by words in names, statements and docstrings. Without a query, theorems come newest first. Each result has its statement, status, polarity, dates, non-standard axioms, the verification behind it, deprecated (the project's own deprecation, with the replacement to use), and summary: one sentence to report. polarity: disproof means QED verified that the statement the name refers to does not hold; report it as a disproof of that name, never as the name verified. A deprecated theorem ranks below the others. QED ranks at most 2,000 matches by words; total_is_lower_bound says when more match, and next_cursor gives the next page.",
             input::<SearchArgs>(),
         )
         .with_title("Search verified theorems")
@@ -269,12 +285,20 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Has this been proved already?")),
         Tool::new(
             "get_theorem",
-            "One theorem: the fields search_theorems returns, and the exact Lean statement QED checked, each kernel's verdict and whether it counted, the axioms, the environment, its runs, the constants it uses and the listed theorems that use it. Every reference carries project and name. For polarity: disproof, statement is the negation of the named statement, and the record is a disproof of it. QED checked the Lean statement only.",
+            "One theorem: the fields search_theorems returns, and the exact Lean statement QED checked, each kernel's verdict and whether it counted, the axioms, the environment, its runs, the constants it uses and the listed theorems that use it. Every reference carries project and name. For polarity: disproof, statement is the negation of the named statement, and the record is a disproof of it. deprecated is the project's own deprecation of the name: use its replacement instead. A renamed theorem answers with the record of the name it continues under, and redirected_from names the old one. earlier_statements lists statements the name had at earlier commits; pass one's statement_sha256 as statement for its record. QED checked the Lean statement only.",
             input::<TheoremArgs>(),
         )
         .with_title("Get a theorem")
         .with_raw_output_schema(output::<r::TheoremRecord>())
         .with_annotations(read_only("Get a theorem")),
+        Tool::new(
+            "list_renames",
+            "Renames QED found in recorded runs, oldest first: a newer commit of a project no longer declared a name, and the same type continues under another name. The old name's address redirects to the new one while redirects is true. Mirrors and agents that keep theorem names follow this list. next_cursor gives the next page.",
+            input::<RenamesArgs>(),
+        )
+        .with_title("List renames")
+        .with_raw_output_schema(output::<r::RenameList>())
+        .with_annotations(read_only("List renames")),
         Tool::new(
             "list_project_theorems",
             "A project's verified theorems by date: new results first, or latest runs first. Use first_verified_after for what a project proved since a day.",
@@ -568,7 +592,19 @@ impl QedMcp {
             }
             "get_theorem" => {
                 let a: TheoremArgs = read_args(name, args)?;
-                done(api::theorem_json(st, &a.project, &a.name).await?)
+                done(api::theorem_json(st, &a.project, &a.name, a.statement.as_deref()).await?)
+            }
+            "list_renames" => {
+                let a: RenamesArgs = read_args(name, args)?;
+                done(
+                    api::renames_json(
+                        st,
+                        a.project.as_deref(),
+                        a.cursor.as_deref(),
+                        a.limit.unwrap_or(50),
+                    )
+                    .await?,
+                )
             }
             "list_project_theorems" => {
                 let a: ProjectTheoremsArgs = read_args(name, args)?;

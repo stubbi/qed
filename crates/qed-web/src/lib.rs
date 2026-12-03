@@ -61,6 +61,7 @@ pub fn app(st: Shared) -> Router {
         .route("/projects", get(api::list_projects))
         .route("/projects/{slug}", get(api::get_project))
         .route("/fields", get(api::list_fields))
+        .route("/renames", get(api::list_renames))
         .route("/submissions", post(api::post_submission))
         .route("/submissions/{id}", get(api::get_submission))
         .route("/check", post(api::post_check))
@@ -119,6 +120,7 @@ pub fn app(st: Shared) -> Router {
         .route("/data", get(pages::docs::data))
         .route("/data/theorems.jsonl", get(seo::export_theorems))
         .route("/data/log.jsonl", get(seo::export_log))
+        .route("/data/renames.jsonl", get(seo::export_renames))
         .route("/witness", get(pages::docs::witness))
         .route("/status", get(pages::docs::status))
         .route("/{page}", get(root_file))
@@ -262,14 +264,9 @@ async fn badge(
     Path((project, name)): Path<(String, String)>,
 ) -> Response {
     let name = name.strip_suffix(".svg").unwrap_or(&name).to_string();
-    let (status, polarity) =
-        match qed_core::read::theorems::detail(&st.db, &format!("{project}/{name}")).await {
-            Ok(Some(t)) => (t.status, t.polarity),
-            Ok(None) => ("unknown".into(), None),
-            Err(_) => {
-                return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response();
-            }
-        };
+    let Ok((status, polarity)) = badge_status(&st, &project, &name).await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response();
+    };
     (
         [
             (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
@@ -279,6 +276,26 @@ async fn badge(
         render::badge_svg(&status, polarity.as_deref()),
     )
         .into_response()
+}
+
+/// The status a badge shows: the theorem's, or for a renamed theorem the status of the name it
+/// continues under, so that a badge in a README keeps working after a rename.
+async fn badge_status(
+    st: &Shared,
+    project: &str,
+    name: &str,
+) -> Result<(String, Option<String>), sqlx::Error> {
+    use qed_core::read::{theorems, versions};
+    let Some(t) = theorems::detail(&st.db, &format!("{project}/{name}")).await? else {
+        return Ok(("unknown".into(), None));
+    };
+    if t.status == "renamed"
+        && let Some(to) = versions::current_name(&st.db, t.project_id, &t.name).await?
+        && let Some(n) = theorems::detail(&st.db, &format!("{}/{to}", t.project_slug)).await?
+    {
+        return Ok((n.status, n.polarity));
+    }
+    Ok((t.status, t.polarity))
 }
 
 async fn static_file(State(st): State<Shared>, Path(path): Path<String>) -> Response {

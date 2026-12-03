@@ -464,19 +464,22 @@ pub async fn export_theorems(State(st): State<Shared>) -> Response {
 }
 
 /// One line of the theorem export, as the query returns it.
-type ExportRow = (
-    uuid::Uuid,
-    String,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<Vec<String>>,
-    Option<chrono::DateTime<chrono::Utc>>,
-    Option<uuid::Uuid>,
-    Option<String>,
-    Option<String>,
-);
+#[derive(sqlx::FromRow)]
+struct ExportRow {
+    id: uuid::Uuid,
+    slug: String,
+    name: String,
+    status: String,
+    type_text: Option<String>,
+    module: Option<String>,
+    axioms: Option<Vec<String>>,
+    last_verified_at: Option<chrono::DateTime<chrono::Utc>>,
+    verification_id: Option<uuid::Uuid>,
+    attestation_sha256: Option<String>,
+    polarity: Option<String>,
+    #[sqlx(flatten)]
+    deprecated: qed_core::read::theorems::Deprecated,
+}
 
 fn async_stream(
     db: sqlx::PgPool,
@@ -488,7 +491,9 @@ fn async_stream(
             return None;
         }
         let rows: Result<Vec<ExportRow>, _> = sqlx::query_as(
-            "select t.id, t.slug, t.name, t.status, d.type_text, d.module, d.axioms, t.last_verified_at, t.latest_verification_id, v.attestation_sha256, t.polarity
+            "select t.id, t.slug, t.name, t.status, d.type_text, d.module, d.axioms, t.last_verified_at,
+                    t.latest_verification_id as verification_id, v.attestation_sha256, t.polarity,
+                    d.deprecated, d.deprecated_since, d.deprecated_replacement
              from theorems t left join declarations d on d.id = t.latest_declaration_id left join verifications v on v.id = t.latest_verification_id
              where t.status = any($1) and t.visibility = 'public' and ($2::uuid is null or t.id > $2) order by t.id limit 2000",
         )
@@ -498,12 +503,14 @@ fn async_stream(
         .await;
         match rows {
             Ok(rows) if !rows.is_empty() => {
-                let last = rows.last().map(|r| r.0);
+                let last = rows.last().map(|r| r.id);
                 let mut chunk = String::new();
-                for (_, slug, name, status, ty, module, axioms, at, vid, ah, polarity) in rows {
-                    chunk.push_str(&json!({"slug": slug, "name": name, "status": status, "polarity": polarity, "type": ty, "module": module, "axioms": axioms,
-                        "verified_at": at.as_ref().map(util::rfc3339), "verification_id": vid, "attestation_sha256": ah,
-                        "url": format!("{origin}{}", util::slug_path(&slug))}).to_string());
+                for r in rows {
+                    chunk.push_str(&json!({"slug": r.slug, "name": r.name, "status": r.status, "polarity": r.polarity, "type": r.type_text,
+                        "module": r.module, "axioms": r.axioms, "verified_at": r.last_verified_at.as_ref().map(util::rfc3339),
+                        "verification_id": r.verification_id, "attestation_sha256": r.attestation_sha256,
+                        "deprecated": crate::responses::Deprecation::of(&r.deprecated),
+                        "url": format!("{origin}{}", util::slug_path(&r.slug))}).to_string());
                     chunk.push('\n');
                 }
                 Some((Ok(chunk), (db, listed, origin, last, false)))
@@ -513,6 +520,47 @@ fn async_stream(
         }
     })
     .boxed()
+}
+
+/// `/data/renames.jsonl`: every public rename, oldest first, one a line, as the API's
+/// `GET /api/v1/renames` gives each. Read in pages of 2,000 by keyset.
+pub async fn export_renames(State(st): State<Shared>) -> Response {
+    let stream = futures::stream::unfold(
+        (st, None::<qed_core::read::versions::RenameKey>, false),
+        |(st, after, done)| async move {
+            if done {
+                return None;
+            }
+            match qed_core::read::versions::page(&st.db, None, after, 2000).await {
+                Ok(rows) if !rows.is_empty() => {
+                    let next = rows.last().map(qed_core::read::versions::RenameKey::of);
+                    let mut chunk = String::new();
+                    for r in &rows {
+                        chunk.push_str(&json!(crate::api::rename_json(&st, r)).to_string());
+                        chunk.push('\n');
+                    }
+                    Some((Ok(chunk), (st, next, false)))
+                }
+                Ok(_) => None,
+                Err(e) => Some((Err(std::io::Error::other(e.to_string())), (st, after, true))),
+            }
+        },
+    )
+    .boxed();
+    let mut r = Response::new(Body::from_stream(stream));
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-ndjson; charset=utf-8"),
+    );
+    r.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
+    r.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("inline; filename=\"qed-renames.jsonl\""),
+    );
+    r
 }
 
 /// `/data/log.jsonl`: the whole log, one entry a line.

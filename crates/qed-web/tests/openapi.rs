@@ -137,6 +137,15 @@ async fn answers_match_the_generated_schemas() {
         get("/api/v1/projects/mathlib"),
         get("/api/v1/projects/nope"),
         get("/api/v1/fields"),
+        get("/api/v1/renames"),
+        get("/api/v1/renames?project=qed-dev-renames&limit=1"),
+        get("/api/v1/renames?project=nope"),
+        get("/api/v1/theorems/qed-dev-renames/Renames.add_zero%27"),
+        get(&format!(
+            "/api/v1/theorems/qed-dev-renames/Renames.two_eq?statement={}",
+            qed_core::sha256_hex("statement\n2 = 1 + 1".as_bytes())
+        )),
+        get("/api/v1/theorems/qed-dev-renames/Renames.two_eq?statement=xyz"),
         get(&format!("/api/v1/submissions/{submission}")),
         get("/api/v1/submissions/00000000-0000-4000-8000-00000000ffff"),
         get("/api/v1/statements/find?statement=theorem+t+(n+:+%E2%84%95)+:+n+%2B+0+%3D+n"),
@@ -270,6 +279,7 @@ async fn answers_match_the_generated_schemas() {
             json!({"statement": "theorem t (p : ℕ) (hp : p.Prime) : 2 ≤ p"}),
         ),
         ("get_theorem", json!({"project": project, "name": name})),
+        ("list_renames", json!({"limit": 5})),
         (
             "list_project_theorems",
             json!({"project": "mathlib", "limit": 2}),

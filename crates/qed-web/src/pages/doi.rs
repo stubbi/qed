@@ -9,7 +9,7 @@ use qed_doi::{DoiStore, EntryKind, PgDoiStore};
 use super::PageError;
 use crate::api::ApiError;
 use crate::state::Shared;
-use crate::util::{seg, slug_path};
+use crate::util::{seg, theorem_path};
 
 /// The page a DOI names, if QED still shows it publicly.
 pub async fn target(st: &Shared, doi: &str) -> Result<Option<String>, PageError> {
@@ -24,38 +24,13 @@ pub async fn target(st: &Shared, doi: &str) -> Result<Option<String>, PageError>
     };
     let path = match row.entry.kind {
         // A DOI names a statement (ADR 0002: a changed statement is a new entry with a new DOI).
-        // While the theorem still states it, the DOI resolves to the theorem's page; after a
-        // change, to the newest public run of the theorem's own project that passed a declaration
-        // of that name and statement without `sorry` (SEC2-03).
-        EntryKind::Theorem => {
-            let found: Option<(String, Option<String>)> = sqlx::query_as(
-                "select slug, statement_sha256 from theorems where id = $1 and visibility = 'public'",
-            )
-            .bind(row.entry.id)
-            .fetch_optional(&st.db)
-            .await?;
-            match found {
-                Some((slug, Some(now))) if now == row.entry.subject => Some(slug_path(&slug)),
-                Some(_) => sqlx::query_scalar::<_, uuid::Uuid>(
-                    "select v.id from theorems t
-                     join declarations d on d.statement_sha256 = $2
-                          and (d.name = t.name or (t.kind = 'pair' and d.uses @> array[t.name]))
-                          and not ('sorryAx' = any(d.axioms))
-                     join verifications v on v.id = d.verification_id
-                     left join candidates c on c.id = v.candidate_id
-                     left join builds b on b.id = v.build_id
-                     where t.id = $1 and v.result = 'pass' and v.visibility = 'public'
-                       and coalesce(c.project_id, b.project_id) = t.project_id
-                     order by v.finished_at desc limit 1",
-                )
-                .bind(row.entry.id)
-                .bind(&row.entry.subject)
-                .fetch_optional(&st.db)
-                .await?
-                .map(|v| format!("/v/{v}")),
-                None => None,
-            }
-        }
+        // While the theorem still states it, the DOI resolves to the theorem's address. After a
+        // rename, to the new name while that name states it. Otherwise to the version address of
+        // that statement (docs/web.md, "Renames and earlier statements"), which shows the newest
+        // public run of the theorem's own project that listed the name with that statement without
+        // `sorry` (SEC2-03), and which `read::versions::record_run` finds for this resolver and for
+        // the page alike.
+        EntryKind::Theorem => theorem_target(st, row.entry.id, &row.entry.subject).await?,
         EntryKind::ProjectVersion => sqlx::query_scalar::<_, String>(
             "select slug from projects where id = $1 and visibility = 'public'",
         )
@@ -65,6 +40,50 @@ pub async fn target(st: &Shared, doi: &str) -> Result<Option<String>, PageError>
         .map(|slug| format!("/p/{}/b/{}", seg(&slug), seg(&row.entry.subject))),
     };
     Ok(path)
+}
+
+/// Where a theorem's DOI for `statement` leads, if anywhere public.
+async fn theorem_target(
+    st: &Shared,
+    id: uuid::Uuid,
+    statement: &str,
+) -> Result<Option<String>, PageError> {
+    use qed_core::read::versions;
+    let found: Option<(uuid::Uuid, String, String, String, Option<String>, String)> = sqlx::query_as(
+        "select t.project_id, p.slug, t.name, t.status, t.statement_sha256, t.kind from theorems t
+         join projects p on p.id = t.project_id and p.visibility = 'public'
+         where t.id = $1 and t.visibility = 'public'",
+    )
+    .bind(id)
+    .fetch_optional(&st.db)
+    .await?;
+    let Some((project_id, project, name, status, now, kind)) = found else {
+        return Ok(None);
+    };
+    if status == "renamed" {
+        if let Some(to) = versions::current_name(&st.db, project_id, &name).await? {
+            let states: Option<Option<String>> = sqlx::query_scalar(&format!(
+                "select statement_sha256 from theorems where project_id = $1 and name = $2
+                   and status in {} and visibility = 'public'",
+                qed_core::read::LISTED_SQL
+            ))
+            .bind(project_id)
+            .bind(&to)
+            .fetch_optional(&st.db)
+            .await?;
+            if states.flatten().as_deref() == Some(statement) {
+                return Ok(Some(theorem_path(&project, &to)));
+            }
+        }
+    } else if now.as_deref() == Some(statement) {
+        return Ok(Some(theorem_path(&project, &name)));
+    }
+    let pair = kind == "pair";
+    Ok(
+        versions::record_run(&st.db, project_id, &name, statement, pair)
+            .await?
+            .map(|_| super::theorem::version_path(&project, &name, statement)),
+    )
 }
 
 /// `GET /doi/{doi}`.

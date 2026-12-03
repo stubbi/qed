@@ -3,16 +3,18 @@
 use std::collections::HashMap;
 
 use askama::Template;
-use axum::extract::{Path, State};
-use axum::http::HeaderMap;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use qed_core::read::kernels;
 use qed_core::read::theorems::{self, TheoremDetail, TheoremLink};
+use qed_core::read::versions;
 use qed_core::read::{fields, is_standard_axiom};
+use serde::Deserialize;
 
 use super::{
-    Chrome, Mark, Meta, PageError, PageResult, breadcrumb_ld, html, markdown, marks, strip_html,
-    wants_markdown,
+    Chrome, Mark, Meta, PageError, PageResult, breadcrumb_ld, html, markdown, marks, redirect,
+    strip_html, wants_markdown,
 };
 use crate::render;
 use crate::state::Shared;
@@ -58,6 +60,43 @@ pub struct AxiomView {
     pub name: String,
     pub statement: Option<String>,
     pub meaning: Option<&'static str>,
+}
+
+/// The source's own `deprecated` attribute, shown as the project's.
+pub struct DeprecationView {
+    pub since: Option<String>,
+    pub replacement: Option<String>,
+    /// The replacement's page, when QED lists it in the same project.
+    pub replacement_href: Option<String>,
+}
+
+/// A name the theorem had at an earlier commit.
+pub struct FormerNameView {
+    pub name: String,
+    /// The old record's version address, when the old name now names something else. While the
+    /// old address redirects here there is nothing else to link.
+    pub href: Option<String>,
+    /// The commit that no longer declared the old name.
+    pub commit_short: Option<String>,
+}
+
+/// An earlier statement of the theorem, at its version address.
+pub struct EarlierView {
+    pub href: String,
+    pub statement: String,
+    pub commit_short: Option<String>,
+    pub date: String,
+    pub date_iso: String,
+}
+
+/// What a version page says about the record it shows.
+pub struct VersionView {
+    pub statement_sha256: String,
+    /// The current record of the name, or of the name it continues under.
+    pub current_href: String,
+    pub current_name: String,
+    /// One sentence on the name today: renamed, restated, or no longer listed.
+    pub now: String,
 }
 
 /// One model review, in the words docs/reviews.md allows.
@@ -146,6 +185,14 @@ pub struct TheoremPage {
     pub api_href: String,
     pub md_href: String,
     pub pair: bool,
+    /// The declaration's `deprecated` attribute.
+    pub deprecation: Option<DeprecationView>,
+    /// Names the theorem had before, from renames QED derived.
+    pub former_names: Vec<FormerNameView>,
+    /// Statements the name had at earlier commits, each at its version address.
+    pub earlier: Vec<EarlierView>,
+    /// Set on a version page: an earlier statement of the name.
+    pub version: Option<VersionView>,
 }
 
 #[derive(Template)]
@@ -162,26 +209,54 @@ pub struct UnlistedPage {
     pub reason: Option<String>,
 }
 
+/// The query a theorem address takes: `statement` names an earlier statement by its SHA-256.
+#[derive(Debug, Default, Deserialize)]
+pub struct TheoremQuery {
+    pub statement: Option<String>,
+}
+
+/// How long a client keeps a redirect from a renamed address: a later commit may declare the old
+/// name again.
+pub const RENAMED_MAX_AGE: u32 = 3600;
+
 pub async fn get(
     State(st): State<Shared>,
     Path((project, name)): Path<(String, String)>,
+    Query(q): Query<TheoremQuery>,
     headers: HeaderMap,
 ) -> Response {
     let path = util::theorem_path(&project, &name);
-    match inner(&st, &project, &name, &headers).await {
+    match inner(&st, &project, &name, q.statement.as_deref(), &headers).await {
         Ok(r) => r,
         Err(e) => e.render(&st, &path),
     }
 }
 
-async fn inner(st: &Shared, project: &str, name: &str, headers: &HeaderMap) -> PageResult {
+/// A version address: `/t/{project}/{name}?statement={sha256}`.
+pub fn version_path(project: &str, name: &str, statement: &str) -> String {
+    format!(
+        "{}?statement={}",
+        util::theorem_path(project, name),
+        util::q(statement)
+    )
+}
+
+async fn inner(
+    st: &Shared,
+    project: &str,
+    name: &str,
+    statement: Option<&str>,
+    headers: &HeaderMap,
+) -> PageResult {
     let mut as_markdown = wants_markdown(headers);
+    let mut md_suffix = false;
     let mut found = theorems::detail(&st.db, &format!("{project}/{name}")).await?;
     if found.is_none()
         && let Some(stem) = name.strip_suffix(".md")
     {
         found = theorems::detail(&st.db, &format!("{project}/{stem}")).await?;
         as_markdown = found.is_some();
+        md_suffix = found.is_some();
     }
     let Some(t) = found else {
         let filters = qed_core::read::search::Filters::default();
@@ -206,11 +281,28 @@ async fn inner(st: &Shared, project: &str, name: &str, headers: &HeaderMap) -> P
             links,
         ));
     };
+    if let Some(h) = statement {
+        return version(st, &t, h, as_markdown).await;
+    }
+    // A renamed address answers 301 to the name the same type continues under.
+    if t.status == "renamed"
+        && let Some(to) = versions::current_name(&st.db, t.project_id, &t.name).await?
+    {
+        let mut to_path = util::theorem_path(&t.project_slug, &to);
+        if md_suffix {
+            to_path.push_str(".md");
+        }
+        return Ok(redirect(
+            StatusCode::MOVED_PERMANENTLY,
+            &to_path,
+            RENAMED_MAX_AGE,
+        ));
+    }
     let listed = t.status == "verified" || t.status == "conditional";
     if !listed {
         return Ok(unlisted(st, &t));
     }
-    let page = build(st, &t).await?;
+    let page = build(st, &t, None).await?;
     if as_markdown {
         return Ok(markdown(
             theorem_markdown(st, &t, &page),
@@ -219,6 +311,59 @@ async fn inner(st: &Shared, project: &str, name: &str, headers: &HeaderMap) -> P
         ));
     }
     Ok(html(&page, None))
+}
+
+/// The page of an earlier statement of a theorem. The current statement redirects to the theorem's
+/// own address; a statement no public run of the project listed under the name is a 404.
+async fn version(st: &Shared, t: &TheoremDetail, statement: &str, as_markdown: bool) -> PageResult {
+    let h = statement.trim().to_ascii_lowercase();
+    let path = util::theorem_path(&t.project_slug, &t.name);
+    if !qed_core::read::search::is_sha256(&h) {
+        return Err(PageError::NotFound {
+            what: format!("{h} is not a statement hash"),
+            hint: format!(
+                "A version address names a statement by its SHA-256, 64 hexadecimal digits. The current record of {} is linked below.",
+                t.name
+            ),
+            links: vec![(format!("{} in {}", t.name, t.project_name), path)],
+        });
+    }
+    let listed = t.status == "verified" || t.status == "conditional";
+    if listed && t.statement_sha256.as_deref() == Some(h.as_str()) {
+        return Ok(redirect(StatusCode::FOUND, &path, 300));
+    }
+    let Some(v) = versions::version_detail(&st.db, &t.slug, &h).await? else {
+        return Err(PageError::NotFound {
+            what: format!("QED has no earlier statement of {} with this hash", t.name),
+            hint: "Only statements that a passing run of the project listed under this name have version addresses. The current record is linked below.".into(),
+            links: vec![(format!("{} in {}", t.name, t.project_name), path)],
+        });
+    };
+    let renamed_to = match t.status.as_str() {
+        "renamed" => versions::current_name(&st.db, t.project_id, &t.name).await?,
+        _ => None,
+    };
+    let now = match (&renamed_to, listed) {
+        (Some(to), _) => format!("{} is now called {to}.", t.name),
+        (None, true) => format!("{} states something else now.", t.name),
+        (None, false) => format!("QED does not list {} now.", t.name),
+    };
+    let current_name = renamed_to.unwrap_or_else(|| t.name.clone());
+    let view = VersionView {
+        statement_sha256: h,
+        current_href: util::theorem_path(&t.project_slug, &current_name),
+        current_name,
+        now,
+    };
+    let page = build(st, &v, Some(view)).await?;
+    if as_markdown {
+        return Ok(markdown(
+            theorem_markdown(st, &v, &page),
+            &page.meta.canonical,
+            Some("noindex, follow"),
+        ));
+    }
+    Ok(html(&page, Some("noindex, follow")))
 }
 
 fn unlisted(st: &Shared, t: &TheoremDetail) -> Response {
@@ -282,9 +427,65 @@ fn link_view(l: &TheoremLink) -> LinkView {
     }
 }
 
-/// Build the page's view model. Shared with the markdown form.
-pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageError> {
-    let path = util::theorem_path(&t.project_slug, &t.name);
+/// The deprecation, former names and earlier statements a theorem page and its record show.
+pub struct History {
+    pub deprecation: Option<qed_core::deprecation::Deprecation>,
+    /// The replacement's slug, when QED lists it in the same project.
+    pub replacement_slug: Option<String>,
+    pub former: Vec<versions::RenameRow>,
+    pub earlier: Vec<versions::Version>,
+}
+
+/// Read a theorem's [`History`]. A version record has no former names and no earlier statements of
+/// its own: its notice links the current record, which has them.
+pub async fn history(
+    st: &crate::state::AppState,
+    t: &TheoremDetail,
+    is_version: bool,
+) -> Result<History, sqlx::Error> {
+    let deprecation = t.deprecated.get();
+    let replacement_slug = match deprecation.as_ref().and_then(|d| d.replacement.as_deref()) {
+        Some(r) if versions::listed_now(&st.db, t.project_id, r).await? => {
+            Some(format!("{}/{r}", t.project_slug))
+        }
+        _ => None,
+    };
+    if is_version {
+        return Ok(History {
+            deprecation,
+            replacement_slug,
+            former: vec![],
+            earlier: vec![],
+        });
+    }
+    Ok(History {
+        deprecation,
+        replacement_slug,
+        former: versions::former_names(&st.db, t.project_id, &t.name, 10).await?,
+        earlier: versions::earlier(
+            &st.db,
+            t.project_id,
+            &t.name,
+            t.statement_sha256.as_deref(),
+            t.kind_is_pair(),
+            10,
+        )
+        .await?,
+    })
+}
+
+/// Build the page's view model. Shared with the markdown form. `version` is set for an earlier
+/// statement's page.
+pub async fn build(
+    st: &Shared,
+    t: &TheoremDetail,
+    version: Option<VersionView>,
+) -> Result<TheoremPage, PageError> {
+    let path = match &version {
+        Some(v) => version_path(&t.project_slug, &t.name, &v.statement_sha256),
+        None => util::theorem_path(&t.project_slug, &t.name),
+    };
+    let hist = history(st, t, version.is_some()).await?;
     let uses = t.uses.clone().unwrap_or_default();
     let dep_links = theorems::by_names(&st.db, &uses, t.project_id).await?;
     let mut links: HashMap<String, String> = HashMap::new();
@@ -596,8 +797,23 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
     if t.status == "conditional" {
         description.push_str(&format!(" Conditional on {}.", other_axioms.join(", ")));
     }
+    if version.is_some() {
+        description = format!(
+            "An earlier statement of {} in {}, verified by QED on {}. Lean statement: {}",
+            t.name,
+            t.project_name,
+            verified_on,
+            util::clip(t.type_text.as_deref().unwrap_or(""), 140)
+        );
+    }
     let mut meta = Meta::new(st, &path, &heading, &description);
-    meta.title = format!("{} · {} · QED", heading, t.project_name);
+    meta.title = match &version {
+        Some(_) => format!("{} (earlier statement) · {} · QED", heading, t.project_name),
+        None => format!("{} · {} · QED", heading, t.project_name),
+    };
+    if version.is_some() {
+        meta = meta.noindex();
+    }
     meta.og_type = "article";
     meta.og_image = st.cfg.url(&format!(
         "/og/t/{}/{}.png",
@@ -608,7 +824,15 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         "QED. {} in {}, verified on {}.",
         heading, t.project_name, verified_on
     );
-    meta.markdown = Some(format!("{path}.md"));
+    let md_href = match &version {
+        Some(v) => format!(
+            "{}.md?statement={}",
+            util::theorem_path(&t.project_slug, &t.name),
+            util::q(&v.statement_sha256)
+        ),
+        None => format!("{path}.md"),
+    };
+    meta.markdown = Some(md_href.clone());
     let ld = serde_json::json!({
         "@context": "https://schema.org",
         "@graph": [
@@ -738,8 +962,39 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             util::seg(&t.project_slug),
             util::seg(&t.name)
         ),
-        md_href: format!("{path}.md"),
+        md_href,
         pair,
+        deprecation: hist.deprecation.map(|d| DeprecationView {
+            since: d.since,
+            replacement_href: hist.replacement_slug.as_deref().map(util::slug_path),
+            replacement: d.replacement,
+        }),
+        former_names: hist
+            .former
+            .iter()
+            .map(|r| FormerNameView {
+                name: r.from_name.clone(),
+                href: match (&r.from_status, &r.from_statement_sha256) {
+                    (Some(s), Some(h)) if s != "renamed" => {
+                        Some(version_path(&t.project_slug, &r.from_name, h))
+                    }
+                    _ => None,
+                },
+                commit_short: r.commit.as_deref().map(|c| util::short(c, 12)),
+            })
+            .collect(),
+        earlier: hist
+            .earlier
+            .iter()
+            .map(|e| EarlierView {
+                href: version_path(&t.project_slug, &t.name, &e.statement_sha256),
+                statement: util::clip(super::list_statement(&e.type_text), 120),
+                commit_short: e.commit.as_deref().map(|c| util::short(c, 12)),
+                date: util::day(&e.finished_at),
+                date_iso: util::rfc3339(&e.finished_at),
+            })
+            .collect(),
+        version,
     })
 }
 
@@ -956,6 +1211,51 @@ fn theorem_markdown(st: &Shared, t: &TheoremDetail, p: &TheoremPage) -> String {
             .map(|c| format!(", commit {c}"))
             .unwrap_or_default()
     ));
+    if let Some(v) = &p.version {
+        md.push_str(&format!(
+            "{}\n\n",
+            version_sentence(&t.name, &t.project_name, p, v, &|h| st.cfg.url(h))
+        ));
+    }
+    if let Some(d) = &p.deprecation {
+        md.push_str(&format!(
+            "{}\n\n",
+            deprecation_sentence(&t.project_name, d, &|h| st.cfg.url(h))
+        ));
+    }
+    for f in &p.former_names {
+        md.push_str(&format!(
+            "Formerly `{}` in {}{}.{}\n\n",
+            f.name,
+            t.project_name,
+            f.commit_short
+                .as_deref()
+                .map(|c| format!(", renamed at commit {c}"))
+                .unwrap_or_default(),
+            f.href
+                .as_deref()
+                .map(|h| format!(" The old record: {}", st.cfg.url(h)))
+                .unwrap_or_default()
+        ));
+    }
+    if !p.earlier.is_empty() {
+        md.push_str(&format!(
+            "{} had other statements at earlier commits:\n\n",
+            t.name
+        ));
+        for e in &p.earlier {
+            md.push_str(&format!(
+                "- {}{}: {}\n",
+                e.date,
+                e.commit_short
+                    .as_deref()
+                    .map(|c| format!(", commit {c}"))
+                    .unwrap_or_default(),
+                st.cfg.url(&e.href)
+            ));
+        }
+        md.push('\n');
+    }
     md.push_str("QED checked this Lean statement. It did not check whether the statement means what its authors or any informal text say.\n\n");
     md.push_str(&format!(
         "## Statement\n\n```lean\n{}\n```\n\n",
@@ -1014,6 +1314,50 @@ fn theorem_markdown(st: &Shared, t: &TheoremDetail, p: &TheoremPage) -> String {
     md
 }
 
+/// "Deprecated in Mathlib since 2025-01-15. Use `Nat.foo`." for the markdown form.
+fn deprecation_sentence(
+    project: &str,
+    d: &DeprecationView,
+    url: &dyn Fn(&str) -> String,
+) -> String {
+    let mut out = format!("Deprecated in {project}");
+    if let Some(s) = &d.since {
+        out.push_str(&format!(" since {s}"));
+    }
+    out.push('.');
+    if let Some(r) = &d.replacement {
+        out.push_str(&format!(" Use `{r}`"));
+        if let Some(h) = &d.replacement_href {
+            out.push_str(&format!(" ({})", url(h)));
+        }
+        out.push('.');
+    }
+    out.push_str(" (From the project's own `deprecated` attribute.)");
+    out
+}
+
+/// What a version page says first, for the markdown form.
+fn version_sentence(
+    name: &str,
+    project: &str,
+    p: &TheoremPage,
+    v: &VersionView,
+    url: &dyn Fn(&str) -> String,
+) -> String {
+    let at = if p.commit_short.is_empty() {
+        String::new()
+    } else {
+        format!(" at commit {}", p.commit_short)
+    };
+    format!(
+        "This is an earlier statement of {name} in {project}, last verified by QED on {}{at}. {} The current record of {}: {}",
+        p.verified_on,
+        v.now,
+        v.current_name,
+        url(&v.current_href)
+    )
+}
+
 /// Escape a string for an HTML attribute; used by the template for data attributes.
 pub fn attr(s: &str) -> String {
     esc(s)
@@ -1031,7 +1375,7 @@ pub async fn markdown_for(
     if t.status != "verified" && t.status != "conditional" {
         return Ok(None);
     }
-    match build(st, &t).await {
+    match build(st, &t, None).await {
         Ok(page) => Ok(Some(theorem_markdown(st, &t, &page))),
         Err(PageError::Db(e)) => Err(e),
         Err(_) => Ok(None),

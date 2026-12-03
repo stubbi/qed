@@ -1,0 +1,364 @@
+//! Theorem links through renames and deprecations (issue 6), on the seed's `qed-dev-renames`
+//! fixture: a renamed address answers 301 on every surface, the new name and the old record link
+//! each other, an earlier statement keeps its version address, sitemaps and lists hold current
+//! addresses only, DOIs follow the same addresses, and a deprecated alias ranks below its
+//! replacement. Needs `DATABASE_URL`.
+
+mod common;
+
+use axum::http::{StatusCode, header};
+use common::*;
+use serde_json::{Value, json};
+
+const P: &str = "qed-dev-renames";
+
+fn location(r: &Resp) -> Option<&str> {
+    r.headers
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+}
+
+async fn api(a: &App, uri: &str) -> (StatusCode, Value) {
+    let r = a
+        .req("GET", uri, &[("accept", "application/json")], None)
+        .await;
+    (
+        r.status,
+        serde_json::from_str(&r.body).unwrap_or(Value::Null),
+    )
+}
+
+async fn mcp_tool(a: &App, name: &str, arguments: Value) -> Value {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": name, "arguments": arguments}});
+    let r = a
+        .req(
+            "POST",
+            "/mcp",
+            &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/event-stream"),
+            ],
+            Some(&body.to_string()),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{name}: {}", r.body);
+    let v: Value = serde_json::from_str(&r.body).expect("json");
+    v["result"]["structuredContent"].clone()
+}
+
+fn names(v: &Value) -> Vec<String> {
+    v["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| i["name"].as_str().map(String::from))
+        .collect()
+}
+
+#[tokio::test]
+async fn links_survive_renames_and_deprecations() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+
+    // A renamed address answers 301 to the new name, as a page, as markdown and over the API,
+    // for a bounded time: a later commit may declare the old name again.
+    let r = a.get(&format!("/t/{P}/Renames.add_zero%27")).await;
+    assert_eq!(r.status, StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(location(&r), Some("/t/qed-dev-renames/Renames.add_zero"));
+    assert_eq!(
+        r.headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("public, max-age=3600")
+    );
+    let r = a.get(&format!("/t/{P}/Renames.zero_add_old.md")).await;
+    assert_eq!(location(&r), Some("/t/qed-dev-renames/Renames.zero_add.md"));
+    let r = a
+        .req(
+            "GET",
+            &format!("/api/v1/theorems/{P}/Renames.zero_add_old"),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(
+        location(&r),
+        Some("https://qed.so/api/v1/theorems/qed-dev-renames/Renames.zero_add")
+    );
+    let moved: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(
+        (moved["reason"].as_str(), moved["to"]["name"].as_str()),
+        (Some("renamed"), Some("Renames.zero_add"))
+    );
+    let r = a.get(&format!("/badge/{P}/Renames.add_zero%27.svg")).await;
+    assert!(
+        r.body.contains("QED: verified"),
+        "a badge follows the rename"
+    );
+
+    // The new name says what it was called; the old name is in no list, search or sitemap.
+    let page = a.get(&format!("/t/{P}/Renames.add_zero")).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.body
+            .contains("Formerly <code>Renames.add_zero&#39;</code> in QED renames example"),
+        "{}",
+        page.body
+    );
+    let (_, list) = api(&a, &format!("/api/v1/theorems?project={P}&limit=100")).await;
+    let listed = names(&list);
+    assert!(
+        listed.contains(&"Renames.add_zero".to_string()),
+        "{listed:?}"
+    );
+    assert!(
+        !listed
+            .iter()
+            .any(|n| n == "Renames.add_zero'" || n == "Renames.zero_add_old"),
+        "{listed:?}"
+    );
+    let (_, found) = api(&a, "/api/v1/theorems?q=zero_add_old").await;
+    assert!(!names(&found).contains(&"Renames.zero_add_old".to_string()));
+    let index = a.get("/sitemap.xml").await;
+    let mut shards = String::new();
+    for loc in index.body.split("<loc>").skip(1) {
+        let url = loc.split("</loc>").next().unwrap_or_default();
+        if let Some(path) = url
+            .split("qed.so")
+            .nth(1)
+            .filter(|p| p.contains("theorems"))
+        {
+            shards.push_str(&a.get(path).await.body);
+        }
+    }
+    assert!(
+        shards.contains("/t/qed-dev-renames/Renames.add_zero<"),
+        "current addresses are in the sitemap"
+    );
+    assert!(
+        !shards.contains("Renames.add_zero%27"),
+        "a renamed address is not"
+    );
+    assert!(!shards.contains("statement="), "nor is a version address");
+
+    // A deprecated alias: the page says so in the project's words and links the replacement;
+    // items and records carry it.
+    let page = a.get(&format!("/t/{P}/Renames.mul_one%27")).await;
+    assert!(page.body.contains("<b>Deprecated</b> in QED renames example since 2026-11-25. Use <a href=\"/t/qed-dev-renames/Renames.mul_one\"><code>Renames.mul_one</code></a>."), "{}", page.body);
+    let (_, rec) = api(&a, &format!("/api/v1/theorems/{P}/Renames.mul_one%27")).await;
+    assert_eq!(
+        rec["deprecated"],
+        json!({"since": "2026-11-25", "replacement": "Renames.mul_one"})
+    );
+    let (_, rec) = api(&a, &format!("/api/v1/theorems/{P}/Renames.mul_one")).await;
+    assert_eq!(rec["deprecated"], Value::Null);
+
+    // A deprecated alias ranks below its replacement: in search, even when its own name is asked
+    // for, and in statement lookups.
+    for q in ["Renames.mul_one'", "mul_one"] {
+        let (_, v) = api(
+            &a,
+            &format!("/api/v1/theorems?project={P}&q={}", qed_web::util::q(q)),
+        )
+        .await;
+        let got = names(&v);
+        let rep = got.iter().position(|n| n == "Renames.mul_one");
+        let alias = got.iter().position(|n| n == "Renames.mul_one'");
+        assert!(rep.is_some() && rep < alias, "{q}: {got:?}");
+        let item = &v["items"][alias.unwrap()];
+        assert_eq!(item["deprecated"]["replacement"], "Renames.mul_one");
+    }
+    let statement = qed_core::sha256_hex("statement\n∀ (n : Nat), n * 1 = n".as_bytes());
+    let (_, m) = api(
+        &a,
+        &format!("/api/v1/statements/find?statement_sha256={statement}"),
+    )
+    .await;
+    let exact: Vec<&str> = m["exact"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["name"].as_str())
+        .collect();
+    assert_eq!(exact, ["Renames.mul_one", "Renames.mul_one'"]);
+
+    // An earlier statement keeps its version address, and the two pages link each other.
+    let (_, rec) = api(&a, &format!("/api/v1/theorems/{P}/Renames.two_eq")).await;
+    let earlier = &rec["earlier_statements"][0];
+    let h = earlier["statement_sha256"].as_str().unwrap().to_string();
+    assert_eq!(earlier["statement"], "theorem Renames.two_eq : 2 = 1 + 1");
+    assert_eq!(rec["version"], Value::Null);
+    let version = format!("/t/{P}/Renames.two_eq?statement={h}");
+    let current = a.get(&format!("/t/{P}/Renames.two_eq")).await;
+    assert!(current.body.contains(&format!("href=\"{version}\"")));
+    let old = a.get(&version).await;
+    assert_eq!(old.status, StatusCode::OK);
+    check_head(&version, &old, false);
+    assert!(
+        old.body
+            .contains("This is an earlier statement of Renames.two_eq")
+    );
+    assert!(
+        old.body
+            .contains("<a href=\"/t/qed-dev-renames/Renames.two_eq\">The current record")
+    );
+    assert!(old.body.contains("2 = 1 + 1") && !old.body.contains("2 = 0 + 2"));
+    assert_eq!(
+        attr(&old.body, "<link rel=\"canonical\" href=\""),
+        Some(format!("https://qed.so{version}").as_str())
+    );
+    let (s, v) = api(
+        &a,
+        &format!("/api/v1/theorems/{P}/Renames.two_eq?statement={h}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        (
+            v["statement"].as_str(),
+            v["listed"].as_bool(),
+            v["version"]["current"]["name"].as_str()
+        ),
+        (
+            Some("theorem Renames.two_eq : 2 = 1 + 1"),
+            Some(false),
+            Some("Renames.two_eq")
+        )
+    );
+    // The current statement's version address is the theorem's own address.
+    let now = rec["statement_sha256"].as_str().unwrap();
+    let r = a
+        .get(&format!("/t/{P}/Renames.two_eq?statement={now}"))
+        .await;
+    assert_eq!(
+        (r.status, location(&r)),
+        (StatusCode::FOUND, Some("/t/qed-dev-renames/Renames.two_eq"))
+    );
+    let r = a
+        .get(&format!(
+            "/t/{P}/Renames.two_eq?statement={}",
+            "ab".repeat(32)
+        ))
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = a.get(&format!("/t/{P}/Renames.two_eq?statement=xyz")).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let (s, e) = api(
+        &a,
+        &format!("/api/v1/theorems/{P}/Renames.two_eq?statement=xyz"),
+    )
+    .await;
+    assert_eq!(
+        (s, e["error"]["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("bad_request"))
+    );
+    let (s, e) = api(
+        &a,
+        &format!(
+            "/api/v1/theorems/{P}/Renames.two_eq?statement={}",
+            "ab".repeat(32)
+        ),
+    )
+    .await;
+    assert_eq!(
+        (s, e["error"]["code"].as_str()),
+        (StatusCode::NOT_FOUND, Some("not_found"))
+    );
+    assert!(
+        e["error"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("earlier_statements")
+    );
+
+    // MCP has no redirect: a renamed name gives the new record and says which name was asked for.
+    let rec = mcp_tool(
+        &a,
+        "get_theorem",
+        json!({"project": P, "name": "Renames.add_zero'"}),
+    )
+    .await;
+    assert_eq!(rec["name"], "Renames.add_zero");
+    assert_eq!(rec["redirected_from"]["name"], "Renames.add_zero'");
+    assert_eq!(rec["former_names"][0]["name"], "Renames.add_zero'");
+    let rec = mcp_tool(
+        &a,
+        "get_theorem",
+        json!({"project": P, "name": "Renames.two_eq", "statement": h}),
+    )
+    .await;
+    assert_eq!(rec["version"]["statement_sha256"], h.as_str());
+
+    // The renames list, page by page, over REST and MCP, and as a file.
+    let (_, first) = api(&a, &format!("/api/v1/renames?project={P}&limit=1")).await;
+    assert_eq!(first["total"], 2);
+    assert_eq!(first["items"][0]["from"], "Renames.add_zero'");
+    assert_eq!(first["items"][0]["redirects"], true);
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let (_, second) = api(
+        &a,
+        &format!("/api/v1/renames?project={P}&limit=1&cursor={cursor}"),
+    )
+    .await;
+    assert_eq!(second["items"][0]["from"], "Renames.zero_add_old");
+    assert_eq!(second["next_cursor"], Value::Null);
+    let (s, _) = api(&a, "/api/v1/renames?since=2026-01-01").await;
+    assert_eq!(
+        s,
+        StatusCode::BAD_REQUEST,
+        "an unknown parameter is refused"
+    );
+    let m = mcp_tool(&a, "list_renames", json!({"project": P})).await;
+    assert_eq!(m["items"].as_array().map(Vec::len), Some(2));
+    let file = a.get("/data/renames.jsonl").await;
+    let lines: Vec<Value> = file
+        .body
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[1]["to"], "Renames.zero_add");
+    let export = a.get("/data/theorems.jsonl").await;
+    let alias: Value = export
+        .body
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|v| v["name"] == "Renames.mul_one'")
+        .unwrap();
+    assert_eq!(alias["deprecated"]["replacement"], "Renames.mul_one");
+
+    // DOIs follow the same addresses: a renamed theorem's DOI leads to the new name while it
+    // states the same; an earlier statement's DOI leads to its version address.
+    for (doi, name, subject) in [
+        (
+            "10.82995/qed.2612.ren01",
+            "Renames.add_zero'",
+            "∀ (n : Nat), n + 0 = n",
+        ),
+        ("10.82995/qed.2612.ren02", "Renames.two_eq", "2 = 1 + 1"),
+    ] {
+        sqlx::query(
+            "insert into dois (id, doi, entry_kind, entry_id, subject, state, next_attempt_at, reserved_at,
+                               registered_at, updated_at)
+             select gen_random_uuid(), $1, 'theorem', t.id, $3, 'registered', now(), now(), now(), now()
+             from theorems t join projects p on p.id = t.project_id where p.slug = $4 and t.name = $2",
+        )
+        .bind(doi)
+        .bind(name)
+        .bind(qed_core::sha256_hex(format!("statement\n{subject}").as_bytes()))
+        .bind(P)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    let r = a.get("/doi/10.82995/qed.2612.ren01").await;
+    assert_eq!(location(&r), Some("/t/qed-dev-renames/Renames.add_zero"));
+    let r = a.get("/doi/10.82995/qed.2612.ren02").await;
+    assert_eq!(location(&r), Some(version.as_str()));
+    db.drop().await;
+}

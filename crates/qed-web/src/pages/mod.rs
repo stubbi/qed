@@ -381,6 +381,19 @@ pub fn markdown(body: String, canonical: &str, robots: Option<&str>) -> Response
 }
 
 /// True when the client asked for markdown in `Accept`.
+/// A redirect to a path on this site. `max_age` bounds how long clients keep it: an address that
+/// moved can be taken again by a later commit (docs/web.md, "Renames and earlier statements").
+pub fn redirect(status: StatusCode, location: &str, max_age: u32) -> Response {
+    let mut r = status.into_response();
+    if let Ok(v) = HeaderValue::from_str(location) {
+        r.headers_mut().insert(header::LOCATION, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&format!("public, max-age={max_age}")) {
+        r.headers_mut().insert(header::CACHE_CONTROL, v);
+    }
+    r
+}
+
 pub fn wants_markdown(headers: &HeaderMap) -> bool {
     headers
         .get(header::ACCEPT)

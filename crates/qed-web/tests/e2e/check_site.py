@@ -44,6 +44,15 @@ if disproof:
     pages["theorem-disproof"] = "/t/" + disproof["slug"].split("/", 1)[0] + "/" + urllib.parse.quote(disproof["name"], safe=".'")
     refuted = disproof["statement"].split(": ¬", 1)[-1]
     pages["statement-disproved"] = "/search?mode=statement&statement=" + urllib.parse.quote(refuted)
+# Renames and earlier statements (issue 6): a deprecated alias, a renamed address (followed to the
+# new name, which says what it was called), a theorem with an earlier statement, and that statement's
+# version page.
+pages["theorem-deprecated"] = "/t/qed-dev-renames/Renames.mul_one%27"
+pages["theorem-renamed"] = "/t/qed-dev-renames/Renames.zero_add_old"
+pages["theorem-earlier"] = "/t/qed-dev-renames/Renames.two_eq"
+two_eq = json.loads(urllib.request.urlopen(base + "/api/v1/theorems/qed-dev-renames/Renames.two_eq").read())
+if two_eq.get("earlier_statements"):
+    pages["theorem-version"] = "/t/qed-dev-renames/Renames.two_eq?statement=" + two_eq["earlier_statements"][0]["statement_sha256"]
 widths = [390, 1280] if quick else [320, 390, 768, 1280, 1920]
 themes = ["light", "dark"]
 failures = []

@@ -26,6 +26,7 @@ pub const PATHS: &[(&str, &str)] = &[
     ("get", "/api/v1/projects"),
     ("get", "/api/v1/projects/{slug}"),
     ("get", "/api/v1/fields"),
+    ("get", "/api/v1/renames"),
     ("post", "/api/v1/submissions"),
     ("get", "/api/v1/submissions/{id}"),
     ("post", "/api/v1/check"),
@@ -134,6 +135,8 @@ pub fn document(origin: &str) -> Value {
     };
     let page = s.out::<r::TheoremList>();
     let record = s.out::<r::TheoremRecord>();
+    let moved = s.out::<r::Moved>();
+    let renames = s.out::<r::RenameList>();
     let verification = s.out::<r::VerificationRecord>();
     let head = s.out::<r::LogHead>();
     let entries = s.out::<r::LogEntryPage>();
@@ -173,8 +176,23 @@ pub fn document(origin: &str) -> Value {
         }},
         "/api/v1/theorems/{project}/{name}": {"get": {
             "tags": ["theorems"], "operationId": "getTheorem", "summary": "One theorem with its statement, kernels, axioms, environment and runs",
-            "parameters": [path_param("project", "Project slug"), path_param("name", "Full Lean name, percent-encoded")],
-            "responses": with(json!({"200": ok("The theorem", record), "404": err("QED has no theorem by that name in that project")}))
+            "description": "The current record of a theorem. With statement, the record of an earlier statement of the name (its version address); the current statement gives the current record. A renamed theorem answers 301 to the name the same type continues under.",
+            "parameters": [path_param("project", "Project slug"), path_param("name", "Full Lean name, percent-encoded"), query("statement", "SHA-256 of an earlier statement, from earlier_statements", hash.clone())],
+            "responses": with(json!({
+                "200": ok("The theorem, or one of its earlier statements with version set", record),
+                "301": {"description": "Renamed: Location is the new name's record, and the body says so", "headers": {"Location": {"description": "The new name's api_url", "schema": {"type": "string"}}}, "content": {"application/json": {"schema": moved}}},
+                "404": err("QED has no theorem by that name in that project, or no earlier statement with that hash")
+            }))
+        }},
+        "/api/v1/renames": {"get": {
+            "tags": ["theorems"], "operationId": "listRenames", "summary": "Renames QED found in recorded runs, oldest first",
+            "description": "A newer commit of a project no longer declared a name, and the same type continues under another name. The old address redirects while redirects is true. Mirrors follow this list; /data/renames.jsonl holds all of it.",
+            "parameters": [
+                query("project", "A project slug, such as mathlib", json!({"type": "string"})),
+                query("limit", "At most 100", json!({"type": "integer", "minimum": 1, "maximum": 100, "default": 50})),
+                query("cursor", "next_cursor from the previous page", json!({"type": "string"}))
+            ],
+            "responses": with(json!({"200": ok("A page of renames", renames), "404": err("No such project")}))
         }},
         "/api/v1/verifications/{id}": {"get": {
             "tags": ["verifications"], "operationId": "getVerification", "summary": "One verification run with its steps, attestation and files",

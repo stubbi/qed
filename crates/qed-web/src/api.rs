@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use qed_core::read::{
     self, fields, kernels, log as qlog, registry, runs, search, stats, submissions, theorems,
-    verifications,
+    verifications, versions,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -227,6 +227,8 @@ const PARAMS: &[(&str, &[&str])] = &[
         &["statement", "type_sha256", "statement_sha256", "limit"],
     ),
     ("/log/entries", &["after", "limit"]),
+    ("/theorems/{project}/{*name}", &["statement"]),
+    ("/renames", &["project", "cursor", "limit"]),
 ];
 
 /// Refuse query parameters an endpoint does not take, naming the ones it does.
@@ -561,7 +563,7 @@ pub struct TheoremItem {
     pub slug: String,
     pub url: String,
     pub api_url: String,
-    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked"]))]
+    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked", "renamed"]))]
     pub status: String,
     /// The declaration as Lean checked it: `theorem Name binders : type`. For a disproof, the
     /// solution's theorem, which states the negation of `name`'s statement.
@@ -589,6 +591,8 @@ pub struct TheoremItem {
     /// One sentence to report: what QED verified and when. For a disproof it says "a disproof of
     /// {name}", never that {name} was verified; for a conditional theorem it names the axioms.
     pub summary: String,
+    /// The project's own `deprecated` attribute; null when it has none. Use the replacement.
+    pub deprecated: Option<r::Deprecation>,
 }
 
 /// A run another record points to.
@@ -674,6 +678,7 @@ pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
             &util::day_opt(&r.last_verified_at),
             &nonstandard,
         ),
+        deprecated: r::Deprecation::of(&r.deprecated),
     }
 }
 
@@ -732,12 +737,52 @@ pub async fn similar_in_meaning(
         .collect())
 }
 
-/// The full JSON of a theorem, shared with MCP.
+/// What a theorem's address answers: its record, or where a renamed theorem continues.
+pub enum TheoremAnswer {
+    Record(Box<r::TheoremRecord>),
+    Moved(Box<r::Moved>),
+}
+
+/// The full JSON of a theorem, shared with MCP. A renamed theorem gives the record of the name it
+/// continues under, with `redirected_from` set: MCP has no redirect.
 pub async fn theorem_json(
     st: &AppState,
     project: &str,
     name: &str,
+    statement: Option<&str>,
 ) -> Result<r::TheoremRecord, ApiError> {
+    match theorem_answer(st, project, name, statement).await? {
+        TheoremAnswer::Record(rec) => Ok(*rec),
+        TheoremAnswer::Moved(m) => {
+            let mut rec = match theorem_answer(st, &m.to.project, &m.to.name, None).await? {
+                TheoremAnswer::Record(rec) => *rec,
+                TheoremAnswer::Moved(_) => {
+                    return Err(ApiError::not_found(
+                        format!(
+                            "{} was renamed, and QED could not follow the rename.",
+                            m.from.name
+                        ),
+                        format!(
+                            "Search with GET /api/v1/theorems?q={}.",
+                            util::q(&m.to.name)
+                        ),
+                    ));
+                }
+            };
+            rec.redirected_from = Some(m.from);
+            Ok(rec)
+        }
+    }
+}
+
+/// A theorem's record, the record of one of its earlier statements (`statement`, a SHA-256), or,
+/// for a renamed theorem, where it continues.
+pub async fn theorem_answer(
+    st: &AppState,
+    project: &str,
+    name: &str,
+    statement: Option<&str>,
+) -> Result<TheoremAnswer, ApiError> {
     let p = resolve_project(st, project).await?;
     let Some(t) = theorems::detail(&st.db, &format!("{}/{name}", p.slug)).await? else {
         let near = nearby(st, Some(&p.slug), name).await?;
@@ -756,9 +801,89 @@ pub async fn theorem_json(
         .suggest(near));
     };
     let listed = read::LISTED.contains(&t.status.as_str());
+    if let Some(h) = statement {
+        let h = h.trim().to_ascii_lowercase();
+        if !search::is_sha256(&h) {
+            return Err(ApiError::bad_request(
+                format!("statement {h} is not a SHA-256."),
+                "Give statement as 64 hexadecimal digits: a statement_sha256 from earlier_statements, or leave it out for the current record.",
+            ));
+        }
+        if !(listed && t.statement_sha256.as_deref() == Some(h.as_str())) {
+            let Some(v) = versions::version_detail(&st.db, &t.slug, &h).await? else {
+                return Err(ApiError::not_found(
+                    format!("QED has no earlier statement {h} of {} in {}.", t.name, p.slug),
+                    format!(
+                        "GET /api/v1/theorems/{}/{} is the current record; its earlier_statements list the statements with records.",
+                        util::seg(&p.slug),
+                        util::seg(&t.name)
+                    ),
+                )
+                .mcp(format!(
+                    "Call get_theorem without statement for the current record of {}; its earlier_statements list the statements with records.",
+                    t.name
+                )));
+            };
+            let current_name = match t.status.as_str() {
+                "renamed" => versions::current_name(&st.db, t.project_id, &t.name)
+                    .await?
+                    .unwrap_or_else(|| t.name.clone()),
+                _ => t.name.clone(),
+            };
+            let now = if current_name != t.name {
+                format!("{} is now called {current_name}.", t.name)
+            } else if listed {
+                format!("{} states something else now.", t.name)
+            } else {
+                format!("QED does not list {} now.", t.name)
+            };
+            let version = r::VersionOf {
+                statement_sha256: h.clone(),
+                current: theorem_ref(st, &t.project_slug, &current_name),
+                note: format!(
+                    "This is an earlier statement of {}, verified by QED on {}{}. {now} `current` is the current record.",
+                    t.name,
+                    util::day_opt(&v.last_verified_at),
+                    v.commit()
+                        .map(|c| format!(" at commit {}", util::short(&c, 12)))
+                        .unwrap_or_default()
+                ),
+            };
+            return Ok(TheoremAnswer::Record(Box::new(
+                record_of(st, &v, Some(version)).await?,
+            )));
+        }
+    }
+    if t.status == "renamed"
+        && let Some(to) = versions::current_name(&st.db, t.project_id, &t.name).await?
+    {
+        return Ok(TheoremAnswer::Moved(Box::new(r::Moved {
+            from: theorem_ref(st, &t.project_slug, &t.name),
+            to: theorem_ref(st, &t.project_slug, &to),
+            reason: "renamed",
+            note: format!(
+                "A newer commit of {} no longer declares {}, and the same type continues as {to}. Use {to}.",
+                t.project_name, t.name
+            ),
+        })));
+    }
+    Ok(TheoremAnswer::Record(Box::new(
+        record_of(st, &t, None).await?,
+    )))
+}
+
+/// The record of a theorem as `t` holds it: its current record, or with `version` an earlier one.
+async fn record_of(
+    st: &AppState,
+    t: &theorems::TheoremDetail,
+    version: Option<r::VersionOf>,
+) -> Result<r::TheoremRecord, ApiError> {
+    let listed = version.is_none() && read::LISTED.contains(&t.status.as_str());
+    let shown = version.is_some() || listed;
     let ks = kernels::from_json(t.kernels.as_ref().unwrap_or(&Value::Null));
     let tally = kernels::tally(&ks);
     let disproof = read::is_disproof(t.polarity.as_deref());
+    let hist = crate::pages::theorem::history(st, t, version.is_some()).await?;
     let uses = t.uses.clone().unwrap_or_default();
     let deps = theorems::by_names(&st.db, &uses, t.project_id).await?;
     let (dependents, dep_total) = theorems::dependents(&st.db, &t.name, 50).await?;
@@ -772,15 +897,28 @@ pub async fn theorem_json(
     .await?;
     let axioms = t.axioms.clone().unwrap_or_default();
     let kind = t.kind.clone().unwrap_or_else(|| "theorem".into());
-    let at = theorem_ref(st, &t.project_slug, &t.name);
+    let mut at = theorem_ref(st, &t.project_slug, &t.name);
+    if let Some(v) = &version {
+        let page =
+            crate::pages::theorem::version_path(&t.project_slug, &t.name, &v.statement_sha256);
+        at.url = st.cfg.url(&page);
+        at.api_url = st.cfg.url(&format!(
+            "/api/v1/theorems{}",
+            page.trim_start_matches("/t")
+        ));
+    }
     let (doi, reviews) = match &t.statement_sha256 {
-        Some(h) if listed => (
+        Some(h) if shown => (
             read::trust::theorem_doi(&st.db, t.id, h).await?,
             read::trust::model_reviews(&st.db, t.id, h).await?,
         ),
         _ => (None, vec![]),
     };
     let note = match t.status.as_str() {
+        _ if version.is_some() => version
+            .as_ref()
+            .map(|v| v.note.clone())
+            .unwrap_or_default(),
         "verified" | "conditional" if disproof => format!(
             "This is a disproof of {}: QED checked the solution's theorem, which states the negation of {}'s statement, as `statement` shows. It did not check whether any statement means what its authors or any informal text say.",
             t.name, t.name
@@ -955,6 +1093,47 @@ pub async fn theorem_json(
             util::seg(&t.project_slug),
             util::seg(&t.name)
         )),
+        deprecated: r::Deprecation::of(&t.deprecated),
+        former_names: hist
+            .former
+            .iter()
+            .map(|f| r::FormerName {
+                name: f.from_name.clone(),
+                commit: f.commit.clone(),
+                renamed_at: util::rfc3339(&f.recorded_at),
+                old_record_url: match (&f.from_status, &f.from_statement_sha256) {
+                    (Some(s), Some(h)) if s != "renamed" => Some(st.cfg.url(
+                        &crate::pages::theorem::version_path(&t.project_slug, &f.from_name, h),
+                    )),
+                    _ => None,
+                },
+            })
+            .collect(),
+        earlier_statements: hist
+            .earlier
+            .iter()
+            .map(|e| {
+                let page = crate::pages::theorem::version_path(
+                    &t.project_slug,
+                    &t.name,
+                    &e.statement_sha256,
+                );
+                r::EarlierStatement {
+                    statement_sha256: e.statement_sha256.clone(),
+                    statement: crate::render::lean_statement("theorem", &t.name, &e.type_text),
+                    url: st.cfg.url(&page),
+                    api_url: st.cfg.url(&format!(
+                        "/api/v1/theorems{}",
+                        page.trim_start_matches("/t")
+                    )),
+                    verification: verification_ref(st, e.verification_id),
+                    last_verified_at: util::rfc3339(&e.finished_at),
+                    commit: e.commit.clone(),
+                }
+            })
+            .collect(),
+        version,
+        redirected_from: None,
     })
 }
 
@@ -1001,12 +1180,110 @@ pub async fn nearby(
         .collect())
 }
 
-/// `GET /api/v1/theorems/{project}/{name}`
+/// The query `GET /api/v1/theorems/{project}/{name}` takes.
+#[derive(Debug, Default, Deserialize)]
+pub struct TheoremQuery {
+    pub statement: Option<String>,
+}
+
+/// `GET /api/v1/theorems/{project}/{name}`. A renamed theorem answers 301 to the name it continues
+/// under, with the move as the body.
 pub async fn get_theorem(
     State(st): State<Shared>,
     Path((project, name)): Path<(String, String)>,
+    ApiQuery(q): ApiQuery<TheoremQuery>,
 ) -> ApiResult {
-    ok(theorem_json(&st, &project, &name).await?)
+    match theorem_answer(&st, &project, &name, q.statement.as_deref()).await? {
+        TheoremAnswer::Record(rec) => ok(*rec),
+        TheoremAnswer::Moved(m) => {
+            let mut resp = (StatusCode::MOVED_PERMANENTLY, Json(&m)).into_response();
+            if let Ok(v) = HeaderValue::from_str(&m.to.api_url) {
+                resp.headers_mut().insert(header::LOCATION, v);
+            }
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=3600"),
+            );
+            Ok(resp)
+        }
+    }
+}
+
+/// The query `GET /api/v1/renames` takes.
+#[derive(Debug, Default, Deserialize)]
+pub struct RenamesQuery {
+    pub project: Option<String>,
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+}
+
+/// Renames QED derived from recorded runs, oldest first, in one project or all. Shared with MCP.
+pub async fn renames_json(
+    st: &AppState,
+    project: Option<&str>,
+    cursor: Option<&str>,
+    limit: i64,
+) -> Result<r::RenameList, ApiError> {
+    let limit = limit_of(Some(limit), 50)?;
+    let project = match project.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(slug) => Some(resolve_project(st, slug).await?),
+        None => None,
+    };
+    let after = match cursor_decode(cursor, 'm')? {
+        Some(k) => Some(versions::RenameKey::decode(&k).ok_or_else(bad_cursor)?),
+        None => None,
+    };
+    let pid = project.as_ref().map(|p| p.id);
+    let mut rows = versions::page(&st.db, pid, after, limit + 1).await?;
+    let more = rows.len() as i64 > limit;
+    rows.truncate(limit as usize);
+    let next_cursor = if more {
+        rows.last()
+            .map(|r| cursor_encode('m', &versions::RenameKey::of(r).encode()))
+    } else {
+        None
+    };
+    Ok(r::RenameList {
+        total: versions::count(&st.db, pid).await?,
+        items: rows.iter().map(|x| rename_json(st, x)).collect(),
+        next_cursor,
+        note: "Each rename comes from recorded runs: a newer commit no longer declared from, and the same type continues as to. from_url redirects to to_url while redirects is true.",
+    })
+}
+
+/// One rename as the API, MCP and the data export give it.
+pub fn rename_json(st: &AppState, x: &versions::RenameRow) -> r::Rename {
+    r::Rename {
+        project: x.project_slug.clone(),
+        from: x.from_name.clone(),
+        to: x.to_name.clone(),
+        from_url: st
+            .cfg
+            .url(&util::theorem_path(&x.project_slug, &x.from_name)),
+        to_url: st.cfg.url(&util::theorem_path(&x.project_slug, &x.to_name)),
+        type_sha256: x.type_sha256.clone(),
+        from_statement_sha256: x.from_statement_sha256.clone(),
+        to_statement_sha256: x.to_statement_sha256.clone(),
+        from_commit: x.from_commit.clone(),
+        commit: x.commit.clone(),
+        verification: verification_ref(st, x.verification_id),
+        recorded_at: util::rfc3339(&x.recorded_at),
+        redirects: x.from_status.as_deref() == Some("renamed"),
+    }
+}
+
+/// `GET /api/v1/renames`
+pub async fn list_renames(
+    State(st): State<Shared>,
+    ApiQuery(q): ApiQuery<RenamesQuery>,
+) -> ApiResult {
+    ok(renames_json(
+        &st,
+        q.project.as_deref(),
+        q.cursor.as_deref(),
+        q.limit.unwrap_or(50),
+    )
+    .await?)
 }
 
 /// The full JSON of a verification, or of a run QED has not sealed yet, shared with MCP.
@@ -1661,6 +1938,9 @@ pub fn not_listed_reason(status: &str) -> Option<&'static str> {
         "incomplete" => Some("The proof uses sorry."),
         "unchecked" => Some(
             "Fewer kernels accepted it than QED's listing rule needs. The run shows each kernel's verdict.",
+        ),
+        "renamed" => Some(
+            "A newer commit of the project no longer declares this name, and the same type continues under another name. The address leads there.",
         ),
         _ => Some("QED has not finished a run that judges it."),
     }

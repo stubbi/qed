@@ -81,18 +81,20 @@ async fn dois_resolve_and_reviews_stay_opinions() {
     let r = a.get(&format!("/doi/{}", DOI.to_uppercase())).await;
     assert_eq!(r.status, StatusCode::FOUND, "DOIs are case-insensitive");
 
-    // A DOI of a statement the theorem no longer has resolves to the run that listed that
-    // statement, never to the page of a different statement.
-    let (other, vid): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(
-        "select t.id, t.latest_verification_id from theorems t
+    // A DOI of a statement the theorem no longer has resolves to that statement's version
+    // address, which shows the run that listed it, never to the page of a different statement.
+    let (other, vid, other_project, other_name): (uuid::Uuid, uuid::Uuid, String, String) =
+        sqlx::query_as(
+            "select t.id, t.latest_verification_id, p.slug, t.name from theorems t
+         join projects p on p.id = t.project_id
          where t.status = 'verified' and t.visibility = 'public' and t.id <> $1
            and t.latest_declaration_id is not null and t.latest_verification_id is not null
          order by t.slug limit 1",
-    )
-    .bind(id)
-    .fetch_one(&db.pool)
-    .await
-    .expect("another verified theorem");
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("another verified theorem");
     let old = "ef".repeat(32);
     sqlx::query(
         "update declarations d set statement_sha256 = $2, name = t.name from theorems t
@@ -123,13 +125,26 @@ async fn dois_resolve_and_reviews_stay_opinions() {
     .execute(&db.pool)
     .await
     .expect("doi of the old statement");
+    let version = format!(
+        "{}?statement={old}",
+        qed_web::util::theorem_path(&other_project, &other_name)
+    );
+    let shows_run = |body: &str, run: uuid::Uuid| {
+        body.contains(&format!("<a href=\"/v/{run}\">See the run</a>"))
+    };
     let r = a.get("/doi/10.82995/qed.2612.old01").await;
     assert_eq!(r.status, StatusCode::FOUND, "{}", r.body);
     assert_eq!(
         r.headers
             .get(header::LOCATION)
             .and_then(|v| v.to_str().ok()),
-        Some(format!("/v/{vid}").as_str())
+        Some(version.as_str())
+    );
+    let page = a.get(&version).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(
+        shows_run(&page.body, vid),
+        "the version page shows the run that listed the statement"
     );
     // SEC2-03: a newer passing run with a declaration of that name and statement counts only in
     // the theorem's own project, and only without `sorry`.
@@ -177,7 +192,12 @@ async fn dois_resolve_and_reviews_stay_opinions() {
             r.headers
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok()),
-            Some(format!("/v/{vid}").as_str()),
+            Some(version.as_str()),
+            "a decoy in the same project: {same_project}, axioms {axioms:?}"
+        );
+        let page = a.get(&version).await;
+        assert!(
+            shows_run(&page.body, vid) && !shows_run(&page.body, decoy),
             "a decoy in the same project: {same_project}, axioms {axioms:?}"
         );
     }

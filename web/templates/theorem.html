@@ -22,6 +22,25 @@
     </p>
     {%- if fixture %}<span class="tag fix">Development fixture</span>{% endif %}
   </div>
+  {%- if let Some(v) = version %}
+  <p class="note warn mt" role="note">This is an earlier statement of {{ name }} in {{ project }}, last verified by QED on <time datetime="{{ verified_iso }}">{{ verified_on }}</time>{% if !commit_short.is_empty() %} at commit <code>{{ commit_short }}</code>{% endif %}. {{ v.now }} <a href="{{ v.current_href }}">The current record of <code>{{ v.current_name }}</code></a></p>
+  {%- endif %}
+  {%- if let Some(d) = deprecation %}
+  <p class="note warn mt" role="note"><b>Deprecated</b> in {{ project }}{% if let Some(since) = d.since %} since {{ since }}{% endif %}.{% if let Some(r) = d.replacement %} Use {% if let Some(h) = d.replacement_href %}<a href="{{ h }}"><code>{{ r }}</code></a>{% else %}<code>{{ r }}</code>{% endif %}.{% endif %} <span class="small muted">From the project's own <code>deprecated</code> attribute.</span></p>
+  {%- endif %}
+  {%- for f in former_names %}
+  <p class="note plain mt" role="note">Formerly <code>{{ f.name }}</code> in {{ project }}{% if let Some(c) = f.commit_short %}, renamed at commit <code>{{ c }}</code>{% endif %}. {% if let Some(h) = f.href %}<code>{{ f.name }}</code> now names another statement, and <a href="{{ h }}">the old record</a> keeps its page.{% else %}The old address leads here.{% endif %}</p>
+  {%- endfor %}
+  {%- if !earlier.is_empty() %}
+  <div class="note plain mt" role="note">
+    <p>{{ name }} stated something else at earlier commits. Each earlier statement keeps its page.</p>
+    <ul class="links">
+    {%- for e in earlier %}
+      <li><a href="{{ e.href }}"><code>{{ e.statement }}</code></a> <span class="small muted">verified <time datetime="{{ e.date_iso }}">{{ e.date }}</time>{% if let Some(c) = e.commit_short %}, commit <code>{{ c }}</code>{% endif %}</span></li>
+    {%- endfor %}
+    </ul>
+  </div>
+  {%- endif %}
 </header>
 
 <div class="layout">
@@ -184,6 +203,7 @@
   <pre class="cmd wrapcode" tabindex="0" id="plain">{{ plain_cite }}</pre></div>
 </section>
 
+{%- if version.is_none() %}
 <section class="section stack" aria-labelledby="h-badge">
   <header><h2 id="h-badge">Badge</h2></header>
   <p class="badge-preview"><img src="{{ badge_url }}" alt="{{ badge_alt }}" height="20"></p>
@@ -193,6 +213,7 @@
   <pre class="cmd wrapcode" tabindex="0" id="bhtml">{{ badge_html }}</pre></div>
   <p class="small dim">The badge shows the theorem's current status and changes if a later run stops passing.</p>
 </section>
+{%- endif %}
 
 </div>
 

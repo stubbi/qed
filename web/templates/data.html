@@ -6,7 +6,8 @@
   <div class="tablewrap"><table class="stackable">
     <thead><tr><th>File</th><th>What it holds</th></tr></thead>
     <tbody>
-      <tr><td><a href="/data/theorems.jsonl"><code>/data/theorems.jsonl</code></a></td><td data-l="Holds">Every listed theorem, {{ listed }} today, one JSON object a line: name, project, status, Lean statement, module, axioms, the date of its latest run and that run's attestation hash.</td></tr>
+      <tr><td><a href="/data/theorems.jsonl"><code>/data/theorems.jsonl</code></a></td><td data-l="Holds">Every listed theorem, {{ listed }} today, one JSON object a line: name, project, status, Lean statement, module, axioms, the date of its latest run, that run's attestation hash, and the project's own deprecation of the name, if any.</td></tr>
+      <tr><td><a href="/data/renames.jsonl"><code>/data/renames.jsonl</code></a></td><td data-l="Holds">Every rename QED found in its runs, {{ renames }} today, oldest first: the project, the old and the new name, the type hash that continues, both commits, and whether the old address still redirects.</td></tr>
       <tr><td><a href="/data/log.jsonl"><code>/data/log.jsonl</code></a></td><td data-l="Holds">The attestation log, {{ entries }} entries: position, previous hash, attestation hash and entry hash.</td></tr>
       <tr><td><a href="/api"><code>/api/v1</code></a></td><td data-l="Holds">The same and more, page by page, as JSON.</td></tr>
     </tbody>
