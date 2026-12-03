@@ -8,7 +8,7 @@ least 24 px tall and wide, that focus is visible, that there is one h1, and runs
 
 Exit status 1 if any page fails a check. Needs Playwright for Python and Chrome.
 """
-import json, os, sys, urllib.request
+import json, os, sys, urllib.parse, urllib.request
 from playwright.sync_api import sync_playwright
 
 base, out, axe_path = sys.argv[1].rstrip("/"), sys.argv[2], sys.argv[3]
@@ -37,6 +37,13 @@ pages = {
     "theorem-pair": first("/p/open-math-agents", "/t/"),
     "statement": "/search?mode=statement&statement=theorem+t+(p+%3A+%E2%84%95)+(hp+%3A+p.Prime)+%3A+2+%E2%89%A4+p",
 }
+# A disproof's page, and the statement it refutes asked as "Already proved?", which lists it.
+pairs = json.loads(urllib.request.urlopen(base + "/api/v1/theorems?project=open-math-agents&limit=100").read())
+disproof = next((i for i in pairs["items"] if i.get("polarity") == "disproof"), None)
+if disproof:
+    pages["theorem-disproof"] = "/t/" + disproof["slug"].split("/", 1)[0] + "/" + urllib.parse.quote(disproof["name"], safe=".'")
+    refuted = disproof["statement"].split(": ¬", 1)[-1]
+    pages["statement-disproved"] = "/search?mode=statement&statement=" + urllib.parse.quote(refuted)
 widths = [390, 1280] if quick else [320, 390, 768, 1280, 1920]
 themes = ["light", "dark"]
 failures = []
