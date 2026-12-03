@@ -59,8 +59,9 @@ pub struct TheoremList {
     /// Pass back as `cursor`, with the same query and filters, for the next page. A cursor is a
     /// keyset position and stays valid as theorems are added.
     pub next_cursor: Option<String>,
-    /// With a query, on the first page: theorems PISA's search by meaning finds, with the same
-    /// filters.
+    /// With a query, on the first page, on a server that runs a Lean checker: theorems found by
+    /// meaning, with the same filters. Left out when the server has none (`GET /api/v1/status`,
+    /// `pisa.status` "not configured").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub similar_in_meaning: Option<Vec<MatchedItem>>,
     /// MCP only: what the listing means.

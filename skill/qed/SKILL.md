@@ -40,8 +40,10 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    - "No match": QED compared text only. This is not evidence that the statement is unproved.
      `similar` lists close statements with a score from 0 to 1.
    - `parsed: false`: the input does not read as Lean. Fix it and ask again.
-2. Call `search_theorems` for lemmas: a Lean name or its start, or words. `similar_in_meaning`
-   holds matches by meaning. Filter with `project`, `field` and `status`; page with `cursor`.
+2. Call `search_theorems` for lemmas: a Lean name or its start, or words. Filter with `project`,
+   `field` and `status`; page with `cursor`. A server that runs a Lean checker also returns
+   `similar_in_meaning`, matches by meaning. qed.so runs none at launch, so the field is absent
+   there. An absent or empty `similar_in_meaning` says nothing about what QED holds.
 3. Call `get_theorem` (`project`, `name`) before you depend on a result. Check `environment`
    (toolchain and package revisions) against your project, and `axioms`.
 
@@ -56,8 +58,9 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    `not_listed` holds the rest, each with its status and the reason it is not listed.
 3. If a run failed, call `get_verification` with the run's id and read `steps`. Call
    `get_step_log` for the failing step's output.
-4. For a quick check of one file without a listing, call `check_lean`. QED does not list or log
-   its answer.
+4. `check_lean` checks one file without a listing, on a server that runs a Lean checker. qed.so
+   runs none at launch: `tools/list` does not offer the tool, and a call answers `not_available`.
+   Submit a repository instead.
 
 Limits per client address: 300 MCP requests a minute, 20 submissions an hour, 10 Lean checks a
 minute. A refused call returns `isError` with code `rate_limited`.
@@ -136,7 +139,7 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | Tool | Use |
 | --- | --- |
 | `find_statement` | Has this statement been proved already |
-| `search_theorems` | Find theorems by name, words or meaning |
+| `search_theorems` | Find theorems by name or words |
 | `get_theorem` | One theorem with statement, axioms, kernels, environment, runs, uses, used-by, `doi` and `model_reviews` |
 | `list_project_theorems` | A project's theorems by date |
 | `list_projects`, `get_project` | Projects with verified theorems |
@@ -149,7 +152,7 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `list_sources` | Where QED reads candidates from |
 | `submit_repository` | Queue a repository at a commit for verification |
 | `get_submission` | Follow a submission |
-| `check_lean` | Check one file without a listing |
+| `check_lean` | Check one file without a listing; offered only where a Lean checker runs, not on qed.so at launch |
 
 Every tool checks its arguments against its input schema. A wrong type or a value out of range is
 refused with `bad_request`, and `next` lists the arguments the tool takes.

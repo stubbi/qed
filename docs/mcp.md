@@ -37,7 +37,7 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 
 | Tool | Title | `readOnlyHint` | What it does |
 | --- | --- | --- | --- |
-| `search_theorems` | Search verified theorems | true | A name (whole, its start or its last part), words, or PISA's search by meaning in `similar_in_meaning`; without `query`, newest first. `project`, `field`, `status`, `first_verified_after`, `verified_after`, `sort`, `limit` (1 to 50), `cursor`. At most 2,000 matches by words are ranked (`total_is_lower_bound`) |
+| `search_theorems` | Search verified theorems | true | A name (whole, its start or its last part) or words, and on a server with a Lean checker, PISA's search by meaning in `similar_in_meaning`; without `query`, newest first. `project`, `field`, `status`, `first_verified_after`, `verified_after`, `sort`, `limit` (1 to 50), `cursor`. At most 2,000 matches by words are ranked (`total_is_lower_bound`) |
 | `find_statement` | Has this been proved already? | true | A Lean statement, a statement hash or a type hash: exact matches by hash, then the same statement once the name, bound variable names and notation are set aside, then close statements with a score from 0 to 1. `disproved` lists verified theorems that state its negation (`match: negation`). `parsed: false` says the text does not read as Lean |
 | `get_theorem` | Get a theorem | true | The search item and the statement, hashes, author's docstring, each kernel's verdict and whether it counted, axioms, environment, runs, the constants it uses and the listed theorems that use it |
 | `list_project_theorems` | List a project's theorems | true | A project's theorems by first verification or last run, with the date filters |
@@ -53,7 +53,7 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `submit_repository` | Submit a repository | false | Queue a public repository at a full commit hash |
 | `submit_pair` | Submit a challenge and a solution (refused) | false | Refused with code `not_supported` until the worker can derive a pair's target from two files; `next` says to use `submit_repository` |
 | `get_submission` | Get a submission | true | State, queue position, runs, listed theorems, theorems a run checked and did not list with the reason, and `poll_after_seconds` while it runs |
-| `check_lean` | Check a Lean file | true | PISA's check of one file. QED does not list or log the answer |
+| `check_lean` | Check a Lean file | true | PISA's check of one file. QED does not list or log the answer. Listed only on a server with a Lean checker; qed.so runs none at launch, and a call answers `not_available` |
 
 Every tool checks its arguments against its `inputSchema` before it runs: an argument of the wrong
 type, outside its range, not in its list of values, missing, or unknown is refused with code
@@ -95,6 +95,9 @@ submit_pair	false	Submit a challenge and a solution (refused)
 get_submission	true	Get a submission
 check_lean	true	Check a Lean file
 ```
+
+The list above is from a server with a Lean checker configured. Without one, `check_lean` is not
+listed.
 
 A tool answers with `structuredContent` (the same JSON as the REST API) and the same JSON as text:
 

@@ -28,7 +28,7 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/fields` | Field and area ids with counts |
 | `POST /api/v1/submissions` | Queue a public repository at a commit. A challenge and a solution sent as text are refused with `not_supported` |
 | `GET /api/v1/submissions/{id}` | Where a submission stands, its runs, what it listed, and what a run checked but did not list, with the reason |
-| `POST /api/v1/check` | One Lean file checked by PISA. QED does not list or log the result |
+| `POST /api/v1/check` | One Lean file checked by PISA, on a server that runs a Lean checker. QED does not list or log the result. qed.so runs none at launch: it answers 503 `not_available` (see PISA below) |
 | `POST /api/v1/witness-runs` | A signed witness run (`qed.witness-run/v1`). `201` with the agreement; `422 unknown_witness` (the error's `next` says how to register a key) or `refused`; `409 duplicate` |
 | `GET /api/v1/status` | Database, PISA, queue, workers, candidates and the log head |
 | `GET /api/v1/version` | The version and commit the server was built from, and the images the deployment runs |
@@ -209,12 +209,21 @@ $ curl -s -X POST http://127.0.0.1:8791/api/v1/submissions -H 'content-type: app
 
 ## PISA
 
-`POST /api/v1/check` and the semantic part of search call the PISA server inside the cluster
-(`QED_PISA_URL`) through the `Pisa` trait in `crates/qed-web/src/pisa.rs`. Without that variable a
-fake answers, says so in every answer (`"version": "fake-pisa"`), and never runs Lean:
+`POST /api/v1/check` and search by meaning call a Lean checker, the PISA server at `QED_PISA_URL`,
+through the `Pisa` trait in `crates/qed-web/src/pisa.rs`. Without that variable the server has no
+checker, and nothing offers what it would do:
+
+- `POST /api/v1/check` answers 503 `not_available`, and MCP `check_lean` the same error;
+- MCP `tools/list` does not list `check_lean`, and `/mcp` and `/mcp.md` do not name it;
+- search answers leave `similar_in_meaning` out, and the search page and `/llms.txt` offer search
+  by names and words only;
+- `/api.md` marks `POST /api/v1/check` as not available;
+- `GET /api/v1/status` says `"pisa": {"status": "not configured"}`.
+
+qed.so runs no Lean checker at launch (ADR 0003: `qed-verify` is the only path to a verdict).
 
 ```console
 $ curl -s -X POST http://127.0.0.1:8791/api/v1/check -H 'content-type: application/json' \
-    -d '{"code": "theorem t : 1 + 1 = 2 := by sorry"}' | jq -c '{ok, reasons, version, note}'
-{"ok":false,"reasons":["axiom: the code uses sorryAx"],"version":"fake-pisa","note":"PISA checked this file. QED does not list or log the result."}
+    -d '{"code": "theorem t : 1 + 1 = 2 := by sorry"}' | jq -c '.error | {code, message}'
+{"code":"not_available","message":"This server has no Lean checker configured, so it cannot check a file."}
 ```

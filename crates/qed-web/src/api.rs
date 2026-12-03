@@ -685,7 +685,7 @@ pub async fn list_theorems(
     let page = theorem_page(&st, &q, 20).await?;
     let mut out = page_json(&st, &page);
     let text = q.q.clone().unwrap_or_default();
-    if q.cursor.is_none() && text.trim().len() >= 3 {
+    if q.cursor.is_none() && text.trim().len() >= 3 && st.pisa.configured() {
         out.similar_in_meaning = Some(similar_in_meaning(&st, &text, &q, &page.rows).await?);
     }
     ok(out)

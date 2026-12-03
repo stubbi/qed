@@ -9,7 +9,7 @@
   <header><h2 id="h-parts">Components</h2></header>
   <dl class="kv">
     <dt>Database</dt><dd>{% if db_ok %}<span class="tag ok">answering</span>{% else %}<span class="tag bad">not answering</span>{% endif %}</dd>
-    <dt>PISA</dt><dd>{% if pisa.fake %}<span class="tag">fake, for development</span>{% else if pisa.reachable %}<span class="tag ok">answering</span>{% else %}<span class="tag bad">not answering</span>{% endif %}{% if let Some(w) = pisa.workers %} {{ w }} workers{% endif %}{% if let Some(q) = pisa.queued %}, {{ q }} queued{% endif %}</dd>
+    <dt>PISA</dt><dd>{% if pisa.fake %}<span class="tag">fake, for development</span>{% else if pisa.status.as_deref() == Some("not configured") %}<span class="tag">not configured</span> Search by meaning and Lean checks are not offered.{% else if pisa.reachable %}<span class="tag ok">answering</span>{% else %}<span class="tag bad">not answering</span>{% endif %}{% if let Some(w) = pisa.workers %} {{ w }} workers{% endif %}{% if let Some(q) = pisa.queued %}, {{ q }} queued{% endif %}</dd>
     <dt>Last run finished</dt><dd>{{ last_run }}</dd>
     <dt>Runs in the last day</dt><dd>{{ runs_day }}</dd>
     <dt>Last signed head</dt><dd>{{ last_head }}</dd>

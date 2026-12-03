@@ -239,6 +239,16 @@ pub struct PairArgs {
 pub struct NoArgs {}
 
 /// The tools, in the order clients show them.
+/// The tools this server offers: every tool but `check_lean` when no Lean checker is configured.
+pub fn offered_tools(st: &crate::state::AppState) -> Vec<Tool> {
+    let checker = st.pisa.configured();
+    tools()
+        .into_iter()
+        .filter(|t| checker || t.name != "check_lean")
+        .collect()
+}
+
+/// Every tool QED has, configured or not.
 pub fn tools() -> Vec<Tool> {
     vec![
         Tool::new(
@@ -537,7 +547,7 @@ impl QedMcp {
                 let page = api::theorem_page(st, &req, 10).await?;
                 let mut out = api::page_json(st, &page);
                 let q = req.q.clone().unwrap_or_default();
-                if req.cursor.is_none() && q.trim().len() >= 3 {
+                if req.cursor.is_none() && q.trim().len() >= 3 && st.pisa.configured() {
                     out.similar_in_meaning =
                         Some(api::similar_in_meaning(st, &q, &req, &page.rows).await?);
                 }
@@ -673,7 +683,7 @@ impl QedMcp {
                 format!("There is no tool {other}."),
                 format!(
                     "Call tools/list. The tools are: {}.",
-                    tools()
+                    offered_tools(st)
                         .iter()
                         .map(|t| t.name.to_string())
                         .collect::<Vec<_>>()
@@ -706,7 +716,7 @@ impl ServerHandler for QedMcp {
         _r: Option<PaginatedRequestParams>,
         _c: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(tools()))
+        Ok(ListToolsResult::with_all_items(offered_tools(&self.st)))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {

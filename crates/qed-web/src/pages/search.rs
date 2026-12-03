@@ -1,4 +1,5 @@
-//! `/search`: registry search, with PISA's declaration search mapped onto listed theorems.
+//! `/search`: registry search, with PISA's declaration search mapped onto listed theorems when a
+//! checker is configured.
 
 use askama::Template;
 use axum::extract::{Query, State};
@@ -87,6 +88,8 @@ pub struct SearchPage {
     pub statement_mode: bool,
     pub statement: String,
     pub found: Option<Found>,
+    /// Whether search by meaning runs: only with a Lean checker configured.
+    pub by_meaning: bool,
 }
 
 #[derive(Template)]
@@ -171,7 +174,7 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         // PISA's semantic hits that QED lists and the registry search did not already return.
         let mut semantic = Vec::new();
         let mut semantic_note = None;
-        if first_page && text.trim().len() >= 3 {
+        if first_page && text.trim().len() >= 3 && st.pisa.configured() {
             match st.pisa.search(&text, 10).await {
                 Ok(hits) => {
                     let names: Vec<String> = hits.into_iter().map(|h| h.name).filter(|n| !rows.iter().any(|r| &r.name == n)).collect();
@@ -223,7 +226,11 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         } else {
             format!("Search: {}", util::clip(&text, 60))
         };
-        let mut meta = Meta::new(&st, "/search", &title, "Search the theorems QED has verified by Lean name, by words in the statement or docstring, or by meaning. Paste a Lean statement to see whether QED has verified it already.");
+        let mut meta = Meta::new(&st, "/search", &title, if st.pisa.configured() {
+            "Search the theorems QED has verified by Lean name, by words in the statement or docstring, or by meaning. Paste a Lean statement to see whether QED has verified it already."
+        } else {
+            "Search the theorems QED has verified by Lean name or by words in the statement or docstring. Paste a Lean statement to see whether QED has verified it already."
+        });
         if statement_mode {
             meta.canonical = st.cfg.url("/search?mode=statement");
         }
@@ -245,6 +252,7 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
             statement_mode,
             statement,
             found,
+            by_meaning: st.pisa.configured(),
         };
         Ok(html(&page_view, robots))
     }

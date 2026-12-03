@@ -32,7 +32,7 @@
   </form>
   {%- endif %}
   {%- if !statement_mode %}
-  <p class="small dim">Search matches Lean names in whole or in part (<code>two_le</code>, <code>Nat.Prime</code>), words in statements and docstrings, and, through PISA's declaration search, statements with a similar meaning. Only theorems QED verified are listed.</p>
+  <p class="small dim">Search matches Lean names in whole or in part (<code>two_le</code>, <code>Nat.Prime</code>), words in statements and docstrings{% if by_meaning %}, and, through PISA's declaration search, statements with a similar meaning{% endif %}. Only theorems QED verified are listed.</p>
   {%- endif %}
 </header>
 {%- if let Some(f) = found %}
