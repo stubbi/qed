@@ -2,10 +2,14 @@
 //!
 //! The site writes it into the `require` entry that pins the project at the verified commit
 //! (`crates/qed-web/src/lake.rs`). It is display data: nothing here decides a step's verdict or a
-//! run's result. The lakefile is untrusted text. It is read right after the checkout, before any of
-//! the project's code runs, without following a link and with a size cap, and a strict reader gives
-//! no name for anything it does not fully follow. Lake loads `lakefile.lean` when it exists and
-//! `lakefile.toml` otherwise, and so does this reader.
+//! run's result.
+//!
+//! The lakefile is untrusted text, so the trusted side never parses it. [`package_name`] runs inside
+//! the sandbox of the `fetch:source` step, as `qed-verify lake-package`, right after the checkout
+//! and before any of the project's code runs. It reads without following a link and with a size
+//! cap, and gives no name for anything it does not fully follow. Lake loads `lakefile.lean` when it
+//! exists and `lakefile.toml` otherwise, and so does this reader. The step writes the name, or
+//! nothing, to a file; the trusted side reads only that file, with [`read_report`].
 
 use std::path::Path;
 
@@ -20,8 +24,11 @@ const MAX_TOML_DEPTH: usize = 32;
 /// A reader of one kind of lakefile: its text to the package name it declares.
 type Reader = fn(&str) -> Option<String>;
 
+/// The most the `fetch:source` step's report of the package name may hold: one name and a line end.
+pub const MAX_REPORT_BYTES: u64 = 512;
+
 /// The package name the project in `dir` declares, when its lakefile states one that QED can read
-/// and that [`lake_package_ok`] accepts.
+/// and that [`lake_package_ok`] accepts. Runs in the sandbox, never on the trusted side.
 pub fn package_name(dir: &Path) -> Option<String> {
     let readers: [(&str, Reader); 2] = [("lakefile.lean", from_lean), ("lakefile.toml", from_toml)];
     for (file, read) in readers {
@@ -30,6 +37,8 @@ pub fn package_name(dir: &Path) -> Option<String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             // Lake would load this file, so one QED cannot read gives no name, never the other's.
             Err(_) => return None,
+            // A link, a directory or a special file such as a FIFO is never opened.
+            Ok(m) if !m.file_type().is_file() => return None,
             Ok(_) => {}
         }
         let bytes = crate::local::read_capped(&path, MAX_LAKEFILE_BYTES + 1).ok()?;
@@ -40,6 +49,24 @@ pub fn package_name(dir: &Path) -> Option<String> {
         return read(text).filter(|n| lake_package_ok(n));
     }
     None
+}
+
+/// The `fetch:source` step's report of the package name, as the trusted side reads it: a regular
+/// file of at most [`MAX_REPORT_BYTES`], read without following a link, holding one name that
+/// [`lake_package_ok`] accepts and an optional line end. Sandboxed code wrote it, so anything else
+/// gives no name. This character check is the trusted side's whole reading of the lakefile.
+pub fn read_report(path: &Path) -> Option<String> {
+    let m = std::fs::symlink_metadata(path).ok()?;
+    if !m.file_type().is_file() {
+        return None;
+    }
+    let bytes = crate::local::read_capped(path, MAX_REPORT_BYTES + 1).ok()?;
+    if bytes.len() as u64 > MAX_REPORT_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let name = text.strip_suffix('\n').unwrap_or(text);
+    lake_package_ok(name).then(|| name.to_string())
 }
 
 /// A token of Lean source, as far as finding the `package` command needs.
@@ -61,14 +88,22 @@ fn id_rest(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?')
 }
 
-/// Lean source as tokens, comments dropped. `None` for an unclosed comment, string or `«`.
-fn lean_tokens(text: &str) -> Option<Vec<Tok>> {
+/// Lean source as tokens, comments dropped, each with whether it is the first token on its line.
+/// `None` for an unclosed comment, string or `«`.
+fn lean_tokens(text: &str) -> Option<Vec<(Tok, bool)>> {
     let cs: Vec<char> = text.chars().collect();
     let at = |i: usize| cs.get(i).copied();
-    let mut out = Vec::new();
+    let mut out: Vec<(Tok, bool)> = Vec::new();
     let mut i = 0;
+    // Whether no token has started on the current line yet; comments are not tokens.
+    let mut line_start = true;
     while let Some(c) = at(i) {
+        let first = line_start;
+        let before = out.len();
         if c.is_whitespace() {
+            if c == '\n' {
+                line_start = true;
+            }
             i += 1;
         } else if c == '-' && at(i + 1) == Some('-') {
             while at(i).is_some_and(|c| c != '\n') {
@@ -87,6 +122,10 @@ fn lean_tokens(text: &str) -> Option<Vec<Tok>> {
                     ('-', Some('/')) => {
                         depth -= 1;
                         i += 2;
+                    }
+                    ('\n', _) => {
+                        line_start = true;
+                        i += 1;
                     }
                     _ => i += 1,
                 }
@@ -110,7 +149,7 @@ fn lean_tokens(text: &str) -> Option<Vec<Tok>> {
                 }
             }
             i += 1;
-            out.push(Tok::Str(plain.then_some(s)));
+            out.push((Tok::Str(plain.then_some(s)), first));
         } else if c == 'r' && matches!(at(i + 1), Some('"' | '#')) {
             // A raw string, `r"…"` or `r#"…"#`, or an identifier that starts with r.
             let hashes = cs[i + 1..].iter().take_while(|&&h| h == '#').count();
@@ -129,10 +168,10 @@ fn lean_tokens(text: &str) -> Option<Vec<Tok>> {
                     j += 1;
                 }
                 i = j + close.len();
-                out.push(Tok::Str(None));
+                out.push((Tok::Str(None), first));
             } else {
                 let (t, next) = ident(&cs, i)?;
-                out.push(t);
+                out.push((t, first));
                 i = next;
             }
         } else if c == '\'' {
@@ -150,7 +189,7 @@ fn lean_tokens(text: &str) -> Option<Vec<Tok>> {
                 return None;
             }
             i = j + 1;
-            out.push(Tok::Other);
+            out.push((Tok::Other, first));
         } else if c == '`' {
             // A name literal (`` `package ``, ``` ``Lake.x ```) is a name, never the keyword.
             i += 1;
@@ -160,14 +199,17 @@ fn lean_tokens(text: &str) -> Option<Vec<Tok>> {
             if at(i).is_some_and(|c| id_first(c) || c == '«') {
                 i = ident(&cs, i)?.1;
             }
-            out.push(Tok::Other);
+            out.push((Tok::Other, first));
         } else if id_first(c) || c == '«' {
             let (t, next) = ident(&cs, i)?;
-            out.push(t);
+            out.push((t, first));
             i = next;
         } else {
-            out.push(Tok::Other);
+            out.push((Tok::Other, first));
             i += 1;
+        }
+        if out.len() > before {
+            line_start = false;
         }
     }
     Some(out)
@@ -228,18 +270,19 @@ const NOT_A_NAME: &[&str] = &[
 
 /// The name of the one `package` command of a lakefile.lean: `package mathlib`, `package «foo-bar»`
 /// or `package "foo-bar"`. `package` is a keyword in a lakefile, so every bare occurrence outside
-/// comments and strings is the command; with none, two or more, or a name with dots, there is no
-/// name.
+/// comments and strings is the command or part of a quotation or an interpolated string. The
+/// command starts its line; an occurrence anywhere else, as in `` `(package x) ``, gives no name.
+/// With none, two or more, or a name with dots, there is no name either.
 fn from_lean(text: &str) -> Option<String> {
     let toks = lean_tokens(text)?;
     let is_package =
         |t: &Tok| matches!(t, Tok::Ident(p) if p.len() == 1 && !p[0].1 && p[0].0 == "package");
-    let mut found = toks.iter().enumerate().filter(|(_, t)| is_package(t));
-    let (i, _) = found.next()?;
-    if found.next().is_some() {
+    let mut found = toks.iter().enumerate().filter(|(_, (t, _))| is_package(t));
+    let (i, (_, first)) = found.next()?;
+    if found.next().is_some() || !first {
         return None;
     }
-    match toks.get(i + 1)? {
+    match &toks.get(i + 1)?.0 {
         Tok::Ident(parts) if parts.len() == 1 => {
             let (name, quoted) = &parts[0];
             (*quoted || !NOT_A_NAME.contains(&name.as_str())).then(|| name.clone())
@@ -489,7 +532,15 @@ fn from_toml(text: &str) -> Option<String> {
             if name.is_some() {
                 return None;
             }
-            name = Some(p.line_string()?);
+            let s = p.line_string()?;
+            // Lake reads the string with `stringToLegalOrSimpleName`, which takes `«x»` as the name
+            // `x`. One escaped part is read the same way here; anything else stays as written.
+            name = Some(
+                match s.strip_prefix('«').and_then(|r| r.strip_suffix('»')) {
+                    Some(inner) if !inner.contains(['«', '»']) => inner.to_string(),
+                    _ => s,
+                },
+            );
         } else {
             p.skip_value(0)?;
         }
@@ -542,6 +593,13 @@ mod tests {
             ("/- unclosed comment\npackage x", None),
             ("def s := \"unclosed\npackage x", None),
             ("package «unclosed", None),
+            // The command starts its line; comments are no tokens, white space before it is fine.
+            ("/-- The package.\n-/ package proj", Some("proj")),
+            ("  package indented where", Some("indented")),
+            // A decoy in a quotation or an interpolated string is never the command.
+            ("def q := `(package fake)\n", None),
+            ("def s := s!\"{\"package fake\"}\"\n", None),
+            ("@[default_target] package attributed", None),
         ] {
             assert_eq!(from_lean(src).as_deref(), want, "{src:?}");
         }
@@ -583,6 +641,13 @@ mod tests {
             ("name.first = \"x\"\n", None),
             ("keywords = [\"a\"\nname = \"x\"\n", None),
             ("name = 3\n", None),
+            // Lake takes `«x»` in a string as the name `x`.
+            (
+                "name = \"«lean-training-data»\"\n",
+                Some("lean-training-data"),
+            ),
+            ("name = \"«a»b»\"\n", Some("«a»b»")),
+            ("name = \"«»\"\n", Some("")),
         ] {
             assert_eq!(from_toml(src).as_deref(), want, "{src:?}");
         }
@@ -637,5 +702,57 @@ mod tests {
         assert_eq!(package_name(p), None, "a name lake_package_ok refuses");
         std::fs::write(p.join("lakefile.toml"), b"name = \"x\xff\"\n").unwrap();
         assert_eq!(package_name(p), None, "not UTF-8");
+        std::fs::write(p.join("lakefile.toml"), "name = \"«a»b»\"\n").unwrap();
+        assert_eq!(package_name(p), None, "a name with a guillemet inside");
+        std::fs::write(p.join("lakefile.toml"), "name = \"«»\"\n").unwrap();
+        assert_eq!(package_name(p), None, "an empty name");
+        std::fs::remove_file(p.join("lakefile.toml")).unwrap();
+        std::fs::create_dir(p.join("lakefile.lean")).unwrap();
+        assert_eq!(package_name(p), None, "a directory");
+        std::fs::remove_dir(p.join("lakefile.lean")).unwrap();
+        mkfifo(&p.join("lakefile.lean"));
+        assert_eq!(package_name(p), None, "a FIFO is never opened");
+    }
+
+    fn mkfifo(path: &Path) {
+        let st = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("mkfifo runs");
+        assert!(st.success(), "mkfifo");
+    }
+
+    /// The trusted side takes from the step's report one name and nothing else, whatever the
+    /// sandboxed step wrote there.
+    #[test]
+    fn the_trusted_side_reads_one_checked_name_from_the_report() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("lake-package");
+        assert_eq!(read_report(&f), None, "no report");
+        for (body, want) in [
+            (&b"mathlib\n"[..], Some("mathlib")),
+            (b"lean4-example", Some("lean4-example")),
+            (b"", None),
+            (b"\n", None),
+            (b"mathlib\n\n", None),
+            (b"math lib\n", None),
+            (b"a.b\n", None),
+            (b"x\"\nrev = \"main\n", None),
+            (b"x\xff\n", None),
+            (b"caf\xc3\xa9\n", None),
+        ] {
+            std::fs::write(&f, body).unwrap();
+            assert_eq!(read_report(&f).as_deref(), want, "{body:?}");
+        }
+        std::fs::write(&f, "a".repeat(MAX_REPORT_BYTES as usize + 1)).unwrap();
+        assert_eq!(read_report(&f), None, "over the cap");
+        std::fs::remove_file(&f).unwrap();
+        let target = d.path().join("elsewhere");
+        std::fs::write(&target, "mathlib\n").unwrap();
+        std::os::unix::fs::symlink(&target, &f).unwrap();
+        assert_eq!(read_report(&f), None, "a link is not followed");
+        std::fs::remove_file(&f).unwrap();
+        mkfifo(&f);
+        assert_eq!(read_report(&f), None, "a FIFO is never opened");
     }
 }

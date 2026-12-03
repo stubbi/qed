@@ -534,6 +534,11 @@ impl Executor for KubeExecutor {
     fn host(&self) -> String {
         "kubernetes".into()
     }
+
+    /// Every step's Job runs the verifier image, which has `qed-verify` here.
+    fn verifier(&self) -> Option<PathBuf> {
+        Some(PathBuf::from(spec::VERIFY_BIN))
+    }
 }
 
 /// `text` with the query string of every http(s) URL in it replaced by `?…`: the collect step's
