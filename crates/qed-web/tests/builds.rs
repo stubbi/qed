@@ -988,7 +988,9 @@ async fn long_names_and_commit_inputs_answer_what_works() {
         return;
     };
     let a = app(&db.pool).await;
-    let long = "M".repeat(1_001);
+    // Postgres compresses a long name before it indexes it, so a name of 9,000 bytes is listed,
+    // and the cursor after it works (review round 2, R2-2).
+    let long = "M".repeat(9_000);
     sqlx::query(
         "insert into theorems (project_id, name, slug, fields, latest_declaration_id,
                                latest_verification_id, status, first_verified_at, last_verified_at)
@@ -1013,12 +1015,8 @@ async fn long_names_and_commit_inputs_answer_what_works() {
             .unwrap_or("")
             > long.as_str()
     );
-    // A forged cursor far longer than any name is refused.
-    let r = get(
-        &a,
-        &format!("{base}&cursor={}", name_cursor(&"z".repeat(9_000))),
-    )
-    .await;
+    // A cursor holding a NUL names nothing QED gave out.
+    let r = get(&a, &format!("{base}&cursor={}", name_cursor("A\0"))).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
 
     let r = get(&a, "/api/v1/projects/MATHLIB/builds/main").await;

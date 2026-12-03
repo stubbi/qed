@@ -2260,11 +2260,6 @@ pub async fn get_project(
 /// The runs a page of a build carries, newest first; `runs.total` counts them all.
 pub const BUILD_RUNS: i64 = 20;
 
-/// The longest name a build's cursor carries, in bytes. Postgres keeps at most about 2,700 bytes
-/// in a B-tree entry, and every listed theorem's name is in `web_theorems_run_name`, so no listed
-/// name is longer; the bound only keeps a forged cursor small.
-const MAX_CURSOR_NAME: usize = 8_192;
-
 /// A commit as a caller may name it: its full hash, or its first 7 or more hexadecimal digits.
 fn commit_in(commit: &str, slug: &str) -> Result<String, ApiError> {
     let c = commit.trim();
@@ -2431,10 +2426,11 @@ fn runs_after(
 /// name. Shared with MCP. A private project, build or run answers as one QED does not have.
 pub async fn build_json(st: &AppState, req: &BuildRequest<'_>) -> Result<r::Build, ApiError> {
     let limit = limit_of(req.limit, 20)?;
+    // A cursor is a name QED gave out, of any length: Lean bounds names by their parts, not their
+    // characters, and Postgres compresses a long name before it indexes it. The URI and the MCP
+    // body limits bound what a request can send.
     let after = match cursor_decode(req.cursor, 'b')? {
-        Some(name) if name.len() > MAX_CURSOR_NAME || name.contains('\0') => {
-            return Err(bad_cursor());
-        }
+        Some(name) if name.contains('\0') => return Err(bad_cursor()),
         other => other,
     };
     let runs_after = runs_after(req.runs_cursor)?;
