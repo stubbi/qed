@@ -476,7 +476,7 @@ const PARAMS: &[(&str, &[&str])] = &[
     ("/projects/{slug}", &["fields"]),
     (
         "/projects/{slug}/builds/{commit}",
-        &["limit", "cursor", "fields"],
+        &["toolchain", "limit", "cursor", "runs_cursor", "fields"],
     ),
     ("/fields", &["fields"]),
     ("/submissions/{id}", &["fields"]),
@@ -2257,7 +2257,7 @@ pub async fn get_project(
     picked(p, &pick, trim_record::<r::Project>)
 }
 
-/// The runs a build answer carries, newest first; `runs_total` counts them all.
+/// The runs a page of a build carries, newest first; `runs.total` counts them all.
 pub const BUILD_RUNS: i64 = 20;
 
 /// The longest name a build's cursor carries, in bytes. Postgres keeps at most about 2,700 bytes
@@ -2284,82 +2284,206 @@ fn commit_in(commit: &str, slug: &str) -> Result<String, ApiError> {
     .mcp("Give the full commit hash or its first 7 digits. get_project names the newest build in latest_commit."))
 }
 
-/// A project at one commit with its newest runs and one page of its listed theorems, by name.
-/// Shared with MCP. A private project, build or run answers as one QED does not have.
-pub async fn build_json(
+/// What a build request names: the project, the commit, and the toolchain when the caller gave one.
+pub struct BuildRequest<'a> {
+    pub project: &'a str,
+    pub commit: &'a str,
+    pub toolchain: Option<&'a str>,
+    pub limit: Option<i64>,
+    /// `theorems.next_cursor` of the previous page.
+    pub cursor: Option<&'a str>,
+    /// `runs.next_cursor` of the previous page.
+    pub runs_cursor: Option<&'a str>,
+}
+
+/// The build a request names, or why QED cannot say which one. A prefix of several commits, or a
+/// commit built with several toolchains, is refused with the choices, never answered with one of
+/// them.
+async fn named_build(
     st: &AppState,
-    slug: &str,
+    p: &registry::Project,
     commit: &str,
-    limit: Option<i64>,
+    toolchain: Option<&str>,
+) -> Result<registry::Build, ApiError> {
+    let slug = p.slug.as_str();
+    let path = format!("/api/v1/projects/{}/builds", util::seg(slug));
+    match registry::find_build(&st.db, p.id, commit, toolchain).await? {
+        registry::BuildMatch::One(b) => Ok(*b),
+        registry::BuildMatch::Commits(commits) => {
+            let n = if commits.len() as i64 >= registry::MATCHES {
+                format!("at least {}", commits.len())
+            } else {
+                commits.len().to_string()
+            };
+            let first = commits.first().cloned().unwrap_or_default();
+            Err(ApiError::bad_request(
+                format!("{commit} fits the commits of {n} builds of {slug}; QED does not choose one."),
+                format!("Give more digits of the commit, such as GET {path}/{first}. did_you_mean names the newest."),
+            )
+            .mcp(format!("Call get_build with more digits of the commit, such as {first}. did_you_mean names the newest."))
+            .suggest(commits.into_iter().map(Value::String).collect()))
+        }
+        registry::BuildMatch::Toolchains(full, toolchains) => {
+            let first = toolchains.first().cloned().unwrap_or_default();
+            Err(ApiError::bad_request(
+                format!(
+                    "QED built {slug} at {full} with {} toolchains: {}. QED does not choose one.",
+                    toolchains.len(),
+                    crate::select::words(&toolchains)
+                ),
+                format!(
+                    "Name one with toolchain, such as GET {path}/{full}?toolchain={}.",
+                    util::q(&first)
+                ),
+            )
+            .mcp(format!(
+                "Call get_build with toolchain, such as \"{first}\"."
+            ))
+            .suggest(toolchains.into_iter().map(Value::String).collect()))
+        }
+        registry::BuildMatch::None => {
+            // A toolchain the commit was not built with names the ones it was.
+            let other = match toolchain {
+                Some(_) => registry::find_build(&st.db, p.id, commit, None).await?,
+                None => registry::BuildMatch::None,
+            };
+            if let Some(t) = toolchain
+                && !matches!(other, registry::BuildMatch::None)
+            {
+                let made: Vec<String> = match other {
+                    registry::BuildMatch::One(b) => vec![b.toolchain],
+                    registry::BuildMatch::Toolchains(_, ts) => ts,
+                    _ => vec![],
+                };
+                let say = if made.is_empty() {
+                    "Leave toolchain out to see which builds the commit names.".to_string()
+                } else {
+                    format!("Leave toolchain out, or give {}.", words_or(&made))
+                };
+                return Err(ApiError::not_found(
+                    format!(
+                        "QED has not built {slug} at {commit} with the toolchain {}.",
+                        util::clip(t, 80)
+                    ),
+                    say.clone(),
+                )
+                .mcp(say)
+                .suggest(made.into_iter().map(Value::String).collect()));
+            }
+            let mut newest: Vec<String> = Vec::new();
+            for b in registry::builds(&st.db, p.id, 10).await? {
+                if !newest.contains(&b.commit) && newest.len() < 3 {
+                    newest.push(b.commit);
+                }
+            }
+            let (rest, mcp) = match newest.first() {
+                Some(c) => (
+                    format!("QED built {slug} most recently at {c}: GET {path}/{c}."),
+                    format!(
+                        "QED built {slug} most recently at {c}: call get_build with that commit."
+                    ),
+                ),
+                None => (
+                    format!("QED has no build of {slug} yet."),
+                    format!("QED has no build of {slug} yet."),
+                ),
+            };
+            Err(ApiError::not_found(
+                format!("QED has not built {slug} at {commit}."),
+                format!("{rest} POST /api/v1/submissions queues a commit QED has not built."),
+            )
+            .mcp(format!(
+                "{mcp} submit_repository queues a commit QED has not built."
+            ))
+            .suggest(newest.into_iter().map(Value::String).collect()))
+        }
+    }
+}
+
+/// `a`, `a or b`, `a, b or c`.
+fn words_or(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
+}
+
+/// The run after which a page of runs starts: a `runs.next_cursor`.
+fn runs_after(
     cursor: Option<&str>,
-) -> Result<r::Build, ApiError> {
-    let limit = limit_of(limit, 20)?;
-    let after = match cursor_decode(cursor, 'b')? {
+) -> Result<Option<(chrono::DateTime<chrono::Utc>, Uuid)>, ApiError> {
+    match cursor_decode(cursor, 'u')? {
+        None => Ok(None),
+        Some(k) => theorems::RecentKey::decode(&k)
+            .map(|k| Some((k.at, k.id)))
+            .ok_or_else(bad_cursor),
+    }
+}
+
+/// A project at one commit with one page of its runs and one page of its listed theorems, by
+/// name. Shared with MCP. A private project, build or run answers as one QED does not have.
+pub async fn build_json(st: &AppState, req: &BuildRequest<'_>) -> Result<r::Build, ApiError> {
+    let limit = limit_of(req.limit, 20)?;
+    let after = match cursor_decode(req.cursor, 'b')? {
         Some(name) if name.len() > MAX_CURSOR_NAME || name.contains('\0') => {
             return Err(bad_cursor());
         }
         other => other,
     };
-    let p = resolve_project(st, slug).await?;
-    let commit = commit_in(commit, &p.slug)?;
-    let Some(b) = registry::build(&st.db, p.id, &commit).await? else {
-        let newest: Vec<Value> = registry::builds(&st.db, p.id, 3)
+    let runs_after = runs_after(req.runs_cursor)?;
+    let toolchain = req.toolchain.map(str::trim).filter(|t| !t.is_empty());
+    if let Some(t) = toolchain {
+        text_in(
+            "The toolchain",
+            t,
+            MAX_SLUG,
+            NextStep {
+                rest: "Give a toolchain as a build names it, such as leanprover/lean4:v4.36.0 or v4.36.0.",
+                mcp: "Give a toolchain as a build names it, such as leanprover/lean4:v4.36.0 or v4.36.0.",
+            },
+        )?;
+    }
+    let p = resolve_project(st, req.project).await?;
+    let commit = commit_in(req.commit, &p.slug)?;
+    let b = named_build(st, &p, &commit, toolchain).await?;
+    let runs = registry::build_runs(&st.db, b.id, runs_after, Some(BUILD_RUNS + 1)).await?;
+    let more_runs = runs.len() as i64 > BUILD_RUNS;
+    let runs: Vec<_> = runs.into_iter().take(BUILD_RUNS as usize).collect();
+    // The status of the build is its newest run's, which a later page of runs does not hold.
+    let newest = match runs_after {
+        None => runs.first().cloned(),
+        Some(_) => registry::build_runs(&st.db, b.id, None, Some(1))
             .await?
             .into_iter()
-            .map(|b| Value::String(b.commit))
-            .collect();
-        let (rest, mcp) = match newest.first().and_then(|c| c.as_str()) {
-            Some(c) => (
-                format!(
-                    "QED built {} most recently at {c}: GET /api/v1/projects/{}/builds/{c}.",
-                    p.slug,
-                    util::seg(&p.slug)
-                ),
-                format!(
-                    "QED built {} most recently at {c}: call get_build with that commit.",
-                    p.slug
-                ),
-            ),
-            None => (
-                format!("QED has no build of {} yet.", p.slug),
-                format!("QED has no build of {} yet.", p.slug),
-            ),
-        };
-        return Err(ApiError::not_found(
-            format!("QED has not built {} at {commit}.", p.slug),
-            format!("{rest} POST /api/v1/submissions queues a commit QED has not built."),
-        )
-        .mcp(format!(
-            "{mcp} submit_repository queues a commit QED has not built."
-        ))
-        .suggest(newest));
+            .next(),
     };
-    // Counting reads every theorem of the build and every declaration of a run, which a page
-    // does not: the first page counts, and a page reached with a cursor costs only its own rows.
-    let first = after.is_none();
-    let runs = registry::build_runs(&st.db, b.id, Some(BUILD_RUNS), first).await?;
     let runs_total = registry::build_run_count(&st.db, b.id).await?;
     let rows = theorems::by_build(&st.db, b.id, after.as_deref(), limit + 1).await?;
     let more = rows.len() as i64 > limit;
     let rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
-    let total = if first {
+    // Counting reads every theorem of the build, which a page does not: the first page counts,
+    // and a page reached with a cursor costs only its own rows.
+    let total = if after.is_none() {
         Some(theorems::build_count(&st.db, b.id).await?)
     } else {
         None
     };
-    let path = format!("/p/{}/b/{}", util::seg(&p.slug), b.commit);
-    let newest = runs.first();
+    // A caller who had to name the toolchain gets addresses that name it too.
+    let named = toolchain
+        .map(|_| format!("?toolchain={}", util::q(&b.toolchain)))
+        .unwrap_or_default();
+    let slug = util::seg(&p.slug);
     Ok(r::Build {
         project: p.slug.clone(),
         commit: b.commit.clone(),
-        url: st.cfg.url(&path),
+        url: st.cfg.url(&format!("/p/{slug}/b/{}{named}", b.commit)),
         api_url: st.cfg.url(&format!(
-            "/api/v1/projects/{}/builds/{}",
-            util::seg(&p.slug),
+            "/api/v1/projects/{slug}/builds/{}{named}",
             b.commit
         )),
-        result: newest.map(|x| x.result.clone()),
-        checked_at: newest.map(|x| util::rfc3339(&x.finished_at)),
+        result: newest.as_ref().map(|x| x.result.clone()),
+        checked_at: newest.as_ref().map(|x| util::rfc3339(&x.finished_at)),
         toolchain: b.toolchain.clone(),
         environment: r::Environment {
             id: b.environment_id.clone(),
@@ -2374,28 +2498,43 @@ pub async fn build_json(
             .and_then(|repo| util::commit_url(repo, &b.commit)),
         recorded_at: util::rfc3339(&b.created_at),
         latest_commit: p.latest_commit.clone(),
-        runs: runs
-            .iter()
-            .map(|x| r::BuildRun {
-                verification: verification_ref(st, x.id),
-                result: x.result.clone(),
-                reason: x.reason.clone(),
-                started_at: util::rfc3339(&x.started_at),
-                finished_at: util::rfc3339(&x.finished_at),
-                kernels: kernels::from_json(&x.kernels)
-                    .iter()
-                    .map(|k| r::KernelBrief {
-                        name: k.name.clone(),
-                        verdict: k.verdict,
-                        counts: k.counts,
-                    })
-                    .collect(),
-                declarations: x.declarations,
-                log_seq: x.log_seq,
-                fixture: x.fixture,
-            })
-            .collect(),
-        runs_total,
+        runs: r::BuildRuns {
+            next_cursor: if more_runs {
+                runs.last().map(|x| {
+                    let key = theorems::RecentKey {
+                        at: x.finished_at,
+                        id: x.id,
+                    };
+                    cursor_encode('u', &key.encode())
+                })
+            } else {
+                None
+            },
+            items: runs
+                .iter()
+                .map(|x| r::BuildRun {
+                    verification: verification_ref(st, x.id),
+                    result: x.result.clone(),
+                    reason: x.reason.clone(),
+                    started_at: util::rfc3339(&x.started_at),
+                    finished_at: util::rfc3339(&x.finished_at),
+                    environment: x.environment_id.clone(),
+                    verifier: x.verifier_version.clone(),
+                    kernels: kernels::from_json(&x.kernels)
+                        .iter()
+                        .map(|k| r::KernelBrief {
+                            name: k.name.clone(),
+                            verdict: k.verdict,
+                            counts: k.counts,
+                        })
+                        .collect(),
+                    declarations: x.declarations,
+                    log_seq: x.log_seq,
+                    fixture: x.fixture,
+                })
+                .collect(),
+            total: runs_total,
+        },
         theorems: r::BuildTheorems {
             next_cursor: if more {
                 rows.last().map(|x| cursor_encode('b', &x.name))
@@ -2420,8 +2559,10 @@ pub fn trim_build(pick: &Pick, v: &mut Value) {
 /// What `GET /api/v1/projects/{slug}/builds/{commit}` takes.
 #[derive(Deserialize, Default)]
 pub struct BuildQuery {
+    pub toolchain: Option<String>,
     pub limit: Option<i64>,
     pub cursor: Option<String>,
+    pub runs_cursor: Option<String>,
     pub fields: Option<String>,
 }
 
@@ -2432,8 +2573,15 @@ pub async fn get_build(
     ApiQuery(q): ApiQuery<BuildQuery>,
 ) -> ApiResult {
     let pick = Pick::fields(q.fields.as_deref(), TheoremItem::shape())?;
-    let b = build_json(&st, &slug, &commit, q.limit, q.cursor.as_deref()).await?;
-    picked(b, &pick, trim_build)
+    let req = BuildRequest {
+        project: &slug,
+        commit: &commit,
+        toolchain: q.toolchain.as_deref(),
+        limit: q.limit,
+        cursor: q.cursor.as_deref(),
+        runs_cursor: q.runs_cursor.as_deref(),
+    };
+    picked(build_json(&st, &req).await?, &pick, trim_build)
 }
 
 /// Every field and area with its count. Shared with MCP.

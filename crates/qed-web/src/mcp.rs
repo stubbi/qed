@@ -299,11 +299,18 @@ pub struct BuildArgs {
     /// newest build in latest_commit.
     #[schemars(length(min = 7, max = 64), regex(pattern = r"^[0-9a-fA-F]{7,64}$"))]
     pub commit: String,
+    /// Only when the commit was built with several toolchains: one of them, such as
+    /// leanprover/lean4:v4.36.0 or v4.36.0.
+    #[schemars(length(max = 200))]
+    pub toolchain: Option<String>,
     /// Theorems per page: 1 to 100, 20 by default.
     #[schemars(range(min = 1, max = 100))]
     pub limit: Option<i64>,
-    /// theorems.next_cursor from a previous call with the same project and commit.
+    /// theorems.next_cursor from a previous call with the same project, commit and toolchain.
     pub cursor: Option<String>,
+    /// runs.next_cursor from a previous call with the same project, commit and toolchain: the
+    /// next 20 runs.
+    pub runs_cursor: Option<String>,
     #[schemars(extend("enum" = ["concise", "full", null]))]
     pub detail: Option<String>,
 }
@@ -440,7 +447,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Get a project")),
         Tool::new(
             "get_build",
-            format!("One build of a project: the project at one commit, its toolchain and environment, its 20 newest runs with each run's result, kernels and log entry, and its listed theorems by name, a page at a time. result and checked_at are the newest run's: report them together. A theorem is listed under the build whose run its status comes from, so a theorem that a newer build's run checked is listed there; latest_commit names the newest build. Pass theorems.next_cursor back as cursor for the next page; the first page counts the theorems in theorems.total and each run's declarations, and later pages leave both null. detail concise sends {} of each theorem.", words(&r::TheoremItem::shape().concise_fields())),
+            format!("One build of a project: the project at one commit and toolchain, its runs newest first with each run's result, environment, kernels and log entry, and its listed theorems by name, a page of each at a time. result and checked_at are the newest run's: report them together. environment is the build's first run's; each run names its own. Digits that fit several commits, or a commit built with several toolchains, are refused with the choices in did_you_mean; pass more digits or toolchain. A theorem is listed under the build whose run its status comes from, so a theorem that a newer build's run checked is listed there; latest_commit names the newest build. Pass theorems.next_cursor back as cursor for the next theorems, and runs.next_cursor as runs_cursor for the next 20 runs; the first page counts the theorems in theorems.total, and later pages leave it null. detail concise sends {} of each theorem.", words(&r::TheoremItem::shape().concise_fields())),
             input_detail::<BuildArgs>("full", r::TheoremItem::shape(), Some(r::Build::shape())),
         )
         .with_title("Get a build")
@@ -800,12 +807,15 @@ impl QedMcp {
             "get_build" => {
                 let a: BuildArgs = read_args(name, args)?;
                 let pick = Pick::detail(a.detail.as_deref(), Pick::Full);
-                trimmed(
-                    api::build_json(st, &a.project, &a.commit, a.limit, a.cursor.as_deref())
-                        .await?,
-                    &pick,
-                    api::trim_build,
-                )
+                let req = api::BuildRequest {
+                    project: &a.project,
+                    commit: &a.commit,
+                    toolchain: a.toolchain.as_deref(),
+                    limit: a.limit,
+                    cursor: a.cursor.as_deref(),
+                    runs_cursor: a.runs_cursor.as_deref(),
+                };
+                trimmed(api::build_json(st, &req).await?, &pick, api::trim_build)
             }
             "list_fields" => {
                 let _: NoArgs = read_args(name, args)?;

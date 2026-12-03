@@ -34,6 +34,14 @@ pub const LISTED: &[&str] = &["verified", "conditional"];
 /// `migrations/0103_web_scale.sql` in generic plans as well.
 pub const LISTED_SQL: &str = "('verified', 'conditional')";
 
+/// The declarations a sealed run `v` lists, as SQL: the count its attestation states, which the
+/// worker writes into `verifications.stats` with the declarations themselves, or the rows recorded
+/// for a run whose stats lack it. Reading the stats takes constant time; counting the rows of a
+/// Mathlib run reads hundreds of thousands.
+pub const DECLARATIONS: &str = "coalesce(case when jsonb_typeof(v.stats->'declarations') = 'number'
+                                     then (v.stats->>'declarations')::bigint end,
+                                (select count(*) from declarations d where d.verification_id = v.id))";
+
 /// The axioms QED counts as proved. Any other axiom makes a theorem conditional.
 pub const STANDARD_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
 

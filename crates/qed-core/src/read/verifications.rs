@@ -5,6 +5,8 @@ use serde::Serialize;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
+use super::DECLARATIONS;
+
 /// A verification with what it ran on.
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct Verification {
@@ -44,7 +46,7 @@ pub struct Verification {
 
 /// Load a verification by id.
 pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<Verification>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as(&format!(
         "select v.id, v.candidate_id, v.build_id, v.verifier_version, v.started_at, v.finished_at, v.result,
                 v.reason, v.kernels, v.stats, v.attestation, v.attestation_sha256, v.created_at,
                 (coalesce(v.attestation->>'fixture', 'false') = 'true') as fixture,
@@ -55,7 +57,7 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<Verification>, sqlx::
                 coalesce(p.source_id, c.source_id) as source_id, s.name as source_name,
                 c.kind as candidate_kind, c.external_id as candidate_external_id, c.payload as candidate_payload,
                 le.seq as log_seq, le.entry_sha256, le.prev, le.created_at as logged_at,
-                (select count(*) from declarations d where d.verification_id = v.id) as declarations
+                {DECLARATIONS} as declarations
          from verifications v
          left join builds b on b.id = v.build_id
          left join candidates c on c.id = v.candidate_id
@@ -63,8 +65,8 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<Verification>, sqlx::
          left join sources s on s.id = coalesce(p.source_id, c.source_id)
          left join environments e on e.id = coalesce(v.environment_id, b.environment_id)
          left join log_entries le on le.verification_id = v.id
-         where v.id = $1 and v.visibility = 'public'",
-    )
+         where v.id = $1 and v.visibility = 'public'"
+    ))
     .bind(id)
     .fetch_optional(pool)
     .await

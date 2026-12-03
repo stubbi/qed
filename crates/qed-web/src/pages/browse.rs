@@ -435,9 +435,16 @@ pub struct BuildPage {
     pub runs: Vec<BuildRunRow>,
 }
 
+#[derive(Deserialize, Default)]
+pub struct BuildQuery {
+    /// Only for a commit built with several toolchains: which one.
+    pub toolchain: Option<String>,
+}
+
 pub async fn build(
     State(st): State<Shared>,
     Path((slug, commit)): Path<(String, String)>,
+    Query(q): Query<BuildQuery>,
 ) -> Response {
     let path = format!("/p/{}/b/{}", util::seg(&slug), util::seg(&commit));
     let r: PageResult = async {
@@ -447,15 +454,43 @@ pub async fn build(
                 "Check the project's name on the projects page.",
             ));
         };
-        let Some(b) = registry::build(&st.db, p.id, &commit).await? else {
-            return Err(PageError::not_found(
-                format!("QED has not built {} at {commit}", p.name),
-                "The project page lists the commits QED has built.",
-            ));
-        };
-        let runs = registry::build_runs(&st.db, b.id, None, true).await?;
+        let toolchain = ProjectQuery::clean(&q.toolchain);
         let base = format!("/p/{}", util::seg(&p.slug));
-        let canonical = format!("{base}/b/{}", b.commit);
+        // Digits that fit several builds name no build: the reader chooses.
+        let b = match registry::find_build(&st.db, p.id, &commit, toolchain.as_deref()).await? {
+            registry::BuildMatch::One(b) => *b,
+            registry::BuildMatch::None => {
+                return Err(PageError::not_found(
+                    format!("QED has not built {} at {commit}", p.name),
+                    "The project page lists the commits QED has built.",
+                ));
+            }
+            registry::BuildMatch::Commits(commits) => {
+                return Err(PageError::choose(
+                    format!("{} fits {} builds of {}", util::clip(&commit, 80), commits.len(), p.name),
+                    "QED does not choose one. These are the commits whose hash starts with it, newest first.",
+                    commits
+                        .iter()
+                        .map(|c| (format!("{} at {c}", p.name), format!("{base}/b/{c}")))
+                        .collect(),
+                ));
+            }
+            registry::BuildMatch::Toolchains(full, toolchains) => {
+                return Err(PageError::choose(
+                    format!("QED built {} at {} with {} toolchains", p.name, util::short(&full, 12), toolchains.len()),
+                    "QED does not choose one. Each toolchain is a build of its own.",
+                    toolchains
+                        .iter()
+                        .map(|t| (format!("{} with {t}", util::short(&full, 12)), format!("{base}/b/{full}?toolchain={}", util::q(t))))
+                        .collect(),
+                ));
+            }
+        };
+        let runs = registry::build_runs(&st.db, b.id, None, None).await?;
+        let named = toolchain
+            .map(|_| format!("?toolchain={}", util::q(&b.toolchain)))
+            .unwrap_or_default();
+        let canonical = format!("{base}/b/{}{named}", b.commit);
         let title = format!("{} at {}", p.name, util::short(&b.commit, 12));
         let meta = Meta::new(
             &st,
@@ -516,7 +551,7 @@ pub async fn build(
                         result_class: class,
                         date: util::when(&r.finished_at),
                         strip: strip_html(&marks(&r.kernels), false),
-                        declarations: r.declarations.map(util::n).unwrap_or_default(),
+                        declarations: util::n(r.declarations),
                         seq: r.log_seq,
                     }
                 })

@@ -208,15 +208,18 @@ loading (load about 4 on 2 CPUs), three rounds:
 
 | Request | Time | Size |
 | --- | --- | --- |
-| `GET /api/v1/projects/mathlib/builds/fc4f59e5` (first page, 20, with the counts) | 73 to 186 ms | 23 kB |
-| The same with `limit=100` | 97 to 130 ms | 108 kB |
-| A page reached with `cursor`, 100 theorems, halfway or at the end | 33 to 59 ms | 90 kB |
-| The same with `fields=name` | 30 to 48 ms | 12 kB |
-| `GET /api/v1/projects/mathlib/builds/0df444a3` (a build whose theorems moved on) | 10 to 14 ms | 2 kB |
+| `GET /api/v1/projects/mathlib/builds/fc4f59e5` (first page, 20, with the count) | 51 to 91 ms | 23 kB |
+| The same with `limit=100` | 62 to 79 ms | 108 kB |
+| A page reached with `cursor`, 100 theorems, halfway or at the end | 33 to 47 ms (one of six 127 ms) | 90 kB |
+| The same with `fields=name` | 36 to 39 ms | 13 kB |
+| `GET /api/v1/projects/mathlib/builds/0df444a3` (a build whose theorems moved on) | 11 to 16 ms | 2 kB |
+| `/p/mathlib/b/fc4f59e5`, the page | 7 to 14 ms | 7 kB |
 
-The query for a page took 0.9 ms at either depth; the counts of the first page took about 50 ms
-for the 154,000 theorems and 75 ms for the 300,000 declarations. That is why only the first page
-counts.
+The query for a page took 0.9 ms at either depth, and the count of the first page about 50 ms for
+the 154,000 theorems: that is why only the first page counts. A run's declarations come from the
+count its attestation states (`verifications.stats`), which takes no time. Counting the 300,000
+rows took up to 75 ms for each run, and the page counted them on every view: it took 37 to 49 ms
+before, 7 to 14 ms now.
 
 ## Running it
 

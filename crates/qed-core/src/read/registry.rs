@@ -5,6 +5,8 @@ use serde::Serialize;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
+use super::DECLARATIONS;
+
 /// Counts for the home page, read from the database.
 #[derive(Debug, Clone, Default, FromRow, Serialize)]
 pub struct Counts {
@@ -200,28 +202,77 @@ pub async fn builds(
     .await
 }
 
-/// A build by commit, or by the first 7 or more hexadecimal digits of one, in either letter case.
-/// When a prefix fits several builds, the newest answers. Anything else matches only a commit
-/// spelled exactly so: a `%` or `_` is never a wildcard.
-pub async fn build(
+/// What a commit names among a project's public builds.
+#[derive(Debug, Clone)]
+pub enum BuildMatch {
+    /// No build.
+    None,
+    /// One build.
+    One(Box<Build>),
+    /// Builds at several commits that start with the digits given: the commits, newest build
+    /// first, at most [`MATCHES`].
+    Commits(Vec<String>),
+    /// One commit built with several toolchains: the commit and the toolchains, newest first.
+    Toolchains(String, Vec<String>),
+}
+
+/// The most builds [`find_build`] reads for one commit or prefix.
+pub const MATCHES: i64 = 10;
+
+/// The build a commit names. A full commit names the builds at that commit; 7 or more hexadecimal
+/// digits in either letter case name the builds whose commit starts with them; anything else
+/// matches only a commit spelled exactly so, so a `%` or `_` is never a wildcard. `toolchain`, as
+/// `leanprover/lean4:v4.36.0` or `v4.36.0`, keeps the builds made with it. When the digits fit
+/// several commits, or the commit was built with several toolchains, QED says so and does not
+/// choose.
+pub async fn find_build(
     pool: &PgPool,
     project_id: Uuid,
     commit: &str,
-) -> Result<Option<Build>, sqlx::Error> {
+    toolchain: Option<&str>,
+) -> Result<BuildMatch, sqlx::Error> {
     let hex = commit.len() >= 7 && commit.bytes().all(|c| c.is_ascii_hexdigit());
     let prefix = hex.then(|| format!("{}%", commit.to_ascii_lowercase()));
-    sqlx::query_as(
+    let rows: Vec<Build> = sqlx::query_as(
         "select b.id, b.commit, b.toolchain, b.environment_id, b.manifest_sha256, b.created_at, e.packages, e.image_digest
          from builds b left join environments e on e.id = b.environment_id
          where b.project_id = $1 and b.visibility = 'public'
            and (b.commit = $2 or b.commit like $3)
-         order by b.created_at desc limit 1",
+           and ($4::text is null or b.toolchain = $4 or split_part(b.toolchain, ':', 2) = $4)
+         order by b.commit = $2 desc, b.created_at desc, b.id desc limit $5",
     )
     .bind(project_id)
     .bind(commit)
     .bind(prefix)
-    .fetch_optional(pool)
-    .await
+    .bind(toolchain)
+    .bind(MATCHES)
+    .fetch_all(pool)
+    .await?;
+    // A commit spelled in full is never also a prefix of another one QED should offer.
+    let exact = rows.iter().any(|b| b.commit == commit);
+    let rows: Vec<Build> = rows
+        .into_iter()
+        .filter(|b| !exact || b.commit == commit)
+        .collect();
+    let mut commits: Vec<String> = Vec::new();
+    for b in &rows {
+        if !commits.contains(&b.commit) {
+            commits.push(b.commit.clone());
+        }
+    }
+    Ok(match (commits.len(), rows.len()) {
+        (0, _) => BuildMatch::None,
+        (1, 1) => rows
+            .into_iter()
+            .next()
+            .map(|b| BuildMatch::One(Box::new(b)))
+            .unwrap_or(BuildMatch::None),
+        (1, _) => BuildMatch::Toolchains(
+            commits.remove(0),
+            rows.into_iter().map(|b| b.toolchain).collect(),
+        ),
+        _ => BuildMatch::Commits(commits),
+    })
 }
 
 /// Verifications of a build.
@@ -233,36 +284,46 @@ pub struct BuildRun {
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
     pub kernels: serde_json::Value,
-    /// The declarations the run recorded; `None` when the caller did not ask to count them.
-    pub declarations: Option<i64>,
+    /// The environment the run used: its own, or the build's for a run that names none.
+    pub environment_id: Option<String>,
+    pub verifier_version: String,
+    pub declarations: i64,
     pub log_seq: Option<i64>,
     /// True for a development fixture.
     pub fixture: bool,
 }
 
-/// The public runs of one build, newest first: at most `limit`, or every one with `None`. A run of
-/// Mathlib records hundreds of thousands of declarations, so they are counted only when `count`
-/// says so.
+/// The public runs of one build, newest first, after the run `after` (its finish time and id): at
+/// most `limit`, or every one with `None`.
 pub async fn build_runs(
     pool: &PgPool,
     build_id: Uuid,
+    after: Option<(DateTime<Utc>, Uuid)>,
     limit: Option<i64>,
-    count: bool,
 ) -> Result<Vec<BuildRun>, sqlx::Error> {
-    sqlx::query_as(
+    // A condition that holds when the key is null would keep a generic plan from starting at it.
+    let after_run = if after.is_some() {
+        "and (v.finished_at, v.id) < ($3, $4)"
+    } else {
+        ""
+    };
+    let sql = format!(
         "select v.id, v.result, v.reason, v.started_at, v.finished_at, v.kernels,
-                case when $3 then (select count(*) from declarations d where d.verification_id = v.id)
-                end as declarations,
+                coalesce(v.environment_id, b.environment_id) as environment_id, v.verifier_version,
+                {DECLARATIONS} as declarations,
                 le.seq as log_seq, (coalesce(v.attestation->>'fixture', 'false') = 'true') as fixture
-         from verifications v left join log_entries le on le.verification_id = v.id
-         where v.build_id = $1 and v.visibility = 'public' order by v.finished_at desc, v.id desc
-         limit $2",
-    )
-    .bind(build_id)
-    .bind(limit)
-    .bind(count)
-    .fetch_all(pool)
-    .await
+         from verifications v
+         join builds b on b.id = v.build_id
+         left join log_entries le on le.verification_id = v.id
+         where v.build_id = $1 and v.visibility = 'public' {after_run}
+         order by v.finished_at desc, v.id desc
+         limit $2"
+    );
+    let mut q = sqlx::query_as(&sql).bind(build_id).bind(limit);
+    if let Some((at, id)) = after {
+        q = q.bind(at).bind(id);
+    }
+    q.fetch_all(pool).await
 }
 
 /// How many public runs a build has.

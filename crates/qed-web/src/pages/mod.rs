@@ -411,6 +411,12 @@ pub enum PageError {
         links: Vec<(String, String)>,
     },
     BadRequest(String),
+    /// The address names several things, and the reader chooses among `links` (HTTP 300).
+    Choose {
+        what: String,
+        hint: String,
+        links: Vec<(String, String)>,
+    },
     Db(sqlx::Error),
 }
 
@@ -442,12 +448,29 @@ impl PageError {
         }
     }
 
+    /// A page that names several things and lets the reader choose one of `links`.
+    pub fn choose(
+        what: impl Into<String>,
+        hint: impl Into<String>,
+        links: Vec<(String, String)>,
+    ) -> PageError {
+        PageError::Choose {
+            what: what.into(),
+            hint: hint.into(),
+            links,
+        }
+    }
+
     pub fn render(self, st: &AppState, path: &str) -> Response {
         let mut near: Vec<(String, String)> = vec![];
         let (status, heading, message) = match self {
             PageError::NotFound { what, hint, links } => {
                 near = links;
                 (StatusCode::NOT_FOUND, what, hint)
+            }
+            PageError::Choose { what, hint, links } => {
+                near = links;
+                (StatusCode::MULTIPLE_CHOICES, what, hint)
             }
             PageError::BadRequest(m) => (
                 StatusCode::BAD_REQUEST,

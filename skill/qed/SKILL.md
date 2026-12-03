@@ -172,7 +172,7 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `get_theorems` | Up to 100 theorems by project and name |
 | `list_project_theorems` | A project's theorems by date |
 | `list_projects`, `get_project` | Projects with verified theorems |
-| `get_build` | A project at one commit: its runs, and its listed theorems a page at a time |
+| `get_build` | A project at one commit: its runs and its listed theorems, a page of each at a time. QED never picks among several builds: it lists them, and you pass more digits or `toolchain` |
 | `list_fields` | Field ids for `search_theorems` |
 | `get_verification` | One run: steps, kernels, attestation, log entry, files |
 | `get_step_log` | One step's output |

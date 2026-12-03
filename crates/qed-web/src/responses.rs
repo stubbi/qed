@@ -652,15 +652,31 @@ pub struct BuildRun {
     pub reason: Option<String>,
     pub started_at: String,
     pub finished_at: String,
+    /// The id of the environment the run used. A re-verification in a new environment of the same
+    /// toolchain is a run of the same build in another environment.
+    pub environment: Option<String>,
+    /// The version of qed-verify that made the run.
+    pub verifier: String,
     /// Each kernel's verdict for the run, and whether it counted.
     pub kernels: Vec<KernelBrief>,
-    /// Declarations the run recorded, counted on the first page of the build; null on a page
-    /// reached with `cursor`.
-    pub declarations: Option<i64>,
+    /// Declarations the run lists, as its attestation counts them.
+    pub declarations: i64,
     /// The run's position in the log.
     pub log_seq: Option<i64>,
     /// True for a development fixture.
     pub fixture: bool,
+}
+
+/// A page of a build's runs, newest first.
+#[derive(Serialize, JsonSchema)]
+pub struct BuildRuns {
+    /// At most 20 runs.
+    pub items: Vec<BuildRun>,
+    /// Every public run of the build.
+    pub total: i64,
+    /// Pass back as `runs_cursor`, with the same project, commit and toolchain, for the next runs;
+    /// null on the last page. A cursor is the last run's finish time and id.
+    pub next_cursor: Option<String>,
 }
 
 /// A page of a build's listed theorems, by name in byte order.
@@ -671,16 +687,16 @@ pub struct BuildTheorems {
     /// first page. Null on a page reached with `cursor`: a count reads the whole build, and such a
     /// page reads only its own rows.
     pub total: Option<i64>,
-    /// Pass back as `cursor`, with the same project and commit, for the next page; null on the
-    /// last. A cursor is the last name of the page, so it stays valid as theorems are added.
+    /// Pass back as `cursor`, with the same project, commit and toolchain, for the next page; null
+    /// on the last. A cursor is the last name of the page, so it stays valid as theorems are added.
     pub next_cursor: Option<String>,
 }
 
-/// A project at one commit, built in one environment: its runs, newest first, and its listed
-/// theorems, a page at a time. A theorem is listed under the build whose run its status comes
-/// from, so a theorem that a later commit's run checked is listed under that later build.
-/// `fields` selects the fields of each theorem; `detail: concise` sends the fields marked here and
-/// a concise item for each theorem.
+/// A project at one commit and toolchain: its runs, newest first, and its listed theorems, a page
+/// at a time each. A theorem is listed under the build whose run its status comes from, so a
+/// theorem that a later commit's run checked is listed under that later build. `fields` selects
+/// the fields of each theorem; `detail: concise` sends the fields marked here and a concise item
+/// for each theorem.
 #[derive(Serialize, JsonSchema)]
 pub struct Build {
     /// The project's slug.
@@ -699,9 +715,12 @@ pub struct Build {
     /// When the newest run finished: the date to report with `result`.
     #[schemars(extend("x-detail" = "always"))]
     pub checked_at: Option<String>,
-    /// The `lean-toolchain` line the build used.
+    /// The `lean-toolchain` line the build used. QED keeps one build per commit and toolchain.
     #[schemars(extend("x-detail" = "concise"))]
     pub toolchain: String,
+    /// The environment QED recorded with the build's first run, with its packages and image. A
+    /// later run may use another environment of the same toolchain: each run names its own in
+    /// `runs.items[].environment`.
     pub environment: Environment,
     /// The commit in its repository; null when QED cannot link the host.
     pub commit_url: Option<String>,
@@ -711,12 +730,8 @@ pub struct Build {
     /// a theorem that a newer build's run checked is listed under that build, not this one.
     #[schemars(extend("x-detail" = "concise"))]
     pub latest_commit: Option<String>,
-    /// The newest runs of the build, at most 20, newest first.
     #[schemars(extend("x-detail" = "concise"))]
-    pub runs: Vec<BuildRun>,
-    /// Every public run of the build.
-    #[schemars(extend("x-detail" = "concise"))]
-    pub runs_total: i64,
+    pub runs: BuildRuns,
     #[schemars(extend("x-detail" = "concise"))]
     pub theorems: BuildTheorems,
 }

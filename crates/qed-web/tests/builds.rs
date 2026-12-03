@@ -76,8 +76,8 @@ async fn every_page(a: &App, base: &str, limit: i64) -> (Vec<String>, usize) {
         assert!(items.len() as i64 <= limit);
         // The first page counts the build; a page reached with a cursor does not.
         assert_eq!(v["theorems"]["total"].is_null(), cursor.is_some(), "{path}");
-        for run in v["runs"].as_array().expect("runs") {
-            assert_eq!(run["declarations"].is_null(), cursor.is_some(), "{path}");
+        for run in v["runs"]["items"].as_array().expect("runs") {
+            assert!(run["declarations"].is_i64(), "{path}");
         }
         names.extend(
             items
@@ -126,8 +126,14 @@ async fn a_build_answers_its_runs_and_its_theorems_a_page_at_a_time() {
     );
     assert_eq!(b["latest_commit"], NEWEST);
     // The build's status is its newest run's result, with that run's date.
-    let runs = b["runs"].as_array().expect("runs");
-    assert_eq!(runs.len() as i64, b["runs_total"].as_i64().expect("total"));
+    let runs = b["runs"]["items"].as_array().expect("runs");
+    assert_eq!(
+        runs.len() as i64,
+        b["runs"]["total"].as_i64().expect("total")
+    );
+    assert!(b["runs"]["next_cursor"].is_null());
+    assert_eq!(runs[0]["environment"], b["environment"]["id"]);
+    assert!(runs[0]["verifier"].is_string());
     assert_eq!(b["result"], runs[0]["result"]);
     assert_eq!(b["checked_at"], runs[0]["finished_at"]);
     assert_eq!(b["result"], "pass");
@@ -167,7 +173,7 @@ async fn a_build_answers_its_runs_and_its_theorems_a_page_at_a_time() {
     );
     assert_eq!(old["latest_commit"], NEWEST);
     assert!(
-        old["runs"][0]["declarations"]
+        old["runs"]["items"][0]["declarations"]
             .as_i64()
             .expect("declarations")
             > 0
@@ -176,8 +182,8 @@ async fn a_build_answers_its_runs_and_its_theorems_a_page_at_a_time() {
     // A build whose newest run passed after one with no verdict: both runs, newest first.
     let r = get(&a, "/api/v1/projects/qed-dev-native/builds/52de24d4").await;
     let native = json(&r);
-    assert_eq!(native["runs_total"], 2);
-    let results: Vec<&str> = native["runs"]
+    assert_eq!(native["runs"]["total"], 2);
+    let results: Vec<&str> = native["runs"]["items"]
         .as_array()
         .expect("runs")
         .iter()
@@ -413,7 +419,7 @@ async fn private_builds_runs_and_theorems_answer_as_absent_ones() {
         )
         .await,
     );
-    assert_eq!(b["runs_total"], 1, "{}", b["runs"]);
+    assert_eq!(b["runs"]["total"], 1, "{}", b["runs"]);
     assert_eq!(b["result"], "pass");
     assert!(!b.to_string().contains(&private_run.to_string()));
     assert!(!b.to_string().contains("a private failure"));
@@ -630,6 +636,323 @@ async fn mcp_get_status_answers_as_rest_does() {
 fn name_cursor(name: &str) -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("b:{name}"))
+}
+
+/// Every run of a build can be read, 20 at a time, over REST and MCP, as the page shows them all
+/// (review round 1, R1-1).
+#[tokio::test]
+async fn every_run_of_a_build_is_read_a_page_at_a_time() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    // 45 older public runs, three at each time so that the id decides their order, and a newer
+    // private one.
+    sqlx::query(
+        "insert into verifications (build_id, environment_id, verifier_version, started_at, finished_at,
+                                    result, attestation, attestation_sha256, kind, visibility)
+         select b.id, b.environment_id, 'qed-verify test', t, t, 'pass', '{}',
+                md5('run' || g) || md5('sha' || g), 'project', 'public'
+         from builds b, generate_series(1, 45) g,
+              lateral (select timestamptz '2026-11-01' + (g / 3) * interval '1 hour' as t) x
+         where b.commit like '52de24d4%'",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("runs");
+    sqlx::query(
+        "insert into verifications (build_id, verifier_version, started_at, finished_at, result,
+                                    attestation, attestation_sha256, kind, visibility)
+         select b.id, 'qed-verify test', now(), now(), 'fail', '{}', repeat('c', 64), 'project', 'private'
+         from builds b where b.commit like '52de24d4%'",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("private run");
+    let want: Vec<String> = sqlx::query_scalar(
+        "select v.id::text from verifications v join builds b on b.id = v.build_id
+         where b.commit like '52de24d4%' and v.visibility = 'public'
+         order by v.finished_at desc, v.id desc",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("run ids");
+    assert_eq!(want.len(), 47);
+    let base = "/api/v1/projects/qed-dev-native/builds/52de24d4";
+    let first = json(&get(&a, base).await);
+    let mut got = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let path = match &cursor {
+            Some(c) => format!("{base}?runs_cursor={c}"),
+            None => base.to_string(),
+        };
+        let r = get(&a, &path).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.body);
+        let v = json(&r);
+        // Every page keeps the newest run's status and the count of every run.
+        assert_eq!(v["result"], first["result"]);
+        assert_eq!(v["checked_at"], first["checked_at"]);
+        assert_eq!(v["runs"]["total"], 47);
+        let items = v["runs"]["items"].as_array().expect("runs");
+        got.extend(
+            items
+                .iter()
+                .map(|x| x["verification"]["id"].as_str().unwrap_or("").to_string()),
+        );
+        pages += 1;
+        match v["runs"]["next_cursor"].as_str() {
+            Some(c) => {
+                assert_eq!(items.len(), 20);
+                cursor = Some(c.to_string());
+            }
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(got, want);
+    // MCP pages the same way.
+    let next = first["runs"]["next_cursor"].as_str().expect("cursor");
+    let mcp = tool(
+        &a,
+        "get_build",
+        json!({"project": "qed-dev-native", "commit": "52de24d4", "runs_cursor": next}),
+    )
+    .await;
+    assert_ne!(mcp["isError"], true, "{mcp}");
+    let rest = json(&get(&a, &format!("{base}?runs_cursor={next}")).await);
+    assert_eq!(mcp["structuredContent"]["runs"], rest["runs"]);
+    // A cursor of the theorems does not page the runs.
+    let wrong = first["theorems"]["next_cursor"]
+        .as_str()
+        .map(String::from)
+        .unwrap_or_else(|| name_cursor("A"));
+    let r = get(&a, &format!("{base}?runs_cursor={wrong}")).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    db.drop().await;
+}
+
+/// Digits that fit several commits, or a commit built with several toolchains, name no build: the
+/// answer lists the choices and never picks the newest (review round 1, R1-2).
+#[tokio::test]
+async fn several_builds_are_named_never_chosen() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let twin = format!("fc4f59e5{}", "f".repeat(32));
+    sqlx::query(
+        "insert into builds (project_id, commit, toolchain, visibility)
+         select id, $1, 'leanprover/lean4:v4.36.0', 'public' from projects where slug = 'mathlib'",
+    )
+    .bind(&twin)
+    .execute(&db.pool)
+    .await
+    .expect("a second build whose commit starts the same");
+    for prefix in ["fc4f59e", "fc4f59e5", "FC4F59E5"] {
+        let r = get(&a, &format!("/api/v1/projects/mathlib/builds/{prefix}")).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{prefix}: {}", r.body);
+        let e = &json(&r)["error"];
+        assert_eq!(
+            e["message"],
+            format!(
+                "{} fits the commits of 2 builds of mathlib; QED does not choose one.",
+                prefix.to_lowercase()
+            )
+        );
+        assert_eq!(e["did_you_mean"], json!([twin, NEWEST]));
+        assert!(
+            e["next"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("Give more digits"),
+            "{e}"
+        );
+    }
+    let mcp = tool(
+        &a,
+        "get_build",
+        json!({"project": "mathlib", "commit": "fc4f59e"}),
+    )
+    .await;
+    assert_eq!(mcp["isError"], true);
+    assert!(
+        mcp["structuredContent"]["error"]["next"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Call get_build with more digits"),
+        "{mcp}"
+    );
+    // More digits, or the full commit, name one build.
+    let r = get(&a, "/api/v1/projects/mathlib/builds/fc4f59e57").await;
+    assert_eq!(json(&r)["commit"], NEWEST);
+    let r = get(&a, &format!("/api/v1/projects/mathlib/builds/{NEWEST}")).await;
+    assert_eq!(json(&r)["theorems"]["total"], 385);
+    // The page lets the reader choose.
+    let r = a.get("/p/mathlib/b/fc4f59e").await;
+    assert_eq!(r.status, StatusCode::MULTIPLE_CHOICES);
+    assert!(
+        r.body.contains(&format!("href=\"/p/mathlib/b/{twin}\"")),
+        "{}",
+        r.body
+    );
+    assert!(r.body.contains(&format!("href=\"/p/mathlib/b/{NEWEST}\"")));
+
+    // One commit built with two toolchains: two builds, and QED does not choose either.
+    sqlx::query(
+        "insert into builds (project_id, commit, toolchain, visibility)
+         select id, $1, 'leanprover/lean4:v4.99.0', 'public' from projects where slug = 'mathlib'",
+    )
+    .bind(NEWEST)
+    .execute(&db.pool)
+    .await
+    .expect("a second toolchain");
+    let r = get(&a, &format!("/api/v1/projects/mathlib/builds/{NEWEST}")).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let e = &json(&r)["error"];
+    assert_eq!(
+        e["message"],
+        format!(
+            "QED built mathlib at {NEWEST} with 2 toolchains: leanprover/lean4:v4.99.0 and leanprover/lean4:v4.36.0. QED does not choose one."
+        )
+    );
+    assert_eq!(
+        e["did_you_mean"],
+        json!(["leanprover/lean4:v4.99.0", "leanprover/lean4:v4.36.0"])
+    );
+    for toolchain in ["leanprover/lean4:v4.36.0", "v4.36.0"] {
+        let path = format!(
+            "/api/v1/projects/mathlib/builds/fc4f59e57?toolchain={}",
+            toolchain.replace('/', "%2F").replace(':', "%3A")
+        );
+        let r = get(&a, &path).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.body);
+        let b = json(&r);
+        assert_eq!(b["toolchain"], "leanprover/lean4:v4.36.0");
+        assert_eq!(b["theorems"]["total"], 385);
+        // Its addresses name the toolchain, so that they name this build.
+        assert!(
+            b["api_url"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("?toolchain=leanprover%2Flean4%3Av4.36.0"),
+            "{}",
+            b["api_url"]
+        );
+        let next = b["theorems"]["next_cursor"].as_str().expect("cursor");
+        let r = get(&a, &format!("{path}&cursor={next}")).await;
+        assert_eq!(r.status, StatusCode::OK);
+    }
+    let r = get(
+        &a,
+        &format!("/api/v1/projects/mathlib/builds/{NEWEST}?toolchain=v9"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+    let e = &json(&r)["error"];
+    assert_eq!(
+        e["message"],
+        format!("QED has not built mathlib at {NEWEST} with the toolchain v9.")
+    );
+    assert_eq!(
+        e["did_you_mean"],
+        json!(["leanprover/lean4:v4.99.0", "leanprover/lean4:v4.36.0"])
+    );
+    let mcp = tool(
+        &a,
+        "get_build",
+        json!({"project": "mathlib", "commit": NEWEST, "toolchain": "v4.36.0", "limit": 1}),
+    )
+    .await;
+    assert_eq!(mcp["structuredContent"]["theorems"]["total"], 385, "{mcp}");
+    let r = a.get(&format!("/p/mathlib/b/{NEWEST}")).await;
+    assert_eq!(r.status, StatusCode::MULTIPLE_CHOICES);
+    assert!(
+        r.body.contains("?toolchain=leanprover%2Flean4%3Av4.36.0"),
+        "{}",
+        r.body
+    );
+    let r = a
+        .get(&format!("/p/mathlib/b/{NEWEST}?toolchain=v4.36.0"))
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    // A commit QED has not built names the newest builds, each commit once.
+    let r = get(&a, "/api/v1/projects/mathlib/builds/0123456").await;
+    let suggested = json(&r)["error"]["did_you_mean"].clone();
+    let commits: Vec<&str> = suggested
+        .as_array()
+        .expect("did_you_mean")
+        .iter()
+        .filter_map(|c| c.as_str())
+        .collect();
+    let distinct: BTreeSet<&str> = commits.iter().copied().collect();
+    assert_eq!(commits.len(), distinct.len(), "{suggested}");
+    assert_eq!(commits.len(), 3, "{suggested}");
+    db.drop().await;
+}
+
+/// Each run names the environment it used; the build's own is its first run's (review round 1,
+/// R1-4). The declarations come from the count the run's attestation states (R1-6).
+#[tokio::test]
+async fn each_run_names_its_environment_and_its_declarations() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let first: String = sqlx::query_scalar("select environment_id from builds where commit = $1")
+        .bind(NEWEST)
+        .fetch_one(&db.pool)
+        .await
+        .expect("environment");
+    sqlx::query(
+        "insert into environments (id, toolchain, packages, image_digest, kernels)
+         select 'v4.36.0-later', toolchain, packages, 'sha256:' || repeat('e', 64), kernels
+         from environments where id = $1",
+    )
+    .bind(&first)
+    .execute(&db.pool)
+    .await
+    .expect("a later environment");
+    sqlx::query(
+        "insert into verifications (build_id, environment_id, verifier_version, started_at, finished_at,
+                                    result, kernels, stats, attestation, attestation_sha256, kind, visibility)
+         select b.id, 'v4.36.0-later', 'qed-verify later', now(), now(), 'pass', '[]',
+                '{\"declarations\": 999}', '{}', repeat('d', 64), 'project', 'public'
+         from builds b where b.commit = $1",
+    )
+    .bind(NEWEST)
+    .execute(&db.pool)
+    .await
+    .expect("a re-verification in the later environment");
+    let b = json(&get(&a, &format!("/api/v1/projects/mathlib/builds/{NEWEST}")).await);
+    let runs = b["runs"]["items"].as_array().expect("runs");
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0]["environment"], "v4.36.0-later");
+    assert_eq!(runs[0]["verifier"], "qed-verify later");
+    assert_eq!(runs[1]["environment"], first);
+    assert_eq!(b["environment"]["id"], first);
+    assert_eq!(b["checked_at"], runs[0]["finished_at"]);
+    // The count the attestation states, the same over the build and the run.
+    assert_eq!(runs[0]["declarations"], 999);
+    let id = runs[0]["verification"]["id"].as_str().expect("id");
+    let v = json(
+        &get(
+            &a,
+            &format!("/api/v1/verifications/{id}?fields=declarations"),
+        )
+        .await,
+    );
+    assert_eq!(v["declarations"], 999);
+    // The seeded run states as many as it recorded.
+    assert_eq!(runs[1]["declarations"], 385);
+    // The docs say what the build's environment is.
+    let api = include_str!("../../../docs/api.md");
+    assert!(api.contains("environment QED recorded with the build's first run"));
+    db.drop().await;
 }
 
 /// A cursor QED gave out is taken back, whatever the length of the name it ends at (review

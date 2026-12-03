@@ -25,7 +25,7 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/log/entries/{seq}` | One entry with its attestation hash and the hash of the entry before it |
 | `GET /api/v1/projects` | Projects with listed theorems |
 | `GET /api/v1/projects/{slug}` | One project |
-| `GET /api/v1/projects/{slug}/builds/{commit}` | One build: the project at a commit (the full hash or its first 7 digits), its environment, its 20 newest runs, and its listed theorems by name, `limit` (1 to 100) at a time with `cursor` |
+| `GET /api/v1/projects/{slug}/builds/{commit}` | One build: the project at a commit (the full hash or its first 7 digits) and toolchain, its environment, its runs 20 at a time with `runs_cursor`, and its listed theorems by name, `limit` (1 to 100) at a time with `cursor` |
 | `GET /api/v1/sources` | Sources with candidates by state |
 | `GET /api/v1/sources/{id}` | One source |
 | `GET /api/v1/fields` | Field and area ids with counts |
@@ -239,21 +239,27 @@ A hash that matches nothing answers "No match. QED lists no verified theorem wit
 
 ## A build
 
-A build is a project at one commit, built in one environment, as the page `/p/{slug}/b/{commit}`
-shows it. Its `result` and `checked_at` are its newest run's: report them together. `runs` holds
-the 20 newest runs, newest first, each with its kernels, the declarations it recorded and its log
-position; `runs_total` counts every run. `theorems` is one page of the listed theorems whose status
-comes from a run of this build, by name in byte order, each the item `GET /api/v1/theorems` gives.
-Pass `theorems.next_cursor` back as `cursor` for the next page. The cursor is the last name of the
-page, so it stays valid while theorems are added. Counts read the whole build: the first page has
-the build's listed theorems in `theorems.total` and each run's `declarations`, and a page reached
-with `cursor` leaves them null and reads only its own rows, so a deep page costs no more than the
-first. `fields` selects the fields of each theorem; the build around them stays whole.
+A build is a project at one commit and toolchain, as the page `/p/{slug}/b/{commit}` shows it. Its
+`result` and `checked_at` are its newest run's: report them together. `runs` is a page of 20 runs,
+newest first, each with the environment it used, the qed-verify version, its kernels, the
+declarations it lists and its log position; `runs.total` counts every run, and
+`runs.next_cursor`, sent back as `runs_cursor`, gives the next 20. `environment` is the
+environment QED recorded with the build's first run. A re-verification in a new environment of
+the same toolchain is a run of the same build, so the run that decides `result` may name another
+environment in `runs.items[].environment`.
+
+`theorems` is one page of the listed theorems whose status comes from a run of this build, by name
+in byte order, each the item `GET /api/v1/theorems` gives. Pass `theorems.next_cursor` back as
+`cursor` for the next page. The cursor is the last name of the page, so it stays valid while
+theorems are added. The first page counts the build's listed theorems in `theorems.total`, which
+reads the whole build; a page reached with `cursor` leaves it null and reads only its own rows, so
+a deep page costs no more than the first. `fields` selects the fields of each theorem; the build
+around them stays whole.
 
 ```console
 $ curl -s 'http://127.0.0.1:8791/api/v1/projects/mathlib/builds/fc4f59e5?limit=2&fields=name' \
-    | jq -c '{commit, result, checked_at, runs: [.runs[] | {result, declarations, log_seq}], theorems: {total: .theorems.total, names: [.theorems.items[].name], next_cursor: .theorems.next_cursor}}'
-{"commit":"fc4f59e577feb1a4956671bc04ac18aaaf8cd842","result":"pass","checked_at":"2026-12-01T22:40:00Z","runs":[{"result":"pass","declarations":385,"log_seq":2}],"theorems":{"total":385,"names":["AddSubgroup.card_addSubgroup_dvd_card","AddSubgroup.card_quotient_dvd_card"],"next_cursor":"YjpBZGRTdWJncm91cC5jYXJkX3F1b3RpZW50X2R2ZF9jYXJk"}}
+    | jq -c '{commit, result, checked_at, runs: [.runs.items[] | {result, environment, declarations, log_seq}], theorems: {total: .theorems.total, names: [.theorems.items[].name], next_cursor: .theorems.next_cursor}}'
+{"commit":"fc4f59e577feb1a4956671bc04ac18aaaf8cd842","result":"pass","checked_at":"2026-12-01T22:40:00Z","runs":[{"result":"pass","environment":"v4.36.0-54500a67","declarations":385,"log_seq":2}],"theorems":{"total":385,"names":["AddSubgroup.card_addSubgroup_dvd_card","AddSubgroup.card_quotient_dvd_card"],"next_cursor":"YjpBZGRTdWJncm91cC5jYXJkX3F1b3RpZW50X2R2ZF9jYXJk"}}
 ```
 
 A theorem's status comes from its newest run, so a theorem that a newer build's run checked is
@@ -262,13 +268,18 @@ runs, and `latest_commit` names the project's newest build:
 
 ```console
 $ curl -s http://127.0.0.1:8791/api/v1/projects/mathlib/builds/0df444a3 \
-    | jq -c '{toolchain, result, latest_commit, theorems: .theorems.total, declarations: .runs[0].declarations}'
+    | jq -c '{toolchain, result, latest_commit, theorems: .theorems.total, declarations: .runs.items[0].declarations}'
 {"toolchain":"leanprover/lean4:v4.33.1","result":"pass","latest_commit":"fc4f59e577feb1a4956671bc04ac18aaaf8cd842","theorems":0,"declarations":362}
 ```
 
-A commit QED has not built answers `404 not_found`; `did_you_mean` names the project's three
-newest builds. A private project or build answers the same as one QED does not have, and a private
-run is in neither `runs` nor `result`.
+QED never chooses among builds. Digits that fit the commits of several builds answer
+`400 bad_request`, with those commits in `did_you_mean`, newest first: give more digits. QED keeps
+one build per commit and toolchain, so a commit built with several toolchains answers
+`400 bad_request` with the toolchains in `did_you_mean`: add `toolchain`, as
+`leanprover/lean4:v4.36.0` or `v4.36.0`, and keep it on the next pages. A commit QED has not built
+answers `404 not_found`; `did_you_mean` names the commits of the project's three newest builds. A
+private project or build answers the same as one QED does not have, and a private run is in neither
+`runs` nor `result`.
 
 ## A run and its logs
 
@@ -369,7 +380,8 @@ $ curl -s -X POST http://127.0.0.1:8791/api/v1/submissions -H 'content-type: app
   as the first. With `q`, QED ranks at most 2,000 matches; `total_is_lower_bound` is true when more
   match. Without `q`, theorems come newest first and `total` is the project's, the field's or the
   registry's count when only one of those applies, else `null`. The log uses `after` and
-  `next_after`; a build pages its theorems with `theorems.next_cursor`.
+  `next_after`; a build pages its theorems with `theorems.next_cursor` and its runs with
+  `runs.next_cursor`.
 - Each list item carries `verification` (its `id`, `url` and `api_url`) and `nonstandard_axioms`,
   so that one search call says what is proved, under which axioms, and where the evidence is.
 - Per client address: 600 reads a minute, 20 submissions an hour, 10 Lean checks a minute, 120

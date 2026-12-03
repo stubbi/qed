@@ -250,15 +250,17 @@ pub fn document(origin: &str) -> Value {
         "/api/v1/projects/{slug}": {"get": {"tags": ["registry"], "operationId": "getProject", "summary": "One project", "parameters": [path_param("slug", "Project slug"), fields_param::<r::Project>()], "responses": with(json!({"200": ok("The project", project), "404": err("No such project")}))}},
         "/api/v1/projects/{slug}/builds/{commit}": {"get": {
             "tags": ["registry"], "operationId": "getBuild", "summary": "One build of a project: its environment, its runs and its listed theorems by name",
-            "description": "A project at one commit, as QED built it. runs holds the 20 newest runs, newest first, and runs_total counts them all; result and checked_at are the newest run's. theorems is one page of the listed theorems whose status comes from a run of this build, by name in byte order: pass theorems.next_cursor back as cursor for the next. The first page counts them in theorems.total, and each run's declarations; a page reached with cursor leaves both null. A theorem that a newer build's run checked is listed under that build; latest_commit names the newest. fields selects the fields of each theorem.",
+            "description": "A project at one commit and toolchain, as QED built it. result and checked_at are the newest run's. runs is a page of 20 runs, newest first, each with the environment it used; pass runs.next_cursor back as runs_cursor for the next. environment is the one QED recorded with the build's first run. theorems is one page of the listed theorems whose status comes from a run of this build, by name in byte order: pass theorems.next_cursor back as cursor for the next. The first page counts them in theorems.total; a page reached with cursor leaves it null. A theorem that a newer build's run checked is listed under that build; latest_commit names the newest. Digits that fit several commits, or a commit built with several toolchains, answer 400 with the choices in did_you_mean: give more digits, or toolchain. fields selects the fields of each theorem.",
             "parameters": [
                 path_param("slug", "Project slug, in any letter case"),
                 {"name": "commit", "in": "path", "required": true, "description": "The full commit hash, or its first 7 or more hexadecimal digits", "schema": {"type": "string", "pattern": "^[0-9a-fA-F]{7,64}$"}},
+                query("toolchain", "Only for a commit built with several toolchains: one of them, such as leanprover/lean4:v4.36.0 or v4.36.0", json!({"type": "string", "maxLength": 200})),
                 query("limit", "Theorems per page, at most 100", json!({"type": "integer", "minimum": 1, "maximum": 100, "default": 20})),
                 query("cursor", "theorems.next_cursor from the previous page", json!({"type": "string"})),
+                query("runs_cursor", "runs.next_cursor from the previous page: the next 20 runs", json!({"type": "string"})),
                 fields_param::<r::TheoremItem>()
             ],
-            "responses": with(json!({"200": ok("The build", build), "404": err("No such project, or QED has not built it at this commit")}))
+            "responses": with(json!({"200": ok("The build", build), "404": err("No such project, or QED has not built it at this commit or with this toolchain")}))
         }},
         "/api/v1/fields": {"get": {"tags": ["registry"], "operationId": "listFields", "summary": "Fields and areas with counts", "parameters": [fields_param::<r::Field>()], "responses": with(json!({"200": ok("Fields", fields)}))}},
         "/api/v1/submissions": {"post": {
