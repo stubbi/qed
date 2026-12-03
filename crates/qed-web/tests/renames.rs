@@ -276,7 +276,18 @@ async fn links_survive_renames_and_deprecations() {
             .contains("earlier_statements")
     );
 
-    // MCP has no redirect: a renamed name gives the new record and says which name was asked for.
+    // The markdown form fences the project's text as code.
+    let md = a.get(&format!("/t/{P}/Renames.mul_one%27.md")).await;
+    assert!(
+        md.body.contains(
+            "Deprecated in QED renames example since `2026-11-25`. Use `Renames.mul_one`"
+        ),
+        "{}",
+        md.body
+    );
+
+    // MCP has no redirect: a renamed name gives the new record and says which name was asked for,
+    // and a renamed resource reads as the new name's page.
     let rec = mcp_tool(
         &a,
         "get_theorem",
@@ -286,6 +297,24 @@ async fn links_survive_renames_and_deprecations() {
     assert_eq!(rec["name"], "Renames.add_zero");
     assert_eq!(rec["redirected_from"]["name"], "Renames.add_zero'");
     assert_eq!(rec["former_names"][0]["name"], "Renames.add_zero'");
+    let body = json!({"jsonrpc": "2.0", "id": 2, "method": "resources/read",
+                      "params": {"uri": format!("https://qed.so/t/{P}/Renames.zero_add_old")}});
+    let r = a
+        .req(
+            "POST",
+            "/mcp",
+            &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/event-stream"),
+            ],
+            Some(&body.to_string()),
+        )
+        .await;
+    let v: Value = serde_json::from_str(&r.body).expect("json");
+    let text = v["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(text.starts_with("# Renames.zero_add\n"), "{}", r.body);
     let rec = mcp_tool(
         &a,
         "get_theorem",

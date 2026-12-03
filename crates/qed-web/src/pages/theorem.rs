@@ -1227,8 +1227,8 @@ fn theorem_markdown(st: &Shared, t: &TheoremDetail, p: &TheoremPage) -> String {
     }
     for f in &p.former_names {
         md.push_str(&format!(
-            "Formerly `{}` in {}{}.{}\n\n",
-            f.name,
+            "Formerly {} in {}{}.{}\n\n",
+            md_code(&f.name),
             t.project_name,
             f.commit_short
                 .as_deref()
@@ -1316,7 +1316,25 @@ fn theorem_markdown(st: &Shared, t: &TheoremDetail, p: &TheoremPage) -> String {
     md
 }
 
-/// "Deprecated in Mathlib since 2025-01-15. Use `Nat.foo`." for the markdown form.
+/// Text from a source as a markdown code span: fenced with one backtick more than the longest run of
+/// backticks in it, so that nothing in it reads as markdown (CommonMark, "Code spans").
+fn md_code(s: &str) -> String {
+    let mut longest = 0;
+    let mut run = 0;
+    for c in s.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat(longest + 1);
+    let pad = if s.starts_with('`') || s.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{fence}{pad}{s}{pad}{fence}")
+}
+
+/// "Deprecated in Mathlib since `2025-01-15`. Use `Nat.foo`." for the markdown form.
 fn deprecation_sentence(
     project: &str,
     d: &DeprecationView,
@@ -1324,11 +1342,11 @@ fn deprecation_sentence(
 ) -> String {
     let mut out = format!("Deprecated in {project}");
     if let Some(s) = &d.since {
-        out.push_str(&format!(" since {s}"));
+        out.push_str(&format!(" since {}", md_code(s)));
     }
     out.push('.');
     if let Some(r) = &d.replacement {
-        out.push_str(&format!(" Use `{r}`"));
+        out.push_str(&format!(" Use {}", md_code(r)));
         if let Some(h) = &d.replacement_href {
             out.push_str(&format!(" ({})", url(h)));
         }
@@ -1371,9 +1389,16 @@ pub async fn markdown_for(
     project: &str,
     name: &str,
 ) -> Result<Option<String>, sqlx::Error> {
-    let Some(t) = theorems::detail(&st.db, &format!("{project}/{name}")).await? else {
+    let Some(mut t) = theorems::detail(&st.db, &format!("{project}/{name}")).await? else {
         return Ok(None);
     };
+    // A renamed address gives the new name's page, as the page's 301 would.
+    if t.status == "renamed"
+        && let Some(to) = versions::current_name(&st.db, t.project_id, &t.name).await?
+        && let Some(n) = theorems::detail(&st.db, &format!("{}/{to}", t.project_slug)).await?
+    {
+        t = n;
+    }
     if t.status != "verified" && t.status != "conditional" {
         return Ok(None);
     }
@@ -1381,5 +1406,21 @@ pub async fn markdown_for(
         Ok(page) => Ok(Some(theorem_markdown(st, &t, &page))),
         Err(PageError::Db(e)) => Err(e),
         Err(_) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::md_code;
+
+    #[test]
+    fn source_text_is_a_code_span_in_markdown() {
+        assert_eq!(md_code("2025-01-15"), "`2025-01-15`");
+        assert_eq!(
+            md_code("[x](https://e.example)"),
+            "`[x](https://e.example)`"
+        );
+        assert_eq!(md_code("a`b"), "``a`b``");
+        assert_eq!(md_code("`a``"), "``` `a`` ```");
     }
 }
