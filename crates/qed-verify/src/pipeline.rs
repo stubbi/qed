@@ -1860,8 +1860,10 @@ pub const COMPARATOR_PRIMITIVES: [&str; 33] = [
 /// It clones and checks out the commit with hooks off. Then, before anything else reads the
 /// checkout, it asks git which of the earlier commits the worker named the commit descends from
 /// (`git merge-base --is-ancestor`) and writes those to `ancestry`. Git reads each commit's parents
-/// from the commits themselves: a commit-graph file, which a clone of a local directory copies from
-/// the source, and replace refs are not used. Then it has QED's lakefile reader
+/// from the commits themselves: a commit-graph file and replace refs are not used. A local
+/// directory is cloned with `--no-local`, through the pack transport, which hashes every object it
+/// receives: a clone that copied the source's files would take a forged object under another
+/// commit's id, and git does not hash the commits it walks. Then it has QED's lakefile reader
 /// write the package name to `lake-package` when a reader is given, and prints the commit it checked
 /// out last. A reader that fails or times out (`timeout` exits 124 without a word) leaves no file
 /// and a line in the log that says so; the line is no commit, so the commit the trusted side reads
@@ -1869,7 +1871,7 @@ pub const COMPARATOR_PRIMITIVES: [&str; 33] = [
 const FETCH_SCRIPT: &str = "set -e; \
              if [ -d \"$1\" ]; then printf '[safe]\\n\\tdirectory = %s\\n\\tdirectory = %s/.git\\n' \"$1\" \"$1\" > gitconfig; \
              export GIT_CONFIG_GLOBAL=\"$PWD/gitconfig\"; fi; \
-             git -c core.hooksPath=/dev/null -c protocol.file.allow=always clone --no-checkout --quiet \"$1\" src; \
+             git -c core.hooksPath=/dev/null -c protocol.file.allow=always clone --no-checkout --no-local --quiet \"$1\" src; \
              cd src; git -c core.hooksPath=/dev/null checkout --quiet --detach \"$2\"; \
              reader=$3; shift 3; \
              for c in \"$@\"; do if GIT_NO_REPLACE_OBJECTS=1 git -c core.commitGraph=false merge-base --is-ancestor \"$c\" HEAD 2>/dev/null; then echo \"$c\"; fi; done > ../ancestry; \
@@ -2628,12 +2630,75 @@ mod tests {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        let ancestry = std::fs::read_to_string(work.path().join("ancestry")).unwrap();
-        assert_eq!(
-            ancestry,
-            format!("{}\n", ids[0]),
-            "a forged graph is not read"
+        // The source's own walk may use its graph and send the wrong objects, and the clone then
+        // fails; when it succeeds, the answer comes from the commits.
+        let ancestry = std::fs::read_to_string(work.path().join("ancestry")).unwrap_or_default();
+        assert!(
+            !ancestry.contains(&orphan),
+            "a forged graph claimed descent"
+        );
+        if out.status.success() {
+            assert_eq!(
+                ancestry,
+                format!("{}\n", ids[0]),
+                "a forged graph is not read"
+            );
+        }
+    }
+
+    /// Review 3 (B R3-3): a local source that stores a forged commit under another commit's id (B
+    /// with the orphan O as its parent) cannot claim descent from O: the clone hashes what it
+    /// receives and refuses the source.
+    #[test]
+    fn a_forged_object_in_a_local_source_claims_nothing() {
+        let git = |dir: &Path, args: &[&str]| {
+            let o = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?}: {o:?}");
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let repo = tempfile::tempdir().unwrap();
+        let r = repo.path();
+        git(r, &["init", "-q", "-b", "main"]);
+        let mut ids = Vec::new();
+        for m in ["a", "b", "c"] {
+            git(r, &["commit", "-q", "--allow-empty", "-m", m]);
+            ids.push(git(r, &["rev-parse", "HEAD"]));
+        }
+        git(r, &["checkout", "-q", "--orphan", "other"]);
+        git(r, &["commit", "-q", "--allow-empty", "-m", "o"]);
+        let orphan = git(r, &["rev-parse", "HEAD"]);
+        git(r, &["checkout", "-q", "main"]);
+        let tree = git(r, &["rev-parse", &format!("{}^{{tree}}", ids[1])]);
+        let forged = git(r, &["commit-tree", &tree, "-p", &orphan, "-m", "b"]);
+        let object = |id: &str| r.join(".git/objects").join(&id[..2]).join(&id[2..]);
+        let at = object(&ids[1]);
+        let mut perms = std::fs::metadata(&at).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o644);
+        std::fs::set_permissions(&at, perms).unwrap();
+        std::fs::copy(object(&forged), &at).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", FETCH_SCRIPT, "fetch"])
+            .arg(r)
+            .arg(&ids[2])
+            .arg("")
+            .arg(&ids[0])
+            .arg(&orphan)
+            .current_dir(work.path())
+            .env("HOME", work.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        let ancestry = std::fs::read_to_string(work.path().join("ancestry")).unwrap_or_default();
+        assert!(
+            !ancestry.contains(&orphan),
+            "a forged object claimed descent: {out:?}"
         );
     }
 

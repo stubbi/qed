@@ -66,8 +66,11 @@ read without following a link, with a size cap, and never as a reason to pass:
   no hash QED compares. The step records both lists as its `ancestry_checked` and `descends_from`
   outputs, sealed in the attestation like every step output. A false answer could at most allow a
   rename to the one theorem of the run that has the gone theorem's type. Git reads each commit's
-  parents from the commit itself (`-c core.commitGraph=false`, `GIT_NO_REPLACE_OBJECTS=1`): a clone
-  of a local directory copies the source's commit-graph file, which could name other parents. The
+  parents from the commit itself (`-c core.commitGraph=false`, `GIT_NO_REPLACE_OBJECTS=1`), and a
+  local directory is cloned with `--no-local`: through the pack transport, which hashes every
+  object it receives, so a forged commit-graph or a forged object stored under another commit's id
+  makes the clone fail instead of changing the answer (git does not hash the commits a walk reads,
+  and a plain local clone copies the source's files). Remote clones always hash what they receive. The
   answer says which commits the run's commit descends from, and nothing about branches: a commit on
   a branch that never merges renames as any descendant does (ADR 0106). Like the reader, it has
   run only without a sandbox so far: the fetch script's test and the project attack
