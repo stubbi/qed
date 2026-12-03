@@ -46,6 +46,11 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    there. An absent or empty `similar_in_meaning` says nothing about what QED holds.
 3. Call `get_theorem` (`project`, `name`) before you depend on a result. Check `environment`
    (toolchain and package revisions) against your project, and `axioms`.
+4. To use a listed theorem in a Lean project, take `use` from `get_theorem`: add `require_toml` to
+   `lakefile.toml` or `require_lean` to `lakefile.lean` (both pin the verified commit), run the
+   `lake update` that `note` names, put `lean_toolchain` in `lean-toolchain`, and write `import` in
+   your file. When `require_toml` is null, `note` says why; QED never guesses a package name, so do
+   not make one up. For a pair, `library` is false: its files are not a library.
 
 ## After proving: submit and follow
 
@@ -145,7 +150,7 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | --- | --- |
 | `find_statement` | Has this statement been proved already |
 | `search_theorems` | Find theorems by name or words |
-| `get_theorem` | One theorem with statement, axioms, kernels, environment, runs, uses, used-by, `doi` and `model_reviews` |
+| `get_theorem` | One theorem with statement, axioms, kernels, environment, runs, uses, used-by, `doi`, `model_reviews`, and `use`: the `require`, `import` and `lean-toolchain` lines that put it in a Lake project |
 | `list_project_theorems` | A project's theorems by date |
 | `list_projects`, `get_project` | Projects with verified theorems |
 | `list_fields` | Field ids for `search_theorems` |

@@ -13,7 +13,7 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | Request | Returns |
 | --- | --- |
 | `GET /api/v1/theorems` | Listed theorems. `q` searches names and words; `project`, `field`, `status` filter; `sort`, `first_verified_after` and `verified_after` order and narrow a list; `limit` (1 to 100) and `cursor` page |
-| `GET /api/v1/theorems/{project}/{name}` | One theorem: statement, type and statement hashes, docstring (the author's), axioms, each kernel's verdict and whether it counted, environment, runs, dependencies |
+| `GET /api/v1/theorems/{project}/{name}` | One theorem: statement, type and statement hashes, docstring (the author's), axioms, each kernel's verdict and whether it counted, environment, runs, dependencies, and `use`: how to depend on it from a Lake project |
 | `GET /api/v1/statements/find`, `POST /api/v1/statements/find` | Whether a statement has been proved already: exact matches by statement hash and type hash, then the same statement once the name, bound variable names and notation are set aside, then close statements with a score from 0 to 1. QED compares text and does not elaborate. `limit` is 1 to 50 |
 | `GET /api/v1/verifications/{id}` | One run: subject, environment, kernels, steps, attestation, log entry, signed head, witnesses, and its `files` |
 | `GET /api/v1/verifications/{id}/steps/{n}/log` | One step's log as text; `X-QED-Log-Truncated` says whether QED kept all of it |
@@ -82,6 +82,45 @@ is the status of that disproof. Report such a record as "a disproof of `name`", 
 verified. `proof` (a pair) or null (a project's theorem) means the record proves `statement`.
 Every search item and record also has `summary`, one sentence that says what QED verified and
 when, with the disproof and any extra axioms named.
+
+## Use a theorem in a Lean project
+
+A listed theorem's record has `use`, the lines its page shows under "Use it": the `require` entry
+for `lakefile.toml` and for `lakefile.lean`, pinned to the verified commit, the `import` of the
+module that declares it, a `#check` line, and the `lean-toolchain` line the depending project
+needs. `note` says what to do with them.
+
+```console
+$ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_primes | jq '.use'
+{
+  "package": "mathlib",
+  "require_toml": "[[require]]\nname = \"mathlib\"\ngit = \"https://github.com/leanprover-community/mathlib4\"\nrev = \"fc4f59e577feb1a4956671bc04ac18aaaf8cd842\"",
+  "require_lean": "require mathlib from git\n  \"https://github.com/leanprover-community/mathlib4\" @ \"fc4f59e577feb1a4956671bc04ac18aaaf8cd842\"",
+  "import": "import Mathlib.Data.Nat.Prime.Infinite",
+  "check": "#check @Nat.exists_infinite_primes",
+  "lean_toolchain": "leanprover/lean4:v4.36.0",
+  "library": true,
+  "note": "Add require_toml to lakefile.toml, or require_lean to lakefile.lean, then run `lake update mathlib`. Put lean_toolchain in the project's lean-toolchain file and import in a Lean file."
+}
+
+$ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_primes | jq -r '.use.require_toml'
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+```
+
+`package` is the name the project's own lakefile declares at that commit: the `name` in
+`lakefile.toml`, or the name after `package` in `lakefile.lean`. QED's run reads it from the
+lakefile when it fetches the project and records it with the run. QED never guesses it. A run made
+before QED recorded it, or a lakefile whose name QED cannot read, has `package`, `require_toml` and
+`require_lean` null, and `note` says where to find the name. They are null too when the project has
+no repository address. `lean_toolchain` is the toolchain QED verified the project with, which is
+the line in the project's own `lean-toolchain` file: Lake builds a dependency with the depending
+project's Lean version. `import` or `check` is null when Lean source cannot spell the module or the
+name. For a challenge and solution pair, `library` is false and every line is null: the files are
+not a library, and `pair_files` or the run's files hold them. A theorem that is not listed has
+`use: null`.
 
 ## Has this been proved already?
 
