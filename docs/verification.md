@@ -474,7 +474,7 @@ Each declaration is judged on its own, from a passing run (`crates/qed-core/src/
 | Status | Rule | Listed |
 | --- | --- | --- |
 | verified | Every counting kernel of its toolchain accepted it; at least two independent kernels accepted it, the toolchain's own checker and one of another family; it rests only on `propext`, `Classical.choice` and `Quot.sound` | yes |
-| conditional | The same, except that it rests on other axioms. The page names them and shows the statement of each one the run declared, `native_decide`'s axiom included (`Lean.ofReduceBool` before Lean 4.36, `…._native.native_decide.ax_1_1` from 4.36), with what it means. A kernel that declined it because of those axioms counts as declined, never as accepted | yes |
+| conditional | The same, except that it rests on other axioms. The page names them and shows the statement of each one the run declared, `native_decide`'s axiom included (`Lean.ofReduceBool` before Lean 4.36, `…._native.native_decide.ax_1_1` from 4.36), with what it means. A source can give its own axiom that name. QED explains `T._native.native_decide.ax_1_1` as `native_decide`'s only when it states `Decidable.decide p = Bool.true`, `T` uses it, and its source line is inside `T`, at the tactic. A source's own axiom that `T` uses must come before `T`, and an earlier `T` cannot use a later axiom. For any other axiom the page says that the run's source declares it. A kernel that declined it because of those axioms counts as declined, never as accepted | yes |
 | incomplete | It rests on `sorryAx` | never, and never indexed |
 | unchecked | Fewer kernels accepted it than the rule needs | never |
 

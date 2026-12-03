@@ -577,6 +577,28 @@ pub async fn definitions(
     .await
 }
 
+/// The source line of each of `names` that the run `verification_id` exported, and whether it uses
+/// any of `used`.
+pub async fn lines_using(
+    pool: &PgPool,
+    verification_id: Uuid,
+    names: &[String],
+    used: &[String],
+) -> Result<Vec<(String, Option<i32>, bool)>, sqlx::Error> {
+    if names.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "select name, line, uses && $3 from declarations
+         where verification_id = $1 and name = any($2)",
+    )
+    .bind(verification_id)
+    .bind(names)
+    .bind(used)
+    .fetch_all(pool)
+    .await
+}
+
 /// How many dependents `dependents` counts before it stops.
 pub const DEPENDENTS_CAP: i64 = 1000;
 
