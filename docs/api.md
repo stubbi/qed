@@ -152,16 +152,16 @@ theorem's page, and the page's own address answers the same when `Accept` names 
 | --- | --- | --- |
 | `/t/{project}/{name}/cite.bib` | `application/x-bibtex` | BibTeX `@misc`, which BibTeX and biblatex read |
 | `/t/{project}/{name}/cite.ris` | `application/x-research-info-systems` | RIS, type `COMP`, lines ended with CR LF |
-| `/t/{project}/{name}/cite.csl.json` | `application/vnd.citationstyles.csl+json` | CSL JSON: an array with one item of type `software` |
+| `/t/{project}/{name}/cite.csl.json` | `application/vnd.citationstyles.csl+json` | CSL JSON: an array with one item of type `dataset` |
 
 ```console
 $ curl -s http://127.0.0.1:8791/t/mathlib/Nat.exists_infinite_primes/cite.bib
-@misc{qed:mathlib:Nat.exists_infinite_primes,
+@misc{qed:mathlib:Nat.exists_infinite_primes-x1,
   title        = {{Nat.exists\_infinite\_primes}},
   author       = {{Mathlib contributors}},
-  howpublished = {Lean 4 theorem in Mathlib, module Mathlib.Data.Nat.Prime.Infinite, commit fc4f59e577fe},
+  howpublished = {Lean 4 theorem in Mathlib, module Mathlib.Data.Nat.Prime.Infinite, commit fc4f59e577fe. Verified by QED on 2026-12-01},
   version      = {fc4f59e577feb1a4956671bc04ac18aaaf8cd842},
-  note         = {Verified by QED on 2026-12-01, verification 52817ea8-2f97-4fb7-a263-4d0211ee0a0a, log entry 2. QED checked the Lean statement only.},
+  note         = {QED verification 52817ea8-2f97-4fb7-a263-4d0211ee0a0a, log entry 2. QED checked the Lean statement only.},
   year         = {2026},
   url          = {http://127.0.0.1:8791/t/mathlib/Nat.exists_infinite_primes}
 }
@@ -169,11 +169,13 @@ $ curl -s http://127.0.0.1:8791/t/mathlib/Nat.exists_infinite_primes/cite.bib
 $ curl -s -H 'Accept: application/x-research-info-systems' \
     http://127.0.0.1:8791/t/mathlib/Nat.exists_infinite_primes | tr -d '\r'
 TY  - COMP
+ID  - qed:mathlib:Nat.exists_infinite_primes-x1
 TI  - Nat.exists_infinite_primes
-AU  - Mathlib contributors
+AU  - Mathlib contributors,
 PY  - 2026
 DA  - 2026/12/01/
 ET  - fc4f59e577feb1a4956671bc04ac18aaaf8cd842
+PB  - Lean 4 theorem in Mathlib, module Mathlib.Data.Nat.Prime.Infinite, commit fc4f59e577fe. Verified by QED on 2026-12-01
 LA  - Lean 4
 DP  - QED
 UR  - http://127.0.0.1:8791/t/mathlib/Nat.exists_infinite_primes
@@ -181,15 +183,28 @@ N1  - Verified by QED on 2026-12-01. Lean 4 theorem in Mathlib, module Mathlib.D
 ER  - 
 ```
 
-Every format names the authors, the Lean name, the project, module and commit, the status and the
-date of the run behind it, each axiom beyond the standard three when the theorem is conditional on
-one, the run and its log entry, and the address to cite: the DOI once QED registered one, which
-leads to the page, and the page until then. A disproof is titled "Disproof of" the name. The
-author is "{project} contributors", written as one name that no format splits: QED records no
-person behind a project. The key, which is also the CSL `id`, is `qed:{project}:{name}` with every
-character outside ASCII letters, digits, `.`, `_` and `-` written as `-`, so that it works in
-`\cite{}` under every TeX engine. In CSL JSON the Lean name is in `<span class="nocase">`, so that
-no style changes its case.
+Every format names the authors, the project, module and commit, the status and the date of the run
+behind it, the run and its log entry, and the address to cite: the DOI once QED registered one,
+which leads to the page, and the page until then. The status and the date go where reference
+managers and citation styles print them: BibTeX `howpublished`, RIS `PB` and CSL `genre`. pandoc
+prints all three, BibTeX's `plain` style prints `howpublished`, and Zotero prints `PB` and `genre`
+(its BibTeX import keeps `howpublished` in the Extra field). The title is the Lean name, "Disproof of" it for
+a disproof, and for a conditional theorem ", conditional on" each axiom beyond the standard three,
+as in "QedNative.fib_thirty, conditional on Lean.ofReduceBool": every style prints a title. The
+notes (BibTeX `note`, RIS `N1`, CSL `note`) hold all of it, and the run.
+
+The author is "{project} contributors": QED records no person behind a project. Every format keeps
+it as one name: braced in BibTeX, ended by a comma in RIS (a family name with no given name),
+`literal` in CSL JSON. Zotero, EndNote and pandoc read it so.
+
+The key, which is also the RIS `ID` and the CSL `id`, is `qed:{project}:{name}`, unique for every
+theorem and valid as it is in BibTeX, biblatex and pandoc. In the name, ASCII letters, digits and
+`_` stay, and so does a `.` before one of them; any other character is `-` and its code point in
+hex (`-27` for `'`, `-u03c0` for `π`). BibTeX compares keys without regard to case, so a name with
+capitals ends in `-x` and a hexadecimal mask of its capital letters: `Fin.cast_eq_cast'` is
+`qed:mathlib:Fin.cast_eq_cast-27-x1`. In CSL JSON the title is in `<span class="nocase">`, so that
+no style changes the case of a Lean name; a title holding `<` or `>` goes without it, since CSL
+processors read such text as markup and cannot print it as it is.
 
 At the page's address, `Accept` must name the format. A wildcard such as `*/*` or
 `application/*`, a type QED does not serve, or `q=0` gets the HTML page. Among the types the header
@@ -215,8 +230,10 @@ $ curl -s 'http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_pri
 {"cite_as":"http://127.0.0.1:8791/t/mathlib/Nat.exists_infinite_primes","text":"Mathlib contributors. Nat.exists_infinite_primes. Lean 4 theorem in Mathlib (module Mathlib.Data.Nat.Prime.Infinite, commit fc4f59e577fe). Verified by QED on 1 Dec 2026. http://127.0.0.1:8791/t/mathlib/Nat.exists_infinite_primes","files":{"bibtex":"http://127.0.0.1:8791/t/mathlib/Nat.exists_infinite_primes/cite.bib","csl_json":"http://127.0.0.1:8791/t/mathlib/Nat.exists_infinite_primes/cite.csl.json","ris":"http://127.0.0.1:8791/t/mathlib/Nat.exists_infinite_primes/cite.ris"}}
 ```
 
-Some reference managers do not yet import a CSL JSON item of type `software`. Import the RIS or
-BibTeX file into those.
+To add a theorem to a reference manager, import one of the three files. A reference manager that
+saves the page itself gets the title, the date, the address and the status from its Dublin Core,
+but no author: a group's name has no form there that reference managers keep whole
+([seo.md](seo.md#citations)).
 
 ## Fewer fields, many at once
 

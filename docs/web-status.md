@@ -246,7 +246,7 @@ issue #13 every listed theorem page offers BibTeX, RIS, CSL JSON and plain text,
 page and by `Accept`, with Dublin Core in the head and FAIR Signposting in the `Link` header; the
 citation cites the DOI once one is registered (ADR 0113). No DOI is registered yet. On the
 fixture database (debug build, 3 Dec 2026) the four formats took the Mathlib theorem page from
-6,866 to 7,812 B with Brotli (25,597 to 30,286 B raw); the budget is 50 kB.
+6,866 to 7,854 B with Brotli (25,597 to 30,573 B raw); the budget is 50 kB.
 
 ## Standards not met, and why
 

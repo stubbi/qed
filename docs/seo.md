@@ -47,9 +47,13 @@ are not `citation_*` tags (docs/distribution.md, ADR 0002):
 
 - Dublin Core in `<head>`, declared with `<link rel="schema.DC" href="http://purl.org/dc/elements/1.1/">`
   as DCMI's DC-HTML describes, without the `profile` and `scheme` attributes HTML5 made obsolete:
-  `DC.title` (the Lean name), `DC.creator` (one per author), `DC.date` (the date of the run, W3CDTF),
-  `DC.identifier` (the DOI as a URL once registered, else the page), `DC.type` (`Software`, from the
-  DCMI Type Vocabulary) and `DC.description` (status, date, project, module, commit and run).
+  `DC.title` (the citation's title: the Lean name, and the axioms a conditional theorem rests on),
+  `DC.date` (the date of the run, W3CDTF), `DC.identifier` (the DOI as a URL once registered, else
+  the page), `DC.type` (`Dataset`, from the DCMI Type Vocabulary) and `DC.description` (status,
+  date, project, module, commit and run). By its import code, Zotero saves such a page as a
+  Dataset with its title, date and description, and its DOI once registered.
+  There is no `DC.creator`: Zotero splits a creator without a comma at its last space, so "Mathlib
+  contributors" would become a person, given name Mathlib. The citation files carry the authors.
 - A `Link` header in the FAIR Signposting profile, level 1: `cite-as`, `type`
   (`SoftwareSourceCode`, as the JSON-LD, and `AboutPage`), `describedby` for BibTeX, RIS, CSL JSON
   and the JSON record, and `license`. Each citation file and the record name the page back with

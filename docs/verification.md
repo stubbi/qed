@@ -51,8 +51,9 @@ data, each read without following a link, with a size cap, and never as a reason
   on that list could still make it report a name Lake does not use. That gains nothing: the name
   is display data, and only the project's author writes the lakefile. It is given a minute; a reader that fails or times out leaves no file
   and a line in the step's log that says so, and the step goes on. The worker counts project runs
-  with and without a name (`qed_lake_package_total`, [operations.md](operations.md#metrics)), so a
-  reader that fails in every run raises an alert. The tests run the fetch script
+  with and without a name (`qed_lake_package_total`), so that an alert can catch a reader that fails
+  in every run; [operations.md](operations.md#metrics) lists it among the alerts to add in
+  `stubbi/cloud`. The tests run the fetch script
   with stub readers and the subcommand itself, and the project attacks run the whole step, all
   without a sandbox (`Sandbox::None`, on a machine without bubblewrap); the reader has not yet run
   under bubblewrap or in a Job. The trusted side then reads that file, a regular file of at most 512 bytes, and keeps

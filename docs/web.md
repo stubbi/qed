@@ -32,6 +32,11 @@ Lean names are one path segment. Everything but letters, digits, `.`, `_`, `-` a
 percent-encoded, so `Nat.succ_le'` is `/t/mathlib/Nat.succ_le%27`. A slash in a name is `%2F`, so
 `/cite.bib` after the name is always a citation file and never part of the name.
 
+A theorem's address answers HTML, markdown or a citation format by `Accept`, and every answer there
+carries `Vary: Accept`. A cache in front of the site must key on `Accept` as well as the address, or
+pass every request whose `Accept` names another type than HTML to the origin; one that ignores
+`Vary` would serve a citation file in place of the page.
+
 Room is left for what comes after launch ([product.md](product.md)): a project page will carry a
 live map and a follow button above its theorem list, and a theorem page's "Used by" section will
 grow into who uses the theorem. Neither changes an address.
@@ -82,17 +87,21 @@ The page a mathematician lands on from a search. In order:
 11. Cite: BibTeX, RIS, CSL JSON and plain text, each with a copy button and, for the three
     formats, a link that downloads its file. With JavaScript they are tabs (the WAI-ARIA tabs
     pattern: arrow keys, Home and End move between them, Tab moves into the panel); without it
-    every format shows under its own heading. Every format names the status, the date of the run
-    and any axiom beyond the standard three (`crates/qed-web/src/cite.rs`, ADR 0113).
+    every format shows under its own heading. Every format names the status and the date of the run
+    in a field styles print, and the title of a conditional theorem names the axioms it rests on
+    (`crates/qed-web/src/cite.rs`, ADR 0113). The block says to import a file into a reference
+    manager.
 12. The badge.
 
 The rail holds the record (status, last and first run, log entry), the project with its credit and
 licence, the environment (toolchain, package revisions, image digest, verifier), and links to the
 JSON and markdown forms.
 
-The head carries the citation as Dublin Core (`DC.title`, `DC.creator`, `DC.date`,
-`DC.identifier`, `DC.type`, `DC.description`), so that a reference manager saves the page with the
-right fields, and the response's `Link` header carries FAIR Signposting ([seo.md](seo.md#citations)).
+The head carries the citation as Dublin Core (`DC.title`, `DC.date`, `DC.identifier`, `DC.type`,
+`DC.description`), so that a reference manager that saves the page gets the title, the date, the
+address and the status. It gets no author: there is no `DC.creator`, since reference managers split
+a group's name there. The response's `Link` header carries FAIR Signposting
+([seo.md](seo.md#citations)).
 
 ## The run page
 
