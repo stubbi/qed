@@ -46,7 +46,8 @@ data, each read without following a link, with a size cap, and never as a reason
   without a sandbox (`Sandbox::None`, on a machine without bubblewrap); the reader has not yet run
   under bubblewrap or in a Job. The trusted side then reads that file, a regular file of at most 512 bytes, and keeps
   the name only if it is one part of at most 100 ASCII letters, digits, `_`, `-`, `'`, `!` and
-  `?`, not only digits (`qed_core::project::lake_package_ok`); anything else records no name. The
+  `?`, not only digits, not starting with `?` and not `_hyg`, two names Lean cannot read back
+  (`qed_core::project::lake_package_ok`); anything else records no name. The
   step records it as its `lake_package` output. It decides no verdict, and it is in no hash QED
   compares: not the subject digest, nor the type, closure or statement hashes, nor the `*sha256`
   outputs witnesses compare. Like every step output it is sealed in the attestation, so
