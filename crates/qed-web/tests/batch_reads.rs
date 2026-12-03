@@ -1740,3 +1740,56 @@ async fn round_three_edges_answer_clear_errors() {
     assert_eq!(json(&r)["error"]["did_you_mean"], json!(["status"]));
     db.drop().await;
 }
+
+/// A `POST` reads only its body: a query parameter is refused, not ignored, and so is a body key
+/// the endpoint does not have (review round 4, R4-1).
+#[tokio::test]
+async fn a_post_reads_only_its_body() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let ip = "10.7.0.17";
+    let statement = json!({"statement": "theorem t : 2 ^ 10 = 1024"});
+    let r = send(
+        &a,
+        "POST",
+        "/api/v1/statements/find?fields=name&limit=1",
+        Some(statement.clone()),
+        ip,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_eq!(json(&r)["error"]["message"], "Unknown parameter fields.");
+    let r = send(
+        &a,
+        "POST",
+        "/api/v1/statements/find",
+        Some(json!({"statement": "theorem t : 2 ^ 10 = 1024", "feilds": "name"})),
+        ip,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let e = &json(&r)["error"];
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unknown field"),
+        "{e}"
+    );
+    // The same query parameters still work on the GET form, and the body without the typo.
+    let r = send(
+        &a,
+        "GET",
+        "/api/v1/statements/find?statement=theorem+t+:+2+%5E+10+%3D+1024&fields=name&limit=1",
+        None,
+        ip,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = send(&a, "POST", "/api/v1/statements/find", Some(statement), ip).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    db.drop().await;
+}

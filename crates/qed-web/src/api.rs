@@ -482,14 +482,20 @@ const PARAMS: &[(&str, &[&str])] = &[
     ("/submissions/{id}", &["fields"]),
 ];
 
-/// Refuse query parameters an endpoint does not take, naming the ones it does.
+/// Refuse query parameters an endpoint does not take, naming the ones it does. A `POST` reads its
+/// input from its body only, so it takes none: `POST /statements/find?fields=name` would otherwise
+/// pass a parameter the handler never reads.
 pub async fn known_params(path: MatchedPath, req: Request, next: Next) -> Response {
     let route = path.as_str().trim_start_matches("/api/v1");
-    let allowed: &[&str] = PARAMS
-        .iter()
-        .find(|(p, _)| *p == route)
-        .map(|(_, a)| *a)
-        .unwrap_or(&[]);
+    let allowed: &[&str] = if req.method() == Method::POST {
+        &[]
+    } else {
+        PARAMS
+            .iter()
+            .find(|(p, _)| *p == route)
+            .map(|(_, a)| *a)
+            .unwrap_or(&[])
+    };
     if let Some(query) = req.uri().query() {
         for (k, _) in url::form_urlencoded::parse(query.as_bytes()) {
             if !allowed.contains(&k.as_ref()) {
@@ -2839,8 +2845,12 @@ pub async fn openapi(State(st): State<Shared>) -> Response {
     r
 }
 
-/// The body of `POST /api/v1/statements/find`: a statement, or one of its hashes.
+/// The body of `POST /api/v1/statements/find`: a statement, or one of its hashes. A key it does not
+/// have is refused, as in the batch bodies, so that a typo such as `feilds` is not ignored. The
+/// `GET` form reads the same struct from the query, where `known_params` refuses unknown names
+/// first.
 #[derive(Deserialize, Default, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct FindBody {
     /// A Lean statement, with or without `theorem name`, such as `theorem t (n : ℕ) : n + 0 = n`.
     #[schemars(length(max = 20000))]
