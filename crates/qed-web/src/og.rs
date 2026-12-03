@@ -81,12 +81,14 @@ fn wordmark(x: f32, y: f32, size: f32) -> String {
 }
 
 /// One mark per kernel with its name under it, six or more across the card. An advisory kernel's
-/// mark is faint: it does not decide.
+/// mark is short, at full colour: it is shown and does not decide.
 fn strip(x: f32, y: f32, verdicts: &[(String, &'static str, bool)]) -> String {
     let mut s = String::new();
     let gap = (1040.0 / verdicts.len().max(6) as f32).min(158.0);
     for (i, (name, class, counts)) in verdicts.iter().enumerate() {
         let cx = x + i as f32 * gap;
+        let h = if *counts { 52.0 } else { 30.0 };
+        let top = y + 52.0 - h;
         let (fill, stroke, extra) = match *class {
             "acc" => (INK, INK, String::new()),
             "rej" => (
@@ -95,9 +97,9 @@ fn strip(x: f32, y: f32, verdicts: &[(String, &'static str, bool)]) -> String {
                 format!(
                     r#"<line x1="{a}" y1="{b}" x2="{c}" y2="{d}" stroke="{BAD}" stroke-width="4"/>"#,
                     a = cx + 3.0,
-                    b = y + 49.0,
+                    b = top + h - 3.0,
                     c = cx + 33.0,
-                    d = y + 3.0
+                    d = top + 3.0
                 ),
             ),
             "nov" => (
@@ -106,7 +108,7 @@ fn strip(x: f32, y: f32, verdicts: &[(String, &'static str, bool)]) -> String {
                 format!(
                     r#"<line x1="{a}" y1="{b}" x2="{c}" y2="{b}" stroke="{WARN}" stroke-width="4"/>"#,
                     a = cx + 3.0,
-                    b = y + 26.0,
+                    b = top + h / 2.0,
                     c = cx + 33.0
                 ),
             ),
@@ -116,15 +118,14 @@ fn strip(x: f32, y: f32, verdicts: &[(String, &'static str, bool)]) -> String {
                 format!(
                     r#"<polygon points="{a},{b} {c},{b} {c},{d}" fill="{GREY}"/>"#,
                     a = cx,
-                    b = y + 52.0,
+                    b = top + h,
                     c = cx + 36.0,
-                    d = y
+                    d = top
                 ),
             ),
             _ => ("none", LINE, String::new()),
         };
-        let opacity = if *counts { "1" } else { "0.35" };
-        s.push_str(&format!(r#"<g opacity="{opacity}"><rect x="{cx}" y="{y}" width="36" height="52" fill="{fill}" stroke="{stroke}" stroke-width="4"/>{extra}</g>"#));
+        s.push_str(&format!(r#"<rect x="{cx}" y="{top}" width="36" height="{h}" fill="{fill}" stroke="{stroke}" stroke-width="4"/>{extra}"#));
         s.push_str(&format!(r#"<text x="{cx}" y="{ty}" font-family="IBM Plex Sans" font-size="20" fill="{GREY}">{}</text>"#, esc(name), ty = y + 84.0));
     }
     s
@@ -373,7 +374,11 @@ mod tests {
         assert!(svg.contains("Disproof of QED.Statement.main") || svg.contains("Disproof of"));
         assert!(svg.contains("Disproof verified by QED"));
         assert!(!svg.contains(">Verified by QED"));
-        assert!(svg.contains("opacity=\"0.35\""), "advisory marks are faint");
+        assert!(
+            svg.contains("width=\"36\" height=\"30\""),
+            "advisory marks are short"
+        );
+        assert!(!svg.contains("opacity"), "and never faint");
     }
 
     use super::*;

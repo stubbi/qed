@@ -1,8 +1,9 @@
 /* QED: the registry of Lean-verified proofs.
    One stylesheet. Layout idea: a reference work set like a journal. One shape carries the identity:
    the end-of-proof mark (the tombstone). It follows the wordmark, ends theorem-style paragraphs,
-   and makes the six-mark kernel strip: filled when a kernel accepted, outlined when it did not run,
-   struck when it rejected, barred when it gave no verdict. */
+   and makes the kernel strip, one mark per kernel of the run: filled when a kernel accepted,
+   outlined when it did not run, struck when it rejected, barred when it gave no verdict, half
+   filled when it declined an axiom, and short when the kernel is advisory. */
 
 @font-face { font-family: "IBM Plex Sans"; font-weight: 400; font-style: normal; font-display: swap; src: url("/static/fonts/plex-400.woff2") format("woff2"); }
 @font-face { font-family: "IBM Plex Sans"; font-weight: 600; font-style: normal; font-display: swap; src: url("/static/fonts/plex-600.woff2") format("woff2"); }
@@ -83,7 +84,10 @@ small, .small { font-size: 13.5px; }
 .k.nr { border-color: var(--ink-3); border-style: solid; }
 .k.dec { border-color: var(--ink-3); background: linear-gradient(to top left, var(--ink-3) 50%, transparent 50%); }
 .k.run { border-color: var(--accent); }
-.k.adv { opacity: .4; }
+/* An advisory kernel's mark is short, at full colour: its verdict is shown and does not decide.
+   Its colours keep the 3:1 of WCAG 1.4.11 (tests/contrast.rs); opacity would not. */
+.strip .k.adv { height: 7px; align-self: flex-end; }
+.strip.lg .k.adv { height: 12px; }
 @media (prefers-reduced-motion: no-preference) {
   .k.run { animation: pulse 1.4s ease-in-out infinite; }
   @keyframes pulse { 50% { background: var(--accent-soft); } }
@@ -215,6 +219,7 @@ th:last-child, td:last-child { padding-right: 0; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13.5px; color: var(--ink-2); margin: 8px 0 12px; }
 .legend span { display: inline-flex; gap: 6px; align-items: center; }
 .legend .strip .k { width: 8px; height: 12px; }
+.legend .strip .k.adv { height: 7px; }
 
 /* ---- home ---- */
 .hero { padding: 6px 0 8px; }

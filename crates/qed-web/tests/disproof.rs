@@ -32,7 +32,7 @@ async fn a_disproof_says_so_everywhere_and_advisory_kernels_do_not_count() {
     let pool = db.pool.clone();
     seed(&pool).await;
     // A listed theorem becomes a pair's disproof, recorded as the engine records one, with the
-    // kernels of a v4.33.1 run: two counted, four advisory.
+    // kernels of a v4.33.1 run: two counted, five advisory.
     let (slug, project, name): (String, String, String) = sqlx::query_as(
         "select t.slug, p.slug, t.name from theorems t join projects p on p.id = t.project_id
          where t.status = 'verified' and t.visibility = 'public' and t.name ~ '^[A-Za-z0-9_.]+$'
