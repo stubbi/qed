@@ -944,7 +944,12 @@ fn n10_dependency_adds_false() {
     let qed_core::attestation::Subject::Project(p) = &out.attestation.subject else {
         panic!("a project run");
     };
-    assert_eq!(out.ancestry, [p.commit.clone()], "{:?}", out.ancestry);
+    assert_eq!(
+        out.ancestry,
+        std::slice::from_ref(&p.commit),
+        "{:?}",
+        out.ancestry
+    );
 }
 
 /// An own module whose name QED cannot use as a path (`Badα`) adds `Bad.contra : False` without
