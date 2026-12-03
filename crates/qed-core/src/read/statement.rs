@@ -3,14 +3,18 @@
 //!
 //! The shape drops `theorem name`, attributes and the proof, names bound variables by position,
 //! writes `∀ x : T,` binders and arguments `(x : T)` the same way, gives each bound variable a
-//! binder of its own, leaves out the types of `∃` and `fun` binders as Lean prints them, turns an
-//! unused hypothesis into an implication, spells `Nat`, `Int`, `Rat`, `Real` and `Complex` as `ℕ`,
-//! `ℤ`, `ℚ`, `ℝ`, `ℂ` and ASCII notation as Unicode, writes `a ∉ b` as `¬a ∈ b`, drops brackets
-//! that change nothing, and writes `x.Prime` as `Nat.Prime x` when `x : ℕ`. A statement that is
-//! the negation of another, `¬ ∀ l, …`, has the shape `¬ ( S )` where `S` is the other's shape, so
-//! a disproof is found by the statement it refutes ([`negated`]). It does not unfold definitions,
-//! resolve `open` namespaces or apply coercions, so equal shapes mean "very probably the same
-//! statement" and different shapes mean nothing. Only a type hash from Lean itself is exact.
+//! binder of its own, turns an unused hypothesis into an implication with its type in brackets,
+//! spells `Nat`, `Int`, `Rat`, `Real` and `Complex` as `ℕ`, `ℤ`, `ℚ`, `ℝ`, `ℂ` and ASCII notation
+//! as Unicode, writes `a ∉ b` as `¬a ∈ b`, drops brackets that change nothing, and writes `x.Prime`
+//! as `Nat.Prime x` when `x : ℕ`. It keeps the type of every binder (`∀`, `∃`, `fun`), and reads a
+//! binder's body as running to the end of its group, as Lean reads `∃ x, P x → Q`. A statement that
+//! is the negation of another, `¬ ∀ l, …`, has the shape `¬ ( S )` where `S` is the other's shape
+//! ([`negated`]).
+//!
+//! It does not unfold definitions, resolve `open` namespaces, apply coercions or infer a type the
+//! text leaves out, so equal shapes mean "the same text once these are set aside", never the same
+//! statement. Only a hash of what Lean elaborated is exact. Where a binder's type is not written
+//! (`∃ n, n > 5`, as Lean prints it), [`Shape::loose`] and [`compare`] let it agree with any type.
 
 use std::collections::HashMap;
 
@@ -132,7 +136,7 @@ fn tokens(s: &str) -> Vec<Tok> {
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        if c.is_whitespace() {
+        if c.is_whitespace() || c.is_control() {
             i += 1;
             continue;
         }
@@ -320,38 +324,189 @@ fn binder_group(g: &[Tok]) -> Option<Binder<'_>> {
     }
 }
 
-/// Top-level positions of `sym` in `t`, outside brackets.
-fn top_level(t: &[Tok], sym: &str) -> Vec<usize> {
-    let mut depth = 0i32;
-    let mut out = Vec::new();
-    for (i, tok) in t.iter().enumerate() {
-        match tok.text() {
-            "(" | "{" | "[" | "⦃" | "⟨" => depth += 1,
-            ")" | "}" | "]" | "⦄" | "⟩" => depth -= 1,
-            s if s == sym && depth == 0 => out.push(i),
-            _ => {}
-        }
-    }
-    out
-}
-
-/// The first top-level position of `sym` in `t`, scanning no further than it.
+/// The first position of `sym` in `t` outside brackets and outside the bodies of binders,
+/// scanning no further than it. A binder's body runs from its `,` (`=>` for `fun`) to the end of
+/// its group, or to a comma that ends it: Lean reads `∃ x, P x → Q` as `∃ x, (P x → Q)`, and
+/// `∀ x : ∀ y, P y, Q` as `∀ x : (∀ y, P y), Q`. A binder's own separator is never a match.
 fn first_top_level(t: &[Tok], sym: &str) -> Option<usize> {
     let mut depth = 0i32;
+    // Binders open outside brackets: their separator, and whether their body has started.
+    let mut binders: Vec<(&str, bool)> = Vec::new();
     for (i, tok) in t.iter().enumerate() {
-        match tok.text() {
+        let s = tok.text();
+        match s {
             "(" | "{" | "[" | "⦃" | "⟨" => depth += 1,
             ")" | "}" | "]" | "⦄" | "⟩" => depth -= 1,
-            s if s == sym && depth == 0 => return Some(i),
-            _ => {}
+            _ if depth != 0 => {}
+            _ if BINDS.contains(&s) => binders.push((if s == "fun" { "=>" } else { "," }, false)),
+            _ => {
+                if let Some(b) = binders.last_mut() {
+                    if !b.1 && s == b.0 {
+                        b.1 = true;
+                        continue;
+                    }
+                    if s != "," {
+                        continue;
+                    }
+                    while binders.last().is_some_and(|b| b.1) {
+                        binders.pop();
+                    }
+                    if let Some(b) = binders.last_mut() {
+                        if b.0 == "," {
+                            b.1 = true;
+                        }
+                        continue;
+                    }
+                }
+                if s == sym {
+                    return Some(i);
+                }
+            }
         }
     }
     None
 }
 
-/// The statement's shape as one string, or `None` when the text does not parse far enough or
+/// Whether a binder in `t`, outside brackets, has a body that runs to the end of `t`, so that
+/// brackets around `t` cannot go when anything follows it: `¬(∃ x, P x) ∧ Q`.
+fn open_scope(t: &[Tok]) -> bool {
+    let mut depth = 0i32;
+    for tok in t {
+        match tok.text() {
+            "(" | "{" | "[" | "⦃" | "⟨" => depth += 1,
+            ")" | "}" | "]" | "⦄" | "⟩" => depth -= 1,
+            s if depth == 0 && BINDS.contains(&s) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A statement's shape, in two forms: with every binder type as written, and with binder types
+/// left out, for comparing a binder whose type one side does not write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shape {
+    /// The shape with binder types: `∃ $0 : ℤ , $0 < 0`. An unwritten type is `_`.
+    pub strict: String,
+    /// The shape with each binder type as `_`: `∃ $0 : _ , $0 < 0`.
+    pub loose: String,
+    /// The binder types `loose` leaves out, in order.
+    pub types: Vec<String>,
+}
+
+/// Brackets a binder type in the marked shape, so that [`Shape`] can leave it out.
+const SLOT_OPEN: &str = "\u{1}";
+const SLOT_CLOSE: &str = "\u{2}";
+
+fn slot(ty: &str) -> String {
+    format!("{SLOT_OPEN} {ty} {SLOT_CLOSE}")
+}
+
+/// An unused binder as a premise, `T →`, with its type in brackets unless it is one word, so that
+/// `(h : p → q)` stays apart from two premises `p → q →`.
+fn premise(text: &str) -> String {
+    if text.split_whitespace().nth(1).is_some() {
+        format!("( {text} ) →")
+    } else {
+        format!("{text} →")
+    }
+}
+
+impl Shape {
+    fn from_marked(marked: &str) -> Shape {
+        let (mut strict, mut loose, mut types) = (Vec::new(), Vec::new(), Vec::new());
+        let mut depth = 0usize;
+        let mut current: Vec<&str> = Vec::new();
+        for w in marked.split_whitespace() {
+            match w {
+                SLOT_OPEN => {
+                    if depth == 0 {
+                        loose.push("_");
+                        current.clear();
+                    }
+                    depth += 1;
+                }
+                SLOT_CLOSE => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        types.push(current.join(" "));
+                    }
+                }
+                _ => {
+                    strict.push(w);
+                    if depth == 0 {
+                        loose.push(w);
+                    } else {
+                        current.push(w);
+                    }
+                }
+            }
+        }
+        Shape {
+            strict: strict.join(" "),
+            loose: loose.join(" "),
+            types,
+        }
+    }
+
+    /// The shape of the statement this one negates, when it is a whole-statement negation.
+    pub fn negated(&self) -> Option<Shape> {
+        Some(Shape {
+            strict: negated(&self.strict)?,
+            loose: negated(&self.loose)?,
+            types: self.types.clone(),
+        })
+    }
+}
+
+/// How a stored statement's shape relates to the shape of the statement asked about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relation {
+    /// The same shape, binder types included.
+    Same,
+    /// The same shape where one side leaves a binder type out (`∃ n, …` and `∃ n : ℕ, …`); other
+    /// binder types agree.
+    Agrees,
+    /// One reads as the negation of the other, binder types included, or where the statement
+    /// asked about leaves a binder type out. A stored type that the text leaves out never agrees
+    /// with a type the question gives: the stored text may hide another type.
+    Negation,
+}
+
+/// Whether binder types agree: an asked `_` agrees with any type, and a stored `_` too when
+/// `stored_wild`.
+fn types_agree(asked: &[String], stored: &[String], stored_wild: bool) -> bool {
+    asked.len() == stored.len()
+        && asked
+            .iter()
+            .zip(stored)
+            .all(|(a, s)| a == s || a == "_" || (stored_wild && s == "_"))
+}
+
+/// How `stored` relates to `asked`, or `None`.
+pub fn compare(asked: &Shape, stored: &Shape) -> Option<Relation> {
+    if asked.strict == stored.strict {
+        return Some(Relation::Same);
+    }
+    let negation =
+        |a: &Shape, s: &Shape| a.loose == s.loose && types_agree(&a.types, &s.types, false);
+    if stored.negated().is_some_and(|s| negation(asked, &s))
+        || asked.negated().is_some_and(|a| negation(&a, stored))
+    {
+        return Some(Relation::Negation);
+    }
+    (asked.loose == stored.loose && types_agree(&asked.types, &stored.types, true))
+        .then_some(Relation::Agrees)
+}
+
+/// The statement's shape with binder types, or `None` when the text does not parse far enough or
 /// nests deeper than [`MAX_DEPTH`].
 pub fn shape(text: &str) -> Option<String> {
+    shapes(text).map(|s| s.strict)
+}
+
+/// The statement's [`Shape`], or `None` as for [`shape`].
+pub fn shapes(text: &str) -> Option<Shape> {
     let key = super::search::statement_key(text);
     // Universe parameters, as exported types start: `.{u_1} {α : Type u_1} ...`.
     let key = match key.strip_prefix(".{").and_then(|r| r.split_once('}')) {
@@ -382,7 +537,7 @@ pub fn shape(text: &str) -> Option<String> {
     } else if t.first().is_some_and(|x| x.is(":")) {
         t = &t[1..];
     }
-    shape_of(binders, t)
+    shape_of(binders, t).map(|m| Shape::from_marked(&m))
 }
 
 /// The shape of a body under a telescope of binders.
@@ -395,7 +550,7 @@ fn shape_of<'a>(mut binders: Vec<Binder<'a>>, mut t: &'a [Tok]) -> Option<String
         loop {
             t = unwrap(t);
             if t.first().is_some_and(|x| x.is("∀")) {
-                let comma = first_top_level(t, ",")?;
+                let comma = 1 + first_top_level(&t[1..], ",")?;
                 let head = &t[1..comma];
                 let mut j = 0;
                 let mut found = false;
@@ -421,8 +576,10 @@ fn shape_of<'a>(mut binders: Vec<Binder<'a>>, mut t: &'a [Tok]) -> Option<String
                 t = &t[comma + 1..];
                 continue;
             }
+            // `p ↔ q → r` is an iff: `→` binds more tightly than `↔`.
+            let iff = first_top_level(t, "↔").is_some();
             match first_top_level(t, "→") {
-                Some(a) if a > 0 => {
+                Some(a) if a > 0 && !iff => {
                     binders.push(Binder {
                         names: vec![],
                         ty: &t[..a],
@@ -461,7 +618,7 @@ fn shape_of<'a>(mut binders: Vec<Binder<'a>>, mut t: &'a [Tok]) -> Option<String
             .iter()
             .any(|n| binders[k + 1..].iter().any(|later| mentions(later.ty, n)) || mentions(t, n));
         if !used {
-            out.push(format!("{ty} →"));
+            out.push(premise(&ty));
             continue;
         }
         for n in &b.names {
@@ -469,7 +626,7 @@ fn shape_of<'a>(mut binders: Vec<Binder<'a>>, mut t: &'a [Tok]) -> Option<String
             next += 1;
             names.insert(n.clone(), p.clone());
             types.insert(n.clone(), namespace_of(b.ty));
-            out.push(format!("∀ {p} : {ty} ,"));
+            out.push(format!("∀ {p} : {} ,", slot(&ty)));
         }
     }
     out.push(rename(t, &names, &types, &mut next));
@@ -513,7 +670,7 @@ fn negation_covers(rest: &[Tok]) -> bool {
     }
     LOOSER_THAN_NOT
         .iter()
-        .all(|c| top_level(rest, c).is_empty())
+        .all(|c| first_top_level(rest, c).is_none())
 }
 
 /// `t` without brackets around all of it: `(∀ n, P n)` gives `∀ n, P n`.
@@ -549,10 +706,10 @@ fn normalise_into(t: &[Tok], out: &mut Vec<Tok>) {
             let redundant = inner.len() == 1
                 || (after_not
                     && !inner.is_empty()
-                    && (LOOSER_THAN_NOT
+                    && LOOSER_THAN_NOT
                         .iter()
                         .all(|c| first_top_level(inner, c).is_none())
-                        || (matches!(inner[0].text(), "∀" | "∃" | "∃!") && end == t.len())));
+                    && (end == t.len() || !open_scope(inner)));
             if redundant {
                 out.remove(open);
             } else {
@@ -631,10 +788,6 @@ fn mentions(t: &[Tok], name: &str) -> bool {
 }
 
 const BINDS: &[&str] = &["∀", "∃", "∃!", "fun", "∑", "∏", "⋃", "⋂", "Σ", "Π"];
-
-/// Binders Lean prints without the bound variable's type (`∃ n, n > 5`, `fun x => x`): their
-/// shape leaves the type out, so `∃ n : ℕ, n > 5` and `∃ n, n > 5` compare equal.
-const UNTYPED: &[&str] = &["∃", "∃!", "fun"];
 
 /// Relations a binder may bound its variable with: `∀ x ∈ s, …`, `∃ n < 5, …`.
 const BINDER_PREDICATES: &[&str] = &["∈", "∉", "<", "≤", ">", "≥", "≠", "⊆", "⊂"];
@@ -742,7 +895,7 @@ fn binder(
         let bound_text = bound.as_ref().map(|b| rename(b, names, types, next));
         if ns.is_empty() {
             // An instance binder: `∀ [Foo α], …` reads as `Foo α → …`.
-            parts.push(format!("{} →", ty_text?));
+            parts.push(premise(&ty_text?));
             continue;
         }
         for n in ns {
@@ -750,12 +903,7 @@ fn binder(
             *next += 1;
             names.insert(n.clone(), p.clone());
             types.insert(n, ty.and_then(namespace_of));
-            let mut part = format!("{q} {p}");
-            if let Some(ty) = &ty_text
-                && !UNTYPED.contains(&q)
-            {
-                part.push_str(&format!(" : {ty}"));
-            }
+            let mut part = format!("{q} {p} : {}", slot(ty_text.as_deref().unwrap_or("_")));
             if let Some(b) = &bound_text {
                 part.push_str(&format!(" {b}"));
             }
@@ -903,7 +1051,7 @@ mod tests {
     }
 
     /// Each input as people write it, beside the text the engine stores for the same theorem (Lean's
-    /// printed form: `∀` binders, `Nat`, `∃` without binder types, dot notation spelled out).
+    /// printed form: `∀` binders, `Nat`, dot notation spelled out).
     const SAME: &[(&str, &str)] = &[
         (
             "theorem t (a b : Nat) : a + b = b + a",
@@ -926,7 +1074,6 @@ mod tests {
             "theorem x (a b : ℕ) : a + b = b + a",
             "∀ (a b : Nat), a + b = b + a",
         ),
-        ("theorem q : ∃ n : Nat, n > 5", "∃ n, n > 5"),
         ("theorem e (p : Prop) : p ∨ ¬p", "∀ (p : Prop), p ∨ ¬p"),
         ("theorem t (n : Nat) : n * 1 = n", "∀ (n : Nat), n * 1 = n"),
         ("theorem t : ∀ n : Nat, n * 1 = n", "∀ (n : Nat), n * 1 = n"),
@@ -955,7 +1102,6 @@ mod tests {
             "∀ (l : List Nat) (f : List Nat → Nat), f (List.reverse l) = f (List.reverse l)",
         ),
         ("theorem t (x : Nat) : x ∉ []", "∀ (x : Nat), ¬x ∈ []"),
-        ("theorem t : ∃ a b : Nat, a + b = 2", "∃ a b, a + b = 2"),
         ("theorem t : ∃ a, ∃ b, a + b = 2", "∃ a b, a + b = 2"),
         (
             "theorem t (p : ℕ → Prop) (h : ∀ n : ℕ, p n) (n : ℕ) : p n → p n",
@@ -994,6 +1140,114 @@ mod tests {
             assert!(a.is_some(), "{input} does not parse");
             assert_eq!(a, shape(stored), "{input}  vs  {stored}");
         }
+    }
+
+    /// A binder type one side leaves out agrees with the other's, and nothing else differs.
+    const AGREE: &[(&str, &str)] = &[
+        ("theorem q : ∃ n : Nat, n > 5", "∃ n, n > 5"),
+        ("theorem t : ∃ a b : Nat, a + b = 2", "∃ a b, a + b = 2"),
+        // AGT3-5: `∀` binders without a type.
+        ("theorem t : ∀ n, n + 0 = n", "∀ (n : Nat), n + 0 = n"),
+        (
+            "theorem t : ∀ a b, a + b = b + a",
+            "∀ (a b : Nat), a + b = b + a",
+        ),
+        ("theorem t : ∀ n, n + 1 ≠ 0", "∀ (n : Nat), n + 1 ≠ 0"),
+        (
+            "theorem t : (fun (x : ℕ) => x + 1) 0 = 1",
+            "(fun x => x + 1) 0 = 1",
+        ),
+    ];
+
+    #[test]
+    fn an_unwritten_binder_type_agrees_but_is_not_the_same() {
+        for (a, b) in AGREE {
+            let (x, y) = (shapes(a).expect(a), shapes(b).expect(b));
+            assert_ne!(x.strict, y.strict, "{a}  vs  {b}");
+            assert_eq!(compare(&x, &y), Some(Relation::Agrees), "{a}  vs  {b}");
+        }
+    }
+
+    /// The inputs of SEO3-1, AGT3-1 and UX3-1, beside the stored text they were wrongly called the
+    /// same as, or the negation of: none of them is either.
+    const NEITHER: &[(&str, &str)] = &[
+        // AGT3-1: an implication premise keeps its brackets.
+        (
+            "theorem t (p q : Prop) : (p → q) → p",
+            "∀ (p q : Prop), p → q → p",
+        ),
+        (
+            "theorem t (p q : Prop) (h : p → q) : p",
+            "∀ (p q : Prop), p → q → p",
+        ),
+        (
+            "theorem t (p q r : Prop) (h : p → q) : r",
+            "theorem t (p q r : Prop) (hp : p) (hq : q) : r",
+        ),
+        (
+            "theorem t (p q r : Prop) : (p ↔ q) → r",
+            "∀ (p q r : Prop), p ↔ q → r",
+        ),
+        (
+            "theorem t (P : ℕ → Prop) (Q : Prop) : (∃ x, P x) → Q",
+            "∀ (P : Nat → Prop) (Q : Prop), ∃ x, P x → Q",
+        ),
+        // SEO3-1: the type of an `∃` binder.
+        (
+            "theorem t : ∃ n : Int, n + 1 = 0",
+            "¬∃ (n : Nat), n + 1 = 0",
+        ),
+        ("theorem t : ∃ n : Int, n + 1 = 0", "¬∃ n, n + 1 = 0"),
+        ("theorem t : ∃ x : Fin 2, x > 5", "∃ (n : Nat), n > 5"),
+        ("theorem t : ∃ n : Int, n > 5", "∃ (n : Nat), n > 5"),
+        // UX3-1.
+        ("theorem t : ∃ n : ℕ, n < 0", "∃ (x : Int), x < 0"),
+        ("theorem t : ∃ x : ℝ, x < 0", "∃ (x : Int), x < 0"),
+        ("theorem t : ∃ x : ℤ, x < 0", "∃ (x : Real), x < 0"),
+        (
+            "theorem t : (fun (x : ℤ) => x + 1) 0 = 1",
+            "(fun (x : Nat) => x + 1) 0 = 1",
+        ),
+    ];
+
+    #[test]
+    fn binder_types_and_premise_brackets_keep_statements_apart() {
+        for (a, b) in NEITHER {
+            let (x, y) = (shapes(a).expect(a), shapes(b).expect(b));
+            assert_ne!(x.strict, y.strict, "{a}  vs  {b}");
+            assert!(
+                !matches!(compare(&x, &y), Some(Relation::Same | Relation::Negation)),
+                "{a}  vs  {b}: {:?}",
+                compare(&x, &y)
+            );
+        }
+    }
+
+    #[test]
+    fn negations_compare_with_binder_types() {
+        let neg = |a: &str, b: &str| compare(&shapes(a).expect(a), &shapes(b).expect(b));
+        // The stored statement negates the one asked about, or the other way round (AGT3-6).
+        assert_eq!(
+            neg("∀ (n : Nat), n = 0", "¬∀ (n : Nat), n = 0"),
+            Some(Relation::Negation)
+        );
+        assert_eq!(
+            neg(
+                "theorem t : ¬ ∀ n : Nat, n + 0 = n",
+                "∀ (n : Nat), n + 0 = n"
+            ),
+            Some(Relation::Negation)
+        );
+        // A type the question leaves out agrees with the stored one.
+        assert_eq!(
+            neg("theorem t : ∀ n, n = 0", "¬∀ (n : Nat), n = 0"),
+            Some(Relation::Negation)
+        );
+        // A type the stored text leaves out may be another type: no negation.
+        assert_eq!(
+            neg("theorem t : ∃ n : Int, n + 1 = 0", "¬∃ n, n + 1 = 0"),
+            None
+        );
     }
 
     #[test]

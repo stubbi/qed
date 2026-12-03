@@ -27,19 +27,26 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
 ## Before proving: has it been proved already?
 
 1. Call `find_statement` with the exact Lean statement, or with `statement_sha256` or
-   `type_sha256` when you have a hash from a QED record. Read `answer`:
+   `type_sha256` when you have a hash from a QED record. Only a hash match is exact. Read `answer`:
    - "Yes": an item in `exact` has `match: "statement_sha256"` (the same type about the same
      definitions) or `match: "type_sha256"` (the same exported type). QED verified exactly this.
      Use it.
-   - "Probably": `match: "same_statement"`. The text is the same once names, bound variable names
-     and spellings such as `Nat` for `ℕ` are set aside. Compare the type hash, imports and
-     toolchain before relying on it.
-   - "Probably disproved": `disproved` lists theorems QED verified that state the negation of
-     your statement (`match: "negation"`). The statement does not hold as written. Read the
-     disproof's `statement` before you rely on it, and do not try to prove the statement.
+   - "No exact match": QED found candidates from the text. QED does not elaborate the text, and
+     the text leaves out types Lean infers (a numeral's type, a binder Lean prints without one),
+     so a candidate can state something else. Never report a candidate as your statement proved
+     or refuted until Lean has checked it.
+     - `similar` lists verified theorems with a similar statement: `match: "same_shape"` (the
+       same text once names, bound variable names and spellings such as `Nat` for `ℕ` are set
+       aside, binder types included), then `match: "similar_statement"` with a `score` from 0
+       to 1. Read the candidate's `statement`. Then check in Lean, with the candidate's project
+       as a dependency, that `example : <your statement> := <its name>` is accepted.
+     - `negations` lists verified theorems whose statement reads as the negation of yours, or
+       yours as the negation of theirs (`match: "negated_shape"`). Read the candidate's
+       `statement`. If Lean accepts `example : ¬ (<your statement>) := <its name>`, your
+       statement cannot be proved as written.
    - "No match": QED compared text only. This is not evidence that the statement is unproved.
-     `similar` lists close statements with a score from 0 to 1.
-   - `parsed: false`: the input does not read as Lean. Fix it and ask again.
+   - `parsed: false`: the input does not read as Lean, or nests more than 400 levels deep. Fix it
+     and ask again.
 2. Call `search_theorems` for lemmas: a Lean name or its start, or words. Filter with `project`,
    `field` and `status`; page with `cursor`. A server that runs a Lean checker also returns
    `similar_in_meaning`, matches by meaning. qed.so runs none at launch, so the field is absent

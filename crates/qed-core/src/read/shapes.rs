@@ -1,6 +1,6 @@
-//! The shape index behind "has this been proved already?" (`migrations/0106_web_statement_shapes.sql`):
-//! the MD5 of each declaration's statement shape, and of the statement it negates when it is a
-//! negation. A trigger queues each declaration a theorem comes to point at; [`index_pending`]
+//! The shape index behind "has this been proved already?" (`migrations/0106_web_statement_shapes.sql`,
+//! `0107_web_loose_shapes.sql`): the MD5 of each declaration's statement shape, and of the statement
+//! it negates when it is a negation, each with binder types and without them. A trigger queues each declaration a theorem comes to point at; [`index_pending`]
 //! computes the queued ones. qed-web runs it in the background and before each statement lookup, so
 //! a theorem the worker just recorded is found by its shape at once.
 //!
@@ -12,7 +12,7 @@ use uuid::Uuid;
 /// The version of [`super::statement::shape`] the stored rows were computed with. Raise it when a
 /// change to the shape changes what it gives for stored text; [`requeue_stale`] then queues every
 /// older row again.
-pub const VERSION: i16 = 1;
+pub const VERSION: i16 = 2;
 
 /// Compute up to `limit` queued shapes. Returns how many it computed.
 pub async fn index_pending(pool: &PgPool, limit: i64) -> Result<usize, sqlx::Error> {
@@ -30,21 +30,30 @@ pub async fn index_pending(pool: &PgPool, limit: i64) -> Result<usize, sqlx::Err
     let mut ids = Vec::with_capacity(rows.len());
     let mut shapes: Vec<Option<String>> = Vec::with_capacity(rows.len());
     let mut negates: Vec<Option<String>> = Vec::with_capacity(rows.len());
+    let mut loose: Vec<Option<String>> = Vec::with_capacity(rows.len());
+    let mut negates_loose: Vec<Option<String>> = Vec::with_capacity(rows.len());
     for (id, text) in &rows {
-        let s = text.as_deref().and_then(super::statement::shape);
-        negates.push(s.as_deref().and_then(super::statement::negated));
-        shapes.push(s);
+        let s = text.as_deref().and_then(super::statement::shapes);
+        let n = s.as_ref().and_then(|s| s.negated());
+        negates.push(n.as_ref().map(|n| n.strict.clone()));
+        negates_loose.push(n.map(|n| n.loose));
+        loose.push(s.as_ref().map(|s| s.loose.clone()));
+        shapes.push(s.map(|s| s.strict));
         ids.push(*id);
     }
     sqlx::query(
         "update statement_shapes s set shape_md5 = md5(x.shape), negates_md5 = md5(x.negates),
-                version = $4, pending = false
-         from unnest($1::uuid[], $2::text[], $3::text[]) as x(id, shape, negates)
+                loose_md5 = md5(x.loose), negates_loose_md5 = md5(x.negates_loose),
+                version = $6, pending = false
+         from unnest($1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[])
+              as x(id, shape, negates, loose, negates_loose)
          where s.declaration_id = x.id",
     )
     .bind(&ids)
     .bind(&shapes)
     .bind(&negates)
+    .bind(&loose)
+    .bind(&negates_loose)
     .bind(VERSION)
     .execute(pool)
     .await?;

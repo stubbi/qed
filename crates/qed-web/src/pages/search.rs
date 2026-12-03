@@ -29,13 +29,14 @@ pub struct SearchQuery {
     pub statement: Option<String>,
 }
 
-/// The answer to "has this been proved already?".
+/// The answer to "has this been proved already?". Every theorem in it is a candidate found from
+/// the text, shown with its whole statement.
 pub struct Found {
     pub answer: String,
-    pub exact: Vec<(Row, &'static str)>,
+    /// Theorems with a similar statement: the same shape first, then by score.
     pub similar: Vec<Row>,
-    /// Theorems that state the negation of the statement.
-    pub disproved: Vec<Row>,
+    /// Theorems whose statement reads as the negation of the statement given, or the other way.
+    pub negations: Vec<Row>,
 }
 
 /// Does a search look like a Lean statement rather than words?
@@ -48,28 +49,30 @@ fn looks_like_statement(q: &str) -> bool {
                 .any(|c| matches!(c, '=' | '≤' | '<' | '→' | '↔' | '∀' | '∃' | '¬')))
 }
 
-async fn find(st: &Shared, text: &str) -> Result<Found, sqlx::Error> {
+/// "Has this been proved already?" for `text`. Close statements by score are listed only when the
+/// person asked by statement, not when a search for words looked like one.
+async fn find(st: &Shared, text: &str, close: bool) -> Result<Found, sqlx::Error> {
     let m = search::find_statement(&st.db, Some(text), None, None, 10).await?;
-    let mut exact: Vec<(Row, &'static str)> = m
-        .by_hash
+    let mut similar: Vec<Row> = m
+        .by_shape
         .iter()
-        .map(|r| (Row::from(r), "same type"))
-        .collect();
-    exact.extend(m.by_shape.iter().map(|r| (Row::from(r), "same statement")));
-    let similar: Vec<Row> = m
-        .similar
-        .iter()
-        .map(|(r, score)| {
-            let mut row = Row::from(r);
-            row.extra = Some(format!("score {score:.2}"));
+        .map(|r| {
+            let mut row = Row::with_whole_statement(r);
+            row.extra = Some("the same text apart from names".into());
             row
         })
         .collect();
+    if close {
+        similar.extend(m.similar.iter().map(|(r, score)| {
+            let mut row = Row::with_whole_statement(r);
+            row.extra = Some(format!("text similarity {score:.2}"));
+            row
+        }));
+    }
     Ok(Found {
-        answer: crate::api::answer_text(&m, true),
-        exact,
+        answer: crate::api::answer_text(&m, true, crate::api::Surface::Site),
         similar,
-        disproved: m.disproved.iter().map(Row::from).collect(),
+        negations: m.negations.iter().map(Row::with_whole_statement).collect(),
     })
 }
 
@@ -110,9 +113,9 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         let statement = q.statement.clone().unwrap_or_default().chars().take(20_000).collect::<String>();
         let text = q.q.clone().unwrap_or_default().chars().take(300).collect::<String>();
         let found = if statement_mode && !statement.trim().is_empty() {
-            Some(find(&st, &statement).await?)
+            Some(find(&st, &statement, true).await?)
         } else if !statement_mode && looks_like_statement(&text) {
-            Some(find(&st, &text).await?).filter(|f| !f.exact.is_empty() || !f.disproved.is_empty())
+            Some(find(&st, &text, false).await?).filter(|f| !f.similar.is_empty() || !f.negations.is_empty())
         } else {
             None
         };
