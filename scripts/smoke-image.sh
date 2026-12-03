@@ -4,8 +4,9 @@
 # the image runs as its user on a read-only root filesystem with no capabilities and no network,
 # each binary reports the commit and tag it was built from, and qed-web and qed-worker have no
 # shell. qed-verify runs the steps' scripts and git as uid 65534
-# (docs/decisions/0007-verify-image-runtime.md), so its image must have both, and each Lean
-# toolchain, kernel and exporter the environments name must start.
+# (docs/decisions/0007-verify-image-runtime.md), so its image must have both, each Lean toolchain,
+# kernel and exporter the environments name must start, and a pair must pass in each core
+# environment. Run it from the repository's root.
 #
 #   scripts/smoke-image.sh <name> <image reference> <commit> <tag>
 #
@@ -76,3 +77,24 @@ out="$(confined --tmpfs /tmp --env HOME=/tmp --entrypoint /bin/sh "$ref" -c "$ch
   fail "the shell, git or a toolchain does not start in $ref: $out"
 [[ "$out" == *toolchains ]] || fail "the toolchain check in $ref ended early: $out"
 echo "ok: $ref has /bin/sh, git and both Lean toolchains with their kernels and exporters"
+
+# One verification in each core environment the image carries, as a step pod's user with a
+# read-only root: the corpus's good pair must pass. This also reads the environment files and
+# reference tables the worker loads from the image.
+spec="$(mktemp -d)"
+trap 'rm -rf "$spec"' EXIT
+good=crates/qed-verify/tests/fixtures/good
+jq -n --rawfile statement "$good/Statement.lean" --rawfile proof "$good/Proof.lean" '{
+  kind: "pair", source: "smoke", external_id: "good",
+  challenge: [{module: "QedStatement", path: "Statement.lean", text: $statement}],
+  solution: {module: "QedSubmission", path: "Proof.lean", text: $proof},
+  target: "QED.Statement.main", target_module: "QedStatement",
+  candidates: ["QED.solution", "QED.disproof"], style: "statement"}' >"$spec/pair.json"
+chmod -R a+rX "$spec"
+for env in v4.36.0-core v4.33.1-core; do
+  out="$(confined --tmpfs /tmp:rw,exec,size=4g --env HOME=/tmp --volume "$spec:/spec:ro" "$ref" \
+    run --env "/opt/qed/environments/env-$env.json" --spec /spec/pair.json --out /tmp/a.json \
+    --blobs /tmp/blobs --work /tmp/run --sandbox none)" || fail "the good pair did not pass in $env: $out"
+  [[ "$out" == pass\ * ]] || fail "the good pair did not pass in $env: $out"
+  echo "ok: the good pair passes in $env"
+done

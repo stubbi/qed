@@ -75,7 +75,21 @@ WORKDIR /opt/lean4lean/v4.33.1
 RUN git clone --quiet https://github.com/digama0/lean4lean .; \
     git checkout --quiet "${LEAN4LEAN_COMMIT}"; \
     PATH="/opt/lean/v4.33.1/bin:$PATH" lake build lean4lean; \
+    install -D -m 0755 .lake/build/bin/lean4lean bin/lean4lean; \
     rm -rf .git
+
+# The core environments (the toolchains alone) and each toolchain's reference table: the local hash
+# of every public constant of its Init, from an export that only the toolchain and qed-export
+# produce. The worker reads them, with the toolchains, from this image's /opt
+# (docs/decisions/0008-environment-images.md).
+FROM lean AS environments
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+COPY --from=verify /out/qed-verify /usr/local/bin/qed-verify
+COPY deploy/verify/environments /opt/qed/environments
+RUN for env in /opt/qed/environments/env-v*-core.json; do \
+      version="${env##*/env-v}"; version="${version%%-*}"; \
+      qed-verify reference --sandbox none --env "$env" --out "/opt/qed/environments/reference-v${version}.json"; \
+    done
 
 FROM debian
 # git and CA certificates for the fetch steps; Debian's /bin/sh runs the steps' scripts.
@@ -85,7 +99,8 @@ RUN apt-get update \
 COPY --from=lean /opt/lean /opt/lean
 COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-export /opt/qed-export/v4.33.1/bin/qed-export
 COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-export /opt/qed-export/v4.36.0/bin/qed-export
-COPY --from=lean /opt/lean4lean/v4.33.1/.lake/build/bin/lean4lean /opt/lean4lean/v4.33.1/bin/lean4lean
+COPY --from=lean /opt/lean4lean/v4.33.1/bin/lean4lean /opt/lean4lean/v4.33.1/bin/lean4lean
+COPY --from=environments /opt/qed/environments /opt/qed/environments
 COPY --from=verify /out/qed-verify /usr/local/bin/qed-verify
 ENV QED_VERIFY_BIN=/usr/local/bin/qed-verify
 USER 65534:65534

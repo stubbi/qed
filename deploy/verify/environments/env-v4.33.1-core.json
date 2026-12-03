@@ -1,0 +1,136 @@
+{
+ "id": "v4.33.1-core",
+ "toolchain": "leanprover/lean4:v4.33.1",
+ "toolchain_dir": "/opt/lean/v4.33.1",
+ "lean_path": [],
+ "packages": {},
+ "roots": [
+  "Init",
+  "Std",
+  "Lean",
+  "Lake"
+ ],
+ "exporter": "/opt/qed-export/v4.33.1/bin/qed-export",
+ "reference": "/opt/qed/environments/reference-v4.33.1.json",
+ "kernel_profile": "v4.33-module-replay+v4.36-advisory",
+ "kernels": [
+  {
+   "name": "lean-4.33.1",
+   "input": "module",
+   "argv": [
+    "/opt/lean/v4.33.1/bin/leanchecker",
+    "{module}"
+   ],
+   "from": "leanprover/lean4:v4.33.1",
+   "version": "4.33.1",
+   "counts": true,
+   "note": "the toolchain's own kernel replays the challenge's and the submission's own declarations on top of their imports' compiled modules",
+   "toolchain_dir": "/opt/lean/v4.33.1",
+   "family": "lean",
+   "own": true
+  },
+  {
+   "name": "lean4lean-4.33.1",
+   "input": "module",
+   "argv": [
+    "/opt/lean4lean/v4.33.1/bin/lean4lean",
+    "{module}"
+   ],
+   "from": "digama0/lean4lean@61ff34d, built with v4.33.1",
+   "version": "61ff34d",
+   "counts": true,
+   "note": "lean4lean, built for v4.33.1 from the last commit on that toolchain, replays the challenge's and the submission's own declarations",
+   "toolchain_dir": "/opt/lean/v4.33.1",
+   "family": "lean4lean",
+   "own": false
+  },
+  {
+   "name": "lean-default-4.36",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.36.0/bin/leanchecker",
+    "--silent",
+    "--from-export",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.36.0",
+   "version": "4.36.0",
+   "counts": false,
+   "note": "from the v4.36.0 toolchain, run on a v4.33.1 export: kernel built-ins (Nat.div, Nat.mod, Nat.gcd, String, Decidable, ...) differ between the two toolchains, so this verdict is recorded and does not decide the run",
+   "toolchain_dir": "/opt/lean/v4.36.0",
+   "family": "lean",
+   "own": false
+  },
+  {
+   "name": "lean-paranoid-4.36",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.36.0/bin/leanchecker-paranoid",
+    "--silent",
+    "--from-export",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.36.0",
+   "version": "4.36.0",
+   "counts": false,
+   "note": "from the v4.36.0 toolchain, run on a v4.33.1 export: kernel built-ins (Nat.div, Nat.mod, Nat.gcd, String, Decidable, ...) differ between the two toolchains, so this verdict is recorded and does not decide the run",
+   "toolchain_dir": "/opt/lean/v4.36.0",
+   "family": "lean",
+   "own": false
+  },
+  {
+   "name": "nanoda-4.36",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.36.0/bin/nanoda_bin",
+    "{config}"
+   ],
+   "from": "leanprover/lean4:v4.36.0",
+   "version": "0.4.17",
+   "counts": false,
+   "note": "from the v4.36.0 toolchain, run on a v4.33.1 export: kernel built-ins (Nat.div, Nat.mod, Nat.gcd, String, Decidable, ...) differ between the two toolchains, so this verdict is recorded and does not decide the run",
+   "toolchain_dir": "/opt/lean/v4.36.0",
+   "family": "nanoda",
+   "own": false
+  },
+  {
+   "name": "con-leche-4.36",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.36.0/bin/con-leche",
+    "--jobs=2",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.36.0",
+   "version": "4.36.0",
+   "counts": false,
+   "note": "from the v4.36.0 toolchain, run on a v4.33.1 export: kernel built-ins (Nat.div, Nat.mod, Nat.gcd, String, Decidable, ...) differ between the two toolchains, so this verdict is recorded and does not decide the run",
+   "toolchain_dir": "/opt/lean/v4.36.0",
+   "family": "con",
+   "own": false
+  },
+  {
+   "name": "con-ron-4.36",
+   "input": "export",
+   "argv": [
+    "/opt/lean/v4.36.0/bin/con-ron",
+    "--jobs=2",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.36.0",
+   "version": "4.36.0",
+   "counts": false,
+   "note": "from the v4.36.0 toolchain, run on a v4.33.1 export: kernel built-ins (Nat.div, Nat.mod, Nat.gcd, String, Decidable, ...) differ between the two toolchains, so this verdict is recorded and does not decide the run",
+   "toolchain_dir": "/opt/lean/v4.36.0",
+   "family": "con",
+   "own": false
+  }
+ ],
+ "comparator": {
+  "lake": "/opt/lean/v4.36.0/bin/lake",
+  "toolchain_dir": "/opt/lean/v4.36.0",
+  "from": "leanprover/lean4:v4.36.0",
+  "counts": false,
+  "note": "lake comparator from v4.36.0 on v4.33.1 exports: its statement comparison is exact, but its Lean kernel is v4.36.0's, so it does not decide the run"
+ }
+}
