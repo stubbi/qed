@@ -16,7 +16,9 @@ pub struct Limit {
     pub window: u64,
 }
 
-/// Reading API calls (`GET /api/v1/*`, MCP read tools).
+/// Reading API calls: every `GET /api/v1/*`, `POST /api/v1/statements/find`, and one per
+/// reference or statement of a batch read (`POST /api/v1/theorems/batch`,
+/// `POST /api/v1/statements/find/batch`).
 pub const READ: Limit = Limit {
     name: "read",
     limit: 600,
@@ -34,7 +36,8 @@ pub const SUBMIT: Limit = Limit {
     limit: 20,
     window: 3600,
 };
-/// MCP requests of any kind.
+/// MCP requests of any kind; `get_theorems` and `find_statements` count one per reference or
+/// statement.
 pub const MCP: Limit = Limit {
     name: "mcp",
     limit: 300,
@@ -83,6 +86,12 @@ pub struct RateLimiter {
 impl RateLimiter {
     /// Count one request from `client` against `limit`.
     pub fn hit(&self, limit: Limit, client: &str) -> Decision {
+        self.hit_n(limit, client, 1)
+    }
+
+    /// Count `n` requests from `client` against `limit`, all or none: a batch that does not fit in
+    /// what is left of the window takes nothing, and `remaining` says what is left.
+    pub fn hit_n(&self, limit: Limit, client: &str, n: u32) -> Decision {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -106,15 +115,15 @@ impl RateLimiter {
         if e.0 != start {
             *e = (start, 0);
         }
-        if e.1 >= limit.limit {
+        if e.1.saturating_add(n) > limit.limit {
             return Decision {
                 allowed: false,
                 limit: limit.limit,
-                remaining: 0,
+                remaining: limit.limit.saturating_sub(e.1),
                 reset,
             };
         }
-        e.1 += 1;
+        e.1 += n;
         Decision {
             allowed: true,
             limit: limit.limit,
@@ -143,5 +152,26 @@ mod tests {
         assert_eq!(d.remaining, 0);
         assert!(r.hit(l, "b").allowed);
         assert!(d.headers().iter().any(|(k, _)| *k == "retry-after"));
+    }
+
+    #[test]
+    fn a_batch_counts_all_or_nothing() {
+        let r = RateLimiter::default();
+        let l = Limit {
+            name: "t",
+            limit: 10,
+            window: 3600,
+        };
+        let d = r.hit_n(l, "a", 7);
+        assert!(d.allowed);
+        assert_eq!(d.remaining, 3);
+        // Four do not fit in the three left: nothing is taken, and three are still left.
+        let d = r.hit_n(l, "a", 4);
+        assert!(!d.allowed);
+        assert_eq!(d.remaining, 3);
+        assert!(r.hit_n(l, "a", 3).allowed);
+        let d = r.hit(l, "a");
+        assert!(!d.allowed);
+        assert_eq!(d.remaining, 0);
     }
 }
