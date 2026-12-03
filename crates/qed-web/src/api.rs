@@ -499,10 +499,14 @@ pub async fn known_params(path: MatchedPath, req: Request, next: Next) -> Respon
     if let Some(query) = req.uri().query() {
         for (k, _) in url::form_urlencoded::parse(query.as_bytes()) {
             if !allowed.contains(&k.as_ref()) {
-                let next_step = if allowed.is_empty() {
-                    format!("{} takes no query parameters.", path.as_str())
-                } else {
-                    format!("{} takes: {}.", path.as_str(), allowed.join(", "))
+                let next_step = match body_keys(route) {
+                    Some(keys) if req.method() == Method::POST => {
+                        body_next(path.as_str(), &k, &keys)
+                    }
+                    _ if allowed.is_empty() => {
+                        format!("{} takes no query parameters.", path.as_str())
+                    }
+                    _ => format!("{} takes: {}.", path.as_str(), allowed.join(", ")),
                 };
                 let near: Vec<Value> = allowed
                     .iter()
@@ -519,6 +523,44 @@ pub async fn known_params(path: MatchedPath, req: Request, next: Next) -> Respon
         }
     }
     next.run(req).await
+}
+
+/// The keys of the JSON body a `POST` route reads, from the type it reads the body into.
+fn body_keys(route: &str) -> Option<Vec<String>> {
+    use schemars::generate::Contract;
+    let schema = match route {
+        "/statements/find" => crate::openapi::marked::<FindBody>(Contract::Deserialize),
+        "/statements/find/batch" => {
+            crate::openapi::marked::<StatementBatchBody>(Contract::Deserialize)
+        }
+        "/theorems/batch" => crate::openapi::marked::<TheoremBatchBody>(Contract::Deserialize),
+        "/submissions" => crate::openapi::marked::<SubmissionBody>(Contract::Deserialize),
+        "/check" => crate::openapi::marked::<CheckRequest>(Contract::Deserialize),
+        _ => return None,
+    };
+    Some(
+        schema
+            .get("properties")
+            .and_then(|p| p.as_object())
+            .map(|p| p.keys().cloned().collect())
+            .unwrap_or_default(),
+    )
+}
+
+/// What to do when a `POST` that reads a JSON body gets the query parameter `sent`: put it in the
+/// body, when the body has such a key.
+fn body_next(path: &str, sent: &str, keys: &[String]) -> String {
+    let reads = format!(
+        "POST {path} reads only its JSON body, which takes {}.",
+        crate::select::words(keys)
+    );
+    match sent {
+        "fields" if keys.iter().any(|k| k == "fields") => format!(
+            "Put fields in the JSON body, as a comma-separated string or an array of names. {reads}"
+        ),
+        k if keys.iter().any(|x| x == k) => format!("Put {k} in the JSON body. {reads}"),
+        _ => reads,
+    }
 }
 
 /// `Query` whose errors are the API's JSON errors.

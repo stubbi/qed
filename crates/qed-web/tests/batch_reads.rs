@@ -1742,7 +1742,8 @@ async fn round_three_edges_answer_clear_errors() {
 }
 
 /// A `POST` reads only its body: a query parameter is refused, not ignored, and so is a body key
-/// the endpoint does not have (review round 4, R4-1).
+/// the endpoint does not have (review round 4, R4-1); the refusal says where the parameter goes
+/// (R4-5).
 #[tokio::test]
 async fn a_post_reads_only_its_body() {
     let Some(db) = fresh_db().await else {
@@ -1762,6 +1763,32 @@ async fn a_post_reads_only_its_body() {
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
     assert_eq!(json(&r)["error"]["message"], "Unknown parameter fields.");
+    // The next step says where the parameter goes (R4-5).
+    assert_eq!(
+        json(&r)["error"]["next"],
+        "Put fields in the JSON body, as a comma-separated string or an array of names. POST /api/v1/statements/find reads only its JSON body, which takes fields, limit, statement, statement_sha256 and type_sha256."
+    );
+    for (path, sent, next) in [
+        (
+            "/api/v1/theorems/batch?fields=name",
+            json!({"theorems": [{"project": "mathlib", "name": "Nat.exists_infinite_primes"}]}),
+            "Put fields in the JSON body, as a comma-separated string or an array of names. POST /api/v1/theorems/batch reads only its JSON body, which takes fields and theorems.",
+        ),
+        (
+            "/api/v1/statements/find/batch?limit=1",
+            json!({"statements": [{"statement": "theorem t : 2 ^ 10 = 1024"}]}),
+            "Put limit in the JSON body. POST /api/v1/statements/find/batch reads only its JSON body, which takes fields, limit and statements.",
+        ),
+        (
+            "/api/v1/submissions?nope=1",
+            json!({}),
+            "POST /api/v1/submissions reads only its JSON body, which takes commit, kind and repository.",
+        ),
+    ] {
+        let r = send(&a, "POST", path, Some(sent), ip).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{path}: {}", r.body);
+        assert_eq!(json(&r)["error"]["next"], next, "{path}");
+    }
     let r = send(
         &a,
         "POST",
