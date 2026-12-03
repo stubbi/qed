@@ -115,13 +115,16 @@ pub async fn enqueue_next(
     Ok(())
 }
 
-/// Fill the statement constants of up to `limit` listed theorems after `after` (in id order) that
-/// have none, from declarations of project runs with the same statement hash.
+/// Fill the statement constants of up to `limit` listed theorems of public projects after
+/// `after` (in id order) that have none, from declarations of project runs with the same
+/// statement hash. Only a declaration of a project run is filled: a pair records the statement
+/// its page shows, which for a `def … : Prop` target is not the statement its hash covers.
 pub async fn fill_batch(pool: &PgPool, after: Option<Uuid>, limit: i64) -> anyhow::Result<Batch> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "select t.id from theorems t
          where ($1::uuid is null or t.id > $1) and t.statement_constants is null
            and t.status in ('verified', 'conditional') and t.visibility = 'public'
+           and exists (select 1 from projects p where p.id = t.project_id and p.visibility = 'public')
          order by t.id limit $2",
     )
     .bind(after)

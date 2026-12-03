@@ -123,7 +123,7 @@ async fn statement_constants_are_copied_only_where_exact() {
     .unwrap();
     let (old_c, old) = run(&pool, "project").await;
     let (_, new) = run(&pool, "project").await;
-    let (_, pair) = run(&pool, "pair").await;
+    let (pair_c, pair) = run(&pool, "pair").await;
 
     // A theorem carries its latest declaration's constants and axioms (the trigger of 3080).
     let d = declaration(&pool, new, &"9".repeat(64), Some(vec!["Q".into()])).await;
@@ -185,6 +185,35 @@ async fn statement_constants_are_copied_only_where_exact() {
     )
     .await;
     declaration(&pool, new, &empty, Some(vec![])).await;
+    // A pair's theorem recorded before 3080, with a project-run peer of the same statement hash:
+    // left alone. Its hash is the solution's statement, which can name a def whose value the
+    // page shows; the peer's constants would be the def's name.
+    let pair_target = "8".repeat(64);
+    let h = theorem(
+        &pool,
+        project,
+        declaration(&pool, pair, &pair_target, None).await,
+        pair,
+    )
+    .await;
+    declaration(&pool, new, &pair_target, Some(vec!["H".into()])).await;
+    // A theorem of a private project, with a peer: left alone, and never swept.
+    let hidden: Uuid = sqlx::query_scalar(
+        "insert into projects (slug, name, source_id, visibility) values ('q', 'q', 's', 'private') returning id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let hidden_stmt = "a".repeat(64);
+    let (hidden_c, hidden_run) = run(&pool, "project").await;
+    let k = theorem(
+        &pool,
+        hidden,
+        declaration(&pool, hidden_run, &hidden_stmt, None).await,
+        hidden_run,
+    )
+    .await;
+    declaration(&pool, new, &hidden_stmt, Some(vec!["K".into()])).await;
 
     // Two theorems per batch: the walk covers all of them.
     let (mut after, mut seen, mut filled, mut batches) = (None, 0, 0, 0);
@@ -195,7 +224,13 @@ async fn statement_constants_are_copied_only_where_exact() {
             (Some(last), seen + x.seen, filled + x.filled, batches + 1);
     }
     assert!(batches >= 2, "{batches} batches");
-    assert_eq!((seen, filled), (5, 2));
+    assert_eq!((seen, filled), (6, 2));
+    assert_eq!(on_theorem(&pool, h).await.0, None, "a pair's theorem");
+    assert_eq!(
+        on_theorem(&pool, k).await.0,
+        None,
+        "a private project's theorem"
+    );
     assert_eq!(on_theorem(&pool, a).await.0, Some(vec!["R".to_string()]));
     assert_eq!(on_theorem(&pool, b).await.0, None);
     assert_eq!(on_theorem(&pool, c).await.0, None);
@@ -216,7 +251,7 @@ async fn statement_constants_are_copied_only_where_exact() {
 
     // A second walk changes nothing.
     let again = backfill::fill_batch(&pool, None, 100).await.unwrap();
-    assert_eq!((again.seen, again.filled), (3, 0));
+    assert_eq!((again.seen, again.filled), (4, 0));
 
     // The sweep re-runs the candidates behind what is left, each once: a candidate whose re-run
     // did not list a stale theorem again is not picked a second time.
@@ -240,9 +275,12 @@ async fn statement_constants_are_copied_only_where_exact() {
             ids
         }
     };
-    let mut want = vec![old_c, other_c];
+    // The pair's candidate is re-run like any other: its run records the constants its page
+    // shows. The private project's is not.
+    let mut want = vec![old_c, other_c, pair_c];
     want.sort();
     assert_eq!(pick(10).await, want);
+    assert!(!want.contains(&hidden_c));
     // A toolchain no environment of this worker serves: its candidates would only be skipped.
     assert!(
         sweep::constants_candidates(&pool, 10, &["lean-b".to_string()])
@@ -287,8 +325,9 @@ async fn statement_constants_are_copied_only_where_exact() {
         assert_eq!(pick(10).await, left, "picked again after a fault");
     }
     rerun(left[0], "fault").await;
-    assert!(
-        pick(10).await.is_empty(),
+    assert_eq!(
+        pick(10).await,
+        left[1..],
         "three faults: left to an operator"
     );
 

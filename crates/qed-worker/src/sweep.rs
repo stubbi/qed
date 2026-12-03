@@ -1,7 +1,8 @@
 //! Re-verification sweeps: when an environment changes (a new Lean or Mathlib release, a new kernel
-//! profile), and a random sample every day, candidates are verified again. A sweep enqueues verify
-//! jobs; their runs are new verifications beside the old ones, and nothing earlier is changed.
-//! Housekeeping schedules them ([`schedule`]).
+//! profile), a random sample every day, and every day the candidates whose listed theorems have no
+//! statement constants ([`constants_candidates`]), candidates are verified again. A sweep enqueues
+//! verify jobs; their runs are new verifications beside the old ones, and nothing earlier is
+//! changed. Housekeeping schedules them ([`schedule`]).
 
 use qed_core::db::jobs::{self, NewJob};
 use serde_json::json;
@@ -58,7 +59,8 @@ pub async fn enqueue_verify(
 /// A sweep job: `{"reason": "environment", "environment": "<id>"}` re-verifies, in that
 /// environment, every candidate whose latest QED verification used another environment of the same
 /// toolchain; `{"reason": "sample", "size": N}` re-verifies N random verified candidates in their
-/// own environment.
+/// own environment; `{"reason": "statement_constants", "size": N}` re-verifies up to N candidates
+/// that [`constants_candidates`] picks, in their own environment.
 pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     let reason = job.payload["reason"].as_str().unwrap_or("sample");
     let env = job.payload["environment"].as_str();
@@ -149,6 +151,7 @@ pub async fn constants_candidates(
              join environments e on e.id = v.environment_id
              where t.statement_constants is null and t.status in ('verified', 'conditional')
                and t.visibility = 'public' and v.candidate_id is not null
+               and exists (select 1 from projects p where p.id = t.project_id and p.visibility = 'public')
                and e.toolchain = any($2)
                and (select count(*) filter (where v2.result in ('pass', 'fail')) = 0 and count(*) < 3
                     from verifications v2

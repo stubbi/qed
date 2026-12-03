@@ -61,8 +61,9 @@ image digests of every component.
 
 - `qed-web`: SSR pages, `/api/v1`, `/mcp`, sitemaps, Atom feeds, SVG badges, Open Graph images.
 - `qed-worker`: ingest adapters on schedules, the job queue in Postgres (`FOR UPDATE SKIP LOCKED`),
-  verification orchestration, re-verification sweeps (once per new environment, and a daily
-  sample), signing the log head every hour.
+  verification orchestration, re-verification sweeps (once per new environment, a daily sample,
+  and a daily batch of candidates whose theorems lack statement constants), signing the log head
+  every hour.
 - `qed-verify` jobs: every check, from a single pair to a whole project. One pod per check on the
   `qed-lean` nodes under gVisor, with no service-account token and no secrets. Every verdict comes
   from one of these jobs.

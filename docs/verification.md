@@ -542,8 +542,15 @@ Housekeeping in every worker queues the sweeps that are due (`sweep.rs`): once p
 the worker has, a sweep that re-verifies in that environment every verified or failed candidate
 whose latest QED run used another environment of the same toolchain; and every
 `QED_SWEEP_SAMPLE_SECS` (a day by default), a sample of `QED_SWEEP_SAMPLE_SIZE` (20) verified
-candidates, each in its own toolchain's environment. Idempotency keys make each sweep happen once
-however many workers run, and queue each candidate once per sweep.
+candidates, each in its own toolchain's environment; and on the same schedule, up to
+`QED_SWEEP_CONSTANTS_SIZE` (20) candidates, in random order, behind listed theorems of public
+projects whose statement constants were recorded before QED kept them (`statement_constants`).
+That third sweep picks a candidate in state `verified` or `fault` whose run used a toolchain an
+environment of the worker serves. It leaves out a candidate with a newer QED run that passed or
+failed, and picks one whose newer runs faulted again, three times at most. Its runs are ordinary
+re-verifications: they are recorded like any other run, and can take a listing back. Idempotency
+keys make each sweep happen once however many workers run, and queue each candidate once per
+sweep.
 
 A run chooses its environment by the toolchain the candidate's submission recorded (the site reads
 `lean-toolchain` at submission), or by the environment `submit-project --environment` or
