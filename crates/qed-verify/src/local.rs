@@ -145,12 +145,13 @@ pub fn measuring_shim() -> Option<PathBuf> {
 }
 
 /// Read at most `cap` bytes of a regular file written by untrusted code, without following a link.
+/// `O_NONBLOCK` keeps `open` from waiting on a FIFO for a writer; the type check then refuses it.
 pub fn read_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     if !f.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
@@ -780,6 +781,33 @@ pub fn seal_file(src: &Path, dst: &Path, max_bytes: u64) -> anyhow::Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An untrusted path that is a FIFO fails at once, so a run cannot wait for ever on one.
+    #[test]
+    fn a_capped_read_refuses_links_and_fifos_without_waiting() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("f");
+        std::fs::write(&f, "abcdef").unwrap();
+        assert_eq!(read_capped(&f, 3).unwrap(), b"abc");
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&f, &link).unwrap();
+        assert!(read_capped(&link, 3).is_err(), "a link");
+        let fifo = d.path().join("fifo");
+        let st = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_capped(&fifo, 3).is_err());
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true),
+            "a FIFO is refused without waiting for a writer"
+        );
+    }
 
     fn cmd(argv: &[&str]) -> Command {
         Command {
