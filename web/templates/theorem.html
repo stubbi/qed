@@ -178,7 +178,11 @@
   {%- endif %}
   {%- else %}
   {%- if let Some(tc) = use_it.lean_toolchain %}
+  {%- if use_it.why() == "no_repository" %}
+  <p>QED verified {{ project }} at this commit with <code>{{ tc }}</code>, the line in its own <code>lean-toolchain</code> file. Lake builds a dependency with your project's Lean version, so a project that depends on it needs the same line.</p>
+  {%- else %}
   <p>Lake builds a dependency with your project's Lean version. {{ project }} at this commit needs <code>{{ tc }}</code>, the line in its own <code>lean-toolchain</code> file, so put that line in your project's <code>lean-toolchain</code> first.</p>
+  {%- endif %}
   <div><div class="copyrow"><h3>lean-toolchain</h3><button class="small copy" type="button" data-copy="use-toolchain" aria-label="Copy the lean-toolchain line" hidden>Copy</button></div>
   <pre class="cmd wrapcode" tabindex="0" id="use-toolchain">{{ tc }}</pre></div>
   {%- endif %}
@@ -204,7 +208,11 @@
   <p>QED has no commit for this record, so it shows no <code>require</code> entry.</p>
   {%- endif %}
   {%- if use_it.import.is_some() || use_it.check.is_some() %}
+  {%- if use_it.why() == "no_repository" %}
+  <p>Once {{ project }} is a dependency of your project, import the module in a Lean file. <code>#check</code> then prints the statement.</p>
+  {%- else %}
   <p>In a Lean file of your project, import the module. <code>#check</code> then prints the statement.</p>
+  {%- endif %}
   {%- endif %}
   {%- if let Some(i) = use_it.import %}
   <div><div class="copyrow"><h3>Import</h3><button class="small copy" type="button" data-copy="use-import" aria-label="Copy the import line" hidden>Copy</button></div>

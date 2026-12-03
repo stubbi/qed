@@ -320,6 +320,19 @@ async fn pairs_projects_without_a_repository_and_unlisted_theorems() {
     assert!(html.contains("QED has no repository address for QED development examples"));
     assert_eq!(block(&html, "use-toml"), None);
     assert!(block(&html, "use-import").is_some());
+    // Without a way to add the dependency, the block states the toolchain and makes the import
+    // depend on adding the project some other way.
+    assert!(html.contains("QED verified QED development examples at this commit with <code>"));
+    assert!(!html.contains("lean-toolchain</code> first"));
+    assert!(html.contains("Once QED development examples is a dependency of your project"));
+    let md = a
+        .get("/t/qed-dev-examples/QedExamples.add_comm'.md")
+        .await
+        .body;
+    assert!(md.contains(
+        "Once QED development examples is a dependency of your project, in a Lean file:"
+    ));
+    assert!(!md.contains("lean-toolchain first"), "{md}");
     let u = &record(&a, "qed-dev-examples/QedExamples.add_comm'").await["use"];
     assert_eq!(u["require_toml"], Value::Null);
     assert!(
@@ -327,6 +340,12 @@ async fn pairs_projects_without_a_repository_and_unlisted_theorems() {
             .as_str()
             .unwrap_or("")
             .contains("no repository address")
+    );
+    assert!(
+        u["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("import and check work once the project is a dependency of yours")
     );
 
     // A pair: its files are not a library; the block says so and links them.

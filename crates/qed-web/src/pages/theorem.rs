@@ -1060,11 +1060,19 @@ fn use_markdown(p: &TheoremPage) -> String {
         }
         return md;
     }
+    let no_repository = u.why() == "no_repository";
     if let Some(tc) = &u.lean_toolchain {
-        md.push_str(&format!(
-            "Lake builds a dependency with your project's Lean version. {} at this commit needs `{tc}`, the line in its own lean-toolchain file, so put that line in your project's lean-toolchain first.\n\n",
-            p.project
-        ));
+        md.push_str(&if no_repository {
+            format!(
+                "QED verified {} at this commit with `{tc}`, the line in its own lean-toolchain file. Lake builds a dependency with your project's Lean version, so a project that depends on it needs the same line.\n\n",
+                p.project
+            )
+        } else {
+            format!(
+                "Lake builds a dependency with your project's Lean version. {} at this commit needs `{tc}`, the line in its own lean-toolchain file, so put that line in your project's lean-toolchain first.\n\n",
+                p.project
+            )
+        });
     }
     if let (Some(toml), Some(lean), Some(pkg)) = (&u.require_toml, &u.require_lean, &u.package) {
         md.push_str(&format!(
@@ -1097,10 +1105,15 @@ fn use_markdown(p: &TheoremPage) -> String {
         .filter_map(|l| l.as_deref())
         .collect();
     if !file.is_empty() {
-        md.push_str(&format!(
-            "\nIn a Lean file of your project:\n\n```lean\n{}\n```\n",
-            file.join("\n")
-        ));
+        let lead = if no_repository {
+            format!(
+                "Once {} is a dependency of your project, in a Lean file",
+                p.project
+            )
+        } else {
+            "In a Lean file of your project".to_string()
+        };
+        md.push_str(&format!("\n{lead}:\n\n```lean\n{}\n```\n", file.join("\n")));
     }
     if let Some(why) = u.missing_lines() {
         md.push_str(&format!("\n{why}\n"));
