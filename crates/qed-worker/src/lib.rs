@@ -2,6 +2,7 @@
 //! re-verification sweeps, and the signed, anchored log.
 
 pub mod app;
+pub mod backfill;
 pub mod config;
 pub mod ingest;
 pub mod kube;

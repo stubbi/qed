@@ -123,6 +123,7 @@ pub async fn job_loop(
         "verify".to_string(),
         "ingest".to_string(),
         "sweep".to_string(),
+        crate::backfill::KIND.to_string(),
     ];
     loop {
         if *stop.borrow() {
@@ -159,6 +160,7 @@ pub async fn job_loop(
             let r = match job.kind.as_str() {
                 "verify" => crate::verify::run(&app2, &job).await,
                 "sweep" => crate::sweep::run(&app2, &job).await,
+                crate::backfill::KIND => crate::backfill::run(&app2, &job).await,
                 other => Err(anyhow::anyhow!("unknown job kind {other}")),
             };
             if let Err(e) = r {
@@ -217,6 +219,13 @@ pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool
                 Ok(n) if n > 0 => tracing::info!(queued = n, "re-verification sweeps queued"),
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %format!("{e:#}"), "queueing sweeps failed"),
+            }
+            match crate::backfill::schedule(&app.pool).await {
+                Ok(true) => tracing::info!("statement constants job queued"),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "queueing the statement constants job failed")
+                }
             }
         }
         if let Err(e) = crate::metrics::refresh(&app.pool).await {
