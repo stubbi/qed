@@ -48,6 +48,9 @@ theorem Stmt.length_lit : [1, 2, 3].length = 3 ∧ "abc".length = 3 := sorry
 theorem Stmt.triple : (1, 2, 3) = ((1, 2, 3) : Nat × Nat × Nat) := sorry
 theorem Stmt.int_neg (n : Nat) : -(n : Int) + n = 0 := sorry
 theorem Stmt.fin_lt (n : Nat) (i : Fin (n + 1)) : (i : Nat) < n + 1 := sorry
+-- COR3-02: a bound variable named as a constant, or as its first part, does not capture it.
+theorem Stmt.capture (id : Nat → Nat) (h : id = _root_.id) : id 1 = 1 := sorry
+theorem Stmt.capture_part (Nat : Prop) (i : Fin 2) : (i : _root_.Nat) < _root_.Nat.succ 1 := sorry
 -- SEC2-04: an instance the project declares is shown; one on the project's own type is not.
 structure Stmt.V where
   x : Nat

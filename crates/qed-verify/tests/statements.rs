@@ -189,6 +189,15 @@ fn statements_read_as_lean_prints_them() {
             "Stmt.fin_lt",
             "∀ (n : Nat) (i : Fin (n + 1)), (↑i : Nat) < n + 1",
         ),
+        // COR3-02: as Lean writes them.
+        (
+            "Stmt.capture",
+            "∀ (id : Nat → Nat), id = _root_.id → id 1 = 1",
+        ),
+        (
+            "Stmt.capture_part",
+            "∀ (Nat : Prop) (i : Fin 2), (↑i : _root_.Nat) < _root_.Nat.succ 1",
+        ),
         // SEC2-04: an instance on the project's own type keeps its notation; a project's instance
         // on a library type is shown. Lean writes `1 = 2`.
         ("Stmt.v_add", "∀ (a b : Stmt.V), a + b = b + a"),

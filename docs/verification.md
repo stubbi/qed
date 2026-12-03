@@ -295,6 +295,10 @@ Two departures from Lean's default printing keep the text readable back as the s
 coercion names its target, `(↑n : Int)` where Lean writes `↑n`, and field notation is not used
 (`List.length l`, where Lean writes `l.length`).
 
+A constant that a bound variable of the same name would capture is written `_root_.id`, as Lean
+writes it. That also holds where the variable has the name's first part (`Nat` for `Nat.succ`),
+which Lean would read as field notation.
+
 A hidden instance can change what notation means: with a project's
 `instance (priority := high) N.two : OfNat Nat 2 := ⟨1⟩`, `theorem N.one_eq_two : (1 : Nat) = 2`
 holds, and Lean prints it as `1 = 2`. So an application whose hidden instance argument mentions a
@@ -305,7 +309,7 @@ instance is the only meaning there is, and instances of `Decidable` and its vari
 change a value. `statement_sha256` is computed from the export and does not change with the text.
 A statement that is a `def … : Prop` is shown by its value, which is what a proof of it proves.
 
-The statement fixtures (`crates/qed-verify/tests/statements.rs`, 50 theorems) check the printed
+The statement fixtures (`crates/qed-verify/tests/statements.rs`, 52 theorems) check the printed
 text against Lean's `#check` on both toolchains, with the departures above, and then have Lean read
 every printed statement back: it must elaborate to the very term the export holds (`Expr.eqv`).
 

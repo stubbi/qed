@@ -134,6 +134,18 @@ fn taken(scope: &Scope, n: &str) -> bool {
     scope.iter().any(|v| v.name == n)
 }
 
+/// A constant's name as it reads back in `scope`. A bound variable named as the constant, or as
+/// its first part (`id` for `id.run`, read as field notation), would capture it: Lean writes
+/// `_root_.id` there.
+fn rooted(name: String, scope: &Scope) -> String {
+    let first = name.split('.').next().unwrap_or_default();
+    if !first.is_empty() && taken(scope, first) {
+        format!("_root_.{name}")
+    } else {
+        name
+    }
+}
+
 /// How an expression is written, before its parts are printed.
 enum View {
     Atom,
@@ -541,7 +553,7 @@ impl Printer<'_> {
                 let a = self.at(a, scope, MAX_PREC, false);
                 let t = match target {
                     Target::Term(t) => self.at(t, scope, 0, true),
-                    Target::Name(n) => n.to_string(),
+                    Target::Name(n) => rooted(n.to_string(), scope),
                 };
                 format!("(↑{a} : {t})")
             }
@@ -693,7 +705,7 @@ impl Printer<'_> {
                     format!("#{k}")
                 }
             }
-            Expr::Const(n) => self.const_name(n),
+            Expr::Const(n) => rooted(self.const_name(n), scope),
             Expr::Sort(l) => sort(self.x, l),
             Expr::NatLit(k) => self.x.literal(k).to_string(),
             Expr::StrLit(k) => format!("{:?}", self.x.literal(k)),
