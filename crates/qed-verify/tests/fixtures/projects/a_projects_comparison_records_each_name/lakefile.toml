@@ -1,0 +1,12 @@
+name = "cmp"
+defaultTargets = ["Main"]
+
+[[lean_lib]]
+name = "Main"
+
+# Not default targets, as in repositories that publish a comparator challenge.
+[[lean_lib]]
+name = "Challenge"
+
+[[lean_lib]]
+name = "Solution"

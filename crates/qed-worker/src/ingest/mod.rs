@@ -7,7 +7,6 @@
 //! `docs/verification.md`, "Sources".
 
 pub mod catalogue;
-pub mod comparator_config;
 pub mod git_repo;
 pub mod lean_text;
 pub mod reservoir;

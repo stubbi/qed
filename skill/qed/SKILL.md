@@ -53,7 +53,8 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    full 40-digit commit hash, and `path` when the Lake project sits in a directory of the
    repository. QED checks it as a project: each theorem against its own
    statement. A challenge and a solution sent as text (`submit_pair`) are refused with code
-   `not_supported`, and no submission compares a solution with a challenge. To list a proof, put
+   `not_supported`. A submission compares a solution with a challenge only when the project has a
+   `comparator.json` that names both modules and the theorems to compare. To list a proof, put
    the theorem and its proof in the repository. Submitting the same repository and commit twice
    joins the existing run.
 2. Keep the `submission_id`. Call `get_submission` with it until `finished` is true, waiting

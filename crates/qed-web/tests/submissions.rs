@@ -167,7 +167,10 @@ async fn the_pair_refusal_says_what_a_repository_check_does() {
         let lower = text.to_lowercase();
         assert!(!lower.contains("push both files"), "{surface}");
     }
-    assert!(page.contains("No challenge is compared."), "submit page");
+    assert!(
+        page.contains("checked as a project") && page.contains("comparator.json"),
+        "submit page"
+    );
     db.drop().await;
 }
 

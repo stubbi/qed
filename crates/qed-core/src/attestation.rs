@@ -176,6 +176,39 @@ pub struct Claim {
     pub conditional: bool,
     /// Each kernel's verdict, by step name.
     pub kernels: BTreeMap<String, StepVerdict>,
+    /// For a project: each comparator configuration it compared, with every named theorem's
+    /// result. Left out of the canonical form when empty, so earlier attestations keep their
+    /// digests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comparisons: Vec<Comparison>,
+}
+
+/// QED's statement check of one comparator configuration in a project run: each theorem the
+/// configuration names must be a theorem of the solution module with the challenge module's
+/// statement. `lake comparator`'s verdict on the same configuration is its own step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Comparison {
+    /// The configuration's path inside the project's directory, and the SHA-256 of its bytes.
+    pub config: String,
+    pub config_sha256: String,
+    pub challenge_module: String,
+    pub solution_module: String,
+    /// `ok` when every named theorem matched; `rejected` when one did not; `fault` when the check
+    /// could not reach a verdict; `skipped` when an earlier step decided the run.
+    pub verdict: StepVerdict,
+    pub theorems: Vec<ComparedTheorem>,
+}
+
+/// One theorem a comparison named.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComparedTheorem {
+    pub name: String,
+    pub verdict: StepVerdict,
+    /// Why it did not match; empty when it did.
+    pub reason: String,
+    /// The statement both modules state, when it matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,6 +358,7 @@ pub(crate) mod tests {
                 axioms: vec![],
                 conditional: false,
                 kernels: BTreeMap::new(),
+                comparisons: vec![],
             },
             run: RunInfo {
                 runner: "qed".into(),
@@ -380,6 +414,34 @@ pub(crate) mod tests {
             .map(|p| Subject::Project(p).digest().unwrap())
             .collect();
         assert_eq!(digests.len(), 3);
+    }
+
+    /// A claim without comparisons has the canonical form it had before projects compared
+    /// configurations; one with them carries every theorem's result.
+    #[test]
+    fn comparisons_are_left_out_when_there_are_none() {
+        let a = sample().seal().unwrap();
+        let text = String::from_utf8(a.canonical_bytes().unwrap()).unwrap();
+        assert!(!text.contains("comparisons"), "{text}");
+        let mut b = sample();
+        b.claim.comparisons.push(Comparison {
+            config: "comparator.json".into(),
+            config_sha256: "00".into(),
+            challenge_module: "Challenge".into(),
+            solution_module: "Solution".into(),
+            verdict: StepVerdict::Ok,
+            theorems: vec![ComparedTheorem {
+                name: "main".into(),
+                verdict: StepVerdict::Ok,
+                reason: String::new(),
+                statement_sha256: Some("ab".into()),
+            }],
+        });
+        let b = b.seal().unwrap();
+        assert_ne!(a.attestation_sha256, b.attestation_sha256);
+        let back: Attestation = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+        assert!(back.check_seal());
+        assert_eq!(back.claim.comparisons[0].theorems[0].name, "main");
     }
 
     #[test]

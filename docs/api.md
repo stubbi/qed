@@ -171,7 +171,9 @@ candidate, so another directory of the same commit is another candidate. A direc
 absolute path or a hidden part is refused with code `invalid_path`. QED does not run a
 challenge and a solution sent as text: `{"kind": "pair", …}` is refused with `422` and code
 `not_supported`. A submitted repository is checked as a project: each theorem against its own
-statement, with no challenge to compare. To list a proof, put the theorem and its proof in a public
+statement. When the project has a `comparator.json`, QED also checks that its solution module proves
+each theorem the file names with the challenge module's statement, and the verification's
+`attestation.claim.comparisons` gives each name's result. To list a proof, put the theorem and its proof in a public
 repository and submit that. QED sends no email: follow
 a submission with `GET /api/v1/submissions/{id}` or the MCP tool `get_submission`. Its `not_listed`
 names each theorem a run checked and did not list, with the reason. While a run is under way,

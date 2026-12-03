@@ -245,6 +245,33 @@ pub fn check_same_name(
     Ok(out)
 }
 
+/// A comparator configuration of a project, name by name: each of `names` checked as
+/// [`check_same_name`] checks it, so that the run can record which names matched and why the others
+/// did not. The core check of both exports comes first; a forged core rejects every name.
+pub fn compare_names(
+    challenge: &Export,
+    solution: &Export,
+    names: &[String],
+    reference: &Reference,
+) -> Vec<(String, Result<PairVerdict, Finding>)> {
+    let core = check_core(challenge, reference).and_then(|_| check_core(solution, reference));
+    names
+        .iter()
+        .map(|n| {
+            let r = match &core {
+                Err(Finding::Rejected(m)) => Err(Finding::Rejected(m.clone())),
+                Err(Finding::Fault(m)) => Err(Finding::Fault(m.clone())),
+                Ok(_) => check_same_name(challenge, solution, std::slice::from_ref(n), reference)
+                    .and_then(|mut v| {
+                        v.pop()
+                            .ok_or_else(|| Finding::Fault(format!("no verdict for {n}")))
+                    }),
+            };
+            (n.clone(), r)
+        })
+        .collect()
+}
+
 fn same_name_one(
     challenge: &Export,
     solution: &Export,
@@ -687,6 +714,69 @@ mod tests {
             ..d[0].clone()
         }];
         assert!(list(&e, &escaped, &["Proj.fun".to_string()], &[]).is_ok());
+    }
+
+    /// `axiom P : Prop` and `t : ∀ (x : Prop), x → x`, declared in the challenge as an axiom (a
+    /// statement to prove) and in the solution as a theorem with the proof `body`.
+    fn identity_export(solution: bool, body: &str, ty: &str) -> Export {
+        let t = if solution {
+            format!(
+                r#"{{"thm":{{"name":3,"levelParams":[],"type":{ty},"value":{body},"all":[3]}}}}"#
+            )
+        } else {
+            format!(r#"{{"axiom":{{"name":3,"levelParams":[],"type":{ty},"isUnsafe":false}}}}"#)
+        };
+        let text = format!(
+            r#"{{"meta":{{"exporter":{{"name":"lean4export","version":"3.1.0"}},"format":{{"version":"3.1.0"}},"lean":{{"githash":"x","version":"4.36.0"}}}}}}
+{{"in":1,"str":{{"pre":0,"str":"x"}}}}
+{{"in":2,"str":{{"pre":0,"str":"h"}}}}
+{{"in":3,"str":{{"pre":0,"str":"t"}}}}
+{{"ie":0,"sort":0}}
+{{"ie":1,"bvar":0}}
+{{"ie":2,"bvar":1}}
+{{"ie":3,"forallE":{{"name":2,"type":1,"body":2,"binderInfo":"default"}}}}
+{{"ie":4,"forallE":{{"name":1,"type":0,"body":3,"binderInfo":"default"}}}}
+{{"ie":5,"lam":{{"name":2,"type":1,"body":1,"binderInfo":"default"}}}}
+{{"ie":6,"lam":{{"name":1,"type":0,"body":5,"binderInfo":"default"}}}}
+{{"ie":7,"forallE":{{"name":2,"type":1,"body":1,"binderInfo":"default"}}}}
+{t}
+"#
+        );
+        Export::parse(text.as_bytes(), crate::export::Limits::default()).unwrap()
+    }
+
+    /// A project's comparison is judged name by name: a matching theorem, a theorem with another
+    /// statement, and a name the solution lacks each get their own verdict.
+    #[test]
+    fn a_comparison_records_every_name() {
+        let reference = Reference {
+            toolchain: "t".into(),
+            lean_githash: "x".into(),
+            export_sha256: String::new(),
+            constants: BTreeMap::new(),
+        };
+        // ∀ (x : Prop), x → x, proved by fun x h => h.
+        let challenge = identity_export(false, "6", "4");
+        let solution = identity_export(true, "6", "4");
+        let names = vec!["t".to_string(), "missing".to_string()];
+        let r = compare_names(&challenge, &solution, &names, &reference);
+        assert_eq!(r.len(), 2);
+        let ok = r[0].1.as_ref().expect("t matches");
+        assert_eq!(ok.theorem, "t");
+        assert!(ok.axioms.is_empty());
+        assert!(
+            matches!(&r[1].1, Err(Finding::Fault(m)) if m.contains("missing")),
+            "{:?}",
+            r[1]
+        );
+        // The solution states ∀ (x : Prop), x → (x → x)... rather: a different binder body.
+        let other = identity_export(true, "6", "7");
+        let r = compare_names(&challenge, &other, &names[..1], &reference);
+        assert!(
+            matches!(&r[0].1, Err(Finding::Rejected(_))),
+            "a different statement is rejected: {:?}",
+            r[0].1
+        );
     }
 
     #[test]

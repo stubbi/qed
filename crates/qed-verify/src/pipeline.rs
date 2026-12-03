@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use qed_core::attestation::{
-    Attestation, Claim, DeclarationsDigest, EnvironmentRecord, Evidence, ExportRef, InputFile,
-    PairSubject, ProjectSubject, RunInfo, SCHEMA, Subject, Tool,
+    Attestation, Claim, ComparedTheorem, Comparison, DeclarationsDigest, EnvironmentRecord,
+    Evidence, ExportRef, InputFile, PairSubject, ProjectSubject, RunInfo, SCHEMA, Subject, Tool,
 };
 use qed_core::blob::{BlobStore, LogCapture};
 use qed_core::run::{RunResult, StepKind, StepRecord, StepVerdict};
@@ -21,6 +21,7 @@ use qed_core::witness::{DeclarationHashes, declarations_sha256};
 use serde_json::{Value, json};
 
 use crate::analysis::{self, Described, Finding, Listed, PairVerdict};
+use crate::comparator::{self, ComparatorConfig};
 use crate::env::{Environment, KernelInput, Reference};
 use crate::export::{Export, Kind, Limits, STANDARD_AXIOMS};
 use crate::libraries::{self, Rules};
@@ -1693,6 +1694,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
             axioms: pair.as_ref().map(|p| p.axioms.clone()).unwrap_or_default(),
             conditional: false,
             kernels: kernel_verdicts(&steps),
+            comparisons: vec![],
         },
         steps,
         run: ctx.run_info(&started),
@@ -1911,6 +1913,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         Some(p) if o.ok() => Some(project_directory(&fetched, p)),
         _ => None,
     };
+    let mut configs: Vec<(String, ComparatorConfig, String)> = Vec::new();
     if let Some(Ok(d)) = &dir_check {
         project_dir = d.clone();
     }
@@ -1951,6 +1954,31 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         } else if let Err(why) = libraries::refuse_compiled(&fetched, None) {
             s.verdict = StepVerdict::Fault;
             s.reason = why;
+        } else {
+            // Comparator configurations: those the spec names, else the project's own
+            // comparator.json. A configuration that cannot be read is a fault, never a reason to
+            // compare less than the project asks for.
+            let mut read = Vec::new();
+            for rel in comparator::configs_to_compare(&project_dir, &spec.comparators) {
+                match comparator::read(&project_dir, &rel) {
+                    Ok((c, sha)) => read.push((rel, c, sha)),
+                    Err(why) => {
+                        s.verdict = StepVerdict::Fault;
+                        s.reason = why;
+                        read.clear();
+                        break;
+                    }
+                }
+            }
+            if !read.is_empty() {
+                s.outputs.insert(
+                    "comparators".into(),
+                    json!(read.iter().map(|(rel, c, sha)| json!({"config": rel, "sha256": sha,
+                        "challenge_module": c.challenge_module, "solution_module": c.solution_module,
+                        "theorems": c.theorem_names.len()})).collect::<Vec<_>>()),
+                );
+            }
+            configs = read;
         }
     }
     // 1b. Dependencies, at the manifest's revisions: the environment's own build of a package when
@@ -2098,33 +2126,57 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             }
         }
         c.rw.push(project_dir.clone());
-        let (_, idx) = rec.exec(
-            "build:project",
-            StepKind::Build,
-            c,
-            true,
-            |o, head, work| match (o.exit_code, o.signal) {
-                (Some(0), _) => (StepVerdict::Ok, String::new()),
-                // Writing into the environment's read-only packages is QED's fault, never the
-                // project's. A project can print this text too; that only turns its failure into
-                // a fault, which is no verdict.
-                (Some(_), None) if String::from_utf8_lossy(head).contains("read-only file system") => (
-                    StepVerdict::Fault,
-                    "the build tried to write into the environment's packages; the environment is not complete".into(),
-                ),
-                (Some(_), None) => (
-                    StepVerdict::Rejected,
-                    format!("the project does not build: {}", first_error(head, work)),
-                ),
-                _ => (
-                    StepVerdict::Fault,
-                    "the build was killed (signal or memory limit) before it finished".into(),
-                ),
-            },
-            BTreeMap::new(),
-        )
-        .await;
+        let compared = c.clone();
+        let (_, idx) = rec
+            .exec(
+                "build:project",
+                StepKind::Build,
+                c,
+                true,
+                |o, head, work| classify_build("the project does not build", o, head, work),
+                BTreeMap::new(),
+            )
+            .await;
         build_idx = Some(idx);
+        // The modules the configurations compare, which are often not among the lakefile's
+        // default targets. `+Module` is Lake's syntax for one module.
+        if !configs.is_empty() {
+            let mut targets: Vec<String> = configs
+                .iter()
+                .flat_map(|(_, c, _)| [c.challenge_module.clone(), c.solution_module.clone()])
+                .collect();
+            targets.sort();
+            targets.dedup();
+            if rec.decided() {
+                rec.skip(
+                    "build:compared",
+                    StepKind::Build,
+                    true,
+                    "an earlier step decided the run",
+                )
+                .await;
+            } else {
+                let mut c = compared;
+                c.argv.truncate(2);
+                c.argv.extend(targets.iter().map(|m| format!("+{m}")));
+                rec.exec(
+                    "build:compared",
+                    StepKind::Build,
+                    c,
+                    true,
+                    |o, head, work| {
+                        classify_build(
+                            "the modules the comparator configurations name do not build",
+                            o,
+                            head,
+                            work,
+                        )
+                    },
+                    BTreeMap::from([("modules".to_string(), json!(targets))]),
+                )
+                .await;
+            }
+        }
     }
     // 3. Export every module the build produced, and describe them for display.
     let build_lib = project_dir.join(".lake/build/lib/lean");
@@ -2139,13 +2191,22 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         env_roots: &env_roots,
     };
     let mut modules = Vec::new();
+    let mut built: std::collections::BTreeSet<String> = Default::default();
     let mut packages = Vec::new();
     let mut replay = Vec::new();
     let mut libs = vec![build_lib.clone()];
     if !rec.decided() {
         match libraries::run_modules(&project_dir, &build_lib, &run_libs, &rules) {
             Ok(m) => {
-                modules = m.own;
+                built = m.own.iter().cloned().collect();
+                // A challenge module declares the same names as its solution, so the two cannot
+                // be imported together: it is exported on its own for its comparison, and its
+                // statements (closed by `sorry`) are never listed.
+                modules = m
+                    .own
+                    .into_iter()
+                    .filter(|o| !configs.iter().any(|(_, c, _)| &c.challenge_module == o))
+                    .collect();
                 packages = m.packages;
                 replay = m.replay;
                 libs.extend(m.libs);
@@ -2278,7 +2339,27 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         &declared_axioms,
     )
     .await;
-    // 6. Seal.
+    // 6. Comparator configurations, each as the pair pipeline compares a same-name pair.
+    let mut comparisons = Vec::new();
+    for (i, (rel, cfg, sha)) in configs.iter().enumerate() {
+        let (cmp, refs) = compare_config(
+            &mut rec,
+            ctx,
+            CompareInputs {
+                index: i,
+                rel,
+                cfg,
+                config_sha256: sha,
+                built: &built,
+                lean_path: &lp,
+                project_dir: &project_dir,
+            },
+        )
+        .await?;
+        exports.extend(refs);
+        comparisons.push(cmp);
+    }
+    // 7. Seal.
     let hashes: Vec<DeclarationHashes> = listed.iter().map(|d| d.hashes.clone()).collect();
     let dsha = declarations_sha256(&hashes)?;
     let dcount = hashes.len() as u64;
@@ -2340,6 +2421,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             axioms,
             conditional,
             kernels: kernel_verdicts(&steps),
+            comparisons,
         },
         steps,
         run: ctx.run_info(&started),
@@ -2351,6 +2433,278 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         declarations: listed,
         pair: None,
     })
+}
+
+/// A `lake build`'s verdict: a build that fails is the project's rejection; one that wrote into the
+/// environment's read-only packages, or was killed, is a fault.
+fn classify_build(what: &str, o: &Outcome, head: &[u8], work: &Path) -> (StepVerdict, String) {
+    match (o.exit_code, o.signal) {
+        (Some(0), _) => (StepVerdict::Ok, String::new()),
+        // Writing into the environment's read-only packages is QED's fault, never the project's.
+        // A project can print this text too; that only turns its failure into a fault, which is
+        // no verdict.
+        (Some(_), None) if String::from_utf8_lossy(head).contains("read-only file system") => (
+            StepVerdict::Fault,
+            "the build tried to write into the environment's packages; the environment is not complete".into(),
+        ),
+        (Some(_), None) => (
+            StepVerdict::Rejected,
+            format!("{what}: {}", first_error(head, work)),
+        ),
+        _ => (
+            StepVerdict::Fault,
+            "the build was killed (signal or memory limit) before it finished".into(),
+        ),
+    }
+}
+
+/// One comparator configuration of a project run, and what it needs from the run.
+struct CompareInputs<'a> {
+    index: usize,
+    rel: &'a str,
+    cfg: &'a ComparatorConfig,
+    config_sha256: &'a str,
+    /// Every module of the project's build, challenge modules included.
+    built: &'a std::collections::BTreeSet<String>,
+    lean_path: &'a str,
+    project_dir: &'a Path,
+}
+
+/// Compare one configuration: export the challenge module and the solution module on their own,
+/// check every named theorem with QED's same-name check (counted), then run `lake comparator` on
+/// the two exports where the environment's profile has it. Returns the comparison for the
+/// attestation and the exports it read.
+async fn compare_config(
+    rec: &mut Recorder<'_>,
+    ctx: &Context<'_>,
+    x: CompareInputs<'_>,
+) -> anyhow::Result<(Comparison, Vec<ExportRef>)> {
+    let w = &ctx.work;
+    let rel = x.rel;
+    let mut prims: Vec<String> = Vec::new();
+    for p in COMPARATOR_PRIMITIVES {
+        prims.extend(["--also".to_string(), p.to_string()]);
+    }
+    let out_of = |role: &str| w.join(format!("exports/compare-{}-{role}.ndjson", x.index));
+    for (role, module) in [
+        ("challenge", &x.cfg.challenge_module),
+        ("solution", &x.cfg.solution_module),
+    ] {
+        let name = format!("export:{role}:{rel}");
+        if rec.decided() {
+            rec.skip(
+                &name,
+                StepKind::Export,
+                true,
+                "an earlier step decided the run",
+            )
+            .await;
+            continue;
+        }
+        if !x.built.contains(module) {
+            let why = format!(
+                "{rel} names the {role} module {module}, and the build produced no module of that name"
+            );
+            rec.trusted(&name, StepKind::Export, vec![], |_| {
+                (StepVerdict::Fault, why, BTreeMap::new())
+            })
+            .await;
+            continue;
+        }
+        let mut argv = vec![ctx.env.exporter.display().to_string()];
+        argv.extend(prims.iter().cloned());
+        argv.push(module.clone());
+        let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
+        c.env = ctx.lean_env(x.lean_path);
+        c.ro.push(x.project_dir.to_path_buf());
+        c.stdout_to = Some(out_of(role));
+        rec.exec(
+            &name,
+            StepKind::Export,
+            c,
+            true,
+            classify_export,
+            BTreeMap::from([("config".to_string(), json!(rel))]),
+        )
+        .await;
+    }
+    let skipped = |why: &str| -> Vec<ComparedTheorem> {
+        x.cfg
+            .theorem_names
+            .iter()
+            .map(|n| ComparedTheorem {
+                name: n.clone(),
+                verdict: StepVerdict::Skipped,
+                reason: why.to_string(),
+                statement_sha256: None,
+            })
+            .collect()
+    };
+    let mut cmp = Comparison {
+        config: rel.to_string(),
+        config_sha256: x.config_sha256.to_string(),
+        challenge_module: x.cfg.challenge_module.clone(),
+        solution_module: x.cfg.solution_module.clone(),
+        verdict: StepVerdict::Skipped,
+        theorems: Vec::new(),
+    };
+    let mut refs = Vec::new();
+    let check = format!("analyze:{rel}");
+    if rec.decided() {
+        let why = "an earlier step decided the run";
+        rec.skip(&check, StepKind::Analyze, true, why).await;
+        cmp.theorems = skipped(why);
+        return Ok((cmp, refs));
+    }
+    let ce = read_export(&out_of("challenge"), ctx.limits);
+    let se = read_export(&out_of("solution"), ctx.limits);
+    for (role, e) in [("challenge", &ce), ("solution", &se)] {
+        if let Ok(e) = e {
+            let keep = keep_export(ctx, &out_of(role), e.bytes).await;
+            refs.push(export_ref(&format!("{role}:{rel}"), e, keep));
+        }
+    }
+    let mut theorems = Vec::new();
+    let verdict = rec
+        .trusted(
+            &check,
+            StepKind::Analyze,
+            vec!["qed-verify".into(), "compare".into(), rel.to_string()],
+            |log| {
+                let mut out = BTreeMap::new();
+                let (ce, se) = match (ce, se) {
+                    (Ok(c), Ok(s)) => (c, s),
+                    (Err(e), _) => return (StepVerdict::Fault, format!("challenge: {e}"), out),
+                    (_, Err(e)) => return (StepVerdict::Fault, format!("solution: {e}"), out),
+                };
+                let mut first_rejected = None;
+                let mut first_fault = None;
+                for (name, r) in
+                    analysis::compare_names(&ce, &se, &x.cfg.theorem_names, ctx.reference)
+                {
+                    let (verdict, reason, statement) = match r {
+                        Ok(v) => (StepVerdict::Ok, String::new(), Some(v.statement_sha256)),
+                        Err(Finding::Rejected(m)) => (StepVerdict::Rejected, m, None),
+                        Err(Finding::Fault(m)) => (StepVerdict::Fault, m, None),
+                    };
+                    log.extend_from_slice(
+                        format!(
+                            "{name}: {}{}\n",
+                            verdict.as_str(),
+                            if reason.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({reason})")
+                            }
+                        )
+                        .as_bytes(),
+                    );
+                    match verdict {
+                        StepVerdict::Rejected if first_rejected.is_none() => {
+                            first_rejected = Some(format!("{name}: {reason}"))
+                        }
+                        StepVerdict::Fault if first_fault.is_none() => {
+                            first_fault = Some(format!("{name}: {reason}"))
+                        }
+                        _ => {}
+                    }
+                    theorems.push(ComparedTheorem {
+                        name,
+                        verdict,
+                        reason,
+                        statement_sha256: statement,
+                    });
+                }
+                let matched = theorems
+                    .iter()
+                    .filter(|t| t.verdict == StepVerdict::Ok)
+                    .count();
+                out.insert("config".into(), json!(rel));
+                out.insert("theorems".into(), json!(theorems.len()));
+                out.insert("matched".into(), json!(matched));
+                match (first_rejected, first_fault) {
+                    (Some(r), _) => (
+                        StepVerdict::Rejected,
+                        format!(
+                            "{rel}: the solution does not prove what the challenge states: {r}"
+                        ),
+                        out,
+                    ),
+                    (None, Some(f)) => (
+                        StepVerdict::Fault,
+                        format!("{rel}: the comparison reached no verdict: {f}"),
+                        out,
+                    ),
+                    (None, None) => (StepVerdict::Ok, String::new(), out),
+                }
+            },
+        )
+        .await;
+    cmp.verdict = verdict;
+    cmp.theorems = theorems;
+    // `lake comparator` on the same two exports, as the pair pipeline runs it.
+    if let Some(lc) = &ctx.env.comparator {
+        let name = format!("compare:comparator:{rel}");
+        if rec.decided() {
+            rec.skip(
+                &name,
+                StepKind::Compare,
+                lc.counts,
+                "an earlier step decided the run",
+            )
+            .await;
+        } else {
+            let dir = w.join(format!("comparator/{}", x.index));
+            mkdir(&dir)?;
+            let config = dir.join("comparator.json");
+            std::fs::write(
+                &config,
+                serde_json::to_vec_pretty(&json!({
+                    "challenge_module": x.cfg.challenge_module, "solution_module": x.cfg.solution_module,
+                    "theorem_names": x.cfg.theorem_names, "definition_names": x.cfg.definition_names,
+                    "permitted_axioms": STANDARD_AXIOMS}))?,
+            )?;
+            let argv = vec![
+                lc.lake.display().to_string(),
+                "comparator".into(),
+                "--challenge-from-export".into(),
+                out_of("challenge").display().to_string(),
+                "--solution-from-export".into(),
+                out_of("solution").display().to_string(),
+                "--config".into(),
+                config.display().to_string(),
+                "--inadvisably-no-sandbox".into(),
+            ];
+            let tmp = dir.join("tmp");
+            mkdir(&tmp)?;
+            let mut c = ctx.base_cmd(argv, &dir);
+            c.env = vec![
+                (
+                    "PATH".into(),
+                    format!("{}/bin:/usr/bin:/bin", lc.toolchain_dir.display()),
+                ),
+                ("LEAN_ABORT_ON_PANIC".into(), "1".into()),
+                ("LANG".into(), "C.UTF-8".into()),
+                ("TMPDIR".into(), tmp.display().to_string()),
+            ];
+            c.ro.extend([w.join("exports"), dir.clone()]);
+            c.rw.push(tmp);
+            let mut outputs = BTreeMap::new();
+            outputs.insert("from".into(), json!(lc.from));
+            outputs.insert("note".into(), json!(lc.note));
+            outputs.insert("config".into(), json!(rel));
+            rec.exec(
+                &name,
+                StepKind::Compare,
+                c,
+                lc.counts,
+                classify_comparator,
+                outputs,
+            )
+            .await;
+        }
+    }
+    Ok((cmp, refs))
 }
 
 /// The project's directory `path` inside `checkout`, when it is a directory of the checkout: every

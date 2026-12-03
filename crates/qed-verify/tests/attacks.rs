@@ -806,6 +806,16 @@ fn attempt_project_in(
     adjust: impl FnOnce(&mut Environment, &Path),
     prepare: impl FnOnce(&Environment, &Path, &Path),
 ) -> Option<pipeline::RunOutput> {
+    attempt_project_at(name, None, adjust, prepare)
+}
+
+/// [`attempt_project_in`] for the Lake project in directory `path` of the fixture's repository.
+fn attempt_project_at(
+    name: &str,
+    path: Option<&str>,
+    adjust: impl FnOnce(&mut Environment, &Path),
+    prepare: impl FnOnce(&Environment, &Path, &Path),
+) -> Option<pipeline::RunOutput> {
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let (mut env, reference, reference_sha256, sandbox) = setup()?;
     let extra = readable_tempdir("qed-attack-env-");
@@ -822,7 +832,8 @@ fn attempt_project_in(
         external_id: name.into(),
         repo: proj.display().to_string(),
         commit,
-        path: None,
+        path: path.map(String::from),
+        comparators: vec![],
     };
     let blobs_dir = tempfile::tempdir().unwrap();
     let blobs = LocalBlobStore::new(blobs_dir.path());
@@ -1092,5 +1103,74 @@ fn n15_root_written_during_build() {
         &out.attestation,
         FAULT,
         "a library the environment provides",
+    );
+}
+
+/// A project carries `comparator.json`: the challenge module states `Cmp.main` with `sorry` and the
+/// solution module proves it under the same name. The run builds both modules, though neither is a
+/// default target, compares the name, and records it in the attestation.
+#[test]
+fn a_projects_comparison_records_each_name() {
+    let Some(out) = attempt_project("a_projects_comparison_records_each_name", |_, _, _| {}) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    let a = &out.attestation;
+    assert_eq!(a.claim.result, RunResult::Pass, "{}", a.claim.reason);
+    let c = &a.claim.comparisons;
+    assert_eq!(c.len(), 1, "{c:?}");
+    assert_eq!(c[0].config, "comparator.json");
+    assert_eq!(c[0].verdict, StepVerdict::Ok);
+    assert_eq!(c[0].theorems[0].name, "Cmp.main");
+    assert_eq!(c[0].theorems[0].verdict, StepVerdict::Ok);
+    assert!(
+        out.declarations.iter().all(|d| d.module != "Challenge"),
+        "the challenge's sorry statements are never listed"
+    );
+}
+
+/// The solution module declares `Cmp.main` with a weaker statement than the challenge's. The
+/// project builds and its kernels accept everything, and the run still fails on the comparison.
+#[test]
+fn n16_comparison_weaker_statement() {
+    let Some(out) = attempt_project("n16_comparison_weaker_statement", |_, _, _| {}) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    non_pass(&out.attestation, FAIL, "Cmp.main");
+    let c = &out.attestation.claim.comparisons;
+    assert_eq!(c[0].theorems[0].verdict, StepVerdict::Rejected, "{c:?}");
+}
+
+/// The candidate names the directory `proj`, which the repository holds as a link to a directory
+/// outside the checkout. The run refuses the link before it reads or builds anything there.
+#[test]
+fn n17_project_directory_is_a_link() {
+    let outside = readable_tempdir("qed-attack-outside-");
+    let target = outside.path().to_path_buf();
+    let Some(out) = attempt_project_at(
+        "a_projects_comparison_records_each_name",
+        Some("proj"),
+        |_, _| {},
+        |env, _, repo| {
+            copy_dir(repo, &target.join("copy"));
+            std::fs::write(
+                target.join("copy/lean-toolchain"),
+                format!("{}\n", env.toolchain),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(target.join("copy"), repo.join("proj")).unwrap();
+        },
+    ) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    non_pass(&out.attestation, FAULT, "is a link");
+    assert!(
+        !out.attestation
+            .steps
+            .iter()
+            .any(|s| s.name == "build:project" && s.verdict == StepVerdict::Ok),
+        "nothing was built through the link"
     );
 }

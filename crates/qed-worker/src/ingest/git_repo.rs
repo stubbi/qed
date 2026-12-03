@@ -14,16 +14,18 @@ pub fn project_candidate(
     commit: &str,
     provenance: Value,
 ) -> anyhow::Result<Found> {
-    project_candidate_at(source, repo, commit, None, provenance)
+    project_candidate_at(source, repo, commit, None, &[], provenance)
 }
 
 /// A project candidate for the Lake project in directory `path` of `repo` at `commit` (the root
-/// when `None`). The directory is part of the candidate's identity and its project's (ADR 0006).
+/// when `None`), running the comparator configurations `comparators` (paths inside that
+/// directory). The directory is part of the candidate's identity and its project's (ADR 0006).
 pub fn project_candidate_at(
     source: &str,
     repo: &str,
     commit: &str,
     path: Option<&str>,
+    comparators: &[String],
     provenance: Value,
 ) -> anyhow::Result<Found> {
     anyhow::ensure!(
@@ -32,7 +34,7 @@ pub fn project_candidate_at(
     );
     let path = path.map(qed_verify::spec::project_path).transpose()?;
     let project = ProjectInfo::repository_at(repo, path.as_deref())?;
-    candidate(source, repo, commit, path, provenance, project)
+    candidate(source, repo, commit, path, comparators, provenance, project)
 }
 
 /// A project candidate for a repository on this machine, for local runs: the operator chose the
@@ -43,7 +45,7 @@ pub fn local_project_candidate(
     commit: &str,
     provenance: Value,
 ) -> anyhow::Result<Found> {
-    local_project_candidate_at(source, repo, commit, None, provenance)
+    local_project_candidate_at(source, repo, commit, None, &[], provenance)
 }
 
 /// [`local_project_candidate`] for the Lake project in directory `path` of the repository.
@@ -52,6 +54,7 @@ pub fn local_project_candidate_at(
     repo: &std::path::Path,
     commit: &str,
     path: Option<&str>,
+    comparators: &[String],
     provenance: Value,
 ) -> anyhow::Result<Found> {
     anyhow::ensure!(
@@ -68,7 +71,7 @@ pub fn local_project_candidate_at(
     );
     let path = path.map(qed_verify::spec::project_path).transpose()?;
     let project = ProjectInfo::local_at(std::path::Path::new(repo), path.as_deref())?;
-    candidate(source, repo, commit, path, provenance, project)
+    candidate(source, repo, commit, path, comparators, provenance, project)
 }
 
 fn candidate(
@@ -76,6 +79,7 @@ fn candidate(
     repo: &str,
     commit: &str,
     path: Option<String>,
+    comparators: &[String],
     provenance: Value,
     project: ProjectInfo,
 ) -> anyhow::Result<Found> {
@@ -83,6 +87,9 @@ fn candidate(
         commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
         "a commit is 40 hex digits; got {commit:?}"
     );
+    for c in comparators {
+        qed_verify::spec::config_path(c)?;
+    }
     let external_id = match &path {
         Some(dir) => format!("{repo}@{commit}:{dir}"),
         None => format!("{repo}@{commit}"),
@@ -95,6 +102,7 @@ fn candidate(
             repo: repo.into(),
             commit: commit.into(),
             path,
+            comparators: comparators.to_vec(),
         }),
         environment: None,
         provenance,
@@ -250,6 +258,7 @@ mod tests {
             "https://github.com/o/r",
             &c,
             Some("projects/eth"),
+            &["comparator.json".to_string()],
             json!({}),
         )
         .unwrap();
@@ -263,6 +272,7 @@ mod tests {
         };
         assert_eq!(p.external_id, eth.external_id);
         assert_eq!(p.path.as_deref(), Some("projects/eth"));
+        assert_eq!(p.comparators, vec!["comparator.json".to_string()]);
         assert_eq!(
             eth.project.as_ref().and_then(|p| p.key()),
             Some("github.com/o/r//projects/eth")
@@ -270,11 +280,22 @@ mod tests {
         assert_ne!(root.project, eth.project);
         for bad in ["../x", "/etc", "a/.git", ""] {
             assert!(
-                project_candidate_at("s", "https://github.com/o/r", &c, Some(bad), json!({}))
+                project_candidate_at("s", "https://github.com/o/r", &c, Some(bad), &[], json!({}))
                     .is_err(),
                 "{bad}"
             );
         }
+        assert!(
+            project_candidate_at(
+                "s",
+                "https://github.com/o/r",
+                &c,
+                None,
+                &["../comparator.json".to_string()],
+                json!({})
+            )
+            .is_err()
+        );
     }
 
     #[test]

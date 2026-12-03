@@ -59,6 +59,10 @@ pub struct ProjectSpec {
     /// the root. Checked by [`project_path`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Comparator configurations to run, relative to the project's directory. Empty: the run uses
+    /// `comparator.json` at the project's root when there is one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comparators: Vec<String>,
 }
 
 pub use qed_core::project::MAX_PROJECT_PATH;
@@ -68,6 +72,17 @@ pub use qed_core::project::MAX_PROJECT_PATH;
 /// the run fetched it.
 pub fn project_path(path: &str) -> anyhow::Result<String> {
     Ok(qed_core::project::project_directory(path)?)
+}
+
+/// A comparator configuration's path inside the project's directory: a [`project_path`] that
+/// names a `.json` file.
+pub fn config_path(path: &str) -> anyhow::Result<String> {
+    let p = project_path(path)?;
+    anyhow::ensure!(
+        p.ends_with(".json"),
+        "the comparator configuration {p:?} is not a .json file"
+    );
+    Ok(p)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +176,9 @@ mod tests {
         ] {
             assert!(project_path(bad).is_err(), "{bad:?}");
         }
+        assert!(config_path("ComparatorChallenges/Euler.json").is_ok());
+        assert!(config_path("comparator.yaml").is_err());
+        assert!(config_path("../comparator.json").is_err());
     }
 
     #[test]
@@ -170,7 +188,7 @@ mod tests {
         let Spec::Project(p) = &s else {
             panic!("{s:?}")
         };
-        assert_eq!(p.path, None);
+        assert_eq!((p.path.as_deref(), p.comparators.len()), (None, 0));
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v, serde_json::from_str::<serde_json::Value>(old).unwrap());
     }

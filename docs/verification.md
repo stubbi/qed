@@ -26,7 +26,10 @@ It never reads a verdict or a summary that untrusted code produced. The describe
 of the export's theorems a project run lists, and the module, position, docstring, and binder names
 and kinds shown with each; kinds, hashes, axioms, statement text and verdicts come from the export
 and the kernels ([Listing](#listing)). It also reads directory listings of the run's tree, never
-file contents, to refuse compiled files and to name the modules the kernels replay. Logs are stored and shown, and three steps read their own log for
+file contents, to refuse compiled files and to name the modules the kernels replay. The files it does
+read from a checkout are bounded and choose what to check, never a verdict: `lean-toolchain`,
+`lake-manifest.json` and comparator configurations ([Comparator configurations in a
+project](#comparator-configurations-in-a-project)). Logs are stored and shown, and three steps read their own log for
 something that can never make a pass: `compare:comparator` reads the comparator's last `error:`
 line to tell a fault from a rejection, `build:project` makes a failure that wrote to a read-only
 file system a fault, and `fetch:source` reads the commit it checked out, which must equal the one
@@ -66,9 +69,11 @@ the challenge's module and declares the expected theorem.
 | 0 | `fetch:source` | `git clone` and checkout of the commit, in the sandbox; a checkout with a compiled file faults; a project directory that is missing or reached through a link faults | git host only |
 | 0b | `fetch:dependencies` | Packages at the manifest's revisions: linked from the environment, or cloned by Lake as source | git hosts |
 | 1 | `build:project` | `lake build` | none |
-| 2 | `export:project` | Exports every module the build produced, the project's and its fetched packages', and writes a describe line for each of their declarations | none |
+| 1b | `build:compared` | `lake build +<module>` for the modules the comparator configurations name, when there are any | none |
+| 2 | `export:project` | Exports every module the build produced, the project's and its fetched packages', except challenge modules, and writes a describe line for each of their declarations | none |
 | 3 | `analyze` | Core check, the list of declarations, axioms per declaration | n/a |
 | 4.. | `kernel:<name>` | One step per kernel | none |
+| 5.. | `export:challenge:<config>`, `export:solution:<config>`, `analyze:<config>`, `compare:comparator:<config>` | Per comparator configuration (below) | none |
 | n | `seal` | Writes the attestation | n/a |
 
 **A project in a directory.** A candidate may name the Lake project's directory inside its
@@ -88,6 +93,37 @@ environment provides at another revision is refused before anything is fetched: 
 sit under the environment's roots. The trusted side reads the manifest only to decide which
 environment packages to link, with a 1 MiB cap and without following links. A linked package is
 read from the environment's own directory, never through the run's tree.
+
+### Comparator configurations in a project
+
+A project may carry `comparator.json` files: a challenge module that states theorems with `sorry`,
+a solution module that proves the same names, and the theorems to compare. The run compares the
+configurations its spec names (`ProjectSpec.comparators`, paths inside the project's directory),
+or `comparator.json` at the project's root when the spec names none. Without a configuration the
+run is the same as before.
+
+The trusted side reads each configuration from the checkout after `fetch:source`: every part of
+its path a real directory, the file a regular file of at most 64 KiB, never through a link, and the
+module names safe as paths (`qed_verify::comparator`). One that cannot be read faults the run. A
+configuration only chooses which theorems are compared:
+
+1. `build:compared` builds the named modules, which are often not among the lakefile's default
+   targets. A module that does not compile rejects the run.
+2. The challenge module is left out of the project's export, because it declares the same names as
+   its solution. Its statements are never listed.
+3. `export:challenge:<config>` and `export:solution:<config>` export each module on its own, with
+   the comparator's primitives (`--also`).
+4. `analyze:<config>`, trusted and counted, runs the pair pipeline's same-name check on every named
+   theorem: a theorem of the solution with the challenge's statement hash and universe parameters,
+   resting only on the standard three axioms. A name that does not match rejects the run; a name
+   the challenge does not declare is a fault.
+5. `compare:comparator:<config>` runs `lake comparator` on the two exports where the environment's
+   profile has it, counted as for pairs.
+
+The attestation's `claim.comparisons` lists each configuration with its path, SHA-256, modules,
+verdict and every named theorem with its own verdict, reason and statement hash. It is left out
+when a run compared nothing, so earlier attestations keep their digests. A configuration that
+permits more than the standard three axioms is still checked against the three.
 
 ### What a run may bring
 
@@ -549,7 +585,8 @@ RFC 8785 rules for keys (sorted by UTF-16 code units) and strings, integers only
 - `evidence`: each export's SHA-256, size and format version, the digest of the sorted declaration
   hashes, the reference constants count;
 - `claim`: result, reason, polarity, theorem, target, axioms, conditional, the verdict of every
-  kernel;
+  kernel, and for a project each comparator configuration it compared with every named theorem's
+  result;
 - `run`: runner, operator, run id, start and end, host, limits.
 
 `seal()` refuses an attestation whose result does not follow from its steps.
@@ -646,7 +683,9 @@ again and the run it left behind is marked abandoned in the same statement.
   `n05_axiom_named_propext`, `n06_own_not`, `n07_universe_disproof`, `n08_writes_outside_build`,
   `n09_theorem_keyword_macro`; the project attacks `n10_dependency_adds_false`,
   `n11_module_name_left_out`, `n12_split_module_parts`, `n13_shadows_environment_root`,
-  `n14_parts_written_during_build` and `n15_root_written_during_build` (`tests/fixtures/projects`,
+  `n14_parts_written_during_build`, `n15_root_written_during_build`,
+  `n16_comparison_weaker_statement` (a solution module that states less than its challenge under the
+  same name) and `n17_project_directory_is_a_link` (`tests/fixtures/projects`,
   each made a git repository on the environment's toolchain; `n13` and `n15` run in the test
   environment with two packages of its own, compiled by the test); and, at the unit level, a forged `Quot.sound` against the core check,
   duplicate names and forward references in an export, cycles of unsafe definitions, an attestation

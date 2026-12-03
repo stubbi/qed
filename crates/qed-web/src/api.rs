@@ -1585,9 +1585,9 @@ pub async fn create_submission(
             StatusCode::UNPROCESSABLE_ENTITY,
             "not_supported",
             "QED does not run a challenge and a solution sent as text.",
-            "QED does not compare a solution with a challenge you send. A submitted repository is checked as a project: each theorem against its own statement. To list a proof, put the theorem and its proof in a public repository and submit it with its commit.",
+            "QED does not compare a solution with a challenge you send. A submitted repository is checked as a project: each theorem against its own statement. To have a solution compared with a challenge, put both modules and a comparator.json that names them in a public repository and submit it with its commit.",
         )
-        .mcp("QED does not compare a solution with a challenge you send. submit_repository checks a repository as a project: each theorem against its own statement. To list a proof, put the theorem and its proof in a public repository and call submit_repository with its URL and commit."));
+        .mcp("QED does not compare a solution with a challenge you send. submit_repository checks a repository as a project: each theorem against its own statement. To have a solution compared with a challenge, put both modules and a comparator.json that names them in a public repository and call submit_repository with its URL and commit."));
     }
     let d = st.limiter.hit(ratelimit::SUBMIT, ip);
     if !d.allowed {

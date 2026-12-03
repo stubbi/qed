@@ -88,6 +88,9 @@ enum Cmd {
         /// The Lake project's directory inside the repository, when it is not the root.
         #[arg(long)]
         path: Option<String>,
+        /// A comparator configuration to run, relative to the project's directory (repeatable).
+        #[arg(long)]
+        comparator: Vec<String>,
         #[arg(long)]
         environment: Option<String>,
         #[arg(long, default_value = "S")]
@@ -338,6 +341,7 @@ async fn main() -> anyhow::Result<()> {
             repo,
             commit,
             path,
+            comparator,
             environment,
             cost_class,
             local,
@@ -350,6 +354,7 @@ async fn main() -> anyhow::Result<()> {
                     std::path::Path::new(&repo),
                     &commit,
                     path.as_deref(),
+                    &comparator,
                     provenance,
                 )?
             } else {
@@ -358,6 +363,7 @@ async fn main() -> anyhow::Result<()> {
                     &repo,
                     &commit,
                     path.as_deref(),
+                    &comparator,
                     provenance,
                 )?
             };
