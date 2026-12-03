@@ -114,6 +114,11 @@ async fn a_listed_theorem_shows_how_to_use_it_everywhere() {
     assert!(html.contains("<code>lake update mathlib</code> fetches it."));
     let use_at = html.find("id=\"h-use\"").expect("a Use it section");
     assert!(use_at < html.find("id=\"h-check\"").expect("Check it yourself"));
+    let at = |id: &str| html.find(&format!("id=\"{id}\"")).expect(id);
+    assert!(
+        at("use-toolchain") < at("use-toml") && at("use-lean") < at("use-import"),
+        "the toolchain comes first, before lake update compares it"
+    );
 
     let u = &record(&a, SLUG).await["use"];
     assert_eq!(u["package"], "mathlib");
@@ -123,11 +128,10 @@ async fn a_listed_theorem_shows_how_to_use_it_everywhere() {
     assert_eq!(u["check"], check.as_str());
     assert_eq!(u["lean_toolchain"], toolchain.as_str());
     assert_eq!(u["library"], true);
+    assert_eq!(u["update"], "lake update mathlib");
+    let note = u["note"].as_str().unwrap_or("");
     assert!(
-        u["note"]
-            .as_str()
-            .unwrap_or("")
-            .contains("`lake update mathlib`"),
+        note.contains("your project's lean-toolchain file first") && note.contains("run update"),
         "{u}"
     );
     let (project, name) = SLUG.split_once('/').expect("slug");
@@ -211,6 +215,61 @@ async fn without_a_name_qed_accepts_there_is_no_require_entry() {
         unescape(&html).contains("<code>lake update '«lean4-example»'</code>"),
         "the update command is quoted for the shell"
     );
+    assert_eq!(
+        record(&a, SLUG).await["use"]["update"],
+        "lake update '«lean4-example»'"
+    );
+
+    // Names that are tokens in a lakefile: in «», which Lean reads as the name.
+    for name in ["sorry", "abbrev", "_", "package"] {
+        set_package(&db, SLUG, Some(json!(name))).await;
+        let lean = record(&a, SLUG).await["use"]["require_lean"].clone();
+        assert!(
+            lean.as_str()
+                .unwrap_or("")
+                .starts_with(&format!("require «{name}» from git\n")),
+            "{name}: {lean}"
+        );
+    }
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn import_and_check_lines_or_why_they_are_missing() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let set_module = |module: &'static str| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query(
+                "update declarations d set module = $2 from theorems t
+                 where t.slug = $1 and d.id = t.latest_declaration_id",
+            )
+            .bind(SLUG)
+            .bind(module)
+            .execute(&pool)
+            .await
+            .expect("module");
+        }
+    };
+    // A module part of digits is a string part, which Lean spells in «».
+    set_module("Foo.«2024».Bar").await;
+    let u = &record(&a, SLUG).await["use"];
+    assert_eq!(u["import"], "import Foo.«2024».Bar");
+    // A module Lean source cannot spell: no import line, and every surface says why.
+    set_module("Foo.«a\nb»").await;
+    let u = &record(&a, SLUG).await["use"];
+    assert_eq!(u["import"], Value::Null);
+    let why = "QED shows no import line: Lean source cannot spell the module";
+    assert!(u["note"].as_str().unwrap_or("").contains(why), "{u}");
+    let html = a.get(&format!("/t/{SLUG}")).await.body;
+    assert!(html.contains(why), "the page says why");
+    assert!(block(&html, "use-check").is_some());
+    let md = a.get(&format!("/t/{SLUG}.md")).await.body;
+    assert!(md.contains(why), "the markdown copy says why");
     db.drop().await;
 }
 
@@ -257,12 +316,53 @@ async fn pairs_projects_without_a_repository_and_unlisted_theorems() {
         "the files are linked: {section}"
     );
     assert!(!section.contains("[[require]]") && !section.contains("id=\"use-"));
+    // Its files at the repository's host, the same in the markdown copy and the MCP resource.
+    let md = a.get(&format!("/t/{pair}.md")).await.body;
+    let md_use = &md[md.find("## Use it").expect("Use it")..md.find("## Cite").expect("Cite")];
+    let links: Vec<&str> = md_use
+        .lines()
+        .filter(|l| l.starts_with("- "))
+        .filter_map(|l| l.rsplit(", ").next())
+        .collect();
+    assert_eq!(links.len(), 2, "{md_use}");
+    for l in &links {
+        assert!(l.starts_with("https://github.com/"), "{l}");
+        assert!(
+            section.contains(&format!("href=\"{l}\"")),
+            "the page links {l}"
+        );
+    }
+    assert!(!md.contains("qed.sohttp"), "no origin before an address");
     let u = &record(&a, &pair).await["use"];
     assert_eq!(u["library"], false);
     assert_eq!(
         (&u["require_toml"], &u["import"], &u["lean_toolchain"]),
         (&Value::Null, &Value::Null, &Value::Null)
     );
+
+    // A pair whose files were submitted: QED serves them, at absolute addresses everywhere.
+    sqlx::query(
+        "update candidates c set payload = c.payload || '{\"files\": {}}'::jsonb
+         from theorems t join verifications v on v.id = t.latest_verification_id
+         where t.slug = $1 and c.id = v.candidate_id",
+    )
+    .bind(&pair)
+    .execute(&db.pool)
+    .await
+    .expect("files");
+    let vid = record(&a, &pair).await["verification"]["id"]
+        .as_str()
+        .expect("a run")
+        .to_string();
+    let challenge = format!("https://qed.so/api/v1/verifications/{vid}/files/Challenge.lean");
+    let html = a.get(&format!("/t/{pair}")).await.body;
+    assert!(html.contains(&format!("href=\"{challenge}\"")), "the page");
+    let md = a.get(&format!("/t/{pair}.md")).await.body;
+    assert!(
+        md.contains(&format!(", {challenge}\n")),
+        "the markdown copy"
+    );
+    assert!(!md.contains("qed.sohttp"));
 
     // An unlisted theorem offers nothing to depend on.
     let unlisted: String = sqlx::query_scalar(

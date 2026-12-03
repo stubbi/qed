@@ -40,20 +40,28 @@ pub fn write_file(path: &str, lines: &[String]) -> String {
 }
 
 /// The components of a Lean name as QED stores it: dotted, with `«»` around a component that
-/// needs them. A name stored without escapes splits at every dot.
-pub fn name_components(name: &str) -> Vec<String> {
+/// needs them, each with whether it was written in `«»`. A name stored without escapes splits at
+/// every dot.
+pub fn name_components(name: &str) -> Vec<(String, bool)> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut escaped = false;
+    let mut was_escaped = false;
     for c in name.chars() {
         match c {
-            '«' if !escaped && cur.is_empty() => escaped = true,
+            '«' if !escaped && cur.is_empty() => {
+                escaped = true;
+                was_escaped = true;
+            }
             '»' if escaped => escaped = false,
-            '.' if !escaped => out.push(std::mem::take(&mut cur)),
+            '.' if !escaped => {
+                out.push((std::mem::take(&mut cur), was_escaped));
+                was_escaped = false;
+            }
             _ => cur.push(c),
         }
     }
-    out.push(cur);
+    out.push((cur, was_escaped));
     out
 }
 
@@ -156,13 +164,14 @@ fn plain_ident(c: &str) -> bool {
 
 /// A Lean name as Lean source spells it: each component bare when Lean reads it as an identifier,
 /// else in `«»`. `None` when no Lean source can spell it on one line: a component is empty, a
-/// number, or holds `»` or a control character such as a line break.
+/// number (stored without `«»`; `«2024»` is a string component and is spelled so), or holds `»`
+/// or a control character such as a line break.
 pub fn lean_name(name: &str) -> Option<String> {
     let parts = name_components(name);
     let mut out = Vec::with_capacity(parts.len());
-    for p in &parts {
+    for (p, escaped) in &parts {
         if p.is_empty()
-            || p.chars().all(|c| c.is_ascii_digit())
+            || (!escaped && p.chars().all(|c| c.is_ascii_digit()))
             || p.contains('»')
             || p.chars().any(char::is_control)
         {
@@ -256,6 +265,11 @@ mod tests {
         assert_eq!(lean_name("X.«a\nEOF\nrm canary»"), None);
         assert_eq!(lean_name("X.«a»b»"), None);
         assert_eq!(lean_name("_private.X.0.y"), None);
+        assert_eq!(
+            lean_name("Foo.«2024».Bar").as_deref(),
+            Some("Foo.«2024».Bar"),
+            "a string component of digits"
+        );
         assert_eq!(lean_name("X..y"), None);
     }
 

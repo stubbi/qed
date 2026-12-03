@@ -145,7 +145,7 @@ pub struct TheoremPage {
     pub check: String,
     /// How to depend on it from another Lake project (`crate::lake`).
     pub use_it: crate::lake::Use,
-    /// For a pair: its files, each with a label, a path and the address to read it at.
+    /// For a pair: its files, each with a label, a path and the absolute address to read it at.
     pub use_files: Vec<(String, String, String)>,
     pub api_href: String,
     pub md_href: String,
@@ -592,11 +592,12 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             (
                 label.to_string(),
                 f.to_string(),
-                format!("/api/v1/verifications/{v}/files/{f}"),
+                st.cfg.url(&format!("/api/v1/verifications/{v}/files/{f}")),
             )
         })
         .collect()
     } else {
+        // Addresses at the repository's host, as `util::source_url` writes them.
         pair_files
             .iter()
             .filter_map(|(label, path, href)| Some((label.clone(), path.clone(), href.clone()?)))
@@ -1037,7 +1038,7 @@ fn theorem_markdown(st: &Shared, t: &TheoremDetail, p: &TheoremPage) -> String {
             md.push_str(&format!("- {}{}\n", st.cfg.origin, d.href));
         }
     }
-    md.push_str(&use_markdown(st, p));
+    md.push_str(&use_markdown(p));
     md.push_str(&format!(
         "\n## Cite\n\n```bibtex\n{}\n```\n\n## Check it yourself\n\n```sh\n{}```\n",
         p.bibtex, p.check
@@ -1045,19 +1046,25 @@ fn theorem_markdown(st: &Shared, t: &TheoremDetail, p: &TheoremPage) -> String {
     md
 }
 
-/// The "Use it" section of the markdown form, with the lines the page shows.
-fn use_markdown(st: &Shared, p: &TheoremPage) -> String {
+/// The "Use it" section of the markdown form, with the lines the page shows, in its order.
+fn use_markdown(p: &TheoremPage) -> String {
     let u = &p.use_it;
     let mut md = String::from("\n## Use it\n\n");
     if u.pair() {
         md.push_str("This record is a challenge and a solution that QED checked against each other. Their files are not a Lean library, so another project cannot require them.\n");
         for (label, path, href) in &p.use_files {
-            md.push_str(&format!("\n- {label}: {path}, {}", st.cfg.url(href)));
+            md.push_str(&format!("\n- {label}: {path}, {href}"));
         }
         if !p.use_files.is_empty() {
             md.push('\n');
         }
         return md;
+    }
+    if let Some(tc) = &u.lean_toolchain {
+        md.push_str(&format!(
+            "Lake builds a dependency with your project's Lean version. {} at this commit needs `{tc}`, the line in its own lean-toolchain file, so put that line in your project's lean-toolchain first.\n\n",
+            p.project
+        ));
     }
     if let (Some(toml), Some(lean)) = (&u.require_toml, &u.require_lean) {
         md.push_str(&format!(
@@ -1093,11 +1100,8 @@ fn use_markdown(st: &Shared, p: &TheoremPage) -> String {
             file.join("\n")
         ));
     }
-    if let Some(tc) = &u.lean_toolchain {
-        md.push_str(&format!(
-            "\nLake builds a dependency with your project's Lean version. {} at this commit needs `{tc}`, the line in its own lean-toolchain file, so put the same line in yours.\n",
-            p.project
-        ));
+    if let Some(why) = u.missing_lines() {
+        md.push_str(&format!("\n{why}\n"));
     }
     md
 }

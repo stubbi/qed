@@ -49,6 +49,26 @@ impl Use {
         self.no_require == Some(NoRequire::Pair)
     }
 
+    /// Why a project theorem has no import or no `#check` line, when it lacks one: the page, its
+    /// markdown copy and the API's `note` say the same.
+    pub fn missing_lines(&self) -> Option<&'static str> {
+        if self.pair() {
+            return None;
+        }
+        match (&self.import, &self.check) {
+            (None, None) => Some(
+                "QED shows no import or #check line: Lean source cannot spell this theorem's module and name, or QED has no module for it.",
+            ),
+            (None, Some(_)) => Some(
+                "QED shows no import line: Lean source cannot spell the module, or QED has no module for this theorem.",
+            ),
+            (Some(_), None) => {
+                Some("QED shows no #check line: Lean source cannot spell this theorem's name.")
+            }
+            _ => None,
+        }
+    }
+
     /// Why there is no `require` entry, for the template: `pair`, `no_repository`, `no_commit`,
     /// `no_package`, or empty when there is one.
     pub fn why(&self) -> &'static str {
@@ -62,42 +82,79 @@ impl Use {
     }
 }
 
-/// Words the Lake DSL reserves, which a `require` writes in `«»`. Lean's own keywords are
-/// [`shell::lean_name`]'s.
-const LAKE_KEYWORDS: &[&str] = &[
-    "__dir__",
-    "__name__",
-    "copy",
-    "extern_lib",
-    "git",
-    "input_dir",
-    "input_file",
-    "lean_exe",
-    "lean_lib",
-    "library_facet",
-    "meta",
-    "module_facet",
-    "package",
-    "package_facet",
-    "post_update",
-    "require",
-    "run_io",
-    "script",
-    "target",
-];
+/// The toolchains whose tokens [`LEAN_TOKENS`] lists.
+const TOKENS_OF: &[&str] = &["leanprover/lean4:v4.33.1", "leanprover/lean4:v4.36.0"];
 
-/// A package name as a lakefile.lean `require` spells it: bare when Lean and Lake read it as an
-/// identifier, else in `«»`. `None` for a name [`lake_package_ok`] refuses.
-pub fn lean_package(name: &str) -> Option<String> {
+/// The tokens of Lean v4.33.1 and v4.36.0 that look like identifiers, with `import Lake` and
+/// `open Lake DSL`, as each toolchain's parser token table (`Lean.Parser.parserExtension`) lists
+/// them: words a lakefile.lean cannot use as a bare name. v4.33.1's are a subset of v4.36.0's.
+/// Lake's `git` and `copy` are non-reserved and read as names.
+const LEAN_TOKENS: &str = "\
+    Prop Sort StateRefT Type abbrev add_decl_doc assert_not_exists assert_not_imported at \
+    attribute axiom bif binder_predicate break builtin_cbv_simproc builtin_cbv_simproc_decl \
+    builtin_dsimproc builtin_dsimproc_decl builtin_facet builtin_grind_propagator \
+    builtin_initialize builtin_simproc builtin_simproc_decl by by_elab calc catch cbv_eval \
+    cbv_simproc cbv_simproc_decl class coinductive coinductive_fixpoint configuration \
+    continue custom_data data_type dbg_trace declare_bitwise_int_theorems \
+    declare_bitwise_uint_theorems declare_decidable_int_quantifiers \
+    declare_decidable_uint_quantifiers declare_int_theorems declare_simp_like_tactic \
+    declare_syntax_cat declare_uint_theorems decreasing_by def deprecated_module \
+    deprecated_syntax deriving do docs_to_verso dsimproc dsimproc_decl elab elab_rules else \
+    end eval_prec eval_prio example exists export extends extern_lib facet_data family_def \
+    finally for forall from fun generalizing grind_annotated grind_pattern grind_propagator \
+    have haveI hiding hydrate_opaque_type idbg if import in include include_str inductive \
+    inductive_fixpoint inferInstanceAs infix infixl infixr init_grind_norm init_quot \
+    initialize input_dir input_file instance leading_parser lean_exe lean_lib let letI \
+    let_delayed let_expr let_fun let_tmp library_data library_facet local logNamedError \
+    logNamedErrorAt logNamedWarning logNamedWarningAt macro macro_rules match match_expr \
+    matches max_prec meta mod_cast module_data module_facet monotonicity_by mut mutual \
+    namespace nat_lit no_index nofun nomatch noncomputable nonempty_type nonrec \
+    norm_cast_add_elim notation omit opaque open package package_data package_facet partial \
+    partial_fixpoint post_update postfix prefix private protected public recall \
+    recommended_spelling register_builtin_option register_error_explanation register_option \
+    register_parser_alias register_sym_dsimp register_sym_simp register_tactic_tag renaming \
+    repeat require return run_cmd run_elab run_io run_meta scoped script seal section \
+    set_library_suggestions set_option show show_term show_term_elab simproc simproc_decl \
+    sorry structure suffices syntax tactic_alt tactic_extension tactic_name tactic_tag \
+    target termination_by then theorem throwError throwErrorAt throwNamedError \
+    throwNamedErrorAt trailing_parser try unif_hint universe unless unlock_limits unsafe \
+    unseal until using variable where while with with_annotate_term with_weak_namespace \
+    without_expected_type";
+
+/// A package name as a lakefile.lean `require` spells it: bare when it is an ASCII identifier and
+/// no token of the toolchain the project needs, else in `«»`, which every toolchain reads. A
+/// toolchain whose tokens [`LEAN_TOKENS`] does not list gets `«»` always. `None` for a name
+/// [`lake_package_ok`] refuses.
+pub fn lean_package(name: &str, toolchain: Option<&str>) -> Option<String> {
     if !lake_package_ok(name) {
         return None;
     }
-    let spelled = shell::lean_name(name)?;
-    Some(if LAKE_KEYWORDS.contains(&spelled.as_str()) {
-        format!("«{name}»")
+    let ident = name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'');
+    let known = toolchain.is_some_and(|t| TOKENS_OF.contains(&t));
+    let token = LEAN_TOKENS.split_ascii_whitespace().any(|t| t == name);
+    Some(if ident && known && !token {
+        name.to_string()
     } else {
-        spelled
+        format!("«{name}»")
     })
+}
+
+/// `lake update <package>`, with the name as Lake's command line reads it (a name literal, or in
+/// `«»`) and quoted for the shell.
+fn update_command(name: &str) -> String {
+    let literal = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?'));
+    let arg = if literal {
+        name.to_string()
+    } else {
+        format!("«{name}»")
+    };
+    format!("lake update {}", shell::quote(&arg))
 }
 
 /// A TOML basic string: `"…"`, with `"`, `\` and control characters escaped.
@@ -191,25 +248,22 @@ pub fn lines(s: &Source) -> Use {
         _ => None,
     };
     let (require_toml, require_lean, update) = match (&s.repository, &s.commit, &package) {
-        (Some(r), Some(c), Some(p)) => {
-            let ident = lean_package(p);
-            (
-                Some(format!(
-                    "[[require]]\nname = {}\ngit = {}\nrev = {}",
-                    toml_string(p),
-                    toml_string(r),
-                    toml_string(c)
-                )),
-                ident.as_ref().map(|i| {
-                    format!(
-                        "require {i} from git\n  {} @ {}",
-                        lean_string(r),
-                        lean_string(c)
-                    )
-                }),
-                ident.map(|i| format!("lake update {}", shell::quote(&i))),
-            )
-        }
+        (Some(r), Some(c), Some(p)) => (
+            Some(format!(
+                "[[require]]\nname = {}\ngit = {}\nrev = {}",
+                toml_string(p),
+                toml_string(r),
+                toml_string(c)
+            )),
+            lean_package(p, s.toolchain.as_deref()).map(|i| {
+                format!(
+                    "require {i} from git\n  {} @ {}",
+                    lean_string(r),
+                    lean_string(c)
+                )
+            }),
+            Some(update_command(p)),
+        ),
         _ => (None, None, None),
     };
     Use {
@@ -292,23 +346,66 @@ mod tests {
                 .starts_with("require «lean4-example» from git\n")
         );
         assert_eq!(u.update.as_deref(), Some("lake update '«lean4-example»'"));
-        assert_eq!(lean_package("mathlib").as_deref(), Some("mathlib"));
-        assert_eq!(lean_package("Qq").as_deref(), Some("Qq"));
-        assert_eq!(lean_package("foo'").as_deref(), Some("foo'"));
-        assert_eq!(
-            lean_package("git").as_deref(),
-            Some("«git»"),
-            "a Lake keyword"
+        let v436 = Some("leanprover/lean4:v4.36.0");
+        let v433 = Some("leanprover/lean4:v4.33.1");
+        for (name, want) in [
+            ("mathlib", "mathlib"),
+            ("Qq", "Qq"),
+            ("foo'", "foo'"),
+            ("git", "git"),
+            ("lean4-example", "«lean4-example»"),
+            ("4ever", "«4ever»"),
+            ("foo!", "«foo!»"),
+            ("_", "«_»"),
+            ("_x", "«_x»"),
+            // Tokens of Lean or of the Lake DSL: written bare, none of these parse.
+            ("from", "«from»"),
+            ("sorry", "«sorry»"),
+            ("abbrev", "«abbrev»"),
+            ("opaque", "«opaque»"),
+            ("notation", "«notation»"),
+            ("package", "«package»"),
+            ("require", "«require»"),
+            ("lean_lib", "«lean_lib»"),
+            ("where", "«where»"),
+            ("meta", "«meta»"),
+            ("Type", "«Type»"),
+        ] {
+            assert_eq!(lean_package(name, v436).as_deref(), Some(want), "{name}");
+        }
+        assert_eq!(lean_package("sorry", v433).as_deref(), Some("«sorry»"));
+        assert_eq!(lean_package("recall", v433).as_deref(), Some("«recall»"));
+        // A toolchain whose tokens QED does not list: always in «».
+        for tc in [Some("leanprover/lean4:v4.40.0"), None] {
+            assert_eq!(lean_package("mathlib", tc).as_deref(), Some("«mathlib»"));
+        }
+        assert_eq!(lean_package("a.b", v436), None);
+        assert_eq!(lean_package("a»b", v436), None);
+        assert_eq!(lean_package("théorèmes", v436), None);
+        assert_eq!(update_command("mathlib"), "lake update mathlib");
+        assert_eq!(update_command("sorry"), "lake update sorry");
+        assert_eq!(update_command("foo!"), "lake update 'foo!'");
+        assert_eq!(update_command("4ever"), "lake update '«4ever»'");
+    }
+
+    /// Every word of the token list looks like an identifier, so the list cannot hide a typo that
+    /// joins two tokens.
+    #[test]
+    fn the_token_list_holds_identifier_words() {
+        let words: Vec<&str> = LEAN_TOKENS.split_ascii_whitespace().collect();
+        assert!(words.len() > 200, "{} tokens", words.len());
+        for w in &words {
+            assert!(
+                w.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && w.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\''),
+                "{w}"
+            );
+        }
+        assert!(
+            !words.contains(&"git") && !words.contains(&"copy"),
+            "non-reserved in Lake"
         );
-        assert_eq!(
-            lean_package("from").as_deref(),
-            Some("«from»"),
-            "a Lean keyword"
-        );
-        assert_eq!(lean_package("théorèmes").as_deref(), Some("«théorèmes»"));
-        assert_eq!(lean_package("4ever").as_deref(), Some("«4ever»"));
-        assert_eq!(lean_package("a.b"), None);
-        assert_eq!(lean_package("a»b"), None);
     }
 
     #[test]

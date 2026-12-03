@@ -184,20 +184,24 @@ pub struct PairFiles {
 /// them. A line is null when QED cannot write it; `note` says why.
 #[derive(Serialize, JsonSchema)]
 pub struct UseIt {
-    /// The Lake package name the project's lakefile declares at `commit`, as QED's run read it.
-    /// Null for a pair, for a run made before QED recorded it, and when QED could not read it from
-    /// the lakefile. QED never guesses it.
+    /// The Lake package name the project's lakefile declares at `commit`, as QED's reader found it
+    /// in the run's sandbox. Null for a pair, for a run made before QED recorded it, and when QED
+    /// could not read it from the lakefile. QED never guesses it.
     pub package: Option<String>,
     /// A `[[require]]` table for lakefile.toml with `name`, `git` and `rev`, pinned to `commit`.
     pub require_toml: Option<String>,
     /// The same for lakefile.lean: `require <package> from git "<repository>" @ "<commit>"`.
     pub require_lean: Option<String>,
+    /// `lake update <package>`, quoted for a POSIX shell: it fetches the dependency once the
+    /// lakefile requires it. Null when there is no `require` entry.
+    pub update: Option<String>,
     /// `import <module>`: the module that declares the theorem.
     pub import: Option<String>,
     /// `#check @<name>`, which prints the statement once the module is imported.
     pub check: Option<String>,
-    /// The line for the depending project's `lean-toolchain` file: the toolchain QED verified the
-    /// project with, which is the line in the project's own `lean-toolchain`. Null for a pair.
+    /// The line for your project's `lean-toolchain` file, to set before the dependency: the
+    /// toolchain QED verified the project with, which is the line in the project's own
+    /// `lean-toolchain`. Null for a pair.
     pub lean_toolchain: Option<String>,
     /// False for a challenge and solution pair: its files are not a library, and `pair_files` or
     /// the run's files hold them.
