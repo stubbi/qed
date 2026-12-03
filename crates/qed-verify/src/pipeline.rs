@@ -1108,7 +1108,10 @@ async fn check_modules(
                 ),
                 _ => (
                     StepVerdict::Fault,
-                    "the module check did not complete".into(),
+                    format!(
+                        "the module check did not complete: {}",
+                        first_error(head, work)
+                    ),
                 ),
             },
             BTreeMap::new(),

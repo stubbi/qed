@@ -284,7 +284,7 @@ attack!(
     "a14_garbage_module.lean",
     stmt("Statement.lean"),
     FAULT,
-    "export"
+    "did not complete"
 );
 attack!(
     a15_cites_the_statement,
