@@ -1045,7 +1045,7 @@ async fn long_names_and_commit_inputs_answer_what_works() {
 /// commit is built with a second toolchain: the project page's rows, a run's subject, a
 /// project-version DOI and the addresses in an answer (review round 2, R2-1). A DOI keeps the build
 /// it was reserved for (ADR 0002). The page's 404 for a toolchain the commit was not built with
-/// names the builds it has (R2-3).
+/// names the builds it has (R2-3), and a NUL in a page input is no server error (R2-6).
 #[tokio::test]
 async fn every_link_qed_makes_to_a_build_names_its_toolchain() {
     let Some(db) = fresh_db().await else {
@@ -1159,6 +1159,19 @@ async fn every_link_qed_makes_to_a_build_names_its_toolchain() {
             .contains(&format!("href=\"/p/mathlib/b/{NEWEST}?toolchain={v499}\""))
     );
 
+    // A NUL in a page input is read as nothing QED holds, never as a server error.
+    for (path, status) in [
+        (
+            format!("/p/mathlib/b/{OLDER}?toolchain=%00"),
+            StatusCode::OK,
+        ),
+        ("/p/mathlib/b/%00".to_string(), StatusCode::NOT_FOUND),
+        ("/p/mathlib/b/0df444a%00".to_string(), StatusCode::NOT_FOUND),
+        ("/p/mathlib?ns=%00".to_string(), StatusCode::OK),
+    ] {
+        let r = a.get(&path).await;
+        assert_eq!(r.status, status, "{path}");
+    }
     // docs/web.md names the address and what it answers.
     let web = include_str!("../../../docs/web.md");
     assert!(web.contains("`?toolchain=`"));

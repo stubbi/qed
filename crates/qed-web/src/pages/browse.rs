@@ -75,7 +75,8 @@ impl ProjectQuery {
     fn clean(v: &Option<String>) -> Option<String> {
         v.as_ref()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && s.len() <= 400)
+            // No name, module or toolchain holds a NUL, and Postgres refuses one in text.
+            .filter(|s| !s.is_empty() && s.len() <= 400 && !s.contains('\0'))
     }
 
     /// The filter parameters as a query string (without `after` and `from`), starting with `?`.

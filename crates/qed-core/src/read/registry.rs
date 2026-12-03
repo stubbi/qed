@@ -237,6 +237,10 @@ pub async fn find_build(
     commit: &str,
     toolchain: Option<&str>,
 ) -> Result<BuildMatch, sqlx::Error> {
+    // No commit or toolchain holds a NUL, and Postgres refuses one in text.
+    if commit.contains('\0') || toolchain.is_some_and(|t| t.contains('\0')) {
+        return Ok(BuildMatch::None);
+    }
     let hex = commit.len() >= 7 && commit.bytes().all(|c| c.is_ascii_hexdigit());
     let prefix = hex.then(|| format!("{}%", commit.to_ascii_lowercase()));
     let rows: Vec<Build> = sqlx::query_as(
