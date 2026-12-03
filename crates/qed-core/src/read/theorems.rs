@@ -350,9 +350,21 @@ pub struct TheoremDetail {
     pub polarity: Option<String>,
     #[sqlx(default)]
     pub declaration_name: Option<String>,
+    /// The Lake project's directory inside the repository, as the verification's attestation
+    /// records it; `None` for a project at the root and for pairs.
+    #[sqlx(default)]
+    pub project_path: Option<String>,
 }
 
 impl TheoremDetail {
+    /// A file of the project's build (`Foo/Bar.lean`), as a path from the repository's root.
+    pub fn repo_file(&self, file: &str) -> String {
+        match &self.project_path {
+            Some(d) => format!("{d}/{file}"),
+            None => file.to_string(),
+        }
+    }
+
     fn upstream(&self, key: &str) -> Option<String> {
         self.candidate_upstream
             .as_ref()
@@ -425,7 +437,8 @@ const DETAIL_SQL: &str = "select t.id, t.slug, t.name, t.title, t.status, t.fiel
                 le.seq as log_seq,
                 c.id as candidate_id, c.kind as candidate_kind, $PAIR_ORIGIN as candidate_upstream,
                 (c.payload ? 'files') as candidate_has_files,
-                c.payload->'credit' as candidate_credit, t.polarity, d.name as declaration_name
+                c.payload->'credit' as candidate_credit, t.polarity, d.name as declaration_name,
+                v.attestation->'subject'->>'path' as project_path
          from theorems t
          join projects p on p.id = t.project_id and p.visibility = 'public'
          join sources s on s.id = p.source_id

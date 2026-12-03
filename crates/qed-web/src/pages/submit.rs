@@ -23,6 +23,7 @@ pub struct SubmitForm {
     pub kind: Option<String>,
     pub repository: Option<String>,
     pub commit: Option<String>,
+    pub path: Option<String>,
     pub challenge: Option<String>,
     pub solution: Option<String>,
 }
@@ -103,6 +104,7 @@ pub async fn post(
             st.repo_files.as_ref(),
             f.repository.as_deref().unwrap_or(""),
             f.commit.as_deref().unwrap_or(""),
+            f.path.as_deref(),
             Via::Web,
             &hash,
         )
@@ -172,7 +174,10 @@ pub async fn status(State(st): State<Shared>, Path(id): Path<String>) -> Respons
                 util::short(payload["challenge_sha256"].as_str().unwrap_or(""), 12),
                 util::short(payload["solution_sha256"].as_str().unwrap_or(""), 12)
             ),
-            _ => format!("{} at {}", payload["repo"].as_str().unwrap_or(""), util::short(payload["commit"].as_str().unwrap_or(""), 12)),
+            _ => match payload["path"].as_str() {
+                Some(dir) => format!("{} at {}, directory {dir}", payload["repo"].as_str().unwrap_or(""), util::short(payload["commit"].as_str().unwrap_or(""), 12)),
+                None => format!("{} at {}", payload["repo"].as_str().unwrap_or(""), util::short(payload["commit"].as_str().unwrap_or(""), 12)),
+            },
         };
         let state = s.state.clone().unwrap_or_else(|| "new".into());
         let (state_word, class, explain) = match state.as_str() {

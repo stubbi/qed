@@ -19,8 +19,9 @@ pub enum Toolchain {
 
 #[async_trait]
 pub trait RepoFiles: Send + Sync {
-    /// `lean-toolchain` of `repo` (normalised, `https://host/owner/repo`) at `commit`.
-    async fn lean_toolchain(&self, repo: &str, commit: &str) -> Toolchain;
+    /// `lean-toolchain` of `repo` (normalised, `https://host/owner/repo`) at `commit`, in the
+    /// project's directory `dir` (checked by `qed_verify::spec::project_path`) or at the root.
+    async fn lean_toolchain(&self, repo: &str, commit: &str, dir: Option<&str>) -> Toolchain;
 }
 
 /// The URL of a file at a commit on the hosts QED fetches from.
@@ -69,8 +70,12 @@ impl Default for HttpRepoFiles {
 
 #[async_trait]
 impl RepoFiles for HttpRepoFiles {
-    async fn lean_toolchain(&self, repo: &str, commit: &str) -> Toolchain {
-        let Some(url) = raw_url(repo, commit, "lean-toolchain") else {
+    async fn lean_toolchain(&self, repo: &str, commit: &str, dir: Option<&str>) -> Toolchain {
+        let file = match dir {
+            Some(d) => format!("{d}/lean-toolchain"),
+            None => "lean-toolchain".to_string(),
+        };
+        let Some(url) = raw_url(repo, commit, &file) else {
             return Toolchain::Missing;
         };
         let resp = match self.client.get(&url).send().await {

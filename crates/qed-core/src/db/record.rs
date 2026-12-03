@@ -782,6 +782,7 @@ mod tests {
             external_id: "p".into(),
             repo: "https://github.com/o/p".into(),
             commit: commit.into(),
+            path: None,
             toolchain_file: "leanprover/lean4:v4.33.1".into(),
             manifest_sha256: String::new(),
         });

@@ -50,7 +50,7 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `get_log_head` | Get the log head | true | Position, hash, signature, whether it checks out, Rekor entry |
 | `get_log_entries` | Get log entries | true | Log entries after a position, oldest first, with how to check each entry's hash and its link to the one before |
 | `list_sources` | List sources | true | Sources with verified theorems, projects and candidates by state |
-| `submit_repository` | Submit a repository | false | Queue a public repository at a full commit hash |
+| `submit_repository` | Submit a repository | false | Queue a public repository at a full commit hash; `path` names the Lake project's directory when it is not the repository's root |
 | `submit_pair` | Submit a challenge and a solution (refused) | false | Refused with code `not_supported` until the worker can derive a pair's target from two files; `next` says to use `submit_repository` |
 | `get_submission` | Get a submission | true | State, queue position, runs, the run under way (`running`), listed theorems, theorems a run checked and did not list with the reason, and `poll_after_seconds` while it runs |
 | `check_lean` | Check a Lean file | true | PISA's check of one file. QED does not list or log the answer. Listed only on a server with a Lean checker; qed.so runs none at launch, and a call answers `not_available` |

@@ -1899,8 +1899,21 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         )
         .await;
     let fetched = wtmp.join("src");
+    // The Lake project's directory: the checkout's root, or a directory inside it that the next
+    // check confirms is a real directory of the checkout and not a link out of it.
+    let mut project_dir = match &spec.path {
+        Some(p) => fetched.join(p),
+        None => fetched.clone(),
+    };
     let mut toolchain_file = String::new();
     let mut manifest_sha256 = String::new();
+    let dir_check = match &spec.path {
+        Some(p) if o.ok() => Some(project_directory(&fetched, p)),
+        _ => None,
+    };
+    if let Some(Ok(d)) = &dir_check {
+        project_dir = d.clone();
+    }
     if o.ok() {
         let head = String::from_utf8_lossy(&rec.last_head)
             .lines()
@@ -1908,10 +1921,10 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             .find(|l| l.len() == 40)
             .unwrap_or_default()
             .to_string();
-        toolchain_file = local::read_capped(&fetched.join("lean-toolchain"), 4096)
+        toolchain_file = local::read_capped(&project_dir.join("lean-toolchain"), 4096)
             .map(|b| String::from_utf8_lossy(&b).trim().to_string())
             .unwrap_or_default();
-        manifest_sha256 = local::read_capped(&fetched.join("lake-manifest.json"), 1 << 20)
+        manifest_sha256 = local::read_capped(&project_dir.join("lake-manifest.json"), 1 << 20)
             .map(|b| qed_core::sha256_hex(&b))
             .unwrap_or_default();
         let s = &mut rec.steps[idx as usize];
@@ -1920,9 +1933,15 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             .insert("lean_toolchain".into(), json!(toolchain_file));
         s.outputs
             .insert("manifest_sha256".into(), json!(manifest_sha256));
+        if let Some(p) = &spec.path {
+            s.outputs.insert("path".into(), json!(p));
+        }
         if head != spec.commit && !spec.commit.is_empty() && !head.starts_with(&spec.commit) {
             s.verdict = StepVerdict::Fault;
             s.reason = format!("checked out {head}, not {}", spec.commit);
+        } else if let Some(Err(why)) = &dir_check {
+            s.verdict = StepVerdict::Fault;
+            s.reason = why.clone();
         } else if toolchain_file.trim() != ctx.env.toolchain {
             s.verdict = StepVerdict::Fault;
             s.reason = format!(
@@ -1945,7 +1964,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     let deps = if rec.decided() {
         Vec::new()
     } else {
-        manifest_packages(&fetched)
+        manifest_packages(&project_dir)
     };
     // A package of the environment at another revision would be built under the environment's
     // module roots, which a run may not use; say so before anything is fetched or built.
@@ -1988,14 +2007,14 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             "fetch-dependencies".into(),
         ];
         argv.extend(provided.iter().map(|(n, p)| format!("{n}={}", p.display())));
-        let mut c = ctx.base_cmd(argv, &fetched);
+        let mut c = ctx.base_cmd(argv, &project_dir);
         c.env = ctx.lean_env(&ctx.env.lean_path(&[], &[]));
         c.env
             .push(("GIT_CONFIG_GLOBAL".into(), gitconfig.display().to_string()));
         c.env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
         fetch_network_env(&mut c, &wtmp)?;
         c.network = true;
-        c.rw.push(fetched.clone());
+        c.rw.push(project_dir.clone());
         c.ro.push(wtmp.clone());
         if let Some(p) = &ctx.env.packages_dir {
             c.ro.push(p.clone());
@@ -2032,9 +2051,9 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
                 outputs,
             )
             .await;
-        // The fetch step ran the packages' lakefiles with write access to the checkout.
+        // The fetch step ran the packages' lakefiles with write access to the project's directory.
         if o.ok()
-            && let Err(why) = libraries::refuse_compiled(&fetched, Some(&provided))
+            && let Err(why) = libraries::refuse_compiled(&project_dir, Some(&provided))
         {
             let s = &mut rec.steps[idx as usize];
             s.verdict = StepVerdict::Fault;
@@ -2049,7 +2068,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     let run_libs: Vec<PathBuf> = deps
         .iter()
         .filter(|d| !provided.iter().any(|(n, _)| n == &d.name))
-        .map(|d| lib_of(&fetched.join(".lake/packages").join(&d.name)))
+        .map(|d| lib_of(&project_dir.join(".lake/packages").join(&d.name)))
         .collect();
     // 2. Build with Lake, without a network.
     let mut build_idx = None;
@@ -2067,7 +2086,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
                 ctx.env.toolchain_dir.join("bin/lake").display().to_string(),
                 "build".into(),
             ],
-            &fetched,
+            &project_dir,
         );
         c.env = ctx.lean_env(&ctx.env.lean_path(&[], &[]));
         if !deps.is_empty() {
@@ -2078,7 +2097,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
                 c.ro.push(p.clone());
             }
         }
-        c.rw.push(fetched.clone());
+        c.rw.push(project_dir.clone());
         let (_, idx) = rec.exec(
             "build:project",
             StepKind::Build,
@@ -2108,7 +2127,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         build_idx = Some(idx);
     }
     // 3. Export every module the build produced, and describe them for display.
-    let build_lib = fetched.join(".lake/build/lib/lean");
+    let build_lib = project_dir.join(".lake/build/lib/lean");
     let env_libs: Vec<PathBuf> = env_libs.into_iter().filter(|p| p.is_dir()).collect();
     let env_roots = ctx.env.module_roots(&env_libs);
     let rules = Rules {
@@ -2124,7 +2143,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     let mut replay = Vec::new();
     let mut libs = vec![build_lib.clone()];
     if !rec.decided() {
-        match libraries::run_modules(&fetched, &build_lib, &run_libs, &rules) {
+        match libraries::run_modules(&project_dir, &build_lib, &run_libs, &rules) {
             Ok(m) => {
                 modules = m.own;
                 packages = m.packages;
@@ -2176,7 +2195,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         argv.extend(packages.iter().cloned());
         let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
         c.env = ctx.lean_env(&lp);
-        c.ro.push(fetched.clone());
+        c.ro.push(project_dir.clone());
         c.rw.push(described_dir.clone());
         c.stdout_to = Some(export.clone());
         rec.exec(
@@ -2298,6 +2317,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             external_id: spec.external_id.clone(),
             repo: spec.repo.clone(),
             commit: spec.commit.clone(),
+            path: spec.path.clone(),
             toolchain_file,
             manifest_sha256,
         }),
@@ -2331,6 +2351,38 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         declarations: listed,
         pair: None,
     })
+}
+
+/// The project's directory `path` inside `checkout`, when it is a directory of the checkout: every
+/// part a real directory, none a link. The checkout is untrusted, so a part that is a link (to
+/// `/etc`, to `..`) is refused rather than followed. An error is the fault's reason.
+fn project_directory(checkout: &Path, path: &str) -> Result<PathBuf, String> {
+    let path = crate::spec::project_path(path).map_err(|e| e.to_string())?;
+    let mut dir = checkout.to_path_buf();
+    for part in path.split('/') {
+        dir.push(part);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(format!(
+                    "{path} is not a directory of the repository: {} is a link, and QED does not follow links in a checkout",
+                    dir.strip_prefix(checkout).unwrap_or(&dir).display()
+                ));
+            }
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "{path} is not a directory of the repository: {} is a file",
+                    dir.strip_prefix(checkout).unwrap_or(&dir).display()
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "the repository has no directory {path} at this commit"
+                ));
+            }
+        }
+    }
+    Ok(dir)
 }
 
 /// A package the project's manifest pins.
@@ -2405,6 +2457,34 @@ fn fetch_network_env(c: &mut Command, dir: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_directory_is_a_real_directory_of_the_checkout() {
+        let t = tempfile::tempdir().unwrap();
+        let co = t.path().join("src");
+        std::fs::create_dir_all(co.join("projects/eth")).unwrap();
+        std::fs::write(co.join("README"), "x").unwrap();
+        std::fs::create_dir_all(t.path().join("outside")).unwrap();
+        std::os::unix::fs::symlink(t.path().join("outside"), co.join("away")).unwrap();
+        std::os::unix::fs::symlink("projects", co.join("up")).unwrap();
+        std::os::unix::fs::symlink("/etc", co.join("projects/etc")).unwrap();
+        assert_eq!(
+            project_directory(&co, "projects/eth").unwrap(),
+            co.join("projects/eth")
+        );
+        for (bad, why) in [
+            ("away", "is a link"),
+            ("up/eth", "is a link"),
+            ("projects/etc", "is a link"),
+            ("README", "is a file"),
+            ("missing", "has no directory"),
+            ("../outside", "dot"),
+            ("/etc", "absolute"),
+        ] {
+            let e = project_directory(&co, bad).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+    }
 
     #[test]
     fn first_error_takes_only_compiler_shaped_lines() {

@@ -50,7 +50,12 @@ pub struct ProjectSubject {
     pub external_id: String,
     pub repo: String,
     pub commit: String,
-    /// The lean-toolchain file's content and the lake-manifest.json's SHA-256, as fetched.
+    /// The Lake project's directory inside the repository, when it is not the root. Left out of
+    /// the canonical form when absent, so attestations of root projects keep their digests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The lean-toolchain file's content and the lake-manifest.json's SHA-256, as fetched (from
+    /// the project's directory).
     pub toolchain_file: String,
     pub manifest_sha256: String,
 }
@@ -349,6 +354,32 @@ pub(crate) mod tests {
         let mut a = sample();
         a.steps[0].verdict = StepVerdict::Rejected;
         assert!(matches!(a.seal(), Err(SealError::ResultMismatch { .. })));
+    }
+
+    /// A project at the repository's root has the canonical form it had before projects could sit
+    /// in a directory, so its attestations keep their digests; the directory is part of the
+    /// subject, so two directories of one commit are two subjects.
+    #[test]
+    fn a_projects_directory_is_part_of_its_subject() {
+        let root = r#"{"kind":"project","source":"s","external_id":"https://github.com/o/r@c","repo":"https://github.com/o/r","commit":"c","toolchain_file":"t","manifest_sha256":"m"}"#;
+        let s: Subject = serde_json::from_str(root).unwrap();
+        assert_eq!(
+            crate::canonical::to_vec_of(&s).unwrap(),
+            crate::canonical::to_vec_of(&serde_json::from_str::<serde_json::Value>(root).unwrap())
+                .unwrap()
+        );
+        let Subject::Project(p) = &s else {
+            panic!("{s:?}")
+        };
+        let mut eth = p.clone();
+        eth.path = Some("eth".into());
+        let mut lattices = p.clone();
+        lattices.path = Some("lattices".into());
+        let digests: std::collections::BTreeSet<String> = [p.clone(), eth, lattices]
+            .into_iter()
+            .map(|p| Subject::Project(p).digest().unwrap())
+            .collect();
+        assert_eq!(digests.len(), 3);
     }
 
     #[test]

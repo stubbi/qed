@@ -303,6 +303,8 @@ pub struct TheoremRecord {
     /// The author's docstring.
     pub docstring: Option<String>,
     pub docstring_is_authors: bool,
+    /// The declaration's file, as a path from the repository's root (with the project's
+    /// directory in front when the Lake project sits in one).
     pub file: Option<String>,
     pub line: Option<i32>,
     pub source_url: Option<String>,

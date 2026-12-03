@@ -109,7 +109,12 @@ pub struct FakeRepoFiles(pub qed_web::toolchain::Toolchain);
 
 #[async_trait::async_trait]
 impl qed_web::toolchain::RepoFiles for FakeRepoFiles {
-    async fn lean_toolchain(&self, _repo: &str, _commit: &str) -> qed_web::toolchain::Toolchain {
+    async fn lean_toolchain(
+        &self,
+        _repo: &str,
+        _commit: &str,
+        _dir: Option<&str>,
+    ) -> qed_web::toolchain::Toolchain {
         self.0.clone()
     }
 }

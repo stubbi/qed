@@ -50,7 +50,8 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
 ## After proving: submit and follow
 
 1. Push the proof to a public repository and call `submit_repository` with its https URL and the
-   full 40-digit commit hash. QED checks it as a project: each theorem against its own
+   full 40-digit commit hash, and `path` when the Lake project sits in a directory of the
+   repository. QED checks it as a project: each theorem against its own
    statement. A challenge and a solution sent as text (`submit_pair`) are refused with code
    `not_supported`, and no submission compares a solution with a challenge. To list a proof, put
    the theorem and its proof in the repository. Submitting the same repository and commit twice

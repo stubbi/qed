@@ -37,6 +37,48 @@ pub struct RepoId {
 #[error("{0}")]
 pub struct NotARepository(String);
 
+/// The longest directory inside a repository QED accepts, in bytes.
+pub const MAX_PROJECT_PATH: usize = 255;
+
+/// A directory inside a repository that QED can join to a checkout: parts of ASCII letters,
+/// digits, `.`, `_` and `-`, separated by one `/`. No absolute path, no empty, `.` or `..` part,
+/// and no part that starts with a dot, so neither `.git` nor `.lake` can be named. Whether a part
+/// is a link is a question for the checkout, which the run answers after it fetched it.
+pub fn project_directory(path: &str) -> Result<String, NotARepository> {
+    let bad = |why: String| Err(NotARepository(why));
+    if path.is_empty() || path.len() > MAX_PROJECT_PATH {
+        return bad(format!(
+            "a directory inside the repository has 1 to {MAX_PROJECT_PATH} characters"
+        ));
+    }
+    if path.starts_with('/') {
+        return bad(format!(
+            "the directory {path:?} is absolute; give it relative to the repository's root"
+        ));
+    }
+    for part in path.split('/') {
+        if part.is_empty() {
+            return bad(format!(
+                "the directory {path:?} has an empty part; write parts separated by one /"
+            ));
+        }
+        if part.starts_with('.') {
+            return bad(format!(
+                "the directory {path:?} has a part that starts with a dot ({part:?}); QED does not build hidden directories, `.` or `..`"
+            ));
+        }
+        if !part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return bad(format!(
+                "the directory {path:?} has characters outside ASCII letters, digits, '.', '_' and '-'"
+            ));
+        }
+    }
+    Ok(path.to_string())
+}
+
 impl RepoId {
     /// A repository from its https URL: `https://host/owner/repo`, optionally ending in `.git` or
     /// `/`. No user name, password, port, query or fragment; at least an owner and a repository.
@@ -150,6 +192,31 @@ impl RepoId {
         })
     }
 
+    /// The Lake project in directory `path` of this repository (ADR 0006): a project of its own, so
+    /// that two directories of one commit are two builds and their theorems never share a page.
+    /// Its key is the repository's key, `//` and the path; no repository key holds `//`, since
+    /// [`RepoId::parse`] refuses empty parts. Its slug takes the hashed form of rule 2 of ADR 0004,
+    /// because `owner.repo.dir` could be the GitHub repository `owner/repo.dir`.
+    pub fn in_directory(&self, path: &str) -> Result<RepoId, NotARepository> {
+        let path = project_directory(path)?;
+        let key = format!("{}//{path}", self.key);
+        let label = match self.key.split_once('/') {
+            Some((host, _)) if !self.key.starts_with("file:") => host
+                .trim_start_matches("www.")
+                .split('.')
+                .next()
+                .unwrap_or("git")
+                .to_string(),
+            _ => "local".to_string(),
+        };
+        let shown = format!("{}/{path}", self.name);
+        Ok(RepoId {
+            slug: hashed_slug(&format!("{label}-{shown}"), &key),
+            name: shown,
+            key,
+        })
+    }
+
     /// What identifies the project (`projects.repo_key`).
     pub fn key(&self) -> &str {
         &self.key
@@ -196,10 +263,35 @@ impl ProjectClaim {
         })
     }
 
+    /// The project of the Lake project in directory `dir` of the repository at `url`, or the
+    /// repository's own project when `dir` is `None`.
+    pub fn repository_at(url: &str, dir: Option<&str>) -> Result<ProjectClaim, NotARepository> {
+        let repo = RepoId::parse(url)?;
+        Ok(ProjectClaim::Repository {
+            repo: match dir {
+                Some(d) => repo.in_directory(d)?,
+                None => repo,
+            },
+            url: url.to_string(),
+        })
+    }
+
     /// The project of a repository on the worker's own machine (local runs).
     pub fn local(path: &std::path::Path) -> Result<ProjectClaim, NotARepository> {
+        ProjectClaim::local_at(path, None)
+    }
+
+    /// The project of directory `dir` of a repository on the worker's own machine.
+    pub fn local_at(
+        path: &std::path::Path,
+        dir: Option<&str>,
+    ) -> Result<ProjectClaim, NotARepository> {
+        let repo = RepoId::local(path)?;
         Ok(ProjectClaim::Repository {
-            repo: RepoId::local(path)?,
+            repo: match dir {
+                Some(d) => repo.in_directory(d)?,
+                None => repo,
+            },
             url: path.display().to_string(),
         })
     }
@@ -380,6 +472,43 @@ mod tests {
         ] {
             assert!(RepoId::parse(url).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn a_directory_of_a_repository_is_a_project_of_its_own() {
+        let repo = id("https://github.com/Anthropics/formal-math");
+        let eth = repo.in_directory("eth").unwrap();
+        assert_eq!(eth.key(), "github.com/anthropics/formal-math//eth");
+        assert_eq!(eth.display_name(), "anthropics/formal-math/eth");
+        let h = sha256_hex(eth.key().as_bytes());
+        assert_eq!(
+            eth.slug(),
+            format!("github-anthropics-formal-math-eth-{}", &h[..12])
+        );
+        // Neither another directory, nor a repository whose name ends in the directory, nor a
+        // nested repository on a host that has them, takes the same key or slug.
+        let others = [
+            repo.in_directory("lattices").unwrap(),
+            id("https://github.com/anthropics/formal-math.eth"),
+            id("https://gitlab.com/anthropics/formal-math/eth"),
+            id("https://github.com/anthropics/formal-math"),
+        ];
+        for o in &others {
+            assert_ne!(o.key(), eth.key(), "{o:?}");
+            assert_ne!(o.slug(), eth.slug(), "{o:?}");
+        }
+        assert!(!is_registered_slug(eth.slug()));
+        assert!(eth.slug().len() <= MAX_SLUG);
+        for bad in ["", "/x", "a//b", "../x", "a/./b", "a b"] {
+            assert!(repo.in_directory(bad).is_err(), "{bad:?}");
+        }
+        let claim = ProjectClaim::repository_at("https://github.com/o/r", Some("lean")).unwrap();
+        assert_eq!(claim.key(), Some("github.com/o/r//lean"));
+        let root = ProjectClaim::repository_at("https://github.com/o/r", None).unwrap();
+        assert_eq!(
+            root,
+            ProjectClaim::repository("https://github.com/o/r").unwrap()
+        );
     }
 
     #[test]

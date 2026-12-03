@@ -29,6 +29,12 @@
     {%- if kind == "repository" %}{% if let Some(e) = self.error_for("commit") %}<p class="error-text" id="commit-err">{{ e.message }}</p>{% endif %}{% endif %}
     <p class="hint" id="commit-hint">The full hash from <code>git rev-parse HEAD</code>. Branch and tag names are not accepted because they can move.</p>
   </div>
+  <div class="field">
+    <label for="path">Directory (optional)</label>
+    <input id="path" name="path" type="text" placeholder="lean" value="{% if kind == "repository" %}{{ self.value(form.path) }}{% endif %}" aria-describedby="path-hint{% if kind == "repository" %}{% if self.error_for("path").is_some() %} path-err{% endif %}{% endif %}"{% if kind == "repository" %}{% if self.error_for("path").is_some() %} aria-invalid="true"{% endif %}{% endif %} class="wide mono" autocomplete="off" spellcheck="false">
+    {%- if kind == "repository" %}{% if let Some(e) = self.error_for("path") %}<p class="error-text" id="path-err">{{ e.message }}</p>{% endif %}{% endif %}
+    <p class="hint" id="path-hint">The directory that holds <code>lean-toolchain</code> and the lakefile, relative to the repository's root. Leave it empty when they sit at the root.</p>
+  </div>
   <p><button class="primary" type="submit">Submit repository</button></p>
 </form>
 

@@ -822,6 +822,7 @@ fn attempt_project_in(
         external_id: name.into(),
         repo: proj.display().to_string(),
         commit,
+        path: None,
     };
     let blobs_dir = tempfile::tempdir().unwrap();
     let blobs = LocalBlobStore::new(blobs_dir.path());

@@ -63,13 +63,20 @@ the challenge's module and declares the expected theorem.
 
 | # | Step | What it does | Network |
 | --- | --- | --- | --- |
-| 0 | `fetch:source` | `git clone` and checkout of the commit, in the sandbox; a checkout with a compiled file faults | git host only |
+| 0 | `fetch:source` | `git clone` and checkout of the commit, in the sandbox; a checkout with a compiled file faults; a project directory that is missing or reached through a link faults | git host only |
 | 0b | `fetch:dependencies` | Packages at the manifest's revisions: linked from the environment, or cloned by Lake as source | git hosts |
 | 1 | `build:project` | `lake build` | none |
 | 2 | `export:project` | Exports every module the build produced, the project's and its fetched packages', and writes a describe line for each of their declarations | none |
 | 3 | `analyze` | Core check, the list of declarations, axioms per declaration | n/a |
 | 4.. | `kernel:<name>` | One step per kernel | none |
 | n | `seal` | Writes the attestation | n/a |
+
+**A project in a directory.** A candidate may name the Lake project's directory inside its
+repository (`path`, ADR 0006). The whole repository is fetched and scanned for compiled files; then
+`lean-toolchain` and `lake-manifest.json` are read from the directory, and the dependency fetch,
+the build and the export run there, with only that directory writable. The trusted side checks the
+directory against the checkout's listing: every part must be a real directory, never a link. The
+directory is in the attestation's subject (`subject.path`).
 
 **Dependencies.** When `lake-manifest.json` pins packages, a `fetch:dependencies` step runs after
 `fetch:source`, in the sandbox, with network (the git hosts only, by NetworkPolicy in production). A
@@ -533,7 +540,8 @@ RFC 8785 rules for keys (sorted by UTF-16 code units) and strings, integers only
 `attestation_sha256` is the SHA-256 of the canonical bytes with that field empty. It holds:
 
 - `subject`: the pair (challenge and solution files with their SHA-256, target, candidates, style)
-  or the project (repository, commit, manifest SHA-256), and the origin (source, external id);
+  or the project (repository, commit, the directory inside the repository when it is not the root,
+  manifest SHA-256), and the origin (source, external id);
 - `environment`: id, toolchain, packages with revisions, kernel profile, image digests, the
   reference's SHA-256;
 - `tools`: every binary with its SHA-256;

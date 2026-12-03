@@ -55,6 +55,19 @@ pub struct ProjectSpec {
     /// A git URL (https), or for local runs a directory holding a git repository.
     pub repo: String,
     pub commit: String,
+    /// The Lake project's directory inside the repository (`lean`, `projects/eth`), when it is not
+    /// the root. Checked by [`project_path`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+pub use qed_core::project::MAX_PROJECT_PATH;
+
+/// A directory inside a repository, as a relative path QED can join to a checkout
+/// ([`qed_core::project::project_directory`]). Links are checked against the checkout itself when
+/// the run fetched it.
+pub fn project_path(path: &str) -> anyhow::Result<String> {
+    Ok(qed_core::project::project_directory(path)?)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +125,54 @@ mod tests {
         for bad in ["../x", "a/b", "", "A..B", "A.B C", "A.\u{0}", "1A", "A.«x»"] {
             assert!(module_path(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_project_directory_stays_inside_the_checkout() {
+        for good in [
+            "lean",
+            "projects/eth",
+            "3sum-apsp",
+            "a.b/c_d",
+            "Erdos-1007/v2",
+        ] {
+            assert_eq!(project_path(good).unwrap(), good);
+        }
+        let long = "a".repeat(MAX_PROJECT_PATH + 1);
+        for bad in [
+            "",
+            "/etc",
+            "../x",
+            "a/../b",
+            "a/./b",
+            "..",
+            ".",
+            "a//b",
+            "a/",
+            ".lake",
+            "a/.git",
+            ".github/x",
+            "a b",
+            "a\\b",
+            "a\0b",
+            "é",
+            "a:b",
+            long.as_str(),
+        ] {
+            assert!(project_path(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_spec_without_a_directory_reads_and_writes_as_before() {
+        let old = r#"{"kind":"project","source":"s","external_id":"e","repo":"https://github.com/o/r","commit":"c"}"#;
+        let s: Spec = serde_json::from_str(old).unwrap();
+        let Spec::Project(p) = &s else {
+            panic!("{s:?}")
+        };
+        assert_eq!(p.path, None);
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v, serde_json::from_str::<serde_json::Value>(old).unwrap());
     }
 
     #[test]

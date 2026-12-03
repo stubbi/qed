@@ -124,6 +124,23 @@ pub fn normalise_commit(c: &str) -> Result<String, Invalid> {
     }
 }
 
+/// Check the directory of the Lake project inside the repository. Empty means the root; slashes at
+/// either end are dropped, so `lean/` and `/lean` both mean `lean`.
+pub fn normalise_path(p: &str) -> Result<Option<String>, Invalid> {
+    let p = p.trim().trim_matches('/');
+    if p.is_empty() {
+        return Ok(None);
+    }
+    qed_core::project::project_directory(p)
+        .map(Some)
+        .map_err(|e| Invalid {
+            field: "path",
+            code: "invalid_path",
+            message: format!("QED cannot use this directory: {e}."),
+            next: "Give the directory that holds lean-toolchain and the lakefile, relative to the repository's root, such as lean or projects/eth. Leave it empty when they sit at the root.".into(),
+        })
+}
+
 fn check_file(field: &'static str, name: &str, text: &str) -> Result<(), Invalid> {
     if text.trim().is_empty() {
         return Err(Invalid {
@@ -268,7 +285,12 @@ pub async fn supported_toolchains(pool: &PgPool) -> Result<Vec<String>, sqlx::Er
 }
 
 /// Why the repository's toolchain cannot be checked, or `None` when it can.
-fn toolchain_problem(found: &Toolchain, supported: &[String], commit: &str) -> Option<Invalid> {
+fn toolchain_problem(
+    found: &Toolchain,
+    supported: &[String],
+    commit: &str,
+    dir: Option<&str>,
+) -> Option<Invalid> {
     let list = if supported.is_empty() {
         "none yet".to_string()
     } else {
@@ -285,13 +307,23 @@ fn toolchain_problem(found: &Toolchain, supported: &[String], commit: &str) -> O
             next: "Move the project to one of these toolchains, commit, and submit the new commit."
                 .into(),
         }),
-        Toolchain::Missing => Some(Invalid {
-            field: "repository",
-            code: "no_toolchain",
-            message: format!(
-                "QED found no lean-toolchain file in this repository at commit {commit}."
-            ),
-            next: "Check that the repository is public and has this commit, and that lean-toolchain sits at its root and names a Lean release, such as leanprover/lean4:v4.36.0.".into(),
+        Toolchain::Missing => Some(match dir {
+            None => Invalid {
+                field: "repository",
+                code: "no_toolchain",
+                message: format!(
+                    "QED found no lean-toolchain file in this repository at commit {commit}."
+                ),
+                next: "Check that the repository is public and has this commit, and that lean-toolchain sits at its root and names a Lean release, such as leanprover/lean4:v4.36.0. If the Lake project sits in a directory, give that directory as path.".into(),
+            },
+            Some(d) => Invalid {
+                field: "path",
+                code: "no_toolchain",
+                message: format!(
+                    "QED found no lean-toolchain file in the directory {d} of this repository at commit {commit}."
+                ),
+                next: "Check that the repository is public and has this commit, and that the directory holds lean-toolchain and the lakefile. The directory is relative to the repository's root.".into(),
+            },
         }),
         Toolchain::Unreachable(_) => Some(Invalid {
             field: "repository",
@@ -302,26 +334,32 @@ fn toolchain_problem(found: &Toolchain, supported: &[String], commit: &str) -> O
     }
 }
 
-/// Submit a repository at a commit. Its `lean-toolchain` at the commit decides whether QED can
-/// check it, and the worker chooses the environment from it.
+/// Submit a repository at a commit, with the Lake project in directory `path` (empty or `None`:
+/// the root). Its `lean-toolchain` at the commit decides whether QED can check it, and the worker
+/// chooses the environment from it.
+#[allow(clippy::too_many_arguments)]
 pub async fn repository(
     pool: &PgPool,
     files: &dyn RepoFiles,
     repo: &str,
     commit: &str,
+    path: Option<&str>,
     via: Via,
     ip_hash: &str,
 ) -> Result<Result<Created, Vec<Invalid>>, sqlx::Error> {
     let mut errs = Vec::new();
     let r = normalise_repo(repo).map_err(|e| errs.push(e)).ok();
     let c = normalise_commit(commit).map_err(|e| errs.push(e)).ok();
-    let (Some(r), Some(c)) = (r, c) else {
+    let d = normalise_path(path.unwrap_or(""))
+        .map_err(|e| errs.push(e))
+        .ok();
+    let (Some(r), Some(c), Some(d)) = (r, c, d) else {
         return Ok(Err(errs));
     };
     if !errs.is_empty() {
         return Ok(Err(errs));
     }
-    let project = match ProjectClaim::repository(&r) {
+    let project = match ProjectClaim::repository_at(&r, d.as_deref()) {
         Ok(p) => p,
         Err(e) => {
             return Ok(Err(vec![Invalid {
@@ -332,22 +370,30 @@ pub async fn repository(
             }]));
         }
     };
-    let found = files.lean_toolchain(&r, &c).await;
+    let found = files.lean_toolchain(&r, &c, d.as_deref()).await;
     if let Toolchain::Unreachable(why) = &found {
         tracing::warn!(repository = %r, error = %why, "reading lean-toolchain failed");
     }
     let supported = supported_toolchains(pool).await?;
-    if let Some(problem) = toolchain_problem(&found, &supported, &c) {
+    if let Some(problem) = toolchain_problem(&found, &supported, &c, d.as_deref()) {
         return Ok(Err(vec![problem]));
     }
     let Toolchain::Named(toolchain) = found else {
         return Ok(Err(vec![]));
     };
-    let external_id = format!("{r}@{c}");
-    let payload = serde_json::json!({
-        "repo": r, "commit": c, "toolchain": toolchain,
-        "spec": {"kind": "project", "source": "submissions", "external_id": external_id, "repo": r, "commit": c},
-    });
+    // The worker's identity of a project candidate (qed-worker `ingest::git_repo`): the
+    // directory is part of it, so two directories of one commit are two candidates.
+    let external_id = match &d {
+        Some(dir) => format!("{r}@{c}:{dir}"),
+        None => format!("{r}@{c}"),
+    };
+    let mut spec = serde_json::json!({"kind": "project", "source": "submissions", "external_id": external_id, "repo": r, "commit": c});
+    let mut payload = serde_json::json!({"repo": r, "commit": c, "toolchain": toolchain});
+    if let Some(dir) = &d {
+        spec["path"] = serde_json::json!(dir);
+        payload["path"] = serde_json::json!(dir);
+    }
+    payload["spec"] = spec;
     insert(
         pool,
         "build",
@@ -404,27 +450,47 @@ mod tests {
     fn toolchains_qed_cannot_check_are_refused() {
         let have = vec!["leanprover/lean4:v4.36.0".to_string()];
         let c = "0".repeat(40);
-        assert!(toolchain_problem(&Toolchain::Named(have[0].clone()), &have, &c).is_none());
+        assert!(toolchain_problem(&Toolchain::Named(have[0].clone()), &have, &c, None).is_none());
         let p = toolchain_problem(
             &Toolchain::Named("leanprover/lean4:v4.20.0".into()),
             &have,
             &c,
+            None,
         )
         .unwrap();
         assert_eq!(p.code, "unsupported_toolchain");
         assert!(p.message.contains("v4.20.0") && p.message.contains("v4.36.0"));
         assert_eq!(
-            toolchain_problem(&Toolchain::Missing, &have, &c)
+            toolchain_problem(&Toolchain::Missing, &have, &c, None)
                 .unwrap()
                 .code,
             "no_toolchain"
         );
+        let in_dir = toolchain_problem(&Toolchain::Missing, &have, &c, Some("lean")).unwrap();
+        assert_eq!((in_dir.field, in_dir.code), ("path", "no_toolchain"));
+        assert!(in_dir.message.contains("lean"), "{}", in_dir.message);
         assert_eq!(
-            toolchain_problem(&Toolchain::Unreachable("x".into()), &have, &c)
+            toolchain_problem(&Toolchain::Unreachable("x".into()), &have, &c, None)
                 .unwrap()
                 .code,
             "unreachable"
         );
+    }
+
+    #[test]
+    fn a_directory_is_relative_and_stays_in_the_repository() {
+        assert_eq!(normalise_path("").unwrap(), None);
+        assert_eq!(normalise_path("  / ").unwrap(), None);
+        assert_eq!(normalise_path("lean/").unwrap().as_deref(), Some("lean"));
+        assert_eq!(
+            normalise_path("/projects/eth").unwrap().as_deref(),
+            Some("projects/eth")
+        );
+        for bad in ["../x", "a/../../b", ".git", "a//b", "a b", "a/.lake/x"] {
+            let e = normalise_path(bad).unwrap_err();
+            assert_eq!((e.field, e.code), ("path", "invalid_path"), "{bad}");
+            assert!(!e.next.is_empty());
+        }
     }
 
     #[test]

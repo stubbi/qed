@@ -26,7 +26,7 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/sources` | Sources with candidates by state |
 | `GET /api/v1/sources/{id}` | One source |
 | `GET /api/v1/fields` | Field and area ids with counts |
-| `POST /api/v1/submissions` | Queue a public repository at a commit. A challenge and a solution sent as text are refused with `not_supported` |
+| `POST /api/v1/submissions` | Queue a public repository at a commit, with `path` when the Lake project sits in a directory of it. A challenge and a solution sent as text are refused with `not_supported` |
 | `GET /api/v1/submissions/{id}` | Where a submission stands, its runs, what it listed, and what a run checked but did not list, with the reason |
 | `POST /api/v1/check` | One Lean file checked by PISA, on a server that runs a Lean checker. QED does not list or log the result. qed.so runs none at launch: it answers 503 `not_available` (see PISA below) |
 | `POST /api/v1/witness-runs` | A signed witness run (`qed.witness-run/v1`). `201` with the agreement; `422 unknown_witness` (the error's `next` says how to register a key) or `refused`; `409 duplicate` |
@@ -164,7 +164,11 @@ $ curl -s -X POST http://127.0.0.1:8791/api/v1/submissions -H 'content-type: app
 ```
 
 The answer is `202 Accepted`. The same repository and commit sent again gives
-`"already_submitted": true` and a new submission id for the same candidate. QED does not run a
+`"already_submitted": true` and a new submission id for the same candidate. When the Lake project
+sits in a directory of the repository, add `"path": "lean"`, relative to the repository's root:
+QED reads `lean-toolchain` from that directory and builds there. The directory is part of the
+candidate, so another directory of the same commit is another candidate. A directory with `..`, an
+absolute path or a hidden part is refused with code `invalid_path`. QED does not run a
 challenge and a solution sent as text: `{"kind": "pair", …}` is refused with `422` and code
 `not_supported`. A submitted repository is checked as a project: each theorem against its own
 statement, with no challenge to compare. To list a proof, put the theorem and its proof in a public

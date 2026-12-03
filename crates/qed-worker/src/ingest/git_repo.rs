@@ -14,17 +14,25 @@ pub fn project_candidate(
     commit: &str,
     provenance: Value,
 ) -> anyhow::Result<Found> {
+    project_candidate_at(source, repo, commit, None, provenance)
+}
+
+/// A project candidate for the Lake project in directory `path` of `repo` at `commit` (the root
+/// when `None`). The directory is part of the candidate's identity and its project's (ADR 0006).
+pub fn project_candidate_at(
+    source: &str,
+    repo: &str,
+    commit: &str,
+    path: Option<&str>,
+    provenance: Value,
+) -> anyhow::Result<Found> {
     anyhow::ensure!(
         repo.starts_with("https://") && !repo.contains(char::is_whitespace),
         "a repository is an https URL; got {repo:?}"
     );
-    candidate(
-        source,
-        repo,
-        commit,
-        provenance,
-        ProjectInfo::repository(repo)?,
-    )
+    let path = path.map(qed_verify::spec::project_path).transpose()?;
+    let project = ProjectInfo::repository_at(repo, path.as_deref())?;
+    candidate(source, repo, commit, path, provenance, project)
 }
 
 /// A project candidate for a repository on this machine, for local runs: the operator chose the
@@ -33,6 +41,17 @@ pub fn local_project_candidate(
     source: &str,
     repo: &std::path::Path,
     commit: &str,
+    provenance: Value,
+) -> anyhow::Result<Found> {
+    local_project_candidate_at(source, repo, commit, None, provenance)
+}
+
+/// [`local_project_candidate`] for the Lake project in directory `path` of the repository.
+pub fn local_project_candidate_at(
+    source: &str,
+    repo: &std::path::Path,
+    commit: &str,
+    path: Option<&str>,
     provenance: Value,
 ) -> anyhow::Result<Found> {
     anyhow::ensure!(
@@ -47,14 +66,16 @@ pub fn local_project_candidate(
         !repo.contains(char::is_whitespace),
         "the path has white space: {repo:?}"
     );
-    let project = ProjectInfo::local(std::path::Path::new(repo))?;
-    candidate(source, repo, commit, provenance, project)
+    let path = path.map(qed_verify::spec::project_path).transpose()?;
+    let project = ProjectInfo::local_at(std::path::Path::new(repo), path.as_deref())?;
+    candidate(source, repo, commit, path, provenance, project)
 }
 
 fn candidate(
     source: &str,
     repo: &str,
     commit: &str,
+    path: Option<String>,
     provenance: Value,
     project: ProjectInfo,
 ) -> anyhow::Result<Found> {
@@ -62,13 +83,18 @@ fn candidate(
         commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
         "a commit is 40 hex digits; got {commit:?}"
     );
+    let external_id = match &path {
+        Some(dir) => format!("{repo}@{commit}:{dir}"),
+        None => format!("{repo}@{commit}"),
+    };
     Ok(Found {
-        external_id: format!("{repo}@{commit}"),
+        external_id: external_id.clone(),
         spec: Spec::Project(ProjectSpec {
             source: source.into(),
-            external_id: format!("{repo}@{commit}"),
+            external_id,
             repo: repo.into(),
             commit: commit.into(),
+            path,
         }),
         environment: None,
         provenance,
@@ -213,6 +239,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(local.project.unwrap().key(), Some("file:/home/x/demo"));
+    }
+
+    #[test]
+    fn a_directory_is_part_of_the_candidate_and_its_project() {
+        let c = "a".repeat(40);
+        let root = project_candidate("s", "https://github.com/o/r", &c, json!({})).unwrap();
+        let eth = project_candidate_at(
+            "s",
+            "https://github.com/o/r",
+            &c,
+            Some("projects/eth"),
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(root.external_id, format!("https://github.com/o/r@{c}"));
+        assert_eq!(
+            eth.external_id,
+            format!("https://github.com/o/r@{c}:projects/eth")
+        );
+        let Spec::Project(p) = &eth.spec else {
+            panic!("{:?}", eth.spec)
+        };
+        assert_eq!(p.external_id, eth.external_id);
+        assert_eq!(p.path.as_deref(), Some("projects/eth"));
+        assert_eq!(
+            eth.project.as_ref().and_then(|p| p.key()),
+            Some("github.com/o/r//projects/eth")
+        );
+        assert_ne!(root.project, eth.project);
+        for bad in ["../x", "/etc", "a/.git", ""] {
+            assert!(
+                project_candidate_at("s", "https://github.com/o/r", &c, Some(bad), json!({}))
+                    .is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

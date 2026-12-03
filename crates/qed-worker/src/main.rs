@@ -85,6 +85,9 @@ enum Cmd {
         repo: String,
         #[arg(long)]
         commit: String,
+        /// The Lake project's directory inside the repository, when it is not the root.
+        #[arg(long)]
+        path: Option<String>,
         #[arg(long)]
         environment: Option<String>,
         #[arg(long, default_value = "S")]
@@ -334,20 +337,29 @@ async fn main() -> anyhow::Result<()> {
             source_id,
             repo,
             commit,
+            path,
             environment,
             cost_class,
             local,
         } => {
-            let provenance = serde_json::json!({"repository": repo, "commit": commit});
+            let provenance =
+                serde_json::json!({"repository": repo, "commit": commit, "path": path});
             let mut f = if local {
-                ingest::git_repo::local_project_candidate(
+                ingest::git_repo::local_project_candidate_at(
                     &source_id,
                     std::path::Path::new(&repo),
                     &commit,
+                    path.as_deref(),
                     provenance,
                 )?
             } else {
-                ingest::git_repo::project_candidate(&source_id, &repo, &commit, provenance)?
+                ingest::git_repo::project_candidate_at(
+                    &source_id,
+                    &repo,
+                    &commit,
+                    path.as_deref(),
+                    provenance,
+                )?
             };
             f.environment = environment;
             let adapter = Single(source_id, f);

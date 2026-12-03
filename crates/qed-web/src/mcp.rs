@@ -221,6 +221,10 @@ pub struct RepositoryArgs {
     pub repository: String,
     /// The full commit hash: 40 hexadecimal digits.
     pub commit: String,
+    /// The directory that holds the Lake project (lean-toolchain and the lakefile), relative to
+    /// the repository's root, such as lean or projects/eth. Leave it out when they sit at the root.
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 /// Arguments of `submit_pair`, which QED refuses.
@@ -357,7 +361,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("List sources")),
         Tool::new(
             "submit_repository",
-            "Queue a public Lean repository at a full commit hash for verification. QED builds it in a sandbox, replays it through the kernels of its Lean version and checks axioms. Returns a submission id; follow it with get_submission. The same repository and commit submitted twice joins the existing candidate.",
+            "Queue a public Lean repository at a full commit hash for verification. When the Lake project sits in a directory of the repository, give it as path. QED builds it in a sandbox, replays it through the kernels of its Lean version and checks axioms. Returns a submission id; follow it with get_submission. The same repository, commit and path submitted twice joins the existing candidate.",
             input::<RepositoryArgs>(),
         )
         .with_title("Submit a repository")
@@ -659,6 +663,7 @@ impl QedMcp {
                     kind: Some("repository".into()),
                     repository: Some(a.repository),
                     commit: Some(a.commit),
+                    path: a.path,
                     challenge: None,
                     solution: None,
                 };
@@ -670,6 +675,7 @@ impl QedMcp {
                     kind: Some("pair".into()),
                     repository: None,
                     commit: None,
+                    path: None,
                     challenge: a.challenge,
                     solution: a.solution,
                 };

@@ -873,13 +873,14 @@ pub async fn theorem_json(
         file: t
             .file
             .clone()
-            .or_else(|| t.module.as_deref().map(util::module_file)),
+            .or_else(|| t.module.as_deref().map(util::module_file))
+            .map(|f| t.repo_file(&f)),
         line: t.line,
         source_url: match (&t.repository(), &t.commit(), &t.module) {
             (Some(r), Some(c), Some(m)) => util::source_url(
                 r,
                 c,
-                &t.file.clone().unwrap_or_else(|| util::module_file(m)),
+                &t.repo_file(&t.file.clone().unwrap_or_else(|| util::module_file(m))),
                 t.line,
             ),
             _ => None,
@@ -1559,6 +1560,9 @@ pub struct SubmissionBody {
     /// The full commit hash: 40 hexadecimal digits.
     #[schemars(required)]
     pub commit: Option<String>,
+    /// The directory that holds the Lake project (lean-toolchain and the lakefile), relative to
+    /// the repository's root, such as lean or projects/eth. Leave it out when they sit at the root.
+    pub path: Option<String>,
     /// Pasted pairs are refused with code `not_supported`; these fields are read only to say so.
     #[schemars(skip)]
     pub challenge: Option<String>,
@@ -1597,6 +1601,7 @@ pub async fn create_submission(
                 st.repo_files.as_ref(),
                 b.repository.as_deref().unwrap_or(""),
                 b.commit.as_deref().unwrap_or(""),
+                b.path.as_deref(),
                 via,
                 &hash,
             )
@@ -1608,7 +1613,7 @@ pub async fn create_submission(
                     "kind must be repository, not {}.",
                     other.unwrap_or("missing")
                 ),
-                "Send {\"kind\": \"repository\", \"repository\": URL, \"commit\": HASH}.",
+                "Send {\"kind\": \"repository\", \"repository\": URL, \"commit\": HASH}, and \"path\": DIRECTORY when the Lake project is not at the repository's root.",
             ));
         }
     };

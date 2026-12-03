@@ -170,3 +170,130 @@ async fn the_pair_refusal_says_what_a_repository_check_does() {
     assert!(page.contains("No challenge is compared."), "submit page");
     db.drop().await;
 }
+
+/// A host whose only `lean-toolchain` sits in the directory `lean`.
+struct InDirectory;
+
+#[async_trait::async_trait]
+impl qed_web::toolchain::RepoFiles for InDirectory {
+    async fn lean_toolchain(&self, _repo: &str, _commit: &str, dir: Option<&str>) -> Toolchain {
+        match dir {
+            Some("lean") => Toolchain::Named(TOOLCHAIN.into()),
+            _ => Toolchain::Missing,
+        }
+    }
+}
+
+/// A Lake project in a directory of its repository is submitted with that directory, through the
+/// API, MCP and the form alike. The directory is part of the candidate and of its project, and the
+/// toolchain is read from it; a directory outside the repository is refused before anything is
+/// read.
+#[tokio::test]
+async fn a_project_in_a_directory_is_submitted_with_its_path() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let pool = db.pool.clone();
+    seed(&pool).await;
+    let a = app_seeded(&pool, |st| st.repo_files = Arc::new(InDirectory)).await;
+    let repo = "https://github.com/example-owner/monorepo";
+    let post = |body: String| {
+        let a = &a;
+        async move {
+            let r = a
+                .req(
+                    "POST",
+                    "/api/v1/submissions",
+                    &[("content-type", "application/json")],
+                    Some(&body),
+                )
+                .await;
+            let v: serde_json::Value = serde_json::from_str(&r.body).expect("json");
+            (r.status, v)
+        }
+    };
+    let (s, v) = post(format!(
+        r#"{{"kind":"repository","repository":"{repo}","commit":"{COMMIT}","path":"lean/"}}"#
+    ))
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let (external_id, spec, key, name): (String, serde_json::Value, String, String) =
+        sqlx::query_as(
+            "select c.external_id, c.payload->'spec', p.repo_key, p.name
+             from candidates c join projects p on p.id = c.project_id
+             where c.external_id like $1",
+        )
+        .bind(format!("{repo}@%"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(external_id, format!("{repo}@{COMMIT}:lean"));
+    assert_eq!(spec["path"], "lean");
+    assert_eq!(spec["external_id"], external_id.as_str());
+    assert_eq!(key, "github.com/example-owner/monorepo//lean");
+    assert_eq!(name, "example-owner/monorepo/lean");
+
+    for (path, field, code) in [
+        ("../etc", "path", "invalid_path"),
+        ("lean/../..", "path", "invalid_path"),
+        (".git", "path", "invalid_path"),
+        ("docs", "path", "no_toolchain"),
+    ] {
+        let (s, v) = post(format!(
+            r#"{{"kind":"repository","repository":"{repo}","commit":"{COMMIT}","path":"{path}"}}"#
+        ))
+        .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {v}");
+        assert_eq!(v["error"]["fields"][0]["field"], field, "{path}: {v}");
+        assert_eq!(v["error"]["fields"][0]["code"], code, "{path}: {v}");
+    }
+    // Without the directory, this repository has no lean-toolchain at its root.
+    let (s, v) = post(format!(
+        r#"{{"kind":"repository","repository":"{repo}","commit":"{COMMIT}"}}"#
+    ))
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    let next = v["error"]["fields"][0]["next"].as_str().unwrap_or_default();
+    assert!(next.contains("path"), "{next}");
+
+    // MCP takes the same argument and joins the same candidate.
+    let mcp = a
+        .req(
+            "POST",
+            "/mcp",
+            &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/event-stream"),
+            ],
+            Some(&format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"submit_repository","arguments":{{"repository":"{repo}","commit":"{COMMIT}","path":"lean"}}}}}}"#
+            )),
+        )
+        .await;
+    let body = mcp.body.replace("\\\"", "\"");
+    assert!(body.contains(r#""already_submitted":true"#), "{}", mcp.body);
+
+    // The form sends it too, and a refused directory is shown on its own field.
+    let form = a
+        .req(
+            "POST",
+            "/submit",
+            &[("content-type", "application/x-www-form-urlencoded")],
+            Some(&format!(
+                "kind=repository&repository={}&commit={COMMIT}&path=..%2Fx",
+                repo.replace(':', "%3A").replace('/', "%2F")
+            )),
+        )
+        .await;
+    assert_eq!(form.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(form.body.contains(r#"id="path-err""#), "{}", form.body);
+    assert!(form.body.contains(r#"aria-invalid="true""#));
+    let n: i64 = sqlx::query_scalar("select count(*) from candidates where external_id like $1")
+        .bind(format!("{repo}@%"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1, "only the accepted directory is queued");
+    db.drop().await;
+}
