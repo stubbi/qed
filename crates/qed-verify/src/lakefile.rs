@@ -170,9 +170,7 @@ fn lean_tokens(text: &str) -> Option<Vec<(Tok, bool)>> {
                 i = j + close.len();
                 out.push((Tok::Str(None), first));
             } else {
-                let (t, next) = ident(&cs, i)?;
-                out.push((t, first));
-                i = next;
+                i = ident_or_interpolated(&cs, i, first, &mut out)?;
             }
         } else if c == '\'' {
             // A character literal: `'a'`, `'\n'`, `'\''`, `'\u{3b1}'`.
@@ -201,9 +199,7 @@ fn lean_tokens(text: &str) -> Option<Vec<(Tok, bool)>> {
             }
             out.push((Tok::Other, first));
         } else if id_first(c) || c == '«' {
-            let (t, next) = ident(&cs, i)?;
-            out.push((t, first));
-            i = next;
+            i = ident_or_interpolated(&cs, i, first, &mut out)?;
         } else {
             out.push((Tok::Other, first));
             i += 1;
@@ -213,6 +209,54 @@ fn lean_tokens(text: &str) -> Option<Vec<(Tok, bool)>> {
         }
     }
     Some(out)
+}
+
+/// The identifier that starts at `i`, pushed to `out`, and where it ends. An identifier such as
+/// `s!` or `m!` followed at once by `"` starts an interpolated string, which is pushed as a string
+/// and skipped whole.
+fn ident_or_interpolated(
+    cs: &[char],
+    i: usize,
+    first: bool,
+    out: &mut Vec<(Tok, bool)>,
+) -> Option<usize> {
+    let (t, next) = ident(cs, i)?;
+    let interpolates = matches!(&t, Tok::Ident(p) if p.last().is_some_and(|(s, quoted)| !quoted && s.ends_with('!')));
+    out.push((t, first));
+    if interpolates && cs.get(next) == Some(&'"') {
+        out.push((Tok::Str(None), false));
+        return interpolated_end(cs, next);
+    }
+    Some(next)
+}
+
+/// Where the interpolated string whose `"` is at `i` ends. Its braces hold Lean terms, and a quote
+/// in a term is code: in `s!"{'"'}"` the second `"` is a character literal, not the string's end.
+/// The reader does not follow terms, so a string or a character literal inside the braces gives
+/// `None`. A prime that ends an identifier, as in `{x'}`, is no character literal.
+fn interpolated_end(cs: &[char], mut i: usize) -> Option<usize> {
+    i += 1;
+    let mut depth = 0usize;
+    loop {
+        match (*cs.get(i)?, depth) {
+            ('\\', 0) => {
+                cs.get(i + 1)?;
+                i += 2;
+            }
+            ('"', 0) => return Some(i + 1),
+            ('{', _) => {
+                depth += 1;
+                i += 1;
+            }
+            ('}', d) if d > 0 => {
+                depth -= 1;
+                i += 1;
+            }
+            ('\'', d) if d > 0 && i > 0 && id_rest(cs[i - 1]) => i += 1,
+            ('"' | '\'', d) if d > 0 => return None,
+            _ => i += 1,
+        }
+    }
 }
 
 /// The identifier that starts at `i`, and where it ends: parts joined by dots, each plain or in
@@ -599,6 +643,22 @@ mod tests {
             // A decoy in a quotation or an interpolated string is never the command.
             ("def q := `(package fake)\n", None),
             ("def s := s!\"{\"package fake\"}\"\n", None),
+            // An interpolated string is skipped whole, braces and escapes included. A quote inside
+            // its braces is Lean code, which the reader does not follow, so it gives no name.
+            (
+                "post_update pkg do\n  IO.println s!\"{pkg.name}: \\{ok\\} {x'} package fake\"\npackage right",
+                Some("right"),
+            ),
+            (
+                "def s := s!\"{'\"'}\" ++ \"'\"\npackage real where\ndef decoy := \"\npackage fake\n\"\n-- \"\n",
+                None,
+            ),
+            ("def s := m!\"{\"x\"}\"\npackage right", None),
+            ("def s := s!\"{1}\npackage x", None),
+            (
+                "def s := s!\"it's \\\"{1}\\\"\"\npackage right",
+                Some("right"),
+            ),
             ("@[default_target] package attributed", None),
         ] {
             assert_eq!(from_lean(src).as_deref(), want, "{src:?}");

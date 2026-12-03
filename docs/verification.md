@@ -39,7 +39,8 @@ data, each read without following a link, with a size cap, and never as a reason
   sandbox, after the checkout and before any project code runs, `qed-verify lake-package`
   (`crates/qed-verify/src/lakefile.rs`) reads `lakefile.lean`, or else `lakefile.toml` as Lake
   chooses (256 KiB, a regular file only), and writes the one name it finds, or nothing, to
-  `fetch-tmp/lake-package`. It is given a minute; a reader that fails or times out leaves no file
+  `fetch-tmp/lake-package`. It finds no name in a lakefile it does not fully follow, such as one
+  with a quote inside the braces of an interpolated string (`s!"{'"'}"`), where Lean reads code. It is given a minute; a reader that fails or times out leaves no file
   and a line in the step's log that says so, and the step goes on. The tests run the fetch script
   with stub readers and the subcommand itself, and the project attacks run the whole step, all
   without a sandbox (`Sandbox::None`, on a machine without bubblewrap); the reader has not yet run
