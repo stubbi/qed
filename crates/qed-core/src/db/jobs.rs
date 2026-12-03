@@ -257,17 +257,19 @@ pub async fn release_expired(pool: &PgPool) -> anyhow::Result<u64> {
                    finished_at = case when attempts >= max_attempts then now() else null end,
                    run_after = now(), updated_at = now()
             where state = 'running' and lease_expires_at < now()
-            returning id
+            returning id, state, payload
          ), left_behind as (
             update runs set state = 'abandoned', finished_at = now(), updated_at = now()
             where state = 'running' and job_id in (select id from released)
             returning id
          ), candidates_left as (
+            -- Every part of one statement reads the same snapshot, so the job's new state comes
+            -- from `released`, never from `jobs` (COR2-04).
             update candidates c set
-               state = case when j.state = 'failed' then 'fault' else 'queued' end,
+               state = case when r.state = 'failed' then 'fault' else 'queued' end,
                reason = 'the worker stopped renewing its lease', updated_at = now()
-            from released r join jobs j on j.id = r.id
-            where c.id::text = j.payload->>'candidate' and c.state in ('queued', 'running')
+            from released r
+            where c.id::text = r.payload->>'candidate' and c.state in ('queued', 'running')
             returning c.id
          )
          select count(*) from released",
@@ -477,6 +479,56 @@ mod tests {
             } else {
                 assert_eq!(cand, "queued", "another attempt follows");
             }
+        }
+        // A lease that runs out does the same: on the last attempt the candidate is a fault, never
+        // left queued with nothing to run it (COR2-04).
+        for max_attempts in [1, 2] {
+            let c: Uuid = sqlx::query_scalar(
+                "insert into candidates (source_id, external_id, kind, payload, state)
+                 values ('s', $1, 'pair', '{}', 'running') returning id",
+            )
+            .bind(format!("lease{max_attempts}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let mut j = NewJob::new("verify", json!({"candidate": c.to_string()}));
+            j.max_attempts = max_attempts;
+            let id = enqueue(&pool, j).await.unwrap();
+            claim(&pool, "w", &kinds, &classes, 60)
+                .await
+                .unwrap()
+                .unwrap();
+            let run = Uuid::new_v4();
+            crate::db::runs::create_run(&pool, run, Some(c), Some(id), "pair", "qed", "e")
+                .await
+                .unwrap();
+            sqlx::query(
+                "update jobs set lease_expires_at = now() - interval '1 minute' where id = $1",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert_eq!(release_expired(&pool).await.unwrap(), 1);
+            let (job, cand): (String, String) = sqlx::query_as(
+                "select j.state, c.state from jobs j, candidates c where j.id = $1 and c.id = $2",
+            )
+            .bind(id)
+            .bind(c)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if max_attempts == 1 {
+                assert_eq!((job.as_str(), cand.as_str()), ("failed", "fault"));
+            } else {
+                assert_eq!((job.as_str(), cand.as_str()), ("queued", "queued"));
+            }
+            let run_state: String = sqlx::query_scalar("select state from runs where id = $1")
+                .bind(run)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(run_state, "abandoned");
         }
     }
 

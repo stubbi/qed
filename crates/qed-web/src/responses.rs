@@ -273,8 +273,12 @@ pub struct TheoremRecord {
     pub polarity: Option<String>,
     pub module: Option<String>,
     pub first_verified_at: Option<String>,
+    /// When a run last listed it (verified or conditional). For a `failed` theorem this is the
+    /// pass before the re-check that took it back; the run behind `status` is `verification`,
+    /// with its date in `verification.finished_at`.
     pub last_verified_at: Option<String>,
-    /// Counted kernels that accepted it, of `kernels`.
+    /// Counted kernels of the run behind `status` (`verification`) that accepted it, of
+    /// `kernels`.
     pub kernels_accepted: usize,
     /// Kernels whose verdict counts for its Lean version; `kernel_verdicts` has each one, with
     /// `counts`.

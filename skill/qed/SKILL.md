@@ -87,8 +87,9 @@ minute. A refused call returns `isError` with code `rate_limited`.
   the record proves `statement`.
 - `summary` is one sentence that says what QED verified and when, with the disproof and the
   extra axioms named. Use it, or keep everything it says.
-- Always state the status and the date of the run behind it (`last_verified_at`). For a
-  `conditional` theorem, name its extra axioms. The result holds only if they do.
+- Always state the status and the date of the run behind it (`verification.finished_at`). For a
+  `failed` theorem, `last_verified_at` says when it last passed. For a `conditional` theorem, name
+  its extra axioms. The result holds only if they do.
 - `kernels_accepted` of `kernels` and `kernel_verdicts` say which kernels accepted it. A kernel
   with `counts: false` is advisory: its verdict is recorded and does not decide. Which kernels
   count depends on the Lean version.

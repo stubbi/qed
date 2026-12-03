@@ -17,8 +17,10 @@ async fn pool() -> Option<PgPool> {
         .execute(&admin)
         .await
         .unwrap();
+    // `scripts/dev-db.sh` prints a URL with a query of its own (`?host=…`).
+    let sep = if url.contains('?') { '&' } else { '?' };
     let pool = qed_core::db::connect(
-        &format!("{url}?options=-csearch_path%3D{schema},public"),
+        &format!("{url}{sep}options=-csearch_path%3D{schema},public"),
         4,
         60_000,
     )

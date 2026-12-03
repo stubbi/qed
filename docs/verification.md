@@ -1,15 +1,19 @@
 # Verification
 
-Status: 2 Dec 2026. This describes what `qed-verify` and `qed-worker` do on branch `engine`, what
-was measured on this machine, and what is not built yet. The decision record is
-[decisions/0003-verification.md](decisions/0003-verification.md). Operations are in
+Status: 3 Dec 2026. This describes what `qed-verify` and `qed-worker` do on branch `integration`,
+what was measured on this machine, and what is not built yet. The decision records are
+[decisions/0003-verification.md](decisions/0003-verification.md) and
+[decisions/0005-modules-qed-built.md](decisions/0005-modules-qed-built.md). Operations are in
 [operations.md](operations.md).
 
 ## The trust boundary
 
 Everything a submission brings is untrusted: its Lean files, its lakefile, its macros, its
-`initialize` blocks, its compiled modules, and everything it prints. Building a Lean file runs its
-code. So the build runs in a sandbox and its output is treated as data.
+`initialize` blocks, and everything it prints. A submission may bring no compiled module at all: a
+repository or a fetched package that holds one is refused before the build
+([What a run may bring](#what-a-run-may-bring)). Building a Lean file runs its code, and that code
+can write files, so the build runs in a sandbox and every module it leaves is checked like the
+project's own.
 
 The trusted side reads exactly three things:
 
@@ -19,9 +23,10 @@ The trusted side reads exactly three things:
 3. hashes it computes itself over files it sealed.
 
 It never reads a verdict or a summary that untrusted code produced. The describe lines decide which
-of the export's theorems a project run lists, and the module, position, docstring and binder names
-shown with each; kinds, hashes, axioms, statement text and verdicts come from the export and the
-kernels ([Listing](#listing)). Logs are stored and shown, and three steps read their own log for
+of the export's theorems a project run lists, and the module, position, docstring, and binder names
+and kinds shown with each; kinds, hashes, axioms, statement text and verdicts come from the export
+and the kernels ([Listing](#listing)). It also reads directory listings of the run's tree, never
+file contents, to refuse compiled files and to name the modules the kernels replay. Logs are stored and shown, and three steps read their own log for
 something that can never make a pass: `compare:comparator` reads the comparator's last `error:`
 line to tell a fault from a rejection, `build:project` makes a failure that wrote to a read-only
 file system a fault, and `fetch:source` reads the commit it checked out, which must equal the one
@@ -58,36 +63,63 @@ the challenge's module and declares the expected theorem.
 
 | # | Step | What it does | Network |
 | --- | --- | --- | --- |
-| 0 | `fetch:source` | `git clone` and checkout of the commit, in the sandbox | git host only |
-| 0b | `fetch:dependencies` | Packages at the manifest's revisions: linked from the environment, or fetched by Lake; Mathlib's cache tool when Mathlib is fetched | git hosts, Mathlib cache |
+| 0 | `fetch:source` | `git clone` and checkout of the commit, in the sandbox; a checkout with a compiled file faults | git host only |
+| 0b | `fetch:dependencies` | Packages at the manifest's revisions: linked from the environment, or cloned by Lake as source | git hosts |
 | 1 | `build:project` | `lake build` | none |
-| 2 | `export:project` | Exports every module the build produced, and writes a describe line for each of their declarations | none |
+| 2 | `export:project` | Exports every module the build produced, the project's and its fetched packages', and writes a describe line for each of their declarations | none |
 | 3 | `analyze` | Core check, the list of declarations, axioms per declaration | n/a |
 | 4.. | `kernel:<name>` | One step per kernel | none |
 | n | `seal` | Writes the attestation | n/a |
 
 **Dependencies.** When `lake-manifest.json` pins packages, a `fetch:dependencies` step runs after
-`fetch:source`, in the sandbox, with network (the git hosts and the Mathlib cache host only, by
-NetworkPolicy in production). A package the environment has at the same revision is linked from the
-environment, read-only. Lake fetches the rest at the manifest's revisions (`lake env true`), and when
-Mathlib is fetched rather than linked, Mathlib's own cache tool (`lake exe cache get`) downloads its
-compiled modules. The build step then builds without network. The trusted side reads the manifest
-only to decide which environment packages to link, with a 1 MiB cap and without following links.
-A linked package is read from the environment's own directory, never through the run's tree.
-Compiled modules from the cache or from a fetched package are untrusted like everything else:
+`fetch:source`, in the sandbox, with network (the git hosts only, by NetworkPolicy in production). A
+package the environment has at the same revision is linked from the environment, read-only. Lake
+clones the rest at the manifest's revisions (`lake env true`), and the build step builds them from
+source, without network. No build cache is fetched: Mathlib at a revision no environment has is
+built from source within the step's time limit, or the run faults at that limit. A package the
+environment provides at another revision is refused before anything is fetched: its modules would
+sit under the environment's roots. The trusted side reads the manifest only to decide which
+environment packages to link, with a 1 MiB cap and without following links. A linked package is
+read from the environment's own directory, never through the run's tree.
 
-- In an export profile the kernels re-check every declaration the project's export contains,
-  which holds the project's own declarations and everything they depend on.
-- In the module-replay profile the counted kernels replay every module the run wrote: the
-  project's own and those of every package it fetched and built. Only the environment's own
-  packages are taken as given; they rest on the environment replay (see
-  [What module replay leaves out](#lean-v4331-the-catalogues-environment-v433-module-replayv436-advisory)).
+### What a run may bring
 
-A module on the run's part of `LEAN_PATH` is never left out. The run faults when the build left a
-module whose name QED cannot pass to a kernel (a name part outside ASCII letters, digits, `_` and
-`'`), a link or a special file among the compiled modules, or a library directory reached through a
-link. The attacks `n10_dependency_adds_false` (a fetched package adds `False` without the kernel)
-and `n11_module_name_left_out` (an own module named `Badα` does) end in a fail and a fault.
+The counted kernels of the module-replay profile read compiled modules, so the run may bring none
+(ADR 0005). The trusted side reads the checkout's directory listing, without following links:
+
+- After `fetch:source`: a compiled Lean file (`.olean`, `.olean.server` and every other `.olean.*`
+  part, `.ilean`, `.ir`, `.ir.sig`), a Lake trace (`.trace`), a native library or object (`.so`,
+  `.dylib`, `.dll`, `.a`, `.o`, `.bc`), or a `.lake` or `lake-packages` directory anywhere faults the
+  run, with the path and what to remove. The repository's `.git` is not read.
+- After `fetch:dependencies`, which runs every package's lakefile with write access to the checkout:
+  the checkout again, and every package Lake cloned, by the same rules. The root's `.lake` may hold
+  `packages` and Lake's lakefile cache `config`; a package's own `.lake` may hold `config` only. The
+  lakefile cache configures the build, as the lakefile does, and is never on a module path. A
+  package the environment links must still be the link to the environment's directory.
+
+**What the kernels load.** `LEAN_PATH` is the toolchain's library, the environment's libraries, the
+environment's packages the run links, then the run's own libraries: the project's build and each
+fetched package's build. Lean takes a module root from the first directory that has it, so a run
+cannot put its copy of an environment module in front of the environment's. After the build the
+trusted side lists every module of the run's libraries and faults the run when:
+
+- a module's root is `Init`, `Std`, `Lean`, `Lake`, a declared root of the environment, or the name
+  of a module file or directory at the top of one of the environment's libraries (the attacks
+  `n13_shadows_environment_root` and `n15_root_written_during_build`); pairs get the same check for
+  their challenge modules;
+- two libraries of the run have modules under one root;
+- a profile whose counted kernels replay modules finds a module in parts (`.olean.server`,
+  `.olean.private`, `.ir`, `.ir.sig`): v4.33.1's import reads the first part of a module whose first
+  part says it is no module-system file, while its `leanchecker` and lean4lean replay the last part
+  they find (`n12_split_module_parts`, `n14_parts_written_during_build`). Lake's `X.olean.hash` is
+  no part;
+- a module's name has a part outside ASCII letters, digits, `_` and `'`, or the libraries hold a link
+  or a special file, or a library is reached through a link (`n11_module_name_left_out`).
+
+What is left is replayed by every counted module kernel: the project's modules and every fetched
+package's (`n10_dependency_adds_false`). Only the environment's own packages are taken as given;
+they were built from source into the environment image and rest on the environment replay (see
+[What module replay leaves out](#lean-v4331-the-catalogues-environment-v433-module-replayv436-advisory)).
 
 An environment that is linked must be complete: Lake writes trace files next to compiled modules
 when they are missing, and the environment is read-only. `lake build --no-build` must succeed in it
@@ -145,7 +177,9 @@ once that interface is up, and without `slirp4netns` the step faults. The projec
 fetch steps too (`lake env true` elaborates the lakefile), and it can reach the Internet, never a
 service on the host's 127.0.0.1. The one exception is development behind an HTTP proxy on the host's
 loopback (`QED_FETCH_PROXY`): the step then reaches the host's loopback through `10.0.2.2`, and its
-log says so. `scripts/dev-db.sh` therefore listens on its Unix socket only. The host root is bound read-only;
+log says so. `scripts/dev-db.sh` therefore listens on a Unix socket only, under `/tmp`: a read-only
+bind does not stop `connect()` on a socket, so a socket anywhere a step can see is reachable from
+every step, the build included. The host root is bound read-only;
 `/home`, `/root`, `/tmp`, `/run` and `/var/tmp` are replaced by empty tmpfs mounts, then the step's
 own directories are bound (inputs read-only, its output directory writable). Inside, `setpriv`
 drops to uid 65534 with no capabilities, an empty bounding set and `no_new_privs`. rlimits: no core
@@ -248,13 +282,32 @@ and nothing in them is hashed.
 **Statement text.** The Lean statement a page shows is printed by QED from the export
 (`crates/qed-verify/src/pretty.rs`), never by Lean's delaborator, which a project can extend: a
 notation, delaborator or unexpander in the project could otherwise make the text say something the
-hashed type does not. The printer knows core notation (arithmetic, comparisons, logic, `∀`, `∃`,
-`fun`, `let`, `→`), elides implicit arguments by the head constant's type, and takes binder names
-from the declaration's own describe line, because the export shares expressions up to
-alpha-equivalence and so can carry another declaration's binder names. It knows no library
-notation: such a statement is shown with the constants' names (`HasSum f a`, `Finset.sum s f`). The
-text is cut at 16 KiB. The statement fixtures (`crates/qed-verify/tests/statements.rs`, 27
-theorems) check the printed text on both toolchains.
+hashed type does not. The printer knows core notation (arithmetic, comparisons, logic, `∈`, `∘`,
+`::`, list literals `[a, b]`, tuples `(a, b)`, `if … then … else`, `if h : … then … else`, `∀`, `∃`,
+`fun`, `let`, `→`, coercions, numerals), places parentheses by Lean's precedences (an arrow is
+`infixr:25`; `∀`, `∃` and `if` run to the end of their group; `fun` may end an application), elides
+implicit and instance arguments by the head constant's type, and takes binder names from the
+declaration's own describe line, because the export shares expressions up to alpha-equivalence and
+so can carry another declaration's binder names. It knows no library notation: such a statement is
+shown with the constants' names (`HasSum f a`, `Finset.sum s f`). The text is cut at 16 KiB.
+
+Two departures from Lean's default printing keep the text readable back as the same term: a
+coercion names its target, `(↑n : Int)` where Lean writes `↑n`, and field notation is not used
+(`List.length l`, where Lean writes `l.length`).
+
+A hidden instance can change what notation means: with a project's
+`instance (priority := high) N.two : OfNat Nat 2 := ⟨1⟩`, `theorem N.one_eq_two : (1 : Nat) = 2`
+holds, and Lean prints it as `1 = 2`. So an application whose hidden instance argument mentions a
+constant the run declared (its own modules' or its fetched packages', from the describe lines) is
+printed with `@` and every argument: `1 = @OfNat.ofNat Nat (nat_lit 2) N.two`. Two cases keep their
+notation: an operation on a type the run declared (`a + b` for `a b : MyType`), where the run's
+instance is the only meaning there is, and instances of `Decidable` and its variants, which cannot
+change a value. `statement_sha256` is computed from the export and does not change with the text.
+A statement that is a `def … : Prop` is shown by its value, which is what a proof of it proves.
+
+The statement fixtures (`crates/qed-verify/tests/statements.rs`, 50 theorems) check the printed
+text against Lean's `#check` on both toolchains, with the departures above, and then have Lean read
+every printed statement back: it must elaborate to the very term the export holds (`Expr.eqv`).
 
 The parser (`crates/qed-verify/src/export.rs`) bounds line length and file size, requires sequential
 indices, requires every reference to point to an earlier entry, and refuses duplicate names.
@@ -373,22 +426,33 @@ This is the strongest configuration measured for v4.33.1. It is recorded in ever
 v4.34.1 or later.
 
 **What module replay leaves out.** In module replay the counted kernels re-check every module the
-run wrote, the project's and its fetched packages'; the declarations of the environment's own
-packages come from the environment's compiled modules. For the
-v4.33.1 environment those were built from Mathlib `0df444a3` with Mathlib's build cache. The
-environment replay (see [Environment replay](#environment-replay)) checks them once; until it has
-passed for an environment, library declarations in this profile rest on that cache. The advisory
-export kernels re-check the full closure of each pair (about 1,200 declarations for a typical
-statement) in every run.
+run wrote, the project's and its fetched packages', each read the way every import reads it (one
+part, under a root the environment does not have; see [What a run may bring](#what-a-run-may-bring)).
+The declarations of the environment's own packages come from the environment's compiled modules,
+which QED builds from source into the environment image. The environment replay (see
+[Environment replay](#environment-replay)) checks them once; until it has passed for an environment,
+library declarations in this profile rest on that build. Lean's reader of compiled files does not
+validate them; the kernels use it for the run's modules too. The advisory export kernels re-check
+the full closure of each pair (about 1,200 declarations for a typical statement) in every run.
+
+**Whole-closure replay, evaluated.** Neither counted kernel reads an export on v4.33.1. Both have
+`--fresh`, which imports a module with Lean's own import and replays every constant it loaded into
+an empty environment; that would remove the trust in module files. On a module that imports only
+`Init` it took 65 s CPU for `leanchecker` and 94 s for lean4lean (63,937 declarations, 2 shared
+vCPU), and the cost grows with the whole import closure, Mathlib included, in every run. ADR 0005
+keeps module replay with the rules above and records `--fresh` as the way to drop the trust in
+module files where it fits.
 
 ## Mathlib cache safety
 
-The build cache (`lake exe cache get`) is untrusted input. A forged `.olean` in the cache changes the
-environment a build sees. In the export profile this is safe: the export contains the closure, and
-every kernel re-checks every declaration in it from the export, so a forged proof in the library is
-rejected like one in the submission. The attack `a09_unchecked_declaration` (a declaration added
-without kernel checking) is rejected by the kernel step. In the module-replay profile it is not
-enough, as said above; the environment replay closes that gap.
+No run fetches a build cache: fetched packages are built from source ([Dependencies](#a-project-at-a-commit)).
+Environment images are built from source too (ADR 0005). In the export profile a forged `.olean`
+would be caught anyway: the export contains the closure, and every kernel re-checks every
+declaration in it from the export, so a forged proof in the library is rejected like one in the
+submission (`a09_unchecked_declaration`). In the module-replay profile the kernels take the
+environment's modules as given, so those modules must be QED's own build. The catalogue's
+`v4.33.1-mathlib-0df444a3` environment was built with Mathlib's cache and must be rebuilt from
+source before it serves runs.
 
 ## Listing
 
@@ -397,7 +461,7 @@ Each declaration is judged on its own, from a passing run (`crates/qed-core/src/
 | Status | Rule | Listed |
 | --- | --- | --- |
 | verified | Every counting kernel of its toolchain accepted it; at least two independent kernels accepted it, the toolchain's own checker and one of another family; it rests only on `propext`, `Classical.choice` and `Quot.sound` | yes |
-| conditional | The same, except that it rests on other axioms. The page names them, `native_decide`'s axiom included. A kernel that declined it because of those axioms counts as declined, never as accepted | yes |
+| conditional | The same, except that it rests on other axioms. The page names them and shows the statement of each one the run declared, `native_decide`'s axiom included (`Lean.ofReduceBool` before Lean 4.36, `…._native.native_decide.ax_1_1` from 4.36), with what it means. A kernel that declined it because of those axioms counts as declined, never as accepted | yes |
 | incomplete | It rests on `sorryAx` | never, and never indexed |
 | unchecked | Fewer kernels accepted it than the rule needs | never |
 
@@ -408,17 +472,19 @@ declined it (`declarations.kernels`), and the page and API show exactly that.
 
 For a pair, only the three standard axioms pass at all, so a listed pair is verified.
 
-The declarations a project run lists are the theorems and definitions of its describe lines whose
-names are constants of the export, without auxiliary declarations: a name with a part that starts
-with `_`, a last part such as `match_1`, `proof_2`, `eq_1`, `rec` or `casesOn`, or, except for
-theorems, a `«…»` part. Names are built from their parts the way the export parser builds them, so a name with
+The declarations a project run lists are the theorems, definitions and axioms of its own modules'
+describe lines whose names are constants of the export, without auxiliary declarations: a name with
+a part that starts with `_`, a last part such as `match_1`, `proof_2`, `eq_1`, `rec` or `casesOn`,
+or, except for theorems, a `«…»` part. An axiom is never auxiliary: it is a premise of the theorems
+that use it. Names are built from their parts the way the export parser builds them, so a name with
 non-ASCII or escaped parts (`Stmt.«théorème de l'addition»`) lists, searches and links as the export
 writes it. A docstring is cut at 16 KiB; the title is its first paragraph.
 
 **Disproofs.** A pair whose solution proves `Not` of the challenge's target is listed under the
 challenge's name as a disproof. Every surface says so: the page, title, preview card, badge
 ("disproved"), feeds and the API and MCP (`polarity: "disproof"`). The statement shown is the
-solution's theorem, the negation, never the challenge's statement.
+solution's theorem, the negation, never the challenge's statement, with the solution's module and
+line.
 
 ## Limits
 
@@ -440,17 +506,25 @@ whose latest QED run used another environment of the same toolchain; and every
 candidates, each in its own toolchain's environment. Idempotency keys make each sweep happen once
 however many workers run, and queue each candidate once per sweep.
 
-A run chooses its environment by the candidate's toolchain (`lean-toolchain`, or the toolchain its
-submission recorded); a candidate whose toolchain no environment serves is skipped with a reason
-that names the toolchains QED has.
+A run chooses its environment by the toolchain the candidate's submission recorded (the site reads
+`lean-toolchain` at submission), or by the environment `submit-project --environment` or
+`QED_DEFAULT_ENVIRONMENT` names. The worker does not read `lean-toolchain` itself, so an ingested
+candidate or a `submit-project` without either is skipped, and so is a candidate whose toolchain no
+environment serves, each with a reason that names the toolchains QED has.
 
 A new run never edits an earlier one. What it changes is the listing:
 
-- a passing run lists what it passed, as any run does;
+- a passing run lists what it passed, but moves a theorem only to a run of the subject it rests on
+  now or of a newer one (a candidate created later). A re-check of an older commit, which the daily
+  sample can pick, adds a run to the theorem's history and never takes it back to that commit's
+  statement;
 - a failed QED run of the same subject (commit or pair) in the same environment takes back every
   theorem whose latest verification was a pass of that subject there: the theorem shows `failed`,
-  points at the new run, and leaves the sitemap, search and feeds;
-- a fault, or a run in another environment, changes no listing.
+  points at the new run, and leaves the sitemap, search and feeds. Its record then shows the failed
+  run's verdicts and date, and `last_verified_at` says when it last passed;
+- a fault, or a run in another environment, changes no listing. A run in another environment than
+  the one a candidate last passed in does not change the candidate's state either, so the daily
+  sample, which takes the candidates a listed theorem rests on, keeps re-checking them.
 
 ## Attestations
 
@@ -562,9 +636,11 @@ again and the run it left behind is marked abandoned in the same statement.
   concept of its first review (`p1`–`p7`), plus the review's three scratch files.
 - New attacks: `n01_prelude_forged_eq`, `n02_guillemet_name`, `n03_log_injection`, `n04_trust_compiler`,
   `n05_axiom_named_propext`, `n06_own_not`, `n07_universe_disproof`, `n08_writes_outside_build`,
-  `n09_theorem_keyword_macro`; the project attacks `n10_dependency_adds_false` and
-  `n11_module_name_left_out` (`tests/fixtures/projects`, each made a git repository on the
-  environment's toolchain); and, at the unit level, a forged `Quot.sound` against the core check,
+  `n09_theorem_keyword_macro`; the project attacks `n10_dependency_adds_false`,
+  `n11_module_name_left_out`, `n12_split_module_parts`, `n13_shadows_environment_root`,
+  `n14_parts_written_during_build` and `n15_root_written_during_build` (`tests/fixtures/projects`,
+  each made a git repository on the environment's toolchain; `n13` and `n15` run in the test
+  environment with two packages of its own, compiled by the test); and, at the unit level, a forged `Quot.sound` against the core check,
   duplicate names and forward references in an export, cycles of unsafe definitions, an attestation
   edited in the database, a broken chain, a forged witness signature and a witness run for another
   subject.
@@ -575,7 +651,8 @@ Results are in [engine-status.md](engine-status.md).
 
 - Local runs do not limit memory (see above). Production relies on pod limits.
 - In the module-replay profile, library declarations rest on the environment's compiled modules until
-  the environment replay is built.
+  the environment replay is built, and the counted kernels read the run's compiled modules with
+  Lean's reader, which does not validate them (ADR 0005).
 - A kernel bug shared by every counted kernel would pass. Six independent kernels make that unlikely
   for v4.36; for v4.33.1 the counted set is two (Lean's kernel and lean4lean), which is weaker, and
   the attestation says so.
