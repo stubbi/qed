@@ -1,0 +1,1238 @@
+{
+ "responses": {
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/0e9e601721e330405a477dc7b33965349da9ffe4/LICENSE": {
+   "bytes": 1299,
+   "fetched_at": "2026-12-03T04:04:12Z",
+   "file": "fcfc55b9c584eaf79781.body",
+   "sha256": "1705c0d9e23902f751ba938ff712da181d0f8117f7138be19401d612b95baaeb",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/0e9e601721e330405a477dc7b33965349da9ffe4/submissions/jsp-000827-cyr/lake-manifest.json": {
+   "bytes": 3559,
+   "fetched_at": "2026-12-03T04:04:54Z",
+   "file": "271841ffcf1146e870a2.body",
+   "sha256": "3fc19abc9b336d8992d850cbdd3f8dda11eef59e67721d1c1c6cf89d6eae5ee2",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/0e9e601721e330405a477dc7b33965349da9ffe4/submissions/jsp-000827-cyr/lean-toolchain": {
+   "bytes": 29,
+   "fetched_at": "2026-12-03T04:04:35Z",
+   "file": "ec9e247df54a7b009507.body",
+   "sha256": "cdbc6c372a2b37ad94430a6cec69cedfa4d36f255bfd968773fd91bf7a1746bf",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/137faffa350f15cbeb9b73c03a7382a288b97b1d/LICENSE": {
+   "bytes": 1299,
+   "fetched_at": "2026-12-03T04:04:10Z",
+   "file": "0dc847547d1e02d111b0.body",
+   "sha256": "1705c0d9e23902f751ba938ff712da181d0f8117f7138be19401d612b95baaeb",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/137faffa350f15cbeb9b73c03a7382a288b97b1d/submissions/jsp-000660-cyr/lake-manifest.json": {
+   "bytes": 3560,
+   "fetched_at": "2026-12-03T04:04:54Z",
+   "file": "8ea0e767fa396a6223b4.body",
+   "sha256": "151c17dd52b687709244e132babfd322c6899d88285035b28ae7fb04d6f11c1d",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/137faffa350f15cbeb9b73c03a7382a288b97b1d/submissions/jsp-000660-cyr/lean-toolchain": {
+   "bytes": 29,
+   "fetched_at": "2026-12-03T04:04:32Z",
+   "file": "6e40646cf3e3cb2dc094.body",
+   "sha256": "cdbc6c372a2b37ad94430a6cec69cedfa4d36f255bfd968773fd91bf7a1746bf",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/169af3b2c1a7abe50786e6276c0f56b895823a91/LICENSE": {
+   "bytes": 1299,
+   "fetched_at": "2026-12-03T04:04:08Z",
+   "file": "116b51c232bf486effa6.body",
+   "sha256": "1705c0d9e23902f751ba938ff712da181d0f8117f7138be19401d612b95baaeb",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/169af3b2c1a7abe50786e6276c0f56b895823a91/submissions/jsp-000527-cyr/lake-manifest.json": {
+   "bytes": 3572,
+   "fetched_at": "2026-12-03T04:04:54Z",
+   "file": "81808aac89e21817614d.body",
+   "sha256": "7612a85e246c198b3d5cbe253f90c8af636d18a4e99cd9300d8bf87558cac720",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/169af3b2c1a7abe50786e6276c0f56b895823a91/submissions/jsp-000527-cyr/lean-toolchain": {
+   "bytes": 29,
+   "fetched_at": "2026-12-03T04:04:29Z",
+   "file": "087306e323dc905c7c84.body",
+   "sha256": "cdbc6c372a2b37ad94430a6cec69cedfa4d36f255bfd968773fd91bf7a1746bf",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/19f6269a89a6161bef13b90af62a79de6d9a683a/LICENSE": {
+   "bytes": 1299,
+   "fetched_at": "2026-12-03T04:04:10Z",
+   "file": "905614b656f5773d8c97.body",
+   "sha256": "1705c0d9e23902f751ba938ff712da181d0f8117f7138be19401d612b95baaeb",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/19f6269a89a6161bef13b90af62a79de6d9a683a/submissions/jsp-000620-cyr/lake-manifest.json": {
+   "bytes": 3572,
+   "fetched_at": "2026-12-03T04:04:55Z",
+   "file": "2f638b7463214fc97fd6.body",
+   "sha256": "7612a85e246c198b3d5cbe253f90c8af636d18a4e99cd9300d8bf87558cac720",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/19f6269a89a6161bef13b90af62a79de6d9a683a/submissions/jsp-000620-cyr/lean-toolchain": {
+   "bytes": 29,
+   "fetched_at": "2026-12-03T04:04:31Z",
+   "file": "7dd05a3c6578658d7fa1.body",
+   "sha256": "cdbc6c372a2b37ad94430a6cec69cedfa4d36f255bfd968773fd91bf7a1746bf",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/2398377a9bb59c21ec2ff1f14e049e4753972c79/LICENSE": {
+   "bytes": 1299,
+   "fetched_at": "2026-12-03T04:04:12Z",
+   "file": "c4bb2bec6ffa40d78fbc.body",
+   "sha256": "1705c0d9e23902f751ba938ff712da181d0f8117f7138be19401d612b95baaeb",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/2398377a9bb59c21ec2ff1f14e049e4753972c79/submissions/jsp-000848-cyr/lake-manifest.json": {
+   "bytes": 3582,
+   "fetched_at": "2026-12-03T04:04:55Z",
+   "file": "18465c345de084de1be9.body",
+   "sha256": "2c4425def18aa170e7c9784f2fc7a5a840800bdcd2cc71e01958f1ed24b24464",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/2398377a9bb59c21ec2ff1f14e049e4753972c79/submissions/jsp-000848-cyr/lean-toolchain": {
+   "bytes": 29,
+   "fetched_at": "2026-12-03T04:04:35Z",
+   "file": "295e131c2ec1b14aeba9.body",
+   "sha256": "cdbc6c372a2b37ad94430a6cec69cedfa4d36f255bfd968773fd91bf7a1746bf",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/46ae0c27d3bb808ff4419cf0c88cac7afafa73f1/LICENSE": {
+   "bytes": 1299,
+   "fetched_at": "2026-12-03T04:04:04Z",
+   "file": "406ce8b1e004634bc1cc.body",
+   "sha256": "1705c0d9e23902f751ba938ff712da181d0f8117f7138be19401d612b95baaeb",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/46ae0c27d3bb808ff4419cf0c88cac7afafa73f1/submissions/jsp-000285-cyr/lake-manifest.json": {
+   "bytes": 3153,
+   "fetched_at": "2026-12-03T04:04:55Z",
+   "file": "e9c972cb627b938ff5a1.body",
+   "sha256": "eae8b2572e2e8ac015b13f2c30a0f7beb9b2a2a338ec87ef46342aa302d807fe",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/46ae0c27d3bb808ff4419cf0c88cac7afafa73f1/submissions/jsp-000285-cyr/lean-toolchain": {
+   "bytes": 25,
+   "fetched_at": "2026-12-03T04:04:23Z",
+   "file": "2510bd64284bbeabb2af.body",
+   "sha256": "302cd63c54178885b89e669f33b38f12f4dd7ae7e5cac537b3203e3768d8fb2b",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/566c5b9b083ebcdbe5e256ceb59f79472a36a41e/LICENSE": {
+   "bytes": 1299,
+   "fetched_at": "2026-12-03T04:04:08Z",
+   "file": "db98a0a5b8092cb75d4c.body",
+   "sha256": "1705c0d9e23902f751ba938ff712da181d0f8117f7138be19401d612b95baaeb",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/566c5b9b083ebcdbe5e256ceb59f79472a36a41e/submissions/jsp-000511-cyr/lake-manifest.json": {
+   "bytes": 3572,
+   "fetched_at": "2026-12-03T04:04:56Z",
+   "file": "2ba4b7b02b858777a45b.body",
+   "sha256": "7612a85e246c198b3d5cbe253f90c8af636d18a4e99cd9300d8bf87558cac720",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/566c5b9b083ebcdbe5e256ceb59f79472a36a41e/submissions/jsp-000511-cyr/lean-toolchain": {
+   "bytes": 29,
+   "fetched_at": "2026-12-03T04:04:29Z",
+   "file": "0e8af8cff9b04614940a.body",
+   "sha256": "cdbc6c372a2b37ad94430a6cec69cedfa4d36f255bfd968773fd91bf7a1746bf",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/791bf61df4366b60b6b47b9e062661ee65b3143b/LICENSE": {
+   "bytes": 1299,
+   "fetched_at": "2026-12-03T04:04:15Z",
+   "file": "04cd6dae9a88f5aa8840.body",
+   "sha256": "1705c0d9e23902f751ba938ff712da181d0f8117f7138be19401d612b95baaeb",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/791bf61df4366b60b6b47b9e062661ee65b3143b/submissions/jsp-000936-cyr/lake-manifest.json": {
+   "bytes": 3535,
+   "fetched_at": "2026-12-03T04:04:56Z",
+   "file": "a7f7bdedc7e9e4ed9f59.body",
+   "sha256": "e2daf47a8ffb75d992991c481c5dc9d26b57b9b6a634917ef322b428b807c707",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/791bf61df4366b60b6b47b9e062661ee65b3143b/submissions/jsp-000936-cyr/lean-toolchain": {
+   "bytes": 25,
+   "fetched_at": "2026-12-03T04:04:38Z",
+   "file": "ad71cb33ba16a5c1e5d5.body",
+   "sha256": "d55ca0039a5479db5b38919d005b2c427b89b3be4f0184a20f2f4eae931f5bdb",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/7d38593f55eb49c6854a4d0b2fc7bee33f33e4a9/LICENSE": {
+   "bytes": 1299,
+   "fetched_at": "2026-12-03T04:04:05Z",
+   "file": "f10daa31b15730c98f58.body",
+   "sha256": "1705c0d9e23902f751ba938ff712da181d0f8117f7138be19401d612b95baaeb",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/7d38593f55eb49c6854a4d0b2fc7bee33f33e4a9/submissions/jsp-000360-cyr/lake-manifest.json": {
+   "bytes": 3571,
+   "fetched_at": "2026-12-03T04:04:57Z",
+   "file": "445d7ab96c75ea986a67.body",
+   "sha256": "9a1f021ae8a9ad7410b99af13a6000e06aa62cbe45c8ad734e55892e5773c035",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/7d38593f55eb49c6854a4d0b2fc7bee33f33e4a9/submissions/jsp-000360-cyr/lean-toolchain": {
+   "bytes": 29,
+   "fetched_at": "2026-12-03T04:04:25Z",
+   "file": "23da22d9eabb4429201f.body",
+   "sha256": "cdbc6c372a2b37ad94430a6cec69cedfa4d36f255bfd968773fd91bf7a1746bf",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/7e05ab7a1f3defe48d72d6af17a66c9d6a57567e/LICENSE": {
+   "bytes": 1299,
+   "fetched_at": "2026-12-03T04:04:15Z",
+   "file": "55514de2a9c0fd5c724b.body",
+   "sha256": "1705c0d9e23902f751ba938ff712da181d0f8117f7138be19401d612b95baaeb",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/7e05ab7a1f3defe48d72d6af17a66c9d6a57567e/submissions/jsp-000952-cyr/lake-manifest.json": {
+   "bytes": 3560,
+   "fetched_at": "2026-12-03T04:04:57Z",
+   "file": "e24f7ddea666643b1ca5.body",
+   "sha256": "866a3636cd9b4f11139ef558483b7d267c9fd208037cd61bc73c55a1c330b41f",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/7e05ab7a1f3defe48d72d6af17a66c9d6a57567e/submissions/jsp-000952-cyr/lean-toolchain": {
+   "bytes": 29,
+   "fetched_at": "2026-12-03T04:04:38Z",
+   "file": "c8753b33d3ae387df115.body",
+   "sha256": "cdbc6c372a2b37ad94430a6cec69cedfa4d36f255bfd968773fd91bf7a1746bf",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/8c4f1b2b4b9d1e7fb872340b7ae88dde5e862097/LICENSE": {
+   "bytes": 1299,
+   "fetched_at": "2026-12-03T04:04:04Z",
+   "file": "c3daf794e356217e779f.body",
+   "sha256": "1705c0d9e23902f751ba938ff712da181d0f8117f7138be19401d612b95baaeb",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/8c4f1b2b4b9d1e7fb872340b7ae88dde5e862097/submissions/jsp-000264-cyr/lake-manifest.json": {
+   "bytes": 3572,
+   "fetched_at": "2026-12-03T04:04:57Z",
+   "file": "592c0b37a8b18b487bf9.body",
+   "sha256": "7612a85e246c198b3d5cbe253f90c8af636d18a4e99cd9300d8bf87558cac720",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/8c4f1b2b4b9d1e7fb872340b7ae88dde5e862097/submissions/jsp-000264-cyr/lean-toolchain": {
+   "bytes": 29,
+   "fetched_at": "2026-12-03T04:04:22Z",
+   "file": "88a87a83a822bcaf21bb.body",
+   "sha256": "cdbc6c372a2b37ad94430a6cec69cedfa4d36f255bfd968773fd91bf7a1746bf",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/bb7c6ed15ed8c2cf8b7a2be0e9388871cb16d59c/LICENSE": {
+   "bytes": 1299,
+   "fetched_at": "2026-12-03T04:04:09Z",
+   "file": "96cfe0f7dc1a88f26d7d.body",
+   "sha256": "1705c0d9e23902f751ba938ff712da181d0f8117f7138be19401d612b95baaeb",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/bb7c6ed15ed8c2cf8b7a2be0e9388871cb16d59c/submissions/jsp-000573-cyr/lake-manifest.json": {
+   "bytes": 3572,
+   "fetched_at": "2026-12-03T04:04:58Z",
+   "file": "04baf732552f4fc4ad1b.body",
+   "sha256": "7612a85e246c198b3d5cbe253f90c8af636d18a4e99cd9300d8bf87558cac720",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/bb7c6ed15ed8c2cf8b7a2be0e9388871cb16d59c/submissions/jsp-000573-cyr/lean-toolchain": {
+   "bytes": 29,
+   "fetched_at": "2026-12-03T04:04:30Z",
+   "file": "5654877754784947f922.body",
+   "sha256": "cdbc6c372a2b37ad94430a6cec69cedfa4d36f255bfd968773fd91bf7a1746bf",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/be3461dd89a6509c62a96ae201a41b36afa8cfa6/LICENSE": {
+   "bytes": 1299,
+   "fetched_at": "2026-12-03T04:04:13Z",
+   "file": "ab256c3d41ce67fe5516.body",
+   "sha256": "1705c0d9e23902f751ba938ff712da181d0f8117f7138be19401d612b95baaeb",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/be3461dd89a6509c62a96ae201a41b36afa8cfa6/submissions/jsp-000849-cyr/lake-manifest.json": {
+   "bytes": 3569,
+   "fetched_at": "2026-12-03T04:04:58Z",
+   "file": "d26d6f6573109a218ab0.body",
+   "sha256": "aa4023877eed3a9fb95e0b795bf7fa5e53e0abe38be97aef82f3193b957af769",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/CollinYuanjieRen/awards/be3461dd89a6509c62a96ae201a41b36afa8cfa6/submissions/jsp-000849-cyr/lean-toolchain": {
+   "bytes": 29,
+   "fetched_at": "2026-12-03T04:04:36Z",
+   "file": "e5d495ef224e33aca12e.body",
+   "sha256": "cdbc6c372a2b37ad94430a6cec69cedfa4d36f255bfd968773fd91bf7a1746bf",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/Hanziwww/erdos260/1f2baf4547f2c2805cdd160611b0b983f43941aa/Erdos260/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:21Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/Hanziwww/erdos260/1f2baf4547f2c2805cdd160611b0b983f43941aa/LICENSE": {
+   "bytes": 1065,
+   "fetched_at": "2026-12-03T04:04:03Z",
+   "file": "95a05b0af97351325477.body",
+   "sha256": "00cc325e7f6d0e91c85a58355f3f2db79eec15b2284b5720ab72fff5ecd56dfa",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/Hanziwww/erdos260/1f2baf4547f2c2805cdd160611b0b983f43941aa/lake-manifest.json": {
+   "bytes": 3142,
+   "fetched_at": "2026-12-03T04:05:07Z",
+   "file": "c2ca774c848279cb2e53.body",
+   "sha256": "214a329b53217d91656e3b02e046dee36fd6eca331e2dbb8ed078e117c53b97f",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/Hanziwww/erdos260/1f2baf4547f2c2805cdd160611b0b983f43941aa/lean-toolchain": {
+   "bytes": 25,
+   "fetched_at": "2026-12-03T04:04:44Z",
+   "file": "c20912118604b920bf98.body",
+   "sha256": "2773c517aa90b66ea8a2c52bddddf84393157797f8341be0df45294fff7fd32e",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/MendozaLab/erdos-experiments/09f72c57ed2d98906b9cf03bff2091f6fe73807f/LICENSE": {
+   "bytes": 11357,
+   "fetched_at": "2026-12-03T04:04:07Z",
+   "file": "9196864ed16cafd2a834.body",
+   "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/MendozaLab/erdos-experiments/09f72c57ed2d98906b9cf03bff2091f6fe73807f/proofs/erdos604/Erdos604Proof/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:28Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/MendozaLab/erdos-experiments/09f72c57ed2d98906b9cf03bff2091f6fe73807f/proofs/erdos604/lake-manifest.json": {
+   "bytes": 3564,
+   "fetched_at": "2026-12-03T04:05:07Z",
+   "file": "202ff605ada17ee7071f.body",
+   "sha256": "31ae658faa1e8dae75273b887e43661a894a84acc0ca2facebaadc3e9a105685",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/MendozaLab/erdos-experiments/09f72c57ed2d98906b9cf03bff2091f6fe73807f/proofs/erdos604/lean-toolchain": {
+   "bytes": 25,
+   "fetched_at": "2026-12-03T04:04:49Z",
+   "file": "7117375076d60fc21e2a.body",
+   "sha256": "3aac669c7a910ec2389f4e4f921b605adf6ebf2d1e0c9b9cd0be4d33f3f5db71",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/SamPetkov/Erdos/22a2c9fd635c613113dab5c54414b7cd35d8eb58/625/formalization/lake-manifest.json": {
+   "bytes": 3126,
+   "fetched_at": "2026-12-03T04:04:58Z",
+   "file": "657db32eb05ec137b353.body",
+   "sha256": "2d44c1423a5b32897c583a81237ccce01d4a8ab48d6a1d4ac85f7fc47c17e3d9",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/SamPetkov/Erdos/22a2c9fd635c613113dab5c54414b7cd35d8eb58/625/formalization/lean-toolchain": {
+   "bytes": 25,
+   "fetched_at": "2026-12-03T04:04:28Z",
+   "file": "b07d1131cb48b91bac5d.body",
+   "sha256": "efac0b94923b2d8b6840cd35be9177ad0fc5ab2332f4f4311c98712cee92fdee",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/SamPetkov/Erdos/22a2c9fd635c613113dab5c54414b7cd35d8eb58/LICENSE": {
+   "bytes": 18658,
+   "fetched_at": "2026-12-03T04:04:08Z",
+   "file": "b5f16592d38e83c3726b.body",
+   "sha256": "f5b745ef98087f531e719ee8ca6a96809444573ecc7173c6fa68eaad39b3cc3f",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/ShouqiaoW/erdos/61325b10bbdc29f4fb5e0618b414b9f2189333ad/COPYING": {
+   "fetched_at": "2026-12-03T04:05:15Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/ShouqiaoW/erdos/61325b10bbdc29f4fb5e0618b414b9f2189333ad/LICENCE": {
+   "fetched_at": "2026-12-03T04:05:03Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/ShouqiaoW/erdos/61325b10bbdc29f4fb5e0618b414b9f2189333ad/LICENSE": {
+   "fetched_at": "2026-12-03T04:04:05Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/ShouqiaoW/erdos/61325b10bbdc29f4fb5e0618b414b9f2189333ad/LICENSE.md": {
+   "fetched_at": "2026-12-03T04:04:24Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/ShouqiaoW/erdos/61325b10bbdc29f4fb5e0618b414b9f2189333ad/LICENSE.txt": {
+   "fetched_at": "2026-12-03T04:04:45Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/cadamcat/equal-divisor-sums-lean4/6280393739de142f3c54160ce7083110ed55f194/Erdos824/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:33Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/cadamcat/equal-divisor-sums-lean4/6280393739de142f3c54160ce7083110ed55f194/LICENSE": {
+   "bytes": 11357,
+   "fetched_at": "2026-12-03T04:04:11Z",
+   "file": "d1249838f4fbb1c95323.body",
+   "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/cadamcat/equal-divisor-sums-lean4/6280393739de142f3c54160ce7083110ed55f194/lake-manifest.json": {
+   "bytes": 14927,
+   "fetched_at": "2026-12-03T04:05:08Z",
+   "file": "eb5b143290f2f308eab9.body",
+   "sha256": "34d42e63834a0687bec34305c957e7d6aa355bc51e0236f419daa1f29b92a2d2",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/cadamcat/equal-divisor-sums-lean4/6280393739de142f3c54160ce7083110ed55f194/lean-toolchain": {
+   "bytes": 25,
+   "fetched_at": "2026-12-03T04:04:51Z",
+   "file": "6245ad1f2b374fb21438.body",
+   "sha256": "d5edba4e4b8faad9c1baeadb265716d20d03be4d1a2647dc5e35b0c0325bea7b",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/cadamcat/hindman-sums-products-lean4/3064cac5f9133a968482886ab1c7a1d69c16207f/LICENSE": {
+   "bytes": 11357,
+   "fetched_at": "2026-12-03T04:04:02Z",
+   "file": "3b4ac1465e2f6fa5cb4b.body",
+   "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/cadamcat/hindman-sums-products-lean4/3064cac5f9133a968482886ab1c7a1d69c16207f/audit/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:19Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/cadamcat/hindman-sums-products-lean4/3064cac5f9133a968482886ab1c7a1d69c16207f/lake-manifest.json": {
+   "bytes": 14938,
+   "fetched_at": "2026-12-03T04:05:08Z",
+   "file": "9566e644a471a0e2f902.body",
+   "sha256": "9f9086d44658357771ff4b6e091d1304b61aa388d55fe4e7319db3dbeb78217f",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/cadamcat/hindman-sums-products-lean4/3064cac5f9133a968482886ab1c7a1d69c16207f/lean-toolchain": {
+   "bytes": 25,
+   "fetched_at": "2026-12-03T04:04:42Z",
+   "file": "f0c03154c554daba79b2.body",
+   "sha256": "d5edba4e4b8faad9c1baeadb265716d20d03be4d1a2647dc5e35b0c0325bea7b",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/cadamcat/hypercube-ramsey-lean4/ad206e1bf8240c28b538dfe72f10364cbc1591da/HypercubeRamsey/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:19Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/cadamcat/hypercube-ramsey-lean4/ad206e1bf8240c28b538dfe72f10364cbc1591da/LICENSE": {
+   "bytes": 11357,
+   "fetched_at": "2026-12-03T04:04:02Z",
+   "file": "ffd0353de333ceffc6d9.body",
+   "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/cadamcat/hypercube-ramsey-lean4/ad206e1bf8240c28b538dfe72f10364cbc1591da/lake-manifest.json": {
+   "bytes": 15313,
+   "fetched_at": "2026-12-03T04:05:08Z",
+   "file": "5bfe563d235737c4ecfd.body",
+   "sha256": "ed4fa7d2e9f753e40cd5ef1e0a7a0d25e5f0131a01ee7f9da54002b982e50453",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/cadamcat/hypercube-ramsey-lean4/ad206e1bf8240c28b538dfe72f10364cbc1591da/lean-toolchain": {
+   "bytes": 25,
+   "fetched_at": "2026-12-03T04:04:43Z",
+   "file": "be835dbac7ad5a7bf420.body",
+   "sha256": "d5edba4e4b8faad9c1baeadb265716d20d03be4d1a2647dc5e35b0c0325bea7b",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/cadamcat/totient-fibers-lean4/dfce35707a67fce7362cb2bd95af8b80a0b0373e/Erdos821/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:32Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/cadamcat/totient-fibers-lean4/dfce35707a67fce7362cb2bd95af8b80a0b0373e/LICENSE": {
+   "bytes": 11357,
+   "fetched_at": "2026-12-03T04:04:11Z",
+   "file": "3cbd04f0e9168bfad052.body",
+   "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/cadamcat/totient-fibers-lean4/dfce35707a67fce7362cb2bd95af8b80a0b0373e/lake-manifest.json": {
+   "bytes": 14927,
+   "fetched_at": "2026-12-03T04:05:09Z",
+   "file": "895974fff6d9b112274d.body",
+   "sha256": "8df0747916e81c4d13f3ed226a6ffa5dd04760ffc13668241d603a3595c634cf",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/cadamcat/totient-fibers-lean4/dfce35707a67fce7362cb2bd95af8b80a0b0373e/lean-toolchain": {
+   "bytes": 25,
+   "fetched_at": "2026-12-03T04:04:50Z",
+   "file": "ac7c18e7e6f73d6f3bf1.body",
+   "sha256": "d5edba4e4b8faad9c1baeadb265716d20d03be4d1a2647dc5e35b0c0325bea7b",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/chreia/erdos-522/03b373231dea614a8476aa0ab6623c15166cebf5/LICENSE": {
+   "bytes": 11347,
+   "fetched_at": "2026-12-03T04:04:06Z",
+   "file": "a0c6dd16cd008d01ceb8.body",
+   "sha256": "a0fb1a8e603b69b8ac2902ac2739eaac481b4287af54ef79851ad29aad84c37c",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/chreia/erdos-522/03b373231dea614a8476aa0ab6623c15166cebf5/lean/Erdos522/Probability/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:26Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/chreia/erdos-522/03b373231dea614a8476aa0ab6623c15166cebf5/lean/Erdos522/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:47Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/chreia/erdos-522/03b373231dea614a8476aa0ab6623c15166cebf5/lean/lake-manifest.json": {
+   "bytes": 3549,
+   "fetched_at": "2026-12-03T04:05:17Z",
+   "file": "1fe2f536bd4ce1be8299.body",
+   "sha256": "e290d0f21d796525284e3d768d1a00e2cbd1deb6f1ac5909fb94ecafa3d88bc2",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/chreia/erdos-522/03b373231dea614a8476aa0ab6623c15166cebf5/lean/lean-toolchain": {
+   "bytes": 25,
+   "fetched_at": "2026-12-03T04:05:04Z",
+   "file": "c319c3a4f7ae97697de5.body",
+   "sha256": "8733782dc070a99b312039cda424f601b80f3be6f6f512627da5ba25adc27632",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/crabsatellite/erdos-1212-visible-lattice-path/400001f0847afe36a26c588d34445210dbdc116e/LICENSE": {
+   "fetched_at": "2026-12-03T04:04:16Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/crabsatellite/erdos-1212-visible-lattice-path/400001f0847afe36a26c588d34445210dbdc116e/LICENSE.md": {
+   "bytes": 359,
+   "fetched_at": "2026-12-03T04:04:39Z",
+   "file": "d8fe4a12fb03d4d364cf.body",
+   "sha256": "141ffc7e26d530d985ddab8535db0e22493df5753823caba1669afea733581bc",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/crabsatellite/erdos-1212-visible-lattice-path/400001f0847afe36a26c588d34445210dbdc116e/kernel/Erdos1212Kernel/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:53Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/crabsatellite/erdos-1212-visible-lattice-path/400001f0847afe36a26c588d34445210dbdc116e/kernel/lake-manifest.json": {
+   "bytes": 3242,
+   "fetched_at": "2026-12-03T04:05:18Z",
+   "file": "0b59055bdd5cb551b392.body",
+   "sha256": "2091eeda9fbf13a81874b078683b2bc4eb53a5332231ff1aabcf457c3f478e1c",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/crabsatellite/erdos-1212-visible-lattice-path/400001f0847afe36a26c588d34445210dbdc116e/kernel/lean-toolchain": {
+   "bytes": 29,
+   "fetched_at": "2026-12-03T04:05:06Z",
+   "file": "fc4eb0e68bfa2dc10e51.body",
+   "sha256": "ce4c4e3d87434b9663f46de25ce34b48a0cf0d392e0a320a0787b4674a2d7b61",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/ekalvi/erdos-193/af8e6ef0da8e30f5e5702859ab4c14bef0d676b2/COPYING": {
+   "fetched_at": "2026-12-03T04:05:15Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/ekalvi/erdos-193/af8e6ef0da8e30f5e5702859ab4c14bef0d676b2/LICENCE": {
+   "fetched_at": "2026-12-03T04:05:03Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/ekalvi/erdos-193/af8e6ef0da8e30f5e5702859ab4c14bef0d676b2/LICENSE": {
+   "fetched_at": "2026-12-03T04:04:02Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/ekalvi/erdos-193/af8e6ef0da8e30f5e5702859ab4c14bef0d676b2/LICENSE.md": {
+   "fetched_at": "2026-12-03T04:04:20Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/ekalvi/erdos-193/af8e6ef0da8e30f5e5702859ab4c14bef0d676b2/LICENSE.txt": {
+   "fetched_at": "2026-12-03T04:04:43Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/ericlisg/erdos550-lean/6624ede70821f095eaee49865448af4e4f8c421c/COPYING": {
+   "fetched_at": "2026-12-03T04:05:16Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/ericlisg/erdos550-lean/6624ede70821f095eaee49865448af4e4f8c421c/LICENCE": {
+   "fetched_at": "2026-12-03T04:05:05Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/ericlisg/erdos550-lean/6624ede70821f095eaee49865448af4e4f8c421c/LICENSE": {
+   "fetched_at": "2026-12-03T04:04:07Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/ericlisg/erdos550-lean/6624ede70821f095eaee49865448af4e4f8c421c/LICENSE.md": {
+   "fetched_at": "2026-12-03T04:04:28Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/ericlisg/erdos550-lean/6624ede70821f095eaee49865448af4e4f8c421c/LICENSE.txt": {
+   "fetched_at": "2026-12-03T04:04:48Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/gotrevor/lean-gallery/a834bbad2f36eedcc16066b2bc4da49f98ab5b85/LICENSE": {
+   "bytes": 11357,
+   "fetched_at": "2026-12-03T04:04:05Z",
+   "file": "ad95e6ba1e2abe0a76d8.body",
+   "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/gotrevor/lean-gallery/a834bbad2f36eedcc16066b2bc4da49f98ab5b85/LeanGallery/NumberTheory/Erdos482/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:25Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/gotrevor/lean-gallery/a834bbad2f36eedcc16066b2bc4da49f98ab5b85/LeanGallery/NumberTheory/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:46Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/gotrevor/lean-gallery/a834bbad2f36eedcc16066b2bc4da49f98ab5b85/LeanGallery/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:05:04Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/gotrevor/lean-gallery/a834bbad2f36eedcc16066b2bc4da49f98ab5b85/lake-manifest.json": {
+   "bytes": 3199,
+   "fetched_at": "2026-12-03T04:05:19Z",
+   "file": "550d03e7a75f775186a4.body",
+   "sha256": "82f822bf78ebb73c7123020ada2986849a4d18303cb4186f3a76c36a479ea477",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/gotrevor/lean-gallery/a834bbad2f36eedcc16066b2bc4da49f98ab5b85/lean-toolchain": {
+   "bytes": 25,
+   "fetched_at": "2026-12-03T04:05:16Z",
+   "file": "68a02f9bddeaed6118b7.body",
+   "sha256": "3aac669c7a910ec2389f4e4f921b605adf6ebf2d1e0c9b9cd0be4d33f3f5db71",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/gotrevor/lean-gallery/efc72e14c2030842a44dbc7e42850981886fdd03/LICENSE": {
+   "bytes": 11357,
+   "fetched_at": "2026-12-03T04:04:14Z",
+   "file": "2f50b4298af4e20b0062.body",
+   "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/gotrevor/lean-gallery/efc72e14c2030842a44dbc7e42850981886fdd03/LeanGallery/NumberTheory/Erdos1050/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:37Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/gotrevor/lean-gallery/efc72e14c2030842a44dbc7e42850981886fdd03/LeanGallery/NumberTheory/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:52Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/gotrevor/lean-gallery/efc72e14c2030842a44dbc7e42850981886fdd03/LeanGallery/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:05:06Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/gotrevor/lean-gallery/efc72e14c2030842a44dbc7e42850981886fdd03/lake-manifest.json": {
+   "bytes": 3199,
+   "fetched_at": "2026-12-03T04:05:19Z",
+   "file": "b93f7071570eebedf418.body",
+   "sha256": "82f822bf78ebb73c7123020ada2986849a4d18303cb4186f3a76c36a479ea477",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/gotrevor/lean-gallery/efc72e14c2030842a44dbc7e42850981886fdd03/lean-toolchain": {
+   "bytes": 25,
+   "fetched_at": "2026-12-03T04:05:17Z",
+   "file": "9f955bda10e0ccc30c71.body",
+   "sha256": "3aac669c7a910ec2389f4e4f921b605adf6ebf2d1e0c9b9cd0be4d33f3f5db71",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/iiis-lean/Erdos1025/30a98247750d691ba76dda074b80b7465a229036/LICENSE": {
+   "bytes": 11358,
+   "fetched_at": "2026-12-03T04:04:13Z",
+   "file": "e121cd2bc921d8d95911.body",
+   "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/iiis-lean/Erdos1025/30a98247750d691ba76dda074b80b7465a229036/lake-manifest.json": {
+   "bytes": 3213,
+   "fetched_at": "2026-12-03T04:04:59Z",
+   "file": "b225aa34c381ffbbdf29.body",
+   "sha256": "99e12f33e6a28f2327843ea73954262827168be45498ab45ae2ad01df9ae83e1",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/iiis-lean/Erdos1025/30a98247750d691ba76dda074b80b7465a229036/lean-toolchain": {
+   "bytes": 25,
+   "fetched_at": "2026-12-03T04:04:36Z",
+   "file": "d7f1ed81a5d5eff2344b.body",
+   "sha256": "2773c517aa90b66ea8a2c52bddddf84393157797f8341be0df45294fff7fd32e",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/0917cd01090b52088aa82b09c8c84689047b8171/LICENSE": {
+   "bytes": 1067,
+   "fetched_at": "2026-12-03T04:04:14Z",
+   "file": "87dc9de3efcb3647db74.body",
+   "sha256": "c79bfb397f7c2b17f1d45dc97bb224e01773dba31da0fb8c47ca55bf92b64697",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/0917cd01090b52088aa82b09c8c84689047b8171/erdos-1054/lake-manifest.json": {
+   "bytes": 3553,
+   "fetched_at": "2026-12-03T04:04:59Z",
+   "file": "7224132d64b35da28449.body",
+   "sha256": "36ddd9a23c40f9cde891dd20f727e6b208c0c893729bc0c50c8253e32c2b5a46",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/0917cd01090b52088aa82b09c8c84689047b8171/erdos-1054/lean-toolchain": {
+   "bytes": 29,
+   "fetched_at": "2026-12-03T04:04:37Z",
+   "file": "e2da99c11a4950bb5bf8.body",
+   "sha256": "8dc8d6f560141069d9073e370611716ef77ada0da8ffa37e2149f44b2e63ac7a",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/1571a487465fb6a87f92dcc46f1bd71b0846c413/LICENSE": {
+   "bytes": 1067,
+   "fetched_at": "2026-12-03T04:04:12Z",
+   "file": "020323601841b87beadf.body",
+   "sha256": "c79bfb397f7c2b17f1d45dc97bb224e01773dba31da0fb8c47ca55bf92b64697",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/1571a487465fb6a87f92dcc46f1bd71b0846c413/erdos-973/lake-manifest.json": {
+   "bytes": 3564,
+   "fetched_at": "2026-12-03T04:04:59Z",
+   "file": "446151448ae04da119e3.body",
+   "sha256": "341f51d6db4584167da6de37148eb8f066fd521b3129a2b253c54f27afb96a2d",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/1571a487465fb6a87f92dcc46f1bd71b0846c413/erdos-973/lean-toolchain": {
+   "bytes": 25,
+   "fetched_at": "2026-12-03T04:04:35Z",
+   "file": "d155c582b536a58620cf.body",
+   "sha256": "3aac669c7a910ec2389f4e4f921b605adf6ebf2d1e0c9b9cd0be4d33f3f5db71",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/1f6f15be04f783cf5fabcf7f8477b4d8c03c685c/LICENSE": {
+   "bytes": 11357,
+   "fetched_at": "2026-12-03T04:04:00Z",
+   "file": "4bfb95d1b7afe1695b11.body",
+   "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/1f6f15be04f783cf5fabcf7f8477b4d8c03c685c/erdos-58/Proofs/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:17Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/1f6f15be04f783cf5fabcf7f8477b4d8c03c685c/erdos-58/lake-manifest.json": {
+   "bytes": 3544,
+   "fetched_at": "2026-12-03T04:05:09Z",
+   "file": "8dacec4ca2f0066492f1.body",
+   "sha256": "8c9dc6cec73321076bcc12e8f424d33a47f2b11c5341e20513266f4dd9209154",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/1f6f15be04f783cf5fabcf7f8477b4d8c03c685c/erdos-58/lean-toolchain": {
+   "bytes": 29,
+   "fetched_at": "2026-12-03T04:04:40Z",
+   "file": "a2df84cbd31e3234676f.body",
+   "sha256": "8dc8d6f560141069d9073e370611716ef77ada0da8ffa37e2149f44b2e63ac7a",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/54f272582dd71321ab9d458663d675edd3d0a463/LICENSE": {
+   "bytes": 1067,
+   "fetched_at": "2026-12-03T04:04:09Z",
+   "file": "1bcece36d55123bdb4c4.body",
+   "sha256": "c79bfb397f7c2b17f1d45dc97bb224e01773dba31da0fb8c47ca55bf92b64697",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/54f272582dd71321ab9d458663d675edd3d0a463/erdos-689/lake-manifest.json": {
+   "bytes": 3564,
+   "fetched_at": "2026-12-03T04:05:00Z",
+   "file": "2c03b1a46f46318f68e1.body",
+   "sha256": "ea390ccc9bd735cc9dc40ec2eb6b541bc38527ed4ead0e80b88a74ee5a5e8a0e",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/54f272582dd71321ab9d458663d675edd3d0a463/erdos-689/lean-toolchain": {
+   "bytes": 25,
+   "fetched_at": "2026-12-03T04:04:30Z",
+   "file": "8e6034c7f02d814313d7.body",
+   "sha256": "3aac669c7a910ec2389f4e4f921b605adf6ebf2d1e0c9b9cd0be4d33f3f5db71",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/7caa4144741e10f96cf79d6f7313a0efd9a18b67/LICENSE": {
+   "bytes": 1067,
+   "fetched_at": "2026-12-03T04:04:06Z",
+   "file": "f3710b4972580690a5a6.body",
+   "sha256": "c79bfb397f7c2b17f1d45dc97bb224e01773dba31da0fb8c47ca55bf92b64697",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/7caa4144741e10f96cf79d6f7313a0efd9a18b67/erdos-546/Proofs/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:27Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/7caa4144741e10f96cf79d6f7313a0efd9a18b67/erdos-546/lake-manifest.json": {
+   "bytes": 3552,
+   "fetched_at": "2026-12-03T04:05:10Z",
+   "file": "eb57d22c01b16352d135.body",
+   "sha256": "20060dd261332cdc35bf6b340e98331de6a63af673f1a6e2277d6eea04f7e1f5",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/7caa4144741e10f96cf79d6f7313a0efd9a18b67/erdos-546/lean-toolchain": {
+   "bytes": 29,
+   "fetched_at": "2026-12-03T04:04:48Z",
+   "file": "35afb942b1e4892230b6.body",
+   "sha256": "8dc8d6f560141069d9073e370611716ef77ada0da8ffa37e2149f44b2e63ac7a",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/ad12db51383ed41ec8b6b54e0ffabfa828773d38/LICENSE": {
+   "bytes": 11357,
+   "fetched_at": "2026-12-03T04:04:11Z",
+   "file": "76fbdeb041768c435bbb.body",
+   "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/ad12db51383ed41ec8b6b54e0ffabfa828773d38/erdos-836/lake-manifest.json": {
+   "bytes": 3552,
+   "fetched_at": "2026-12-03T04:05:00Z",
+   "file": "5ea641e7287a1202dea7.body",
+   "sha256": "0f5bba3142a534c6eb5f0a19d1db8b75c3c26f31d26f55d27d380f653c7aa990",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/ad12db51383ed41ec8b6b54e0ffabfa828773d38/erdos-836/lean-toolchain": {
+   "bytes": 29,
+   "fetched_at": "2026-12-03T04:04:33Z",
+   "file": "b3d7744ac4bb64d85343.body",
+   "sha256": "8dc8d6f560141069d9073e370611716ef77ada0da8ffa37e2149f44b2e63ac7a",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/ba96303b34a95ac458958c1eb0bbdee54733484a/LICENSE": {
+   "bytes": 11357,
+   "fetched_at": "2026-12-03T04:04:15Z",
+   "file": "4a0a49fa28d4809acf32.body",
+   "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/ba96303b34a95ac458958c1eb0bbdee54733484a/erdos-1105/lake-manifest.json": {
+   "bytes": 3553,
+   "fetched_at": "2026-12-03T04:05:01Z",
+   "file": "e8d8fd5631f414297c46.body",
+   "sha256": "c8a70cb5fc17a77dc3428336288d3c1046f3717382552c4815de3abba4733730",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/ba96303b34a95ac458958c1eb0bbdee54733484a/erdos-1105/lean-toolchain": {
+   "bytes": 29,
+   "fetched_at": "2026-12-03T04:04:38Z",
+   "file": "1b0ae642a2d47eeafbe0.body",
+   "sha256": "8dc8d6f560141069d9073e370611716ef77ada0da8ffa37e2149f44b2e63ac7a",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/e1a5e2a3317007f0e31b98bf2e80383187b31238/LICENSE": {
+   "bytes": 11357,
+   "fetched_at": "2026-12-03T04:04:04Z",
+   "file": "6c28bb5aff0929cbca2d.body",
+   "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/e1a5e2a3317007f0e31b98bf2e80383187b31238/erdos-306/lake-manifest.json": {
+   "bytes": 3552,
+   "fetched_at": "2026-12-03T04:05:01Z",
+   "file": "42d395c30d061fdbf0c0.body",
+   "sha256": "426fad2b266bd1870ef84a64b7305ed3738dcee3c2dd5d80ac0e6dc5e5c2d8b9",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/linrock/math-proofs/e1a5e2a3317007f0e31b98bf2e80383187b31238/erdos-306/lean-toolchain": {
+   "bytes": 29,
+   "fetched_at": "2026-12-03T04:04:22Z",
+   "file": "6364f07c38701155f3ff.body",
+   "sha256": "8dc8d6f560141069d9073e370611716ef77ada0da8ffa37e2149f44b2e63ac7a",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/lkruer/conjectures/8ede860e8fc90a300207a2c17e8aefe6167b3086/COPYING": {
+   "fetched_at": "2026-12-03T04:05:15Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/lkruer/conjectures/8ede860e8fc90a300207a2c17e8aefe6167b3086/LICENCE": {
+   "fetched_at": "2026-12-03T04:05:03Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/lkruer/conjectures/8ede860e8fc90a300207a2c17e8aefe6167b3086/LICENSE": {
+   "fetched_at": "2026-12-03T04:04:03Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/lkruer/conjectures/8ede860e8fc90a300207a2c17e8aefe6167b3086/LICENSE.md": {
+   "fetched_at": "2026-12-03T04:04:20Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/lkruer/conjectures/8ede860e8fc90a300207a2c17e8aefe6167b3086/LICENSE.txt": {
+   "fetched_at": "2026-12-03T04:04:43Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/openai/math/adc7f1241b42e322a6451854ab7e4b4c146bf78a/LICENSE": {
+   "bytes": 11357,
+   "fetched_at": "2026-12-03T04:04:00Z",
+   "file": "e7a2fec901525b091ddf.body",
+   "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/openai/math/adc7f1241b42e322a6451854ab7e4b4c146bf78a/lean/OAI/Analysis/Littlewood/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:39Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/openai/math/adc7f1241b42e322a6451854ab7e4b4c146bf78a/lean/OAI/Analysis/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:52Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/openai/math/adc7f1241b42e322a6451854ab7e4b4c146bf78a/lean/OAI/Combinatorics/CycleDecomposition/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:20Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/openai/math/adc7f1241b42e322a6451854ab7e4b4c146bf78a/lean/OAI/Combinatorics/ProgressionColoring/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:18Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/openai/math/adc7f1241b42e322a6451854ab7e4b4c146bf78a/lean/OAI/Combinatorics/Progressions/Results/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:16Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/openai/math/adc7f1241b42e322a6451854ab7e4b4c146bf78a/lean/OAI/Combinatorics/Progressions/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:40Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/openai/math/adc7f1241b42e322a6451854ab7e4b4c146bf78a/lean/OAI/Combinatorics/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:42Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/openai/math/adc7f1241b42e322a6451854ab7e4b4c146bf78a/lean/OAI/NumberTheory/GaussianMoat/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:33Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/openai/math/adc7f1241b42e322a6451854ab7e4b4c146bf78a/lean/OAI/NumberTheory/Jacobsthal/Conclusions/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:34Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/openai/math/adc7f1241b42e322a6451854ab7e4b4c146bf78a/lean/OAI/NumberTheory/Jacobsthal/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:51Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/openai/math/adc7f1241b42e322a6451854ab7e4b4c146bf78a/lean/OAI/NumberTheory/JointDickman/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:23Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/openai/math/adc7f1241b42e322a6451854ab7e4b4c146bf78a/lean/OAI/NumberTheory/Ostmann/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:24Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/openai/math/adc7f1241b42e322a6451854ab7e4b4c146bf78a/lean/OAI/NumberTheory/PrimeGaps/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:34Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/openai/math/adc7f1241b42e322a6451854ab7e4b4c146bf78a/lean/OAI/NumberTheory/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:45Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/openai/math/adc7f1241b42e322a6451854ab7e4b4c146bf78a/lean/OAI/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:05:02Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/openai/math/adc7f1241b42e322a6451854ab7e4b4c146bf78a/lean/lake-manifest.json": {
+   "bytes": 14622,
+   "fetched_at": "2026-12-03T04:05:20Z",
+   "file": "7864abd94d682df5b045.body",
+   "sha256": "cf6105a25d9dca2f166b241d9191bd12c7e13305890dc9c4d0952351cccc0794",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/openai/math/adc7f1241b42e322a6451854ab7e4b4c146bf78a/lean/lean-toolchain": {
+   "bytes": 25,
+   "fetched_at": "2026-12-03T04:05:14Z",
+   "file": "1c75ca9985b6a77fdefd.body",
+   "sha256": "d5edba4e4b8faad9c1baeadb265716d20d03be4d1a2647dc5e35b0c0325bea7b",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/openai/ten-proofs/94bc0feb6a9ff12c7d31d6de640a725c9d43d2b6/LICENSE": {
+   "bytes": 11357,
+   "fetched_at": "2026-12-03T04:04:01Z",
+   "file": "867844fa654814b61052.body",
+   "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/openai/ten-proofs/94bc0feb6a9ff12c7d31d6de640a725c9d43d2b6/lake-manifest.json": {
+   "bytes": 4141,
+   "fetched_at": "2026-12-03T04:05:01Z",
+   "file": "c776681ec96635725962.body",
+   "sha256": "d366c97598e820009831d12376d4e41004b1847ac6074ec79b15bf9e1ea09d46",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/openai/ten-proofs/94bc0feb6a9ff12c7d31d6de640a725c9d43d2b6/lean-toolchain": {
+   "bytes": 25,
+   "fetched_at": "2026-12-03T04:04:18Z",
+   "file": "225dfdec5d778ff7a00a.body",
+   "sha256": "2773c517aa90b66ea8a2c52bddddf84393157797f8341be0df45294fff7fd32e",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/plby/lean-proofs/8822f7ddef30fadbd92e1c6ab4ed897af356af5e/COPYING": {
+   "fetched_at": "2026-12-03T04:05:14Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/plby/lean-proofs/8822f7ddef30fadbd92e1c6ab4ed897af356af5e/LICENCE": {
+   "fetched_at": "2026-12-03T04:05:02Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/plby/lean-proofs/8822f7ddef30fadbd92e1c6ab4ed897af356af5e/LICENSE": {
+   "fetched_at": "2026-12-03T04:04:01Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/plby/lean-proofs/8822f7ddef30fadbd92e1c6ab4ed897af356af5e/LICENSE.md": {
+   "fetched_at": "2026-12-03T04:04:17Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/plby/lean-proofs/8822f7ddef30fadbd92e1c6ab4ed897af356af5e/LICENSE.txt": {
+   "fetched_at": "2026-12-03T04:04:41Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/teorth/erdosproblems/5b5a9d2e7a22f04d66590a1a666d89fa15043d7c/data/problems.yaml": {
+   "bytes": 497249,
+   "fetched_at": "2026-12-03T04:03:59Z",
+   "file": "fbaa4ede4c6180b1afa8.body",
+   "sha256": "765b21576bd72b1532cd99510a6e9a630731163aba3d1374b654fff6fb402a6e",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/wcook04/plectis-erdos-lean/587c48f213106c20ba2cdf3d585700c1394fc44f/LICENSE": {
+   "bytes": 10343,
+   "fetched_at": "2026-12-03T04:04:14Z",
+   "file": "1ae0e530f76b39bc7e3c.body",
+   "sha256": "5f73f0aafc768cc7c7f5da786dc7614296ee891a456faf175ab07456d3c35046",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/wcook04/plectis-erdos-lean/587c48f213106c20ba2cdf3d585700c1394fc44f/verification/FC1041HausdorffCounterexample/lake-manifest.json": {
+   "bytes": 3205,
+   "fetched_at": "2026-12-03T04:05:20Z",
+   "file": "3f9ac184a45ed3b5ae41.body",
+   "sha256": "ce8af3495139dac717402363eea258de3aa128cf01384511f97107320dc0f90c",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/wcook04/plectis-erdos-lean/587c48f213106c20ba2cdf3d585700c1394fc44f/verification/FC1041HausdorffCounterexample/lean-toolchain": {
+   "bytes": 26,
+   "fetched_at": "2026-12-03T04:05:19Z",
+   "file": "2d741caed19cdcb9f6d4.body",
+   "sha256": "88a1d79c54cf3777f22b61a68377f44150124ba67f889c98587b2291885358a5",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/wcook04/plectis-erdos-lean/587c48f213106c20ba2cdf3d585700c1394fc44f/verification/FC1041HausdorffCounterexample/lean/ErdosProblems/Erdos1041/Counterexample/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:36Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/wcook04/plectis-erdos-lean/587c48f213106c20ba2cdf3d585700c1394fc44f/verification/FC1041HausdorffCounterexample/lean/ErdosProblems/Erdos1041/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:52Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/wcook04/plectis-erdos-lean/587c48f213106c20ba2cdf3d585700c1394fc44f/verification/FC1041HausdorffCounterexample/lean/ErdosProblems/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:05:05Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/wcook04/plectis-erdos-lean/587c48f213106c20ba2cdf3d585700c1394fc44f/verification/FC1041HausdorffCounterexample/lean/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:05:17Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/03729c9cbb0b602f5a828bb850c85e84c5a6d460/ErdosProblems/Erdos730/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:30Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/03729c9cbb0b602f5a828bb850c85e84c5a6d460/ErdosProblems/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:49Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/03729c9cbb0b602f5a828bb850c85e84c5a6d460/LICENSE": {
+   "bytes": 1067,
+   "fetched_at": "2026-12-03T04:04:10Z",
+   "file": "c69a2f84ec249bd0d1ad.body",
+   "sha256": "f23dc7d0e5caa81c07ecea470298c36cbfbb23699e87fbd5c17beeca3342e674",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/03729c9cbb0b602f5a828bb850c85e84c5a6d460/lake-manifest.json": {
+   "bytes": 4722,
+   "fetched_at": "2026-12-03T04:05:18Z",
+   "file": "1c62763945cf5e10c25f.body",
+   "sha256": "a81ef40554be38a473d0339b81e220c9d013226aae49d29305417f2e091bf482",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/03729c9cbb0b602f5a828bb850c85e84c5a6d460/lean-toolchain": {
+   "bytes": 25,
+   "fetched_at": "2026-12-03T04:05:05Z",
+   "file": "ef494ae2ccba30b655bf.body",
+   "sha256": "302cd63c54178885b89e669f33b38f12f4dd7ae7e5cac537b3203e3768d8fb2b",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/LICENSE": {
+   "bytes": 1493,
+   "fetched_at": "2026-12-03T04:04:01Z",
+   "file": "a43ec4986d768c7e617e.body",
+   "sha256": "0665bb5f63d444ca4dcc9ad89e274cf1d657928789bd1cae6ce2524423fe5902",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-1188/Research/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:39Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-1188/lake-manifest.json": {
+   "bytes": 3141,
+   "fetched_at": "2026-12-03T04:05:10Z",
+   "file": "d11c10f471ebe49c601d.body",
+   "sha256": "da89c5063fc0119d0de810b25fdaaa2ca8123238f88e3fe48311113fd87cad53",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-1188/lean-toolchain": {
+   "bytes": 24,
+   "fetched_at": "2026-12-03T04:04:53Z",
+   "file": "e7736325161d5e826b54.body",
+   "sha256": "e0a7032ab1976a37a3e1e823816b4f490d462c1e864b21e1999c33cdac76e263",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-130/Research/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:18Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-130/lake-manifest.json": {
+   "bytes": 3141,
+   "fetched_at": "2026-12-03T04:05:10Z",
+   "file": "acf2a2c1a0da0d7706c2.body",
+   "sha256": "da89c5063fc0119d0de810b25fdaaa2ca8123238f88e3fe48311113fd87cad53",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-130/lean-toolchain": {
+   "bytes": 24,
+   "fetched_at": "2026-12-03T04:04:41Z",
+   "file": "0dd8a78b8278c7b2ca53.body",
+   "sha256": "e0a7032ab1976a37a3e1e823816b4f490d462c1e864b21e1999c33cdac76e263",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-254/Research/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:21Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-254/lake-manifest.json": {
+   "bytes": 3141,
+   "fetched_at": "2026-12-03T04:05:11Z",
+   "file": "20cf1e4c7d1fe6d9ba5d.body",
+   "sha256": "da89c5063fc0119d0de810b25fdaaa2ca8123238f88e3fe48311113fd87cad53",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-254/lean-toolchain": {
+   "bytes": 24,
+   "fetched_at": "2026-12-03T04:04:44Z",
+   "file": "63aa1a10923ce0518d67.body",
+   "sha256": "e0a7032ab1976a37a3e1e823816b4f490d462c1e864b21e1999c33cdac76e263",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-267/Research/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:22Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-267/lake-manifest.json": {
+   "bytes": 3141,
+   "fetched_at": "2026-12-03T04:05:11Z",
+   "file": "39cb740e989f25e284b9.body",
+   "sha256": "da89c5063fc0119d0de810b25fdaaa2ca8123238f88e3fe48311113fd87cad53",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-267/lean-toolchain": {
+   "bytes": 24,
+   "fetched_at": "2026-12-03T04:04:45Z",
+   "file": "eb59e88e15a9db9c8868.body",
+   "sha256": "e0a7032ab1976a37a3e1e823816b4f490d462c1e864b21e1999c33cdac76e263",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-394/Research/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:24Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-394/lake-manifest.json": {
+   "bytes": 3141,
+   "fetched_at": "2026-12-03T04:05:11Z",
+   "file": "6c74239b61f2d5136360.body",
+   "sha256": "da89c5063fc0119d0de810b25fdaaa2ca8123238f88e3fe48311113fd87cad53",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-394/lean-toolchain": {
+   "bytes": 24,
+   "fetched_at": "2026-12-03T04:04:46Z",
+   "file": "88a903259773571d5b82.body",
+   "sha256": "e0a7032ab1976a37a3e1e823816b4f490d462c1e864b21e1999c33cdac76e263",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-489/F061/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:26Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-489/lake-manifest.json": {
+   "bytes": 3171,
+   "fetched_at": "2026-12-03T04:05:12Z",
+   "file": "b955b33f84e90584e476.body",
+   "sha256": "6d19eb21b32ead415d320818ec3d8bfb789c076ccaa191fc441d913bcec3a80d",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-489/lean-toolchain": {
+   "bytes": 25,
+   "fetched_at": "2026-12-03T04:04:46Z",
+   "file": "00298975707e4b870cb0.body",
+   "sha256": "efac0b94923b2d8b6840cd35be9177ad0fc5ab2332f4f4311c98712cee92fdee",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-521/Research/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:26Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-521/lake-manifest.json": {
+   "bytes": 3141,
+   "fetched_at": "2026-12-03T04:05:12Z",
+   "file": "8da9186f0fb52cdc68cf.body",
+   "sha256": "da89c5063fc0119d0de810b25fdaaa2ca8123238f88e3fe48311113fd87cad53",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-521/lean-toolchain": {
+   "bytes": 24,
+   "fetched_at": "2026-12-03T04:04:47Z",
+   "file": "9fc01c945344243eb6fd.body",
+   "sha256": "e0a7032ab1976a37a3e1e823816b4f490d462c1e864b21e1999c33cdac76e263",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-769/Research/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:31Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-769/lake-manifest.json": {
+   "bytes": 3175,
+   "fetched_at": "2026-12-03T04:05:12Z",
+   "file": "f99c4d6f59632528934e.body",
+   "sha256": "8b4d9410ea732c0cdbfd5fd733f30e38ceaded4784e8d42a4dfadfa7990e4758",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-769/lean-toolchain": {
+   "bytes": 24,
+   "fetched_at": "2026-12-03T04:04:49Z",
+   "file": "4288d80ecd437d3ca79c.body",
+   "sha256": "e0a7032ab1976a37a3e1e823816b4f490d462c1e864b21e1999c33cdac76e263",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-796/Research/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:31Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-796/lake-manifest.json": {
+   "bytes": 5350,
+   "fetched_at": "2026-12-03T04:05:13Z",
+   "file": "da6844b2a18709c20be2.body",
+   "sha256": "e8c307bc5486cc70d81cc9695df227c2cb680bcf8b03e0ef54e3208cda07dc07",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/williamjblair/lean-proofs/4f915a323443bfb1709a6805a013812016dca88a/starfleet/erdos-796/lean-toolchain": {
+   "bytes": 24,
+   "fetched_at": "2026-12-03T04:04:50Z",
+   "file": "a7e1be66a7ecffb1bfd4.body",
+   "sha256": "e0a7032ab1976a37a3e1e823816b4f490d462c1e864b21e1999c33cdac76e263",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/zhangjun725/erdos557/c4e0ab13027f8bb50defade11cf8a53c7b8b0ba9/Erdos557/lean-toolchain": {
+   "fetched_at": "2026-12-03T04:04:27Z",
+   "status": 404
+  },
+  "https://raw.githubusercontent.com/zhangjun725/erdos557/c4e0ab13027f8bb50defade11cf8a53c7b8b0ba9/LICENSE": {
+   "bytes": 11358,
+   "fetched_at": "2026-12-03T04:04:06Z",
+   "file": "a349b0092232e16e13b0.body",
+   "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/zhangjun725/erdos557/c4e0ab13027f8bb50defade11cf8a53c7b8b0ba9/lake-manifest.json": {
+   "bytes": 3444,
+   "fetched_at": "2026-12-03T04:05:13Z",
+   "file": "be211c860e12dffd72b3.body",
+   "sha256": "248c8e66fbd8f1e8ea9cb7afa04b7a417c6814c69ddde2acf7ade54c9a6569c7",
+   "status": 200
+  },
+  "https://raw.githubusercontent.com/zhangjun725/erdos557/c4e0ab13027f8bb50defade11cf8a53c7b8b0ba9/lean-toolchain": {
+   "bytes": 25,
+   "fetched_at": "2026-12-03T04:04:48Z",
+   "file": "2cfd642990f82f7e403f.body",
+   "sha256": "db7bb24b756d745bbde83fe92718b51bd3625dae3701ba0f598d0eedcd3f3028",
+   "status": 200
+  }
+ }
+}

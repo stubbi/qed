@@ -67,6 +67,17 @@ enum Cmd {
         #[command(flatten)]
         run: IngestRun,
     },
+    /// Read the Lean solutions a problem database links (internal label: erdos; docs/sources.md)
+    /// from its problems.yaml at a commit, and enqueue each linked Lake project with an open
+    /// licence at its commit.
+    #[command(name = "ingest-linked-solutions")]
+    IngestErdos {
+        /// The database's commit to read.
+        #[arg(long, default_value = ingest::erdos::DATABASE_COMMIT)]
+        database_commit: String,
+        #[command(flatten)]
+        run: IngestRun,
+    },
     /// List a library's release tags (git ls-remote) and enqueue each new one as a project.
     IngestReleases {
         #[arg(long)]
@@ -256,6 +267,21 @@ async fn main() -> anyhow::Result<()> {
         };
         return dry_run(&adapter, run, recorded.as_deref()).await;
     }
+    if let Cmd::IngestErdos {
+        database_commit,
+        run,
+    } = &cli.cmd
+        && run.dry_run
+    {
+        let (fetch, recorded) = run.fetch()?;
+        let adapter = ingest::erdos::ErdosProblems {
+            source: ingest::erdos::source(),
+            fetch,
+            commit: database_commit.clone(),
+            environments: run.dry_environments()?,
+        };
+        return dry_run(&adapter, run, recorded.as_deref()).await;
+    }
     if let Cmd::Keygen = cli.cmd {
         let s = qed_core::log::LogSigner::generate();
         let k = qed_core::log::publish_key(&s.verifying_key())?;
@@ -429,6 +455,23 @@ async fn main() -> anyhow::Result<()> {
                 base: ingest::palomar::BASE.into(),
                 environments: ingest::environments::EnvSummary::of(&app.environments),
                 full: run.full,
+            };
+            run_ingest(&app, &adapter, run.limit, false).await?;
+        }
+        Cmd::IngestErdos {
+            database_commit,
+            run,
+        } => {
+            anyhow::ensure!(
+                run.environments.is_none(),
+                "--environments is for --dry-run; a real run matches the worker's own environments"
+            );
+            let (fetch, _) = run.fetch()?;
+            let adapter = ingest::erdos::ErdosProblems {
+                source: ingest::erdos::source(),
+                fetch,
+                commit: database_commit,
+                environments: ingest::environments::EnvSummary::of(&app.environments),
             };
             run_ingest(&app, &adapter, run.limit, false).await?;
         }

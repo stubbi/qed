@@ -8,6 +8,7 @@
 
 pub mod catalogue;
 pub mod environments;
+pub mod erdos;
 pub mod fetch;
 pub mod git_repo;
 pub mod lean_text;

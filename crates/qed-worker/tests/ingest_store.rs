@@ -6,7 +6,8 @@
 use std::sync::Arc;
 
 use qed_worker::ingest::{
-    self, SourceAdapter, environments::EnvSummary, fetch::Fetch, fetch::RecordedFetch, palomar,
+    self, Discovery, SourceAdapter, environments::EnvSummary, erdos, fetch::Fetch,
+    fetch::RecordedFetch, palomar,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -134,4 +135,50 @@ async fn registry_entries_are_stored_under_a_neutral_source() {
     // The same discovery again changes nothing: the one candidate still waits for its run (the
     // job's idempotency key keeps it to one run), and the skipped ones stay skipped.
     assert_eq!(ingest::store(&pool, &adapter, &d).await.unwrap(), todo);
+}
+
+#[tokio::test]
+async fn linked_solutions_are_stored_only_with_a_licence() {
+    let Some(pool) = pool().await else {
+        eprintln!("DATABASE_URL is not set: skipping");
+        return;
+    };
+    let adapter = erdos::ErdosProblems {
+        source: erdos::source(),
+        fetch: Arc::new(RecordedFetch::open(&data("erdos")).unwrap()),
+        commit: erdos::DATABASE_COMMIT.into(),
+        environments: envs(),
+    };
+    let d: Discovery = adapter.discover(&json!({}), None).await.unwrap();
+    let todo = ingest::store(&pool, &adapter, &d).await.unwrap();
+    assert_eq!(todo.len(), 5);
+    let n: i64 =
+        sqlx::query_scalar("select count(*) from candidates where source_id = 'linked-solutions'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        n, 47,
+        "refused links, such as those of unlicensed repositories, are not stored"
+    );
+    let unlicensed: i64 =
+        sqlx::query_scalar("select count(*) from projects where repo_key like 'github.com/plby/%'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        unlicensed, 0,
+        "an unlicensed repository gets no project page"
+    );
+    let nameless: i64 = sqlx::query_scalar(
+        "select count(*) from projects p join candidates c on c.project_id = p.id
+         where c.source_id = 'linked-solutions' and p.licence is null",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        nameless, 0,
+        "every stored project carries its repository's licence"
+    );
 }
