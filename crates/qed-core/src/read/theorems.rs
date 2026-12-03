@@ -35,6 +35,9 @@ pub struct TheoremRow {
     /// The name of the declaration Lean checked: for a pair, the solution's theorem.
     #[sqlx(default)]
     pub declaration_name: Option<String>,
+    /// When the run behind `status` (`verification_id`) finished.
+    #[sqlx(default)]
+    pub checked_at: Option<DateTime<Utc>>,
 }
 
 pub(crate) const ROW_SELECT: &str = "
@@ -43,7 +46,7 @@ pub(crate) const ROW_SELECT: &str = "
            d.type_text, d.kind, d.module, d.axioms, t.polarity, d.name as declaration_name,
            case when d.kernels is not null and d.kernels <> '{}'::jsonb and d.verification_id = v.id
                 then jsonb_build_object('run', v.kernels, 'declaration', d.kernels) else v.kernels end as kernels,
-           v.id as verification_id
+           v.id as verification_id, v.finished_at as checked_at
     from theorems t
     join projects p on p.id = t.project_id and p.visibility = 'public'
     left join declarations d on d.id = t.latest_declaration_id
@@ -400,10 +403,28 @@ pub const PAIR_ORIGIN_SQL: &str = "(select case when o.origin ? 'repo' then json
 
 /// Load a theorem by its slug (`project/Lean.Name`), whatever its status.
 pub async fn detail(pool: &PgPool, slug: &str) -> Result<Option<TheoremDetail>, sqlx::Error> {
-    sqlx::query_as(&DETAIL_SQL.replace("$PAIR_ORIGIN", PAIR_ORIGIN_SQL))
-        .bind(slug)
-        .fetch_optional(pool)
-        .await
+    sqlx::query_as(&format!(
+        "{} where t.slug = $1 and t.visibility = 'public'",
+        DETAIL_SQL.replace("$PAIR_ORIGIN", PAIR_ORIGIN_SQL)
+    ))
+    .bind(slug)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Load the theorems with these slugs in one query, whatever their status, in no particular
+/// order. A slug QED does not have is left out.
+pub async fn details(pool: &PgPool, slugs: &[String]) -> Result<Vec<TheoremDetail>, sqlx::Error> {
+    if slugs.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(&format!(
+        "{} where t.slug = any($1) and t.visibility = 'public'",
+        DETAIL_SQL.replace("$PAIR_ORIGIN", PAIR_ORIGIN_SQL)
+    ))
+    .bind(slugs)
+    .fetch_all(pool)
+    .await
 }
 
 const DETAIL_SQL: &str = "select t.id, t.slug, t.name, t.title, t.status, t.fields, t.first_verified_at, t.last_verified_at,
@@ -434,8 +455,7 @@ const DETAIL_SQL: &str = "select t.id, t.slug, t.name, t.title, t.status, t.fiel
          left join builds b on b.id = v.build_id
          left join environments e on e.id = coalesce(v.environment_id, b.environment_id)
          left join log_entries le on le.verification_id = v.id
-         left join candidates c on c.id = v.candidate_id
-         where t.slug = $1 and t.visibility = 'public'";
+         left join candidates c on c.id = v.candidate_id";
 
 /// One verification run that produced (or tried to produce) this theorem.
 #[derive(Debug, Clone, FromRow, Serialize)]
