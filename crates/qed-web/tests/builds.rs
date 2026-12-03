@@ -625,3 +625,74 @@ async fn mcp_get_status_answers_as_rest_does() {
     assert_eq!(refused["isError"], true);
     db.drop().await;
 }
+
+/// A build's cursor for the theorems after `name`, as QED encodes it.
+fn name_cursor(name: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("b:{name}"))
+}
+
+/// A cursor QED gave out is taken back, whatever the length of the name it ends at (review
+/// round 1, R1-5); the MCP commit schema states the pattern REST publishes, and a REST refusal names
+/// the project it was asked about (R1-7).
+#[tokio::test]
+async fn long_names_and_commit_inputs_answer_what_works() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let long = "M".repeat(1_001);
+    sqlx::query(
+        "insert into theorems (project_id, name, slug, fields, latest_declaration_id,
+                               latest_verification_id, status, first_verified_at, last_verified_at)
+         select t.project_id, $1, 'mathlib/' || $1, t.fields, t.latest_declaration_id,
+                t.latest_verification_id, 'verified', now(), now()
+         from theorems t where t.slug = 'mathlib/Nat.exists_infinite_primes'",
+    )
+    .bind(&long)
+    .execute(&db.pool)
+    .await
+    .expect("a long name");
+    let base = format!("/api/v1/projects/mathlib/builds/{NEWEST}?limit=1&fields=name");
+    let r = get(&a, &format!("{base}&cursor={}", name_cursor("L~"))).await;
+    let v = json(&r);
+    assert_eq!(v["theorems"]["items"][0]["name"], long);
+    let next = v["theorems"]["next_cursor"].as_str().expect("cursor");
+    let r = get(&a, &format!("{base}&cursor={next}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(
+        json(&r)["theorems"]["items"][0]["name"]
+            .as_str()
+            .unwrap_or("")
+            > long.as_str()
+    );
+    // A forged cursor far longer than any name is refused.
+    let r = get(
+        &a,
+        &format!("{base}&cursor={}", name_cursor(&"z".repeat(9_000))),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    let r = get(&a, "/api/v1/projects/MATHLIB/builds/main").await;
+    let e = &json(&r)["error"];
+    assert!(
+        e["next"]
+            .as_str()
+            .unwrap_or("")
+            .contains("GET /api/v1/projects/mathlib names the newest build"),
+        "{e}"
+    );
+    let tools = qed_web::mcp::tools();
+    let schema = tools
+        .iter()
+        .find(|t| t.name == "get_build")
+        .map(|t| Value::Object((*t.input_schema).clone()))
+        .expect("get_build");
+    assert_eq!(
+        schema["properties"]["commit"]["pattern"],
+        "^[0-9a-fA-F]{7,64}$"
+    );
+    db.drop().await;
+}

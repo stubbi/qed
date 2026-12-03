@@ -297,7 +297,7 @@ pub struct BuildArgs {
     pub project: String,
     /// The full commit hash, or its first 7 or more hexadecimal digits. get_project names the
     /// newest build in latest_commit.
-    #[schemars(length(min = 7, max = 64))]
+    #[schemars(length(min = 7, max = 64), regex(pattern = r"^[0-9a-fA-F]{7,64}$"))]
     pub commit: String,
     /// Theorems per page: 1 to 100, 20 by default.
     #[schemars(range(min = 1, max = 100))]

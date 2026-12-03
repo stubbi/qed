@@ -2260,8 +2260,13 @@ pub async fn get_project(
 /// The runs a build answer carries, newest first; `runs_total` counts them all.
 pub const BUILD_RUNS: i64 = 20;
 
+/// The longest name a build's cursor carries, in bytes. Postgres keeps at most about 2,700 bytes
+/// in a B-tree entry, and every listed theorem's name is in `web_theorems_run_name`, so no listed
+/// name is longer; the bound only keeps a forged cursor small.
+const MAX_CURSOR_NAME: usize = 8_192;
+
 /// A commit as a caller may name it: its full hash, or its first 7 or more hexadecimal digits.
-fn commit_in(commit: &str) -> Result<String, ApiError> {
+fn commit_in(commit: &str, slug: &str) -> Result<String, ApiError> {
     let c = commit.trim();
     if (7..=64).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(c.to_ascii_lowercase());
@@ -2271,7 +2276,10 @@ fn commit_in(commit: &str) -> Result<String, ApiError> {
             "{} is not a commit: QED reads 7 to 64 hexadecimal digits.",
             util::clip(commit, 80)
         ),
-        "Give the full commit hash or its first 7 digits. GET /api/v1/projects/{slug} names the newest build in latest_commit.",
+        format!(
+            "Give the full commit hash or its first 7 digits. GET /api/v1/projects/{} names the newest build in latest_commit.",
+            util::seg(slug)
+        ),
     )
     .mcp("Give the full commit hash or its first 7 digits. get_project names the newest build in latest_commit."))
 }
@@ -2286,14 +2294,14 @@ pub async fn build_json(
     cursor: Option<&str>,
 ) -> Result<r::Build, ApiError> {
     let limit = limit_of(limit, 20)?;
-    let commit = commit_in(commit)?;
     let after = match cursor_decode(cursor, 'b')? {
-        Some(name) if name.chars().count() > MAX_NAME || name.contains('\0') => {
+        Some(name) if name.len() > MAX_CURSOR_NAME || name.contains('\0') => {
             return Err(bad_cursor());
         }
         other => other,
     };
     let p = resolve_project(st, slug).await?;
+    let commit = commit_in(commit, &p.slug)?;
     let Some(b) = registry::build(&st.db, p.id, &commit).await? else {
         let newest: Vec<Value> = registry::builds(&st.db, p.id, 3)
             .await?
