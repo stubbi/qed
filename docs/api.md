@@ -99,8 +99,9 @@ Lean, for example that `example : <your statement> := <its name>` is accepted, b
 it.
 
 The statement may come with or without `theorem name`, attributes and its proof. Binders before
-the colon and `∀` binders, `ℕ` and `Nat`, and the names of bound variables do not count; binder
-types and the brackets around a premise do. Lean's own `#check` forms are read as well: a leading
+the colon and `∀` binders, `ℕ` and `Nat`, ASCII connectives such as `/\` and `->`, brackets that
+Lean's precedences make redundant, such as `(m * n) % 2` and `p ∨ (¬p)`, and the names of bound
+variables do not count; binder types and the brackets around a premise do. Lean's own `#check` forms are read as well: a leading
 `Name :`, field notation such as `(l ++ m).length` and `[1, 2, 3].length`, `max` and `min`, and a
 coercion `↑n` without its target. QED stores each statement as Lean prints it
 (`∀ (n : Nat), n + 0 = n`) and looks the input's shape up in an index, so short statements such as

@@ -5,11 +5,11 @@
 //! writes `∀ x : T,` binders and arguments `(x : T)` the same way, gives each bound variable a
 //! binder of its own, turns an unused hypothesis into an implication with its type in brackets,
 //! spells `Nat`, `Int`, `Rat`, `Real` and `Complex` as `ℕ`, `ℤ`, `ℚ`, `ℝ`, `ℂ` and ASCII notation
-//! as Unicode, writes `a ∉ b` as `¬a ∈ b`, drops brackets that change nothing, and writes `x.Prime`
-//! as `Nat.Prime x` when `x : ℕ`. It keeps the type of every binder (`∀`, `∃`, `fun`), and reads
-//! a binder's body as running to the end of its group, as Lean reads `∃ x, P x → Q`. A statement
-//! that is the negation of another, `¬ ∀ l, …`, has the shape `¬ ( S )` where `S` is the other's
-//! shape ([`negated`]).
+//! as Unicode, writes `a ∉ b` as `¬a ∈ b`, drops brackets that Lean's precedences make redundant
+//! (`(m * n) % 2`, `p ∨ (¬p)`), and writes `x.Prime` as `Nat.Prime x` when `x : ℕ`. It keeps the
+//! type of every binder (`∀`, `∃`, `fun`), and reads a binder's body as running to the end of its
+//! group, as Lean reads `∃ x, P x → Q`. A statement that is the negation of another, `¬ ∀ l, …`,
+//! has the shape `¬ ( S )` where `S` is the other's shape ([`negated`]).
 //!
 //! It reads Lean's `#check` forms as the engine prints them: a leading `Name :`, field notation on
 //! a list, a tuple or a term that starts with a bound variable (`(l ++ m).length` is
@@ -133,8 +133,12 @@ fn tokens(s: &str) -> Vec<Tok> {
         ("<=", "≤"),
         (">=", "≥"),
         ("!=", "≠"),
+        ("/\\", "∧"),
+        ("\\/", "∨"),
         ("=>", "=>"),
         (":=", ":="),
+        ("::", "::"),
+        ("++", "++"),
     ];
     let chars: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
@@ -729,13 +733,17 @@ fn normalise_into(t: &[Tok], out: &mut Vec<Tok>) {
             out.push(t[i].clone());
             normalise_into(&t[i + 1..end - 1], out);
             let inner = &out[open + 1..];
+            let prev = (open > base).then(|| out[open - 1].text());
+            let prev2 = (open > base + 1).then(|| out[open - 2].text());
             let redundant = inner.len() == 1
+                || group_end(inner, 0) == Some(inner.len())
                 || (after_not
                     && !inner.is_empty()
                     && LOOSER_THAN_NOT
                         .iter()
                         .all(|c| first_top_level(inner, c).is_none())
-                    && (end == t.len() || !open_scope(inner)));
+                    && (end == t.len() || !open_scope(inner)))
+                || operand_needs_no_brackets(inner, prev, prev2, t.get(end).map(Tok::text));
             if redundant {
                 out.remove(open);
             } else {
@@ -803,6 +811,108 @@ fn normalise_into(t: &[Tok], out: &mut Vec<Tok>) {
         out.push(t[i].clone());
         i += 1;
     }
+}
+
+/// Lean's precedence of a binary operator and whether it groups to the left, from its notation in
+/// core: `infixl:65 " + "`, `infixr:35 " ∧ "`, `infix:50 " = "`. `None` for anything else.
+fn binary(op: &str) -> Option<(u8, Assoc)> {
+    use Assoc::*;
+    Some(match op {
+        "∘" => (90, Right),
+        "^" => (75, Right),
+        "*" | "/" | "%" => (70, Left),
+        "::" => (67, Right),
+        "+" | "-" | "++" => (65, Left),
+        "=" | "≠" | "<" | ">" | "≤" | "≥" | "∣" | "∈" | "⊆" | "⊂" => (50, Neither),
+        "∧" => (35, Right),
+        "∨" => (30, Right),
+        "→" => (25, Right),
+        "↔" => (20, Neither),
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Assoc {
+    Left,
+    Right,
+    Neither,
+}
+
+/// Whether a token ends an operand, so that an operator after it is binary: `a - b`, not `- b`.
+fn ends_operand(tok: &str) -> bool {
+    matches!(tok, ")" | "]" | "⟩" | "}")
+        || tok
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '#' | '$' | '"'))
+}
+
+/// Whether the brackets around `inner` change nothing, by Lean's precedences, with `prev` and
+/// `next` the tokens around them and `prev2` the one before `prev`: `p ∨ (¬p)`, `(m * n) % 2`,
+/// `(a + b) + c`, `p ∧ (q ∧ r)`. The loosest operator inside must bind more tightly than the
+/// operators on either side, or as tightly where it groups toward that side. `¬` takes its
+/// argument at 40 and a prefix `-` at 75. Brackets after a name, a closing bracket or `↑` hold an
+/// argument and stay, and so do brackets around a binder, whose body would run on.
+fn operand_needs_no_brackets(
+    inner: &[Tok],
+    prev: Option<&str>,
+    prev2: Option<&str>,
+    next: Option<&str>,
+) -> bool {
+    if inner.is_empty() || open_scope(inner) || prev == Some("↑") {
+        return false;
+    }
+    let mut loosest: Option<(u8, Assoc)> = None;
+    let mut depth = 0i32;
+    for (i, tok) in inner.iter().enumerate() {
+        match tok.text() {
+            "(" | "{" | "[" | "⦃" | "⟨" => depth += 1,
+            ")" | "}" | "]" | "⦄" | "⟩" => depth -= 1,
+            "," | ":" | "=>" | "if" | "then" | "else" | "↦" if depth == 0 => return false,
+            s if depth == 0 && i > 0 && ends_operand(inner[i - 1].text()) => {
+                if let Some(b) = binary(s)
+                    && loosest.is_none_or(|l| b.0 < l.0)
+                {
+                    loosest = Some(b);
+                }
+            }
+            _ => {}
+        }
+    }
+    let prefix = match inner[0].text() {
+        "¬" => Some(40),
+        "-" => Some(75),
+        _ => None,
+    };
+    if let Some(q) = prefix
+        && loosest.is_none_or(|l| l.0 > q)
+    {
+        loosest = Some((q, Assoc::Right));
+    }
+    // A `-` after an operand subtracts; after anything else it negates, taking its argument at 75.
+    let prev_op = match prev {
+        Some("-") if !prev2.is_some_and(ends_operand) => Some((75, Assoc::Right)),
+        Some("¬") => Some((40, Assoc::Right)),
+        Some(s) => binary(s),
+        None => None,
+    };
+    let Some((p, assoc)) = loosest else {
+        // An application or an atom: brackets matter only around an argument or a function.
+        return prev.is_none_or(|s| !ends_operand(s))
+            && next.is_none_or(|s| binary(s).is_some() || matches!(s, ")" | "]" | "," | ":"));
+    };
+    let before = match prev {
+        None | Some("(" | "[" | "," | ":" | "=>" | ":=") => true,
+        Some(_) => prev_op
+            .is_some_and(|(q, a)| q < p || (q == p && a == Assoc::Right && assoc == Assoc::Right)),
+    };
+    let after = match next {
+        None | Some(")" | "]" | "," | ":") => true,
+        Some(s) => binary(s)
+            .is_some_and(|(q, a)| q < p || (q == p && a == Assoc::Left && assoc == Assoc::Left)),
+    };
+    before && after
 }
 
 /// Whether `name` occurs in `t`, alone or as the head of `name.field`.
@@ -1304,6 +1414,45 @@ mod tests {
             "theorem t (n : ℕ) : -(n : ℤ) + (n : ℤ) = 0",
             "∀ (n : Nat), -(↑n : Int) + (↑n : Int) = 0",
         ),
+        // UX3-7: brackets that change nothing, and ASCII connectives.
+        ("theorem em (p : Prop) : p ∨ (¬p)", "∀ (p : Prop), p ∨ ¬p"),
+        (
+            "(m n : ℕ) (hm : m % 2 = 1) (hn : n % 2 = 1) : (m * n) % 2 = 1",
+            "∀ (m n : Nat), m % 2 = 1 → n % 2 = 1 → m * n % 2 = 1",
+        ),
+        (
+            "(p q : Prop) : p /\\ q -> q /\\ p",
+            "∀ (p q : Prop), p ∧ q → q ∧ p",
+        ),
+        (
+            "(p q : Prop) : p \\/ q -> q \\/ p",
+            "∀ (p q : Prop), p ∨ q → q ∨ p",
+        ),
+        (
+            "(a b c : ℕ) : (a + b) + c = a + (b + c)",
+            "∀ (a b c : Nat), a + b + c = a + (b + c)",
+        ),
+        (
+            "(p q r : Prop) : p ∧ (q ∧ r) → (p ∧ q) ∧ r",
+            "∀ (p q r : Prop), p ∧ q ∧ r → (p ∧ q) ∧ r",
+        ),
+        (
+            "(a b : ℕ) : ((a + b)) = b + a",
+            "∀ (a b : Nat), a + b = b + a",
+        ),
+        (
+            "(a b : ℕ) : (a = b) ∨ (a ≠ b)",
+            "∀ (a b : Nat), a = b ∨ a ≠ b",
+        ),
+        (
+            "(l m : List ℕ) : (l ++ m) ++ l = l ++ (m ++ l)",
+            "∀ (l m : List Nat), l ++ m ++ l = l ++ (m ++ l)",
+        ),
+        (
+            "(a : ℕ) (l : List ℕ) : (a :: l) ++ l = l",
+            "∀ (a : Nat) (l : List Nat), a :: l ++ l = l",
+        ),
+        ("(a b : ℤ) : (-a) * b = 0", "∀ (a b : Int), -a * b = 0"),
     ];
 
     #[test]
@@ -1450,6 +1599,36 @@ mod tests {
                 "theorem t (a b : Nat) : a + b = a + b",
             ),
             ("∀ (a b : Nat), a ≤ b", "∀ (a b : Nat), b ≤ a"),
+            // Brackets that change the grouping stay.
+            (
+                "(a b c : ℕ) : a - (b - c) = 0",
+                "(a b c : ℕ) : a - b - c = 0",
+            ),
+            (
+                "(a b c : ℕ) : (a ^ b) ^ c = 0",
+                "(a b c : ℕ) : a ^ b ^ c = 0",
+            ),
+            ("(p q r : Prop) : (p ∨ q) ∧ r", "(p q r : Prop) : p ∨ q ∧ r"),
+            (
+                "(a b : ℕ) (f : ℕ → ℕ) : f (a + b) = 0",
+                "(a b : ℕ) (f : ℕ → ℕ) : f a + b = 0",
+            ),
+            ("(p q : Prop) : (¬p) = q", "(p q : Prop) : ¬p = q"),
+            ("(m n : ℕ) : 2 * (m % n) = 0", "(m n : ℕ) : 2 * m % n = 0"),
+            ("(a b : ℤ) : -(a * b) = 0", "(a b : ℤ) : -a * b = 0"),
+            ("(a : ℤ) : (-a) ^ 2 = 0", "(a : ℤ) : -a ^ 2 = 0"),
+            (
+                "(f : ℕ → ℤ) (x : ℕ) : ↑(f x) = 0",
+                "(f : ℕ → ℤ) (x : ℕ) : ↑f x = 0",
+            ),
+            (
+                "(a : ℕ) (l : List ℕ) : (a :: l) ++ l = l",
+                "(a : ℕ) (l : List ℕ) : a :: (l ++ l) = l",
+            ),
+            (
+                "(p : ℕ → Prop) (q : Prop) : ¬(∃ n, p n) ∧ q",
+                "(p : ℕ → Prop) (q : Prop) : ¬∃ n, p n ∧ q",
+            ),
             (
                 "theorem t : ¬∀ (n : Nat), n = 0",
                 "theorem t : ∀ (n : Nat), ¬n = 0",

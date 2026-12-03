@@ -74,6 +74,9 @@ const STORED: &[&str] = &[
     "∀ (a b : Nat), Min.min a b ≤ a",
     "∀ (n : Nat), -(↑n : Int) + (↑n : Int) = 0",
     "∀ (n : Nat), 2 * n = n + n",
+    // UX3-7.
+    "∀ (m n : Nat), m % 2 = 1 → n % 2 = 1 → m * n % 2 = 1",
+    "∀ (p q : Prop), p ∧ q → q ∧ p",
 ];
 
 /// The pair's disproof the seed turns one theorem into.
@@ -133,6 +136,16 @@ const CHECK_FORMS: &[(&str, usize)] = &[
     ("theorem t (n : ℕ) : -(n : ℤ) + (n : ℤ) = 0", 15),
     ("Arith.two_mul' : ∀ (n : Nat), 2 * n = n + n", 16),
     ("@Arith.two_mul' : ∀ (n : Nat), 2 * n = n + n", 16),
+];
+
+/// UX3-7: brackets that change nothing and ASCII connectives, each with the same shape.
+const SPELLINGS: &[(&str, usize)] = &[
+    ("theorem em (p : Prop) : p ∨ (¬p)", 2),
+    (
+        "theorem t (m n : ℕ) (hm : m % 2 = 1) (hn : n % 2 = 1) : (m * n) % 2 = 1",
+        17,
+    ),
+    ("theorem t (p q : Prop) : p /\\ q -> q /\\ p", 18),
 ];
 
 /// SEO3-1, AGT3-1 and UX3-1: inputs that are neither the same statement as, nor the negation of,
@@ -314,6 +327,17 @@ async fn statements_as_people_write_them_find_candidates_never_claims() {
         for (how, v) in both(asked).await {
             assert!(
                 matched(&v, "similar", want).is_some(),
+                "{how} {asked}: expected {want} ({}): {v}",
+                STORED[*k]
+            );
+        }
+    }
+    for (asked, k) in SPELLINGS {
+        let want = &picked[*k].1;
+        for (how, v) in both(asked).await {
+            assert_eq!(
+                matched(&v, "similar", want).map(|x| x["match"].clone()),
+                Some(json!("same_shape")),
                 "{how} {asked}: expected {want} ({}): {v}",
                 STORED[*k]
             );

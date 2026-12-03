@@ -12,7 +12,7 @@ use uuid::Uuid;
 /// The version of [`super::statement::shape`] the stored rows were computed with. Raise it when a
 /// change to the shape changes what it gives for stored text; [`requeue_stale`] then queues every
 /// older row again.
-pub const VERSION: i16 = 3;
+pub const VERSION: i16 = 4;
 
 /// Compute up to `limit` queued shapes. Returns how many it computed.
 pub async fn index_pending(pool: &PgPool, limit: i64) -> Result<usize, sqlx::Error> {
