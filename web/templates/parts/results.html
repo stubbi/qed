@@ -2,7 +2,7 @@
 <ul class="chips" aria-label="Filters in force">{% for c in chips %}<li><span>{{ c.label }}</span><a href="{{ c.remove }}" aria-label="Remove filter: {{ c.label }}">Remove</a></li>{% endfor %}</ul>
 {%- endif %}
 {%- if let Some(e) = error %}
-<div class="note bad" id="query-error">
+<div class="note bad" id="query-error"{% if e.in_box %} data-in-box{% endif %}>
   <p class="count">{{ e.message }}</p>
   <p>{{ e.next }}</p>
 </div>

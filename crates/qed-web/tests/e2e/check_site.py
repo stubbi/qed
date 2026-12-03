@@ -3,8 +3,9 @@ light and dark. For each it checks that the page does not scroll sideways, also 
 Lean name fills its breadcrumb and headings at 320 and 390 px, that controls are at
 least 24 px tall and wide, that focus is visible, that there is one h1, and runs axe-core
 (WCAG 2.2 A and AA rules). Without JavaScript, the theorem, run and log pages must show none of the
-controls the script reveals and keep every copyable block in the tab order. Screenshots go to
-OUTDIR.
+controls the script reveals and keep every copyable block in the tab order. Search as you type
+must never cut a pasted query and must keep the box's aria-invalid in step with its message.
+Screenshots go to OUTDIR.
 
   python3 -I check_site.py BASE_URL OUTDIR AXE_JS [--quick]
 
@@ -126,6 +127,38 @@ with sync_playwright() as p:
         stuck = page.evaluate("() => [...document.querySelectorAll('pre[id]')].filter(e => e.tabIndex !== 0).map(e => e.id)")
         if stuck:
             failures.append(f"{name} without JavaScript: blocks the keyboard cannot reach: {', '.join(stuck[:5])}")
+    ctx.close()
+
+    # Search as you type: a paste over 300 characters is never cut, so a qualifier cannot change,
+    # and the box is marked invalid exactly while the message under it says its text is at fault.
+    ctx = b.new_context(viewport={"width": 1280, "height": 900})
+    page = ctx.new_page()
+    def says(text):
+        page.wait_for_function("t => (document.getElementById('results-status') || {}).textContent.includes(t)", arg=text, timeout=10000)
+    def box():
+        return page.evaluate("""() => { const b = document.getElementById('sq'); const d = b.getAttribute('aria-describedby');
+            return [b.getAttribute('aria-invalid'), d, d ? !!document.getElementById(d) : null, b.value.length]; }""")
+    page.goto(base + "/search")
+    page.focus("#sq")
+    page.keyboard.insert_text("prime " * 48 + "mentions:Nat.Prime")
+    says("QED reads at most 300")
+    invalid, described, target, length = box()
+    if length != 306:
+        failures.append(f"search as you type: a paste of 306 characters was cut to {length}")
+    if invalid != "true" or described != "query-error" or not target:
+        failures.append(f"search as you type: a refused box is not marked invalid ({invalid}, {described}, {target})")
+    page.fill("#sq", "prime")
+    says("match")
+    invalid, described, _, _ = box()
+    if invalid is not None or described is not None:
+        failures.append(f"search as you type: the box stays invalid after a fix ({invalid}, {described})")
+    page.focus("#sq")
+    page.keyboard.press("End")
+    page.keyboard.type(" mention:Nat")
+    says("is not a qualifier")
+    invalid, described, target, _ = box()
+    if invalid != "true" or not target:
+        failures.append(f"search as you type: a refused query does not mark the box ({invalid}, {described}, {target})")
     ctx.close()
     b.close()
 

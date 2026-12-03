@@ -75,6 +75,16 @@
         .then(function (html) {
           if (html === null) return;
           region.innerHTML = html;
+          // The box is marked invalid exactly while the message under it says its text is at
+          // fault, as the server marks it on a full page.
+          var err = document.getElementById("query-error");
+          if (err && err.hasAttribute("data-in-box")) {
+            live.setAttribute("aria-invalid", "true");
+            live.setAttribute("aria-describedby", "query-error");
+          } else {
+            live.removeAttribute("aria-invalid");
+            live.removeAttribute("aria-describedby");
+          }
           history.replaceState(null, "", "/search?" + qs);
           var count = $(".count", region), status = document.getElementById("results-status");
           if (status) status.textContent = count ? count.textContent : "";

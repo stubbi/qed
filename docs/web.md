@@ -66,9 +66,11 @@ axiom QED does not have, is explained under the box with the character where it 
 valid, and the text stays in the box to be fixed; the box is marked invalid only when its text is
 at fault. A refused search keeps the address's filters: each that reads has its chip and goes
 back with the form, and a `mentions` or `axiom` list that does not read has a chip of its own, with
-its text and a link that removes it, and is never sent again. The box takes at most 300
+its text and a link that removes it, and is never sent again. The box reads at most 300
 characters: a longer text is refused whole, as REST refuses it, and never cut, since a cut could
-change a qualifier's value. Text that reads as a Lean statement is words, and when it holds a
+change a qualifier's value. The box has no `maxlength`, which would cut a paste silently, and count
+UTF-16 units where QED counts characters. Search as you type marks the box invalid, with
+`aria-describedby` on the message, exactly while the message says its text is at fault. Text that reads as a Lean statement is words, and when it holds a
 qualifier the page says that it was read as a word. With `mentions:`, the page says how many listed
 theorems have no statement constants recorded, so cannot be searched by them.
 

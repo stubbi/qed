@@ -1219,6 +1219,21 @@ pub async fn unsearched(pool: &PgPool, project: Option<&str>) -> Result<i64, sql
     .await
 }
 
+/// Whether any listed theorem of a public project has no statement constants recorded, read now
+/// from `web_theorems_constants_missing`: QED can say that no listed statement mentions a constant
+/// only when this is false. The summary view may be minutes old, as after a run of an older worker
+/// that recorded none.
+pub async fn any_unsearched(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(&format!(
+        "select exists (select 1 from theorems t
+                        where t.statement_constants is null and t.status in {LISTED_SQL}
+                          and t.visibility = 'public'
+                          and exists (select 1 from projects p where p.id = t.project_id and p.visibility = 'public'))"
+    ))
+    .fetch_one(pool)
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -191,10 +191,13 @@ fn refused(r: api::SearchRefusal) -> Result<Refused, sqlx::Error> {
                 Some(query::Key::Status) if e.at.is_none() => "Choose verified or conditional. Theorems that are pending, failed, incomplete or unchecked are not listed.".to_string(),
                 _ => e.next,
             };
+            // In the box, a field is suggested as the qualifier the person can type.
+            let field_in_box = e.key == Some(query::Key::Field) && e.at.is_some();
             Refused {
                 in_box: e.at.is_some(),
                 message: e.message,
                 next: match e.did_you_mean.first() {
+                    Some(d) if field_in_box => format!("Did you mean field:{d}? {next}"),
                     Some(d) => format!("Did you mean {d}? {next}"),
                     None => next,
                 },
@@ -255,12 +258,12 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         // The box and the form's lists: what someone just typed in the box wins over a list.
         let (search, mut error) = if statement_mode {
             (None, None)
-        } else if length > api::MAX_Q_CHARS {
+        } else if length > api::MAX_QUERY {
             (
                 None,
                 Some(Refused {
                     in_box: true,
-                    message: format!("The search holds {} characters; QED reads at most {}.", util::n(length as i64), api::MAX_Q_CHARS),
+                    message: format!("The search holds {} characters; QED reads at most {}.", util::n(length as i64), api::MAX_QUERY),
                     next: "Shorten it to a Lean name, a few words and qualifiers.".into(),
                 }),
             )
@@ -434,12 +437,23 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
             .iter()
             .map(|a| Chip { label: chip_label(a), remove: address(&chip_words, &chip_filters.without(a)) })
             .collect();
-        for (read, raw, what) in [(&mentions_read, &mentions_p, "Statement mentions"), (&axiom_read, &axiom_p, "Rests on")] {
-            if let (Some(Err(_)), Some(raw)) = (read, raw) {
-                chips.push(Chip {
-                    label: format!("{what} {} (not read)", util::clip(raw, 80)),
-                    remove: address(&chip_words, &chip_filters),
-                });
+        // Each chip of a list that does not read removes that list alone: another list that does
+        // not read stays in the address, and its message shows next.
+        let bad = |read: &Option<Result<Vec<String>, query::QueryError>>, raw: &Option<String>| match (read, raw) {
+            (Some(Err(_)), Some(raw)) => Some(raw.clone()),
+            _ => None,
+        };
+        let (bad_mentions, bad_axiom) = (bad(&mentions_read, &mentions_p), bad(&axiom_read, &axiom_p));
+        for (raw, what, other) in [
+            (&bad_mentions, "Statement mentions", bad_axiom.as_ref().map(|a| ("axiom", a))),
+            (&bad_axiom, "Rests on", bad_mentions.as_ref().map(|m| ("mentions", m))),
+        ] {
+            if let Some(raw) = raw {
+                let mut remove = address(&chip_words, &chip_filters);
+                if let Some((key, value)) = other {
+                    remove.push_str(&format!("&{key}={}", util::q(value)));
+                }
+                chips.push(Chip { label: format!("{what} {} (not read)", util::clip(raw, 80)), remove });
             }
         }
         let results = Results {

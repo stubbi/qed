@@ -354,6 +354,21 @@ async fn search_by_the_constants_a_statement_mentions() {
         "{e}"
     );
     assert_eq!(e["at"], 14, "{e}");
+    // A theorem that loses its constants, as a run of an older worker leaves it, makes QED unable
+    // to tell at once, before the summary is refreshed (review round 6, b R6-2).
+    sqlx::query(
+        "update theorems set statement_constants = null
+         where id = (select id from theorems where status = 'verified' and visibility = 'public' limit 1)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let v = rest(&a, "q=two+mentions:Real.sinn").await;
+    assert_eq!(v["items"], json!([]), "an empty list, not a claim: {v}");
+    sqlx::query("update theorems set statement_constants = '{}' where statement_constants is null")
+        .execute(&db.pool)
+        .await
+        .unwrap();
 
     // The URL parameters that existed keep working, alone and with qualifiers.
     let v = rest(
@@ -999,6 +1014,53 @@ async fn refusals_keep_the_filters_and_name_unknown_fields() {
     let r = a.get("/search?q=&field=math").await;
     assert!(r.body.contains("/f lists them"), "{}", r.body);
     assert!(!r.body.contains("GET /api/v1/fields"), "{}", r.body);
+    // In the box, a field is suggested as the qualifier to type (review round 6, a R6-6).
+    let r = a.get("/search?q=prime%20field:math&partial=1").await;
+    assert!(
+        r.body.contains("Did you mean field:mathematics?"),
+        "{}",
+        r.body
+    );
+
+    // The fragment that search-as-you-type swaps in says whether the box is at fault, so that the
+    // script can keep aria-invalid in step (a R6-2).
+    assert!(
+        r.body.contains("id=\"query-error\" data-in-box"),
+        "{}",
+        r.body
+    );
+    let r = a.get("/search?q=prime&axiom=propext,&partial=1").await;
+    assert!(r.body.contains("id=\"query-error\">"), "{}", r.body);
+    assert!(
+        !r.body.contains("data-in-box"),
+        "a list's error is not the box's"
+    );
+
+    // Two lists that do not read: each chip removes its own list and keeps the other (a R6-4).
+    let r = a.get("/search?q=&mentions=Real.pi,&axiom=propext,").await;
+    let link = |label: &str| {
+        r.body
+            .split(&format!("<span>{label}</span><a href=\""))
+            .nth(1)
+            .and_then(|x| x.split('"').next())
+            .map(|h| h.replace("&#38;", "&").replace("&amp;", "&"))
+            .unwrap_or_else(|| panic!("no chip {label}: {}", r.body))
+    };
+    let m = link("Statement mentions Real.pi, (not read)");
+    assert!(
+        !m.contains("mentions=") && m.contains("axiom=propext%2C"),
+        "{m}"
+    );
+    let x = link("Rests on propext, (not read)");
+    assert!(
+        !x.contains("axiom=") && x.contains("mentions=Real.pi%2C"),
+        "{x}"
+    );
+    let r = a.get(&m).await;
+    assert!(
+        r.body.contains("axiom has an empty name."),
+        "the other list speaks next"
+    );
     db.drop().await;
 }
 
@@ -1030,7 +1092,22 @@ async fn the_page_never_cuts_a_query() {
         "the text stays in the box"
     );
     assert!(!r.body.contains("Statement mentions Nat<"), "{}", r.body);
-    assert!(r.body.contains("maxlength=\"300\""));
+    // The browser never cuts a paste: the server refuses a long text and keeps it (review round
+    // 6, a R6-1).
+    assert!(!r.body.contains("maxlength"), "the box has no maxlength");
+    let e = rest_error(
+        &a,
+        &format!("q={}", "a".repeat(301)),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(
+        e["next"]
+            .as_str()
+            .unwrap()
+            .contains("pass a long list of constants in mentions"),
+        "{e}"
+    );
     let e = rest_error(
         &a,
         &format!("q={}", qed_web::util::q(&q)),

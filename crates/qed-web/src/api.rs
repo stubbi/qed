@@ -1041,10 +1041,11 @@ pub async fn unknown_name(
     if !search.filters.reads_declarations() {
         return Ok(None);
     }
+    // Read now, not from the summary: a theorem may have lost its constants since it was made.
     let unsearched = if search.filters.mentions.is_empty() {
         0
     } else {
-        query::unsearched(&st.db, None).await?
+        i64::from(query::any_unsearched(&st.db).await?)
     };
     let Some((key, name)) = query::unknown_name(&st.db, &search.filters, unsearched).await? else {
         return Ok(None);
@@ -1055,9 +1056,6 @@ pub async fn unknown_name(
         Some(&search.parsed),
     )))
 }
-
-/// The longest `q` the API takes, in characters; the search page keeps the first 300 as well.
-pub const MAX_Q_CHARS: usize = 300;
 
 /// The `mentions` and `axiom` lists of a request: MCP's items, or REST's comma-separated text.
 fn request_lists(req: &ListRequest) -> Result<(Vec<String>, Vec<String>), ApiError> {
@@ -1087,8 +1085,8 @@ pub async fn theorem_page(
         &q,
         MAX_QUERY,
         NextStep {
-            rest: "Search with fewer words, or ask POST /api/v1/statements/find about a whole statement.",
-            mcp: "Search with fewer words, or call find_statement with a whole statement.",
+            rest: "Search with fewer words, pass a long list of constants in mentions, or ask POST /api/v1/statements/find about a whole statement.",
+            mcp: "Search with fewer words, pass a long list of constants in mentions, or call find_statement with a whole statement.",
         },
     )?;
     // `status` and `field` are checked with the qualifiers of `q`, in `read_search`, so that a
@@ -1109,13 +1107,6 @@ pub async fn theorem_page(
     let verified_after = some(&req.verified_after)
         .map(|v| parse_date("verified_after", v))
         .transpose()?;
-    let n = q.chars().count();
-    if n > MAX_Q_CHARS {
-        return Err(ApiError::bad_request(
-            format!("q is {n} characters long; the most is {MAX_Q_CHARS}."),
-            "Shorten q: a Lean name, a few words, and qualifiers. Pass long lists of constants in mentions.",
-        ));
-    }
     let (mentions, axioms) = request_lists(req)?;
     let params = FilterParams {
         project: some(&req.project),
