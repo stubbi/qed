@@ -22,7 +22,10 @@ pub struct DeclarationRow {
     pub value_sha256: Option<String>,
     pub axioms: Vec<String>,
     pub docstring: Option<String>,
+    /// Constants the type and the value mention: the statement's and the proof's.
     pub uses: Vec<String>,
+    /// Constants the statement mentions, as the run read them from the exported type.
+    pub statement_constants: Vec<String>,
 }
 
 pub struct Recorded {
@@ -95,6 +98,10 @@ async fn insert_declarations(
         let docs: Vec<Option<String>> = chunk.iter().map(|d| d.docstring.clone()).collect();
         let uses: Vec<serde_json::Value> =
             chunk.iter().map(|d| serde_json::json!(d.uses)).collect();
+        let statement_constants: Vec<serde_json::Value> = chunk
+            .iter()
+            .map(|d| serde_json::json!(d.statement_constants))
+            .collect();
         let stmts = col(&|d| d.statement_sha256.clone());
         let kernels: Vec<serde_json::Value> = js
             .iter()
@@ -107,13 +114,14 @@ async fn insert_declarations(
         // Names are unique in one export, so the returned rows are matched by name.
         let got: Vec<(String, Uuid)> = sqlx::query_as(
             "insert into declarations (verification_id, name, kind, module, line, type_text, type_sha256, value_sha256, axioms,
-                                       docstring, uses, statement_sha256, kernels)
+                                       docstring, uses, statement_sha256, kernels, statement_constants)
              select $1, u.name, u.kind, u.module, u.line, u.type_text, u.type_sha256, u.value_sha256,
                     array(select jsonb_array_elements_text(u.axioms)), u.doc,
-                    array(select jsonb_array_elements_text(u.uses)), u.stmt, u.kernels
+                    array(select jsonb_array_elements_text(u.uses)), u.stmt, u.kernels,
+                    array(select jsonb_array_elements_text(u.sc))
              from unnest($2::text[], $3::text[], $4::text[], $5::int[], $6::text[], $7::text[], $8::text[], $9::jsonb[],
-                         $10::text[], $11::jsonb[], $12::text[], $13::jsonb[])
-                  as u(name, kind, module, line, type_text, type_sha256, value_sha256, axioms, doc, uses, stmt, kernels)
+                         $10::text[], $11::jsonb[], $12::text[], $13::jsonb[], $14::jsonb[])
+                  as u(name, kind, module, line, type_text, type_sha256, value_sha256, axioms, doc, uses, stmt, kernels, sc)
              returning name, id",
         )
         .bind(vid)
@@ -129,6 +137,7 @@ async fn insert_declarations(
         .bind(&uses)
         .bind(&stmts)
         .bind(&kernels)
+        .bind(&statement_constants)
         .fetch_all(&mut **tx)
         .await?;
         let by_name: std::collections::HashMap<String, Uuid> = got.into_iter().collect();
@@ -554,7 +563,14 @@ mod tests {
                 value_sha256: None,
                 axioms: vec!["propext".into()],
                 docstring: None,
-                uses: vec!["True".into()],
+                uses: vec!["True".into(), "trivial".into()],
+                // A statement can mention no constant at all (`∀ (p : Prop), p → p`): recorded as
+                // an empty list, which is not the same as not recorded.
+                statement_constants: if i % 2 == 0 {
+                    vec!["True".into()]
+                } else {
+                    vec![]
+                },
             })
             .collect();
         let judgements = vec![None; rows.len()];
@@ -582,6 +598,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n, 2);
+        // The statement's constants are kept apart from the proof's, in every batch.
+        for (i, want) in [(BATCH + 2, vec!["True".to_string()]), (BATCH + 3, vec![])] {
+            let (uses, constants): (Vec<String>, Option<Vec<String>>) =
+                sqlx::query_as("select uses, statement_constants from declarations where id = $1")
+                    .bind(ids[i])
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(uses, vec!["True".to_string(), "trivial".to_string()]);
+            assert_eq!(constants, Some(want), "row {i}");
+        }
     }
 
     /// A theorem is first verified when a run first lists it verified or conditional. Runs that
@@ -619,6 +646,7 @@ mod tests {
             axioms: vec![],
             docstring: None,
             uses: vec![],
+            statement_constants: vec![],
         };
         let mut tx = pool.begin().await.unwrap();
         let did = insert_declarations(&mut tx, vid, std::slice::from_ref(&row), &[None])
@@ -721,6 +749,7 @@ mod tests {
             axioms: vec![],
             docstring: None,
             uses: vec![],
+            statement_constants: vec![],
         }];
         let r = record(&mut tx, run, None, None, &a, &rows).await.unwrap();
         tx.commit().await.unwrap();
@@ -815,6 +844,7 @@ mod tests {
             axioms: vec![],
             docstring: doc.map(String::from),
             uses: vec![],
+            statement_constants: vec![],
         }
     }
 

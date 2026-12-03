@@ -360,14 +360,15 @@ impl Writer {
         axioms: &[String],
         doc: Option<&str>,
         uses: &[String],
+        statement_constants: Option<&[String]>,
     ) -> anyhow::Result<Uuid> {
         Ok(sqlx::query_scalar(
-            "insert into declarations (verification_id, name, kind, module, file, line, type_text, type_sha256, value_sha256, axioms, docstring, uses)
-             values ($1,$2,'theorem',$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id")
+            "insert into declarations (verification_id, name, kind, module, file, line, type_text, type_sha256, value_sha256, axioms, docstring, uses, statement_constants)
+             values ($1,$2,'theorem',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) returning id")
             .bind(verification).bind(name).bind(module)
             .bind(module.map(crate::util::module_file)).bind(line.map(|l| l as i32)).bind(type_text)
             .bind(sha256_hex(format!("type\n{type_text}").as_bytes())).bind(fake_hash(&["value", name]))
-            .bind(axioms).bind(doc).bind(uses)
+            .bind(axioms).bind(doc).bind(uses).bind(statement_constants)
             .fetch_one(&mut *self.tx).await?)
     }
 
@@ -629,24 +630,47 @@ impl Writer {
                         .collect()
                 })
                 .unwrap_or_default();
-            let uses: Vec<String> = it["uses"]
-                .as_array()
-                .map(|a| {
+            let names = |key: &str| -> Option<Vec<String>> {
+                it[key].as_array().map(|a| {
                     a.iter()
                         .filter_map(|x| x.as_str().map(String::from))
                         .collect()
                 })
-                .unwrap_or_default();
+            };
+            let uses: Vec<String> = names("uses").unwrap_or_default();
+            // What Lean reports for the type alone (`fixtures/ExtractMathlib.lean`): the
+            // statement's constants, apart from the proof's.
+            let statement_constants = names("type_uses");
             let fields: Vec<String> = module
                 .and_then(field_for_module)
                 .map(|f| vec![f.to_string()])
                 .unwrap_or_default();
             if !new_only.contains(&i) {
-                self.declaration(v_old, name, module, line, &type_text, &axioms, doc, &uses)
-                    .await?;
+                self.declaration(
+                    v_old,
+                    name,
+                    module,
+                    line,
+                    &type_text,
+                    &axioms,
+                    doc,
+                    &uses,
+                    statement_constants.as_deref(),
+                )
+                .await?;
             }
             let d = self
-                .declaration(v_new, name, module, line, &type_text, &axioms, doc, &uses)
+                .declaration(
+                    v_new,
+                    name,
+                    module,
+                    line,
+                    &type_text,
+                    &axioms,
+                    doc,
+                    &uses,
+                    statement_constants.as_deref(),
+                )
                 .await?;
             let first = if new_only.contains(&i) {
                 new_at
@@ -928,7 +952,7 @@ impl Writer {
                 "mathematics/arithmetic".into()
             }];
             if !list {
-                self.declaration(v, name, Some(module), None, ty, &axs, Some(doc), &[])
+                self.declaration(v, name, Some(module), None, ty, &axs, Some(doc), &[], None)
                     .await?;
                 continue;
             }
@@ -940,7 +964,7 @@ impl Writer {
                     "pending"
                 };
                 let d = self
-                    .declaration(v, name, Some(module), None, ty, &axs, Some(doc), &[])
+                    .declaration(v, name, Some(module), None, ty, &axs, Some(doc), &[], None)
                     .await?;
                 self.theorem(
                     project,
@@ -960,7 +984,7 @@ impl Writer {
                 continue;
             }
             let d = self
-                .declaration(v, name, Some(module), None, ty, &axs, Some(doc), &[])
+                .declaration(v, name, Some(module), None, ty, &axs, Some(doc), &[], None)
                 .await?;
             let status = if axs.iter().any(|a| !qed_core::read::is_standard_axiom(a)) {
                 "conditional"
@@ -1208,7 +1232,17 @@ impl Writer {
                 target.as_str()
             };
             let d = self
-                .declaration(v, declared, None, None, &type_text, &axioms, None, &[])
+                .declaration(
+                    v,
+                    declared,
+                    None,
+                    None,
+                    &type_text,
+                    &axioms,
+                    None,
+                    &[],
+                    None,
+                )
                 .await?;
             let fields: Vec<String> = vec![
                 match r["fields"][0].as_str().unwrap_or("") {
