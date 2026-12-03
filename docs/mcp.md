@@ -66,7 +66,9 @@ from the Rust types the tool reads and writes (`crates/qed-web/src/mcp.rs`, `res
 `crates/qed-web/tests/openapi.rs` checks every tool's answer against its schema. Every item in a list has the same fields over MCP and REST: `project`, `name`,
 `slug`, `statement`, `status`, `first_verified_at`, `last_verified_at`, `nonstandard_axioms`, and
 `verification` with its id. A failed call sets `isError` and returns `error` with `code`,
-`message`, `next` (the tool to call next) and, where QED can tell, `did_you_mean`.
+`message`, `next` (the tool to call next) and, where QED can tell, `did_you_mean`, and for a
+refused `query`, `at`: the character where it failed. Each item of `mentions` and `axiom` is one
+full Lean name.
 
 Every tool has `destructiveHint: false`. The submit tools are idempotent: the same repository and
 commit joins the existing candidate.

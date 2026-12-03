@@ -86,7 +86,8 @@ when, with the disproof and any extra axioms named.
 ### By the constants a statement mentions
 
 `mentions` lists full Lean names, comma-separated. Every one must appear in the statement Lean
-checked: the constants of the exported type, which `statement_sha256` covers. The proof's
+checked: the constants of the exported type, which `statement_sha256` covers. For a pair whose
+target is a `def … : Prop`, the statement is the def's value, as its page shows it. The proof's
 constants never count, and neither do the words of names and docstrings. `axiom` keeps theorems
 that rest on every axiom it lists. Each item's `matched_by` says what it matched: how its name
 matched the query (`exact`, `prefix`, `last_part` or null), where it has each word of the query
@@ -101,8 +102,8 @@ $ curl -s 'http://127.0.0.1:8791/api/v1/theorems?mentions=Real.sin,Real.pi' \
 
 `mentions_unsearched` counts the listed theorems in scope (the project's, or all) that QED
 recorded before it kept the constants of statements. `mentions` cannot search them and never
-lists them; they are filled from stored data where that is exact, and otherwise when QED runs them
-again. The count is refreshed every few minutes.
+lists them. Every day QED copies them from declarations with the same statement hash, and runs
+some of the rest again (operations.md). The count is refreshed every few minutes.
 
 `q` takes the qualifiers of the site's search box: `mentions:Real.sin` (repeat it, or separate
 names with commas), `project:mathlib`, `status:verified`, `axiom:Classical.choice` and
@@ -116,14 +117,20 @@ $ curl -s 'http://127.0.0.1:8791/api/v1/theorems?q=pi+mentions:Real.pi&limit=2' 
 {"total":12,"items":[{"name":"irrational_pi","matched_by":{"name":null,"words":[{"word":"pi","in":["name"]}],"mentions":["Real.pi"],"axioms":[]}},{"name":"Real.ceil_pi_eq_four","matched_by":{"name":null,"words":[{"word":"pi","in":["name"]}],"mentions":["Real.pi"],"axioms":[]}}]}
 ```
 
-A query that does not parse is refused with `bad_request`, and the message names the character
-where it failed. So is a constant no recorded statement mentions, or an axiom no listed theorem
-rests on, when the search finds nothing:
+`q` is at most 300 characters. A query that does not parse is refused with `bad_request`; the
+message names the character where it failed, and `at` gives it:
 
 ```console
 $ curl -s 'http://127.0.0.1:8791/api/v1/theorems?q=prime+mention:Real.sin' | jq -c .error
-{"code":"bad_request","did_you_mean":["mentions:"],"message":"mention: (character 7) is not a qualifier.","next":"Write mentions:Real.sin. The qualifiers are mentions:, project:, status:, axiom: and field:."}
+{"at":7,"code":"bad_request","did_you_mean":["mentions:"],"message":"mention: (character 7) is not a qualifier.","next":"Write mentions:Real.sin. The qualifiers are mentions:, project:, status:, axiom: and field:."}
 ```
+
+When a search finds nothing, a name QED does not have is `not_found`, as an unknown project is:
+an axiom no listed theorem rests on, a field that does not exist, and a constant no listed
+statement mentions. QED says the last only when it holds the statement constants of every listed
+theorem; while `mentions_unsearched` is above 0 the answer is an empty list, because one of those
+theorems may mention it. Text that reads as a Lean statement (`∀`, `→`, ` : `, `=>`) is words: a
+binder such as `field:ℕ` in it is no qualifier.
 
 ## Has this been proved already?
 
@@ -238,7 +245,8 @@ $ curl -s -X POST http://127.0.0.1:8791/api/v1/submissions -H 'content-type: app
 {"field":"commit","message":"The commit must be a full hash of 40 hexadecimal digits (or 64 for SHA-256 repositories)."}
 ```
 
-`invalid` lists each field in `error.fields` with its own code, message and next step.
+`invalid` lists each field in `error.fields` with its own code, message and next step. A refused
+search query also has `error.at`, the character of `q` where it failed.
 
 ## Paging, limits and browsers
 

@@ -49,8 +49,10 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    matched: its name, where it has each word, the constants and axioms of your filters.
    `mentions_unsearched` counts listed theorems QED recorded before it kept the constants of
    statements; `mentions` cannot find them, so an empty answer with a count above 0 is not proof
-   that no listed theorem mentions the constant. An error names the character where a query
-   failed and what is valid. A server that runs a Lean checker also returns
+   that no listed theorem mentions the constant. A pair whose target is a `def … : Prop` is found
+   by the constants of the def's value, the statement its page shows. An error names the
+   character where a query failed (`at`) and what is valid; `not_found` means QED has no such
+   project, field, axiom or constant. A server that runs a Lean checker also returns
    `similar_in_meaning`, matches by meaning. qed.so runs none at launch, so the field is absent
    there. An absent or empty `similar_in_meaning` says nothing about what QED holds.
 3. Call `get_theorem` (`project`, `name`) before you depend on a result. Check `environment`

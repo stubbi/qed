@@ -4,21 +4,26 @@ Newest first. Every migration is additive; `0001_registry.sql` is never edited. 
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`. Migrations of the improvement issues are
 `3NNk_*.sql`: `NN` the issue number, `k` a sequence digit from 0 (issue 8's first is `3080`).
 
-## 3080_statement_constants.sql (issue 8, 3 Dec 2026)
+## 3080_statement_constants.sql (issue 8, 2 Dec 2026)
 
-- `declarations.statement_constants` (text[], null when not recorded): the constants the
-  declaration's type mentions, read by `qed-verify` from the exported type
-  (`Export::statement_constants`), the names `statement_sha256` covers. An empty list is recorded
-  and means the statement mentions no constant. `uses` keeps the statement's and the proof's
-  constants together.
-- Runs write it with every declaration. Declarations recorded earlier have none; the worker's
-  `statement_constants` job fills a theorem's latest declaration from a declaration with the same
-  statement hash, or from the run's stored export when the statement hash it computes matches.
-- GIN indexes `web_declarations_statement_constants` (for `mentions:`) and
-  `web_declarations_axioms` (for `axiom:`).
+- `declarations.statement_constants` (text[], null when not recorded): the constants of the
+  declaration's statement, read by `qed-verify` from the export (`Export::statement_constants`,
+  the names `statement_sha256` covers; for a pair with a `def … : Prop` target, the def value's).
+  An empty list is recorded and means the statement mentions no constant. `uses` keeps the
+  statement's and the proof's constants together.
+- `theorems.statement_constants` and `theorems.axioms` (text[]): copies of the latest
+  declaration's, kept by the trigger `theorems_copy_declaration` on every insert and every change
+  of `latest_declaration_id`, whoever writes it. The migration copies `axioms` for the theorems
+  that exist. Searches read these, so their indexes grow with the theorems, not with the runs.
+- Partial GIN indexes on listed, public theorems: `web_theorems_statement_constants`
+  (`mentions:`) and `web_theorems_axioms` (`axiom:`); `web_theorems_constants_missing` (listed
+  theorems without statement constants, by run) for the re-verification sweep.
 - Materialized view `web_statement_constants_stats` (`project_id`, `missing`): listed theorems
-  per project whose latest declaration has no statement constants. Refreshed with the other
-  summary views; `mentions_unsearched` reads it.
+  per project without statement constants. Refreshed with the other summary views;
+  `mentions_unsearched` reads it.
+- Theorems recorded earlier have no statement constants until a run records them or the worker's
+  daily `statement_constants` job copies them from a project-run declaration with the same
+  statement hash (operations.md).
 
 ## 0004_engine_project_identity.sql (engine, 2 Dec 2026)
 

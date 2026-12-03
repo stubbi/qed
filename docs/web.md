@@ -56,13 +56,15 @@ mentions, as Lean checked it; the proof never counts; repeat it or separate name
 `field:mathematics/number-theory`. `qed_core::read::query` parses them, for the page, REST and
 MCP alike. A submitted query with qualifiers is redirected to its address with each filter as a
 parameter (`/search?q=prime&project=mathlib&mentions=Nat.Prime`), and the parameters that existed
-before keep working. A qualifier typed in the box wins over the form's lists, which show the
+before keep working. Text that reads as a Lean statement is words, so a pasted binder such as
+`field:ℕ` is no qualifier. A qualifier typed in the box wins over the form's lists, which show the
 filters in force. Every filter in force is listed above the results with a link that removes it;
 `mentions` and `axiom` travel with the form as hidden fields. Each result says what it matched:
 how the name matched, where each word is (name, the author's title or docstring, statement), the
 constants and axioms of the filters. A qualifier that does not parse, or a project, constant or
 axiom QED does not have, is explained under the box with the character where it failed and what is
-valid, and the text stays in the box to be fixed. With `mentions:`, the page says how many listed
+valid, and the text stays in the box to be fixed; the box is marked invalid only when its text is
+at fault. With `mentions:`, the page says how many listed
 theorems have no statement constants recorded, so cannot be searched by them.
 
 Matching a pattern against a statement's conclusion or its subterms on the exported type is the
@@ -163,12 +165,15 @@ Every list is built so that its cost does not grow with the registry.
   cached for ten minutes.
 - "Used by" counts up to 1,000. "Has this been proved already?" finds exact text through
   `web_declarations_statement_key` and close statements among at most 2,000 that share its words.
-- `mentions:` and `axiom:` find their theorems through the GIN indexes on
-  `declarations.statement_constants` and `declarations.axioms`. When they select at most 5,000
-  listed theorems (`query::NARROW_CAP`), the list or search reads those by id; above that, the
-  filter is a semi-join on the latest declaration, and a list by date meets its matches early.
-  Queries with these filters run as unnamed statements, so each is planned for its own constants:
-  a generic plan cannot tell a constant in one statement from one in half of them.
+- `mentions:` and `axiom:` read copies of each theorem's statement constants and axioms on
+  `theorems`, with partial GIN indexes, so that one table's indexes combine with words, a project
+  and the date order, and grow with the theorems, not with the runs. A list by date counts the
+  matches up to 5,000 (`query::FEW`). Few are read from the GIN index, the newest of them chosen by a
+  sort on `theorems` before their rows are read. Many are first looked for in the newest 2,000
+  listed theorems, streamed so that the walk stops at the first page of matches, and read from
+  the GIN index when that does not fill the page. These queries run as unnamed statements, so each
+  is planned for its own constants. The site's database connections stop any statement after
+  10 s; the summary refresh lifts that on its own connection.
 - The site test checks that each of these queries can be served by its index.
 
 Measured on 2 Dec 2026 with 600,600 listed theorems in one project (the seed's Mathlib theorems
@@ -191,33 +196,36 @@ copied 1,560 times, 1.9 GB of Postgres 16), a debug build, warm cache, each rout
 Before these changes the same database gave 3.2 s for `/`, 2.7 s for `/p/mathlib?ns=Nat`, 6.4 s
 for a name search and 22 s for a statement lookup.
 
-The statement filters were measured on 3 Dec 2026 on a database of the same shape built so that
-the GIN indexes see real sizes: 601,002 listed theorems, each copy of a seed Mathlib theorem with
-its own declaration, statement hash and a declaration of an older run (1,201,966 declarations,
-3.2 GB), one copy in ten without statement constants, and one constant in a single statement.
-Times are Postgres execution times of the list query (newest first, 26 rows) on custom plans,
-warm, on a machine shared by four agents:
+The statement filters were measured on 2 Dec 2026 with 601,002 listed theorems, on a machine
+shared by four agents (debug build, warm). "Before" is the first design: the constants on
+`declarations` (1,201,966 rows, two runs per theorem), read through a semi-join. "After" is the
+design above, on 601,002 theorem rows that share the seed's declarations (1.1 GB), with one copy in
+ten without constants, one constant in a single statement, and `Scale.old` in the 17,710 oldest
+copies: a constant with many theorems, all at the old end of the date order. Page medians of seven
+requests; on this machine the unchanged `/search?q=add` took 158 to 209 ms (67 ms idle, above).
 
-| Filter | Listed matches | One query, planner's choice | With `narrow` |
+| Request | Listed matches | Before | After |
 | --- | --- | --- | --- |
-| `mentions:Scale.rare` | 1 | 0.2 ms, GIN | the same, by id |
-| a constant no statement mentions | 0 | 0.1 ms, GIN | the same |
-| `mentions:Real.sin mentions:Real.pi` | 1,405 | 49 ms, GIN | the same, by id |
-| `mentions:Real.sin` | 4,215 | 437 ms, date index, 47,728 rows read | 80 ms to find them, 49 ms by id |
-| `mentions:Real.pi` | 21,075 | 42 ms, date index | the same (above the cap) |
-| `mentions:Nat` | 283,810 | 0.9 ms, date index | the same |
-| `mentions:Nat mentions:Real.pi` | at most 21,075 | 287 ms, date index | the same |
-| `sum mentions:Real.pi`, the word matches | 2,000 ranked | 210 ms (10 ms without the filter) | the same |
-| `axiom:` an axiom one theorem rests on | 1 | 3.1 s (page, median) | 22 ms (page, median) |
+| `/search?mentions=Scale.rare` | 1 | 7 to 12 ms | 10 ms |
+| `/search?mentions=Real.sin,Real.pi` | 1,405 | 41 ms | 20 ms |
+| `/search?mentions=Real.sin` | 4,215 | 531 ms (349 ms with a first fix) | 26 ms |
+| `/search?mentions=Real.pi` | 21,075 | 90 ms | 41 ms |
+| `/search?mentions=Nat` | 283,810 | 32 to 102 ms | 28 ms |
+| `/search?mentions=Scale.old` | 17,710, all old | not measured | 33 ms |
+| `/search?q=sum&mentions=Real.pi` | words and a constant | 397 ms | 65 ms |
+| `/search?axiom=` an axiom one theorem rests on | 1 | 3,135 ms | 11 ms |
+| `/api/v1/theorems?mentions=Nat,Real.pi` | at most 21,075 | 387 ms | 60 ms |
 
-On the same machine the pages took: `mentions:Real.sin` 531 ms before `narrow` and 349 ms after,
-`mentions:Nat` 32 to 102 ms, a constant in one statement 7 to 12 ms, while the unchanged
-`/search?q=add` took 158 to 209 ms (67 ms in the table above, on an idle machine).
+The steps in Postgres, after: counting up to 5,000 matches 0.2 to 89 ms, the walk of 2,000 rows
+1 to 13 ms, the newest matches from the GIN index 0.5 to 29 ms, words and a constant 46 ms (one
+`BitmapAnd` of `theorems_search` and the constants index). Before, `mentions:Real.sin` read 47,728
+rows of the date index in 437 ms, and `sum mentions:Real.pi` checked the constant per word match in
+210 ms.
 
-Not done for scale: a filter just above the cap whose matches come late in date order still reads
-a long stretch of the date index (287 ms above), and words with a common constant check the
-constant per word match (210 ms). Copying each theorem's statement constants onto `theorems`
-would let one table's indexes combine; it is not built. Refreshing the summary views took 6 s in all
+What still grows: the GIN step reads every match when the newest 2,000 theorems do not fill a page,
+so a constant with hundreds of thousands of theorems, all older than the newest 2,000, costs in
+proportion to its theorems. If the planner then prefers a sequential scan, the cost follows the
+registry. The statement timeout bounds it. Refreshing the summary views took 6 s in all
 (namespaces 1.8 s, modules 1.6 s). PISA was unreachable for the measurement, so its search is not
 in these times.
 

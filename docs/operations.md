@@ -61,6 +61,7 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 | `QED_HTTP` | none (off) | `/healthz`, for the kubelet, for example `0.0.0.0:8080` |
 | `QED_METRICS` | none (off) | `/metrics` and `/healthz`, for example `0.0.0.0:9090` |
 | `QED_KEEP_EXPORTS_UP_TO` | 256 MiB | Store exports up to this many bytes in the blob store |
+| `QED_SWEEP_CONSTANTS_SIZE` | 20 | Candidates re-run a day so that theorems recorded before migration 3080 get statement constants; 0 turns it off |
 | `QED_PISA_URL` | none | PISA client, off when unset; never a verdict source |
 | `QED_VERIFY_NAMESPACE`, `QED_VERIFY_IMAGE`, `QED_VERIFY_RUNTIME_CLASS` | `qed-verify`, none, `gvisor-qed` | Kubernetes executor: where Jobs run, the verifier image by digest, the RuntimeClass |
 | `QED_VERIFY_POOL`, `QED_VERIFY_PRIORITY_CLASS` | `sciencehub.sh/pool=qed-lean`, `qed` | The node selector and toleration of the QED Lean pool; the Jobs' priority class |
@@ -119,14 +120,18 @@ Logs are JSON lines from `tracing`. OpenTelemetry traces are not wired yet.
   for the job.
 - **Rotating the log key.** `qed-worker keygen`, store the seed in 1Password, deploy. The worker
   publishes the new key when it first signs; old heads keep their key id and stay verifiable.
-- **Statement constants of older theorems.** `serve` queues one `statement_constants` job per
-  database (idempotency key `statement_constants:v1:start`). Each job fills up to 500 theorems'
-  latest declarations from a declaration with the same statement hash or from the run's stored
-  export, then queues the next with its cursor and the running totals (`filled`, `left`) in its
-  payload; the last job's payload holds the totals. A failed job is retried like any other and
-  ends `failed` with its error; queuing it again resumes at its cursor. What it cannot fill
-  exactly stays unrecorded, and `mentions_unsearched` on `GET /api/v1/theorems?mentions=…`
-  shows how many listed theorems that is.
+- **Statement constants of older theorems.** Theorems recorded before migration 3080 have no
+  statement constants, so `mentions:` cannot list them; `mentions_unsearched` on
+  `GET /api/v1/theorems?mentions=…` says how many there are. Two daily paths fill them, without
+  anyone's help. `serve` queues a `statement_constants` job each day (key
+  `statement_constants:<secs>:<slot>`): it walks the listed theorems without constants, 500 per
+  job, and copies them from a declaration of a project run with the same statement hash. Each job
+  renews its lease, then queues its successor (keyed by its own id) in the transaction that
+  completes it; a failed job is retried with backoff, and the next day's job walks again from the
+  start. The last job's payload holds the totals (`filled`, `left`). The sweep
+  `statement_constants` re-runs up to `QED_SWEEP_CONSTANTS_SIZE` candidates a day whose listed
+  theorems still have none. Stored exports are not read: a project's export, about 330 MiB with
+  `Init`, `Std` and `Lean`, is above `QED_KEEP_EXPORTS_UP_TO`.
 
 ## Local development
 
