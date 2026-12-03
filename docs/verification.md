@@ -23,9 +23,11 @@ The trusted side reads exactly three things:
 3. hashes it computes itself over files it sealed.
 
 It never reads a verdict or a summary that untrusted code produced. The describe lines decide which
-of the export's theorems a project run lists, and the module, position, docstring, and binder names
-and kinds shown with each; kinds, hashes, axioms, statement text and verdicts come from the export
-and the kernels ([Listing](#listing)). It also reads directory listings of the run's tree, never
+of the export's theorems a project run lists, and the module, position, docstring, binder names
+and kinds, and `deprecated` attribute shown with each; kinds, hashes, axioms, statement text and
+verdicts come from the export and the kernels ([Listing](#listing)). A deprecation is metadata about
+the source: it is shown, returned and used to rank search results, and it is never part of a
+verdict, a hash, an attestation or the listing rule. It also reads directory listings of the run's tree, never
 file contents, to refuse compiled files and to name the modules the kernels replay. Logs are stored and shown, and three steps read their own log for
 something that can never make a pass: `compare:comparator` reads the comparator's last `error:`
 line to tell a fault from a rejection, `build:project` makes a failure that wrote to a read-only
@@ -273,7 +275,9 @@ uses the `LeanExport` library that Lean bundles; for older toolchains it uses `l
 tag that matches (v4.33.0 for v4.33.1). It writes the module's own constants and their closure in
 format 3.1.0. `--also <names>` adds constants (the comparator's primitives). `--describe-out FILE`
 writes one JSON line for each of the modules' own declarations in the same step: the name and its
-parts, module, kind, position, docstring, and the names and binder info of the type's own binders.
+parts, module, kind, position, docstring, the names and binder info of the type's own binders, and
+the declaration's `deprecated` attribute (the replacement's name parts and the `since` text, read
+from the attribute's imported entries; null when there is none).
 The exporter imports the modules and reads their environment; it imports no pretty printer and
 runs no extension or initializer a module registered, so the project's code does not run in this
 step. The describe lines are display data: a name counts only when it is a constant of the export,
@@ -307,7 +311,9 @@ A statement that is a `def … : Prop` is shown by its value, which is what a pr
 
 The statement fixtures (`crates/qed-verify/tests/statements.rs`, 50 theorems) check the printed
 text against Lean's `#check` on both toolchains, with the departures above, and then have Lean read
-every printed statement back: it must elaborate to the very term the export holds (`Expr.eqv`).
+every printed statement back: it must elaborate to the very term the export holds (`Expr.eqv`). The
+same test reads the deprecations of `tests/fixtures/statements/Dep.lean` back from the describe
+lines, with and without a replacement and a `since` date.
 
 The parser (`crates/qed-verify/src/export.rs`) bounds line length and file size, requires sequential
 indices, requires every reference to point to an earlier entry, and refuses duplicate names.
@@ -495,7 +501,7 @@ line.
 | Disk | file size rlimit | `ephemeral-storage` limit, `emptyDir.sizeLimit`, the run's volume (`QED_VERIFY_VOLUME_SIZE`), outputs copied back up to `QED_VERIFY_MAX_OUTPUT_BYTES` |
 | Log | 4 MiB head + 1 MiB tail | same |
 | Export | bounded line length and file size in the parser; the export the standard-axiom kernels check is written from the file a line at a time | same |
-| Describe lines | 64 MiB per file, 8 MiB per line, 256 name parts; docstrings cut at 16 KiB, binder names at 256 characters, and a type with more than 4,096 binders shows none | same |
+| Describe lines | 64 MiB per file, 8 MiB per line, 256 name parts; docstrings cut at 16 KiB, binder names at 256 characters, and a type with more than 4,096 binders shows none; a deprecation's `since` cut at 64 characters without control or direction marks, and a replacement name over 1 KiB or with such a mark left out | same |
 
 ## Re-verification
 

@@ -282,3 +282,61 @@ fn reads_back(env: &Environment, listed: &[qed_verify::analysis::Listed]) {
     );
     eprintln!("{n} statements read back as the same term");
 }
+
+/// A `deprecated` attribute is read from the compiled module, with and without a replacement and a
+/// `since` date, and reaches the listed declarations as data that no hash covers.
+#[test]
+fn deprecations_are_read_from_the_compiled_module() {
+    let Some(env) = std::env::var("QED_TEST_ENV")
+        .ok()
+        .and_then(|p| Environment::load(Path::new(&p)).ok())
+    else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/statements/Dep.lean");
+    let (x, described) = exported(&env, "Dep", &src);
+    let listed = list(&x, &described, &["Dep".to_string()], &[]).unwrap();
+    let got: Vec<(&str, Option<&str>, Option<&str>)> = listed
+        .iter()
+        .map(|l| {
+            let d = l.deprecated.as_ref();
+            (
+                l.hashes.name.as_str(),
+                d.and_then(|d| d.replacement.as_deref()),
+                d.and_then(|d| d.since.as_deref()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("Dep.new_name", None, None),
+            ("Dep.no_replacement", None, Some("2025-02-01")),
+            ("Dep.no_since", Some("Dep.new_name"), None),
+            ("Dep.old_name", Some("Dep.new_name"), Some("2025-01-15")),
+            ("Dep.plain", None, None),
+            ("Dep.text_only", None, Some("2025-04-01")),
+        ]
+    );
+    let deprecated: Vec<&str> = listed
+        .iter()
+        .filter(|l| l.deprecated.is_some())
+        .map(|l| l.hashes.name.as_str())
+        .collect();
+    assert_eq!(
+        deprecated,
+        [
+            "Dep.no_replacement",
+            "Dep.no_since",
+            "Dep.old_name",
+            "Dep.text_only"
+        ]
+    );
+    let by = |n: &str| listed.iter().find(|l| l.hashes.name == n).unwrap();
+    assert_eq!(
+        by("Dep.old_name").hashes.type_sha256,
+        by("Dep.new_name").hashes.type_sha256,
+        "a renamed lemma keeps its type hash"
+    );
+}

@@ -11,10 +11,12 @@ compiled modules write the same bytes. `--also` adds a declaration of another mo
 target, for one); a name the environment does not have is left out.
 
 `--describe-out FILE` also writes one JSON line per own declaration to FILE: its name's parts, its
-module, its source position, its docstring, and the names and kinds of the binders of its type in
-pre-order. QED lists a run's declarations from these lines and prints their statements itself, from
-the export, with these binder names (the export shares expressions up to alpha-equivalence, so its
-own binder names can be another declaration's).
+module, its source position, its docstring, the names and kinds of the binders of its type in
+pre-order, and its `deprecated` attribute (the replacement's name parts and the `since` text, each
+null when the attribute leaves it out; null when the declaration is not deprecated). QED lists a
+run's declarations from these lines and prints their statements itself, from the export, with these
+binder names (the export shares expressions up to alpha-equivalence, so its own binder names can be
+another declaration's). The deprecation is shown as data about the source; it decides nothing.
 
 This program loads compiled modules, which are untrusted. It runs in the sandbox of the export step,
 never in a process that decides anything, and it runs no code the modules registered: modules are
@@ -25,6 +27,7 @@ This file is a template: `@IMPORTS@` and `@OPEN@` are filled in per toolchain by
 -/
 @IMPORTS@
 import Lean.DocString
+import Lean.Linter.Deprecated
 open Lean @OPEN@
 
 def kindOf : ConstantInfo → String
@@ -50,6 +53,15 @@ def nameParts (n : Name) : Json :=
 def binderInfoStr : BinderInfo → String
   | .default => "default" | .implicit => "implicit" | .strictImplicit => "strictImplicit"
   | .instImplicit => "instImplicit"
+
+/-- The declaration's `deprecated` attribute as the compiled module stores it, read from the
+attribute's imported entries: no code of the module runs. -/
+def deprecation (env : Environment) (n : Name) : Json :=
+  match Lean.Linter.deprecatedAttr.getParam? env n with
+  | none => Json.null
+  | some e => Json.mkObj [
+      ("new_name", match e.newName? with | some m => nameParts m | none => Json.null),
+      ("since", match e.since? with | some s => Json.str s | none => Json.null)]
 
 /-- The binders of `e` in pre-order (a binder, then its type, then its body), at most 4096, within a
 budget of nodes; `none` when either runs out. -/
@@ -89,7 +101,8 @@ def describe (env : Environment) (names : Array Name) (h : IO.FS.Handle) : IO Un
       ("name", toString n), ("parts", nameParts n), ("module", modName), ("kind", kindOf ci),
       ("line", line), ("column", col), ("end_line", endLine),
       ("doc", match doc with | some d => Json.str d | none => Json.null),
-      ("binders", if fuel == 0 then Json.null else Json.arr bs)]
+      ("binders", if fuel == 0 then Json.null else Json.arr bs),
+      ("deprecated", deprecation env n)]
 
 def main (args : List String) : IO UInt32 := do
   initSearchPath (← findSysroot)

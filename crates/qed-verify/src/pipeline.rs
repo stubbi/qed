@@ -1637,6 +1637,9 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                 type_text: st.text,
                 doc: st.doc,
                 uses: vec![spec.target.clone()],
+                // A pair is listed under its challenge's name; a solution's own deprecation says
+                // nothing about that.
+                deprecated: None,
             }]
         }
         None => vec![],

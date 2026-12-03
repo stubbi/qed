@@ -326,6 +326,38 @@ pub struct Described {
     pub doc: Option<String>,
     #[serde(default, deserialize_with = "bounded_binders")]
     pub binders: Option<Vec<(String, String)>>,
+    /// The declaration's `deprecated` attribute; null when it has none.
+    #[serde(default)]
+    pub deprecated: Option<DescribedDeprecation>,
+}
+
+/// A `deprecated` attribute as the export step writes it: the replacement's name parts and the
+/// `since` text, each null when the attribute leaves it out. Metadata about the source; it decides
+/// nothing ([`qed_core::deprecation`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DescribedDeprecation {
+    #[serde(default, deserialize_with = "bounded_parts_or_null")]
+    pub new_name: Option<Vec<serde_json::Value>>,
+    #[serde(default, deserialize_with = "bounded_since")]
+    pub since: Option<String>,
+}
+
+/// Name parts or null, refused past [`MAX_NAME_PARTS`] like a declaration's own name.
+fn bounded_parts_or_null<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<serde_json::Value>>, D::Error> {
+    #[derive(Deserialize)]
+    struct Parts(#[serde(deserialize_with = "bounded_parts")] Vec<serde_json::Value>);
+    Ok(Option::<Parts>::deserialize(d)?.map(|p| p.0))
+}
+
+/// The `since` text, cut to [`qed_core::deprecation::MAX_SINCE_CHARS`] characters as it is read.
+fn bounded_since<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.map(|s| {
+        s.chars()
+            .take(qed_core::deprecation::MAX_SINCE_CHARS * 2)
+            .collect()
+    }))
 }
 
 /// A name's parts, refused past [`MAX_NAME_PARTS`] before more are read.
@@ -416,6 +448,17 @@ impl Described {
     /// The declaration's name as the export parser writes it, from its parts.
     pub fn name(&self) -> Option<String> {
         crate::export::name_from_parts(&self.parts)
+    }
+
+    /// The declaration's deprecation, bounded ([`qed_core::deprecation::Deprecation::bounded`]).
+    pub fn deprecation(&self) -> Option<qed_core::deprecation::Deprecation> {
+        let d = self.deprecated.as_ref()?;
+        Some(qed_core::deprecation::Deprecation::bounded(
+            d.new_name
+                .as_deref()
+                .and_then(crate::export::name_from_parts),
+            d.since.clone(),
+        ))
     }
 
     /// The type's own binders, when the exporter wrote them all and they read as binders.
@@ -519,6 +562,9 @@ pub struct Listed {
     pub type_text: String,
     pub doc: Option<String>,
     pub uses: Vec<String>,
+    /// The `deprecated` attribute, from the describe line: shown and ranked by, never hashed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deprecated: Option<qed_core::deprecation::Deprecation>,
 }
 
 /// Names Lean generates for its own bookkeeping, which are checked but not listed. A part quoted
@@ -612,6 +658,7 @@ pub fn list(
             type_text: crate::pretty::type_text(export, i, binders.as_deref(), &run),
             doc: d.doc.clone(),
             uses: export.uses(i),
+            deprecated: d.deprecation(),
         });
     }
     out.sort_by(|a, b| a.hashes.name.cmp(&b.hashes.name));
@@ -787,6 +834,87 @@ mod tests {
         let link = t.path().join("link.jsonl");
         std::os::unix::fs::symlink(&p, &link).unwrap();
         assert!(read_described(&link).is_err());
+    }
+
+    /// The deprecation a describe line carries is read with the same bounds as the rest of the
+    /// line, and reaches the listed declaration as data: its hashes do not change.
+    #[test]
+    fn a_deprecation_is_read_with_bounds_and_changes_no_hash() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("d.jsonl");
+        let long_since = "9".repeat(10_000);
+        let deep = vec!["\"x\""; MAX_NAME_PARTS + 1].join(",");
+        std::fs::write(
+            &p,
+            format!(
+                concat!(
+                    "{{\"parts\":[\"t\"],\"module\":\"Proj\",\"deprecated\":{{\"new_name\":[\"Dep\",\"new name\"],\"since\":\"2025-01-15\"}}}}\n",
+                    "{{\"parts\":[\"u\"],\"deprecated\":{{\"new_name\":null,\"since\":\"{}\"}}}}\n",
+                    "{{\"parts\":[\"v\"],\"deprecated\":null}}\n",
+                    "{{\"parts\":[\"w\"]}}\n",
+                ),
+                long_since
+            ),
+        )
+        .unwrap();
+        let d = read_described(&p).unwrap();
+        assert_eq!(
+            d[0].deprecation(),
+            Some(qed_core::deprecation::Deprecation {
+                replacement: Some("Dep.«new name»".into()),
+                since: Some("2025-01-15".into()),
+            })
+        );
+        let u = d[1].deprecation().unwrap();
+        assert_eq!(u.replacement, None);
+        assert_eq!(
+            u.since.unwrap().len(),
+            qed_core::deprecation::MAX_SINCE_CHARS
+        );
+        assert!(
+            d[1].deprecated
+                .as_ref()
+                .unwrap()
+                .since
+                .as_ref()
+                .unwrap()
+                .len()
+                <= 128,
+            "the text is cut as it is read"
+        );
+        assert_eq!(d[2].deprecation(), None);
+        assert_eq!(d[3].deprecation(), None);
+        std::fs::write(
+            &p,
+            format!("{{\"parts\":[\"t\"],\"deprecated\":{{\"new_name\":[{deep}]}}}}\n"),
+        )
+        .unwrap();
+        assert!(read_described(&p).unwrap_err().contains("parts"));
+        std::fs::write(&p, "{\"parts\":[\"t\"],\"deprecated\":{\"since\":7}}\n").unwrap();
+        assert!(read_described(&p).is_err(), "a since that is not text");
+
+        let e = Export::parse(TINY.as_bytes(), crate::export::Limits::default()).unwrap();
+        let plain = vec![Described {
+            parts: vec![serde_json::json!("t")],
+            module: "Proj".into(),
+            ..Default::default()
+        }];
+        let deprecated = vec![Described {
+            deprecated: Some(DescribedDeprecation {
+                new_name: Some(vec![serde_json::json!("p")]),
+                since: Some("2025-01-15".into()),
+            }),
+            ..plain[0].clone()
+        }];
+        let own = ["Proj".to_string()];
+        let a = list(&e, &plain, &own, &[]).unwrap();
+        let b = list(&e, &deprecated, &own, &[]).unwrap();
+        assert_eq!(a[0].deprecated, None);
+        assert_eq!(
+            b[0].deprecated.as_ref().unwrap().replacement.as_deref(),
+            Some("p")
+        );
+        assert_eq!(a[0].hashes, b[0].hashes, "a deprecation is not hashed");
     }
 
     #[test]
