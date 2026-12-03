@@ -653,6 +653,24 @@ CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0` in the shared target.
 | MCP `tools/list` on the running site (no `QED_PISA_URL`) | 16 tools, no `check_lean` |
 | grep of every added line for the words AGENTS.md "Writing" bans, em dashes and exclamation marks | none |
 
+## Combined head
+
+`fix-r2-experience` at `b3c585d` merges `origin/fix-r2-soundness` at `dc108f9` (code final at
+`689959b`). The two branches conflicted only in this file, which keeps both round 2 sections, and
+in the skill, which keeps the polarity and `summary` lines and the soundness branch's date line.
+Postgres 16 on a Unix socket under `/tmp/fixr2w/pg` (port 55671); builds with
+`CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0` in the shared target.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` | clean |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | clean |
+| `cargo test --workspace --locked --no-fail-fast` against Postgres 16 | 402 pass, 0 fail, in 48 binaries: qed-core 86, qed-doi 45, qed-review 41, qed-verify 100 (`attacks` 59 and `statements` 1 skip their Lean runs without `QED_TEST_ENV`), qed-web 95, qed-worker 35 |
+| `TOOLS_DIR=/tmp/fixr2w/tools scripts/install-ci-tools.sh python`; `python-ci -m unittest discover -s scripts/tests -t scripts/tests` | 88 pass |
+| `qed-seed --reset`; qed-web on 127.0.0.1:8471; `python3 -I crates/qed-web/tests/e2e/check_site.py http://127.0.0.1:8471 <out> axe.min.js --quick` (Chrome, axe-core 4.10.3) | exit 0: "0 problems in 32 page types x 2 widths x 2 themes", axe WCAG 2.2 A and AA 0 violations |
+| `statement_shapes` on the seeded site | 403 rows, 0 pending, 400 shapes, 8 negations |
+| MCP `tools/list` on the seeded site (no `QED_PISA_URL`) | 16 tools, no `check_lean` |
+
 ## What remains
 
 - **The catalogue's Mathlib environment** (`v4.33.1-mathlib-0df444a3`) was built with Mathlib's
