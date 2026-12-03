@@ -2,6 +2,9 @@
 //! OpenAPI document (`crate::openapi`) and the MCP output schemas (`crate::mcp`) are generated
 //! from them, so a field cannot be sent without being described. `tests/openapi.rs` checks real
 //! answers of a seeded server against the generated schemas.
+//!
+//! Records mark which fields `fields=` always keeps and which `detail: concise` sends
+//! (`crate::select`). A new field of a record needs no other change to be selectable.
 
 use std::collections::BTreeMap;
 
@@ -71,33 +74,77 @@ pub struct TheoremList {
 
 /// A theorem that matched a statement or a query, and how.
 #[derive(Serialize, JsonSchema)]
+#[schemars(extend("x-record" = "theorem"))]
 pub struct MatchedItem {
     #[serde(flatten)]
     pub item: TheoremItem,
     /// How it matched.
     #[serde(rename = "match")]
-    #[schemars(extend("enum" = ["statement_sha256", "type_sha256", "same_statement", "similar_statement", "similar_in_meaning", "negation"]))]
+    #[schemars(extend("enum" = ["statement_sha256", "type_sha256", "same_statement", "similar_statement", "similar_in_meaning", "negation"], "x-detail" = "always"))]
     pub how: &'static str,
     /// Text similarity from 0 to 1, for `similar_statement`.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-detail" = "always"))]
     pub score: Option<f64>,
 }
 
-/// What "has this been proved already?" answers.
+/// What "has this been proved already?" answers. `detail: concise` leaves out `note`.
 #[derive(Serialize, JsonSchema)]
 pub struct StatementMatches {
     /// Yes, Probably, Probably disproved, No match, or why the input could not be compared, in a
     /// few sentences.
+    #[schemars(extend("x-detail" = "concise"))]
     pub answer: String,
     /// False when the input does not read as a Lean statement.
+    #[schemars(extend("x-detail" = "concise"))]
     pub parsed: bool,
+    #[schemars(extend("x-detail" = "concise"))]
     pub exact: Vec<MatchedItem>,
+    #[schemars(extend("x-detail" = "concise"))]
     pub similar: Vec<MatchedItem>,
     /// Theorems QED verified that state the negation of this statement (`polarity: disproof` for
     /// a pair), or whose statement this one negates: the statement does not hold as written. Each
     /// has `match: negation`.
+    #[schemars(extend("x-detail" = "concise"))]
     pub disproved: Vec<MatchedItem>,
+    /// How QED matches.
     pub note: &'static str,
+}
+
+/// One answer per statement of `POST /api/v1/statements/find/batch` and MCP `find_statements`,
+/// in the order asked.
+#[derive(Serialize, JsonSchema)]
+pub struct StatementBatch {
+    pub items: Vec<StatementAnswer>,
+}
+
+/// What QED found for one statement, or why it could not look.
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum StatementAnswer {
+    Found(Box<StatementMatches>),
+    Refused(ItemError),
+}
+
+/// One answer per reference of `POST /api/v1/theorems/batch` and MCP `get_theorems`, in the
+/// order asked.
+#[derive(Serialize, JsonSchema)]
+pub struct TheoremBatch {
+    pub items: Vec<TheoremAnswer>,
+}
+
+/// The record of one referenced theorem, or why QED has none.
+#[derive(Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum TheoremAnswer {
+    Found(Box<TheoremRecord>),
+    Refused(ItemError),
+}
+
+/// A batch's answer for one reference or statement QED could not read.
+#[derive(Serialize, JsonSchema, Clone)]
+pub struct ItemError {
+    pub error: ErrorDetail,
 }
 
 /// One kernel's verdict.
@@ -254,22 +301,32 @@ pub struct ModelReviews {
 
 /// One theorem with everything QED knows about it.
 #[derive(Serialize, JsonSchema)]
+#[schemars(extend("x-record" = "theorem"))]
 pub struct TheoremRecord {
+    #[schemars(extend("x-detail" = "concise"))]
     pub project: String,
+    #[schemars(extend("x-detail" = "concise"))]
     pub name: String,
     /// `{project}/{name}`: the stable id of the theorem.
     pub slug: String,
+    /// The theorem's page.
+    #[schemars(extend("x-detail" = "concise"))]
     pub url: String,
     pub api_url: String,
-    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked"]))]
+    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked"], "x-detail" = "always"))]
     pub status: String,
+    /// When the run behind `status` finished: `verification.finished_at`. Null while no run has
+    /// finished.
+    #[schemars(extend("x-detail" = "always"))]
+    pub checked_at: Option<String>,
     /// The declaration as Lean checked it. For a disproof, the solution's theorem, which states
     /// the negation of `name`'s statement.
+    #[schemars(extend("x-detail" = "concise"))]
     pub statement: String,
     /// `disproof`: QED verified that the statement `name` refers to does not hold, and
     /// `statement` is its negation. Report it as "a disproof of {name}", never as {name} verified.
     /// `proof` (a pair) or null (a project's theorem): the record proves `statement`.
-    #[schemars(extend("enum" = ["proof", "disproof", null]))]
+    #[schemars(extend("enum" = ["proof", "disproof", null], "x-detail" = "always"))]
     pub polarity: Option<String>,
     pub module: Option<String>,
     pub first_verified_at: Option<String>,
@@ -285,6 +342,8 @@ pub struct TheoremRecord {
     pub kernels: usize,
     /// Advisory kernels that also ran: recorded, never deciding.
     pub kernels_advisory: usize,
+    /// Axioms beyond propext, Classical.choice and Quot.sound.
+    #[schemars(extend("x-detail" = "concise"))]
     pub nonstandard_axioms: Vec<String>,
     pub verification: Option<VerificationSummary>,
     pub listed: bool,
@@ -374,22 +433,30 @@ pub struct WitnessSummary {
 
 /// One verification run.
 #[derive(Serialize, JsonSchema)]
+#[schemars(extend("x-record" = "verification"))]
 pub struct VerificationRecord {
-    #[schemars(with = "String", extend("format" = "uuid"))]
+    #[schemars(with = "String", extend("format" = "uuid", "x-detail" = "concise"))]
     pub id: Uuid,
+    /// The run's page.
+    #[schemars(extend("x-detail" = "concise"))]
     pub url: String,
     /// `running` while the run is under way (then `sealed` is false and `steps` grow as they
     /// start), `fault` for a run whose worker stopped before sealing it.
-    #[schemars(extend("enum" = ["pass", "fail", "fault", "running"]))]
+    #[schemars(extend("enum" = ["pass", "fail", "fault", "running"], "x-detail" = "always"))]
     pub result: String,
+    /// Why it ended as it did, such as the step that failed.
+    #[schemars(extend("x-detail" = "concise"))]
     pub reason: Option<String>,
     pub fixture: bool,
     pub started_at: String,
     /// For a run under way: when it last changed.
+    #[schemars(extend("x-detail" = "always"))]
     pub finished_at: String,
     pub verifier: String,
+    #[schemars(extend("x-detail" = "concise"))]
     pub subject: Subject,
     pub environment: Environment,
+    #[schemars(extend("x-detail" = "concise"))]
     pub kernels: Vec<KernelVerdict>,
     pub steps: Vec<Step>,
     /// Declarations the run recorded.
@@ -403,8 +470,10 @@ pub struct VerificationRecord {
     /// pair's `Challenge.lean` and `Solution.lean`. Empty until the run is sealed.
     pub files: Vec<RunFile>,
     /// False for a run QED has not sealed: it has no attestation, kernels or log entry yet.
+    #[schemars(extend("x-detail" = "concise"))]
     pub sealed: bool,
     /// For a run under way: ask again after this many seconds.
+    #[schemars(extend("x-detail" = "concise"))]
     pub poll_after_seconds: Option<i64>,
 }
 
@@ -447,6 +516,7 @@ pub struct LogHead {
 
 /// One entry of the log.
 #[derive(Serialize, JsonSchema)]
+#[schemars(extend("x-record" = "log entry"))]
 pub struct LogEntry {
     pub seq: i64,
     pub prev: String,
@@ -455,7 +525,10 @@ pub struct LogEntry {
     /// Null for a private run: the log holds its hashes only.
     #[schemars(with = "Option<String>", extend("format" = "uuid"))]
     pub verification_id: Option<Uuid>,
+    /// The result of the run the entry seals.
+    #[schemars(extend("x-detail" = "always"))]
     pub result: String,
+    #[schemars(extend("x-detail" = "always"))]
     pub logged_at: String,
     pub fixture: bool,
 }
@@ -481,6 +554,7 @@ pub struct CandidateCounts {
 
 /// A source QED reads candidates from.
 #[derive(Serialize, JsonSchema)]
+#[schemars(extend("x-record" = "source"))]
 pub struct Source {
     pub id: String,
     pub name: String,
@@ -502,8 +576,11 @@ pub struct SourceList {
 
 /// A project with verified theorems.
 #[derive(Serialize, JsonSchema)]
+#[schemars(extend("x-record" = "project"))]
 pub struct Project {
+    #[schemars(extend("x-detail" = "concise"))]
     pub slug: String,
+    #[schemars(extend("x-detail" = "concise"))]
     pub name: String,
     /// The id of its source.
     pub source: String,
@@ -511,11 +588,16 @@ pub struct Project {
     pub homepage: Option<String>,
     pub licence: Option<String>,
     pub description: Option<String>,
+    #[schemars(extend("x-detail" = "concise"))]
     pub verified_theorems: i64,
+    #[schemars(extend("x-detail" = "concise"))]
     pub conditional: i64,
     pub latest_commit: Option<String>,
     pub latest_toolchain: Option<String>,
+    #[schemars(extend("x-detail" = "concise"))]
     pub last_verified_at: Option<String>,
+    /// The project's page.
+    #[schemars(extend("x-detail" = "concise"))]
     pub page: String,
     /// Its theorems over the API.
     pub theorems_url: String,
@@ -528,6 +610,7 @@ pub struct ProjectList {
 
 /// A field or an area within one.
 #[derive(Serialize, JsonSchema)]
+#[schemars(extend("x-record" = "field or area"))]
 pub struct Field {
     pub id: &'static str,
     pub name: &'static str,
@@ -577,6 +660,7 @@ pub struct CheckedTheorem {
 
 /// Where a submission stands.
 #[derive(Serialize, JsonSchema)]
+#[schemars(extend("x-record" = "submission"))]
 pub struct Submission {
     #[schemars(with = "String", extend("format" = "uuid"))]
     pub id: Uuid,
@@ -702,7 +786,7 @@ pub struct Status {
 }
 
 /// What went wrong with one field of a request.
-#[derive(Serialize, JsonSchema)]
+#[derive(Serialize, JsonSchema, Clone)]
 pub struct FieldError {
     pub field: String,
     pub code: String,
@@ -711,7 +795,7 @@ pub struct FieldError {
 }
 
 /// An error.
-#[derive(Serialize, JsonSchema)]
+#[derive(Serialize, JsonSchema, Clone)]
 pub struct ErrorDetail {
     #[schemars(extend("enum" = ["bad_request", "not_found", "invalid", "not_supported", "rate_limited", "unavailable", "internal", "unknown_witness", "refused", "duplicate", "not_available"]))]
     pub code: String,
@@ -744,3 +828,16 @@ pub struct Version {
     /// The images the deployment runs, by role.
     pub images: BTreeMap<String, String>,
 }
+
+crate::selectable!(
+    TheoremItem,
+    MatchedItem,
+    TheoremRecord,
+    StatementMatches,
+    VerificationRecord,
+    Project,
+    Source,
+    Field,
+    LogEntry,
+    Submission,
+);

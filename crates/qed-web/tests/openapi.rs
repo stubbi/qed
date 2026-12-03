@@ -11,7 +11,9 @@ use std::net::SocketAddr;
 
 use axum::http::StatusCode;
 use common::*;
+use qed_web::responses as r;
 use qed_web::schema_check::{Mode, check};
+use qed_web::select::{Selectable, Shape};
 use serde_json::{Value, json};
 
 /// The operation of the document that answers `method path`, and the path template.
@@ -107,6 +109,18 @@ async fn answers_match_the_generated_schemas() {
     .await
     .expect("an unlisted theorem");
     let commit = "0123456789abcdef0123456789abcdef01234567";
+    let (tp, tn) = theorem.split_once('/').expect("slug");
+    let refs = json!([
+        {"project": tp, "name": tn},
+        {"project": "mathlib", "name": "Nat.exists_infinite_primes"},
+        {"project": "mathlib", "name": "Nat.no_such"},
+        {"project": "nope", "name": "x"}
+    ]);
+    let statements = json!([
+        {"statement": "theorem t (p : ℕ) (hp : p.Prime) : 2 ≤ p"},
+        {"statement": "hello"},
+        {}
+    ]);
 
     let get = |p: &str| ("GET", p.to_string(), None::<String>);
     let post = |p: &str, b: Value| ("POST", p.to_string(), Some(b.to_string()));
@@ -117,11 +131,21 @@ async fn answers_match_the_generated_schemas() {
         get("/api/v1/theorems?project=mathlib&sort=last_verified"),
         get("/api/v1/theorems?limit=500"),
         get("/api/v1/theorems?nope=1"),
+        get("/api/v1/theorems?q=prime&fields=name,verification"),
+        get("/api/v1/theorems?fields=nope"),
+        post("/api/v1/theorems/batch", json!({"theorems": refs})),
+        post(
+            "/api/v1/theorems/batch",
+            json!({"theorems": refs, "fields": "name,runs"}),
+        ),
+        post("/api/v1/theorems/batch", json!({"theorems": []})),
+        get("/api/v1/theorems/mathlib/Nat.exists_infinite_primes?fields=used_by,doi"),
         get("/api/v1/theorems/mathlib/Nat.exists_infinite_primes"),
         get(&format!("/api/v1/theorems/{theorem}")),
         get(&format!("/api/v1/theorems/{unlisted}")),
         get("/api/v1/theorems/mathlib/Nat.no_such"),
         get(&format!("/api/v1/verifications/{vid}")),
+        get(&format!("/api/v1/verifications/{vid}?fields=steps")),
         get("/api/v1/verifications/not-a-uuid"),
         get(&format!("/api/v1/verifications/{vid}/files/no-such")),
         get("/api/v1/log/head"),
@@ -129,15 +153,25 @@ async fn answers_match_the_generated_schemas() {
         get("/api/v1/log/entries?after=1&limit=2"),
         get("/api/v1/log/entries?limit=5000"),
         get("/api/v1/log/entries/1"),
+        get("/api/v1/log/entries?fields=seq,prev"),
+        get("/api/v1/log/entries/1?fields=entry_sha256"),
         get("/api/v1/log/entries/999999"),
         get("/api/v1/sources"),
         get("/api/v1/sources/mathlib"),
+        get("/api/v1/sources?fields=id"),
+        get("/api/v1/sources/mathlib?fields=candidates"),
         get("/api/v1/sources/nope"),
         get("/api/v1/projects"),
         get("/api/v1/projects/mathlib"),
+        get("/api/v1/projects?fields=slug,repository"),
+        get("/api/v1/projects/mathlib?fields=latest_commit"),
         get("/api/v1/projects/nope"),
         get("/api/v1/fields"),
+        get("/api/v1/fields?fields=id,parent"),
         get(&format!("/api/v1/submissions/{submission}")),
+        get(&format!(
+            "/api/v1/submissions/{submission}?fields=state,listed"
+        )),
         get("/api/v1/submissions/00000000-0000-4000-8000-00000000ffff"),
         get("/api/v1/statements/find?statement=theorem+t+(n+:+%E2%84%95)+:+n+%2B+0+%3D+n"),
         get("/api/v1/statements/find?statement=hello"),
@@ -147,6 +181,20 @@ async fn answers_match_the_generated_schemas() {
             json!({"statement": "theorem t (p : ℕ) (hp : p.Prime) : 2 ≤ p"}),
         ),
         post("/api/v1/statements/find", json!({})),
+        post(
+            "/api/v1/statements/find",
+            json!({"statement": "theorem t (p : ℕ) (hp : p.Prime) : 2 ≤ p", "fields": "name"}),
+        ),
+        get("/api/v1/statements/find?statement=theorem+t+:+True&fields=name,summary"),
+        post(
+            "/api/v1/statements/find/batch",
+            json!({"statements": statements}),
+        ),
+        post(
+            "/api/v1/statements/find/batch",
+            json!({"statements": statements, "limit": 1, "fields": "name"}),
+        ),
+        post("/api/v1/statements/find/batch", json!({"statements": []})),
         post(
             "/api/v1/submissions",
             json!({"kind": "repository", "repository": "https://github.com/example/proofs", "commit": commit}),
@@ -196,6 +244,35 @@ async fn answers_match_the_generated_schemas() {
         "answers that do not fit the document:\n{}",
         problems.join("\n")
     );
+
+    // The marks that say which fields a record always sends are stated as `required`, and no
+    // published schema carries them. Each read's `fields` parameter names its record's fields.
+    let text = doc.to_string();
+    assert!(!text.contains("x-detail") && !text.contains("x-record"));
+    assert_eq!(
+        doc["components"]["schemas"]["TheoremRecord"]["required"],
+        json!(["status", "checked_at", "polarity"])
+    );
+    let fields_of = |path: &str| -> Value {
+        doc["paths"][path]["get"]["parameters"]
+            .as_array()
+            .and_then(|ps| ps.iter().find(|p| p["name"] == "fields"))
+            .map(|p| p["schema"]["items"]["enum"].clone())
+            .unwrap_or(Value::Null)
+    };
+    assert_eq!(
+        fields_of("/api/v1/theorems/{project}/{name}"),
+        json!(r::TheoremRecord::shape().fields)
+    );
+    assert_eq!(
+        fields_of("/api/v1/theorems"),
+        json!(r::TheoremItem::shape().fields)
+    );
+    assert_eq!(
+        fields_of("/api/v1/verifications/{id}"),
+        json!(r::VerificationRecord::shape().fields)
+    );
+    assert_eq!(fields_of("/api/v1/log/head"), Value::Null);
 
     // Every documented operation was answered successfully at least once above, except those
     // that need data the fixtures do not have.
@@ -262,14 +339,17 @@ async fn answers_match_the_generated_schemas() {
     )
     .expect("tools/list");
     let tools = list["result"]["tools"].as_array().expect("tools").clone();
+    assert!(!list.to_string().contains("x-detail") && !list.to_string().contains("x-record"));
     let (project, name) = theorem.split_once('/').expect("slug");
-    let calls: Vec<(&str, Value)> = vec![
+    let mut calls: Vec<(&str, Value)> = vec![
         ("search_theorems", json!({"query": "prime", "limit": 3})),
         (
             "find_statement",
             json!({"statement": "theorem t (p : ℕ) (hp : p.Prime) : 2 ≤ p"}),
         ),
+        ("find_statements", json!({"statements": statements})),
         ("get_theorem", json!({"project": project, "name": name})),
+        ("get_theorems", json!({"theorems": refs})),
         (
             "list_project_theorems",
             json!({"project": "mathlib", "limit": 2}),
@@ -299,6 +379,37 @@ async fn answers_match_the_generated_schemas() {
         let n = t["name"].as_str().unwrap_or("");
         assert!(called.contains(n), "tool {n} is not called by this test");
     }
+    // A tool that takes detail answers both ways, and each answer fits the one output schema.
+    let detailed: Vec<(&str, Value)> = calls
+        .iter()
+        .filter(|(n, _)| {
+            tools
+                .iter()
+                .any(|t| t["name"] == *n && t["inputSchema"]["properties"]["detail"].is_object())
+        })
+        .cloned()
+        .collect();
+    assert_eq!(
+        detailed.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+        [
+            "search_theorems",
+            "find_statement",
+            "find_statements",
+            "get_theorem",
+            "get_theorems",
+            "list_project_theorems",
+            "list_projects",
+            "get_project",
+            "get_verification"
+        ]
+    );
+    for (n, args) in detailed {
+        for d in ["concise", "full"] {
+            let mut args = args.clone();
+            args["detail"] = json!(d);
+            calls.push((n, args));
+        }
+    }
     for (i, (tool, args)) in calls.iter().enumerate() {
         let body = json!({"jsonrpc": "2.0", "id": 10 + i, "method": "tools/call",
             "params": {"name": tool, "arguments": args}});
@@ -313,8 +424,9 @@ async fn answers_match_the_generated_schemas() {
         let found = check(out, &schema, &schema, Mode::Strict);
         assert!(
             found.is_empty(),
-            "{tool}: the answer does not fit its outputSchema: {found:?}\n{out}"
+            "{tool} {args}: the answer does not fit its outputSchema: {found:?}\n{out}"
         );
+        exact_detail(tool, args, out);
         let refused = matches!(*tool, "submit_pair" | "get_run_file") && res["isError"] == true;
         if *tool == "submit_pair" {
             assert_eq!(out["error"]["code"], "not_supported", "{out}");
@@ -391,6 +503,76 @@ async fn answers_match_the_generated_schemas() {
         );
     }
     db.drop().await;
+}
+
+/// The records of a tool's answer, with the type each is.
+fn records<'a>(tool: &str, out: &'a Value) -> Vec<(&'a Value, &'static Shape)> {
+    let each = |v: &'a Value, shape: &'static Shape| -> Vec<(&'a Value, &'static Shape)> {
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter(|x| x.get("error").is_none())
+                    .map(|x| (x, shape))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let matches = |m: &'a Value| -> Vec<(&'a Value, &'static Shape)> {
+        let mut v = vec![(m, r::StatementMatches::shape())];
+        for k in ["exact", "similar", "disproved"] {
+            v.extend(each(&m[k], r::MatchedItem::shape()));
+        }
+        v
+    };
+    match tool {
+        "search_theorems" | "list_project_theorems" => each(&out["items"], r::TheoremItem::shape()),
+        "find_statement" => matches(out),
+        "find_statements" => out["items"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter(|x| x.get("error").is_none())
+                    .flat_map(matches)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        "get_theorem" => vec![(out, r::TheoremRecord::shape())],
+        "get_theorems" => each(&out["items"], r::TheoremRecord::shape()),
+        "list_projects" => each(&out["items"], r::Project::shape()),
+        "get_project" => vec![(out, r::Project::shape())],
+        "get_verification" => vec![(out, r::VerificationRecord::shape())],
+        _ => vec![],
+    }
+}
+
+/// With `detail: concise` each record carries exactly its concise fields; with `full`, every
+/// field. A field left out when it has no value (a score) may be missing either way.
+fn exact_detail(tool: &str, args: &Value, out: &Value) {
+    let Some(detail) = args["detail"].as_str() else {
+        return;
+    };
+    let found = records(tool, out);
+    assert!(!found.is_empty(), "{tool}: no records in {out}");
+    for (rec, shape) in found {
+        let want: BTreeSet<String> = match detail {
+            "concise" if shape.marked() => shape
+                .concise_fields()
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            _ => shape.fields.iter().cloned().collect(),
+        };
+        let got: BTreeSet<String> = rec
+            .as_object()
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default();
+        let missing: Vec<&String> = want.difference(&got).filter(|k| *k != "score").collect();
+        let extra: Vec<&String> = got.difference(&want).collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "{tool} detail {detail}: missing {missing:?}, extra {extra:?} in {rec}"
+        );
+    }
 }
 
 /// The shape of a JSON value: its object keys at every level, the first element of an array.

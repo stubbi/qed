@@ -21,6 +21,7 @@ use crate::pages::run::head_valid;
 use crate::pisa::CheckRequest;
 use crate::ratelimit::{self, Decision};
 use crate::responses as r;
+use crate::select::{Pick, Selectable, Shape};
 use crate::state::{AppState, Shared};
 use crate::submit::{self, Invalid, Via};
 use crate::util;
@@ -139,6 +140,51 @@ impl ApiError {
         e.hints.get_or_insert_default().headers = d.headers();
         e
     }
+    /// A batch of `n` that does not fit in what is left of the window, which `d` gives.
+    pub fn limited_batch(d: &Decision, n: usize, unit: &str, what: &str) -> ApiError {
+        if d.remaining == 0 {
+            return ApiError::limited(d, what);
+        }
+        let mut e = ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            format!(
+                "This batch counts as {n} {unit}, and this address has {} of its {} {what} left for this window.",
+                d.remaining, d.limit
+            ),
+            format!(
+                "Send at most {} now, or wait {} seconds and send the batch again.",
+                d.remaining,
+                d.reset.max(1)
+            ),
+        );
+        e.hints.get_or_insert_default().headers = d.headers();
+        e
+    }
+    /// The error as a batch item, an MCP answer or a REST body carries it. Over MCP `next` names
+    /// the tool to call.
+    pub fn detail(&self, via: Via) -> r::ErrorDetail {
+        r::ErrorDetail {
+            code: self.code.to_string(),
+            message: self.message.clone(),
+            next: match via {
+                Via::Mcp => self.next_mcp().unwrap_or(&self.next).to_string(),
+                _ => self.next.clone(),
+            },
+            fields: (!self.fields.is_empty()).then(|| {
+                self.fields
+                    .iter()
+                    .map(|f| r::FieldError {
+                        field: f.field.to_string(),
+                        code: f.code.to_string(),
+                        message: f.message.clone(),
+                        next: f.next.clone(),
+                    })
+                    .collect()
+            }),
+            did_you_mean: (!self.did_you_mean().is_empty()).then(|| self.did_you_mean().to_vec()),
+        }
+    }
     pub fn unavailable(message: impl Into<String>, next: impl Into<String>) -> ApiError {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -194,6 +240,74 @@ fn ok(v: impl Serialize) -> ApiResult {
     Ok(r)
 }
 
+/// An answer as JSON, for trimming to the picked fields.
+pub fn json_of(v: impl Serialize) -> Result<Value, ApiError> {
+    serde_json::to_value(v).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("QED could not write its answer: {e}."),
+            "Send the request again. If it fails again, GET /api/v1/status says whether QED is up.",
+        )
+    })
+}
+
+/// A read's answer with the fields the caller picked. With every field the type is sent as it
+/// is, in its own field order; otherwise `trim` keeps the picked fields of its JSON.
+fn picked(v: impl Serialize, pick: &Pick, trim: impl FnOnce(&Pick, &mut Value)) -> ApiResult {
+    if *pick == Pick::Full {
+        return ok(v);
+    }
+    let mut j = json_of(v)?;
+    trim(pick, &mut j);
+    ok(j)
+}
+
+/// Keep the picked fields of a record of type `T`.
+pub fn trim_record<T: Selectable>(pick: &Pick, v: &mut Value) {
+    pick.apply(T::shape(), v);
+}
+
+/// Keep the picked fields of each record of type `T` in the list at `key`.
+pub fn trim_items<T: Selectable>(key: &'static str) -> impl Fn(&Pick, &mut Value) {
+    move |pick, v| pick.apply_in(T::shape(), v, key)
+}
+
+/// Keep the picked fields of each theorem of a page.
+pub fn trim_list(pick: &Pick, v: &mut Value) {
+    pick.apply_in(TheoremItem::shape(), v, "items");
+    pick.apply_in(r::MatchedItem::shape(), v, "similar_in_meaning");
+}
+
+/// Keep the picked fields of a statement's matches: `detail: concise` leaves out the note, and
+/// both keep the picked fields of each theorem.
+pub fn trim_matches(pick: &Pick, v: &mut Value) {
+    pick.apply(r::StatementMatches::shape(), v);
+    for key in ["exact", "similar", "disproved"] {
+        pick.apply_in(r::MatchedItem::shape(), v, key);
+    }
+}
+
+/// Keep the picked fields of each answer of a statement batch.
+pub fn trim_statement_batch(pick: &Pick, v: &mut Value) {
+    if let Some(Value::Array(items)) = v.get_mut("items") {
+        for item in items.iter_mut().filter(|i| i.get("error").is_none()) {
+            trim_matches(pick, item);
+        }
+    }
+}
+
+/// What a read asks of its records: `?fields=name,status`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FieldsQuery {
+    pub fields: Option<String>,
+}
+
+/// The fields `fields=` picks of a record shaped as `shape`.
+fn fields_of(q: &FieldsQuery, shape: &Shape) -> Result<Pick, ApiError> {
+    Pick::fields(q.fields.as_deref(), shape)
+}
+
 /// Count reads against the read limit and add the rate-limit headers to every API response.
 pub async fn read_limits(
     State(st): State<Shared>,
@@ -222,11 +336,26 @@ pub async fn read_limits(
 /// as `since=` does not silently return everything.
 const PARAMS: &[(&str, &[&str])] = &[
     ("/theorems", LIST_PARAMS),
+    ("/theorems/{project}/{*name}", &["fields"]),
     (
         "/statements/find",
-        &["statement", "type_sha256", "statement_sha256", "limit"],
+        &[
+            "statement",
+            "type_sha256",
+            "statement_sha256",
+            "limit",
+            "fields",
+        ],
     ),
-    ("/log/entries", &["after", "limit"]),
+    ("/verifications/{id}", &["fields"]),
+    ("/log/entries", &["after", "limit", "fields"]),
+    ("/log/entries/{seq}", &["fields"]),
+    ("/sources", &["fields"]),
+    ("/sources/{id}", &["fields"]),
+    ("/projects", &["fields"]),
+    ("/projects/{slug}", &["fields"]),
+    ("/fields", &["fields"]),
+    ("/submissions/{id}", &["fields"]),
 ];
 
 /// Refuse query parameters an endpoint does not take, naming the ones it does.
@@ -342,6 +471,8 @@ pub struct ListRequest {
     pub verified_after: Option<String>,
     pub limit: Option<i64>,
     pub cursor: Option<String>,
+    /// Which fields of each theorem to send, over REST.
+    pub fields: Option<String>,
 }
 
 /// The parameters `GET /api/v1/theorems` takes.
@@ -355,6 +486,7 @@ pub const LIST_PARAMS: &[&str] = &[
     "verified_after",
     "limit",
     "cursor",
+    "fields",
 ];
 
 fn some(v: &Option<String>) -> Option<&str> {
@@ -552,24 +684,34 @@ fn limit_of(l: Option<i64>, default: i64) -> Result<i64, ApiError> {
     }
 }
 
-/// A theorem as every list, search and lookup over REST and MCP returns it.
+/// A theorem as every list, search and lookup over REST and MCP returns it. The marks on its
+/// fields say which `fields=` always keeps and which `detail: concise` sends (`crate::select`).
 #[derive(Serialize, JsonSchema)]
+#[schemars(extend("x-record" = "theorem"))]
 pub struct TheoremItem {
+    #[schemars(extend("x-detail" = "concise"))]
     pub project: String,
+    #[schemars(extend("x-detail" = "concise"))]
     pub name: String,
     /// `{project}/{name}`: the stable id of the theorem.
     pub slug: String,
+    /// The theorem's page.
+    #[schemars(extend("x-detail" = "concise"))]
     pub url: String,
     pub api_url: String,
-    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked"]))]
+    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked"], "x-detail" = "always"))]
     pub status: String,
+    /// When the run behind `status` finished: the date to report with the status.
+    #[schemars(extend("x-detail" = "always"))]
+    pub checked_at: Option<String>,
     /// The declaration as Lean checked it: `theorem Name binders : type`. For a disproof, the
     /// solution's theorem, which states the negation of `name`'s statement.
+    #[schemars(extend("x-detail" = "concise"))]
     pub statement: String,
     /// `disproof`: QED verified that the statement `name` refers to does not hold, and
     /// `statement` is its negation. Report it as "a disproof of {name}", never as {name} verified.
     /// `proof` (a pair) or null (a project's theorem): the record proves `statement`.
-    #[schemars(extend("enum" = ["proof", "disproof", null]))]
+    #[schemars(extend("enum" = ["proof", "disproof", null], "x-detail" = "always"))]
     pub polarity: Option<String>,
     pub module: Option<String>,
     /// When QED first verified it.
@@ -583,6 +725,7 @@ pub struct TheoremItem {
     /// Advisory kernels that also ran: recorded, never deciding.
     pub kernels_advisory: usize,
     /// Axioms beyond propext, Classical.choice and Quot.sound; empty for a verified theorem.
+    #[schemars(extend("x-detail" = "concise"))]
     pub nonstandard_axioms: Vec<String>,
     /// The run behind the status.
     pub verification: Option<VerificationRef>,
@@ -651,6 +794,7 @@ pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
         url: at.url,
         api_url: at.api_url,
         status: r.status.clone(),
+        checked_at: r.checked_at.as_ref().map(util::rfc3339),
         statement: crate::render::record_statement(
             r.kind.as_deref().unwrap_or("theorem"),
             &r.name,
@@ -682,13 +826,14 @@ pub async fn list_theorems(
     State(st): State<Shared>,
     ApiQuery(q): ApiQuery<ListRequest>,
 ) -> ApiResult {
+    let pick = Pick::fields(q.fields.as_deref(), TheoremItem::shape())?;
     let page = theorem_page(&st, &q, 20).await?;
     let mut out = page_json(&st, &page);
     let text = q.q.clone().unwrap_or_default();
     if q.cursor.is_none() && text.trim().len() >= 3 && st.pisa.configured() {
         out.similar_in_meaning = Some(similar_in_meaning(&st, &text, &q, &page.rows).await?);
     }
-    ok(out)
+    picked(out, &pick, trim_list)
 }
 
 /// Theorems PISA's search by meaning finds for `q` that the ranked page does not already hold,
@@ -732,51 +877,89 @@ pub async fn similar_in_meaning(
         .collect())
 }
 
-/// The full JSON of a theorem, shared with MCP.
+/// The JSON of a theorem with the fields `pick` keeps, shared with MCP.
 pub async fn theorem_json(
     st: &AppState,
     project: &str,
     name: &str,
+    pick: &Pick,
 ) -> Result<r::TheoremRecord, ApiError> {
     let p = resolve_project(st, project).await?;
     let Some(t) = theorems::detail(&st.db, &format!("{}/{name}", p.slug)).await? else {
-        let near = nearby(st, Some(&p.slug), name).await?;
-        let hint = match near.first() {
-            Some(n) => format!("Did you mean {}? ", n["name"].as_str().unwrap_or("")),
-            None => String::new(),
-        };
-        return Err(ApiError::not_found(
-            format!("QED has no theorem {name} in {}.", p.slug),
-            format!(
-                "{hint}Search with GET /api/v1/theorems?q={}. QED keeps a record of every theorem it has run, listed or not.",
-                util::q(name)
-            ),
-        )
-        .mcp(format!("{hint}Call search_theorems with query \"{name}\"."))
-        .suggest(near));
+        return Err(no_theorem(st, &p.slug, name).await?);
     };
+    theorem_record(st, t, pick).await
+}
+
+/// The error for a theorem a project does not have, with up to three near names.
+async fn no_theorem(st: &AppState, project: &str, name: &str) -> Result<ApiError, ApiError> {
+    let near = nearby(st, Some(project), name).await?;
+    let hint = match near.first() {
+        Some(n) => format!("Did you mean {}? ", n["name"].as_str().unwrap_or("")),
+        None => String::new(),
+    };
+    Ok(ApiError::not_found(
+        format!("QED has no theorem {name} in {project}."),
+        format!(
+            "{hint}Search with GET /api/v1/theorems?q={}. QED keeps a record of every theorem it has run, listed or not.",
+            util::q(name)
+        ),
+    )
+    .mcp(format!("{hint}Call search_theorems with query \"{name}\"."))
+    .suggest(near))
+}
+
+/// A theorem's record. The fields that take a query of their own (its dependencies, the theorems
+/// that use it, its runs, its DOI and model reviews) are read only when `pick` keeps them; the
+/// others stay empty and are trimmed before they are sent.
+pub async fn theorem_record(
+    st: &AppState,
+    t: theorems::TheoremDetail,
+    pick: &Pick,
+) -> Result<r::TheoremRecord, ApiError> {
+    let wants = |field: &str| pick.keeps(r::TheoremRecord::shape(), field);
     let listed = read::LISTED.contains(&t.status.as_str());
     let ks = kernels::from_json(t.kernels.as_ref().unwrap_or(&Value::Null));
     let tally = kernels::tally(&ks);
     let disproof = read::is_disproof(t.polarity.as_deref());
     let uses = t.uses.clone().unwrap_or_default();
-    let deps = theorems::by_names(&st.db, &uses, t.project_id).await?;
-    let (dependents, dep_total) = theorems::dependents(&st.db, &t.name, 50).await?;
-    let runs = theorems::runs(
-        &st.db,
-        t.project_id,
-        &t.name,
-        t.verification_id,
-        t.kind.as_deref() == Some("pair") || t.polarity.is_some(),
-    )
-    .await?;
+    let deps = if wants("uses_listed") {
+        theorems::by_names(&st.db, &uses, t.project_id).await?
+    } else {
+        vec![]
+    };
+    let (dependents, dep_total) = if wants("used_by") {
+        theorems::dependents(&st.db, &t.name, 50).await?
+    } else {
+        (vec![], 0)
+    };
+    let runs = if wants("runs") {
+        theorems::runs(
+            &st.db,
+            t.project_id,
+            &t.name,
+            t.verification_id,
+            t.kind.as_deref() == Some("pair") || t.polarity.is_some(),
+        )
+        .await?
+    } else {
+        vec![]
+    };
     let axioms = t.axioms.clone().unwrap_or_default();
     let kind = t.kind.clone().unwrap_or_else(|| "theorem".into());
     let at = theorem_ref(st, &t.project_slug, &t.name);
     let (doi, reviews) = match &t.statement_sha256 {
         Some(h) if listed => (
-            read::trust::theorem_doi(&st.db, t.id, h).await?,
-            read::trust::model_reviews(&st.db, t.id, h).await?,
+            if wants("doi") || wants("doi_url") {
+                read::trust::theorem_doi(&st.db, t.id, h).await?
+            } else {
+                None
+            },
+            if wants("model_reviews") {
+                read::trust::model_reviews(&st.db, t.id, h).await?
+            } else {
+                vec![]
+            },
         ),
         _ => (None, vec![]),
     };
@@ -819,6 +1002,7 @@ pub async fn theorem_json(
         url: at.url,
         api_url: at.api_url,
         status: t.status.clone(),
+        checked_at: t.finished_at.as_ref().map(util::rfc3339),
         statement: crate::render::record_statement(
             &kind,
             &t.name,
@@ -1005,20 +1189,217 @@ pub async fn nearby(
 pub async fn get_theorem(
     State(st): State<Shared>,
     Path((project, name)): Path<(String, String)>,
+    ApiQuery(q): ApiQuery<FieldsQuery>,
 ) -> ApiResult {
-    ok(theorem_json(&st, &project, &name).await?)
+    let pick = fields_of(&q, r::TheoremRecord::shape())?;
+    let t = theorem_json(&st, &project, &name, &pick).await?;
+    picked(t, &pick, trim_record::<r::TheoremRecord>)
 }
 
-/// The full JSON of a verification, or of a run QED has not sealed yet, shared with MCP.
-pub async fn verification_json(st: &AppState, id: &str) -> Result<r::VerificationRecord, ApiError> {
+/// The most references a theorem batch takes.
+pub const BATCH_THEOREMS: usize = 100;
+/// The most statements a statement batch takes.
+pub const BATCH_STATEMENTS: usize = 50;
+
+/// A theorem a batch names.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TheoremName {
+    /// Project slug, such as mathlib, in any letter case.
+    pub project: String,
+    /// Full Lean name, such as Nat.Prime.two_le.
+    pub name: String,
+}
+
+/// The body of `POST /api/v1/theorems/batch`.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TheoremBatchBody {
+    /// 1 to 100 theorems, each by project and name.
+    #[schemars(length(min = 1, max = 100))]
+    pub theorems: Vec<TheoremName>,
+    /// Comma-separated fields of each record, as the `fields` parameter of
+    /// GET /api/v1/theorems/{project}/{name} names them. Every field when left out.
+    pub fields: Option<String>,
+}
+
+/// Refuse a batch with no items or more than `max`, before it counts against a limit.
+fn batch_size(n: usize, max: usize, what: &str, example: &str) -> Result<(), ApiError> {
+    if n == 0 {
+        return Err(ApiError::bad_request(
+            format!("{what} is empty."),
+            format!("Send 1 to {max} items in {what}, each like {example}."),
+        ));
+    }
+    if n > max {
+        return Err(ApiError::bad_request(
+            format!("{what} has {n} items; a batch takes at most {max}."),
+            format!("Split them into batches of at most {max}."),
+        ));
+    }
+    Ok(())
+}
+
+/// Count a batch of `n` against the caller's limit: one read each over REST; over MCP one request
+/// each, the HTTP request that carries the call already counted.
+fn charge(st: &AppState, ip: &str, n: usize, via: Via) -> Result<Decision, ApiError> {
+    let (limit, extra, unit, what) = match via {
+        Via::Mcp => (
+            ratelimit::MCP,
+            n.saturating_sub(1),
+            "requests",
+            "MCP requests a minute",
+        ),
+        _ => (ratelimit::READ, n, "reads", "reads a minute"),
+    };
+    let d = st
+        .limiter
+        .hit_n(limit, ip, u32::try_from(extra).unwrap_or(u32::MAX));
+    if !d.allowed {
+        return Err(ApiError::limited_batch(&d, n, unit, what));
+    }
+    Ok(d)
+}
+
+/// The records of up to 100 theorems, one answer per reference and in the same order: the record
+/// with the fields `pick` keeps, or an error with a code, a message and a next step. One query
+/// reads every record; a record's own queries run only for the fields `pick` keeps, so a batch of
+/// N costs at most what N calls of `get_theorem` cost. Shared with MCP.
+pub async fn theorem_batch(
+    st: &AppState,
+    refs: &[TheoremName],
+    pick: &Pick,
+    via: Via,
+    ip: &str,
+) -> Result<(r::TheoremBatch, Decision), ApiError> {
+    batch_size(
+        refs.len(),
+        BATCH_THEOREMS,
+        "theorems",
+        "{\"project\": \"mathlib\", \"name\": \"Nat.Prime.two_le\"}",
+    )?;
+    let d = charge(st, ip, refs.len(), via)?;
+    let refuse = |e: ApiError| {
+        r::TheoremAnswer::Refused(r::ItemError {
+            error: e.detail(via),
+        })
+    };
+    // Each project is looked up once, however many references name it.
+    let mut projects: std::collections::HashMap<&str, Result<String, r::ItemError>> =
+        std::collections::HashMap::new();
+    for t in refs {
+        if projects.contains_key(t.project.as_str()) || t.project.trim().is_empty() {
+            continue;
+        }
+        let found = match resolve_project(st, &t.project).await {
+            Ok(p) => Ok(p.slug),
+            Err(e) if e.code == "not_found" => Err(r::ItemError {
+                error: e.detail(via),
+            }),
+            Err(e) => return Err(e),
+        };
+        projects.insert(&t.project, found);
+    }
+    let slug = |t: &TheoremName| -> Option<String> {
+        match projects.get(t.project.as_str()) {
+            Some(Ok(p)) if !t.name.trim().is_empty() => Some(format!("{p}/{}", t.name)),
+            _ => None,
+        }
+    };
+    let slugs: Vec<String> = refs.iter().filter_map(slug).collect();
+    let found: std::collections::HashMap<String, theorems::TheoremDetail> =
+        theorems::details(&st.db, &slugs)
+            .await?
+            .into_iter()
+            .map(|t| (t.slug.clone(), t))
+            .collect();
+    let mut items = Vec::with_capacity(refs.len());
+    for t in refs {
+        // An empty project is never looked up, so it has no entry in `projects`.
+        let answer = match projects.get(t.project.as_str()) {
+            Some(Err(e)) => r::TheoremAnswer::Refused(e.clone()),
+            Some(Ok(p)) if !t.name.trim().is_empty() => match slug(t).and_then(|s| found.get(&s)) {
+                Some(detail) => r::TheoremAnswer::Found(Box::new(
+                    theorem_record(st, detail.clone(), pick).await?,
+                )),
+                None => refuse(no_theorem(st, p, &t.name).await?),
+            },
+            _ => refuse(ApiError::bad_request(
+                "A reference needs a project and a name.",
+                "Name each theorem as {\"project\": \"mathlib\", \"name\": \"Nat.Prime.two_le\"}.",
+            )),
+        };
+        items.push(answer);
+    }
+    Ok((r::TheoremBatch { items }, d))
+}
+
+/// Keep the picked fields of each record of a theorem batch.
+pub fn trim_theorem_batch(pick: &Pick, v: &mut Value) {
+    pick.apply_in(r::TheoremRecord::shape(), v, "items");
+}
+
+/// The rate-limit headers of a decision, on a response no cache keeps.
+fn uncached(v: impl Serialize, d: &Decision) -> ApiResult {
+    let mut resp = Json(v).into_response();
+    for (k, val) in d.headers() {
+        if let Ok(val) = HeaderValue::from_str(&val) {
+            resp.headers_mut().insert(k, val);
+        }
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+/// `POST /api/v1/theorems/batch`
+pub async fn post_theorem_batch(
+    State(st): State<Shared>,
+    Peer(peer): Peer,
+    headers: HeaderMap,
+    body: Result<Json<TheoremBatchBody>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult {
+    let Json(b) = body.map_err(|e| {
+        ApiError::bad_request(
+            format!("The body is not the JSON QED expects: {}", e.body_text()),
+            "Send {\"theorems\": [{\"project\": \"mathlib\", \"name\": \"Nat.Prime.two_le\"}]} with Content-Type: application/json, and fields if you want fewer fields.",
+        )
+    })?;
+    let pick = Pick::fields(b.fields.as_deref(), r::TheoremRecord::shape())?;
+    let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
+    let (batch, d) = theorem_batch(&st, &b.theorems, &pick, Via::Api, &ip).await?;
+    if pick == Pick::Full {
+        return uncached(batch, &d);
+    }
+    let mut v = json_of(batch)?;
+    trim_theorem_batch(&pick, &mut v);
+    uncached(v, &d)
+}
+
+/// The JSON of a verification, or of a run QED has not sealed yet, shared with MCP. Its steps,
+/// signed head and witnesses are read only when `pick` keeps them.
+pub async fn verification_json(
+    st: &AppState,
+    id: &str,
+    pick: &Pick,
+) -> Result<r::VerificationRecord, ApiError> {
+    let wants = |field: &str| pick.keeps(r::VerificationRecord::shape(), field);
     let v = verification_or_run(st, id).await?;
     let sealed = !v.attestation_sha256.is_empty();
-    let steps = runs::steps(&st.db, v.id, &v.attestation).await?;
-    let head = match v.log_seq {
-        Some(s) => qlog::head_covering(&st.db, s).await?,
-        None => None,
+    let steps = if wants("steps") {
+        runs::steps(&st.db, v.id, &v.attestation).await?
+    } else {
+        vec![]
     };
-    let witnesses = runs::witnesses(&st.db, v.id).await?;
+    let head = match v.log_seq {
+        Some(s) if wants("head") => qlog::head_covering(&st.db, s).await?,
+        _ => None,
+    };
+    let witnesses = if wants("witnesses") {
+        runs::witnesses(&st.db, v.id).await?
+    } else {
+        vec![]
+    };
     let ks = kernels::from_json(&v.kernels);
     Ok(r::VerificationRecord {
         id: v.id,
@@ -1266,8 +1647,14 @@ fn signature_b64(stored: &str) -> String {
 }
 
 /// `GET /api/v1/verifications/{id}`
-pub async fn get_verification(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult {
-    ok(verification_json(&st, &id).await?)
+pub async fn get_verification(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    ApiQuery(q): ApiQuery<FieldsQuery>,
+) -> ApiResult {
+    let pick = fields_of(&q, r::VerificationRecord::shape())?;
+    let v = verification_json(&st, &id, &pick).await?;
+    picked(v, &pick, trim_record::<r::VerificationRecord>)
 }
 
 /// One step's log as text, and whether it was cut. Shared with MCP.
@@ -1378,6 +1765,7 @@ pub async fn log_head(State(st): State<Shared>) -> ApiResult {
 pub struct EntriesQuery {
     pub after: Option<i64>,
     pub limit: Option<i64>,
+    pub fields: Option<String>,
 }
 
 /// `GET /api/v1/log/entries`
@@ -1385,6 +1773,7 @@ pub async fn log_entries(
     State(st): State<Shared>,
     ApiQuery(q): ApiQuery<EntriesQuery>,
 ) -> ApiResult {
+    let pick = Pick::fields(q.fields.as_deref(), r::LogEntry::shape())?;
     let limit = match q.limit {
         None => 100,
         Some(n) if (1..=1000).contains(&n) => n,
@@ -1395,7 +1784,8 @@ pub async fn log_entries(
             ));
         }
     };
-    ok(entries_json(&st, q.after.unwrap_or(0), limit).await?)
+    let page = entries_json(&st, q.after.unwrap_or(0), limit).await?;
+    picked(page, &pick, trim_items::<r::LogEntry>("entries"))
 }
 
 /// Log entries after a position, oldest first. Shared with MCP.
@@ -1429,9 +1819,14 @@ pub fn entry_json(e: &qlog::Entry) -> r::LogEntry {
 }
 
 /// `GET /api/v1/log/entries/{seq}`
-pub async fn log_entry(State(st): State<Shared>, Path(seq): Path<i64>) -> ApiResult {
+pub async fn log_entry(
+    State(st): State<Shared>,
+    Path(seq): Path<i64>,
+    ApiQuery(q): ApiQuery<FieldsQuery>,
+) -> ApiResult {
+    let pick = fields_of(&q, r::LogEntry::shape())?;
     match qlog::entry(&st.db, seq).await? {
-        Some(e) => ok(entry_json(&e)),
+        Some(e) => picked(entry_json(&e), &pick, trim_record::<r::LogEntry>),
         None => Err(ApiError::not_found(
             format!("The log has no entry {seq}."),
             "GET /api/v1/log/head gives the newest signed position.",
@@ -1440,8 +1835,16 @@ pub async fn log_entry(State(st): State<Shared>, Path(seq): Path<i64>) -> ApiRes
 }
 
 /// `GET /api/v1/sources`
-pub async fn list_sources(State(st): State<Shared>) -> ApiResult {
-    ok(sources_json(&st).await?)
+pub async fn list_sources(
+    State(st): State<Shared>,
+    ApiQuery(q): ApiQuery<FieldsQuery>,
+) -> ApiResult {
+    let pick = fields_of(&q, r::Source::shape())?;
+    picked(
+        sources_json(&st).await?,
+        &pick,
+        trim_items::<r::Source>("items"),
+    )
 }
 
 pub async fn sources_json(st: &AppState) -> Result<r::SourceList, ApiError> {
@@ -1476,9 +1879,14 @@ fn source_json(st: &AppState, s: &registry::Source) -> r::Source {
 }
 
 /// `GET /api/v1/sources/{id}`
-pub async fn get_source(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult {
+pub async fn get_source(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    ApiQuery(q): ApiQuery<FieldsQuery>,
+) -> ApiResult {
+    let pick = fields_of(&q, r::Source::shape())?;
     match registry::source(&st.db, &id).await? {
-        Some(s) => ok(source_json(&st, &s)),
+        Some(s) => picked(source_json(&st, &s), &pick, trim_record::<r::Source>),
         None => Err(ApiError::not_found(
             format!("QED has no source {id}."),
             "GET /api/v1/sources lists them.",
@@ -1516,13 +1924,27 @@ pub async fn projects_json(st: &AppState) -> Result<r::ProjectList, ApiError> {
 }
 
 /// `GET /api/v1/projects`
-pub async fn list_projects(State(st): State<Shared>) -> ApiResult {
-    ok(projects_json(&st).await?)
+pub async fn list_projects(
+    State(st): State<Shared>,
+    ApiQuery(q): ApiQuery<FieldsQuery>,
+) -> ApiResult {
+    let pick = fields_of(&q, r::Project::shape())?;
+    picked(
+        projects_json(&st).await?,
+        &pick,
+        trim_items::<r::Project>("items"),
+    )
 }
 
 /// `GET /api/v1/projects/{slug}`
-pub async fn get_project(State(st): State<Shared>, Path(slug): Path<String>) -> ApiResult {
-    ok(project_json(&st, &resolve_project(&st, &slug).await?))
+pub async fn get_project(
+    State(st): State<Shared>,
+    Path(slug): Path<String>,
+    ApiQuery(q): ApiQuery<FieldsQuery>,
+) -> ApiResult {
+    let pick = fields_of(&q, r::Project::shape())?;
+    let p = project_json(&st, &resolve_project(&st, &slug).await?);
+    picked(p, &pick, trim_record::<r::Project>)
 }
 
 /// Every field and area with its count. Shared with MCP.
@@ -1544,8 +1966,16 @@ pub async fn fields_json(st: &AppState) -> Result<r::FieldList, ApiError> {
 }
 
 /// `GET /api/v1/fields`
-pub async fn list_fields(State(st): State<Shared>) -> ApiResult {
-    ok(fields_json(&st).await?)
+pub async fn list_fields(
+    State(st): State<Shared>,
+    ApiQuery(q): ApiQuery<FieldsQuery>,
+) -> ApiResult {
+    let pick = fields_of(&q, r::Field::shape())?;
+    picked(
+        fields_json(&st).await?,
+        &pick,
+        trim_items::<r::Field>("items"),
+    )
 }
 
 /// The body of `POST /api/v1/submissions`: a public repository at a full commit hash.
@@ -1738,8 +2168,17 @@ pub async fn submission_json(st: &AppState, id: &str) -> Result<r::Submission, A
 }
 
 /// `GET /api/v1/submissions/{id}`
-pub async fn get_submission(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult {
-    let mut r = Json(submission_json(&st, &id).await?).into_response();
+pub async fn get_submission(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    ApiQuery(q): ApiQuery<FieldsQuery>,
+) -> ApiResult {
+    let pick = fields_of(&q, r::Submission::shape())?;
+    let mut r = picked(
+        submission_json(&st, &id).await?,
+        &pick,
+        trim_record::<r::Submission>,
+    )?;
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(r)
@@ -1995,6 +2434,10 @@ pub struct FindBody {
     /// Similar statements to return: 1 to 50, 10 by default.
     #[schemars(range(min = 1, max = 50))]
     pub limit: Option<i64>,
+    /// Comma-separated fields of each theorem to send, such as `name,project,statement`. `match`,
+    /// `score`, `status`, `checked_at` and `polarity` come in every answer. Every field when
+    /// left out.
+    pub fields: Option<String>,
 }
 
 /// "Has this been proved already?" Shared with MCP and the search page.
@@ -2131,16 +2574,27 @@ fn statement_answer(
     }
 }
 
-/// `POST /api/v1/statements/find`
+/// `POST /api/v1/statements/find`. A read like `GET`: it counts one against the read limit.
 pub async fn post_find_statement(
     State(st): State<Shared>,
+    Peer(peer): Peer,
+    headers: HeaderMap,
     body: Result<Json<FindBody>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult {
     let Json(b) = body.map_err(|e| ApiError::bad_request(format!("The body is not the JSON QED expects: {}", e.body_text()), "Send {\"statement\": \"...\"} or {\"type_sha256\": \"...\"} with Content-Type: application/json."))?;
-    let mut r = Json(find_statement_json(&st, &b).await?).into_response();
-    r.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(r)
+    let pick = Pick::fields(b.fields.as_deref(), r::MatchedItem::shape())?;
+    let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
+    let d = st.limiter.hit(ratelimit::READ, &ip);
+    if !d.allowed {
+        return Err(ApiError::limited(&d, "reads a minute"));
+    }
+    let m = find_statement_json(&st, &b).await?;
+    if pick == Pick::Full {
+        return uncached(m, &d);
+    }
+    let mut v = json_of(m)?;
+    trim_matches(&pick, &mut v);
+    uncached(v, &d)
 }
 
 /// `GET /api/v1/statements/find?statement=…` or `?type_sha256=…`
@@ -2148,5 +2602,111 @@ pub async fn get_find_statement(
     State(st): State<Shared>,
     ApiQuery(b): ApiQuery<FindBody>,
 ) -> ApiResult {
-    ok(find_statement_json(&st, &b).await?)
+    let pick = Pick::fields(b.fields.as_deref(), r::MatchedItem::shape())?;
+    picked(find_statement_json(&st, &b).await?, &pick, trim_matches)
+}
+
+/// A statement, or a hash of one, as a statement batch asks it.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StatementQuery {
+    /// A Lean statement, with or without `theorem name`, such as `theorem t (n : ℕ) : n + 0 = n`.
+    #[schemars(length(max = 20000))]
+    pub statement: Option<String>,
+    /// SHA-256 of the exported type, 64 hexadecimal digits, as theorem records give it.
+    #[schemars(regex(pattern = r"^[0-9a-fA-F]{64}$"))]
+    pub type_sha256: Option<String>,
+    /// SHA-256 of the statement: its type and every definition it uses, as theorem records give it.
+    #[schemars(regex(pattern = r"^[0-9a-fA-F]{64}$"))]
+    pub statement_sha256: Option<String>,
+}
+
+/// The body of `POST /api/v1/statements/find/batch`.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StatementBatchBody {
+    /// 1 to 50 statements, each a statement or a hash.
+    #[schemars(length(min = 1, max = 50))]
+    pub statements: Vec<StatementQuery>,
+    /// Similar statements per answer: 1 to 50, 3 by default.
+    #[schemars(range(min = 1, max = 50))]
+    pub limit: Option<i64>,
+    /// Comma-separated fields of each theorem, as for `POST /api/v1/statements/find`. Every
+    /// field when left out.
+    pub fields: Option<String>,
+}
+
+/// Similar statements per answer of a batch when the caller names no limit: fewer than alone, so
+/// that 50 answers stay a size an agent can read.
+pub const BATCH_SIMILAR: i64 = 3;
+
+/// "Has this been proved already?" for up to 50 statements, one answer per statement in the same
+/// order: its matches, or an error for a statement QED cannot look up. Each statement runs the
+/// lookup `find_statement` runs, one after the other. Shared with MCP.
+pub async fn statement_batch(
+    st: &AppState,
+    statements: &[StatementQuery],
+    limit: Option<i64>,
+    via: Via,
+    ip: &str,
+) -> Result<(r::StatementBatch, Decision), ApiError> {
+    batch_size(
+        statements.len(),
+        BATCH_STATEMENTS,
+        "statements",
+        "{\"statement\": \"theorem t (n : ℕ) : n + 0 = n\"}",
+    )?;
+    let limit = match limit {
+        None => BATCH_SIMILAR,
+        Some(n) if (1..=50).contains(&n) => n,
+        Some(n) => {
+            return Err(ApiError::bad_request(
+                format!("limit {n} is out of range."),
+                format!("Use a limit from 1 to 50, or leave it out for {BATCH_SIMILAR}."),
+            ));
+        }
+    };
+    let d = charge(st, ip, statements.len(), via)?;
+    let mut items = Vec::with_capacity(statements.len());
+    for q in statements {
+        let b = FindBody {
+            statement: q.statement.clone(),
+            type_sha256: q.type_sha256.clone(),
+            statement_sha256: q.statement_sha256.clone(),
+            limit: Some(limit),
+            fields: None,
+        };
+        items.push(match find_statement_json(st, &b).await {
+            Ok(m) => r::StatementAnswer::Found(Box::new(m)),
+            Err(e) if e.code == "bad_request" => r::StatementAnswer::Refused(r::ItemError {
+                error: e.detail(via),
+            }),
+            Err(e) => return Err(e),
+        });
+    }
+    Ok((r::StatementBatch { items }, d))
+}
+
+/// `POST /api/v1/statements/find/batch`
+pub async fn post_statement_batch(
+    State(st): State<Shared>,
+    Peer(peer): Peer,
+    headers: HeaderMap,
+    body: Result<Json<StatementBatchBody>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult {
+    let Json(b) = body.map_err(|e| {
+        ApiError::bad_request(
+            format!("The body is not the JSON QED expects: {}", e.body_text()),
+            "Send {\"statements\": [{\"statement\": \"theorem t (n : ℕ) : n + 0 = n\"}]} with Content-Type: application/json, and limit or fields if you want.",
+        )
+    })?;
+    let pick = Pick::fields(b.fields.as_deref(), r::MatchedItem::shape())?;
+    let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
+    let (batch, d) = statement_batch(&st, &b.statements, b.limit, Via::Api, &ip).await?;
+    if pick == Pick::Full {
+        return uncached(batch, &d);
+    }
+    let mut v = json_of(batch)?;
+    trim_statement_batch(&pick, &mut v);
+    uncached(v, &d)
 }

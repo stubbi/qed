@@ -29,6 +29,26 @@ verified. `summary` says what QED verified and when in one sentence; the MCP `in
 the `search_theorems`, `get_theorem` and `find_statement` descriptions say the same. Resources
 (`resources/list`) describe each theorem with the same sentence.
 
+## Detail
+
+The tools that return theorems, runs and projects take `detail`, `concise` or `full`. Lists
+(`search_theorems`, `list_project_theorems`, `find_statement`, `find_statements`, `get_theorems`,
+`list_projects`) are concise unless asked otherwise; `get_theorem`, `get_verification` and
+`get_project` are full. A concise theorem has `project`, `name`, `url` (its page), `statement`,
+`status`, `checked_at` (the date of the run behind the status), `polarity` and
+`nonstandard_axioms`. `full` adds the ids and evidence that follow-up calls take: `slug`,
+`api_url`, the dates, the kernel counts, `verification` and `summary`, and for a record everything
+`get_theorem` gives. A concise verification has `id`, `url`, `result`, `reason`, `finished_at`,
+`subject`, `kernels`, `sealed` and `poll_after_seconds`; a concise answer of `find_statement`
+leaves out `note`. Every shape keeps the status, the date of the run behind it and `polarity`. The
+description of each tool's `detail` argument lists what `concise` sends; it is generated from the
+same marks on the Rust types as the output schema (`crates/qed-web/src/select.rs`). The REST API
+offers the same records with `fields` (docs/api.md, "Fewer fields, many at once").
+
+The concise answers are much smaller. On the seeded development registry, checking 20 lemma names
+takes 8.3 kB with one `get_theorems` call and 146 kB with 20 `get_theorem` calls; docs/web-status.md
+has the four agent tasks before and after.
+
 ## Tools
 
 The examples were run with `curl` against a development server seeded with `qed-seed`; their
@@ -39,9 +59,11 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | --- | --- | --- | --- |
 | `search_theorems` | Search verified theorems | true | A name (whole, its start or its last part) or words, and on a server with a Lean checker, PISA's search by meaning in `similar_in_meaning`; without `query`, newest first. `project`, `field`, `status`, `first_verified_after`, `verified_after`, `sort`, `limit` (1 to 50), `cursor`. At most 2,000 matches by words are ranked (`total_is_lower_bound`) |
 | `find_statement` | Has this been proved already? | true | A Lean statement, a statement hash or a type hash: exact matches by hash, then the same statement once the name, bound variable names and notation are set aside, then close statements with a score from 0 to 1. `disproved` lists verified theorems that state its negation (`match: negation`). `parsed: false` says the text does not read as Lean |
+| `find_statements` | Have these been proved already? | true | `find_statement` for up to 50 statements or hashes: one answer per statement, in order, or an error with `code`, `message` and `next` for one QED cannot look up. `limit` (close statements per answer) is 3 by default |
 | `get_theorem` | Get a theorem | true | The search item and the statement, hashes, author's docstring, each kernel's verdict and whether it counted, axioms, environment, runs, the constants it uses and the listed theorems that use it |
+| `get_theorems` | Get many theorems | true | Up to 100 theorems by `project` and `name`: one answer per reference, in order, the record or an error with `code`, `message`, `next` and `did_you_mean` |
 | `list_project_theorems` | List a project's theorems | true | A project's theorems by first verification or last run, with the date filters |
-| `list_projects` | List projects | true | Every project with verified theorems: slug, repository, licence, latest commit and toolchain, counts |
+| `list_projects` | List projects | true | Every project with verified theorems: slug, name, page and counts; with `detail: full` also repository, licence, source, latest commit and toolchain |
 | `get_project` | Get a project | true | One project, by slug in any letter case |
 | `list_fields` | List fields | true | Field and area ids with counts, for `search_theorems`'s `field` |
 | `get_verification` | Get a verification run | true | Steps with status, exit code and duration; kernels; attestation; log entry; signed head; witnesses; the run's files. A run under way answers with `result: running`, `sealed: false` and its steps so far |
@@ -63,10 +85,14 @@ same as over REST.
 
 Every tool returns `structuredContent` that matches its `outputSchema`. Both schemas are generated
 from the Rust types the tool reads and writes (`crates/qed-web/src/mcp.rs`, `responses.rs`), and
-`crates/qed-web/tests/openapi.rs` checks every tool's answer against its schema. Every item in a list has the same fields over MCP and REST: `project`, `name`,
-`slug`, `statement`, `status`, `first_verified_at`, `last_verified_at`, `nonstandard_axioms`, and
-`verification` with its id. A failed call sets `isError` and returns `error` with `code`,
-`message`, `next` (the tool to call next) and, where QED can tell, `did_you_mean`.
+`crates/qed-web/tests/openapi.rs` checks every tool's answer against its schema, for both values
+of `detail`, and checks that a concise record has exactly the concise fields and a full one every
+field. The schema of a tool with `detail` requires what `concise` still sends. Every item in a list
+has the same fields over MCP and REST with `detail: full`: `project`, `name`, `slug`, `statement`,
+`status`, `checked_at`, `first_verified_at`, `last_verified_at`, `nonstandard_axioms`, and
+`verification` with its id; a concise item is the same item with fewer fields. A failed call sets
+`isError` and returns `error` with `code`, `message`, `next` (the tool to call next) and, where QED
+can tell, `did_you_mean`.
 
 Every tool has `destructiveHint: false`. The submit tools are idempotent: the same repository and
 commit joins the existing candidate.
@@ -79,7 +105,9 @@ $ curl -s -X POST http://127.0.0.1:8791/mcp $HEADERS -d '{"jsonrpc":"2.0","id":2
     | jq -r '.result.tools[] | "\(.name)\t\(.annotations.readOnlyHint)\t\(.title)"'
 search_theorems	true	Search verified theorems
 find_statement	true	Has this been proved already?
+find_statements	true	Have these been proved already?
 get_theorem	true	Get a theorem
+get_theorems	true	Get many theorems
 list_project_theorems	true	List a project's theorems
 list_projects	true	List projects
 get_project	true	Get a project
@@ -148,7 +176,11 @@ and that a listed theorem proves its Lean statement and nothing about what it is
 
 300 MCP requests a minute per client address, and inside them the REST API's limits: 20 submissions
 an hour and 10 Lean checks a minute. Every HTTP request to `/mcp` counts one, a tool call included.
-A request over the limit is refused with HTTP 429, `Retry-After` and the error as JSON.
+`get_theorems` and `find_statements` count one more for each reference or statement after the
+first, so a batch of 100 counts as 100 requests. A request over the limit is refused with HTTP 429,
+`Retry-After` and the error as JSON. A batch whose other items do not fit in what is left of the
+minute returns `isError` with code `rate_limited`, takes nothing beyond its own request, and says
+how many requests are left.
 
 ## The MCP Registry
 

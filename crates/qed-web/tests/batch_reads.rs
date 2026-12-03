@@ -1,0 +1,933 @@
+//! Batch reads and field selection (issue #7): `POST /api/v1/theorems/batch` and MCP
+//! `get_theorems`, `POST /api/v1/statements/find/batch` and MCP `find_statements`, `fields=` on
+//! every read of records, and `detail` on the MCP tools. Needs `DATABASE_URL`; without it each
+//! test prints a note and passes.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use common::*;
+use qed_web::responses as r;
+use qed_web::select::Selectable;
+use serde_json::{Value, json};
+
+/// A request from the client address `ip`, so that each part of a test has its own limits.
+async fn send(a: &App, method: &str, path: &str, body: Option<Value>, ip: &str) -> Resp {
+    let body = body.map(|b| b.to_string());
+    a.req(
+        method,
+        path,
+        &[
+            ("content-type", "application/json"),
+            ("accept", "application/json, text/event-stream"),
+            ("mcp-protocol-version", "2025-06-18"),
+            ("x-forwarded-for", ip),
+        ],
+        body.as_deref(),
+    )
+    .await
+}
+
+fn json(r: &Resp) -> Value {
+    serde_json::from_str(&r.body).unwrap_or_else(|e| panic!("not JSON ({e}): {}", r.body))
+}
+
+/// The `result` of an MCP tool call.
+async fn tool(a: &App, name: &str, args: Value, ip: &str) -> Value {
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": args}});
+    json(&send(a, "POST", "/mcp", Some(body), ip).await)["result"].clone()
+}
+
+fn keys(v: &Value) -> BTreeSet<String> {
+    v.as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn set(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|n| n.to_string()).collect()
+}
+
+fn remaining(r: &Resp) -> u32 {
+    r.headers
+        .get("ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("no ratelimit-remaining: {:?}", r.headers))
+}
+
+/// Wait for a fresh rate-limit window when less than `need` seconds are left of this one, so that
+/// a test that counts requests does not cross into the next.
+async fn fresh_window(a: &App, need: u64) {
+    let r = a.get("/api/v1/version").await;
+    let reset: u64 = r
+        .headers
+        .get("ratelimit-reset")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60);
+    if reset < need {
+        tokio::time::sleep(Duration::from_secs(reset + 1)).await;
+    }
+}
+
+/// `count` listed theorems as batch references, by slug order.
+async fn listed(db: &Db, count: i64) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "select p.slug, t.name from theorems t join projects p on p.id = t.project_id
+         where t.status in ('verified', 'conditional') and t.visibility = 'public'
+         order by t.slug limit $1",
+    )
+    .bind(count)
+    .fetch_all(&db.pool)
+    .await
+    .expect("theorems")
+}
+
+fn refs(names: &[(String, String)]) -> Vec<Value> {
+    names
+        .iter()
+        .map(|(p, n)| json!({"project": p, "name": n}))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_theorem_batch_answers_each_reference_in_order() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let ip = "10.7.0.1";
+    let failed: String =
+        sqlx::query_scalar("select slug from theorems where status = 'failed' limit 1")
+            .fetch_one(&db.pool)
+            .await
+            .expect("a failed theorem");
+    let (failed_project, failed_name) = failed.split_once('/').expect("slug");
+    let asked = json!([
+        {"project": "MATHLIB", "name": "Nat.exists_infinite_primes"},
+        {"project": failed_project, "name": failed_name},
+        {"project": "mathlib", "name": "Nat.no_such"},
+        {"project": "mathlb", "name": "Nat.exists_infinite_primes"},
+        {"project": "mathlib", "name": " "},
+        {"project": "qed-dev-native", "name": "QedNative.fib_thirty"},
+        {"project": "mathlib", "name": "Nat.exists_infinite_primes"},
+    ]);
+    let r = send(
+        &a,
+        "POST",
+        "/api/v1/theorems/batch",
+        Some(json!({"theorems": asked})),
+        ip,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        r.headers.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let items = json(&r)["items"].as_array().expect("items").clone();
+    assert_eq!(items.len(), 7, "one answer per reference");
+
+    // A record in a batch is the record GET answers, field for field.
+    for (i, path) in [
+        (
+            0,
+            "/api/v1/theorems/mathlib/Nat.exists_infinite_primes".to_string(),
+        ),
+        (1, format!("/api/v1/theorems/{failed}")),
+        (
+            5,
+            "/api/v1/theorems/qed-dev-native/QedNative.fib_thirty".to_string(),
+        ),
+        (
+            6,
+            "/api/v1/theorems/mathlib/Nat.exists_infinite_primes".to_string(),
+        ),
+    ] {
+        let one = json(&send(&a, "GET", &path, None, ip).await);
+        assert_eq!(items[i], one, "item {i} differs from {path}");
+    }
+    // The failed theorem has no passing run; checked_at is the date of the run behind failed.
+    assert_eq!(items[1]["status"], "failed");
+    assert!(items[1]["last_verified_at"].is_null(), "{}", items[1]);
+    assert_eq!(
+        items[1]["checked_at"],
+        items[1]["verification"]["finished_at"]
+    );
+    assert!(items[1]["checked_at"].is_string());
+    assert_eq!(
+        items[0]["checked_at"],
+        items[0]["verification"]["finished_at"]
+    );
+
+    // A missing theorem, an unknown project and an empty name each answer an error in place.
+    let e = &items[2]["error"];
+    assert_eq!(e["code"], "not_found", "{e}");
+    assert_eq!(e["message"], "QED has no theorem Nat.no_such in mathlib.");
+    assert!(
+        e["next"]
+            .as_str()
+            .unwrap_or("")
+            .contains("GET /api/v1/theorems?q=Nat.no_such"),
+        "{e}"
+    );
+    assert!(e["did_you_mean"].is_array(), "{e}");
+    assert_eq!(keys(&items[2]), set(&["error"]));
+    let e = &items[3]["error"];
+    assert_eq!(e["code"], "not_found", "{e}");
+    assert_eq!(e["message"], "QED has no project mathlb.");
+    assert_eq!(e["did_you_mean"][0], "mathlib", "{e}");
+    assert_eq!(items[4]["error"]["code"], "bad_request");
+
+    // fields picks the same fields of each record; errors stay whole.
+    let r = send(
+        &a,
+        "POST",
+        "/api/v1/theorems/batch",
+        Some(json!({"theorems": asked, "fields": "name,runs"})),
+        ip,
+    )
+    .await;
+    let picked = json(&r)["items"].as_array().expect("items").clone();
+    for i in [0, 1, 5, 6] {
+        assert_eq!(
+            keys(&picked[i]),
+            set(&["name", "runs", "status", "checked_at", "polarity"]),
+            "{}",
+            picked[i]
+        );
+        for k in keys(&picked[i]) {
+            assert_eq!(picked[i][&k], items[i][&k], "item {i} field {k}");
+        }
+    }
+    assert_eq!(picked[2], items[2]);
+    assert_eq!(picked[3], items[3]);
+
+    // Over MCP the batch is concise unless asked otherwise, and next names a tool.
+    let res = tool(&a, "get_theorems", json!({"theorems": asked}), ip).await;
+    assert_ne!(res["isError"], true, "{res}");
+    let concise = res["structuredContent"]["items"]
+        .as_array()
+        .expect("items")
+        .clone();
+    let want: BTreeSet<String> = r::TheoremRecord::shape()
+        .concise_fields()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(
+        want,
+        set(&[
+            "checked_at",
+            "name",
+            "nonstandard_axioms",
+            "polarity",
+            "project",
+            "statement",
+            "status",
+            "url"
+        ])
+    );
+    for i in [0, 1, 5, 6] {
+        assert_eq!(keys(&concise[i]), want, "{}", concise[i]);
+        for k in &want {
+            assert_eq!(concise[i][k], items[i][k], "item {i} field {k}");
+        }
+    }
+    assert_eq!(
+        concise[5]["nonstandard_axioms"],
+        items[5]["nonstandard_axioms"]
+    );
+    assert_eq!(concise[5]["status"], "conditional");
+    assert!(
+        concise[2]["error"]["next"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Call search_theorems"),
+        "{}",
+        concise[2]
+    );
+    let full = tool(
+        &a,
+        "get_theorems",
+        json!({"theorems": asked, "detail": "full"}),
+        ip,
+    )
+    .await;
+    assert_eq!(full["structuredContent"]["items"][0], items[0]);
+    db.drop().await;
+}
+
+/// Each field of a theorem record and of a verification reads the same alone as in the full
+/// record: the queries a record skips for the fields it does not send never leave an empty value
+/// in one it sends.
+#[tokio::test]
+async fn every_field_alone_reads_as_in_the_full_record() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    // A theorem that uses listed theorems, is used by one, has two runs, a DOI and two reviews.
+    let slug = "mathlib/liouville_liouvilleNumber";
+    let (id, hash): (uuid::Uuid, String) = sqlx::query_as(
+        "update theorems set statement_sha256 = repeat('cd', 32) where slug = $1
+         returning id, statement_sha256",
+    )
+    .bind(slug)
+    .fetch_one(&db.pool)
+    .await
+    .expect("the theorem");
+    sqlx::query(
+        "insert into dois (id, doi, entry_kind, entry_id, subject, state, next_attempt_at, reserved_at,
+                           registered_at, updated_at)
+         values (gen_random_uuid(), '10.82995/qed.2612.batch', 'theorem', $1, $2, 'registered', now(), now(), now(), now())",
+    )
+    .bind(id)
+    .bind(&hash)
+    .execute(&db.pool)
+    .await
+    .expect("doi");
+    for provider in ["anthropic", "openai"] {
+        let request: uuid::Uuid = sqlx::query_scalar(
+            "insert into review_requests (id, theorem_id, statement_sha256, provider, model, prompt_version,
+                                          state, next_attempt_at, created_at, updated_at)
+             values (gen_random_uuid(), $1, $2, $3, $3 || '-model', 'statement-review/1', 'done', now(), now(), now())
+             returning id",
+        )
+        .bind(id)
+        .bind(&hash)
+        .bind(provider)
+        .fetch_one(&db.pool)
+        .await
+        .expect("request");
+        sqlx::query(
+            "insert into reviews (id, request_id, theorem_id, statement_sha256, provider, model, model_version,
+                                  prompt_version, prompt_sha256, inputs_sha256, outcome, faithful, output,
+                                  raw_output, input_tokens, output_tokens, cost_micro_usd, started_at, completed_at)
+             values (gen_random_uuid(), $1, $2, $3, $4, $4 || '-model', $4 || '-model-1', 'statement-review/1',
+                     repeat('0', 64), repeat('1', 64), 'valid', 'yes',
+                     jsonb_build_object('faithful', 'yes', 'summary', 'A summary', 'issues', '[]'::jsonb),
+                     '{}', 10, 10, 1, now(), now())",
+        )
+        .bind(request)
+        .bind(id)
+        .bind(&hash)
+        .bind(provider)
+        .execute(&db.pool)
+        .await
+        .expect("review");
+    }
+    let ip = "10.7.0.2";
+    let path = format!("/api/v1/theorems/{slug}");
+    let full = json(&send(&a, "GET", &path, None, ip).await);
+    assert_eq!(full["doi"], "10.82995/qed.2612.batch", "{full}");
+    assert_eq!(
+        full["model_reviews"]["items"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert!(
+        full["uses_listed"]
+            .as_array()
+            .is_some_and(|u| !u.is_empty())
+    );
+    assert!(full["used_by"]["total"].as_i64().is_some_and(|n| n > 0));
+    assert!(full["runs"].as_array().is_some_and(|r| r.len() > 1));
+    let shape = r::TheoremRecord::shape();
+    assert_eq!(keys(&full), shape.fields.iter().cloned().collect());
+    let always: BTreeSet<String> = shape.always.iter().cloned().collect();
+    assert_eq!(always, set(&["checked_at", "polarity", "status"]));
+    let (project, name) = slug.split_once('/').expect("slug");
+    for f in &shape.fields {
+        let one = json(&send(&a, "GET", &format!("{path}?fields={f}"), None, ip).await);
+        let mut want = always.clone();
+        want.insert(f.clone());
+        assert_eq!(keys(&one), want, "fields={f}");
+        assert_eq!(one[f], full[f], "fields={f}");
+        let batch = json(
+            &send(
+                &a,
+                "POST",
+                "/api/v1/theorems/batch",
+                Some(json!({"theorems": [{"project": project, "name": name}], "fields": f})),
+                ip,
+            )
+            .await,
+        );
+        assert_eq!(batch["items"][0], one, "batch fields={f}");
+    }
+
+    let vid = full["verification"]["id"].as_str().expect("id").to_string();
+    let vpath = format!("/api/v1/verifications/{vid}");
+    let vfull = json(&send(&a, "GET", &vpath, None, ip).await);
+    let shape = r::VerificationRecord::shape();
+    assert_eq!(keys(&vfull), shape.fields.iter().cloned().collect());
+    for f in &shape.fields {
+        let one = json(&send(&a, "GET", &format!("{vpath}?fields={f}"), None, ip).await);
+        assert_eq!(one[f], vfull[f], "verification fields={f}");
+        assert!(one["result"].is_string() && one["finished_at"].is_string());
+    }
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn fields_trim_every_read_and_refuse_unknown_names() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let ip = "10.7.0.3";
+    let vid: String = sqlx::query_scalar(
+        "select v.id::text from verifications v join log_entries l on l.verification_id = v.id
+         where v.visibility = 'public' order by l.seq limit 1",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("a verification");
+    let submission: String = sqlx::query_scalar("select id::text from submissions limit 1")
+        .fetch_one(&db.pool)
+        .await
+        .expect("a submission");
+    let statement =
+        "statement=theorem+t+(n+:+%E2%84%95)+:+%E2%88%83+p%2C+n+%E2%89%A4+p+%E2%88%A7+Nat.Prime+p";
+    // (path with fields, where the records are, the keys each record keeps)
+    let theorem = ["name", "status", "checked_at", "polarity"];
+    let cases: Vec<(String, Option<&str>, Vec<&str>)> = vec![
+        (
+            "/api/v1/theorems?q=prime&fields=name".into(),
+            Some("items"),
+            theorem.to_vec(),
+        ),
+        (
+            "/api/v1/theorems?project=mathlib&sort=last_verified&fields=name".into(),
+            Some("items"),
+            theorem.to_vec(),
+        ),
+        (
+            "/api/v1/theorems/mathlib/Nat.exists_infinite_primes?fields=name,%20statement".into(),
+            None,
+            vec!["name", "statement", "status", "checked_at", "polarity"],
+        ),
+        (
+            format!("/api/v1/statements/find?{statement}&fields=name"),
+            Some("exact"),
+            vec!["name", "match", "status", "checked_at", "polarity"],
+        ),
+        (
+            format!("/api/v1/verifications/{vid}?fields=reason"),
+            None,
+            vec!["reason", "result", "finished_at"],
+        ),
+        (
+            "/api/v1/projects?fields=slug".into(),
+            Some("items"),
+            vec!["slug"],
+        ),
+        (
+            "/api/v1/projects/mathlib?fields=name".into(),
+            None,
+            vec!["name"],
+        ),
+        (
+            "/api/v1/sources?fields=id".into(),
+            Some("items"),
+            vec!["id"],
+        ),
+        (
+            "/api/v1/sources/mathlib?fields=name".into(),
+            None,
+            vec!["name"],
+        ),
+        ("/api/v1/fields?fields=id".into(), Some("items"), vec!["id"]),
+        (
+            "/api/v1/log/entries?fields=seq".into(),
+            Some("entries"),
+            vec!["seq", "result", "logged_at"],
+        ),
+        (
+            "/api/v1/log/entries/1?fields=seq".into(),
+            None,
+            vec!["seq", "result", "logged_at"],
+        ),
+        (
+            format!("/api/v1/submissions/{submission}?fields=state"),
+            None,
+            vec!["state"],
+        ),
+    ];
+    for (path, at, want) in &cases {
+        let r = send(&a, "GET", path, None, ip).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.body);
+        let v = json(&r);
+        let records: Vec<Value> = match at {
+            Some(k) => v[*k].as_array().expect("records").clone(),
+            None => vec![v.clone()],
+        };
+        assert!(!records.is_empty(), "{path}");
+        for rec in &records {
+            assert_eq!(keys(rec), set(want), "{path}: {rec}");
+        }
+        // The list around the records stays whole.
+        if *at == Some("items") && path.starts_with("/api/v1/theorems?") {
+            assert!(
+                v.get("next_cursor").is_some() && v.get("order").is_some(),
+                "{v}"
+            );
+        }
+        if *at == Some("exact") {
+            assert!(v["note"].is_string() && v["answer"].is_string(), "{v}");
+            for s in v["similar"].as_array().expect("similar") {
+                assert_eq!(
+                    keys(s),
+                    set(&["name", "match", "score", "status", "checked_at", "polarity"])
+                );
+            }
+        }
+        // An unknown field is refused with the fields the record has.
+        let bad = format!("{}fields=nope", path.split("fields=").next().expect("path"));
+        let r = send(&a, "GET", &bad, None, ip).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}: {}", r.body);
+        let e = &json(&r)["error"];
+        assert_eq!(e["code"], "bad_request", "{bad}: {e}");
+        assert!(
+            e["message"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("There is no field nope in a"),
+            "{bad}: {e}"
+        );
+        for k in want {
+            assert!(
+                e["next"].as_str().unwrap_or("").contains(k),
+                "{bad}: next does not name {k}: {e}"
+            );
+        }
+    }
+    let r = send(
+        &a,
+        "POST",
+        "/api/v1/statements/find",
+        Some(json!({"statement": "theorem t (n : ℕ) : ∃ p, n ≤ p ∧ Nat.Prime p", "fields": "project"})),
+        ip,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        keys(&json(&r)["exact"][0]),
+        set(&["project", "match", "status", "checked_at", "polarity"])
+    );
+    // A near miss is named.
+    let r = send(
+        &a,
+        "GET",
+        "/api/v1/theorems?q=prime&fields=name,verified_at",
+        None,
+        ip,
+    )
+    .await;
+    let e = json(&r)["error"].clone();
+    assert_eq!(
+        e["did_you_mean"],
+        json!(["first_verified_at", "last_verified_at"]),
+        "{e}"
+    );
+    assert!(
+        e["next"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("checked_at, polarity and status come in every answer."),
+        "{e}"
+    );
+    // The log head, the status and the version are not reads of records.
+    let r = send(&a, "GET", "/api/v1/log/head?fields=seq", None, ip).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.contains("Unknown parameter fields."), "{}", r.body);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_statement_batch_answers_each_statement_in_order() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let ip = "10.7.0.4";
+    let asked = json!([
+        {"statement": "theorem t (n : ℕ) : ∃ p, n ≤ p ∧ Nat.Prime p"},
+        {},
+        {"statement": "hello"},
+        {"type_sha256": "zz"},
+        {"statement": "theorem t {p : ℕ} : Nat.Prime p → 2 ≤ p"},
+        {"statement": "theorem t : 2 ^ 10 = 1024"},
+    ]);
+    let r = send(
+        &a,
+        "POST",
+        "/api/v1/statements/find/batch",
+        Some(json!({"statements": asked})),
+        ip,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let items = json(&r)["items"].as_array().expect("items").clone();
+    assert_eq!(items.len(), 6);
+    // Each answer is what the single form answers with limit 3.
+    for i in [0, 2, 4, 5] {
+        let mut one = asked[i].clone();
+        one["limit"] = json!(3);
+        let single = json(&send(&a, "POST", "/api/v1/statements/find", Some(one), ip).await);
+        assert_eq!(items[i], single, "statement {i}");
+        assert!(items[i]["similar"].as_array().is_some_and(|s| s.len() <= 3));
+    }
+    assert!(
+        items[0]["answer"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Probably.")
+    );
+    assert_eq!(items[2]["parsed"], false);
+    assert!(
+        items[4]["answer"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Probably."),
+        "{}",
+        items[4]
+    );
+    assert_eq!(items[1]["error"]["code"], "bad_request");
+    assert_eq!(
+        items[1]["error"]["message"],
+        "Give a Lean statement or a hash."
+    );
+    assert_eq!(
+        items[3]["error"]["message"],
+        "type_sha256 is not 64 hexadecimal digits."
+    );
+    // A limit of its own applies to every answer.
+    let r = send(
+        &a,
+        "POST",
+        "/api/v1/statements/find/batch",
+        Some(json!({"statements": [asked[0]], "limit": 1, "fields": "name"})),
+        ip,
+    )
+    .await;
+    let v = json(&r);
+    assert!(
+        v["items"][0]["similar"]
+            .as_array()
+            .is_some_and(|s| s.len() <= 1),
+        "{v}"
+    );
+    assert_eq!(
+        keys(&v["items"][0]["exact"][0]),
+        set(&["name", "match", "status", "checked_at", "polarity"])
+    );
+    assert!(v["items"][0]["note"].is_string());
+
+    // Over MCP each answer is concise unless asked otherwise: no note, concise theorems.
+    let res = tool(&a, "find_statements", json!({"statements": asked}), ip).await;
+    assert_ne!(res["isError"], true, "{res}");
+    let concise = res["structuredContent"]["items"]
+        .as_array()
+        .expect("items")
+        .clone();
+    assert_eq!(concise.len(), 6);
+    assert_eq!(
+        keys(&concise[0]),
+        set(&["answer", "parsed", "exact", "similar", "disproved"])
+    );
+    let want: BTreeSet<String> = r::MatchedItem::shape()
+        .concise_fields()
+        .iter()
+        .map(|s| s.to_string())
+        .filter(|k| k != "score")
+        .collect();
+    assert_eq!(keys(&concise[0]["exact"][0]), want);
+    assert_eq!(concise[1], items[1]);
+    let full = tool(
+        &a,
+        "find_statements",
+        json!({"statements": asked, "detail": "full"}),
+        ip,
+    )
+    .await;
+    assert_eq!(full["structuredContent"]["items"][0], items[0]);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn batch_sizes_and_bodies_are_checked() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let ip = "10.7.0.5";
+    let one = json!({"project": "mathlib", "name": "Nat.exists_infinite_primes"});
+    let many = |n: usize, item: &Value| Value::Array(vec![item.clone(); n]);
+    for (path, body, says) in [
+        (
+            "/api/v1/theorems/batch",
+            json!({"theorems": []}),
+            "theorems is empty.",
+        ),
+        (
+            "/api/v1/theorems/batch",
+            json!({"theorems": many(101, &one)}),
+            "theorems has 101 items; a batch takes at most 100.",
+        ),
+        (
+            "/api/v1/theorems/batch",
+            json!({"theorems": [one], "field": "name"}),
+            "unknown field `field`",
+        ),
+        (
+            "/api/v1/theorems/batch",
+            json!({"theorems": [one], "fields": "name,nope"}),
+            "There is no field nope in a theorem.",
+        ),
+        (
+            "/api/v1/statements/find/batch",
+            json!({"statements": []}),
+            "statements is empty.",
+        ),
+        (
+            "/api/v1/statements/find/batch",
+            json!({"statements": many(51, &json!({"statement": "theorem t : True"}))}),
+            "statements has 51 items; a batch takes at most 50.",
+        ),
+        (
+            "/api/v1/statements/find/batch",
+            json!({"statements": [{"statement": "theorem t : True"}], "limit": 0}),
+            "limit 0 is out of range.",
+        ),
+    ] {
+        let r = send(&a, "POST", path, Some(body.clone()), ip).await;
+        assert_eq!(
+            r.status,
+            StatusCode::BAD_REQUEST,
+            "{path} {body}: {}",
+            r.body
+        );
+        let e = &json(&r)["error"];
+        assert_eq!(e["code"], "bad_request");
+        assert!(
+            e["message"].as_str().unwrap_or("").contains(says),
+            "{path}: {e}"
+        );
+        assert!(!e["next"].as_str().unwrap_or("").is_empty(), "{path}: {e}");
+    }
+    // A refused batch counts nothing.
+    let r = send(&a, "GET", "/api/v1/fields", None, ip).await;
+    assert_eq!(remaining(&r), 599, "only this read counted");
+
+    for (args, says) in [
+        (json!({"theorems": []}), "theorems is empty."),
+        (
+            json!({"theorems": many(101, &one)}),
+            "theorems has 101 items; a batch takes at most 100.",
+        ),
+        (
+            json!({"theorems": [{"project": "mathlib"}]}),
+            "theorems.0.name is required.",
+        ),
+        (
+            json!({"theorems": [one], "detail": "short"}),
+            "detail must be one of concise, full",
+        ),
+    ] {
+        let res = tool(&a, "get_theorems", args.clone(), ip).await;
+        assert_eq!(res["isError"], true, "{args}: {res}");
+        let e = &res["structuredContent"]["error"];
+        assert_eq!(e["code"], "bad_request", "{args}: {e}");
+        assert!(
+            e["message"].as_str().unwrap_or("").contains(says),
+            "{args}: {e}"
+        );
+    }
+    let res = tool(
+        &a,
+        "find_statements",
+        json!({"statements": many(51, &json!({"statement": "theorem t : True"}))}),
+        ip,
+    )
+    .await;
+    assert_eq!(res["isError"], true, "{res}");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn batches_count_one_read_per_item() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let hundred = refs(&listed(&db, 100).await);
+    assert_eq!(hundred.len(), 100);
+    let batch = |n: usize| json!({"theorems": hundred[..n], "fields": "name"});
+    fresh_window(&a, 40).await;
+
+    // REST: each reference is one read of the 600 a minute.
+    let ip = "10.7.0.6";
+    for k in 1..=5u32 {
+        let r = send(&a, "POST", "/api/v1/theorems/batch", Some(batch(100)), ip).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        assert_eq!(remaining(&r), 600 - 100 * k);
+    }
+    let r = send(
+        &a,
+        "POST",
+        "/api/v1/statements/find/batch",
+        Some(json!({"statements": vec![json!({"statement": "theorem t : 2 ^ 10 = 1024"}); 45]})),
+        ip,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(remaining(&r), 55);
+    let r = send(
+        &a,
+        "POST",
+        "/api/v1/statements/find",
+        Some(json!({"statement": "theorem t : 2 ^ 10 = 1024"})),
+        ip,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(remaining(&r), 54, "POST statements/find counts one read");
+    // A batch that does not fit is refused whole and takes nothing.
+    let r = send(&a, "POST", "/api/v1/theorems/batch", Some(batch(100)), ip).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    let e = &json(&r)["error"];
+    assert_eq!(e["code"], "rate_limited");
+    assert_eq!(
+        e["message"],
+        "This batch counts as 100 reads, and this address has 54 of its 600 reads a minute left for this window."
+    );
+    assert!(
+        e["next"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("Send at most 54 now, or wait"),
+        "{e}"
+    );
+    assert!(r.headers.get("retry-after").is_some());
+    let r = send(&a, "POST", "/api/v1/theorems/batch", Some(batch(54)), ip).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(remaining(&r), 0);
+    let r = send(&a, "POST", "/api/v1/theorems/batch", Some(batch(1)), ip).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        json(&r)["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("has used its 600 reads a minute"),
+        "{}",
+        r.body
+    );
+
+    // MCP: a call counts one request, and a batch one per reference, of the 300 a minute.
+    let ip = "10.7.0.7";
+    let call = |n: usize| json!({"theorems": hundred[..n]});
+    for _ in 0..2 {
+        let res = tool(&a, "get_theorems", call(100), ip).await;
+        assert_ne!(res["isError"], true, "{res}");
+    }
+    let res = tool(&a, "get_theorems", call(60), ip).await;
+    assert_ne!(res["isError"], true, "{res}");
+    // 260 used: this call takes one, and its other 99 do not fit in the 39 left.
+    let res = tool(&a, "get_theorems", call(100), ip).await;
+    assert_eq!(res["isError"], true, "{res}");
+    assert_eq!(
+        res["structuredContent"]["error"]["message"],
+        "This batch counts as 100 requests, and this address has 39 of its 300 MCP requests a minute left for this window."
+    );
+    let res = tool(&a, "get_theorems", call(39), ip).await;
+    assert_ne!(res["isError"], true, "39 fit: {res}");
+    // Now the HTTP request itself is over the limit.
+    let r = send(
+        &a,
+        "POST",
+        "/mcp",
+        Some(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})),
+        ip,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert_eq!(json(&r)["error"]["code"], "rate_limited");
+    assert!(r.headers.get("retry-after").is_some());
+    db.drop().await;
+}
+
+/// The answers for the four agent tasks of docs/web-status.md stay small. The numbers are bytes of
+/// `structuredContent` against the seeded registry; docs/web-status.md has them before and after.
+#[tokio::test]
+async fn concise_answers_stay_small() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let ip = "10.7.0.8";
+    let size = |v: &Value| v["structuredContent"].to_string().len();
+    let names: Vec<(String, String)> = sqlx::query_as(
+        "select p.slug, t.name from theorems t join projects p on p.id = t.project_id
+         where p.slug = 'mathlib' and t.status in ('verified', 'conditional') order by t.name limit 20",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("names");
+    let mut one_by_one = 0;
+    for (p, n) in &names {
+        one_by_one += size(&tool(&a, "get_theorem", json!({"project": p, "name": n}), ip).await);
+    }
+    let batch = size(&tool(&a, "get_theorems", json!({"theorems": refs(&names)}), ip).await);
+    let statement = size(
+        &tool(
+            &a,
+            "find_statement",
+            json!({"statement": "theorem t (n : ℕ) : ∃ p, n ≤ p ∧ Nat.Prime p"}),
+            ip,
+        )
+        .await,
+    );
+    let vid: String = sqlx::query_scalar(
+        "select v.latest_verification_id::text from theorems v join projects p on p.id = v.project_id
+         where p.slug = 'qed-dev-examples' limit 1",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("a run");
+    let run = size(
+        &tool(
+            &a,
+            "get_verification",
+            json!({"id": vid, "detail": "concise"}),
+            ip,
+        )
+        .await,
+    );
+    let run_full = size(&tool(&a, "get_verification", json!({"id": vid}), ip).await);
+    let search = size(&tool(&a, "search_theorems", json!({"query": "prime"}), ip).await);
+    eprintln!(
+        "20 names: {one_by_one} one by one, {batch} in a batch; statement {statement}; run {run} (full {run_full}); search {search}"
+    );
+    assert!(batch * 10 < one_by_one, "{batch} vs {one_by_one}");
+    assert!(batch <= 9_500, "20 names: {batch} bytes");
+    assert!(statement <= 1_600, "find_statement: {statement} bytes");
+    assert!(run <= 1_400, "get_verification concise: {run} bytes");
+    assert!(run * 10 < run_full, "{run} vs {run_full}");
+    // The test server has a Lean checker, so a search also lists up to five theorems found by
+    // meaning.
+    assert!(search <= 6_500, "search_theorems: {search} bytes");
+    db.drop().await;
+}

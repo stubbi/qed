@@ -50,6 +50,7 @@ use crate::state::Shared;
 pub fn app(st: Shared) -> Router {
     let api = Router::new()
         .route("/theorems", get(api::list_theorems))
+        .route("/theorems/batch", post(api::post_theorem_batch))
         .route("/theorems/{project}/{*name}", get(api::get_theorem))
         .route("/verifications/{id}", get(api::get_verification))
         .route("/verifications/{id}/steps/{n}/log", get(api::get_step_log))
@@ -69,6 +70,7 @@ pub fn app(st: Shared) -> Router {
             "/statements/find",
             get(api::get_find_statement).post(api::post_find_statement),
         )
+        .route("/statements/find/batch", post(api::post_statement_batch))
         .route("/witness-runs", post(api::post_witness))
         .route("/status", get(api::status))
         .route_layer(middleware::from_fn(api::known_params))
