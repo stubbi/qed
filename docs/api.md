@@ -89,7 +89,8 @@ A listed theorem's record has `use`, the lines its page shows under "Use it": th
 `lean-toolchain` line your project needs, the `require` entry for `lakefile.toml` and for
 `lakefile.lean`, pinned to the verified commit, the `lake update` command that fetches it, the
 `import` of the module that declares the theorem, and a `#check` line. `note` says what to do with
-them, in that order, and why a line is null.
+them, in that order, and why a line is null. The `lakefile.toml` entry goes at the end of the file,
+in place of any other entry that requires the same package: Lake uses the last one it reads.
 
 ```console
 $ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_primes | jq '.use'
@@ -102,7 +103,7 @@ $ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_prim
   "check": "#check @Nat.exists_infinite_primes",
   "lean_toolchain": "leanprover/lean4:v4.36.0",
   "library": true,
-  "note": "Put lean_toolchain in your project's lean-toolchain file first. Then add require_toml to lakefile.toml, or require_lean to lakefile.lean, and run update. Write import in a Lean file; check prints the statement."
+  "note": "Put lean_toolchain in your project's lean-toolchain file first. Then add require_toml at the end of lakefile.toml, or require_lean to lakefile.lean, and remove any other entry that requires package: Lake uses the last one it reads. Run update in the project's directory. Write import in a Lean file; check prints the statement."
 }
 
 $ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_primes | jq -r '.use.require_toml'
@@ -120,7 +121,8 @@ guesses a package name. A run made before QED recorded it, or a lakefile whose n
 read, has `package`, `require_toml`, `require_lean` and `update` null, and `note` says where to
 find the name. They are null too when the project has no repository address. In `require_lean` a
 name is bare when Lean reads it as an identifier, and in `«»` otherwise, for example
-`require «lean4-example»`. `update` is quoted for a POSIX shell.
+`require «lean4-example»`. `update` is quoted for a POSIX shell. In `check`, a theorem name of one
+part is always in `«»`, since a library the file imports may make any word a token.
 
 `lean_toolchain` is the toolchain QED verified the project with, which is the line in the
 project's own `lean-toolchain` file: Lake builds a dependency with your project's Lean version, so

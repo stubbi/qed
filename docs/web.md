@@ -64,9 +64,10 @@ The page a mathematician lands on from a search. In order:
    entry. A run whose statement differed from today's says so.
 8. Proof source at the verified commit; "Uses" (listed theorems first); "Used by"; related
    statements.
-9. Use it: the `lean-toolchain` line first, then the `require` entry for `lakefile.toml` and for
-   `lakefile.lean`, pinned to the verified commit with the package name the project's lakefile
-   declares, `lake update`, the `import` line and a `#check @Name` line, each block with a copy
+9. Use it: the `lean-toolchain` line first, then the `require` entry for `lakefile.toml` (at the
+   end of the file, in place of any other entry for the same package) and for `lakefile.lean`,
+   pinned to the verified commit with the package name the project's lakefile declares, the
+   `lake update` command, the `import` line and a `#check @Name` line, each block with a copy
    button. The package name is the one QED's reader found in the run's fetch sandbox
    ([verification.md](verification.md#the-trust-boundary)); a run made before QED recorded it, or
    a lakefile whose name QED cannot read, gives no `require` entry, and the block says where the
