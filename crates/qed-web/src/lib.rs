@@ -317,9 +317,7 @@ async fn badge(
         match qed_core::read::theorems::detail(&st.db, &format!("{project}/{name}")).await {
             Ok(Some(t)) => (t.status, t.polarity),
             Ok(None) => ("unknown".into(), None),
-            Err(_) => {
-                return (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response();
-            }
+            Err(e) => return seo::unavailable(&e),
         };
     (
         [

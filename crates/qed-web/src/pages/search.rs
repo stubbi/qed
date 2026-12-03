@@ -134,6 +134,8 @@ pub struct Results {
     /// The page came from a walk that stopped at its bound: it may be short or empty, and the
     /// next page reads on.
     pub walked: bool,
+    /// The text reads as a Lean statement, so qualifiers in it were read as words.
+    pub read_as_words: bool,
 }
 
 /// The address of a search: its words and its filters as parameters, in a fixed order.
@@ -182,14 +184,22 @@ pub fn matched_text(m: &query::Matched) -> Option<String> {
 
 fn refused(r: api::SearchRefusal) -> Result<Refused, sqlx::Error> {
     Ok(match r {
-        api::SearchRefusal::Query(e) => Refused {
-            in_box: e.at.is_some(),
-            message: e.message,
-            next: match e.did_you_mean.first() {
-                Some(d) => format!("Did you mean {d}? {}", e.next),
-                None => e.next,
-            },
-        },
+        api::SearchRefusal::Query(e) => {
+            // The page's own next step where the API's names an endpoint.
+            let next = match e.key {
+                Some(query::Key::Field) => "Field ids look like mathematics/number-theory. /f lists them.".to_string(),
+                Some(query::Key::Status) if e.at.is_none() => "Choose verified or conditional. Theorems that are pending, failed, incomplete or unchecked are not listed.".to_string(),
+                _ => e.next,
+            };
+            Refused {
+                in_box: e.at.is_some(),
+                message: e.message,
+                next: match e.did_you_mean.first() {
+                    Some(d) => format!("Did you mean {d}? {next}"),
+                    None => next,
+                },
+            }
+        }
         api::SearchRefusal::UnknownProject { slug, at, near } => Refused {
             in_box: at.is_some(),
             message: format!("QED has no project {slug}{}.", query::QueryError::place(at)),
@@ -202,6 +212,11 @@ fn refused(r: api::SearchRefusal) -> Result<Refused, sqlx::Error> {
             in_box: false,
             message: e.message,
             next: "/p lists every project.".into(),
+        },
+        api::SearchRefusal::NotReady => Refused {
+            in_box: false,
+            message: api::NOT_READY.into(),
+            next: "Try again in a few minutes, or remove the constants and axioms.".into(),
         },
         api::SearchRefusal::Db(e) => return Err(e),
     })
@@ -229,13 +244,26 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         let statement_mode = q.mode.as_deref() == Some("statement");
         let partial = q.partial.as_deref() == Some("1");
         let statement = q.statement.clone().unwrap_or_default().chars().take(20_000).collect::<String>();
-        let text = q.q.clone().unwrap_or_default().chars().take(300).collect::<String>();
+        // The whole text is parsed or refused, never cut: a cut could change a qualifier's value.
+        // A refused text stays in the box, up to 1,000 characters.
+        let full = q.q.clone().unwrap_or_default();
+        let length = full.chars().count();
+        let text = full.chars().take(1_000).collect::<String>();
         let nonempty = |v: &Option<String>| v.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(String::from);
         let (project_p, field_p, status_p) = (nonempty(&q.project), nonempty(&q.field), nonempty(&q.status));
         let (mentions_p, axiom_p) = (nonempty(&q.mentions), nonempty(&q.axiom));
         // The box and the form's lists: what someone just typed in the box wins over a list.
         let (search, mut error) = if statement_mode {
             (None, None)
+        } else if length > api::MAX_Q_CHARS {
+            (
+                None,
+                Some(Refused {
+                    in_box: true,
+                    message: format!("The search holds {} characters; QED reads at most {}.", util::n(length as i64), api::MAX_Q_CHARS),
+                    next: "Shorten it to a Lean name, a few words and qualifiers.".into(),
+                }),
+            )
         } else {
             let read = async {
                 let (mentions, axioms) = address_lists(mentions_p.as_deref(), axiom_p.as_deref())?;
@@ -379,25 +407,41 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         let base = address(&words, &filters);
         // A refused search keeps the address's own filters: each that reads has a chip that
         // removes it, and the form sends the lists again as given.
-        let (chip_words, chip_filters) = if search.is_none() && !statement_mode {
-            let (mentions, axioms) = address_lists(mentions_p.as_deref(), axiom_p.as_deref()).unwrap_or_default();
+        // Each address list is read on its own: a list that does not read has a chip of its own,
+        // with its text, that removes it, and the form never sends it again.
+        let refused_page = search.is_none() && !statement_mode;
+        let read_list = |v: &Option<String>, key| v.as_deref().map(|v| query::Filters::list_param(key, v));
+        let (mentions_read, axiom_read) = if refused_page {
+            (read_list(&mentions_p, query::Key::Mentions), read_list(&axiom_p, query::Key::Axiom))
+        } else {
+            (None, None)
+        };
+        let (chip_words, chip_filters) = if refused_page {
             let kept = query::Filters {
                 project: project_p.clone(),
-                field: field_p.clone().filter(|f| fields::field(f).is_some()),
-                status: status_p.clone().filter(|s| qed_core::read::LISTED.contains(&s.as_str())),
-                mentions,
-                axioms,
+                field: field_p.clone().map(|f| f.to_ascii_lowercase()).filter(|f| fields::field(f).is_some()),
+                status: status_p.clone().map(|s| s.to_ascii_lowercase()).filter(|s| qed_core::read::LISTED.contains(&s.as_str())),
+                mentions: mentions_read.clone().and_then(Result::ok).unwrap_or_default(),
+                axioms: axiom_read.clone().and_then(Result::ok).unwrap_or_default(),
                 ..Default::default()
             };
             (text.clone(), kept)
         } else {
             (words.clone(), filters.clone())
         };
-        let chips = chip_filters
+        let mut chips: Vec<Chip> = chip_filters
             .active()
             .iter()
             .map(|a| Chip { label: chip_label(a), remove: address(&chip_words, &chip_filters.without(a)) })
             .collect();
+        for (read, raw, what) in [(&mentions_read, &mentions_p, "Statement mentions"), (&axiom_read, &axiom_p, "Rests on")] {
+            if let (Some(Err(_)), Some(raw)) = (read, raw) {
+                chips.push(Chip {
+                    label: format!("{what} {} (not read)", util::clip(raw, 80)),
+                    remove: address(&chip_words, &chip_filters),
+                });
+            }
+        }
         let results = Results {
             searched: searched || error.is_some(),
             count,
@@ -417,6 +461,7 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
             error,
             unsearched,
             walked,
+            read_as_words: searched && query::qualifiers_read_as_words(&words),
         };
         if partial {
             let body = results.render().unwrap_or_default();
@@ -446,17 +491,23 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
             meta = meta.noindex();
         }
         let robots = meta.robots;
-        let projects = registry::projects(&st.db, None).await?.into_iter().map(|p| (p.slug, p.name)).collect();
+        let projects: Vec<(String, String)> = registry::projects(&st.db, None).await?.into_iter().map(|p| (p.slug, p.name)).collect();
         let page_view = SearchPage {
             meta,
             chrome: Chrome::new(&st, "search", vec![]),
             // A query that did not parse stays in the box as typed, so it can be fixed.
             q: if search.is_some() { words } else { text },
-            project: filters.project.clone().or(project_p).unwrap_or_default(),
-            field: filters.field.clone().or(field_p).unwrap_or_default(),
-            status: filters.status.clone().or(status_p).unwrap_or_default(),
-            mentions: if search.is_some() { filters.mentions.join(",") } else { mentions_p.unwrap_or_default() },
-            axiom: if search.is_some() { filters.axioms.join(",") } else { axiom_p.unwrap_or_default() },
+            // The address's project in any letter case selects its option, so that the next
+            // search keeps it.
+            project: {
+                let p = filters.project.clone().or(project_p).unwrap_or_default();
+                projects.iter().find(|(slug, _)| slug.eq_ignore_ascii_case(&p)).map(|(slug, _)| slug.clone()).unwrap_or(p)
+            },
+            field: filters.field.clone().or(field_p).unwrap_or_default().to_ascii_lowercase(),
+            status: filters.status.clone().or(status_p).unwrap_or_default().to_ascii_lowercase(),
+            // A refused search sends again the lists that read, never one that did not.
+            mentions: if refused_page { chip_filters.mentions.join(",") } else { filters.mentions.join(",") },
+            axiom: if refused_page { chip_filters.axioms.join(",") } else { filters.axioms.join(",") },
             projects,
             fields: fields::FIELDS.iter().map(|f| (f.id.to_string(), if f.is_top() { f.name.to_string() } else { format!("  {}", f.name) })).collect(),
             results,

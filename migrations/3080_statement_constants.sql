@@ -12,6 +12,11 @@
 -- again or the `statement_constants` job copies them from a declaration with the same statement
 -- hash. An empty list is recorded and means the statement mentions no constant. `uses` keeps the
 -- statement's and the proof's constants together, for "Used by".
+-- Give up when the locks do not come within 3 s, rather than queue: while `alter table` waits for
+-- them, every read of the table waits behind it. The worker then fails to start, and its next
+-- start tries again.
+set local lock_timeout = '3s';
+
 alter table declarations add column if not exists statement_constants text[];
 
 -- Searches read a copy on each theorem, taken from its latest declaration, so that one table's

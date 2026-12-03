@@ -476,7 +476,7 @@ async fn the_search_page_shows_qualifiers_as_filters() {
 /// with every filter, a bounded walk of the date index, and the newest matches from the GIN index.
 #[tokio::test]
 async fn every_list_strategy_gives_the_same_pages() {
-    use qed_core::read::query::{Filters, Strategy, few};
+    use qed_core::read::query::{FEW, Filters, Strategy, few_within};
     let Some(db) = fresh_db().await else {
         eprintln!("DATABASE_URL is not set: skipping the database tests");
         return;
@@ -521,7 +521,7 @@ async fn every_list_strategy_gives_the_same_pages() {
         },
     ] {
         assert!(
-            few(&db.pool, &f).await.unwrap(),
+            few_within(&db.pool, &f, FEW).await.unwrap(),
             "the seed is under the cap"
         );
         let mut after = None;
@@ -554,7 +554,7 @@ async fn every_list_strategy_gives_the_same_pages() {
 /// With more than 5,000 matches a list walks; it never reads every match.
 #[tokio::test]
 async fn a_walk_reads_at_most_its_bound_and_reads_on() {
-    use qed_core::read::query::{FEW, Filters, Strategy, few};
+    use qed_core::read::query::{FEW, Filters, Strategy, few_within};
     use qed_core::read::theorems::{self, RecentKey, Sort};
     let Some(db) = fresh_db().await else {
         eprintln!("DATABASE_URL is not set: skipping the database tests");
@@ -632,7 +632,10 @@ async fn a_walk_reads_at_most_its_bound_and_reads_on() {
         mentions: vec!["Many.c".into()],
         ..Default::default()
     };
-    assert!(!few(&db.pool, &many).await.unwrap(), "more than {FEW}");
+    assert!(
+        !few_within(&db.pool, &many, FEW).await.unwrap(),
+        "more than {FEW}"
+    );
     let p = theorems::date_page_of(&db.pool, &many, Sort::FirstVerified, None, 26)
         .await
         .unwrap();
@@ -951,5 +954,159 @@ async fn refusals_keep_the_filters_and_name_unknown_fields() {
     rest(&a, "status=Verified&field=Mathematics").await;
     let e = rest_error(&a, "status=pending", StatusCode::BAD_REQUEST).await;
     assert!(e["next"].as_str().unwrap().contains("submissions"), "{e}");
+
+    // An address list that does not read has a chip of its own that removes it, the list that
+    // reads keeps its chip, and the refused list goes back in no hidden field (review round 5,
+    // a R5-1).
+    let r = a
+        .get("/search?q=&mentions=Real.pi&axiom=propext,&project=MathLib")
+        .await;
+    assert!(r.body.contains("axiom has an empty name."), "{}", r.body);
+    assert!(
+        r.body
+            .contains("<input type=\"hidden\" name=\"mentions\" value=\"Real.pi\">"),
+        "{}",
+        r.body
+    );
+    assert!(
+        !r.body.contains("name=\"axiom\""),
+        "the refused list is not sent again"
+    );
+    assert!(r.body.contains("Statement mentions Real.pi"), "{}", r.body);
+    assert!(
+        r.body.contains("Rests on propext, (not read)"),
+        "{}",
+        r.body
+    );
+    let remove = r
+        .body
+        .split("<span>Rests on propext, (not read)</span><a href=\"")
+        .nth(1)
+        .and_then(|x| x.split('"').next())
+        .map(|h| h.replace("&#38;", "&").replace("&amp;", "&"))
+        .expect("a link that removes the list");
+    assert!(!remove.contains("axiom="), "{remove}");
+    assert!(remove.contains("mentions=Real.pi"), "{remove}");
+    let r2 = a.get(&remove).await;
+    assert!(!r2.body.contains("not read"), "{}", r2.body);
+    // The address's project in another letter case selects its option, so it stays.
+    assert!(
+        r.body.contains("<option value=\"mathlib\" selected"),
+        "{}",
+        r.body
+    );
+    // The page names its own next steps.
+    let r = a.get("/search?q=&field=math").await;
+    assert!(r.body.contains("/f lists them"), "{}", r.body);
+    assert!(!r.body.contains("GET /api/v1/fields"), "{}", r.body);
+    db.drop().await;
+}
+
+/// The page parses the whole box or refuses it, as REST does; it never cuts the text, which
+/// could change a qualifier (review round 5, a R5-2). Qualifiers beside a Lean symbol are words,
+/// and the page says so (a R5-4).
+#[tokio::test]
+async fn the_page_never_cuts_a_query() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let words = "prime ".repeat(48);
+    let q = format!("{} mentions:Nat.Prime", &words[..287]);
+    assert!(q.chars().count() > 300 && q.chars().count() < 310);
+    let r = a.get(&format!("/search?q={}", qed_web::util::q(&q))).await;
+    assert_eq!(r.status, StatusCode::OK, "no redirect to a cut qualifier");
+    assert!(
+        r.body.contains(&format!(
+            "The search holds {} characters; QED reads at most 300.",
+            q.chars().count()
+        )),
+        "{}",
+        r.body
+    );
+    assert!(
+        r.body.contains("mentions:Nat.Prime"),
+        "the text stays in the box"
+    );
+    assert!(!r.body.contains("Statement mentions Nat<"), "{}", r.body);
+    assert!(r.body.contains("maxlength=\"300\""));
+    let e = rest_error(
+        &a,
+        &format!("q={}", qed_web::util::q(&q)),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(
+        e["message"].as_str().unwrap().contains("at most 300"),
+        "{e}"
+    );
+
+    let r = a.get("/search?q=%E2%88%80%20x%20mentions:Real.pi").await;
+    assert!(
+        r.body
+            .contains("so mentions: and the other qualifiers in it count as words"),
+        "{}",
+        r.body
+    );
+    let e = rest_error(&a, "q=prime&sort=last_verified", StatusCode::BAD_REQUEST).await;
+    assert_eq!(
+        e["message"], "sort applies to lists without words in q.",
+        "{e}"
+    );
+    db.drop().await;
+}
+
+/// A release's site serves the schema before its migrations, as when it starts before the worker
+/// has applied them: every search works, and `mentions` and `axiom` say that they are not ready,
+/// with `Retry-After` (review round 5, b R5-1 and the deploy order).
+#[tokio::test]
+async fn the_site_serves_the_schema_before_its_migration() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    for sql in [
+        "drop materialized view web_statement_constants_stats",
+        "drop trigger theorems_copy_declaration on theorems",
+        "drop function theorems_copy_declaration()",
+        "alter table theorems drop column statement_constants, drop column axioms",
+        "alter table declarations drop column statement_constants",
+    ] {
+        sqlx::query(sql).execute(&db.pool).await.expect(sql);
+    }
+    let a = app_seeded(&db.pool, |_| {}).await;
+    let v = rest(&a, "q=prime&limit=3").await;
+    assert!(!v["items"].as_array().unwrap().is_empty(), "{v}");
+    rest(&a, "limit=3").await;
+    rest(&a, "q=prime&project=mathlib&limit=3").await;
+    let r = a.get("/search?q=prime").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("class=\"tlist\""), "results: {}", r.body);
+    let r = a.get("/api/v1/theorems?mentions=Real.pi").await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
+    assert_eq!(
+        r.headers.get("retry-after").map(|v| v.to_str().unwrap()),
+        Some("60")
+    );
+    assert!(r.body.contains("is not ready yet"), "{}", r.body);
+    let m = mcp(&a, json!({"query": "prime", "axiom": ["propext"]})).await;
+    assert_eq!(
+        m["structuredContent"]["error"]["code"], "unavailable",
+        "{m}"
+    );
+    let r = a.get("/search?q=prime&mentions=Real.pi").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("is not ready yet"), "{}", r.body);
+    assert!(
+        r.body.contains("Statement mentions Real.pi"),
+        "the filter keeps its chip"
+    );
+    assert!(
+        qed_core::read::stats::refresh(&db.pool)
+            .await
+            .expect("refresh")
+    );
     db.drop().await;
 }

@@ -17,7 +17,7 @@ use crate::util::{self, xml};
 
 /// The plain-text answer of a feed, a sitemap or an export whose database read failed: 503 with
 /// `Retry-After`. A statement the database stopped is counted as a page's.
-fn unavailable(e: &sqlx::Error) -> Response {
+pub(crate) fn unavailable(e: &sqlx::Error) -> Response {
     match crate::metrics::Stop::of(e) {
         Some(stop) => crate::metrics::stopped(stop, crate::metrics::Surface::Page, e),
         None => tracing::error!(error = %e, "database error"),
@@ -119,28 +119,35 @@ pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
     .iter()
     .map(|p| (st.cfg.url(p), None))
     .collect();
-    if let Ok(ps) = registry::projects(&st.db, None).await {
-        for p in ps {
-            urls.push((
-                st.cfg.url(&format!("/p/{}", util::seg(&p.slug))),
-                p.last_verified_at.as_ref().map(util::rfc3339),
-            ));
-        }
+    // A read that fails answers 503: a sitemap with sections missing would be cached as whole.
+    let ps = match registry::projects(&st.db, None).await {
+        Ok(ps) => ps,
+        Err(e) => return unavailable(&e),
+    };
+    for p in ps {
+        urls.push((
+            st.cfg.url(&format!("/p/{}", util::seg(&p.slug))),
+            p.last_verified_at.as_ref().map(util::rfc3339),
+        ));
     }
-    if let Ok(ss) = registry::sources(&st.db).await {
-        for s in ss.into_iter().filter(|s| s.theorems > 0) {
-            urls.push((
-                st.cfg.url(&format!("/s/{}", util::seg(&s.id))),
-                s.last_verified_at.as_ref().map(util::rfc3339),
-            ));
-        }
+    let ss = match registry::sources(&st.db).await {
+        Ok(ss) => ss,
+        Err(e) => return unavailable(&e),
+    };
+    for s in ss.into_iter().filter(|s| s.theorems > 0) {
+        urls.push((
+            st.cfg.url(&format!("/s/{}", util::seg(&s.id))),
+            s.last_verified_at.as_ref().map(util::rfc3339),
+        ));
     }
-    if let Ok(fc) = registry::field_counts(&st.db).await {
-        for f in qed_core::read::fields::FIELDS {
-            let ids = qed_core::read::fields::matching_ids(f.id);
-            if fc.iter().any(|(id, n)| ids.contains(id) && *n > 0) {
-                urls.push((st.cfg.url(&format!("/f/{}", f.id)), None));
-            }
+    let fc = match registry::field_counts(&st.db).await {
+        Ok(fc) => fc,
+        Err(e) => return unavailable(&e),
+    };
+    for f in qed_core::read::fields::FIELDS {
+        let ids = qed_core::read::fields::matching_ids(f.id);
+        if fc.iter().any(|(id, n)| ids.contains(id) && *n > 0) {
+            urls.push((st.cfg.url(&format!("/f/{}", f.id)), None));
         }
     }
     let mut s = String::from(
@@ -322,9 +329,9 @@ pub async fn llms(State(st): State<Shared>) -> Response {
          - [Sitemap]({o}/sitemap.xml)\n",
         listed = util::plural(listed, "theorem is listed", "theorems are listed"),
         how = if st.pisa.configured() {
-            "Lean name, words or meaning"
+            "Lean name, words, the constants a statement mentions, or meaning"
         } else {
-            "Lean name or words"
+            "Lean name, words, or the constants a statement mentions"
         },
     );
     text(body, "text/markdown; charset=utf-8", 300)

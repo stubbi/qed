@@ -884,6 +884,9 @@ pub struct Search {
     pub project: Option<registry::Project>,
 }
 
+/// What a search with `mentions` or `axiom` answers while the database lacks their columns.
+pub const NOT_READY: &str = "Search by the constants of statements and by axioms is not ready yet: the database has not taken this release's migration.";
+
 /// Why a search was refused.
 pub enum SearchRefusal {
     Query(query::QueryError),
@@ -895,6 +898,8 @@ pub enum SearchRefusal {
     },
     /// A project parameter no project could have: too long, or with a NUL character.
     BadProject(ApiError),
+    /// `mentions` or `axiom` before the worker has applied their migrations (3080 and 3081).
+    NotReady,
     Db(sqlx::Error),
 }
 
@@ -944,6 +949,15 @@ impl SearchRefusal {
                 .at(at)
             }
             SearchRefusal::BadProject(e) => e,
+            SearchRefusal::NotReady => {
+                let mut e = ApiError::unavailable(
+                    NOT_READY,
+                    "Send the request again in a few minutes, or search without mentions and axiom.",
+                )
+                .mcp("Call again in a few minutes, or search without mentions and axiom.");
+                e.header("retry-after", "60".into());
+                e
+            }
             SearchRefusal::Db(e) => e.into(),
         }
     }
@@ -990,6 +1004,9 @@ pub async fn read_search(
         ..Default::default()
     };
     let mut filters = given.combine(&parsed, conflict)?;
+    if filters.reads_declarations() && !st.statement_filters_ready().await? {
+        return Err(SearchRefusal::NotReady);
+    }
     let project = match filters.project.clone() {
         Some(slug) => match registry::project_any_case(&st.db, &slug).await? {
             Some(found) => {
@@ -1144,9 +1161,10 @@ pub async fn theorem_page(
         } else {
             if !words.is_empty() {
                 return Err(ApiError::bad_request(
-                    "sort applies to lists without q.",
-                    "Leave out sort to rank matches for q, or leave out q to list theorems by date.",
-                ));
+                    "sort applies to lists without words in q.",
+                    "Leave out sort to rank matches for the words, or keep only qualifiers in q to list theorems by date.",
+                )
+                .mcp("Leave out sort to rank matches for the words of query, or keep only qualifiers in query to list theorems by date."));
             }
             let sort = sort.unwrap_or_default();
             let kind = match sort {

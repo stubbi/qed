@@ -10,6 +10,7 @@
 <h2 class="sr-only">Results</h2>
 <p class="count">{{ count }}</p>
 {%- if let Some(u) = unsearched %}<p class="small muted">{{ u }}</p>{% endif %}
+{%- if read_as_words %}<p class="small muted">The search reads as a Lean statement, so mentions: and the other qualifiers in it count as words. To filter, write the qualifiers without Lean symbols.</p>{% endif %}
 {%- if !rows.is_empty() %}
 {% include "parts/legend.html" %}
 <ul class="tlist">{% for row in rows %}{% include "parts/row.html" %}{% endfor %}</ul>

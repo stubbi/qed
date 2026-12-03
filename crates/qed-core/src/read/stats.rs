@@ -37,6 +37,15 @@ pub async fn refresh(pool: &PgPool) -> Result<bool, sqlx::Error> {
         return Ok(false);
     }
     for view in VIEWS {
+        // A view of a migration the worker has not applied yet, as while a release's site starts
+        // first: the others are refreshed without it.
+        let exists: bool = sqlx::query_scalar("select to_regclass($1) is not null")
+            .bind(view)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !exists {
+            continue;
+        }
         let sql = format!("refresh materialized view concurrently {view}");
         sqlx::query(&sql).execute(&mut *tx).await?;
     }
@@ -218,16 +227,28 @@ mod tests {
             return;
         };
         assert!(super::refresh(&pool).await.expect("refresh"));
-        sqlx::query("alter materialized view web_registry_stats rename to web_registry_stats_away")
+        // A concurrent refresh needs a unique index: without it, the refresh fails.
+        sqlx::query("drop index web_registry_stats_key")
             .execute(&pool)
             .await
-            .expect("rename");
-        assert!(super::refresh(&pool).await.is_err(), "a view is missing");
-        sqlx::query("alter materialized view web_registry_stats_away rename to web_registry_stats")
+            .expect("drop the index");
+        assert!(
+            super::refresh(&pool).await.is_err(),
+            "a view has no unique index"
+        );
+        sqlx::query("create unique index web_registry_stats_key on web_registry_stats (id)")
             .execute(&pool)
             .await
-            .expect("rename back");
+            .expect("index again");
         assert!(super::refresh(&pool).await.expect("refresh again"));
+
+        // A view of a migration not applied yet is skipped, and the others are refreshed (review
+        // round 5, b R5-1).
+        sqlx::query("drop materialized view web_statement_constants_stats")
+            .execute(&pool)
+            .await
+            .expect("drop the view");
+        assert!(super::refresh(&pool).await.expect("refresh without it"));
 
         let mut other = pool.acquire().await.expect("connection");
         sqlx::query("select pg_advisory_lock($1)")

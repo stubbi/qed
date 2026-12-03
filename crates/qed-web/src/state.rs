@@ -37,6 +37,10 @@ pub struct AppState {
     counts: Mutex<Option<(Instant, Counts)>>,
     sitemap_bounds: Mutex<Option<(Instant, Arc<Vec<uuid::Uuid>>)>>,
     fixtures: AtomicBool,
+    /// Set once the database has the statement filters (migration 3081): it stays set.
+    statement_filters: AtomicBool,
+    /// When the database was last found without them.
+    statement_filters_checked: Mutex<Option<Instant>>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -58,7 +62,31 @@ impl AppState {
             counts: Mutex::new(None),
             sitemap_bounds: Mutex::new(None),
             fixtures: AtomicBool::new(false),
+            statement_filters: AtomicBool::new(false),
+            statement_filters_checked: Mutex::new(None),
         }
+    }
+
+    /// Whether `mentions` and `axiom` can be served: the worker has applied migrations 3080 and
+    /// 3081. A site that starts first answers them as not ready, and asks the database again at
+    /// most every 10 seconds; once they are there, it never asks again.
+    pub async fn statement_filters_ready(&self) -> Result<bool, sqlx::Error> {
+        if self.statement_filters.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        if let Ok(guard) = self.statement_filters_checked.lock()
+            && let Some(at) = guard.as_ref()
+            && at.elapsed() < Duration::from_secs(10)
+        {
+            return Ok(false);
+        }
+        let ready = qed_core::read::query::statement_filters_ready(&self.db).await?;
+        if ready {
+            self.statement_filters.store(true, Ordering::Relaxed);
+        } else if let Ok(mut guard) = self.statement_filters_checked.lock() {
+            *guard = Some(Instant::now());
+        }
+        Ok(ready)
     }
 
     /// Home and status counts, cached for 60 seconds.

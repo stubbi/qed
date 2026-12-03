@@ -3,7 +3,7 @@
 //! A query is words and qualifiers: `prime mentions:Real.sin mentions:Real.pi project:mathlib
 //! status:verified axiom:Classical.choice field:mathematics/number-theory`. [`parse`] splits the
 //! text; [`Filters::combine`] adds the qualifiers to the filters a caller passed as parameters;
-//! [`Filters::push_sql`] narrows `theorems t` by them; [`few`] and [`Strategy`] decide how a list
+//! [`Filters::push_sql`] narrows `theorems t` by them; [`few_within`] and [`Strategy`] decide how a list
 //! reads them; [`explain`] says, for each result, what it matched. The site's search box,
 //! `GET /api/v1/theorems` and the MCP tool `search_theorems` all go through this module, so a
 //! qualifier means the same everywhere.
@@ -148,6 +148,9 @@ pub struct QueryError {
     pub next: String,
     /// The next step over MCP, when it differs (a tool to call instead of a page to open).
     pub next_mcp: Option<String>,
+    /// The filter a status or field error is about, so that the search page can name its own
+    /// next step (a page to open instead of an endpoint).
+    pub key: Option<Key>,
     pub did_you_mean: Vec<String>,
     /// True when the query is well formed and names something QED does not have (a field, a
     /// constant, an axiom): REST and MCP answer `not_found`, as for a project.
@@ -161,6 +164,7 @@ impl QueryError {
             message,
             next,
             next_mcp: None,
+            key: None,
             did_you_mean: Vec::new(),
             unknown: false,
         }
@@ -357,6 +361,17 @@ fn near_key(key: &str, value: &str) -> Option<Key> {
     })
 }
 
+/// Whether `q` reads as a Lean statement and also holds a token that would be a qualifier, such as
+/// `mentions:Real.pi`: [`parse`] reads it as words, and the search page says so.
+pub fn qualifiers_read_as_words(q: &str) -> bool {
+    looks_like_lean(q)
+        && q.split_whitespace().any(|t| {
+            t.split_once(':').is_some_and(|(k, v)| {
+                !v.is_empty() && Key::parse(&k.to_ascii_lowercase()).is_some()
+            })
+        })
+}
+
 /// Text that reads as a Lean statement: binders, arrows, relations. Pasted statements are words,
 /// so that a binder such as `∀ field:ℕ, …` is never read as a qualifier.
 fn looks_like_lean(q: &str) -> bool {
@@ -493,7 +508,7 @@ fn check_value(key: Key, v: &str, at: usize) -> Result<(), QueryError> {
             Some(at),
             if v.is_empty() {
                 format!(
-                    "{}: has an empty name next to the comma at character {at}.",
+                    "{}: has an empty name next to the comma at character {at}. Write the names without a space after the comma.",
                     key.name()
                 )
             } else {
@@ -537,6 +552,7 @@ fn status_error(v: &str, at: Option<usize>) -> QueryError {
             "Use verified or conditional. {unlisted}; get_submission gives a submission's status."
         ));
     }
+    e.key = Some(Key::Status);
     e
 }
 
@@ -551,6 +567,7 @@ fn field_error(v: &str, at: Option<usize>) -> QueryError {
     );
     e.next_mcp =
         Some("Field ids look like mathematics/number-theory. Call list_fields for them.".into());
+    e.key = Some(Key::Field);
     e.did_you_mean = fields::FIELDS
         .iter()
         .filter(|f| f.id.contains(v) || distance(f.id.rsplit('/').next().unwrap_or(f.id), v) <= 2)
@@ -729,16 +746,29 @@ impl Filters {
             }
             *slot = Some(q.value.clone());
         }
-        for (key, list) in [(Key::Mentions, &self.mentions), (Key::Axiom, &self.axioms)] {
+        for (key, list, before) in [
+            (Key::Mentions, &self.mentions, given.mentions.len()),
+            (Key::Axiom, &self.axioms, given.axioms.len()),
+        ] {
             if list.len() > MAX_NAMES {
-                return Err(QueryError::too_many(key, list.len(), None));
+                let mut e = QueryError::too_many(key, list.len(), None);
+                if before > 0 && before < list.len() {
+                    e.message = format!(
+                        "{} and the query's {}: together they list {} {}; the most is {MAX_NAMES}.",
+                        key.name(),
+                        key.name(),
+                        list.len(),
+                        key.what()
+                    );
+                }
+                return Err(e);
             }
         }
         Ok(self)
     }
 
     /// Whether `mentions` or `axiom` is in force: results then say what they matched, and lists
-    /// choose how to read them ([`few`], [`Strategy`]).
+    /// choose how to read them ([`few_within`], [`Strategy`]).
     pub fn reads_declarations(&self) -> bool {
         !self.mentions.is_empty() || !self.axioms.is_empty()
     }
@@ -875,13 +905,8 @@ fn push_unique(v: &mut Vec<String>, s: &str) {
     }
 }
 
-/// Whether `mentions` and `axiom`, with the other filters, select at most [`FEW`] listed
-/// theorems: one lookup through the GIN indexes on `theorems`, bounded by the cap.
-pub async fn few(pool: &PgPool, filters: &Filters) -> Result<bool, sqlx::Error> {
-    few_within(pool, filters, FEW).await
-}
-
-/// [`few`] with another cap.
+/// Whether `mentions` and `axiom`, with the other filters, select at most `cap` listed theorems
+/// ([`FEW`] in production): one lookup through the GIN indexes on `theorems`, bounded by the cap.
 pub async fn few_within(pool: &PgPool, filters: &Filters, cap: i64) -> Result<bool, sqlx::Error> {
     let mut b: QueryBuilder<Postgres> =
         QueryBuilder::new("select count(*) from (select 1 from theorems t where");
@@ -909,7 +934,7 @@ pub enum Strategy {
     /// where it stopped.
     Walk(i64),
     /// Every match through the GIN indexes, the newest `limit` of them by a sort on `theorems`
-    /// alone, then their rows. Only when [`few`] says there are at most [`FEW`].
+    /// alone, then their rows. Only when [`few_within`] says there are at most [`FEW`].
     Matches,
 }
 
@@ -1070,22 +1095,13 @@ pub async fn explain(
         .iter()
         .flat_map(|(_, t)| PARTS.iter().map(move |(w, _)| format!("{t}:{w}")))
         .collect();
-    let rows: Vec<MatchedRow> = sqlx::query_as(
-        "select t.id,
-                array(select p from unnest($2::text[]) p
-                      where t.search @@ to_tsquery('simple',
-                          '''' || split_part(p, ':', 1) || ''':*' || split_part(p, ':', 2))) as words,
-                array(select c from unnest($3::text[]) c where c = any(t.statement_constants)) as mentions,
-                array(select a from unnest($4::text[]) a where a = any(t.axioms)) as axioms
-         from theorems t
-         where t.id = any($1)",
-    )
-    .bind(ids)
-    .bind(&probes)
-    .bind(&filters.mentions)
-    .bind(&filters.axioms)
-    .fetch_all(pool)
-    .await?;
+    let rows: Vec<MatchedRow> = sqlx::query_as(&explain_sql(filters))
+        .bind(ids)
+        .bind(&probes)
+        .bind(&filters.mentions)
+        .bind(&filters.axioms)
+        .fetch_all(pool)
+        .await?;
     let mut out = HashMap::new();
     for r in rows {
         let mut words: Vec<WordMatch> = Vec::new();
@@ -1113,6 +1129,42 @@ pub async fn explain(
         );
     }
     Ok(out)
+}
+
+/// The SQL of [`explain`]. The copies of migrations 3080 and 3081 are read only for a filter that
+/// needs them: an empty list is its own answer. So a search with words alone runs on a schema
+/// that has not applied them yet, as while a release's site starts before its worker migrated.
+fn explain_sql(filters: &Filters) -> String {
+    let mentions = if filters.mentions.is_empty() {
+        "$3::text[]"
+    } else {
+        "array(select c from unnest($3::text[]) c where c = any(t.statement_constants))"
+    };
+    let axioms = if filters.axioms.is_empty() {
+        "$4::text[]"
+    } else {
+        "array(select a from unnest($4::text[]) a where a = any(t.axioms))"
+    };
+    format!(
+        "select t.id,
+                array(select p from unnest($2::text[]) p
+                      where t.search @@ to_tsquery('simple',
+                          '''' || split_part(p, ':', 1) || ''':*' || split_part(p, ':', 2))) as words,
+                {mentions} as mentions,
+                {axioms} as axioms
+         from theorems t
+         where t.id = any($1)"
+    )
+}
+
+/// Whether the database has the statement filters' columns, copies and indexes: migration 3081,
+/// whose last statement makes `web_statement_constants_stats`, has committed. Until then a
+/// release's site that started before its worker migrated answers `mentions` and `axiom` as not
+/// ready yet, and everything else as before.
+pub async fn statement_filters_ready(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("select to_regclass('web_statement_constants_stats') is not null")
+        .fetch_one(pool)
+        .await
 }
 
 /// The first constant of `mentions` or axiom of `axiom` that no listed theorem of a public project
@@ -1395,6 +1447,19 @@ mod tests {
             e.message, "mentions lists 21 constants; the most is 20.",
             "a parameter is named without the qualifier's colon"
         );
+        // A list split between the parameter and the query says that both count (review round
+        // 5, a R5-5).
+        let given = Filters {
+            mentions: (0..20).map(|i| format!("C{i}")).collect(),
+            ..Default::default()
+        };
+        let e = given
+            .combine(&parse("mentions:D").unwrap(), Conflict::Refuse)
+            .unwrap_err();
+        assert_eq!(
+            e.message,
+            "mentions and the query's mentions: together they list 21 constants; the most is 20."
+        );
     }
 
     #[test]
@@ -1406,6 +1471,13 @@ mod tests {
         let e = Filters::list_param(Key::Mentions, "Real.sin,,").unwrap_err();
         assert_eq!(e.at, None);
         assert!(e.message.contains("empty name"), "{e:?}");
+        // In the box, a space after the comma ends the qualifier: the message says so.
+        let e = parse("mentions:Real.pi, Real.sin").unwrap_err();
+        assert!(
+            e.message
+                .ends_with("Write the names without a space after the comma."),
+            "{e:?}"
+        );
         assert!(Filters::check_param(Key::Status, "failed").is_err());
         assert!(Filters::check_param(Key::Field, "mathematics").is_ok());
         // MCP's arrays: each item is one name, never split at a comma.
@@ -1629,5 +1701,15 @@ mod tests {
         );
         assert_eq!(parse("\u{1}").unwrap_err().at, Some(1));
         assert!(parse("prime\tnumbers\nmentions:Nat").is_ok());
+    }
+
+    /// A qualifier beside a Lean symbol is read as words, and the page can say so (review round 5,
+    /// a R5-4).
+    #[test]
+    fn qualifiers_in_lean_text_are_words() {
+        assert!(qualifiers_read_as_words("∀ x mentions:Real.pi"));
+        assert!(!qualifiers_read_as_words("prime mentions:Real.pi"));
+        assert!(!qualifiers_read_as_words("∀ x : ℕ, x = x"));
+        assert!(parse("∀ x mentions:Real.pi").unwrap().qualifiers.is_empty());
     }
 }

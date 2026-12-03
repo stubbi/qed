@@ -221,6 +221,8 @@ async fn a_lock_wait_is_busy_not_costly() {
         "/p/mathlib/feed.xml",
         "/sitemap.xml",
         "/sitemaps/theorems-1.xml",
+        "/sitemaps/pages.xml",
+        "/badge/mathlib/Nat.Prime.two_le.svg",
     ] {
         let r = a.get(uri).await;
         assert_eq!(
@@ -254,7 +256,7 @@ async fn a_lock_wait_is_busy_not_costly() {
 
     let (api, page) = qed_web::metrics::lock_timeouts();
     assert!(
-        api >= locks_api + 3 && page >= locks_page + 6,
+        api >= locks_api + 3 && page >= locks_page + 8,
         "{api} {page}"
     );
     lock.rollback().await.expect("unlock");
