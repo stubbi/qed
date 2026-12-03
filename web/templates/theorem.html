@@ -183,7 +183,7 @@
   <pre class="cmd wrapcode" tabindex="0" id="use-toolchain">{{ tc }}</pre></div>
   {%- endif %}
   {%- if let Some(toml) = use_it.require_toml %}
-  <p>Add {{ project }} to your Lake project at the commit QED verified. Use the entry for the lakefile your project has.</p>
+  <p>Add {{ project }} to your Lake project at the commit QED verified, with the entry for the lakefile your project has. The <code>lakefile.toml</code> entry goes at the end of the file.{% if let Some(p) = use_it.package %} Remove any other entry that requires <code>{{ p }}</code> first: Lake uses the last one it reads.{% endif %}</p>
   <div><div class="copyrow"><h3>lakefile.toml</h3><button class="small copy" type="button" data-copy="use-toml" aria-label="Copy the require entry for lakefile.toml" hidden>Copy</button></div>
   <pre class="cmd wrapcode" tabindex="0" id="use-toml">{{ toml }}</pre></div>
   {%- endif %}
@@ -192,7 +192,9 @@
   <pre class="cmd wrapcode" tabindex="0" id="use-lean">{{ lean }}</pre></div>
   {%- endif %}
   {%- if let Some(u) = use_it.update %}
-  <p>Then <code>{{ u }}</code> fetches it.</p>
+  <p>Then fetch it: run this in your project's directory.</p>
+  <div><div class="copyrow"><h3>lake update</h3><button class="small copy" type="button" data-copy="use-update" aria-label="Copy the lake update command" hidden>Copy</button></div>
+  <pre class="cmd wrapcode" tabindex="0" id="use-update">{{ u }}</pre></div>
   {%- endif %}
   {%- if use_it.why() == "no_package" %}
   <p>The run behind this record has no package name for {{ project }}: it ran before QED recorded one, or QED could not read the name from the project's lakefile. QED does not guess it, so there is no <code>require</code> entry here. The name is the <code>name</code> in <code>lakefile.toml</code>, or the name after <code>package</code> in <code>lakefile.lean</code>, at commit {% if let Some(h) = commit_href %}<a href="{{ h }}"><code>{{ commit_short }}</code></a>{% else %}<code>{{ commit_short }}</code>{% endif %}.</p>

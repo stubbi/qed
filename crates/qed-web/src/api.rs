@@ -964,7 +964,7 @@ fn use_json(t: &theorems::TheoremDetail) -> r::UseIt {
     use crate::lake::NoRequire;
     let u = crate::lake::for_theorem(t);
     let mut note = match u.no_require {
-        None => "Put lean_toolchain in your project's lean-toolchain file first. Then add require_toml to lakefile.toml, or require_lean to lakefile.lean, and run update. Write import in a Lean file; check prints the statement.".to_string(),
+        None => "Put lean_toolchain in your project's lean-toolchain file first. Then add require_toml at the end of lakefile.toml, or require_lean to lakefile.lean, and remove any other entry that requires package: Lake uses the last one it reads. Run update in the project's directory. Write import in a Lean file; check prints the statement.".to_string(),
         Some(NoRequire::Pair) => "This record is a challenge and a solution checked against each other. Their files are not a Lean library, so no project can require them. pair_files or the run's files hold them.".to_string(),
         Some(NoRequire::NoRepository) => "QED has no repository address for this project, so require_toml, require_lean and update are null.".to_string(),
         Some(NoRequire::NoCommit) => "QED has no commit for this record, so require_toml, require_lean and update are null.".to_string(),

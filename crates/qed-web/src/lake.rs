@@ -82,48 +82,9 @@ impl Use {
     }
 }
 
-/// The toolchains whose tokens [`LEAN_TOKENS`] lists.
-const TOKENS_OF: &[&str] = &["leanprover/lean4:v4.33.1", "leanprover/lean4:v4.36.0"];
-
-/// The tokens of Lean v4.33.1 and v4.36.0 that look like identifiers, with `import Lake` and
-/// `open Lake DSL`, as each toolchain's parser token table (`Lean.Parser.parserExtension`) lists
-/// them: words a lakefile.lean cannot use as a bare name. v4.33.1's are a subset of v4.36.0's.
-/// Lake's `git` and `copy` are non-reserved and read as names.
-const LEAN_TOKENS: &str = "\
-    Prop Sort StateRefT Type abbrev add_decl_doc assert_not_exists assert_not_imported at \
-    attribute axiom bif binder_predicate break builtin_cbv_simproc builtin_cbv_simproc_decl \
-    builtin_dsimproc builtin_dsimproc_decl builtin_facet builtin_grind_propagator \
-    builtin_initialize builtin_simproc builtin_simproc_decl by by_elab calc catch cbv_eval \
-    cbv_simproc cbv_simproc_decl class coinductive coinductive_fixpoint configuration \
-    continue custom_data data_type dbg_trace declare_bitwise_int_theorems \
-    declare_bitwise_uint_theorems declare_decidable_int_quantifiers \
-    declare_decidable_uint_quantifiers declare_int_theorems declare_simp_like_tactic \
-    declare_syntax_cat declare_uint_theorems decreasing_by def deprecated_module \
-    deprecated_syntax deriving do docs_to_verso dsimproc dsimproc_decl elab elab_rules else \
-    end eval_prec eval_prio example exists export extends extern_lib facet_data family_def \
-    finally for forall from fun generalizing grind_annotated grind_pattern grind_propagator \
-    have haveI hiding hydrate_opaque_type idbg if import in include include_str inductive \
-    inductive_fixpoint inferInstanceAs infix infixl infixr init_grind_norm init_quot \
-    initialize input_dir input_file instance leading_parser lean_exe lean_lib let letI \
-    let_delayed let_expr let_fun let_tmp library_data library_facet local logNamedError \
-    logNamedErrorAt logNamedWarning logNamedWarningAt macro macro_rules match match_expr \
-    matches max_prec meta mod_cast module_data module_facet monotonicity_by mut mutual \
-    namespace nat_lit no_index nofun nomatch noncomputable nonempty_type nonrec \
-    norm_cast_add_elim notation omit opaque open package package_data package_facet partial \
-    partial_fixpoint post_update postfix prefix private protected public recall \
-    recommended_spelling register_builtin_option register_error_explanation register_option \
-    register_parser_alias register_sym_dsimp register_sym_simp register_tactic_tag renaming \
-    repeat require return run_cmd run_elab run_io run_meta scoped script seal section \
-    set_library_suggestions set_option show show_term show_term_elab simproc simproc_decl \
-    sorry structure suffices syntax tactic_alt tactic_extension tactic_name tactic_tag \
-    target termination_by then theorem throwError throwErrorAt throwNamedError \
-    throwNamedErrorAt trailing_parser try unif_hint universe unless unlock_limits unsafe \
-    unseal until using variable where while with with_annotate_term with_weak_namespace \
-    without_expected_type";
-
 /// A package name as a lakefile.lean `require` spells it: bare when it is an ASCII identifier and
 /// no token of the toolchain the project needs, else in `«»`, which every toolchain reads. A
-/// toolchain whose tokens [`LEAN_TOKENS`] does not list gets `«»` always. `None` for a name
+/// toolchain whose tokens [`shell::LEAN_TOKENS`] does not list gets `«»` always. `None` for a name
 /// [`lake_package_ok`] refuses.
 pub fn lean_package(name: &str, toolchain: Option<&str>) -> Option<String> {
     if !lake_package_ok(name) {
@@ -133,13 +94,13 @@ pub fn lean_package(name: &str, toolchain: Option<&str>) -> Option<String> {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'');
-    let known = toolchain.is_some_and(|t| TOKENS_OF.contains(&t));
-    let token = LEAN_TOKENS.split_ascii_whitespace().any(|t| t == name);
-    Some(if ident && known && !token {
-        name.to_string()
-    } else {
-        format!("«{name}»")
-    })
+    Some(
+        if ident && shell::tokens_known(toolchain) && !shell::is_lean_token(name) {
+            name.to_string()
+        } else {
+            format!("«{name}»")
+        },
+    )
 }
 
 /// `lake update <package>`, with the name as Lake's command line reads it (a name literal, or in
@@ -274,9 +235,9 @@ pub fn lines(s: &Source) -> Use {
         import: s
             .module
             .as_deref()
-            .and_then(shell::lean_name)
+            .and_then(|m| shell::lean_name(m, s.toolchain.as_deref()))
             .map(|m| format!("import {m}")),
-        check: shell::lean_name(&s.name).map(|n| format!("#check @{n}")),
+        check: shell::lean_term(&s.name).map(|n| format!("#check @{n}")),
         lean_toolchain: s
             .toolchain
             .clone()
@@ -386,26 +347,6 @@ mod tests {
         assert_eq!(update_command("sorry"), "lake update sorry");
         assert_eq!(update_command("foo!"), "lake update 'foo!'");
         assert_eq!(update_command("4ever"), "lake update '«4ever»'");
-    }
-
-    /// Every word of the token list looks like an identifier, so the list cannot hide a typo that
-    /// joins two tokens.
-    #[test]
-    fn the_token_list_holds_identifier_words() {
-        let words: Vec<&str> = LEAN_TOKENS.split_ascii_whitespace().collect();
-        assert!(words.len() > 200, "{} tokens", words.len());
-        for w in &words {
-            assert!(
-                w.starts_with(|c: char| c.is_ascii_alphabetic())
-                    && w.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\''),
-                "{w}"
-            );
-        }
-        assert!(
-            !words.contains(&"git") && !words.contains(&"copy"),
-            "non-reserved in Lake"
-        );
     }
 
     #[test]

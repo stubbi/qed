@@ -928,9 +928,9 @@ pub fn check_commands(st: &Shared, t: &TheoremDetail, toolchain: &str, pair: boo
         let import = if pair {
             Some("Solution".to_string())
         } else {
-            crate::shell::lean_name(&module)
+            crate::shell::lean_name(&module, t.toolchain.as_deref())
         };
-        match (import, crate::shell::lean_name(&t.name)) {
+        match (import, crate::shell::lean_term(&t.name)) {
             (Some(import), Some(name)) => {
                 s.push_str("# Print the statement and the axioms it rests on\n");
                 s.push_str(&write_file(
@@ -1066,13 +1066,15 @@ fn use_markdown(p: &TheoremPage) -> String {
             p.project
         ));
     }
-    if let (Some(toml), Some(lean)) = (&u.require_toml, &u.require_lean) {
+    if let (Some(toml), Some(lean), Some(pkg)) = (&u.require_toml, &u.require_lean, &u.package) {
         md.push_str(&format!(
-            "Add {} to your Lake project at the commit QED verified.\n\nlakefile.toml:\n\n```toml\n{toml}\n```\n\nlakefile.lean:\n\n```lean\n{lean}\n```\n",
+            "Add {} to your Lake project at the commit QED verified, with the entry for the lakefile your project has. The lakefile.toml entry goes at the end of the file. Remove any other entry that requires `{pkg}` first: Lake uses the last one it reads.\n\nlakefile.toml:\n\n```toml\n{toml}\n```\n\nlakefile.lean:\n\n```lean\n{lean}\n```\n",
             p.project
         ));
         if let Some(up) = &u.update {
-            md.push_str(&format!("\nThen `{up}` fetches it.\n"));
+            md.push_str(&format!(
+                "\nThen fetch it: run this in your project's directory.\n\n```sh\n{up}\n```\n"
+            ));
         }
     }
     match u.why() {

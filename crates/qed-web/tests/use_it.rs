@@ -100,6 +100,7 @@ async fn a_listed_theorem_shows_how_to_use_it_everywhere() {
         ("use-import", &import),
         ("use-check", &check),
         ("use-toolchain", &toolchain),
+        ("use-update", &"lake update mathlib".to_string()),
     ] {
         assert_eq!(block(html, id).as_ref(), Some(want), "{id}");
         assert!(
@@ -111,12 +112,18 @@ async fn a_listed_theorem_shows_how_to_use_it_everywhere() {
             "{id} takes keyboard focus"
         );
     }
-    assert!(html.contains("<code>lake update mathlib</code> fetches it."));
+    assert!(
+        html.contains("The <code>lakefile.toml</code> entry goes at the end of the file.")
+            && html.contains("Remove any other entry that requires <code>mathlib</code> first"),
+        "says where the entry goes"
+    );
     let use_at = html.find("id=\"h-use\"").expect("a Use it section");
     assert!(use_at < html.find("id=\"h-check\"").expect("Check it yourself"));
     let at = |id: &str| html.find(&format!("id=\"{id}\"")).expect(id);
     assert!(
-        at("use-toolchain") < at("use-toml") && at("use-lean") < at("use-import"),
+        at("use-toolchain") < at("use-toml")
+            && at("use-lean") < at("use-update")
+            && at("use-update") < at("use-import"),
         "the toolchain comes first, before lake update compares it"
     );
 
@@ -131,7 +138,9 @@ async fn a_listed_theorem_shows_how_to_use_it_everywhere() {
     assert_eq!(u["update"], "lake update mathlib");
     let note = u["note"].as_str().unwrap_or("");
     assert!(
-        note.contains("your project's lean-toolchain file first") && note.contains("run update"),
+        note.contains("your project's lean-toolchain file first")
+            && note.contains("at the end of lakefile.toml")
+            && note.contains("Run update"),
         "{u}"
     );
     let (project, name) = SLUG.split_once('/').expect("slug");
@@ -147,6 +156,8 @@ async fn a_listed_theorem_shows_how_to_use_it_everywhere() {
         format!("```toml\n{toml}\n```"),
         format!("```lean\n{lean}\n```"),
         format!("```lean\n{import}\n{check}\n```"),
+        "```sh\nlake update mathlib\n```".to_string(),
+        "The lakefile.toml entry goes at the end of the file.".to_string(),
         format!("needs `{toolchain}`"),
     ] {
         assert!(md.contains(&want), "the markdown copy lacks {want:?}");
@@ -190,6 +201,7 @@ async fn without_a_name_qed_accepts_there_is_no_require_entry() {
         json!("x\"\nrev = \"main"),
         json!("ma thlib"),
         json!(""),
+        json!("?x"),
         json!(123),
     ] {
         set_package(&db, SLUG, Some(hostile.clone())).await;
@@ -211,8 +223,9 @@ async fn without_a_name_qed_accepts_there_is_no_require_entry() {
     );
     let toml = block(&html, "use-toml").expect("a lakefile.toml entry");
     assert!(toml.contains("\nname = \"lean4-example\"\n"), "{toml}");
-    assert!(
-        unescape(&html).contains("<code>lake update '«lean4-example»'</code>"),
+    assert_eq!(
+        block(&html, "use-update").as_deref(),
+        Some("lake update '«lean4-example»'"),
         "the update command is quoted for the shell"
     );
     assert_eq!(
@@ -255,6 +268,22 @@ async fn import_and_check_lines_or_why_they_are_missing() {
             .expect("module");
         }
     };
+    // One part: a token goes in «» in an import; a name after the imports always does.
+    set_module("sorry").await;
+    assert_eq!(record(&a, SLUG).await["use"]["import"], "import «sorry»");
+    set_module("Demo").await;
+    assert_eq!(record(&a, SLUG).await["use"]["import"], "import Demo");
+    sqlx::query("update theorems set name = 'abbrev' where slug = $1")
+        .bind(SLUG)
+        .execute(&db.pool)
+        .await
+        .expect("name");
+    assert_eq!(record(&a, SLUG).await["use"]["check"], "#check @«abbrev»");
+    let html = a.get(&format!("/t/{SLUG}")).await.body;
+    assert!(
+        unescape(&html).contains("#check @«abbrev»\n#print axioms «abbrev»"),
+        "Check it yourself spells it the same way"
+    );
     // A module part of digits is a string part, which Lean spells in «».
     set_module("Foo.«2024».Bar").await;
     let u = &record(&a, SLUG).await["use"];
