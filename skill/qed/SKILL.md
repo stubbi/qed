@@ -109,6 +109,10 @@ call a review a check or a verification.
 
 ## Citing
 
+- When an item has `deprecated`, use its `replacement`, not the deprecated name. When
+  `get_theorem` answers with `redirected_from`, the name you asked for was renamed: use the
+  record's `name`. A record with `version` set is an earlier statement of the name, not the
+  current one.
 - When `get_theorem` returns a `doi` (with `doi_url`), cite the DOI. It resolves through
   `https://qed.so/doi/{doi}` to the theorem page.
 - Otherwise cite the theorem page, `https://qed.so/t/{project}/{name}`, with the verification id
@@ -145,7 +149,8 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | --- | --- |
 | `find_statement` | Has this statement been proved already |
 | `search_theorems` | Find theorems by name or words |
-| `get_theorem` | One theorem with statement, axioms, kernels, environment, runs, uses, used-by, `doi` and `model_reviews` |
+| `get_theorem` | One theorem with statement, axioms, kernels, environment, runs, uses, used-by, `doi`, `model_reviews`, `deprecated`, `former_names` and `earlier_statements` |
+| `list_renames` | Renames QED found: old name, new name, both commits |
 | `list_project_theorems` | A project's theorems by date |
 | `list_projects`, `get_project` | Projects with verified theorems |
 | `list_fields` | Field ids for `search_theorems` |

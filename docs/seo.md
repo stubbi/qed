@@ -8,6 +8,7 @@ research behind these choices is in [distribution.md](distribution.md).
 Only listed theorems and the pages that describe the registry. Everything else carries
 `noindex, follow` in a meta tag and in the `X-Robots-Tag` header: verification runs (`/v/…`), log
 entries (`/log/{seq}`), builds, submission status pages, theorems that failed or have no passing run,
+earlier statements at their version addresses (`/t/{project}/{name}?statement=…`),
 search results, later pages and filtered views of a project or field (`?after=`, `?from=`,
 `?status=`), module groups that are not modules, sources and fields with nothing listed,
 `/status`, and error pages. Robots.txt allows every crawler, so that they can read the `noindex`.
@@ -35,7 +36,7 @@ an unlisted theorem, and that the sitemaps hold exactly the listed theorems.
 | Theorem | `SoftwareSourceCode` with `codeRepository`, `programmingLanguage` Lean 4, `license`, `isPartOf` the project, `dateModified` the last run | A Lean theorem is source code that a machine checked. `ScholarlyArticle` would claim an article, `ClaimReview` would judge the claim (against principle 2), and `MathSolver` is for solver tools. |
 | Project | `SoftwareSourceCode` | |
 | Source, field, lists | `CollectionPage` | |
-| `/data` | `Dataset` with `DataDownload` for `/data/theorems.jsonl`, `/data/log.jsonl` and the API, `temporalCoverage` from the first to the last run | The one dataset on the site, for Google Dataset Search |
+| `/data` | `Dataset` with `DataDownload` for `/data/theorems.jsonl`, `/data/log.jsonl`, `/data/renames.jsonl` and the API, `temporalCoverage` from the first to the last run | The one dataset on the site, for Google Dataset Search |
 | About, API, MCP | `AboutPage`, `TechArticle` | |
 
 Runs and log entries carry no type of their own: they are evidence for a theorem page.
@@ -47,6 +48,8 @@ with listed theorems, docs pages) and `/sitemaps/theorems-{n}.xml`. Each shard i
 theorem ids that held 45,000 theorems when the shards were cut, so a theorem stays in the same file
 and a shard can take new theorems before it reaches the limit of 50,000. The cut is cached for ten
 minutes so that the index and its shards agree. Every theorem URL has a `lastmod` from its last run.
+Sitemaps hold current addresses only: a renamed theorem is not listed, and its address answers 301
+to the new name; version addresses are never in a sitemap.
 
 ## Feeds
 

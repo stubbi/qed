@@ -124,9 +124,14 @@ Built in `crates/qed-worker/src/trust.rs`, run by `qed-worker serve`:
 ### The site, the API and MCP
 
 - `GET /doi/{doi}` (`crates/qed-web/src/pages/doi.rs`) looks the DOI up with `PgDoiStore::by_doi`
-  and answers 302 to the theorem page or the build page of a project version. A reserved row
-  redirects too, because DataCite may already resolve it. An unknown or private entry is a 404
-  with code `not_found`.
+  and answers 302 to the record or the build page of a project version. A theorem's DOI names a
+  statement: while the theorem states it, the DOI leads to the theorem's address; after a rename,
+  to the new name while that name states it; otherwise to the statement's version address,
+  `/t/{project}/{name}?statement={statement_sha256}`, which shows the newest passing public run of
+  the theorem's own project that listed the name with that statement, without `sorry` and not taken
+  back (`read::versions::record_run`, shared with the page; docs/web.md, "Renames and earlier
+  statements"). A reserved row redirects too, because DataCite may already resolve it. An unknown or
+  private entry, or a statement no such run listed, is a 404 with code `not_found`.
 - Theorem pages, their API records and `get_theorem` carry `doi` and `doi_url` once the row is
   `registered`: in the rail, in BibTeX, as the JSON-LD `identifier` and as Dublin Core
   `DC.identifier`. Pages carry no `citation_*` tags (ADR 0002). Project pages do not show their

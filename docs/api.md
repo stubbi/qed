@@ -13,7 +13,8 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | Request | Returns |
 | --- | --- |
 | `GET /api/v1/theorems` | Listed theorems. `q` searches names and words; `project`, `field`, `status` filter; `sort`, `first_verified_after` and `verified_after` order and narrow a list; `limit` (1 to 100) and `cursor` page |
-| `GET /api/v1/theorems/{project}/{name}` | One theorem: statement, type and statement hashes, docstring (the author's), axioms, each kernel's verdict and whether it counted, environment, runs, dependencies |
+| `GET /api/v1/theorems/{project}/{name}` | One theorem: statement, type and statement hashes, docstring (the author's), axioms, each kernel's verdict and whether it counted, environment, runs, dependencies, the project's deprecation of the name, its former names and its earlier statements. `statement` (a SHA-256 from `earlier_statements`) gives that earlier statement's record. A renamed theorem answers 301 to its new name |
+| `GET /api/v1/renames` | Renames QED found in recorded runs, oldest first: `project` filters, `limit` (1 to 100) and `cursor` page |
 | `GET /api/v1/statements/find`, `POST /api/v1/statements/find` | Whether a statement has been proved already: exact matches by statement hash and type hash, then the same statement once the name, bound variable names and notation are set aside, then close statements with a score from 0 to 1. QED compares text and does not elaborate. `limit` is 1 to 50 |
 | `GET /api/v1/verifications/{id}` | One run: subject, environment, kernels, steps, attestation, log entry, signed head, witnesses, and its `files` |
 | `GET /api/v1/verifications/{id}/steps/{n}/log` | One step's log as text; `X-QED-Log-Truncated` says whether QED kept all of it |
@@ -34,7 +35,8 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/version` | The version and commit the server was built from, and the images the deployment runs |
 
 Theorem pages and project pages also come as markdown: add `.md`, or send `Accept: text/markdown`.
-The whole registry is at `/data/theorems.jsonl` and the log at `/data/log.jsonl`.
+The whole registry is at `/data/theorems.jsonl`, the log at `/data/log.jsonl` and every rename at
+`/data/renames.jsonl`.
 
 ## Search and read
 
@@ -82,6 +84,26 @@ is the status of that disproof. Report such a record as "a disproof of `name`", 
 verified. `proof` (a pair) or null (a project's theorem) means the record proves `statement`.
 Every search item and record also has `summary`, one sentence that says what QED verified and
 when, with the disproof and any extra axioms named.
+
+## Deprecations, renames and earlier statements
+
+`deprecated` on every item and record is the project's own `deprecated` attribute on the
+declaration, `{"since", "replacement"}`, or null. It is metadata about the source and never changes
+`status`. Use the replacement: a deprecated theorem ranks below the others in search, and below the
+theorem with the same statement in `/statements/find`.
+
+When a newer commit of a project no longer declares a name and the same type continues under
+another name, QED records a rename. The old address answers `301 Moved Permanently` with `Location`
+set to the new record and a body that says so (`{"from", "to", "reason": "renamed", "note"}`);
+`curl -L` follows it. The new record's `former_names` lists the old name. `GET /api/v1/renames`
+lists every rename, oldest first, with both names, both commits, the type hash that continues and
+whether the old address still redirects (`redirects`); `/data/renames.jsonl` holds all of them.
+
+A statement the name had at an earlier commit keeps a record: `earlier_statements` lists each with
+its `statement_sha256`, `url` and `api_url`. `GET /api/v1/theorems/{project}/{name}?statement={sha256}`
+returns that record with `version` set (`statement_sha256`, `current`, `note`) and `listed: false`;
+the current statement gives the current record. A hash QED has no record of is a 404 whose `next`
+points at `earlier_statements`.
 
 ## Has this been proved already?
 

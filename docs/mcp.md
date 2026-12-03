@@ -29,6 +29,15 @@ verified. `summary` says what QED verified and when in one sentence; the MCP `in
 the `search_theorems`, `get_theorem` and `find_statement` descriptions say the same. Resources
 (`resources/list`) describe each theorem with the same sentence.
 
+## Deprecations and renames
+
+Items and records carry `deprecated`, the project's own deprecation of the name with its
+`replacement`: report and use the replacement. MCP has no redirect, so `get_theorem` on a renamed
+name answers with the record of the name the same type continues under, and `redirected_from`
+names the one asked for. `earlier_statements` lists statements the name had at earlier commits;
+pass one's `statement_sha256` as `statement` for its record, which has `version` set. The REST API
+says the same ([api.md](api.md), "Deprecations, renames and earlier statements").
+
 ## Tools
 
 The examples were run with `curl` against a development server seeded with `qed-seed`; their
@@ -39,7 +48,8 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | --- | --- | --- | --- |
 | `search_theorems` | Search verified theorems | true | A name (whole, its start or its last part) or words, and on a server with a Lean checker, PISA's search by meaning in `similar_in_meaning`; without `query`, newest first. `project`, `field`, `status`, `first_verified_after`, `verified_after`, `sort`, `limit` (1 to 50), `cursor`. At most 2,000 matches by words are ranked (`total_is_lower_bound`) |
 | `find_statement` | Has this been proved already? | true | A Lean statement, a statement hash or a type hash: exact matches by hash, then the same statement once the name, bound variable names and notation are set aside, then close statements with a score from 0 to 1. `disproved` lists verified theorems that state its negation (`match: negation`). `parsed: false` says the text does not read as Lean |
-| `get_theorem` | Get a theorem | true | The search item and the statement, hashes, author's docstring, each kernel's verdict and whether it counted, axioms, environment, runs, the constants it uses and the listed theorems that use it |
+| `get_theorem` | Get a theorem | true | The search item and the statement, hashes, author's docstring, each kernel's verdict and whether it counted, axioms, environment, runs, the constants it uses and the listed theorems that use it, the project's deprecation, former names and earlier statements. `statement` gives an earlier statement's record. A renamed name answers with the new name's record and `redirected_from` |
+| `list_renames` | List renames | true | Renames QED found in recorded runs, oldest first, with both names, both commits and whether the old address still redirects. `project`, `limit` (1 to 100), `cursor` |
 | `list_project_theorems` | List a project's theorems | true | A project's theorems by first verification or last run, with the date filters |
 | `list_projects` | List projects | true | Every project with verified theorems: slug, repository, licence, latest commit and toolchain, counts |
 | `get_project` | Get a project | true | One project, by slug in any letter case |
@@ -80,6 +90,7 @@ $ curl -s -X POST http://127.0.0.1:8791/mcp $HEADERS -d '{"jsonrpc":"2.0","id":2
 search_theorems	true	Search verified theorems
 find_statement	true	Has this been proved already?
 get_theorem	true	Get a theorem
+list_renames	true	List renames
 list_project_theorems	true	List a project's theorems
 list_projects	true	List projects
 get_project	true	Get a project

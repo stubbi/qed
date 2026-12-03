@@ -12,7 +12,8 @@ thing, breadcrumbs say where it sits, and it links back to search.
 | Address | Page | Indexed |
 | --- | --- | --- |
 | `/` | Search first, what QED is in one paragraph, counts from the database, newly verified theorems (by first verification), fields, sources | yes |
-| `/t/{project}/{Lean.Name}` | A theorem. `.md` or `Accept: text/markdown` gives markdown | listed theorems only |
+| `/t/{project}/{Lean.Name}` | A theorem. `.md` or `Accept: text/markdown` gives markdown. A renamed theorem answers 301 to its new name | listed theorems only |
+| `/t/{project}/{Lean.Name}?statement={sha256}` | An earlier statement of the theorem, at its version address | no |
 | `/p`, `/p/{project}` | Projects; one project with its namespaces, modules and theorems by name. `?ns=Nat.Prime` or `?module=Mathlib.Data.Nat` narrows it, `?status=` filters, `?from=` jumps to a name, `?after=` continues | the project, a namespace and a module yes; `?status=`, `?from=`, `?after=` and module groups no |
 | `/p/{project}/b/{commit}` | One build of a project and its runs | no |
 | `/p/{project}/feed.xml` | Atom feed of the project's verifications | |
@@ -29,6 +30,45 @@ thing, breadcrumbs say where it sits, and it links back to search.
 
 Lean names are one path segment. Everything but letters, digits, `.`, `_`, `-` and `~` is
 percent-encoded, so `Nat.succ_le'` is `/t/mathlib/Nat.succ_le%27`.
+
+## Renames and earlier statements
+
+Libraries rename lemmas, keep the old name as a deprecated alias for a while, delete it, and
+sometimes use the name again for another statement. A link to a theorem keeps working through all
+of that. Everything here is derived from recorded runs; no verdict, declaration or attestation is
+edited (`qed_core::db::renames`, `qed_core::read::versions`).
+
+- **Deprecation.** The export step reads each declaration's `deprecated` attribute: the replacement
+  name and the `since` text (docs/verification.md, "Exports"). The page says "Deprecated in
+  {project} since {since}. Use {replacement}.", labelled as the project's own attribute, and links
+  the replacement when QED lists it in the same project. Search ranks a deprecated theorem one pin
+  class lower, and asking for its exact name also brings in its replacement, which ranks above it;
+  statement lookups put deprecated theorems after the others. The attribute is metadata about the
+  source and never changes a status.
+- **Renames.** When a public passing run of a newer commit no longer declares a listed theorem, and
+  the same type hash continues under another name in that run, the worker records a rename
+  (`theorem_renames`) and the old theorem's status becomes `renamed`. The successor is the name the
+  old declaration's deprecation points to, else the only one with that type that is not
+  deprecated, else the only one; with two and nothing to choose between them there is no rename.
+  The old address then answers 301 to the new one (pages, `.md`, badges and the REST API) with
+  `Cache-Control: public, max-age=3600`, because a later commit may declare the old name again; the
+  run of that commit lists it again and the redirect stops. A chain of renames is followed to the
+  end. The new name's page says "Formerly {old name}". A renamed theorem is not listed, so it is in
+  no list, search result, feed, count or sitemap. A re-check of the older commit does not list the
+  old name again. A theorem deleted with no successor stays listed at the commit that had it.
+- **Earlier statements.** A statement the name had in a passing public run of its own project,
+  without `sorry` and not taken back by a later failed run of the same subject in the same
+  environment, keeps a version address: `/t/{project}/{name}?statement={statement_sha256}`. The
+  current page lists the earlier statements and links each; the version page says which commit it
+  shows and links the current record (or the new name after a rename). A version page is
+  `noindex, follow`, with its own address as canonical; the current statement's version address
+  answers 302 to the theorem's own address. The REST API and MCP take the same `statement`.
+- **DOIs.** A DOI names a statement (ADR 0002). While the theorem states it, the DOI resolves to the
+  theorem's address; after a rename, to the new name while that name states it; otherwise to the
+  statement's version address ([dois.md](dois.md)).
+- **For mirrors.** `GET /api/v1/renames`, the MCP tool `list_renames` and `/data/renames.jsonl`
+  list every rename, oldest first, with both names, both commits and whether the old address still
+  redirects.
 
 Room is left for what comes after launch ([product.md](product.md)): a project page will carry a
 live map and a follow button above its theorem list, and a theorem page's "Used by" section will
@@ -55,7 +95,9 @@ The page a mathematician lands on from a search. In order:
 1. Breadcrumbs, the Lean name as the `h1`, the author's title or the first sentence of the docstring,
    labelled as the author's.
 2. The six squares of the kernel strip with one sentence: verified (or conditional) on a date,
-   how many kernels accepted, and a link to the run.
+   how many kernels accepted, and a link to the run. Below it, when they apply: the project's
+   deprecation of the name, the names it had before, and its earlier statements (see "Renames and
+   earlier statements").
 3. The exact Lean statement, copyable. Constants that have their own pages are links.
 4. One line that QED checked this Lean statement and nothing about its informal meaning.
 5. The author's docstring, labelled.
