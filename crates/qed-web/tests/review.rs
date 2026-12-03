@@ -216,14 +216,34 @@ async fn what_the_first_review_found() {
     .await;
     assert_eq!(v["isError"], true, "unknown arguments are refused: {v}");
 
-    // AX-7: one item shape everywhere; references carry project and name.
+    // AX-7: one item shape everywhere; references carry project and name. MCP lists are concise
+    // unless asked for detail full, and concise is the same item with fewer fields (issue #7).
     let rest = json(&a.get("/api/v1/theorems?q=prime&limit=1").await);
     let over_mcp = tool(
+        &a,
+        "search_theorems",
+        serde_json::json!({"query": "prime", "limit": 1, "detail": "full"}),
+    )
+    .await;
+    let concise = tool(
         &a,
         "search_theorems",
         serde_json::json!({"query": "prime", "limit": 1}),
     )
     .await;
+    let concise = &concise["structuredContent"]["items"][0];
+    let names: Vec<String> = keys(concise).into_iter().collect();
+    let rest_concise = json(
+        &a.get(&format!(
+            "/api/v1/theorems?q=prime&limit=1&fields={}",
+            names.join(",")
+        ))
+        .await,
+    );
+    assert_eq!(
+        &rest_concise["items"][0], concise,
+        "REST fields= and MCP concise differ"
+    );
     let found = json(&a.get("/api/v1/statements/find?statement=theorem%20t%20(n%20%3A%20%E2%84%95)%20%3A%20%E2%88%83%20p%2C%20n%20%E2%89%A4%20p%20%E2%88%A7%20Nat.Prime%20p").await);
     let base = keys(&rest["items"][0]);
     assert_eq!(

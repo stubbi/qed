@@ -27,7 +27,8 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
 ## Before proving: has it been proved already?
 
 1. Call `find_statement` with the exact Lean statement, or with `statement_sha256` or
-   `type_sha256` when you have a hash from a QED record. Read `answer`:
+   `type_sha256` when you have a hash from a QED record. For several statements, call
+   `find_statements` with up to 50: one answer each, in order. Read `answer`:
    - "Yes": an item in `exact` has `match: "statement_sha256"` (the same type about the same
      definitions) or `match: "type_sha256"` (the same exported type). QED verified exactly this.
      Use it.
@@ -45,12 +46,22 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    `similar_in_meaning`, matches by meaning. qed.so runs none at launch, so the field is absent
    there. An absent or empty `similar_in_meaning` says nothing about what QED holds.
 3. Call `get_theorem` (`project`, `name`) before you depend on a result. Check `environment`
-   (toolchain and package revisions) against your project, and `axioms`.
+   (toolchain and package revisions) against your project, and `axioms`. To check many lemma
+   names at once, call `get_theorems` with up to 100 `{project, name}` references: one answer per
+   reference, in order, the record or an error with `code`, `message` and `next`.
 4. To use a listed theorem in a Lean project, take `use` from `get_theorem`. Put `lean_toolchain`
    in your project's `lean-toolchain` first, then add `require_toml` at the end of `lakefile.toml`
    or `require_lean` to `lakefile.lean` (both pin the verified commit), in place of any other entry
    for that package, run `update`, and write `import` in your file. When `require_toml` is null, `note` says why; QED never guesses a package
    name, so do not make one up. For a pair, `library` is false: its files are not a library.
+
+Lists (`search_theorems`, `list_project_theorems`, `find_statement`, `find_statements`,
+`get_theorems`, `list_projects`) answer with concise records. A concise theorem has `project`,
+`name`, `url` (its page), `statement`, `status`, `checked_at`, `polarity` and
+`nonstandard_axioms`. Since December 2026 this is the default for lists: pass `detail: "full"` for the
+earlier shape, with `slug`, `verification.id`, `summary`, the dates and kernel counts.
+`get_theorem`, `get_verification`, `get_project` and `get_submission` are full unless you pass
+`detail: "concise"`.
 
 ## After proving: submit and follow
 
@@ -72,7 +83,9 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    Submit a repository instead.
 
 Limits per client address: 300 MCP requests a minute, 20 submissions an hour, 10 Lean checks a
-minute. A refused call returns `isError` with code `rate_limited`.
+minute. A batch counts one request per reference or statement. A request over the limit gets HTTP
+429 with `Retry-After`; a batch that does not fit in what is left returns `isError` with code
+`rate_limited` and says how many requests are left.
 
 ## Reading a record
 
@@ -92,8 +105,8 @@ minute. A refused call returns `isError` with code `rate_limited`.
   the record proves `statement`.
 - `summary` is one sentence that says what QED verified and when, with the disproof and the
   extra axioms named. Use it, or keep everything it says.
-- Always state the status and the date of the run behind it (`verification.finished_at`). For a
-  `failed` theorem, `last_verified_at` says when it last passed. For a `conditional` theorem, name
+- Always state the status and the date of the run behind it: `checked_at`, which equals
+  `verification.finished_at`. For a `failed` theorem, `last_verified_at` says when it last passed. For a `conditional` theorem, name
   its extra axioms. The result holds only if they do.
 - `kernels_accepted` of `kernels` and `kernel_verdicts` say which kernels accepted it. A kernel
   with `counts: false` is advisory: its verdict is recorded and does not decide. Which kernels
@@ -149,8 +162,10 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | Tool | Use |
 | --- | --- |
 | `find_statement` | Has this statement been proved already |
+| `find_statements` | The same for up to 50 statements |
 | `search_theorems` | Find theorems by name or words |
 | `get_theorem` | One theorem with statement, axioms, kernels, environment, runs, uses, used-by, `doi`, `model_reviews`, and `use`: the `lean-toolchain`, `require`, `lake update` and `import` lines that put it in a Lake project |
+| `get_theorems` | Up to 100 theorems by project and name |
 | `list_project_theorems` | A project's theorems by date |
 | `list_projects`, `get_project` | Projects with verified theorems |
 | `list_fields` | Field ids for `search_theorems` |

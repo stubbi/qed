@@ -177,6 +177,26 @@ for a name search and 22 s for a statement lookup. Refreshing the summary views 
 (namespaces 1.8 s, modules 1.6 s). PISA was unreachable for the measurement, so its search is not
 in these times.
 
+Batches, measured on 3 Dec 2026 with 120,522 listed theorems (the seed's Mathlib theorems copied
+312 times, 508 MB; the shared disk did not hold the 600,600 set as well), a debug build on a machine
+other builds were loading (load about 3 on 2 CPUs), warm cache. A batch runs its items one after
+the other, so it takes about what the same items take as single calls. A range is three rounds,
+each batch timed between runs of the single calls; the other rows are one round:
+
+| Request | Batch | The same items as single calls |
+| --- | --- | --- |
+| `POST /api/v1/theorems/batch`, 100 listed theorems, every field (615 kB) | 9.1 to 9.8 s | 9.3 to 11.2 s |
+| The same with `fields=name,statement` (34 kB) | 91 ms | |
+| MCP `get_theorems`, the same 100, concise (95 kB) | 111 ms | |
+| `POST /api/v1/theorems/batch`, 100 missing names, `fields=name` | 8.2 to 9.1 s | 9.1 to 9.3 s |
+| `POST /api/v1/statements/find/batch`, 50 seeded statements, `limit` 3 | 30.0 s | 28.7 s |
+
+A record with every field runs its own queries (runs, dependencies, the theorems that use it, its
+DOI and reviews), about 95 ms here; a batch that does not ask for those fields reads its 100
+records in one query. A miss searches near names, about 90 ms each. A statement lookup took
+0.34 s for the example of docs/api.md and 0.57 s on average for the 50 seeded statements; that
+time, not the batch, is what a statement batch multiplies.
+
 ## Running it
 
 ```sh
