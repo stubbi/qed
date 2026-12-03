@@ -1093,3 +1093,36 @@ fn n15_root_written_during_build() {
         "a library the environment provides",
     );
 }
+
+/// What stops a module whose name list and constant list disagree: QED's module check where the
+/// environment runs one before the kernels (`check:modules`), else a kernel that checks the export.
+fn refused_by_the_module_check(out: &pipeline::RunOutput) {
+    let a = &out.attestation;
+    let checked = a.steps.iter().any(|s| s.name == "check:modules");
+    non_pass(a, FAIL, if checked { "check:modules" } else { "kernel:" });
+}
+
+/// SEC3-01: nothing compiled is committed. Lake builds `Writer`, whose `#eval` swaps two constants
+/// of `Fake` and keeps its name list. The module-replay kernels checked each constant under its own
+/// name; every importer reads `Fake.b := ¬ Fake.b`, and `P.bad : False` passed on v4.33.1 at
+/// b1165bc.
+#[test]
+fn n18_constants_swapped() {
+    let Some(out) = attempt_project("n18_constants_swapped", |_, _, _| {}) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    refused_by_the_module_check(&out);
+}
+
+/// SEC3-02: `Fake.bad` declared twice in one module, a theorem with an unchecked proof of `False`
+/// and then an axiom. The module-replay kernels kept the axiom, Lean's import the theorem, so
+/// `Fake.bad` and `P.one_eq_two : 1 = 2` passed with no axiom on v4.33.1 at b1165bc.
+#[test]
+fn n19_name_twice() {
+    let Some(out) = attempt_project("n19_name_twice", |_, _, _| {}) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    refused_by_the_module_check(&out);
+}
