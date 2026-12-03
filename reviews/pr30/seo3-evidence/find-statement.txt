@@ -1,0 +1,137 @@
+== GET /api/v1/statements/find statement=theorem t : ∃ n : Int, n + 1 = 0
+{
+ "answer": "Probably disproved. QED has verified a theorem that states the negation of this statement, once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside: see disproved. QED compared the statements as text, so read the disproof's statement to be sure.",
+ "exact": [],
+ "disproved": [
+  {
+   "project": "local-negdemo-f82dc45aa59b",
+   "name": "Neg.no_pred_zero",
+   "match": "negation",
+   "statement": "theorem Neg.no_pred_zero : ¬∃ n, n + 1 = 0",
+   "polarity": null,
+   "summary": "QED verified Neg.no_pred_zero on 3 Dec 2026."
+  }
+ ],
+ "similar": []
+}
+== GET /api/v1/statements/find statement=theorem t : ∃ x : Fin 2, x > 5
+{
+ "answer": "Probably. QED has verified a theorem whose statement is the same once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside. QED compared the statements as text, so compare the type hash to be sure.",
+ "exact": [
+  {
+   "project": "local-demo-0e0e3daf11d9",
+   "name": "Demo.uses_axiom",
+   "match": "same_statement",
+   "statement": "theorem Demo.uses_axiom : ∃ n, n > 5",
+   "polarity": null,
+   "summary": "QED verified Demo.uses_axiom on 3 Dec 2026, conditional on Demo.big."
+  }
+ ],
+ "disproved": [],
+ "similar": []
+}
+== GET /api/v1/statements/find statement=theorem t : ∃ n : Int, n > 5
+{
+ "answer": "Probably. QED has verified a theorem whose statement is the same once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside. QED compared the statements as text, so compare the type hash to be sure.",
+ "exact": [
+  {
+   "project": "local-demo-0e0e3daf11d9",
+   "name": "Demo.uses_axiom",
+   "match": "same_statement",
+   "statement": "theorem Demo.uses_axiom : ∃ n, n > 5",
+   "polarity": null,
+   "summary": "QED verified Demo.uses_axiom on 3 Dec 2026, conditional on Demo.big."
+  }
+ ],
+ "disproved": [],
+ "similar": []
+}
+== GET /api/v1/statements/find statement=theorem t : ∀ n : Nat, Neg.P n
+{
+ "answer": "Probably disproved. QED has verified a theorem that states the negation of this statement, once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside: see disproved. QED compared the statements as text, so read the disproof's statement to be sure.",
+ "exact": [],
+ "disproved": [
+  {
+   "project": "local-negdemo-f82dc45aa59b",
+   "name": "Neg.not_all_P",
+   "match": "negation",
+   "statement": "theorem Neg.not_all_P : ¬∀ (n : Nat), Neg.P n",
+   "polarity": null,
+   "summary": "QED verified Neg.not_all_P on 3 Dec 2026."
+  }
+ ],
+ "similar": [
+  {
+   "project": "local-negdemo-f82dc45aa59b",
+   "name": "Neg.not_all_zero",
+   "match": "similar_statement",
+   "statement": "theorem Neg.not_all_zero : ¬∀ (n : Nat), n = 0",
+   "polarity": null,
+   "summary": "QED verified Neg.not_all_zero on 3 Dec 2026."
+  }
+ ]
+}
+== GET /api/v1/statements/find statement=theorem t (n : ℕ) : n = 0
+{
+ "answer": "Probably disproved. QED has verified a theorem that states the negation of this statement, once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside: see disproved. QED compared the statements as text, so read the disproof's statement to be sure.",
+ "exact": [],
+ "disproved": [
+  {
+   "project": "disproofs-433",
+   "name": "QED.Statement.main",
+   "match": "negation",
+   "statement": "theorem QED.disproof : ¬∀ (n : Nat), n = 0",
+   "polarity": "disproof",
+   "summary": "QED verified a disproof of QED.Statement.main on 3 Dec 2026. Its statement is the negation of QED.Statement.main's statement."
+  },
+  {
+   "project": "disproofs-436",
+   "name": "QED.Statement.main",
+   "match": "negation",
+   "statement": "theorem QED.disproof : ¬∀ (n : Nat), n = 0",
+   "polarity": "disproof",
+   "summary": "QED verified a disproof of QED.Statement.main on 3 Dec 2026. Its statement is the negation of QED.Statement.main's statement."
+  },
+  {
+   "project": "local-negdemo-f82dc45aa59b",
+   "name": "Neg.not_all_zero",
+   "match": "negation",
+   "statement": "theorem Neg.not_all_zero : ¬∀ (n : Nat), n = 0",
+   "polarity": null,
+   "summary": "QED verified Neg.not_all_zero on 3 Dec 2026."
+  }
+ ],
+ "similar": []
+}
+== GET /api/v1/statements/find statement=theorem t (n : ℕ) : n + 0 = n
+{
+ "answer": "Probably. QED has verified a theorem whose statement is the same once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside. QED compared the statements as text, so compare the type hash to be sure.",
+ "exact": [
+  {
+   "project": "hypo-436",
+   "name": "QED.Statement.main",
+   "match": "same_statement",
+   "statement": "theorem QED.Statement.main : ∀ (n : Nat), n + 0 = n",
+   "polarity": "proof",
+   "summary": "QED verified QED.Statement.main on 3 Dec 2026."
+  },
+  {
+   "project": "good-433",
+   "name": "QED.Statement.main",
+   "match": "same_statement",
+   "statement": "theorem QED.Statement.main : ∀ (n : Nat), n + 0 = n",
+   "polarity": "proof",
+   "summary": "QED verified QED.Statement.main on 3 Dec 2026."
+  },
+  {
+   "project": "good-436",
+   "name": "QED.Statement.main",
+   "match": "same_statement",
+   "statement": "theorem QED.Statement.main : ∀ (n : Nat), n + 0 = n",
+   "polarity": "proof",
+   "summary": "QED verified QED.Statement.main on 3 Dec 2026."
+  }
+ ],
+ "disproved": [],
+ "similar": []
+}

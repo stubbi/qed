@@ -1,0 +1,169 @@
+{
+ "id": "v4.33.1-mathlib-0df444a3",
+ "toolchain": "leanprover/lean4:v4.33.1",
+ "toolchain_dir": "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.33.1",
+ "lean_path": [
+  "/home/claude/qed-env/.lake/packages/mathlib/.lake/build/lib/lean",
+  "/home/claude/qed-env/.lake/packages/plausible/.lake/build/lib/lean",
+  "/home/claude/qed-env/.lake/packages/LeanSearchClient/.lake/build/lib/lean",
+  "/home/claude/qed-env/.lake/packages/importGraph/.lake/build/lib/lean",
+  "/home/claude/qed-env/.lake/packages/proofwidgets/.lake/build/lib/lean",
+  "/home/claude/qed-env/.lake/packages/aesop/.lake/build/lib/lean",
+  "/home/claude/qed-env/.lake/packages/Qq/.lake/build/lib/lean",
+  "/home/claude/qed-env/.lake/packages/batteries/.lake/build/lib/lean"
+ ],
+ "packages": {
+  "mathlib": "0df444a360eaa60ab8c11dca51a86af692955474",
+  "plausible": "b7eb3304aeae834b12dda98993a37f6a41f6f0bb",
+  "LeanSearchClient": "5f4d51b81cbd3f6b32b156bfad9056621a040404",
+  "importGraph": "16f02aa7642864af59f1ff0e384a015994db9118",
+  "proofwidgets": "4be2e3d5087eeb272cf5a8853b8f9dd025ef5957",
+  "aesop": "3448c0bcc5ce01b2d1546e483ec3620e32df3d0e",
+  "Qq": "92c15be17b7caf78c2ad767ec40f89052d908d81",
+  "batteries": "4488d40d070b9700d4d5a6aa342f0d40c31b2a2d",
+  "Cli": "6130a47896ce867c6a4a55373441e59e565bad0f"
+ },
+ "roots": [
+  "Init",
+  "Std",
+  "Lean",
+  "Lake",
+  "Mathlib",
+  "Batteries",
+  "Aesop",
+  "Qq",
+  "Plausible",
+  "ProofWidgets",
+  "ImportGraph",
+  "LeanSearchClient",
+  "Cli"
+ ],
+ "exporter": "/home/claude/qed-tools/qed-export-4.33-r1/bin/qed-export",
+ "reference": "/home/claude/qed-tools/envs/reference-v4.33.1.json",
+ "kernel_profile": "v4.33-module-replay+v4.36-advisory",
+ "kernels": [
+  {
+   "name": "lean-4.33.1",
+   "input": "module",
+   "argv": [
+    "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.33.1/bin/leanchecker",
+    "{module}"
+   ],
+   "from": "leanprover/lean4:v4.33.1",
+   "version": "4.33.1",
+   "counts": true,
+   "note": "the toolchain's own kernel replays the challenge's and the submission's own declarations on top of their imports' compiled modules",
+   "toolchain_dir": "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.33.1",
+   "family": "lean",
+   "own": true
+  },
+  {
+   "name": "lean4lean-4.33.1",
+   "input": "module",
+   "argv": [
+    "/home/claude/qed-tools/src/lean4lean/.lake/build/bin/lean4lean",
+    "{module}"
+   ],
+   "from": "digama0/lean4lean@61ff34d, built with v4.33.1",
+   "version": "61ff34d",
+   "counts": true,
+   "note": "lean4lean, built for v4.33.1 from the last commit on that toolchain, replays the challenge's and the submission's own declarations",
+   "toolchain_dir": "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.33.1",
+   "family": "lean4lean",
+   "own": false
+  },
+  {
+   "name": "lean-default-4.36",
+   "input": "export",
+   "argv": [
+    "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0/bin/leanchecker",
+    "--silent",
+    "--from-export",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.36.0",
+   "version": "4.36.0",
+   "counts": false,
+   "note": "from the v4.36.0 toolchain, run on a v4.33.1 export: kernel built-ins (Nat.div, Nat.mod, Nat.gcd, String, Decidable, ...) differ between the two toolchains, so this verdict is recorded and does not decide the run",
+   "toolchain_dir": "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0",
+   "family": "lean",
+   "own": false
+  },
+  {
+   "name": "lean-paranoid-4.36",
+   "input": "export",
+   "argv": [
+    "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0/bin/leanchecker-paranoid",
+    "--silent",
+    "--from-export",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.36.0",
+   "version": "4.36.0",
+   "counts": false,
+   "note": "from the v4.36.0 toolchain, run on a v4.33.1 export: kernel built-ins (Nat.div, Nat.mod, Nat.gcd, String, Decidable, ...) differ between the two toolchains, so this verdict is recorded and does not decide the run",
+   "toolchain_dir": "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0",
+   "family": "lean",
+   "own": false
+  },
+  {
+   "name": "nanoda-4.36",
+   "input": "export",
+   "argv": [
+    "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0/bin/nanoda_bin",
+    "{config}"
+   ],
+   "from": "leanprover/lean4:v4.36.0",
+   "version": "0.4.17",
+   "counts": false,
+   "note": "from the v4.36.0 toolchain, run on a v4.33.1 export: kernel built-ins (Nat.div, Nat.mod, Nat.gcd, String, Decidable, ...) differ between the two toolchains, so this verdict is recorded and does not decide the run",
+   "toolchain_dir": "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0",
+   "family": "nanoda",
+   "own": false
+  },
+  {
+   "name": "con-leche-4.36",
+   "input": "export",
+   "argv": [
+    "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0/bin/con-leche",
+    "--jobs=2",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.36.0",
+   "version": "4.36.0",
+   "counts": false,
+   "note": "from the v4.36.0 toolchain, run on a v4.33.1 export: kernel built-ins (Nat.div, Nat.mod, Nat.gcd, String, Decidable, ...) differ between the two toolchains, so this verdict is recorded and does not decide the run",
+   "toolchain_dir": "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0",
+   "family": "con",
+   "own": false
+  },
+  {
+   "name": "con-ron-4.36",
+   "input": "export",
+   "argv": [
+    "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0/bin/con-ron",
+    "--jobs=2",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.36.0",
+   "version": "4.36.0",
+   "counts": false,
+   "note": "from the v4.36.0 toolchain, run on a v4.33.1 export: kernel built-ins (Nat.div, Nat.mod, Nat.gcd, String, Decidable, ...) differ between the two toolchains, so this verdict is recorded and does not decide the run",
+   "toolchain_dir": "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0",
+   "family": "con",
+   "own": false
+  }
+ ],
+ "comparator": {
+  "lake": "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0/bin/lake",
+  "toolchain_dir": "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0",
+  "from": "leanprover/lean4:v4.36.0",
+  "counts": false,
+  "note": "lake comparator from v4.36.0 on v4.33.1 exports: its statement comparison is exact, but its Lean kernel is v4.36.0's, so it does not decide the run"
+ },
+ "images": {
+  "verify": "local"
+ },
+ "step_timeout_secs": 1800,
+ "packages_dir": "/home/claude/qed-env/.lake/packages"
+}

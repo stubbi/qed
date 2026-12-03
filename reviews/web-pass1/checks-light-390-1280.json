@@ -1,0 +1,10158 @@
+{
+ "home_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A.aside \"Atom feed\"",
+    "w": 65,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"QED native_decide example\"",
+    "w": 169,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"QED development examples\"",
+    "w": 171,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"QED development examples\"",
+    "w": 171,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"All fields and areas\"",
+    "w": 119,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathematics\"",
+    "w": 101,
+    "h": 17,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Physics\"",
+    "w": 57,
+    "h": 17,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Computer science\"",
+    "w": 138,
+    "h": 17,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"All sources\"",
+    "w": 69,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 62,
+    "h": 17,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 139,
+    "h": 17,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Direct submissions\"",
+    "w": 146,
+    "h": 17,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 5311,
+  "title": "QED: the registry of Lean-verified theorems",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "theorem_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 47,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Steps and logs\"",
+    "w": 92,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"entry 2\"",
+    "w": 46,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"entry 1\"",
+    "w": 46,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"1 Dec 2026\"",
+    "w": 75,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"2\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 49,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 49,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://github.com/leanprover-\"",
+    "w": 338,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"fc4f59e577fe\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"7d983883c51c\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"ff055a2fcc83\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"66ff77cf0c4c\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"b4b25a3886a1\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"22b39634cb3d\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"fc4f59e577fe\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"054b228ce0ac\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"JSON from the REST API\"",
+    "w": 160,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"This page as markdown\"",
+    "w": 153,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 6386,
+  "title": "Nat.exists_infinite_primes \u00b7 Mathlib \u00b7 QED",
+  "axe": [
+   {
+    "id": "empty-table-header",
+    "impact": "minor",
+    "n": 1,
+    "t": [
+     "th:nth-child(6) :: Fix any of the following:\n  Element does not have text that is visible to screen readers\n  Element's default semantics were not overridden with role=\"none\" or r"
+    ]
+   },
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "theorem-usedby_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 47,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Steps and logs\"",
+    "w": 92,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"entry 2\"",
+    "w": 46,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"entry 1\"",
+    "w": 46,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"1 Dec 2026\"",
+    "w": 75,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"2\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 49,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 49,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://github.com/leanprover-\"",
+    "w": 338,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"fc4f59e577fe\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"7d983883c51c\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"ff055a2fcc83\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"66ff77cf0c4c\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"b4b25a3886a1\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"22b39634cb3d\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"fc4f59e577fe\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"054b228ce0ac\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"JSON from the REST API\"",
+    "w": 160,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"This page as markdown\"",
+    "w": 153,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 6060,
+  "title": "Nat.Prime.two_le \u00b7 Mathlib \u00b7 QED",
+  "axe": [
+   {
+    "id": "empty-table-header",
+    "impact": "minor",
+    "n": 1,
+    "t": [
+     "th:nth-child(6) :: Fix any of the following:\n  Element does not have text that is visible to screen readers\n  Element's default semantics were not overridden with role=\"none\" or r"
+    ]
+   },
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "theorem-cond_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"QED native_decide example\"",
+    "w": 175,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Steps and logs\"",
+    "w": 92,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"entry 5\"",
+    "w": 46,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"entry 3\"",
+    "w": 46,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"2 Dec 2026\"",
+    "w": 75,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"5\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"QED native_decide example\"",
+    "w": 181,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Direct submissions\"",
+    "w": 123,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"JSON from the REST API\"",
+    "w": 160,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"This page as markdown\"",
+    "w": 153,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 5317,
+  "title": "QedNative.fib_thirty \u00b7 QED native_decide example \u00b7 QED",
+  "axe": [
+   {
+    "id": "empty-table-header",
+    "impact": "minor",
+    "n": 1,
+    "t": [
+     "th:nth-child(6) :: Fix any of the following:\n  Element does not have text that is visible to screen readers\n  Element's default semantics were not overridden with role=\"none\" or r"
+    ]
+   },
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "theorem-failed_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"QED failing example\"",
+    "w": 126,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1139,
+  "title": "QedBroken.lt_double (not listed) \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "theorem-pair_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 118,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 142,
+    "h": 16,
+    "inline": true,
+    "clash": true
+   },
+   {
+    "el": "A.aside \"Steps and logs\"",
+    "w": 92,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"entry 8\"",
+    "w": 46,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"2 Dec 2026\"",
+    "w": 75,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"8\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 122,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 122,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://github.com/lefttosolve\"",
+    "w": 330,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"09eeea0ecbbf\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"92c15be17b7c\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"3448c0bcc5ce\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"4488d40d070b\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"0df444a360ea\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"b7eb3304aeae\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"JSON from the REST API\"",
+    "w": 160,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"This page as markdown\"",
+    "w": 153,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 5363,
+  "title": "OMA.S_oeis_a003435.main \u00b7 open-math-agents \u00b7 QED",
+  "axe": [
+   {
+    "id": "empty-table-header",
+    "impact": "minor",
+    "n": 1,
+    "t": [
+     "th:nth-child(6) :: Fix any of the following:\n  Element does not have text that is visible to screen readers\n  Element's default semantics were not overridden with role=\"none\" or r"
+    ]
+   },
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "theorem-dev_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"QED development examples\"",
+    "w": 178,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Steps and logs\"",
+    "w": 92,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"entry 4\"",
+    "w": 46,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"2 Dec 2026\"",
+    "w": 75,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"4\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"QED development examples\"",
+    "w": 184,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Direct submissions\"",
+    "w": 123,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"JSON from the REST API\"",
+    "w": 160,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"This page as markdown\"",
+    "w": 153,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 5437,
+  "title": "QedExamples.two_pow_ten \u00b7 QED development examples \u00b7 QED",
+  "axe": [
+   {
+    "id": "empty-table-header",
+    "impact": "minor",
+    "n": 1,
+    "t": [
+     "th:nth-child(6) :: Fix any of the following:\n  Element does not have text that is visible to screen readers\n  Element's default semantics were not overridden with role=\"none\" or r"
+    ]
+   },
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "projects_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1563,
+  "title": "Projects \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "project_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Projects\"",
+    "w": 51,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://github.com/leanprover-\"",
+    "w": 314,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://leanprover-community.g\"",
+    "w": 238,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Atom feed of this project's ve\"",
+    "w": 236,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Search this project\"",
+    "w": 117,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"fc4f59e577fe\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"0df444a360ea\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 10686,
+  "title": "Mathlib \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "project-ns_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Projects\"",
+    "w": 51,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://github.com/leanprover-\"",
+    "w": 314,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://leanprover-community.g\"",
+    "w": 238,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Atom feed of this project's ve\"",
+    "w": 236,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Search this project\"",
+    "w": 117,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"All of Mathlib\"",
+    "w": 80,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"fc4f59e577fe\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"0df444a360ea\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 6984,
+  "title": "Mathlib, namespace Nat \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "project-module_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Projects\"",
+    "w": 51,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://github.com/leanprover-\"",
+    "w": 314,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://leanprover-community.g\"",
+    "w": 238,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Atom feed of this project's ve\"",
+    "w": 236,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Search this project\"",
+    "w": 117,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"All of Mathlib\"",
+    "w": 80,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"fc4f59e577fe\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"0df444a360ea\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 2172,
+  "title": "Mathlib, module Mathlib \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "project-from_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Projects\"",
+    "w": 51,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://github.com/leanprover-\"",
+    "w": 314,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://leanprover-community.g\"",
+    "w": 238,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Atom feed of this project's ve\"",
+    "w": 236,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Search this project\"",
+    "w": 117,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"fc4f59e577fe\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"0df444a360ea\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 9646,
+  "title": "Mathlib \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "project-status_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Projects\"",
+    "w": 51,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://github.com/leanprover-\"",
+    "w": 314,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://leanprover-community.g\"",
+    "w": 238,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Atom feed of this project's ve\"",
+    "w": 236,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Search this project\"",
+    "w": 117,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"fc4f59e577fe\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"0df444a360ea\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 2827,
+  "title": "Mathlib \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "project-pairs_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Projects\"",
+    "w": 51,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://github.com/lefttosolve\"",
+    "w": 307,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Atom feed of this project's ve\"",
+    "w": 236,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Search this project\"",
+    "w": 117,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 3513,
+  "title": "open-math-agents \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "build_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 47,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"fc4f59e577feb1a4956671bc04ac18\"",
+    "w": 287,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"entry 2\"",
+    "w": 46,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1498,
+  "title": "Mathlib at fc4f59e577fe \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "sources_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1710,
+  "title": "Sources \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "source_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Sources\"",
+    "w": 50,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://github.com/lefttosolve\"",
+    "w": 307,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 139,
+    "h": 17,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 3249,
+  "title": "open-math-agents \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "fields_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathematics\"",
+    "w": 125,
+    "h": 21,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Algebra\"",
+    "w": 50,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Group theory\"",
+    "w": 86,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Ring theory\"",
+    "w": 74,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Field theory\"",
+    "w": 78,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Linear algebra\"",
+    "w": 92,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Representation theory\"",
+    "w": 145,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Number theory\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Arithmetic\"",
+    "w": 68,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Combinatorics\"",
+    "w": 94,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Analysis\"",
+    "w": 54,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Measure theory\"",
+    "w": 102,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Probability\"",
+    "w": 70,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Topology\"",
+    "w": 59,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Geometry\"",
+    "w": 65,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Algebraic geometry\"",
+    "w": 127,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Algebraic topology\"",
+    "w": 121,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Category theory\"",
+    "w": 104,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Order theory\"",
+    "w": 83,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Set theory\"",
+    "w": 67,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Logic and model theory\"",
+    "w": 152,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Dynamical systems\"",
+    "w": 125,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Information theory\"",
+    "w": 123,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Physics\"",
+    "w": 71,
+    "h": 21,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Classical mechanics\"",
+    "w": 131,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Quantum mechanics\"",
+    "w": 134,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Relativity\"",
+    "w": 61,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Electromagnetism\"",
+    "w": 119,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Statistical mechanics\"",
+    "w": 138,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Particle physics\"",
+    "w": 102,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Fluid dynamics\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Computer science\"",
+    "w": 170,
+    "h": 21,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Computability\"",
+    "w": 91,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Algorithms\"",
+    "w": 71,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Programming languages\"",
+    "w": 157,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Logic in computer science\"",
+    "w": 168,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Cryptography\"",
+    "w": 88,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 2504,
+  "title": "Fields \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "field_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Fields\"",
+    "w": 38,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathematics\"",
+    "w": 81,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 8349,
+  "title": "Number theory (Mathematics) \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "field-empty_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Fields\"",
+    "w": 38,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Classical mechanics\"",
+    "w": 131,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Quantum mechanics\"",
+    "w": 134,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Relativity\"",
+    "w": 61,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Electromagnetism\"",
+    "w": 119,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Statistical mechanics\"",
+    "w": 138,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Particle physics\"",
+    "w": 102,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Fluid dynamics\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1376,
+  "title": "Physics \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "search_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 5569,
+  "title": "Search: prime \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "search-none_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1310,
+  "title": "Search: zzqqxxyy \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "search-blank_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1165,
+  "title": "Search \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "statement-yes_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 3440,
+  "title": "Has this been proved already? \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "statement-no_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 2427,
+  "title": "Has this been proved already? \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "run-pass_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"4\"",
+    "w": 9,
+    "h": 19,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A.small \"Download\"",
+    "w": 350,
+    "h": 21,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Entry 4\"",
+    "w": 47,
+    "h": 19,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Run a witness\"",
+    "w": 87,
+    "h": 22,
+    "inline": null,
+    "clash": true
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 4642,
+  "title": "Run 7ffc023f: Passed, QED development examples at 507f8da11996 \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "run-fail_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"6\"",
+    "w": 9,
+    "h": 19,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A.small \"Download\"",
+    "w": 350,
+    "h": 21,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Entry 6\"",
+    "w": 47,
+    "h": 19,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Run a witness\"",
+    "w": 87,
+    "h": 22,
+    "inline": null,
+    "clash": true
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 4364,
+  "title": "Run a4452003: Failed, QED failing example at 0ec674f21944 \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "run-fault_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"3\"",
+    "w": 9,
+    "h": 19,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A.small \"Download\"",
+    "w": 350,
+    "h": 21,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Entry 3\"",
+    "w": 47,
+    "h": 19,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Run a witness\"",
+    "w": 87,
+    "h": 22,
+    "inline": null,
+    "clash": true
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 5159,
+  "title": "Run 94a1928d: No verdict, QED native_decide example at 52de24d47967 \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "run-mathlib_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib at fc4f59e577fe\"",
+    "w": 162,
+    "h": 19,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"2\"",
+    "w": 9,
+    "h": 19,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A.small \"Download\"",
+    "w": 350,
+    "h": 21,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Entry 2\"",
+    "w": 47,
+    "h": 19,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Run a witness\"",
+    "w": 87,
+    "h": 22,
+    "inline": null,
+    "clash": true
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 6391,
+  "title": "Run 5b575d32: Passed, Mathlib at fc4f59e577fe \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "log_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"as JSON\"",
+    "w": 53,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"16\"",
+    "w": 17,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"15\"",
+    "w": 17,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"14\"",
+    "w": 17,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"13\"",
+    "w": 17,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"12\"",
+    "w": 17,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"11\"",
+    "w": 17,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"10\"",
+    "w": 17,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"9\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"8\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"7\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"6\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"5\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"4\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"3\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"2\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"1\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"16\"",
+    "w": 17,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"8\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"1\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 5465,
+  "title": "The log \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "log-entry_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1954,
+  "title": "Log entry 3 \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "submit_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 2919,
+  "title": "Submit to QED \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "submission-failed_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Submit\"",
+    "w": 45,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1529,
+  "title": "Submission 00000000 \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "submission-queued_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Submit\"",
+    "w": 45,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1330,
+  "title": "Submission 00000000 \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "about_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"What a verification checks\"",
+    "w": 170,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"What it does not check\"",
+    "w": 148,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"How to read a theorem page\"",
+    "w": 184,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"The log\"",
+    "w": 48,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Sources and licences\"",
+    "w": 137,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Questions\"",
+    "w": 66,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 4544,
+  "title": "About QED \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "api_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Endpoints\"",
+    "w": 66,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Examples\"",
+    "w": 64,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Errors\"",
+    "w": 40,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Paging\"",
+    "w": 44,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Rate limits\"",
+    "w": 69,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Browsers\"",
+    "w": 61,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Pages as markdown\"",
+    "w": 130,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 3555,
+  "title": "REST API \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "mcp_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Connect\"",
+    "w": 54,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Tools\"",
+    "w": 35,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Resources\"",
+    "w": 68,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Limits\"",
+    "w": 39,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 2466,
+  "title": "MCP server \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "data_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"/data/theorems.jsonl\"",
+    "w": 158,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"/data/log.jsonl\"",
+    "w": 120,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"/api/v1\"",
+    "w": 60,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1535,
+  "title": "Data \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "witness_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1719,
+  "title": "Run a witness \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "status_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"The log\"",
+    "w": 46,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 3412,
+  "title": "Status \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "notfound_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Search the registry\"",
+    "w": 135,
+    "h": 20,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Browse by field\"",
+    "w": 110,
+    "h": 20,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Status\"",
+    "w": 46,
+    "h": 20,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1100,
+  "title": "There is no page at this address \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 404,
+  "errors": [
+   "error: Failed to load resource: the server responded with a status of 404 (Not Found)"
+  ]
+ },
+ "theorem-404_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Search the registry\"",
+    "w": 135,
+    "h": 20,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Browse by field\"",
+    "w": 110,
+    "h": 20,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Status\"",
+    "w": 46,
+    "h": 20,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1100,
+  "title": "QED has no theorem Nat.no_such_thing in mathlib \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 404,
+  "errors": [
+   "error: Failed to load resource: the server responded with a status of 404 (Not Found)"
+  ]
+ },
+ "run-bad_390_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Search the registry\"",
+    "w": 135,
+    "h": 20,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Browse by field\"",
+    "w": 110,
+    "h": 20,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Status\"",
+    "w": 46,
+    "h": 20,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 28,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1100,
+  "title": "not-a-uuid is not a verification id \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 404,
+  "errors": [
+   "error: Failed to load resource: the server responded with a status of 404 (Not Found)"
+  ]
+ },
+ "home_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A.aside \"Atom feed\"",
+    "w": 65,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"QED native_decide example\"",
+    "w": 169,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"QED development examples\"",
+    "w": 171,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"QED development examples\"",
+    "w": 171,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"All fields and areas\"",
+    "w": 119,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathematics\"",
+    "w": 101,
+    "h": 17,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Physics\"",
+    "w": 57,
+    "h": 17,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Computer science\"",
+    "w": 138,
+    "h": 17,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"All sources\"",
+    "w": 69,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 62,
+    "h": 17,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 139,
+    "h": 17,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Direct submissions\"",
+    "w": 146,
+    "h": 17,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 3100,
+  "title": "QED: the registry of Lean-verified theorems",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "theorem_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 47,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Steps and logs\"",
+    "w": 92,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"entry 2\"",
+    "w": 46,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"entry 1\"",
+    "w": 46,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"1 Dec 2026\"",
+    "w": 75,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"2\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 49,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 49,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"fc4f59e577fe\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"7d983883c51c\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"ff055a2fcc83\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"66ff77cf0c4c\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"b4b25a3886a1\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"22b39634cb3d\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"fc4f59e577fe\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"054b228ce0ac\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"JSON from the REST API\"",
+    "w": 160,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"This page as markdown\"",
+    "w": 153,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 3598,
+  "title": "Nat.exists_infinite_primes \u00b7 Mathlib \u00b7 QED",
+  "axe": [
+   {
+    "id": "empty-table-header",
+    "impact": "minor",
+    "n": 1,
+    "t": [
+     "th:nth-child(6) :: Fix any of the following:\n  Element does not have text that is visible to screen readers\n  Element's default semantics were not overridden with role=\"none\" or r"
+    ]
+   },
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "theorem-usedby_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 47,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Steps and logs\"",
+    "w": 92,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"entry 2\"",
+    "w": 46,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"entry 1\"",
+    "w": 46,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"1 Dec 2026\"",
+    "w": 75,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"2\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 49,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 49,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"fc4f59e577fe\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"7d983883c51c\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"ff055a2fcc83\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"66ff77cf0c4c\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"b4b25a3886a1\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"22b39634cb3d\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"fc4f59e577fe\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"054b228ce0ac\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"JSON from the REST API\"",
+    "w": 160,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"This page as markdown\"",
+    "w": 153,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 3377,
+  "title": "Nat.Prime.two_le \u00b7 Mathlib \u00b7 QED",
+  "axe": [
+   {
+    "id": "empty-table-header",
+    "impact": "minor",
+    "n": 1,
+    "t": [
+     "th:nth-child(6) :: Fix any of the following:\n  Element does not have text that is visible to screen readers\n  Element's default semantics were not overridden with role=\"none\" or r"
+    ]
+   },
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "theorem-cond_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"QED native_decide example\"",
+    "w": 175,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Steps and logs\"",
+    "w": 92,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"entry 5\"",
+    "w": 46,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"entry 3\"",
+    "w": 46,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"2 Dec 2026\"",
+    "w": 75,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"5\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"QED native_decide example\"",
+    "w": 181,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Direct submissions\"",
+    "w": 123,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"JSON from the REST API\"",
+    "w": 160,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"This page as markdown\"",
+    "w": 153,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 3182,
+  "title": "QedNative.fib_thirty \u00b7 QED native_decide example \u00b7 QED",
+  "axe": [
+   {
+    "id": "empty-table-header",
+    "impact": "minor",
+    "n": 1,
+    "t": [
+     "th:nth-child(6) :: Fix any of the following:\n  Element does not have text that is visible to screen readers\n  Element's default semantics were not overridden with role=\"none\" or r"
+    ]
+   },
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "theorem-failed_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"QED failing example\"",
+    "w": 126,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 900,
+  "title": "QedBroken.lt_double (not listed) \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "theorem-pair_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 118,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Steps and logs\"",
+    "w": 92,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"entry 8\"",
+    "w": 46,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"2 Dec 2026\"",
+    "w": 75,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"8\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 122,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 122,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"09eeea0ecbbf\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"92c15be17b7c\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"3448c0bcc5ce\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"4488d40d070b\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"0df444a360ea\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"b7eb3304aeae\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"JSON from the REST API\"",
+    "w": 160,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"This page as markdown\"",
+    "w": 153,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 2962,
+  "title": "OMA.S_oeis_a003435.main \u00b7 open-math-agents \u00b7 QED",
+  "axe": [
+   {
+    "id": "empty-table-header",
+    "impact": "minor",
+    "n": 1,
+    "t": [
+     "th:nth-child(6) :: Fix any of the following:\n  Element does not have text that is visible to screen readers\n  Element's default semantics were not overridden with role=\"none\" or r"
+    ]
+   },
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "theorem-dev_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"QED development examples\"",
+    "w": 178,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Steps and logs\"",
+    "w": 92,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"entry 4\"",
+    "w": 46,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"2 Dec 2026\"",
+    "w": 75,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"4\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"QED development examples\"",
+    "w": 184,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Direct submissions\"",
+    "w": 123,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"JSON from the REST API\"",
+    "w": 160,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"This page as markdown\"",
+    "w": 153,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 3303,
+  "title": "QedExamples.two_pow_ten \u00b7 QED development examples \u00b7 QED",
+  "axe": [
+   {
+    "id": "empty-table-header",
+    "impact": "minor",
+    "n": 1,
+    "t": [
+     "th:nth-child(6) :: Fix any of the following:\n  Element does not have text that is visible to screen readers\n  Element's default semantics were not overridden with role=\"none\" or r"
+    ]
+   },
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "projects_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 901,
+  "title": "Projects \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "project_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Projects\"",
+    "w": 51,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://github.com/leanprover-\"",
+    "w": 314,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://leanprover-community.g\"",
+    "w": 238,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Atom feed of this project's ve\"",
+    "w": 236,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Search this project\"",
+    "w": 117,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"fc4f59e577fe\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"0df444a360ea\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 6704,
+  "title": "Mathlib \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "project-ns_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Projects\"",
+    "w": 51,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://github.com/leanprover-\"",
+    "w": 314,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://leanprover-community.g\"",
+    "w": 238,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Atom feed of this project's ve\"",
+    "w": 236,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Search this project\"",
+    "w": 117,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"All of Mathlib\"",
+    "w": 80,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"fc4f59e577fe\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"0df444a360ea\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 4924,
+  "title": "Mathlib, namespace Nat \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "project-module_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Projects\"",
+    "w": 51,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://github.com/leanprover-\"",
+    "w": 314,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://leanprover-community.g\"",
+    "w": 238,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Atom feed of this project's ve\"",
+    "w": 236,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Search this project\"",
+    "w": 117,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"All of Mathlib\"",
+    "w": 80,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"fc4f59e577fe\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"0df444a360ea\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1386,
+  "title": "Mathlib, module Mathlib \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "project-from_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Projects\"",
+    "w": 51,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://github.com/leanprover-\"",
+    "w": 314,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://leanprover-community.g\"",
+    "w": 238,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Atom feed of this project's ve\"",
+    "w": 236,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Search this project\"",
+    "w": 117,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"fc4f59e577fe\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"0df444a360ea\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 6411,
+  "title": "Mathlib \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "project-status_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Projects\"",
+    "w": 51,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://github.com/leanprover-\"",
+    "w": 314,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://leanprover-community.g\"",
+    "w": 238,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Atom feed of this project's ve\"",
+    "w": 236,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Search this project\"",
+    "w": 117,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"fc4f59e577fe\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"0df444a360ea\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1683,
+  "title": "Mathlib \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "project-pairs_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Projects\"",
+    "w": 51,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://github.com/lefttosolve\"",
+    "w": 307,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Atom feed of this project's ve\"",
+    "w": 236,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"Search this project\"",
+    "w": 117,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 2184,
+  "title": "open-math-agents \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "build_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 47,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"fc4f59e577feb1a4956671bc04ac18\"",
+    "w": 287,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"entry 2\"",
+    "w": 46,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 900,
+  "title": "Mathlib at fc4f59e577fe \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "sources_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 971,
+  "title": "Sources \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "source_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Sources\"",
+    "w": 50,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"https://github.com/lefttosolve\"",
+    "w": 307,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 139,
+    "h": 17,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 2016,
+  "title": "open-math-agents \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "fields_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathematics\"",
+    "w": 125,
+    "h": 21,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Algebra\"",
+    "w": 50,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Group theory\"",
+    "w": 86,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Ring theory\"",
+    "w": 74,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Field theory\"",
+    "w": 78,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Linear algebra\"",
+    "w": 92,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Representation theory\"",
+    "w": 145,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Number theory\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Arithmetic\"",
+    "w": 68,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Combinatorics\"",
+    "w": 94,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Analysis\"",
+    "w": 54,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Measure theory\"",
+    "w": 102,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Probability\"",
+    "w": 70,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Topology\"",
+    "w": 59,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Geometry\"",
+    "w": 65,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Algebraic geometry\"",
+    "w": 127,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Algebraic topology\"",
+    "w": 121,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Category theory\"",
+    "w": 104,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Order theory\"",
+    "w": 83,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Set theory\"",
+    "w": 67,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Logic and model theory\"",
+    "w": 152,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Dynamical systems\"",
+    "w": 125,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Information theory\"",
+    "w": 123,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Physics\"",
+    "w": 71,
+    "h": 21,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Classical mechanics\"",
+    "w": 131,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Quantum mechanics\"",
+    "w": 134,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Relativity\"",
+    "w": 61,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Electromagnetism\"",
+    "w": 119,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Statistical mechanics\"",
+    "w": 138,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Particle physics\"",
+    "w": 102,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Fluid dynamics\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Computer science\"",
+    "w": 170,
+    "h": 21,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Computability\"",
+    "w": 91,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Algorithms\"",
+    "w": 71,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Programming languages\"",
+    "w": 157,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Logic in computer science\"",
+    "w": 168,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Cryptography\"",
+    "w": 88,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1530,
+  "title": "Fields \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "field_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Fields\"",
+    "w": 38,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathematics\"",
+    "w": 81,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"open-math-agents\"",
+    "w": 113,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 5620,
+  "title": "Number theory (Mathematics) \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "field-empty_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Fields\"",
+    "w": 38,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Classical mechanics\"",
+    "w": 131,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Quantum mechanics\"",
+    "w": 134,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Relativity\"",
+    "w": 61,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Electromagnetism\"",
+    "w": 119,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Statistical mechanics\"",
+    "w": 138,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Particle physics\"",
+    "w": 102,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Fluid dynamics\"",
+    "w": 98,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 919,
+  "title": "Physics \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "search_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 3688,
+  "title": "Search: prime \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "search-none_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 900,
+  "title": "Search: zzqqxxyy \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "search-blank_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 900,
+  "title": "Search \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "statement-yes_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 2390,
+  "title": "Has this been proved already? \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "statement-no_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib\"",
+    "w": 45,
+    "h": 21,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1742,
+  "title": "Has this been proved already? \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "run-pass_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"4\"",
+    "w": 9,
+    "h": 19,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A.small \"Download\"",
+    "w": 220,
+    "h": 21,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Entry 4\"",
+    "w": 47,
+    "h": 19,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"log page\"",
+    "w": 61,
+    "h": 20,
+    "inline": true,
+    "clash": true
+   },
+   {
+    "el": "A.aside \"Run a witness\"",
+    "w": 87,
+    "h": 22,
+    "inline": null,
+    "clash": true
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 3215,
+  "title": "Run 7ffc023f: Passed, QED development examples at 507f8da11996 \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "run-fail_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"QED failing example at 0ec674f\"",
+    "w": 255,
+    "h": 19,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"6\"",
+    "w": 9,
+    "h": 19,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A.small \"Download\"",
+    "w": 220,
+    "h": 21,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Entry 6\"",
+    "w": 47,
+    "h": 19,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"log page\"",
+    "w": 61,
+    "h": 20,
+    "inline": true,
+    "clash": true
+   },
+   {
+    "el": "A.aside \"Run a witness\"",
+    "w": 87,
+    "h": 22,
+    "inline": null,
+    "clash": true
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 2984,
+  "title": "Run a4452003: Failed, QED failing example at 0ec674f21944 \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "run-fault_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"3\"",
+    "w": 9,
+    "h": 19,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A.small \"Download\"",
+    "w": 220,
+    "h": 21,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Entry 3\"",
+    "w": 47,
+    "h": 19,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"log page\"",
+    "w": 61,
+    "h": 20,
+    "inline": true,
+    "clash": true
+   },
+   {
+    "el": "A.aside \"Run a witness\"",
+    "w": 87,
+    "h": 22,
+    "inline": null,
+    "clash": true
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 3625,
+  "title": "Run 94a1928d: No verdict, QED native_decide example at 52de24d47967 \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "run-mathlib_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Mathlib at fc4f59e577fe\"",
+    "w": 162,
+    "h": 19,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"2\"",
+    "w": 9,
+    "h": 19,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A.small \"Download\"",
+    "w": 220,
+    "h": 21,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Entry 2\"",
+    "w": 47,
+    "h": 19,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"log page\"",
+    "w": 61,
+    "h": 20,
+    "inline": true,
+    "clash": true
+   },
+   {
+    "el": "A.aside \"Run a witness\"",
+    "w": 87,
+    "h": 22,
+    "inline": null,
+    "clash": true
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 4027,
+  "title": "Run 5b575d32: Passed, Mathlib at fc4f59e577fe \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "log_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"as JSON\"",
+    "w": 53,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"PEM\"",
+    "w": 27,
+    "h": 18,
+    "inline": true,
+    "clash": true
+   },
+   {
+    "el": "A \"16\"",
+    "w": 17,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"15\"",
+    "w": 17,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"14\"",
+    "w": 17,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"13\"",
+    "w": 17,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"12\"",
+    "w": 17,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"11\"",
+    "w": 17,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"10\"",
+    "w": 17,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"9\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"8\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"7\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"6\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"5\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"4\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"3\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"2\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"1\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"16\"",
+    "w": 17,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"8\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"1\"",
+    "w": 9,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 2637,
+  "title": "The log \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "log-entry_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1148,
+  "title": "Log entry 3 \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "submit_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1551,
+  "title": "Submit to QED \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "submission-failed_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Submit\"",
+    "w": 45,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1046,
+  "title": "Submission 00000000 \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "submission-queued_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Submit\"",
+    "w": 45,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 900,
+  "title": "Submission 00000000 \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "about_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"What a verification checks\"",
+    "w": 170,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"What it does not check\"",
+    "w": 148,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"How to read a theorem page\"",
+    "w": 184,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"The log\"",
+    "w": 48,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Sources and licences\"",
+    "w": 137,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Questions\"",
+    "w": 66,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 2797,
+  "title": "About QED \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "api_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Endpoints\"",
+    "w": 66,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Examples\"",
+    "w": 64,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Errors\"",
+    "w": 40,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Paging\"",
+    "w": 44,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Rate limits\"",
+    "w": 69,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Browsers\"",
+    "w": 61,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Pages as markdown\"",
+    "w": 130,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 2397,
+  "title": "REST API \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "mcp_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Connect\"",
+    "w": 54,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Tools\"",
+    "w": 35,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Resources\"",
+    "w": 68,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Limits\"",
+    "w": 39,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1568,
+  "title": "MCP server \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "data_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"/api/v1\"",
+    "w": 60,
+    "h": 19,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1058,
+  "title": "Data \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "witness_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 1041,
+  "title": "Run a witness \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "status_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"QED\"",
+    "w": 27,
+    "h": 18,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A.aside \"The log\"",
+    "w": 46,
+    "h": 22,
+    "inline": null,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 2102,
+  "title": "Status \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 200,
+  "errors": []
+ },
+ "notfound_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Search the registry\"",
+    "w": 135,
+    "h": 20,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Browse by field\"",
+    "w": 110,
+    "h": 20,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Status\"",
+    "w": 46,
+    "h": 20,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 900,
+  "title": "There is no page at this address \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 404,
+  "errors": [
+   "error: Failed to load resource: the server responded with a status of 404 (Not Found)"
+  ]
+ },
+ "theorem-404_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Search the registry\"",
+    "w": 135,
+    "h": 20,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Browse by field\"",
+    "w": 110,
+    "h": 20,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Status\"",
+    "w": 46,
+    "h": 20,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 900,
+  "title": "QED has no theorem Nat.no_such_thing in mathlib \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 404,
+  "errors": [
+   "error: Failed to load resource: the server responded with a status of 404 (Not Found)"
+  ]
+ },
+ "run-bad_1280_light": {
+  "overflow": 0,
+  "small": [
+   {
+    "el": "A \"Search the registry\"",
+    "w": 135,
+    "h": 20,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Browse by field\"",
+    "w": 110,
+    "h": 20,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Status\"",
+    "w": 46,
+    "h": 20,
+    "inline": false,
+    "clash": false
+   },
+   {
+    "el": "A \"Log\"",
+    "w": 22,
+    "h": 59,
+    "inline": false,
+    "clash": false
+   }
+  ],
+  "h1": 1,
+  "height": 900,
+  "title": "not-a-uuid is not a verification id \u00b7 QED",
+  "axe": [
+   {
+    "id": "region",
+    "impact": "moderate",
+    "n": 1,
+    "t": [
+     ".fixture :: Fix any of the following:\n  Some page content is not contained by landmarks"
+    ]
+   }
+  ],
+  "status": 404,
+  "errors": [
+   "error: Failed to load resource: the server responded with a status of 404 (Not Found)"
+  ]
+ }
+}

@@ -1,0 +1,128 @@
+{
+ "id": "v4.36.0-core",
+ "toolchain": "leanprover/lean4:v4.36.0",
+ "toolchain_dir": "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0",
+ "lean_path": [],
+ "packages": {},
+ "roots": [
+  "Init",
+  "Std",
+  "Lean",
+  "Lake"
+ ],
+ "exporter": "/home/claude/qed-tools/qed-export-4.36-r1/bin/qed-export",
+ "reference": "/home/claude/qed-tools/envs/reference-v4.36.0.json",
+ "kernel_profile": "v4.36-six",
+ "kernels": [
+  {
+   "name": "lean-default",
+   "input": "export",
+   "argv": [
+    "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0/bin/leanchecker",
+    "--silent",
+    "--from-export",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.36.0",
+   "version": "4.36.0",
+   "counts": true,
+   "note": "",
+   "toolchain_dir": "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0",
+   "family": "lean",
+   "own": true
+  },
+  {
+   "name": "lean-paranoid",
+   "input": "export",
+   "argv": [
+    "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0/bin/leanchecker-paranoid",
+    "--silent",
+    "--from-export",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.36.0",
+   "version": "4.36.0",
+   "counts": true,
+   "note": "",
+   "toolchain_dir": "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0",
+   "family": "lean",
+   "own": true
+  },
+  {
+   "name": "nanoda",
+   "input": "export",
+   "argv": [
+    "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0/bin/nanoda_bin",
+    "{config}"
+   ],
+   "from": "leanprover/lean4:v4.36.0",
+   "version": "0.4.17",
+   "counts": true,
+   "note": "",
+   "toolchain_dir": "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0",
+   "family": "nanoda",
+   "own": false
+  },
+  {
+   "name": "lean4lean",
+   "input": "export",
+   "argv": [
+    "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0/bin/lean4lean",
+    "--import",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.36.0",
+   "version": "4.36.0",
+   "counts": true,
+   "note": "",
+   "toolchain_dir": "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0",
+   "family": "lean4lean",
+   "own": false
+  },
+  {
+   "name": "con-leche",
+   "input": "export",
+   "argv": [
+    "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0/bin/con-leche",
+    "--jobs=2",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.36.0",
+   "version": "4.36.0",
+   "counts": true,
+   "note": "",
+   "toolchain_dir": "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0",
+   "standard_axioms_only": true,
+   "family": "con",
+   "own": false
+  },
+  {
+   "name": "con-ron",
+   "input": "export",
+   "argv": [
+    "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0/bin/con-ron",
+    "--jobs=2",
+    "{export}"
+   ],
+   "from": "leanprover/lean4:v4.36.0",
+   "version": "4.36.0",
+   "counts": true,
+   "note": "",
+   "toolchain_dir": "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0",
+   "standard_axioms_only": true,
+   "family": "con",
+   "own": false
+  }
+ ],
+ "comparator": {
+  "lake": "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0/bin/lake",
+  "toolchain_dir": "/home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0",
+  "from": "leanprover/lean4:v4.36.0",
+  "counts": true,
+  "note": ""
+ },
+ "images": {
+  "verify": "local"
+ },
+ "step_timeout_secs": 1800
+}
