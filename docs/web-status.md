@@ -115,19 +115,21 @@ selection, which waits until an agent task shows the need.
 Bytes of each answer's `structuredContent`, the JSON an agent reads (the MCP text content is the
 same JSON, and the HTTP body carries both). Measured over MCP against the development registry
 seeded with `qed-seed --reset` (402 theorems) at `http://127.0.0.1:8801`, with the server built
-before issue #7 (at `b1165bc`) and after it, on the same data. The HTTP bodies were 307,989 bytes
+before issue #7 (at `b1165bc`) and after it, on the same data. The "After" column was measured
+again on 3 Dec 2026 at `83826e8`, which has issue #7 and issue #12; only the full answers changed. The HTTP bodies were 307,989 bytes
 before and 17,280 after for the 20 names. The 20 names are the first 20 Mathlib theorems by name;
 the statement is `theorem t (n : ℕ) : ∃ p, n ≤ p ∧ Nat.Prime p`; the run is the
 `qed-dev-examples` fixture's; the search is `prime` with the default limit of 10.
 
 | Task | Before | After |
 | --- | --- | --- |
-| Check 20 lemma names | 20 calls of `get_theorem`: 145,583 | 1 call of `get_theorems`: 8,304 (`detail: full`: 146,334) |
+| Check 20 lemma names | 20 calls of `get_theorem`: 145,583 | 1 call of `get_theorems`: 8,304 (`detail: full`: 163,582; 20 calls of `get_theorem`: 163,551) |
 | Find a statement | `find_statement`: 3,613 | `find_statement`: 1,396 (`detail: full`: 3,721) |
 | Read a verification | `get_verification`: 20,061 | `get_verification` with `detail: concise`: 1,153 (the default stays full: 20,061) |
 | Search | `search_theorems`: 9,992 | `search_theorems`: 4,120 (`detail: full`: 10,352) |
 
-`full` grew by `checked_at` in every theorem. `crates/qed-web/tests/batch_reads.rs`
+`full` grew by `checked_at` in every theorem, and a full record by `use` (issue #12), about 860
+bytes for each listed theorem. `crates/qed-web/tests/batch_reads.rs`
 (`concise_answers_stay_small`) fails when the concise answers for these tasks grow past their
 budgets, or when the batch of 20 names or the concise run stops being under a tenth of the full
 answers.

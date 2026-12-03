@@ -59,8 +59,8 @@ paragraph or the skill leaves out a concise field. The REST API offers the same 
 `fields` (docs/api.md, "Fewer fields, many at once").
 
 The concise answers are much smaller. On the seeded development registry, checking 20 lemma names
-takes 8.3 kB with one `get_theorems` call and 146 kB with 20 `get_theorem` calls; docs/web-status.md
-has the four agent tasks before and after.
+takes 8.3 kB with one `get_theorems` call and 164 kB with 20 `get_theorem` calls, measured on 3 Dec
+2026; docs/web-status.md has the four agent tasks before and after.
 
 ## Tools
 
