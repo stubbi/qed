@@ -320,6 +320,33 @@ pub fn document(origin: &str) -> Value {
     doc
 }
 
+/// The methods a path takes, with the path template that matches it, as `(method, template)`:
+/// `/api/v1/theorems/batch` gives `("post", "/api/v1/theorems/batch")`. A theorem name takes the
+/// rest of its path, slashes included.
+pub fn methods_for(path: &str) -> Vec<(&'static str, &'static str)> {
+    let got: Vec<&str> = path.split('/').collect();
+    let fits = |template: &str| {
+        let want: Vec<&str> = template.split('/').collect();
+        let same = |w: &&str, g: &&str| w.starts_with('{') || w == g;
+        if want.len() == got.len() && want.iter().zip(&got).all(|(w, g)| same(w, g)) {
+            return true;
+        }
+        template.ends_with("/{name}")
+            && got.len() > want.len()
+            && want[..want.len() - 1]
+                .iter()
+                .zip(&got)
+                .all(|(w, g)| same(w, g))
+    };
+    // A literal path (`/theorems/batch`) wins over a template (`/theorems/{project}/{name}`).
+    let mut out: Vec<(&'static str, &'static str)> =
+        PATHS.iter().filter(|(_, t)| fits(t)).copied().collect();
+    if let Some(min) = out.iter().map(|(_, t)| t.matches('{').count()).min() {
+        out.retain(|(_, t)| t.matches('{').count() == min);
+    }
+    out
+}
+
 /// The summary of each operation, as `(method, path, summary)`, for the markdown docs.
 pub fn summaries(origin: &str) -> Vec<(String, String, String)> {
     let doc = document(origin);

@@ -90,14 +90,17 @@ when, with the disproof and any extra axioms named.
 
 `fields` names the fields of each record to send, comma-separated. Every read of records takes it:
 theorems, statements, verifications, projects, sources, fields, log entries and submissions. The
-batch bodies take it as a string in the same form. Each record keeps its status and the date of the
-run behind it whatever `fields` names: a theorem keeps `status`, `checked_at` and `polarity`, a
-verification `result` and `finished_at`, a log entry `result` and `logged_at`. The list around the
-records (`total`, `next_cursor`, a statement's `answer`) stays whole. `fields` selects top-level
-fields only. `/api/v1/log/head`, `/api/v1/status` and `/api/v1/version` do not take it: they are
-small, and the head's shape is shared with the head inside every verification. The OpenAPI document
-lists each record's fields in the enum of its `fields` parameter, generated from the type QED
-sends.
+JSON bodies take it as the same comma-separated string or as an array of names. Each record keeps
+its status and the date of the run behind it whatever `fields` names: a theorem keeps `status`,
+`checked_at` and `polarity`, a verification `result` and `finished_at`, a log entry `result` and
+`logged_at`, a submission `state` and `finished` (and each theorem it names carries `status` and
+`checked_at`). The list around the records (`total`, `next_cursor`, a statement's `answer`) stays
+whole. `fields` selects top-level fields only, and is at most 1,000 bytes long. `/api/v1/log/head`,
+`/api/v1/status` and `/api/v1/version` do not take it: they are small, and the head's shape is
+shared with the head inside every verification. The OpenAPI document lists each record's fields in
+the enum of its `fields` parameter, generated from the type QED sends. Since issue #7 its record
+schemas require only the fields each record always sends, because `fields` may leave out any
+other; without `fields` every field is sent, as before.
 
 `checked_at` is when the run behind `status` finished. For a listed theorem it is the run that
 listed it; for a `failed` theorem it is the run that failed, while `last_verified_at` keeps the last
@@ -116,14 +119,16 @@ $ curl -s 'http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_pri
 {"code":"bad_request","message":"There is no field verified_at in a theorem.","did_you_mean":["first_verified_at","last_verified_at"]}
 ```
 
-The code follows the table under Errors: a value of a query parameter the endpoint does not take is
-`bad_request`, as for `sort` and `status`; `invalid` (422) is kept for a body field that fails its
-check.
+The code follows the table under Errors: a value the endpoint does not take, in the query or in a
+body, is `bad_request`, as for `sort`, `status` and `limit`. `invalid` (422) with `error.fields` is
+the answer to a submission whose fields fail their checks.
 
 `POST /api/v1/theorems/batch` reads up to 100 theorems by project and name. It answers one item per
 reference, in the order sent: the record, the same one `GET /api/v1/theorems/{project}/{name}`
 gives, or `{"error": {"code", "message", "next"}}` for a reference QED has no theorem for, with
-`did_you_mean` where QED can tell. A project is found in any letter case, as everywhere.
+`did_you_mean` where QED can tell, each suggestion by `project` and `name`. A project is found in
+any letter case, as everywhere. A project slug longer than 200 bytes, a name longer than 1,000, or
+one holding a NUL character answers that reference's `bad_request`; the others are answered.
 
 ```console
 $ curl -s -X POST http://127.0.0.1:8791/api/v1/theorems/batch -H 'content-type: application/json' \
@@ -145,8 +150,8 @@ $ curl -s -X POST http://127.0.0.1:8791/api/v1/statements/find/batch -H 'content
 {"first":{"checked_at":"2026-12-02T09:41:12Z","match":"same_statement","name":"QedExamples.two_pow_ten","polarity":null,"project":"qed-dev-examples","status":"verified"},"second":"Give a Lean statement or a hash."}
 ```
 
-A batch with no items or more than its limit, a body with an unknown key and an unknown field are
-refused whole with `400 bad_request` before anything counts against the limits.
+A batch with no items or more than its limit, a body with an unknown key, an unknown field and a
+body over 2 MB are refused whole with `400 bad_request`; they count one read, as a `GET` does.
 
 ## Has this been proved already?
 
@@ -243,7 +248,8 @@ page shows them. Once the run is sealed, the same id answers with its verificati
 ## Errors
 
 Every error is JSON with a code, a message and what to do next. The status matches the code:
-`bad_request` 400, `not_found` 404, `invalid` 422, `not_supported` 422, `rate_limited` 429,
+`bad_request` 400, `not_found` 404, `method_not_allowed` 405 (with the methods the endpoint takes in
+`next`), `invalid` 422, `not_supported` 422, `rate_limited` 429,
 `unavailable` 503, `internal` 500. The first example below shows only the status line and the rate limit headers.
 
 ```console
@@ -275,17 +281,19 @@ $ curl -s -X POST http://127.0.0.1:8791/api/v1/submissions -H 'content-type: app
 - Each list item carries `verification` (its `id`, `url` and `api_url`) and `nonstandard_axioms`,
   so that one search call says what is proved, under which axioms, and where the evidence is.
 - Per client address: 600 reads a minute, 20 submissions an hour, 10 Lean checks a minute, 120
-  witness runs an hour. Every `GET` and `POST /api/v1/statements/find` counts one read. A batch
-  counts one read per reference or statement, so 100 references cost what 100 calls of
+  witness runs an hour. Every `GET`, and every `POST` to `/statements/find`, `/statements/find/batch`
+  and `/theorems/batch`, counts one read before QED reads its body. A batch counts one read per
+  reference or statement, the one its request counted included, so 100 references cost what 100
+  calls of
   `GET /api/v1/theorems/{project}/{name}` cost. The server does no more work for them: one query
   reads every record of a theorem batch, and a record's other queries (its runs, dependencies, the
   theorems that use it, its DOI and model reviews) run only for the fields asked for; a statement
   batch runs the lookup of `statements/find` once per statement, one after the other. A batch that
-  does not fit in
-  what is left of the minute is refused whole with 429, takes nothing, and its message says how many
-  reads are left. Every response carries `RateLimit-Limit`, `RateLimit-Remaining` and
-  `RateLimit-Reset`; a 429 adds `Retry-After`. Each server process counts on its own, so with two
-  replicas a client can get up to twice a limit.
+  does not fit in what is left of the minute is refused whole with 429, takes nothing beyond its
+  request's one read, and its message says how many reads are left. A search query (`q`) is at most
+  300 bytes. A request body is at most 2 MB. Every response carries `RateLimit-Limit`,
+  `RateLimit-Remaining` and `RateLimit-Reset`; a 429 adds `Retry-After`. Each server process counts
+  on its own, so with two replicas a client can get up to twice a limit.
 - GET answers any origin (`Access-Control-Allow-Origin: *`). POST carries no CORS headers.
 
 ## PISA

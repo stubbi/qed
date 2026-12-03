@@ -128,6 +128,7 @@ fn output<T: JsonSchema>(rule: Required) -> Arc<serde_json::Map<String, Value>> 
 #[serde(deny_unknown_fields)]
 pub struct SearchArgs {
     /// Words, a Lean name or part of one, such as "Nat.Prime.two_le" or "infinitely many primes".
+    #[schemars(length(max = 300))]
     pub query: Option<String>,
     /// A project slug, such as mathlib. list_projects names them.
     pub project: Option<String>,

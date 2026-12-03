@@ -808,7 +808,7 @@ pub struct FieldError {
 /// An error.
 #[derive(Serialize, JsonSchema, Clone)]
 pub struct ErrorDetail {
-    #[schemars(extend("enum" = ["bad_request", "not_found", "invalid", "not_supported", "rate_limited", "unavailable", "internal", "unknown_witness", "refused", "duplicate", "not_available"]))]
+    #[schemars(extend("enum" = ["bad_request", "not_found", "method_not_allowed", "invalid", "not_supported", "rate_limited", "unavailable", "internal", "unknown_witness", "refused", "duplicate", "not_available"]))]
     pub code: String,
     /// What went wrong.
     pub message: String,

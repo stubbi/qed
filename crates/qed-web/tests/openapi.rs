@@ -138,6 +138,10 @@ async fn answers_match_the_generated_schemas() {
             "/api/v1/theorems/batch",
             json!({"theorems": refs, "fields": "name,runs"}),
         ),
+        post(
+            "/api/v1/theorems/batch",
+            json!({"theorems": refs, "fields": ["name", "doi"]}),
+        ),
         post("/api/v1/theorems/batch", json!({"theorems": []})),
         get("/api/v1/theorems/mathlib/Nat.exists_infinite_primes?fields=used_by,doi"),
         get("/api/v1/theorems/mathlib/Nat.exists_infinite_primes"),
@@ -273,6 +277,12 @@ async fn answers_match_the_generated_schemas() {
         json!(r::VerificationRecord::shape().fields)
     );
     assert_eq!(fields_of("/api/v1/log/head"), Value::Null);
+    // A batch body's fields take a string or an array of the record's field names.
+    assert_eq!(
+        doc["components"]["schemas"]["TheoremBatchBody"]["properties"]["fields"]["anyOf"][0]["anyOf"]
+            [1]["items"]["enum"],
+        json!(r::TheoremRecord::shape().fields)
+    );
     assert_eq!(
         doc["components"]["schemas"]["Submission"]["required"],
         json!(["state", "finished"])

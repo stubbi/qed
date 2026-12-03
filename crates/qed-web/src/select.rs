@@ -17,13 +17,21 @@
 //! decision left, made on the field. [`Shape::of`] reads the marks from the generated schema, and
 //! [`publish`] states them as `required` and removes them from every schema QED publishes.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::marker::PhantomData;
 
-use schemars::JsonSchema;
 use schemars::generate::Contract;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::api::ApiError;
+
+/// The longest `fields` value QED reads, in bytes. Every record's field names together are
+/// shorter, so a longer value names a field twice or one that does not exist; refusing it first
+/// keeps the work a request can cause small, whatever it sends.
+pub const MAX_FIELDS: usize = 1_000;
 
 /// The mark on a type that `fields` selects from; its value names the record in messages.
 const RECORD: &str = "x-record";
@@ -124,8 +132,21 @@ impl Pick {
     /// it is missing or empty. A name the record does not have is refused with the list of those
     /// it has.
     pub fn fields(list: Option<&str>, shape: &Shape) -> Result<Pick, ApiError> {
+        let list = list.unwrap_or_default();
+        if list.len() > MAX_FIELDS {
+            return Err(ApiError::bad_request(
+                format!(
+                    "fields is {} bytes long; QED reads at most {MAX_FIELDS}.",
+                    list.len()
+                ),
+                format!(
+                    "Name each field once, comma-separated. A {} has: {}.",
+                    shape.record,
+                    shape.fields.join(", ")
+                ),
+            ));
+        }
         let names: BTreeSet<String> = list
-            .unwrap_or_default()
             .split(',')
             .map(str::trim)
             .filter(|n| !n.is_empty())
@@ -141,7 +162,11 @@ impl Pick {
                 format!(" {} come in every answer.", words(&shape.always))
             };
             return Err(ApiError::bad_request(
-                format!("There is no field {bad} in a {}.", shape.record),
+                format!(
+                    "There is no field {} in a {}.",
+                    crate::util::clip(bad, 60),
+                    shape.record
+                ),
                 format!(
                     "fields takes a comma-separated list of: {}.{always}",
                     shape.fields.join(", ")
@@ -217,10 +242,16 @@ pub fn words<S: AsRef<str>>(names: &[S]) -> String {
 }
 
 /// Up to three names close to `name`: one holds the other, or they differ in at most two letters.
+/// Names whose lengths differ by more than two cannot be two edits apart, so the edit distance
+/// runs only on names of about the same length as the field names.
 fn near(name: &str, names: &[String]) -> Vec<Value> {
     names
         .iter()
-        .filter(|n| n.contains(name) || name.contains(n.as_str()) || distance(name, n) <= 2)
+        .filter(|n| {
+            n.contains(name)
+                || name.contains(n.as_str())
+                || (name.len().abs_diff(n.len()) <= 2 && distance(name, n) <= 2)
+        })
         .take(3)
         .map(|n| Value::String(n.clone()))
         .collect()
@@ -244,6 +275,61 @@ fn distance(a: &str, b: &str) -> usize {
         }
     }
     row[b.len()]
+}
+
+/// The `fields` of a request body: a comma-separated string, as the query parameter takes it, or
+/// an array of the field names of a `T` record. Its schema lists those names.
+#[derive(Debug, Clone, Default)]
+pub struct FieldNames<T> {
+    /// The names, comma-separated.
+    pub list: String,
+    record: PhantomData<T>,
+}
+
+/// The list a request body's `fields` holds, if it has one.
+pub fn names_of<T>(fields: &Option<FieldNames<T>>) -> Option<&str> {
+    fields.as_ref().map(|f| f.list.as_str())
+}
+
+impl<'de, T> Deserialize<'de> for FieldNames<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Either {
+            Text(String),
+            Names(Vec<String>),
+        }
+        let list = match Either::deserialize(d).map_err(|_| {
+            serde::de::Error::custom("fields must be a string or an array of field names")
+        })? {
+            Either::Text(t) => t,
+            Either::Names(n) => n.join(","),
+        };
+        Ok(FieldNames {
+            list,
+            record: PhantomData,
+        })
+    }
+}
+
+impl<T: Selectable> JsonSchema for FieldNames<T> {
+    fn schema_name() -> Cow<'static, str> {
+        format!("FieldsOf{}", T::schema_name()).into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": format!("The fields of each {} to send: a comma-separated string or an array of names. Every field when left out.", T::shape().record),
+            "anyOf": [
+                {"type": "string", "maxLength": MAX_FIELDS},
+                {"type": "array", "items": {"type": "string", "enum": T::shape().fields}}
+            ]
+        })
+    }
 }
 
 /// What a published schema requires of a record.
@@ -347,6 +433,8 @@ mod tests {
         b: String,
     }
 
+    crate::selectable!(Thing);
+
     #[test]
     fn the_shape_comes_from_the_marks() {
         let s = Shape::of::<Thing>();
@@ -394,6 +482,44 @@ mod tests {
             "fields takes a comma-separated list of: extra, name, score, status. score and status come in every answer."
         );
         assert_eq!(e.did_you_mean(), [json!("status")]);
+    }
+
+    #[test]
+    fn a_long_fields_value_is_refused_before_any_matching() {
+        let s = Shape::of::<Thing>();
+        // One unknown name of 2 MB: refused by its length, without an edit distance.
+        let huge = "x".repeat(2_000_000);
+        let t = std::time::Instant::now();
+        let e = Pick::fields(Some(&huge), &s).expect_err("too long");
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(100),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(
+            e.message,
+            "fields is 2000000 bytes long; QED reads at most 1000."
+        );
+        assert!(e.message.len() < 200 && e.next.contains("extra, name, score, status"));
+        // Just under the bound, an unknown name is echoed cut short and matched cheaply.
+        let long = "y".repeat(MAX_FIELDS);
+        let e = Pick::fields(Some(&long), &s).expect_err("unknown");
+        assert!(e.message.len() < 120, "{}", e.message);
+        assert!(e.did_you_mean().is_empty());
+    }
+
+    #[test]
+    fn body_fields_take_a_string_or_an_array() {
+        let a: FieldNames<Thing> = serde_json::from_value(json!("name, extra")).expect("string");
+        assert_eq!(a.list, "name, extra");
+        let b: FieldNames<Thing> = serde_json::from_value(json!(["name", "extra"])).expect("array");
+        assert_eq!(b.list, "name,extra");
+        assert!(serde_json::from_value::<FieldNames<Thing>>(json!(3)).is_err());
+        let schema = crate::openapi::marked::<FieldNames<Thing>>(Contract::Deserialize);
+        assert_eq!(
+            schema["anyOf"][1]["items"]["enum"],
+            json!(["extra", "name", "score", "status"])
+        );
     }
 
     #[test]

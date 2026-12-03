@@ -21,7 +21,7 @@ use crate::pages::run::head_valid;
 use crate::pisa::CheckRequest;
 use crate::ratelimit::{self, Decision};
 use crate::responses as r;
-use crate::select::{Pick, Selectable, Shape};
+use crate::select::{self, FieldNames, Pick, Selectable, Shape};
 use crate::state::{AppState, Shared};
 use crate::submit::{self, Invalid, Via};
 use crate::util;
@@ -197,6 +197,18 @@ impl ApiError {
 
 impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
+        // A value Postgres cannot store as text (a NUL character) is the request's fault, and
+        // sending it again cannot help. The inputs are checked before any query; this is the
+        // net under those checks.
+        if let sqlx::Error::Database(db) = &e
+            && matches!(db.code().as_deref(), Some("22021" | "22P05"))
+        {
+            tracing::warn!(error = %e, "a request held text Postgres refused");
+            return ApiError::bad_request(
+                "A value in the request holds a character QED cannot read, such as NUL.",
+                "Send names, statements and queries without control characters.",
+            );
+        }
         tracing::error!(error = %e, "database error in the API");
         let mut a = ApiError::unavailable(
             "The registry database did not answer.",
@@ -308,7 +320,17 @@ fn fields_of(q: &FieldsQuery, shape: &Shape) -> Result<Pick, ApiError> {
     Pick::fields(q.fields.as_deref(), shape)
 }
 
-/// Count reads against the read limit and add the rate-limit headers to every API response.
+/// The `POST` endpoints that read. Each counts one read before its body is read, as a `GET`
+/// does, so that no body, however long or wrong, is read for free. A batch counts its other items
+/// once it knows how many it has.
+pub const READ_POSTS: &[&str] = &[
+    "/statements/find",
+    "/statements/find/batch",
+    "/theorems/batch",
+];
+
+/// Count reads against the read limit and add the rate-limit headers to every API response. A
+/// batch sets its own headers, counted after this one, and they are kept.
 pub async fn read_limits(
     State(st): State<Shared>,
     Peer(peer): Peer,
@@ -316,20 +338,97 @@ pub async fn read_limits(
     next: Next,
 ) -> Response {
     let ip = client_ip(req.headers(), peer, st.cfg.trust_proxy);
-    if req.method() == Method::GET || req.method() == Method::HEAD {
+    let path = req.uri().path();
+    let path = path.strip_prefix("/api/v1").unwrap_or(path);
+    let reads = req.method() == Method::GET
+        || req.method() == Method::HEAD
+        || (req.method() == Method::POST && READ_POSTS.contains(&path));
+    if reads {
         let d = st.limiter.hit(ratelimit::READ, &ip);
         if !d.allowed {
             return ApiError::limited(&d, "reads a minute").into_response();
         }
         let mut resp = next.run(req).await;
         for (k, v) in d.headers() {
-            if let Ok(v) = HeaderValue::from_str(&v) {
+            if !resp.headers().contains_key(k)
+                && let Ok(v) = HeaderValue::from_str(&v)
+            {
                 resp.headers_mut().insert(k, v);
             }
         }
         return resp;
     }
     next.run(req).await
+}
+
+/// The longest project slug QED looks up.
+pub const MAX_SLUG: usize = 200;
+/// The longest theorem name QED looks up, far longer than any Lean name QED holds.
+pub const MAX_NAME: usize = 1_000;
+/// The longest search query QED reads.
+pub const MAX_QUERY: usize = 300;
+/// The largest request body QED reads: axum's default limit for JSON bodies.
+pub const MAX_BODY_MB: usize = 2;
+
+/// Refuse text that Postgres cannot take (a NUL character) or that is longer than `max` bytes,
+/// before any query or search runs on it. `what` names the input in the message.
+pub fn text_in(what: &str, value: &str, max: usize, next: &str) -> Result<(), ApiError> {
+    if value.contains('\0') {
+        return Err(ApiError::bad_request(
+            format!("{what} holds a NUL character."),
+            format!("No Lean name, slug or statement holds one. {next}"),
+        ));
+    }
+    if value.len() > max {
+        return Err(ApiError::bad_request(
+            format!(
+                "{what} is {} bytes long; QED reads at most {max}.",
+                value.len()
+            ),
+            next.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The error for a JSON body QED cannot read. `example` shows the body it expects.
+pub fn body_error(e: axum::extract::rejection::JsonRejection, example: &str) -> ApiError {
+    if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return ApiError::bad_request(
+            format!("The body is larger than {MAX_BODY_MB} MB, the most QED reads."),
+            format!(
+                "Send at most {MAX_BODY_MB} MB in one request: split a batch into smaller ones."
+            ),
+        );
+    }
+    ApiError::bad_request(
+        format!("The body is not the JSON QED expects: {}", e.body_text()),
+        example,
+    )
+}
+
+/// The API's answer to a method a route does not take, such as `GET` on a batch: a JSON error
+/// that names the methods it takes.
+pub async fn method_not_allowed(
+    method: Method,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+) -> ApiError {
+    let path = uri.path();
+    let takes = crate::openapi::methods_for(path);
+    let template = takes
+        .first()
+        .map(|(_, t)| t.to_string())
+        .unwrap_or_else(|| path.to_string());
+    let methods: Vec<String> = takes.iter().map(|(m, _)| m.to_uppercase()).collect();
+    ApiError::new(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        format!("{template} does not take {method}."),
+        format!(
+            "Send {} {template}. GET /api/openapi.json describes every endpoint.",
+            methods.join(" or ")
+        ),
+    )
 }
 
 /// The query parameters each endpoint takes. Any other parameter is refused, so that a typo such
@@ -379,9 +478,12 @@ pub async fn known_params(path: MatchedPath, req: Request, next: Next) -> Respon
                     .filter(|a| a.contains(k.as_ref()) || k.contains(*a))
                     .map(|a| Value::String(a.to_string()))
                     .collect();
-                return ApiError::bad_request(format!("Unknown parameter {k}."), next_step)
-                    .suggest(near)
-                    .into_response();
+                return ApiError::bad_request(
+                    format!("Unknown parameter {}.", util::clip(&k, 60)),
+                    next_step,
+                )
+                .suggest(near)
+                .into_response();
             }
         }
     }
@@ -511,6 +613,12 @@ pub fn parse_date(name: &str, v: &str) -> Result<chrono::DateTime<chrono::Utc>, 
 
 /// The project a caller named, in any letter case, or a 404 that suggests near slugs.
 pub async fn resolve_project(st: &AppState, slug: &str) -> Result<registry::Project, ApiError> {
+    text_in(
+        "The project",
+        slug,
+        MAX_SLUG,
+        "GET /api/v1/projects lists every project's slug.",
+    )?;
     if let Some(p) = registry::project_any_case(&st.db, slug).await? {
         return Ok(p);
     }
@@ -538,6 +646,12 @@ pub async fn theorem_page(
 ) -> Result<TheoremPage, ApiError> {
     let limit = limit_of(req.limit, default_limit)?;
     let q = some(&req.q).unwrap_or("").to_string();
+    text_in(
+        "The query",
+        &q,
+        MAX_QUERY,
+        "Search with fewer words, or ask POST /api/v1/statements/find about a whole statement.",
+    )?;
     if let Some(s) = some(&req.status)
         && !read::LISTED.contains(&s)
     {
@@ -884,11 +998,22 @@ pub async fn theorem_json(
     name: &str,
     pick: &Pick,
 ) -> Result<r::TheoremRecord, ApiError> {
+    theorem_name_in(name)?;
     let p = resolve_project(st, project).await?;
     let Some(t) = theorems::detail(&st.db, &format!("{}/{name}", p.slug)).await? else {
         return Err(no_theorem(st, &p.slug, name).await?);
     };
     theorem_record(st, t, pick).await
+}
+
+/// Refuse a theorem name QED cannot look up, before the lookup and the search for near names.
+fn theorem_name_in(name: &str) -> Result<(), ApiError> {
+    text_in(
+        "The name",
+        name,
+        MAX_NAME,
+        "Give the full Lean name, such as Nat.Prime.two_le.",
+    )
 }
 
 /// The error for a theorem a project does not have, with up to three near names.
@@ -1218,9 +1343,9 @@ pub struct TheoremBatchBody {
     /// 1 to 100 theorems, each by project and name.
     #[schemars(length(min = 1, max = 100))]
     pub theorems: Vec<TheoremName>,
-    /// Comma-separated fields of each record, as the `fields` parameter of
+    /// The fields of each record, as the `fields` parameter of
     /// GET /api/v1/theorems/{project}/{name} names them. Every field when left out.
-    pub fields: Option<String>,
+    pub fields: Option<FieldNames<r::TheoremRecord>>,
 }
 
 /// Refuse a batch with no items or more than `max`, before it counts against a limit.
@@ -1240,21 +1365,16 @@ fn batch_size(n: usize, max: usize, what: &str, example: &str) -> Result<(), Api
     Ok(())
 }
 
-/// Count a batch of `n` against the caller's limit: one read each over REST; over MCP one request
-/// each, the HTTP request that carries the call already counted.
+/// Count a batch of `n` against the caller's limit: one read each over REST, one request each over
+/// MCP. The HTTP request that carries the batch has counted one already (`read_limits`,
+/// `mcp_dispatch`), so the batch counts the other `n - 1`.
 fn charge(st: &AppState, ip: &str, n: usize, via: Via) -> Result<Decision, ApiError> {
-    let (limit, extra, unit, what) = match via {
-        Via::Mcp => (
-            ratelimit::MCP,
-            n.saturating_sub(1),
-            "requests",
-            "MCP requests a minute",
-        ),
-        _ => (ratelimit::READ, n, "reads", "reads a minute"),
+    let (limit, unit, what) = match via {
+        Via::Mcp => (ratelimit::MCP, "requests", "MCP requests a minute"),
+        _ => (ratelimit::READ, "reads", "reads a minute"),
     };
-    let d = st
-        .limiter
-        .hit_n(limit, ip, u32::try_from(extra).unwrap_or(u32::MAX));
+    let extra = u32::try_from(n.saturating_sub(1)).unwrap_or(u32::MAX);
+    let d = st.limiter.hit_n(limit, ip, extra);
     if !d.allowed {
         return Err(ApiError::limited_batch(&d, n, unit, what));
     }
@@ -1293,7 +1413,7 @@ pub async fn theorem_batch(
         }
         let found = match resolve_project(st, &t.project).await {
             Ok(p) => Ok(p.slug),
-            Err(e) if e.code == "not_found" => Err(r::ItemError {
+            Err(e) if e.code == "not_found" || e.code == "bad_request" => Err(r::ItemError {
                 error: e.detail(via),
             }),
             Err(e) => return Err(e),
@@ -1302,7 +1422,9 @@ pub async fn theorem_batch(
     }
     let slug = |t: &TheoremName| -> Option<String> {
         match projects.get(t.project.as_str()) {
-            Some(Ok(p)) if !t.name.trim().is_empty() => Some(format!("{p}/{}", t.name)),
+            Some(Ok(p)) if !t.name.trim().is_empty() && theorem_name_in(&t.name).is_ok() => {
+                Some(format!("{p}/{}", t.name))
+            }
             _ => None,
         }
     };
@@ -1318,11 +1440,14 @@ pub async fn theorem_batch(
         // An empty project is never looked up, so it has no entry in `projects`.
         let answer = match projects.get(t.project.as_str()) {
             Some(Err(e)) => r::TheoremAnswer::Refused(e.clone()),
-            Some(Ok(p)) if !t.name.trim().is_empty() => match slug(t).and_then(|s| found.get(&s)) {
-                Some(detail) => r::TheoremAnswer::Found(Box::new(
-                    theorem_record(st, detail.clone(), pick).await?,
-                )),
-                None => refuse(no_theorem(st, p, &t.name).await?),
+            Some(Ok(p)) if !t.name.trim().is_empty() => match theorem_name_in(&t.name) {
+                Err(e) => refuse(e),
+                Ok(()) => match slug(t).and_then(|s| found.get(&s)) {
+                    Some(detail) => r::TheoremAnswer::Found(Box::new(
+                        theorem_record(st, detail.clone(), pick).await?,
+                    )),
+                    None => refuse(by_name(no_theorem(st, p, &t.name).await?)),
+                },
             },
             _ => refuse(ApiError::bad_request(
                 "A reference needs a project and a name.",
@@ -1332,6 +1457,19 @@ pub async fn theorem_batch(
         items.push(answer);
     }
     Ok((r::TheoremBatch { items }, d))
+}
+
+/// The error with each theorem it suggests named by project and name only: a batch of misses would
+/// otherwise carry three full references for each.
+fn by_name(mut e: ApiError) -> ApiError {
+    if let Some(h) = e.hints.as_mut() {
+        for v in h.did_you_mean.iter_mut() {
+            if let Value::Object(o) = v {
+                o.retain(|k, _| k == "project" || k == "name");
+            }
+        }
+    }
+    e
 }
 
 /// Keep the picked fields of each record of a theorem batch.
@@ -1360,12 +1498,12 @@ pub async fn post_theorem_batch(
     body: Result<Json<TheoremBatchBody>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult {
     let Json(b) = body.map_err(|e| {
-        ApiError::bad_request(
-            format!("The body is not the JSON QED expects: {}", e.body_text()),
+        body_error(
+            e,
             "Send {\"theorems\": [{\"project\": \"mathlib\", \"name\": \"Nat.Prime.two_le\"}]} with Content-Type: application/json, and fields if you want fewer fields.",
         )
     })?;
-    let pick = Pick::fields(b.fields.as_deref(), r::TheoremRecord::shape())?;
+    let pick = Pick::fields(select::names_of(&b.fields), r::TheoremRecord::shape())?;
     let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
     let (batch, d) = theorem_batch(&st, &b.theorems, &pick, Via::Api, &ip).await?;
     if pick == Pick::Full {
@@ -1885,6 +2023,12 @@ pub async fn get_source(
     ApiQuery(q): ApiQuery<FieldsQuery>,
 ) -> ApiResult {
     let pick = fields_of(&q, r::Source::shape())?;
+    text_in(
+        "The source id",
+        &id,
+        MAX_SLUG,
+        "GET /api/v1/sources lists every source's id.",
+    )?;
     match registry::source(&st.db, &id).await? {
         Some(s) => picked(source_json(&st, &s), &pick, trim_record::<r::Source>),
         None => Err(ApiError::not_found(
@@ -2067,8 +2211,8 @@ pub async fn post_submission(
     body: Result<Json<SubmissionBody>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult {
     let Json(b) = body.map_err(|e| {
-        ApiError::bad_request(
-            format!("The body is not the JSON QED expects: {}", e.body_text()),
+        body_error(
+            e,
             "Send Content-Type: application/json with kind and its fields.",
         )
     })?;
@@ -2271,8 +2415,8 @@ pub async fn post_check(
     body: Result<Json<CheckRequest>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult {
     let Json(req) = body.map_err(|e| {
-        ApiError::bad_request(
-            format!("The body is not the JSON QED expects: {}", e.body_text()),
+        body_error(
+            e,
             "Send {\"code\": \"<Lean file>\"} with Content-Type: application/json.",
         )
     })?;
@@ -2483,6 +2627,12 @@ pub async fn find_statement_json(
             "Send the SHA-256 of the exported type, as theorem records give it in type_sha256.",
         ));
     }
+    if statement.is_some_and(|s| s.contains('\0')) {
+        return Err(ApiError::bad_request(
+            "The statement holds a NUL character.",
+            "Send the statement as Lean prints it; no Lean statement holds a NUL character.",
+        ));
+    }
     if statement.is_some_and(|s| s.len() > 20_000) {
         return Err(ApiError::bad_request(
             "The statement is longer than 20,000 characters.",
@@ -2575,27 +2725,23 @@ fn statement_answer(
     }
 }
 
-/// `POST /api/v1/statements/find`. A read like `GET`: it counts one against the read limit.
+/// `POST /api/v1/statements/find`. A read like `GET`: `read_limits` counts it.
 pub async fn post_find_statement(
     State(st): State<Shared>,
-    Peer(peer): Peer,
-    headers: HeaderMap,
     body: Result<Json<FindBody>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult {
-    let Json(b) = body.map_err(|e| ApiError::bad_request(format!("The body is not the JSON QED expects: {}", e.body_text()), "Send {\"statement\": \"...\"} or {\"type_sha256\": \"...\"} with Content-Type: application/json."))?;
+    let Json(b) = body.map_err(|e| {
+        body_error(
+            e,
+            "Send {\"statement\": \"...\"} or {\"type_sha256\": \"...\"} with Content-Type: application/json.",
+        )
+    })?;
     let pick = Pick::fields(b.fields.as_deref(), r::MatchedItem::shape())?;
-    let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
-    let d = st.limiter.hit(ratelimit::READ, &ip);
-    if !d.allowed {
-        return Err(ApiError::limited(&d, "reads a minute"));
-    }
     let m = find_statement_json(&st, &b).await?;
-    if pick == Pick::Full {
-        return uncached(m, &d);
-    }
-    let mut v = json_of(m)?;
-    trim_matches(&pick, &mut v);
-    uncached(v, &d)
+    let mut r = picked(m, &pick, trim_matches)?;
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(r)
 }
 
 /// `GET /api/v1/statements/find?statement=…` or `?type_sha256=…`
@@ -2632,9 +2778,9 @@ pub struct StatementBatchBody {
     /// Similar statements per answer: 1 to 50, 3 by default.
     #[schemars(range(min = 1, max = 50))]
     pub limit: Option<i64>,
-    /// Comma-separated fields of each theorem, as for `POST /api/v1/statements/find`. Every
-    /// field when left out.
-    pub fields: Option<String>,
+    /// The fields of each theorem, as for `POST /api/v1/statements/find`. Every field when left
+    /// out.
+    pub fields: Option<FieldNames<r::MatchedItem>>,
 }
 
 /// Similar statements per answer of a batch when the caller names no limit: fewer than alone, so
@@ -2696,12 +2842,12 @@ pub async fn post_statement_batch(
     body: Result<Json<StatementBatchBody>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult {
     let Json(b) = body.map_err(|e| {
-        ApiError::bad_request(
-            format!("The body is not the JSON QED expects: {}", e.body_text()),
+        body_error(
+            e,
             "Send {\"statements\": [{\"statement\": \"theorem t (n : ℕ) : n + 0 = n\"}]} with Content-Type: application/json, and limit or fields if you want.",
         )
     })?;
-    let pick = Pick::fields(b.fields.as_deref(), r::MatchedItem::shape())?;
+    let pick = Pick::fields(select::names_of(&b.fields), r::MatchedItem::shape())?;
     let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
     let (batch, d) = statement_batch(&st, &b.statements, b.limit, Via::Api, &ip).await?;
     if pick == Pick::Full {
