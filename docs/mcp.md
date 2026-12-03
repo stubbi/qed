@@ -26,7 +26,7 @@ Theorem records and search items carry `polarity`. `disproof` means QED verified
 statement `name` refers to does not hold: `statement` is its negation, and `status: verified` is
 the status of the disproof. An agent reports it as "a disproof of `name`", never as `name`
 verified. With `detail: "full"`, `summary` says what QED verified and when in one sentence. Every
-theorem carries `polarity` whatever `detail` says, and the MCP `instructions` and the
+theorem record and list item carries `polarity` whatever `detail` says, and the MCP `instructions` and the
 `search_theorems`, `get_theorem` and `find_statement` descriptions explain it. Resources
 (`resources/list`) describe each theorem with the `summary` sentence.
 
@@ -37,7 +37,7 @@ Lists (`search_theorems`, `list_project_theorems`, `find_statement`, `find_state
 `get_theorems`, `list_projects`) are concise unless asked otherwise; `get_theorem`,
 `get_verification`, `get_project` and `get_submission` are full.
 
-Since issue #7 the list tools answer concise items. Pass `detail: "full"` for the earlier shape,
+Since December 2026 the list tools answer concise items. Pass `detail: "full"` for the earlier shape,
 with `slug`, `api_url`, `verification`, `summary`, the dates and kernel counts (and a project's
 repository, licence, source, commit and toolchain). A client that reads `items[].verification.id`
 or `summary` from `search_theorems` must pass it.
@@ -49,8 +49,8 @@ verification has `id`, `url`, `result`, `reason`, `finished_at`, `subject`, `ker
 and `poll_after_seconds`. A concise project has `slug`, `name`, `page`, `verified_theorems`,
 `conditional` and `last_verified_at`. A concise submission has `state`, `finished`, `reason`,
 `queue_position`, `poll_after_seconds`, `running`, `listed` and `not_listed`. A concise answer of
-`find_statement` leaves out `note`. Every shape keeps the status, the date of the run behind it
-and `polarity`. The description of each tool's `detail` argument lists what `concise` sends; it is
+`find_statement` leaves out `note`. Every record keeps its status and the date of the run behind
+it, and every theorem record and list item its `polarity`. The description of each tool's `detail` argument lists what `concise` sends; it is
 generated from the same marks on the Rust types as the output schema
 (`crates/qed-web/src/select.rs`), and `crates/qed-web/tests/batch_reads.rs` fails when this
 paragraph or the skill leaves out a concise field. The REST API offers the same records with

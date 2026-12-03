@@ -1322,6 +1322,32 @@ fn concise_fields_agree_and_the_docs_name_them() {
     assert_eq!(item.always, record.always);
     let mcp = include_str!("../../../docs/mcp.md");
     let skill = include_str!("../../../skill/qed/SKILL.md");
+    let api = include_str!("../../../docs/api.md");
+    for (doc, text) in [
+        ("docs/mcp.md", mcp),
+        ("skill/qed/SKILL.md", skill),
+        ("docs/api.md", api),
+    ] {
+        assert!(
+            !text.contains("issue #7"),
+            "{doc} dates a change by an issue"
+        );
+    }
+    // docs/api.md names what each record keeps whatever fields names.
+    for shape in [
+        item,
+        r::VerificationRecord::shape(),
+        r::LogEntry::shape(),
+        r::Submission::shape(),
+    ] {
+        for f in &shape.always {
+            assert!(
+                api.contains(&format!("`{f}`")),
+                "docs/api.md does not name {f}, which a {} always sends",
+                shape.record
+            );
+        }
+    }
     let detail = mcp
         .split("## Detail")
         .nth(1)

@@ -95,10 +95,10 @@ its status and the date of the run behind it whatever `fields` names: a theorem 
 `checked_at` and `polarity`, a verification `result` and `finished_at`, a log entry `result` and
 `logged_at`, a submission `state` and `finished` (and each theorem it names carries `status` and
 `checked_at`). The list around the records (`total`, `next_cursor`, a statement's `answer`) stays
-whole. `fields` selects top-level fields only, and is at most 1,000 bytes long. `/api/v1/log/head`,
+whole. `fields` selects top-level fields only, and is at most 1,000 characters long. `/api/v1/log/head`,
 `/api/v1/status` and `/api/v1/version` do not take it: they are small, and the head's shape is
 shared with the head inside every verification. The OpenAPI document lists each record's fields in
-the enum of its `fields` parameter, generated from the type QED sends. Since issue #7 its record
+the enum of its `fields` parameter, generated from the type QED sends. Since December 2026 its record
 schemas require only the fields each record always sends, because `fields` may leave out any
 other; without `fields` every field is sent, as before.
 
@@ -127,8 +127,10 @@ the answer to a submission whose fields fail their checks.
 reference, in the order sent: the record, the same one `GET /api/v1/theorems/{project}/{name}`
 gives, or `{"error": {"code", "message", "next"}}` for a reference QED has no theorem for, with
 `did_you_mean` where QED can tell, each suggestion by `project` and `name`. A project is found in
-any letter case, as everywhere. A project slug longer than 200 bytes, a name longer than 1,000, or
-one holding a NUL character answers that reference's `bad_request`; the others are answered.
+any letter case, as everywhere. A project slug longer than 200 characters, a name longer than
+1,000, or one holding a NUL character answers that reference's `bad_request`; the others are
+answered. A miss longer than a search query searches near names with its last parts, and `next`
+names that same search.
 
 ```console
 $ curl -s -X POST http://127.0.0.1:8791/api/v1/theorems/batch -H 'content-type: application/json' \
@@ -284,16 +286,16 @@ $ curl -s -X POST http://127.0.0.1:8791/api/v1/submissions -H 'content-type: app
   witness runs an hour. Every `GET`, and every `POST` to `/statements/find`, `/statements/find/batch`
   and `/theorems/batch`, counts one read before QED reads its body. A batch counts one read per
   reference or statement, the one its request counted included, so 100 references cost what 100
-  calls of
-  `GET /api/v1/theorems/{project}/{name}` cost. The server does no more work for them: one query
+  calls of `GET /api/v1/theorems/{project}/{name}` cost. The server does no more work for them: one query
   reads every record of a theorem batch, and a record's other queries (its runs, dependencies, the
   theorems that use it, its DOI and model reviews) run only for the fields asked for; a statement
   batch runs the lookup of `statements/find` once per statement, one after the other. A batch that
   does not fit in what is left of the minute is refused whole with 429, takes nothing beyond its
   request's one read, and its message says how many reads are left. A search query (`q`) is at most
-  300 bytes. A request body is at most 2 MB. Every response carries `RateLimit-Limit`,
-  `RateLimit-Remaining` and `RateLimit-Reset`; a 429 adds `Retry-After`. Each server process counts
-  on its own, so with two replicas a client can get up to twice a limit.
+  300 characters, as the schema's `maxLength` counts them. A request body is at most 2 MB. Every
+  response carries `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`; a 429 adds
+  `Retry-After`. Each server process counts on its own, so with two replicas a client can get up to
+  twice a limit.
 - GET answers any origin (`Access-Control-Allow-Origin: *`). POST carries no CORS headers.
 
 ## PISA

@@ -53,7 +53,7 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
 Lists (`search_theorems`, `list_project_theorems`, `find_statement`, `find_statements`,
 `get_theorems`, `list_projects`) answer with concise records. A concise theorem has `project`,
 `name`, `url` (its page), `statement`, `status`, `checked_at`, `polarity` and
-`nonstandard_axioms`. Since issue #7 this is the default for lists: pass `detail: "full"` for the
+`nonstandard_axioms`. Since December 2026 this is the default for lists: pass `detail: "full"` for the
 earlier shape, with `slug`, `verification.id`, `summary`, the dates and kernel counts.
 `get_theorem`, `get_verification`, `get_project` and `get_submission` are full unless you pass
 `detail: "concise"`.
