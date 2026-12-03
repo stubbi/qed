@@ -125,7 +125,8 @@ guesses a package name. A run made before QED recorded it, or a lakefile whose n
 read, has `package`, `require_toml`, `require_lean` and `update` null, and `note` says where to
 find the name. They are null too when the project has no repository address. In `require_lean` a
 name is bare when Lean reads it as an identifier, and in `«»` otherwise, for example
-`require «lean4-example»`. `update` is quoted for a POSIX shell. In `check`, a theorem name of one
+`require «lean4-example»`. It is in `«»` always for a toolchain whose tokens QED has not listed
+(`crates/qed-web/src/shell.rs`), since QED cannot tell there whether the name is a token. `update` is quoted for a POSIX shell. In `check`, a theorem name of one
 part is always in `«»`, since a library the file imports may make any word a token.
 
 `lean_toolchain` is the toolchain QED verified the project with, which is the line in the
