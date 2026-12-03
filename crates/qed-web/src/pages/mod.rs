@@ -158,7 +158,7 @@ pub struct Mark {
     pub counts: bool,
 }
 
-/// The six marks of a run, from its kernels record.
+/// The marks of a run, one per kernel, from its kernels record.
 pub fn marks(kernels_json: &serde_json::Value) -> Vec<Mark> {
     kernels::from_json(kernels_json).iter().map(mark).collect()
 }

@@ -80,11 +80,13 @@ fn wordmark(x: f32, y: f32, size: f32) -> String {
     )
 }
 
-/// Six marks with their names under them. An advisory kernel's mark is faint: it does not decide.
+/// One mark per kernel with its name under it, six or more across the card. An advisory kernel's
+/// mark is faint: it does not decide.
 fn strip(x: f32, y: f32, verdicts: &[(String, &'static str, bool)]) -> String {
     let mut s = String::new();
+    let gap = (1040.0 / verdicts.len().max(6) as f32).min(158.0);
     for (i, (name, class, counts)) in verdicts.iter().enumerate() {
-        let cx = x + i as f32 * 158.0;
+        let cx = x + i as f32 * gap;
         let (fill, stroke, extra) = match *class {
             "acc" => (INK, INK, String::new()),
             "rej" => (

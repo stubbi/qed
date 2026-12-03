@@ -91,8 +91,12 @@ async fn a_disproof_says_so_everywhere_and_advisory_kernels_do_not_count() {
     );
     assert!(
         page.body
-            .contains("2 of 2 counted kernels accepted; 4 advisory kernels also ran"),
-        "verdict line counts counted kernels"
+            .contains("2 of 2 counted kernels accepted; 5 advisory kernels also ran"),
+        "verdict line counts counted kernels, and every advisory kernel that ran"
+    );
+    assert!(
+        page.body.contains("<b>Lean default 4.36</b>"),
+        "v4.36's Lean kernel has its own verdict on the page"
     );
     assert!(page.body.contains("class=\"k acc adv\""), "advisory marks");
 
@@ -117,10 +121,18 @@ async fn a_disproof_says_so_everywhere_and_advisory_kernels_do_not_count() {
         (
             &serde_json::json!(2),
             &serde_json::json!(2),
-            &serde_json::json!(4)
+            &serde_json::json!(5)
         ),
         "{v}"
     );
+    let names: Vec<&str> = v["kernel_verdicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 7, "one verdict per kernel that ran: {names:?}");
+    assert!(names.contains(&"Lean default 4.36"), "{names:?}");
     let counted: Vec<bool> = v["kernel_verdicts"]
         .as_array()
         .unwrap()

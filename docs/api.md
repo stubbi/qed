@@ -68,7 +68,10 @@ $ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_prim
 
 `kernel_verdicts` has one item per kernel of the run, with `counts: false` for an advisory kernel.
 Which kernels count depends on the Lean version: all six on Lean 4.36 and later; Lean 4.33.1's own
-kernel and lean4lean on Lean 4.33.1, where the Lean 4.36 kernels run as advisory kernels.
+kernel and lean4lean on Lean 4.33.1, where the five Lean 4.36 kernels run as advisory kernels. A
+Lean 4.33.1 run therefore has seven items: Lean 4.33.1's kernel takes the "Lean default" place, and
+Lean 4.36's own kernel follows the six as "Lean default 4.36". `kernels_advisory` counts every
+advisory kernel that ran.
 
 Every theorem record carries `status` and the date of the run behind it, and a `note` that QED checked
 the Lean statement and nothing about its informal meaning.
