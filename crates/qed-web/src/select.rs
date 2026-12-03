@@ -188,6 +188,16 @@ impl Pick {
                 listed,
             ));
         }
+        if names.iter().any(|n| n.trim().is_empty()) {
+            return Err(ApiError::bad_request("fields holds an empty name.", listed));
+        }
+        let mut seen = BTreeSet::new();
+        if let Some(twice) = names.iter().find(|n| !seen.insert(n.as_str())) {
+            return Err(ApiError::bad_request(
+                format!("fields names {} twice.", crate::util::clip(twice, 60)),
+                listed,
+            ));
+        }
         if let Some(bad) = names.iter().find(|n| n.contains(',')) {
             return Err(ApiError::bad_request(
                 format!(
@@ -294,6 +304,10 @@ pub fn words<S: AsRef<str>>(names: &[S]) -> String {
 /// Names whose lengths in characters differ by more than two cannot be two edits apart, so the
 /// edit distance runs only on names of about the same length as the field names.
 fn near(name: &str, names: &[String]) -> Vec<Value> {
+    // Every name holds the empty one; none is close to it.
+    if name.trim().is_empty() {
+        return vec![];
+    }
     let len = name.chars().count();
     names
         .iter()
@@ -581,6 +595,17 @@ mod tests {
         assert_eq!(e.message, "fields names 5 fields; a thing has 4.");
         let e = pick(json!(["nmae"])).expect_err("unknown");
         assert_eq!(e.did_you_mean(), [json!("name")]);
+        // An empty name is its own error, with no field offered as close (review round 4, R4-2).
+        for empty in [json!([""]), json!(["name", "  "])] {
+            let e = pick(empty).expect_err("an empty name");
+            assert_eq!(e.message, "fields holds an empty name.");
+            assert!(e.did_you_mean().is_empty());
+            assert!(e.next.contains("extra, name, score, status"), "{}", e.next);
+        }
+        // Each field once, as the schema's uniqueItems says.
+        let e = pick(json!(["name", "extra", "name"])).expect_err("a name twice");
+        assert_eq!(e.message, "fields names name twice.");
+        assert!(near("", &["status".to_string()]).is_empty());
         assert!(serde_json::from_value::<FieldNames<Thing>>(json!(3)).is_err());
         let schema = crate::openapi::marked::<FieldNames<Thing>>(Contract::Deserialize);
         assert_eq!(
