@@ -156,7 +156,7 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `list_sources` | Where QED reads candidates from |
 | `submit_repository` | Queue a repository at a commit for verification |
 | `get_submission` | Follow a submission |
-| `check_lean` | Check one file without a listing; offered only where a Lean checker runs, not on qed.so at launch |
+| `check_lean` | Check one file without a listing. Offered only where a Lean checker runs; qed.so runs none at launch |
 
 Every tool checks its arguments against its input schema. A wrong type or a value out of range is
 refused with `bad_request`, and `next` lists the arguments the tool takes.
