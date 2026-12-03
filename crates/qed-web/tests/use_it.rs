@@ -142,8 +142,13 @@ async fn a_listed_theorem_shows_how_to_use_it_everywhere() {
         note.contains("your project's lean-toolchain file first")
             && note.contains("at the end of lakefile.toml")
             && note.contains("in lakefile.lean a second one is an error")
-            && note.contains("Run update"),
+            && note.contains("Run update")
+            && note.contains("Lake keeps your revision of it"),
         "{u}"
+    );
+    assert!(
+        html.contains("If your project already requires a package that Mathlib depends on, Lake keeps your revision"),
+        "says what happens to a package both projects require"
     );
     let (project, name) = SLUG.split_once('/').expect("slug");
     assert_eq!(
@@ -325,6 +330,8 @@ async fn pairs_projects_without_a_repository_and_unlisted_theorems() {
     assert!(html.contains("QED verified QED development examples at this commit with <code>"));
     assert!(!html.contains("lean-toolchain</code> first"));
     assert!(html.contains("Once QED development examples is a dependency of your project"));
+    // Its environment lists no packages, so there is nothing to share.
+    assert!(!html.contains("Lake keeps your revision"));
     let md = a
         .get("/t/qed-dev-examples/QedExamples.add_comm'.md")
         .await

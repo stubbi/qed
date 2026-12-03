@@ -182,6 +182,22 @@ impl Source {
     }
 }
 
+/// Whether the environment QED verified the theorem in lists a package besides the project's own.
+/// A project that already requires such a package keeps its own revision of it when it adds this
+/// one, so the page and the API's note say so.
+pub fn shares_packages(t: &TheoremDetail) -> bool {
+    t.packages
+        .as_ref()
+        .and_then(|p| p.as_object())
+        .is_some_and(|p| {
+            p.keys().any(|k| {
+                !t.lake_package
+                    .as_deref()
+                    .is_some_and(|own| own.eq_ignore_ascii_case(k))
+            })
+        })
+}
+
 /// The lines for a listed theorem. The caller decides that it is listed.
 pub fn for_theorem(t: &TheoremDetail) -> Use {
     lines(&Source::of(t))

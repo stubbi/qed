@@ -107,7 +107,7 @@ $ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_prim
   "check": "#check @Nat.exists_infinite_primes",
   "lean_toolchain": "leanprover/lean4:v4.36.0",
   "library": true,
-  "note": "Put lean_toolchain in your project's lean-toolchain file first. Then add require_toml at the end of lakefile.toml, or require_lean to lakefile.lean, and remove any other entry that requires package: in lakefile.toml Lake would use the last one it reads, and in lakefile.lean a second one is an error. Run update in the project's directory. Write import in a Lean file; check prints the statement."
+  "note": "Put lean_toolchain in your project's lean-toolchain file first. Then add require_toml at the end of lakefile.toml, or require_lean to lakefile.lean, and remove any other entry that requires package: in lakefile.toml Lake would use the last one it reads, and in lakefile.lean a second one is an error. Run update in the project's directory. Write import in a Lean file; check prints the statement. If your project already requires a package listed in environment.packages, Lake keeps your revision of it, which may differ from the one QED verified with."
 }
 
 $ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_primes | jq -r '.use.require_toml'
@@ -130,7 +130,9 @@ part is always in `«»`, since a library the file imports may make any word a t
 
 `lean_toolchain` is the toolchain QED verified the project with, which is the line in the
 project's own `lean-toolchain` file: Lake builds a dependency with your project's Lean version, so
-set it before `update`. `import` or `check` is null when Lean source cannot spell the module or the
+set it before `update`. If your project already requires a package that the theorem's project
+depends on, such as Mathlib, Lake keeps your revision of it, and `note` says so when
+`environment.packages` lists such a package. `import` or `check` is null when Lean source cannot spell the module or the
 name, and `note` then says so. For a challenge and solution pair, `library` is false and every line
 is null: the files are not a library, and `pair_files` or the run's files hold them. A theorem that
 is not listed has `use: null`.

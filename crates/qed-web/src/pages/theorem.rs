@@ -145,6 +145,9 @@ pub struct TheoremPage {
     pub check: String,
     /// How to depend on it from another Lake project (`crate::lake`).
     pub use_it: crate::lake::Use,
+    /// What happens to a package the reader's project requires too, when the environment lists
+    /// packages besides the project's own.
+    pub use_shared: Option<String>,
     /// For a pair: its files, each with a label, a path and the absolute address to read it at.
     pub use_files: Vec<(String, String, String)>,
     pub api_href: String,
@@ -762,6 +765,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         badge_md,
         badge_html,
         check,
+        use_shared: crate::lake::shares_packages(t).then(|| shared_sentence(&t.project_name)),
         use_it,
         use_files,
         api_href: format!(
@@ -1079,6 +1083,9 @@ fn use_markdown(p: &TheoremPage) -> String {
             "Add {} to your Lake project at the commit QED verified, with the entry for the lakefile your project has. The lakefile.toml entry goes at the end of the file. Remove any other entry that requires `{pkg}` first. In lakefile.toml, Lake would use the last one it reads. In lakefile.lean, a second entry is an error.\n\nlakefile.toml:\n\n```toml\n{toml}\n```\n\nlakefile.lean:\n\n```lean\n{lean}\n```\n",
             p.project
         ));
+        if let Some(shared) = &p.use_shared {
+            md.push_str(&format!("\n{shared}\n"));
+        }
         if let Some(up) = &u.update {
             md.push_str(&format!(
                 "\nThen fetch it: run this in your project's directory.\n\n```sh\n{up}\n```\n"
@@ -1119,6 +1126,13 @@ fn use_markdown(p: &TheoremPage) -> String {
         md.push_str(&format!("\n{why}\n"));
     }
     md
+}
+
+/// What happens to a package the reader's project already requires, after the `require` entries.
+fn shared_sentence(project: &str) -> String {
+    format!(
+        "If your project already requires a package that {project} depends on, Lake keeps your revision of that package, which may differ from the one QED verified {project} with. The Environment section lists the revisions QED used."
+    )
 }
 
 /// Escape a string for an HTML attribute; used by the template for data attributes.

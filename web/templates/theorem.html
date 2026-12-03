@@ -194,6 +194,9 @@
   {%- if let Some(lean) = use_it.require_lean %}
   <div><div class="copyrow"><h3>lakefile.lean</h3><button class="small copy" type="button" data-copy="use-lean" aria-label="Copy the require entry for lakefile.lean" hidden>Copy</button></div>
   <pre class="cmd wrapcode" tabindex="0" id="use-lean">{{ lean }}</pre></div>
+  {%- if let Some(shared) = use_shared %}
+  <p>{{ shared }}</p>
+  {%- endif %}
   {%- endif %}
   {%- if let Some(u) = use_it.update %}
   <p>Then fetch it: run this in your project's directory.</p>
