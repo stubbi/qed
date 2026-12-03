@@ -99,7 +99,10 @@ Not done for scale:
   names the tool to call. Project ids match in any letter case.
 
 "Is this proved, and on what evidence" takes `find_statement` (or `search_theorems`), then
-`get_theorem` and `get_verification`.
+`get_theorem` and `get_verification`. "Use it in my project" takes `get_theorem`'s `use`: the
+`require` entries pinned to the verified commit, the `import` and the `lean-toolchain` line, as
+the theorem page shows them. Runs made before QED recorded a project's package name have none, so
+their records give no `require` entry until the project is verified again.
 
 Missing: a project build over REST and MCP, and the status over MCP (issue #32). `fields` selects
 top-level fields only; a step list without commands, or a record's runs without their kernels,

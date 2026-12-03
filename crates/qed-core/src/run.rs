@@ -112,8 +112,10 @@ pub struct StepRecord {
     /// Empty on `Ok`. Otherwise what decided the verdict, in one line, for people.
     pub reason: String,
     pub log: Option<LogRef>,
-    /// What the step produced that later steps or witnesses compare: `export_sha256`,
-    /// `export_bytes`, `olean_sha256`, `declarations_sha256` and the like. Strings and integers only.
+    /// What the step produced: values later steps or witnesses compare (`export_sha256`,
+    /// `export_bytes`, `olean_sha256`, `declarations_sha256`; witnesses compare the keys that end in
+    /// `sha256`), and display data no check reads (`fetch:source`'s `lake_package`). Sealed with
+    /// the rest of the attestation. Strings and integers only.
     pub outputs: BTreeMap<String, Value>,
 }
 

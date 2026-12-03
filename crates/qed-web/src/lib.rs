@@ -10,6 +10,7 @@ mod build_version;
 pub mod api;
 pub mod assets;
 pub mod config;
+pub mod lake;
 pub mod mcp;
 pub mod metrics;
 pub mod net;

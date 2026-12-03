@@ -15,7 +15,7 @@ repository or a fetched package that holds one is refused before the build
 can write files, so the build runs in a sandbox and every module it leaves is checked like the
 project's own.
 
-The trusted side reads exactly three things:
+The trusted side decides verdicts from exactly three things:
 
 1. the NDJSON export of the compiled environment, and the describe lines the same export step
    writes, parsed by `qed-verify` with bounded sizes;
@@ -25,8 +25,34 @@ The trusted side reads exactly three things:
 It never reads a verdict or a summary that untrusted code produced. The describe lines decide which
 of the export's theorems a project run lists, and the module, position, docstring, and binder names
 and kinds shown with each; kinds, hashes, axioms, statement text and verdicts come from the export
-and the kernels ([Listing](#listing)). It also reads directory listings of the run's tree, never
-file contents, to refuse compiled files and to name the modules the kernels replay. Logs are stored and shown, and three steps read their own log for
+and the kernels ([Listing](#listing)). Besides those three, it reads configuration and display
+data, each read without following a link, with a size cap, and never as a reason to pass:
+
+- directory listings of the run's tree, to refuse compiled files and to name the modules the
+  kernels replay;
+- from a project's checkout, right after `fetch:source` and before any of the project's code runs,
+  two small files: `lean-toolchain` (4 KiB), which must name the environment's toolchain or the
+  run faults, and `lake-manifest.json` (1 MiB), for its SHA-256 and to decide which environment
+  packages to link ([Dependencies](#a-project-at-a-commit));
+- the package name the project's lakefile declares, which the theorem page and the API write into
+  a `require` entry. The trusted side never parses the lakefile. Inside the `fetch:source`
+  sandbox, after the checkout and before any project code runs, `qed-verify lake-package`
+  (`crates/qed-verify/src/lakefile.rs`) reads `lakefile.lean`, or else `lakefile.toml` as Lake
+  chooses (256 KiB, a regular file only), and writes the one name it finds, or nothing, to
+  `fetch-tmp/lake-package`. It is given a minute; a reader that fails or times out leaves no file
+  and a line in the step's log that says so, and the step goes on. The tests run the fetch script
+  with stub readers and the subcommand itself, and the project attacks run the whole step, all
+  without a sandbox (`Sandbox::None`, on a machine without bubblewrap); the reader has not yet run
+  under bubblewrap or in a Job. The trusted side then reads that file, a regular file of at most 512 bytes, and keeps
+  the name only if it is one part of at most 100 ASCII letters, digits, `_`, `-`, `'`, `!` and
+  `?`, not only digits (`qed_core::project::lake_package_ok`); anything else records no name. The
+  step records it as its `lake_package` output. It decides no verdict, and it is in no hash QED
+  compares: not the subject digest, nor the type, closure or statement hashes, nor the `*sha256`
+  outputs witnesses compare. Like every step output it is sealed in the attestation, so
+  `attestation_sha256` and the log chain cover it. The site checks it again and escapes it for
+  TOML, Lean, HTML and the shell.
+
+Logs are stored and shown, and three steps read their own log for
 something that can never make a pass: `compare:comparator` reads the comparator's last `error:`
 line to tell a fault from a rejection, `build:project` makes a failure that wrote to a read-only
 file system a fault, and `fetch:source` reads the commit it checked out, which must equal the one
@@ -63,7 +89,7 @@ the challenge's module and declares the expected theorem.
 
 | # | Step | What it does | Network |
 | --- | --- | --- | --- |
-| 0 | `fetch:source` | `git clone` and checkout of the commit, in the sandbox; a checkout with a compiled file faults | git host only |
+| 0 | `fetch:source` | `git clone` and checkout of the commit, in the sandbox; a checkout with a compiled file faults. Records the commit, `lean-toolchain`, the manifest's SHA-256 and the package name QED's reader found in the lakefile, in the sandbox | git host only |
 | 0b | `fetch:dependencies` | Packages at the manifest's revisions: linked from the environment, or cloned by Lake as source | git hosts |
 | 1 | `build:project` | `lake build` | none |
 | 2 | `export:project` | Exports every module the build produced, the project's and its fetched packages', and writes a describe line for each of their declarations | none |
@@ -496,6 +522,7 @@ line.
 | Log | 4 MiB head + 1 MiB tail | same |
 | Export | bounded line length and file size in the parser; the export the standard-axiom kernels check is written from the file a line at a time | same |
 | Describe lines | 64 MiB per file, 8 MiB per line, 256 name parts; docstrings cut at 16 KiB, binder names at 256 characters, and a type with more than 4,096 binders shows none | same |
+| Lakefile | Read in the `fetch:source` sandbox for its package name only: 256 KiB, arrays and inline tables at most 32 deep, a minute; the report the trusted side reads holds at most 512 bytes and a name of at most 100 characters | same |
 
 ## Re-verification
 

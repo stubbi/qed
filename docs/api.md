@@ -14,7 +14,7 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | --- | --- |
 | `GET /api/v1/theorems` | Listed theorems. `q` searches names and words; `project`, `field`, `status` filter; `sort`, `first_verified_after` and `verified_after` order and narrow a list; `limit` (1 to 100) and `cursor` page |
 | `POST /api/v1/theorems/batch` | Up to 100 theorems by project and name: one answer per reference, in order, each the record `GET /api/v1/theorems/{project}/{name}` gives or an error |
-| `GET /api/v1/theorems/{project}/{name}` | One theorem: statement, type and statement hashes, docstring (the author's), axioms, each kernel's verdict and whether it counted, environment, runs, dependencies |
+| `GET /api/v1/theorems/{project}/{name}` | One theorem: statement, type and statement hashes, docstring (the author's), axioms, each kernel's verdict and whether it counted, environment, runs, dependencies, and `use`: how to depend on it from a Lake project |
 | `GET /api/v1/statements/find`, `POST /api/v1/statements/find` | Whether a statement has been proved already: exact matches by statement hash and type hash, then the same statement once the name, bound variable names and notation are set aside, then close statements with a score from 0 to 1. QED compares text and does not elaborate. `limit` is 1 to 50 |
 | `POST /api/v1/statements/find/batch` | The same for up to 50 statements or hashes: one answer per statement, in order, with at most `limit` close statements each (3 by default) |
 | `GET /api/v1/verifications/{id}` | One run: subject, environment, kernels, steps, attestation, log entry, signed head, witnesses, and its `files` |
@@ -85,6 +85,58 @@ is the status of that disproof. Report such a record as "a disproof of `name`", 
 verified. `proof` (a pair) or null (a project's theorem) means the record proves `statement`.
 Every search item and record also has `summary`, one sentence that says what QED verified and
 when, with the disproof and any extra axioms named.
+
+## Use a theorem in a Lean project
+
+A listed theorem's record has `use`, the lines its page shows under "Use it": the
+`lean-toolchain` line your project needs, the `require` entry for `lakefile.toml` and for
+`lakefile.lean`, pinned to the verified commit, the `lake update` command that fetches it, the
+`import` of the module that declares the theorem, and a `#check` line. `note` says what to do with
+them, in that order, and why a line is null. The `lakefile.toml` entry goes at the end of the file,
+in place of any other entry that requires the same package: Lake uses the last one it reads.
+
+```console
+$ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_primes | jq '.use'
+{
+  "package": "mathlib",
+  "require_toml": "[[require]]\nname = \"mathlib\"\ngit = \"https://github.com/leanprover-community/mathlib4\"\nrev = \"fc4f59e577feb1a4956671bc04ac18aaaf8cd842\"",
+  "require_lean": "require mathlib from git\n  \"https://github.com/leanprover-community/mathlib4\" @ \"fc4f59e577feb1a4956671bc04ac18aaaf8cd842\"",
+  "update": "lake update mathlib",
+  "import": "import Mathlib.Data.Nat.Prime.Infinite",
+  "check": "#check @Nat.exists_infinite_primes",
+  "lean_toolchain": "leanprover/lean4:v4.36.0",
+  "library": true,
+  "note": "Put lean_toolchain in your project's lean-toolchain file first. Then add require_toml at the end of lakefile.toml, or require_lean to lakefile.lean, and remove any other entry that requires package: Lake uses the last one it reads. Run update in the project's directory. Write import in a Lean file; check prints the statement."
+}
+
+$ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_primes | jq -r '.use.require_toml'
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4"
+rev = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+```
+
+`package` is the name the project's lakefile declares at that commit, as QED's reader found it:
+the `name` in `lakefile.toml`, or the name after the `package` command in `lakefile.lean`. The
+reader runs in the sandbox of the run's fetch step, before any of the project's code runs, and the
+run records what it found ([verification.md](verification.md#the-trust-boundary)). QED never
+guesses a package name. A run made before QED recorded it, or a lakefile whose name QED cannot
+read, has `package`, `require_toml`, `require_lean` and `update` null, and `note` says where to
+find the name. They are null too when the project has no repository address. In `require_lean` a
+name is bare when Lean reads it as an identifier, and in `«»` otherwise, for example
+`require «lean4-example»`. `update` is quoted for a POSIX shell. In `check`, a theorem name of one
+part is always in `«»`, since a library the file imports may make any word a token.
+
+`lean_toolchain` is the toolchain QED verified the project with, which is the line in the
+project's own `lean-toolchain` file: Lake builds a dependency with your project's Lean version, so
+set it before `update`. `import` or `check` is null when Lean source cannot spell the module or the
+name, and `note` then says so. For a challenge and solution pair, `library` is false and every line
+is null: the files are not a library, and `pair_files` or the run's files hold them. A theorem that
+is not listed has `use: null`.
+
+`use` is a field of the record like any other: `fields=use` sends it alone with the fields every
+theorem keeps, a batch sends it for each record, and MCP's `get_theorem` and `get_theorems` send it
+with `detail: "full"`. It needs no query of its own.
 
 ## Fewer fields, many at once
 

@@ -1670,14 +1670,16 @@ async fn round_three_edges_answer_clear_errors() {
     // R3-6: an array names each field once, without commas; an empty one keeps only what every
     // answer keeps.
     let one = json!([{"project": "mathlib", "name": "Nat.exists_infinite_primes"}]);
+    // The count comes from the record's type, so a field added later changes it with no edit here.
+    let count = r::TheoremRecord::shape().fields.len();
     for (fields, says) in [
         (
             json!(["name,slug"]),
-            "The name name,slug in fields holds a comma.",
+            "The name name,slug in fields holds a comma.".to_string(),
         ),
         (
             json!(vec!["statement"; 120]),
-            "fields names 120 fields; a theorem has 45.",
+            format!("fields names 120 fields; a theorem has {count}."),
         ),
     ] {
         let r = send(

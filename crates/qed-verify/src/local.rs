@@ -147,17 +147,33 @@ pub fn measuring_shim() -> Option<PathBuf> {
 /// Read at most `cap` bytes of a regular file written by untrusted code, without following a link.
 pub fn read_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
+    let mut out = Vec::new();
+    open_regular(path)?.take(cap).read_to_end(&mut out)?;
+    Ok(out)
+}
+
+/// Open a regular file written by untrusted code for reading, without following a link.
+/// `O_NONBLOCK` keeps `open` from waiting on a FIFO for a writer, and the type check then refuses
+/// it. Once the descriptor is known to be a regular file the flag is cleared, so that a file system
+/// that honours it for regular files cannot fail a read with `EAGAIN`.
+fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     if !f.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
-    let mut out = Vec::new();
-    f.take(cap).read_to_end(&mut out)?;
-    Ok(out)
+    let fd = f.as_raw_fd();
+    // SAFETY: `fd` belongs to `f`, which stays open across both calls. F_GETFL and F_SETFL only
+    // read and set the descriptor's status flags; they take no pointer.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(f)
 }
 
 /// The bubblewrap command line for `cmd`.
@@ -780,6 +796,49 @@ pub fn seal_file(src: &Path, dst: &Path, max_bytes: u64) -> anyhow::Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An untrusted path that is a FIFO fails at once, so a run cannot wait for ever on one.
+    #[test]
+    fn a_capped_read_refuses_links_and_fifos_without_waiting() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("f");
+        std::fs::write(&f, "abcdef").unwrap();
+        assert_eq!(read_capped(&f, 3).unwrap(), b"abc");
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&f, &link).unwrap();
+        assert!(read_capped(&link, 3).is_err(), "a link");
+        let fifo = d.path().join("fifo");
+        let st = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_capped(&fifo, 3).is_err());
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true),
+            "a FIFO is refused without waiting for a writer"
+        );
+    }
+
+    /// The read itself blocks as usual: the flag that kept `open` from waiting is cleared.
+    #[test]
+    fn a_regular_file_is_read_without_o_nonblock() {
+        use std::os::fd::AsRawFd;
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("f");
+        std::fs::write(&f, "x").unwrap();
+        let file = open_regular(&f).unwrap();
+        // SAFETY: the descriptor belongs to `file`, which is open; F_GETFL takes no pointer.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        assert!(
+            flags >= 0 && flags & libc::O_NONBLOCK == 0,
+            "flags {flags:#x}"
+        );
+    }
 
     fn cmd(argv: &[&str]) -> Command {
         Command {

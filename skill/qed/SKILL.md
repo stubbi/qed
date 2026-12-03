@@ -49,6 +49,11 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    (toolchain and package revisions) against your project, and `axioms`. To check many lemma
    names at once, call `get_theorems` with up to 100 `{project, name}` references: one answer per
    reference, in order, the record or an error with `code`, `message` and `next`.
+4. To use a listed theorem in a Lean project, take `use` from `get_theorem`. Put `lean_toolchain`
+   in your project's `lean-toolchain` first, then add `require_toml` at the end of `lakefile.toml`
+   or `require_lean` to `lakefile.lean` (both pin the verified commit), in place of any other entry
+   for that package, run `update`, and write `import` in your file. When `require_toml` is null, `note` says why; QED never guesses a package
+   name, so do not make one up. For a pair, `library` is false: its files are not a library.
 
 Lists (`search_theorems`, `list_project_theorems`, `find_statement`, `find_statements`,
 `get_theorems`, `list_projects`) answer with concise records. A concise theorem has `project`,
@@ -159,7 +164,7 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `find_statement` | Has this statement been proved already |
 | `find_statements` | The same for up to 50 statements |
 | `search_theorems` | Find theorems by name or words |
-| `get_theorem` | One theorem with statement, axioms, kernels, environment, runs, uses, used-by, `doi` and `model_reviews` |
+| `get_theorem` | One theorem with statement, axioms, kernels, environment, runs, uses, used-by, `doi`, `model_reviews`, and `use`: the `lean-toolchain`, `require`, `lake update` and `import` lines that put it in a Lake project |
 | `get_theorems` | Up to 100 theorems by project and name |
 | `list_project_theorems` | A project's theorems by date |
 | `list_projects`, `get_project` | Projects with verified theorems |
