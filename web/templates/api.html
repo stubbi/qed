@@ -46,13 +46,16 @@ curl -s {{ origin }}/api/v1/theorems/{{ example }} | jq '{name, statement, statu
 
   <h2 id="markdown">Pages as markdown</h2>
   <p>Theorem and project pages also come as markdown. Add <code>.md</code> to the address, or send <code>Accept: text/markdown</code>.</p>
+
+  <h2 id="cite">Citations</h2>
+  <p>A listed theorem's citation is a file under its page: <code>cite.bib</code> (BibTeX), <code>cite.ris</code> (RIS) and <code>cite.csl.json</code> (CSL JSON). The page's own address answers the same when <code>Accept</code> names <code>application/x-bibtex</code>, <code>application/x-research-info-systems</code> or <code>application/vnd.citationstyles.csl+json</code>; any other value gets the page. Each format names the status, the date of the run and any axiom beyond the standard three. The theorem's record has them in <code>cite</code>.</p>
 </article>
 <aside class="rail" aria-label="On this page">
   <section>
     <h2 class="eyebrow">On this page</h2>
     <ul class="links plain">
       <li><a href="#endpoints">Endpoints</a></li><li><a href="#examples">Examples</a></li><li><a href="#fields">Fewer fields</a></li><li><a href="#errors">Errors</a></li>
-      <li><a href="#paging">Paging</a></li><li><a href="#limits">Rate limits</a></li><li><a href="#cors">Browsers</a></li><li><a href="#markdown">Pages as markdown</a></li>
+      <li><a href="#paging">Paging</a></li><li><a href="#limits">Rate limits</a></li><li><a href="#cors">Browsers</a></li><li><a href="#markdown">Pages as markdown</a></li><li><a href="#cite">Citations</a></li>
     </ul>
   </section>
 </aside>

@@ -1,5 +1,5 @@
 //! HTML fragments built in Rust: Lean statements with links, docstrings, logs with line numbers
-//! and ANSI colours, citations and badges.
+//! and ANSI colours, and badges. Citations are in `crate::cite`.
 
 use std::collections::HashMap;
 
@@ -334,24 +334,6 @@ pub fn strip_ansi(text: &str) -> String {
     out
 }
 
-/// Escape for BibTeX.
-pub fn tex(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        match c {
-            '#' | '$' | '%' | '&' | '_' | '{' | '}' => {
-                out.push('\\');
-                out.push(c);
-            }
-            '^' => out.push_str("\\^{}"),
-            '~' => out.push_str("\\~{}"),
-            '\\' => out.push_str("\\textbackslash{}"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 /// The SVG badge for a theorem: the mark, `QED`, and the status.
 pub fn badge_svg(status: &str, polarity: Option<&str>) -> String {
     let disproof = qed_core::read::is_disproof(polarity);
@@ -442,10 +424,5 @@ mod tests {
         );
         assert_eq!(strip_ansi("\u{1b}[1;32mok\u{1b}[0m"), "ok");
         assert!(log_lines(3, "a\nb").contains("id=\"step-3-L2\""));
-    }
-
-    #[test]
-    fn bibtex_escapes() {
-        assert_eq!(tex("Nat.two_le 50%"), "Nat.two\\_le 50\\%");
     }
 }

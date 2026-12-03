@@ -262,6 +262,12 @@ pre.lean .kw { font-weight: 400; color: var(--accent); }
 pre.cmd { font: 400 13.5px/1.6 var(--mono); background: var(--code-bg); border: 1px solid var(--rule); border-radius: 4px; padding: 12px 14px; margin: 0; overflow-x: auto; white-space: pre; }
 .copyrow { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
 .copyrow h3 { font-size: 16px; }
+.copyrow .acts { display: inline-flex; align-items: center; gap: 12px; margin-left: auto; }
+.copyrow .acts a { display: inline-flex; align-items: center; min-height: 28px; }
+.tabs { display: flex; flex-wrap: wrap; gap: 2px; border-bottom: 1px solid var(--rule); }
+.tabs [role="tab"] { background: none; border: 0; border-bottom: 2px solid transparent; border-radius: 3px 3px 0 0; margin-bottom: -1px; padding: 8px 12px; min-height: 40px; color: var(--ink-2); }
+.tabs [role="tab"]:hover { color: var(--ink); background: var(--surface); }
+.tabs [role="tab"][aria-selected="true"] { color: var(--ink); border-bottom-color: var(--ink); }
 .doc { font-size: 15.5px; max-width: 70ch; }
 .doc .who { font: 600 12.5px/1.2 var(--body); letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-3); display: block; margin-bottom: 6px; }
 .kernels { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 14px; }

@@ -201,6 +201,42 @@ async fn dois_resolve_and_reviews_stay_opinions() {
         "pages carry no citation_* tags (ADR 0002)"
     );
     assert!(page.body.contains(&format!("doi          = {{{DOI}}}")));
+    // With a DOI, every citation cites it: the page's cite-as link, Dublin Core, the plain text
+    // and each file. The DOI leads to this page, as FAIR Signposting asks of cite-as.
+    let doi_url = format!("https://doi.org/{DOI}");
+    let link = page
+        .headers
+        .get(header::LINK)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        link.starts_with(&format!("<{doi_url}>; rel=\"cite-as\", ")),
+        "{link}"
+    );
+    assert!(page.body.contains(&format!(
+        "<meta name=\"DC.identifier\" content=\"{doi_url}\">"
+    )));
+    assert!(
+        page.body.contains(&format!(". {doi_url}</pre>")),
+        "the plain text cites the DOI"
+    );
+    let ris = a.get(&format!("{path}/cite.ris")).await;
+    assert!(
+        ris.body.contains(&format!("DO  - {DOI}\r\n")),
+        "{}",
+        ris.body
+    );
+    let csl: Value = serde_json::from_str(&a.get(&format!("{path}/cite.csl.json")).await.body)
+        .expect("CSL JSON");
+    assert_eq!(csl[0]["DOI"], DOI);
+    let r = a.get(&format!("/doi/{DOI}")).await;
+    assert_eq!(
+        r.headers
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some(path.as_str()),
+        "cite-as leads to the page"
+    );
     let reviews = page
         .body
         .split("id=\"h-reviews\"")

@@ -9,8 +9,11 @@
 {%- if let Some(robots) = meta.robots %}
 <meta name="robots" content="{{ robots }}">
 {%- endif %}
-{%- if let Some(d) = meta.dc_identifier %}
-<meta name="DC.identifier" content="{{ d }}">
+{%- if !meta.dublin_core.is_empty() %}
+<link rel="schema.DC" href="http://purl.org/dc/elements/1.1/">
+{%- for dc in meta.dublin_core %}
+<meta name="{{ dc.0 }}" content="{{ dc.1 }}">
+{%- endfor %}
 {%- endif %}
 <link rel="stylesheet" href="{{ chrome.css }}">
 {%- for f in chrome.preload %}

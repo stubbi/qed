@@ -1139,7 +1139,7 @@ pub async fn theorem_record(
     let at = theorem_ref(st, &t.project_slug, &t.name);
     let (doi, reviews) = match &t.statement_sha256 {
         Some(h) if listed => (
-            if wants("doi") || wants("doi_url") {
+            if wants("doi") || wants("doi_url") || wants("cite") {
                 read::trust::theorem_doi(&st.db, t.id, h).await?
             } else {
                 None
@@ -1184,6 +1184,7 @@ pub async fn theorem_record(
             },
         })
     };
+    let cite = (listed && wants("cite")).then(|| cite_json(st, &t, doi.clone()));
     Ok(r::TheoremRecord {
         project: at.project,
         name: at.name,
@@ -1272,6 +1273,7 @@ pub async fn theorem_record(
             proof: pair_file(up, "proof_path"),
         }),
         use_it: listed.then(|| use_json(&t)),
+        cite,
         credit: t.candidate_credit.as_ref().map(|c| r::Credit {
             as_recorded_by_repository: c.clone(),
             note: "The repository's own record. QED did not check it.",
@@ -1330,6 +1332,26 @@ pub async fn theorem_record(
             util::seg(&t.name)
         )),
     })
+}
+
+/// A listed theorem's `cite`: the formats its page shows under "Cite" (`crate::cite`).
+fn cite_json(st: &AppState, t: &theorems::TheoremDetail, doi: Option<String>) -> r::Cite {
+    use crate::cite::{Citation, Format};
+    let url = st.cfg.url(&util::theorem_path(&t.project_slug, &t.name));
+    let c = Citation::of(t, url, doi);
+    let file = |f: Format| format!("{}/{}", c.url, f.file());
+    r::Cite {
+        cite_as: c.cite_as(),
+        text: c.text(),
+        bibtex: c.bibtex(),
+        ris: c.ris(),
+        csl_json: Value::Array(vec![c.csl()]),
+        files: r::CiteFiles {
+            bibtex: file(Format::Bibtex),
+            ris: file(Format::Ris),
+            csl_json: file(Format::CslJson),
+        },
+    }
 }
 
 /// A listed theorem's `use`: the lines its page shows under "Use it" (`crate::lake`).
@@ -1416,7 +1438,17 @@ pub async fn get_theorem(
 ) -> ApiResult {
     let pick = fields_of(&q, r::TheoremRecord::shape())?;
     let t = theorem_json(&st, &project, &name, &pick).await?;
-    picked(t, &pick, trim_record::<r::TheoremRecord>)
+    // A listed theorem's page names this record in its `Link` header (`describedby`); the record
+    // names the page back, as FAIR Signposting asks of metadata.
+    let page = t.listed.then(|| t.url.clone());
+    let mut r = picked(t, &pick, trim_record::<r::TheoremRecord>)?;
+    if let Some(page) = page
+        && let Ok(v) =
+            HeaderValue::from_str(&format!("<{page}>; rel=\"describes\"; type=\"text/html\""))
+    {
+        r.headers_mut().insert(header::LINK, v);
+    }
+    Ok(r)
 }
 
 /// The most references a theorem batch takes.

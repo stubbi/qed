@@ -257,6 +257,38 @@ pub struct UseIt {
     pub note: String,
 }
 
+/// A listed theorem's citation in the formats reference managers read, as its page's "Cite" block
+/// and its files give it (`crate::cite`). Each format names the status, the date of the run and
+/// any axiom the theorem is conditional on.
+#[derive(Serialize, JsonSchema)]
+pub struct Cite {
+    /// The address to cite: the DOI once QED registered one, which leads to the theorem's page;
+    /// otherwise the page.
+    pub cite_as: String,
+    /// One line: authors, title, project and commit, status and the date of the run, `cite_as`.
+    pub text: String,
+    /// A BibTeX `@misc` entry, which BibTeX and biblatex read.
+    pub bibtex: String,
+    /// A RIS record of type COMP, its lines ended with CR LF.
+    pub ris: String,
+    /// CSL JSON: an array with one item of type `software`, as citeproc and pandoc read it.
+    pub csl_json: Value,
+    /// The address of each format as a file.
+    pub files: CiteFiles,
+}
+
+/// Where each citation format is served as a file. The theorem's page address answers the same by
+/// `Accept`.
+#[derive(Serialize, JsonSchema)]
+pub struct CiteFiles {
+    /// `{page}/cite.bib`, `application/x-bibtex`.
+    pub bibtex: String,
+    /// `{page}/cite.ris`, `application/x-research-info-systems`.
+    pub ris: String,
+    /// `{page}/cite.csl.json`, `application/vnd.citationstyles.csl+json`.
+    pub csl_json: String,
+}
+
 /// Who a repository credits for a pair, as it records it.
 #[derive(Serialize, JsonSchema)]
 pub struct Credit {
@@ -404,6 +436,9 @@ pub struct TheoremRecord {
     /// theorem is not listed.
     #[serde(rename = "use")]
     pub use_it: Option<UseIt>,
+    /// How to cite the theorem: BibTeX, RIS, CSL JSON and plain text. Null when the theorem is not
+    /// listed.
+    pub cite: Option<Cite>,
     pub credit: Option<Credit>,
     pub project_info: ProjectInfo,
     pub source: SourceInfo,

@@ -33,8 +33,9 @@ pub struct Meta {
     pub json_ld: String,
     pub markdown: Option<String>,
     pub feed: Option<(String, String)>,
-    /// Dublin Core `DC.identifier`: the record's DOI as a URL, once registered (ADR 0002).
-    pub dc_identifier: Option<String>,
+    /// Dublin Core elements as `(DC.<element>, value)`, for a page a reference manager can save:
+    /// a listed theorem's (`crate::cite`). Declared with `<link rel="schema.DC">`.
+    pub dublin_core: Vec<(&'static str, String)>,
     /// Seconds after which a page without JavaScript reloads (runs in progress).
     org: serde_json::Value,
 }
@@ -60,7 +61,7 @@ impl Meta {
             json_ld: "{}".into(),
             markdown: None,
             feed: None,
-            dc_identifier: None,
+            dublin_core: vec![],
             org: serde_json::json!({
                 "@type": "Organization",
                 "@id": st.cfg.url("/#org"),
@@ -382,14 +383,85 @@ pub fn markdown(body: String, canonical: &str, robots: Option<&str>) -> Response
 
 /// True when the client asked for markdown in `Accept`.
 pub fn wants_markdown(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .map(|a| {
-            let a = a.to_ascii_lowercase();
-            a.contains("text/markdown") && !a.starts_with("text/html")
+    accept(headers, &["text/html", "text/markdown"]) == "text/markdown"
+}
+
+/// The one of `offers` the client prefers by `Accept` (RFC 9110, section 12.5.1). `offers[0]` is
+/// the page's own type, HTML: it answers a missing or unreadable header, a wildcard (`*/*`,
+/// `text/*`, `application/*`), and a header that accepts none of the offers. Any other offer is
+/// chosen only when the header names it. Among the offers the header accepts, the highest `q`
+/// wins, then the more specific range, then the range the client listed first. A range whose `q`
+/// is not a number from 0 to 1 is ignored.
+pub fn accept(headers: &HeaderMap, offers: &[&'static str]) -> &'static str {
+    let Some(&own) = offers.first() else {
+        return "text/html";
+    };
+    let Some(header) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) else {
+        return own;
+    };
+    // Each range as (media range, q), in the client's order.
+    let ranges: Vec<(String, f32)> = header
+        .split(',')
+        .filter_map(|r| {
+            let mut parts = r.split(';');
+            let range = parts.next()?.trim().to_ascii_lowercase();
+            if !range.contains('/') {
+                return None;
+            }
+            let mut q = 1.0;
+            for p in parts {
+                if let Some((k, v)) = p.split_once('=')
+                    && k.trim().eq_ignore_ascii_case("q")
+                {
+                    q = v
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|q| (0.0..=1.0).contains(q))?;
+                }
+            }
+            Some((range, q))
         })
-        .unwrap_or(false)
+        .collect();
+    // Each offer's (q, specificity, position) from the most specific range that matches it.
+    let mut best: Option<(f32, u8, usize, &'static str)> = None;
+    for (i, &offer) in offers.iter().enumerate() {
+        let kind = offer.split('/').next().unwrap_or_default();
+        let matched = ranges
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, (range, q))| {
+                let specificity = if range == offer {
+                    2
+                } else if i > 0 {
+                    return None;
+                } else if range == "*/*" {
+                    0
+                } else if range.strip_suffix("/*") == Some(kind) {
+                    1
+                } else {
+                    return None;
+                };
+                Some((specificity, pos, *q))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        let Some((specificity, pos, q)) = matched else {
+            continue;
+        };
+        if q <= 0.0 {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((bq, bs, bp, _)) => {
+                q > bq || (q == bq && (specificity > bs || (specificity == bs && pos < bp)))
+            }
+        };
+        if better {
+            best = Some((q, specificity, pos, offer));
+        }
+    }
+    best.map(|b| b.3).unwrap_or(own)
 }
 
 #[derive(Template)]
@@ -485,3 +557,104 @@ impl PageError {
 
 /// The result type of page handlers: a response, or an error to render.
 pub type PageResult = Result<Response, PageError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OFFERS: &[&str] = &[
+        "text/html",
+        "text/markdown",
+        "application/x-bibtex",
+        "application/x-research-info-systems",
+        "application/vnd.citationstyles.csl+json",
+    ];
+
+    fn pick(accept_header: Option<&str>) -> &'static str {
+        let mut h = HeaderMap::new();
+        if let Some(a) = accept_header {
+            h.insert(header::ACCEPT, HeaderValue::from_str(a).expect("header"));
+        }
+        accept(&h, OFFERS)
+    }
+
+    #[test]
+    fn accept_names_a_type_or_keeps_the_page() {
+        for (a, want) in [
+            (None, "text/html"),
+            (Some(""), "text/html"),
+            (Some("application/x-bibtex"), "application/x-bibtex"),
+            (Some("Application/X-BibTeX"), "application/x-bibtex"),
+            (
+                Some("application/x-research-info-systems"),
+                "application/x-research-info-systems",
+            ),
+            (
+                Some("application/vnd.citationstyles.csl+json"),
+                "application/vnd.citationstyles.csl+json",
+            ),
+            (Some("text/markdown"), "text/markdown"),
+            // A browser.
+            (
+                Some(
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                ),
+                "text/html",
+            ),
+            // Wildcards and types QED does not serve keep the page.
+            (Some("*/*"), "text/html"),
+            (Some("application/*"), "text/html"),
+            (Some("text/*"), "text/html"),
+            (Some("application/json"), "text/html"),
+            (Some("application/pdf, image/png"), "text/html"),
+            (Some("nonsense"), "text/html"),
+            // Quality decides, then the more specific range, then the client's order.
+            (
+                Some("text/html;q=0.5, application/x-bibtex"),
+                "application/x-bibtex",
+            ),
+            (Some("application/x-bibtex;q=0.2, text/html"), "text/html"),
+            (
+                Some("application/x-bibtex, */*;q=0.1"),
+                "application/x-bibtex",
+            ),
+            (Some("*/*, application/x-bibtex"), "application/x-bibtex"),
+            (
+                Some("application/x-bibtex, text/html"),
+                "application/x-bibtex",
+            ),
+            (Some("text/html, application/x-bibtex"), "text/html"),
+            (Some("text/markdown, text/html, */*"), "text/markdown"),
+            (
+                Some("application/x-research-info-systems;q=0.9, application/x-bibtex;q=0.8"),
+                "application/x-research-info-systems",
+            ),
+            // q=0 refuses a type; a q QED cannot read ignores the range.
+            (Some("application/x-bibtex;q=0"), "text/html"),
+            (Some("application/x-bibtex;q=2"), "text/html"),
+            (
+                Some("application/x-bibtex;q=x, text/markdown"),
+                "text/markdown",
+            ),
+            (
+                Some("application/x-bibtex; charset=utf-8; q=0.7"),
+                "application/x-bibtex",
+            ),
+        ] {
+            assert_eq!(pick(a), want, "{a:?}");
+        }
+    }
+
+    #[test]
+    fn markdown_by_accept() {
+        let mut h = HeaderMap::new();
+        assert!(!wants_markdown(&h));
+        h.insert(header::ACCEPT, HeaderValue::from_static("text/markdown"));
+        assert!(wants_markdown(&h));
+        h.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/markdown;q=0.1, text/html"),
+        );
+        assert!(!wants_markdown(&h));
+    }
+}

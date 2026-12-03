@@ -1,4 +1,4 @@
-// QED: the one script. Copy buttons, find-in-log, search as you type, and live run updates.
+// QED: the one script. Copy buttons, tabs, find-in-log, search as you type, and live run updates.
 // Every page works without it.
 (function () {
   "use strict";
@@ -47,8 +47,43 @@
       });
     });
   };
+  // Tabs: a [data-tabs] section shows one panel at a time, chosen with the tabs or the arrow keys.
+  // Without the script every panel shows under its own heading and the tab list stays hidden.
+  var initTabs = function (root) {
+    all("[data-tabs]", root).forEach(function (box) {
+      var list = $("[role=tablist]", box), tabs = all("[role=tab]", box);
+      var panels = tabs.map(function (t) { return document.getElementById(t.getAttribute("aria-controls")); });
+      if (!list || !tabs.length || panels.indexOf(null) >= 0) return;
+      var select = function (i, focus) {
+        tabs.forEach(function (t, j) {
+          t.setAttribute("aria-selected", i === j ? "true" : "false");
+          t.tabIndex = i === j ? 0 : -1;
+          panels[j].hidden = i !== j;
+        });
+        if (focus) tabs[i].focus();
+      };
+      panels.forEach(function (p, j) {
+        p.setAttribute("role", "tabpanel");
+        p.setAttribute("aria-labelledby", tabs[j].id);
+        var h = $("h3", p);
+        if (h) h.classList.add("sr-only");
+      });
+      tabs.forEach(function (t, i) {
+        t.addEventListener("click", function () { select(i, false); });
+        t.addEventListener("keydown", function (e) {
+          var n = tabs.length, to = { ArrowRight: (i + 1) % n, ArrowLeft: (i + n - 1) % n, Home: 0, End: n - 1 }[e.key];
+          if (to === undefined) return;
+          e.preventDefault();
+          select(to, true);
+        });
+      });
+      list.hidden = false;
+      select(0, false);
+    });
+  };
   initCopy(document);
   initFind(document);
+  initTabs(document);
 
   // Open the step a line anchor points into (#step-4-L120).
   var m = location.hash.match(/^#step-(\d+)(-L\d+)?$/);

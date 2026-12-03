@@ -2,9 +2,10 @@
 light and dark. For each it checks that the page does not scroll sideways, also once a 190-character
 Lean name fills its breadcrumb and headings at 320 and 390 px, that controls are at
 least 24 px tall and wide, that focus is visible, that there is one h1, and runs axe-core
-(WCAG 2.2 A and AA rules). Without JavaScript, the theorem, run and log pages must show none of the
-controls the script reveals and keep every copyable block in the tab order. Screenshots go to
-OUTDIR.
+(WCAG 2.2 A and AA rules). On the theorem page the Cite tabs must follow the WAI-ARIA tabs pattern
+by keyboard. Without JavaScript, the theorem, run and log pages must show none of the controls the
+script reveals and keep every copyable block in the tab order, and every citation format shows.
+Screenshots go to OUTDIR.
 
   python3 -I check_site.py BASE_URL OUTDIR AXE_JS [--quick]
 
@@ -69,6 +70,27 @@ STRETCH = """(long) => {
   return document.documentElement.scrollWidth - window.innerWidth;
 }"""
 
+# The Cite tabs by keyboard: one panel shows; the arrow keys, Home and End move the selection and
+# the focus; Tab leaves the tab list for the panel.
+TABS = """async () => {
+  const tabs = [...document.querySelectorAll('[role=tablist][aria-label="Citation formats"] [role=tab]')];
+  const list = document.querySelector('[role=tablist][aria-label="Citation formats"]');
+  const out = [];
+  if (!list || list.hidden || tabs.length !== 4) return ['no visible tab list of 4 tabs'];
+  const shown = () => tabs.map(t => !document.getElementById(t.getAttribute('aria-controls')).hidden);
+  const state = () => tabs.findIndex(t => t.getAttribute('aria-selected') === 'true');
+  const key = (k) => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key: k, bubbles: true}));
+  if (JSON.stringify(shown()) !== '[true,false,false,false]') out.push('panels shown at start: ' + shown());
+  tabs[0].focus();
+  for (const [k, want] of [['ArrowRight', 1], ['ArrowRight', 2], ['End', 3], ['ArrowRight', 0], ['ArrowLeft', 3], ['Home', 0]]) {
+    key(k);
+    if (state() !== want || document.activeElement !== tabs[want]) out.push(k + ' selects ' + state() + ', want ' + want);
+    if (shown().filter(Boolean).length !== 1 || !shown()[want]) out.push(k + ' shows ' + shown());
+    if (tabs.some((t, i) => t.tabIndex !== (i === want ? 0 : -1))) out.push(k + ': tabindex not roving');
+  }
+  return out;
+}"""
+
 FOCUS = """() => {
   const el = document.activeElement; if (!el || el === document.body) return 'none';
   const s = getComputedStyle(el);
@@ -99,6 +121,16 @@ with sync_playwright() as p:
                     f = page.evaluate(FOCUS)
                     if f != "ok":
                         failures.append(f"{name} {w} {theme}: focus {f}")
+                if w in (390, 1280) and name == "theorem":
+                    for t in page.evaluate(TABS):
+                        failures.append(f"{name} {w} {theme}: Cite tabs: {t}")
+                    page.focus("#tab-cite-bib")
+                    page.keyboard.press("Tab")
+                    inside = page.evaluate("() => !!document.activeElement.closest('#panel-cite-bib')")
+                    if not inside:
+                        failures.append(f"{name} {w} {theme}: Tab from the Cite tabs does not reach the panel")
+                    if page.evaluate(FOCUS) != "ok":
+                        failures.append(f"{name} {w} {theme}: no focus ring in the Cite panel")
                 if w in (390, 1280):
                     page.add_script_tag(content=axe)
                     res = page.evaluate("""async () => { const r = await axe.run(document, {runOnly: {type: 'tag', values: ['wcag2a','wcag2aa','wcag21a','wcag21aa','wcag22aa']}}); return r.violations.map(v => v.id + ' (' + v.impact + '): ' + v.nodes.slice(0,3).map(n => n.target.join(' ')).join(' | ')); }""")
@@ -123,6 +155,10 @@ with sync_playwright() as p:
         stuck = page.evaluate("() => [...document.querySelectorAll('pre[id]')].filter(e => e.tabIndex !== 0).map(e => e.id)")
         if stuck:
             failures.append(f"{name} without JavaScript: blocks the keyboard cannot reach: {', '.join(stuck[:5])}")
+        if name == "theorem":
+            unseen = page.evaluate("() => ['cite-bib', 'cite-ris', 'cite-csl', 'cite-text'].filter(id => !document.getElementById(id) || !document.getElementById(id).getClientRects().length)")
+            if unseen:
+                failures.append(f"{name} without JavaScript: citation formats that do not show: {', '.join(unseen)}")
     ctx.close()
     b.close()
 

@@ -238,12 +238,18 @@
   <pre class="cmd" tabindex="0" id="check">{{ check }}</pre></div>
 </section>
 
-<section class="section stack" aria-labelledby="h-cite">
+<section class="section stack" aria-labelledby="h-cite" data-tabs>
   <header><h2 id="h-cite">Cite</h2></header>
-  <div><div class="copyrow"><h3>BibTeX</h3><button class="small copy" type="button" data-copy="bib" aria-label="Copy the BibTeX citation" hidden>Copy</button></div>
-  <pre class="cmd" tabindex="0" id="bib">{{ bibtex }}</pre></div>
-  <div><div class="copyrow"><h3>Plain text</h3><button class="small copy" type="button" data-copy="plain" aria-label="Copy the plain-text citation" hidden>Copy</button></div>
-  <pre class="cmd wrapcode" tabindex="0" id="plain">{{ plain_cite }}</pre></div>
+  <p>Each format names the status, the date of the run and any axiom beyond the standard three. A reference manager can import the file or save this page.</p>
+  <div class="tabs" role="tablist" aria-label="Citation formats" hidden>
+    {%- for c in cites %}<button type="button" role="tab" id="tab-{{ c.id }}" aria-controls="panel-{{ c.id }}" aria-selected="{% if loop.first %}true{% else %}false{% endif %}" tabindex="{% if loop.first %}0{% else %}-1{% endif %}">{{ c.label }}</button>{% endfor %}
+  </div>
+  {%- for c in cites %}
+  <div class="tabpanel" id="panel-{{ c.id }}">
+    <div class="copyrow"><h3>{{ c.label }}</h3><span class="acts">{% if let Some(f) = c.file %}<a class="small" href="{{ f.0 }}" download="{{ f.1 }}" aria-label="Download the {{ c.label }} citation as a file">Download</a>{% endif %}<button class="small copy" type="button" data-copy="{{ c.id }}" aria-label="Copy the {{ c.label }} citation" hidden>Copy</button></span></div>
+    <pre class="cmd{% if c.wrap %} wrapcode{% endif %}" tabindex="0" id="{{ c.id }}">{{ c.text }}</pre>
+  </div>
+  {%- endfor %}
 </section>
 
 <section class="section stack" aria-labelledby="h-badge">

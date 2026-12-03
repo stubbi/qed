@@ -4,16 +4,16 @@ use std::collections::HashMap;
 
 use askama::Template;
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
 use qed_core::read::kernels;
 use qed_core::read::theorems::{self, TheoremDetail, TheoremLink};
 use qed_core::read::{fields, is_standard_axiom};
 
 use super::{
     Chrome, Mark, Meta, PageError, PageResult, breadcrumb_ld, html, markdown, marks, strip_html,
-    wants_markdown,
 };
+use crate::cite::{Citation, Format};
 use crate::render;
 use crate::state::Shared;
 use crate::util::{self, esc};
@@ -29,6 +29,18 @@ pub struct RunRow {
     pub seq: Option<i64>,
     pub note: String,
     pub is_latest: bool,
+}
+
+/// One format of the Cite block: a tab with JavaScript, a section of its own without.
+pub struct CiteView {
+    /// The element id of the block, `cite-bib`.
+    pub id: &'static str,
+    pub label: &'static str,
+    pub text: String,
+    /// The format's address and the name a saved file takes; none for plain text.
+    pub file: Option<(String, String)>,
+    /// Long lines wrap: plain text does, the formats keep their lines.
+    pub wrap: bool,
 }
 
 pub struct LinkView {
@@ -136,8 +148,10 @@ pub struct TheoremPage {
     /// Model reviews of the statement, shown apart from the verdict (ADR 0001).
     pub reviews: Vec<ReviewView>,
     pub reviews_agree: Option<bool>,
-    pub bibtex: String,
-    pub plain_cite: String,
+    /// The citation in each format the Cite block offers, with the address of its file.
+    pub cites: Vec<CiteView>,
+    /// The `Link` header: FAIR Signposting for the page (`Citation::signposting`).
+    pub signposting: String,
     pub badge_url: String,
     pub badge_alt: &'static str,
     pub badge_md: String,
@@ -169,20 +183,149 @@ pub struct UnlistedPage {
     pub reason: Option<String>,
 }
 
+/// What the page's own address answers by `Accept`: the page first, then markdown and the citation
+/// formats (docs/web.md, "Addresses").
+const OFFERS: &[&str] = &[
+    "text/html",
+    "text/markdown",
+    "application/x-bibtex",
+    "application/x-research-info-systems",
+    "application/vnd.citationstyles.csl+json",
+];
+
 pub async fn get(
     State(st): State<Shared>,
     Path((project, name)): Path<(String, String)>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Response {
+    // A citation file, `/t/{project}/{name}/cite.bib`: a Lean name is one percent-encoded segment,
+    // so a slash in the raw path before the file name is the address's own, never the name's.
+    let file = Format::ALL.into_iter().find_map(|f| {
+        let suffix = format!("/{}", f.file());
+        let stem = name.strip_suffix(&suffix)?;
+        uri.path().ends_with(&suffix).then(|| (f, stem.to_string()))
+    });
     let path = util::theorem_path(&project, &name);
-    match inner(&st, &project, &name, &headers).await {
-        Ok(r) => r,
-        Err(e) => e.render(&st, &path),
+    let r = match &file {
+        Some((format, stem)) => citation_file(&st, &project, stem, *format).await,
+        None => inner(&st, &project, &name, &headers).await,
+    };
+    r.unwrap_or_else(|e| e.render(&st, &path))
+}
+
+/// The theorem by project and name, or the 404 that offers the nearest names.
+async fn find(st: &Shared, project: &str, name: &str) -> Result<TheoremDetail, PageError> {
+    if let Some(t) = theorems::detail(&st.db, &format!("{project}/{name}")).await? {
+        return Ok(t);
     }
+    Err(not_found(st, project, name).await?)
+}
+
+/// `/t/{project}/{name}/cite.bib`, `cite.ris` and `cite.csl.json`: a listed theorem's citation.
+/// A theorem QED does not list has none, and the 404 links its page, which says why.
+async fn citation_file(st: &Shared, project: &str, name: &str, format: Format) -> PageResult {
+    let t = find(st, project, name).await?;
+    if !read_listed(&t) {
+        let page = util::theorem_path(&t.project_slug, &t.name);
+        return Err(PageError::not_found_near(
+            format!(
+                "QED does not list {} in {}, so it offers no citation",
+                t.name, t.project_name
+            ),
+            "QED offers citations of verified theorems only. The theorem's page says where it stands.",
+            vec![(format!("{} in {}", t.name, t.project_name), page)],
+        ));
+    }
+    let c = citation(st, &t).await?;
+    Ok(citation_response(&c, format, false))
+}
+
+fn read_listed(t: &TheoremDetail) -> bool {
+    qed_core::read::LISTED.contains(&t.status.as_str())
+}
+
+/// A listed theorem's citation, with its DOI once QED registered one.
+pub async fn citation(st: &Shared, t: &TheoremDetail) -> Result<Citation, sqlx::Error> {
+    let doi = match &t.statement_sha256 {
+        Some(h) => qed_core::read::trust::theorem_doi(&st.db, t.id, h).await?,
+        None => None,
+    };
+    Ok(Citation::of(
+        t,
+        st.cfg.url(&util::theorem_path(&t.project_slug, &t.name)),
+        doi,
+    ))
+}
+
+/// A citation as a response. At the page's own address (`negotiated`) it varies by `Accept` and
+/// names its own address in `Content-Location`. It points back to the page it describes (FAIR
+/// Signposting) and is kept out of search engines: the page is what they index.
+fn citation_response(c: &Citation, format: Format, negotiated: bool) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(format.content_type()),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=60"),
+    );
+    headers.insert("x-robots-tag", HeaderValue::from_static("noindex"));
+    let file_url = format!("{}/{}", c.url, format.file());
+    for (name, value) in [
+        (
+            header::LINK,
+            format!("<{}>; rel=\"describes\"; type=\"text/html\"", c.url),
+        ),
+        (
+            header::CONTENT_DISPOSITION,
+            format!("inline; filename=\"{}\"", c.file_name(format)),
+        ),
+    ] {
+        if let Ok(v) = HeaderValue::from_str(&value) {
+            headers.insert(name, v);
+        }
+    }
+    if negotiated {
+        headers.insert(
+            header::VARY,
+            HeaderValue::from_static("Accept, Accept-Encoding"),
+        );
+        if let Ok(v) = HeaderValue::from_str(&file_url) {
+            headers.insert(header::CONTENT_LOCATION, v);
+        }
+    }
+    (StatusCode::OK, headers, c.render(format)).into_response()
+}
+
+async fn not_found(st: &Shared, project: &str, name: &str) -> Result<PageError, PageError> {
+    let filters = qed_core::read::search::Filters::default();
+    let near = qed_core::read::search::search(&st.db, name, &filters, None, 3).await?;
+    let mut links: Vec<(String, String)> = near
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                format!("{} in {}", r.name, r.project_name),
+                util::slug_path(&r.slug),
+            )
+        })
+        .collect();
+    links.push((
+        format!("Search for {name}"),
+        format!("/search?q={}", util::q(name)),
+    ));
+    Ok(PageError::not_found_near(
+        format!("QED has no theorem {name} in {project}"),
+        "Only theorems that QED verified have pages. Check the spelling of the Lean name. These are the closest names QED has.",
+        links,
+    ))
 }
 
 async fn inner(st: &Shared, project: &str, name: &str, headers: &HeaderMap) -> PageResult {
-    let mut as_markdown = wants_markdown(headers);
+    let wanted = super::accept(headers, OFFERS);
+    let mut as_markdown = wanted == "text/markdown";
     let mut found = theorems::detail(&st.db, &format!("{project}/{name}")).await?;
     if found.is_none()
         && let Some(stem) = name.strip_suffix(".md")
@@ -191,31 +334,14 @@ async fn inner(st: &Shared, project: &str, name: &str, headers: &HeaderMap) -> P
         as_markdown = found.is_some();
     }
     let Some(t) = found else {
-        let filters = qed_core::read::search::Filters::default();
-        let near = qed_core::read::search::search(&st.db, name, &filters, None, 3).await?;
-        let mut links: Vec<(String, String)> = near
-            .rows
-            .iter()
-            .map(|r| {
-                (
-                    format!("{} in {}", r.name, r.project_name),
-                    util::slug_path(&r.slug),
-                )
-            })
-            .collect();
-        links.push((
-            format!("Search for {name}"),
-            format!("/search?q={}", util::q(name)),
-        ));
-        return Err(PageError::not_found_near(
-            format!("QED has no theorem {name} in {project}"),
-            "Only theorems that QED verified have pages. Check the spelling of the Lean name. These are the closest names QED has.",
-            links,
-        ));
+        return Err(not_found(st, project, name).await?);
     };
-    let listed = t.status == "verified" || t.status == "conditional";
-    if !listed {
+    if !read_listed(&t) {
         return Ok(unlisted(st, &t));
+    }
+    if !as_markdown && let Some(format) = Format::of_media_type(wanted) {
+        let c = citation(st, &t).await?;
+        return Ok(citation_response(&c, format, true));
     }
     let page = build(st, &t).await?;
     if as_markdown {
@@ -225,7 +351,11 @@ async fn inner(st: &Shared, project: &str, name: &str, headers: &HeaderMap) -> P
             None,
         ));
     }
-    Ok(html(&page, None))
+    let mut r = html(&page, None);
+    if let Ok(v) = HeaderValue::from_str(&page.signposting) {
+        r.headers_mut().insert(header::LINK, v);
+    }
+    Ok(r)
 }
 
 fn unlisted(st: &Shared, t: &TheoremDetail) -> Response {
@@ -511,26 +641,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         .map(|f| (f.name.to_string(), format!("/f/{}", f.id)));
     let verified_on = util::day_opt(&t.last_verified_at);
     let url = st.cfg.url(&path);
-    let year = t
-        .last_verified_at
-        .map(|d| d.format("%Y").to_string())
-        .unwrap_or_default();
-    let commit_short = commit
-        .as_deref()
-        .map(|c| util::short(c, 12))
-        .unwrap_or_default();
     let pair = t.candidate_kind.as_deref() == Some("pair");
-    let where_text = match (&t.module, pair) {
-        (Some(m), false) => format!("module {m}"),
-        (_, true) => "challenge and solution files".into(),
-        _ => "project".into(),
-    };
-    let key = format!("qed:{}:{}", t.project_slug, t.name).replace(['{', '}', ',', ' '], "");
-    let condition = if conditional {
-        format!(", conditional on {}", other_axioms.join(", "))
-    } else {
-        String::new()
-    };
     let (doi, reviews) = match &t.statement_sha256 {
         Some(h) => (
             qed_core::read::trust::theorem_doi(&st.db, t.id, h).await?,
@@ -538,31 +649,39 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         ),
         _ => (None, vec![]),
     };
-    let doi_line = doi
-        .as_ref()
-        .map(|d| format!("  doi          = {{{d}}},\n"))
-        .unwrap_or_default();
-    let bibtex = format!(
-        "@misc{{{key},\n  title        = {{{{{}}}}},\n  author       = {{{{{} contributors}}}},\n  howpublished = {{Lean 4 theorem in {}, {}, commit {}}},\n  note         = {{Verified by QED on {}{}, verification {}{}. QED checked the Lean statement only.}},\n  year         = {{{year}}},\n{doi_line}  url          = {{{url}}}\n}}",
-        render::tex(&heading),
-        render::tex(&t.project_name),
-        render::tex(&t.project_name),
-        render::tex(&where_text),
-        commit_short,
-        t.last_verified_at
-            .as_ref()
-            .map(util::iso_day)
-            .unwrap_or_default(),
-        render::tex(&condition),
-        t.verification_id.map(|v| v.to_string()).unwrap_or_default(),
-        t.log_seq
-            .map(|s| format!(", log entry {s}"))
-            .unwrap_or_default(),
+    let citation = Citation::of(t, url.clone(), doi.clone());
+    let api_path = format!(
+        "/api/v1/theorems/{}/{}",
+        util::seg(&t.project_slug),
+        util::seg(&t.name)
     );
-    let plain_cite = format!(
-        "{}. Lean 4 theorem in {} ({}, commit {}). Verified by QED on {}{condition}. {}",
-        heading, t.project_name, where_text, commit_short, verified_on, url
+    let signposting = citation.signposting(
+        &st.cfg.url(&api_path),
+        &st.cfg
+            .url("/api/openapi.json#/components/schemas/TheoremRecord"),
+        t.project_licence.as_deref(),
     );
+    let cites: Vec<CiteView> = Format::ALL
+        .into_iter()
+        .map(|f| CiteView {
+            id: match f {
+                Format::Bibtex => "cite-bib",
+                Format::Ris => "cite-ris",
+                Format::CslJson => "cite-csl",
+            },
+            label: f.label(),
+            text: citation.render(f),
+            file: Some((format!("{path}/{}", f.file()), citation.file_name(f))),
+            wrap: false,
+        })
+        .chain(std::iter::once(CiteView {
+            id: "cite-text",
+            label: "Plain text",
+            text: citation.text(),
+            file: None,
+            wrap: true,
+        }))
+        .collect();
     let badge_path = format!(
         "/badge/{}/{}.svg",
         util::seg(&t.project_slug),
@@ -668,7 +787,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         ]
     });
     let mut meta = meta.ld(ld);
-    meta.dc_identifier = doi.as_ref().map(|d| format!("https://doi.org/{d}"));
+    meta.dublin_core = citation.dublin_core();
     let reviews_agree = qed_core::read::trust::agree(&reviews);
     let reviews: Vec<ReviewView> = reviews
         .iter()
@@ -758,8 +877,8 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         doi,
         reviews,
         reviews_agree,
-        bibtex,
-        plain_cite,
+        cites,
+        signposting,
         badge_url,
         badge_alt,
         badge_md,
@@ -768,11 +887,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         use_shared: crate::lake::shares_packages(t).then(|| shared_sentence(&t.project_name)),
         use_it,
         use_files,
-        api_href: format!(
-            "/api/v1/theorems/{}/{}",
-            util::seg(&t.project_slug),
-            util::seg(&t.name)
-        ),
+        api_href: api_path,
         md_href: format!("{path}.md"),
         pair,
     })
@@ -1043,9 +1158,35 @@ fn theorem_markdown(st: &Shared, t: &TheoremDetail, p: &TheoremPage) -> String {
         }
     }
     md.push_str(&use_markdown(p));
+    md.push_str(&cite_markdown(st, p));
     md.push_str(&format!(
-        "\n## Cite\n\n```bibtex\n{}\n```\n\n## Check it yourself\n\n```sh\n{}```\n",
-        p.bibtex, p.check
+        "\n## Check it yourself\n\n```sh\n{}```\n",
+        p.check
+    ));
+    md
+}
+
+/// The "Cite" section of the markdown form: BibTeX, the plain text, and the address of each file.
+fn cite_markdown(st: &Shared, p: &TheoremPage) -> String {
+    let mut md = String::from("\n## Cite\n\n");
+    let files: Vec<String> = p
+        .cites
+        .iter()
+        .filter_map(|c| {
+            let (href, _) = c.file.as_ref()?;
+            Some(format!("- {}: {}", c.label, st.cfg.url(href)))
+        })
+        .collect();
+    for c in &p.cites {
+        match c.id {
+            "cite-bib" => md.push_str(&format!("```bibtex\n{}```\n\n", c.text)),
+            "cite-text" => md.push_str(&format!("{}\n\n", c.text)),
+            _ => {}
+        }
+    }
+    md.push_str(&format!(
+        "The citation as a file for a reference manager:\n\n{}\n",
+        files.join("\n")
     ));
     md
 }
