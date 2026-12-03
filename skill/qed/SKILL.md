@@ -40,8 +40,17 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    - "No match": QED compared text only. This is not evidence that the statement is unproved.
      `similar` lists close statements with a score from 0 to 1.
    - `parsed: false`: the input does not read as Lean. Fix it and ask again.
-2. Call `search_theorems` for lemmas: a Lean name or its start, or words. Filter with `project`,
-   `field` and `status`; page with `cursor`. A server that runs a Lean checker also returns
+2. Call `search_theorems` for lemmas: a Lean name or its start, or words. When you know which
+   objects the result is about, pass them in `mentions` as full Lean names
+   (`["Real.sin", "Real.pi"]`): every one must appear in the statement Lean checked, and the
+   proof's constants never count. `axiom` keeps theorems that rest on the axioms you name.
+   Filter with `project`, `field` and `status`; page with `cursor`. `query` also takes these as
+   qualifiers: `mentions:Real.sin project:mathlib`. Each result's `matched_by` says how it
+   matched: its name, where it has each word, the constants and axioms of your filters.
+   `mentions_unsearched` counts listed theorems QED recorded before it kept the constants of
+   statements; `mentions` cannot find them, so an empty answer with a count above 0 is not proof
+   that no listed theorem mentions the constant. An error names the character where a query
+   failed and what is valid. A server that runs a Lean checker also returns
    `similar_in_meaning`, matches by meaning. qed.so runs none at launch, so the field is absent
    there. An absent or empty `similar_in_meaning` says nothing about what QED holds.
 3. Call `get_theorem` (`project`, `name`) before you depend on a result. Check `environment`

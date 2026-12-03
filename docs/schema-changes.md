@@ -1,7 +1,24 @@
 # Schema changes
 
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
-are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
+are `00NN_*.sql`, site migrations `01NN_web_*.sql`. Migrations of the improvement issues are
+`3NNk_*.sql`: `NN` the issue number, `k` a sequence digit from 0 (issue 8's first is `3080`).
+
+## 3080_statement_constants.sql (issue 8, 3 Dec 2026)
+
+- `declarations.statement_constants` (text[], null when not recorded): the constants the
+  declaration's type mentions, read by `qed-verify` from the exported type
+  (`Export::statement_constants`), the names `statement_sha256` covers. An empty list is recorded
+  and means the statement mentions no constant. `uses` keeps the statement's and the proof's
+  constants together.
+- Runs write it with every declaration. Declarations recorded earlier have none; the worker's
+  `statement_constants` job fills a theorem's latest declaration from a declaration with the same
+  statement hash, or from the run's stored export when the statement hash it computes matches.
+- GIN indexes `web_declarations_statement_constants` (for `mentions:`) and
+  `web_declarations_axioms` (for `axiom:`).
+- Materialized view `web_statement_constants_stats` (`project_id`, `missing`): listed theorems
+  per project whose latest declaration has no statement constants. Refreshed with the other
+  summary views; `mentions_unsearched` reads it.
 
 ## 0004_engine_project_identity.sql (engine, 2 Dec 2026)
 

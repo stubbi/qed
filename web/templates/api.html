@@ -19,6 +19,9 @@
   <p>Search, then read one theorem:</p>
   <pre class="cmd" tabindex="0">curl -s '{{ origin }}/api/v1/theorems?q=infinitely+many+primes&amp;limit=3' | jq '.items[] | {name, project, status}'
 curl -s {{ origin }}/api/v1/theorems/{{ example }} | jq '{name, statement, status, kernels: [.kernel_verdicts[] | "\(.name): \(.verdict)"]}'</pre>
+  <p>Theorems whose statement mentions both constants, with what each matched:</p>
+  <pre class="cmd" tabindex="0">curl -s '{{ origin }}/api/v1/theorems?mentions=Real.sin,Real.pi' | jq '.items[] | {name, status, matched_by}'</pre>
+  <p><code>q</code> also takes the qualifiers of the search box: <code>mentions:Real.sin</code>, <code>project:</code>, <code>status:</code>, <code>axiom:</code> and <code>field:</code>.</p>
   <p id="submissions">Submit a repository at a commit:</p>
   <pre class="cmd" tabindex="0">curl -s -X POST {{ origin }}/api/v1/submissions -H 'content-type: application/json' \
   -d '{"kind": "repository", "repository": "https://github.com/owner/project", "commit": "0123456789abcdef0123456789abcdef01234567"}'</pre>

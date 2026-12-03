@@ -119,6 +119,14 @@ Logs are JSON lines from `tracing`. OpenTelemetry traces are not wired yet.
   for the job.
 - **Rotating the log key.** `qed-worker keygen`, store the seed in 1Password, deploy. The worker
   publishes the new key when it first signs; old heads keep their key id and stay verifiable.
+- **Statement constants of older theorems.** `serve` queues one `statement_constants` job per
+  database (idempotency key `statement_constants:v1:start`). Each job fills up to 500 theorems'
+  latest declarations from a declaration with the same statement hash or from the run's stored
+  export, then queues the next with its cursor and the running totals (`filled`, `left`) in its
+  payload; the last job's payload holds the totals. A failed job is retried like any other and
+  ends `failed` with its error; queuing it again resumes at its cursor. What it cannot fill
+  exactly stays unrecorded, and `mentions_unsearched` on `GET /api/v1/theorems?mentions=…`
+  shows how many listed theorems that is.
 
 ## Local development
 

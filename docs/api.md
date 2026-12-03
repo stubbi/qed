@@ -12,7 +12,7 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 
 | Request | Returns |
 | --- | --- |
-| `GET /api/v1/theorems` | Listed theorems. `q` searches names and words; `project`, `field`, `status` filter; `sort`, `first_verified_after` and `verified_after` order and narrow a list; `limit` (1 to 100) and `cursor` page |
+| `GET /api/v1/theorems` | Listed theorems. `q` searches names and words and takes qualifiers; `project`, `field`, `status` filter; `mentions` keeps theorems whose statement mentions every constant listed, `axiom` those that rest on every axiom listed; `sort`, `first_verified_after` and `verified_after` order and narrow a list; `limit` (1 to 100) and `cursor` page |
 | `GET /api/v1/theorems/{project}/{name}` | One theorem: statement, type and statement hashes, docstring (the author's), axioms, each kernel's verdict and whether it counted, environment, runs, dependencies |
 | `GET /api/v1/statements/find`, `POST /api/v1/statements/find` | Whether a statement has been proved already: exact matches by statement hash and type hash, then the same statement once the name, bound variable names and notation are set aside, then close statements with a score from 0 to 1. QED compares text and does not elaborate. `limit` is 1 to 50 |
 | `GET /api/v1/verifications/{id}` | One run: subject, environment, kernels, steps, attestation, log entry, signed head, witnesses, and its `files` |
@@ -82,6 +82,47 @@ is the status of that disproof. Report such a record as "a disproof of `name`", 
 verified. `proof` (a pair) or null (a project's theorem) means the record proves `statement`.
 Every search item and record also has `summary`, one sentence that says what QED verified and
 when, with the disproof and any extra axioms named.
+
+### By the constants a statement mentions
+
+`mentions` lists full Lean names, comma-separated. Every one must appear in the statement Lean
+checked: the constants of the exported type, which `statement_sha256` covers. The proof's
+constants never count, and neither do the words of names and docstrings. `axiom` keeps theorems
+that rest on every axiom it lists. Each item's `matched_by` says what it matched: how its name
+matched the query (`exact`, `prefix`, `last_part` or null), where it has each word of the query
+(`name`, `title`, `docstring`, `statement`), and the constants and axioms of the filters.
+
+```console
+$ curl -s 'http://127.0.0.1:8791/api/v1/theorems?mentions=Real.sin,Real.pi' \
+    | jq -c '{mentions_unsearched, items: [.items[] | {name, status, matched_by}]}'
+{"mentions_unsearched":17,"items":[{"name":"hasSum_L_function_mod_four_eval_three","status":"verified","matched_by":{"name":null,"words":[],"mentions":["Real.sin","Real.pi"],"axioms":[]}}]}
+```
+
+`mentions_unsearched` counts the listed theorems in scope (the project's, or all) that QED
+recorded before it kept the constants of statements. `mentions` cannot search them and never
+lists them; they are filled from stored data where that is exact, and otherwise when QED runs them
+again. The count is refreshed every few minutes.
+
+`q` takes the qualifiers of the site's search box: `mentions:Real.sin` (repeat it, or separate
+names with commas), `project:mathlib`, `status:verified`, `axiom:Classical.choice` and
+`field:mathematics/number-theory`. A name with a space or a comma in one of its parts is written
+with `«…»`, as Lean writes it. A qualifier and a parameter that set `project`, `status` or `field`
+to different values are refused. Words and qualifiers combine:
+
+```console
+$ curl -s 'http://127.0.0.1:8791/api/v1/theorems?q=pi+mentions:Real.pi&limit=2' \
+    | jq -c '{total, items: [.items[] | {name, matched_by}]}'
+{"total":12,"items":[{"name":"irrational_pi","matched_by":{"name":null,"words":[{"word":"pi","in":["name"]}],"mentions":["Real.pi"],"axioms":[]}},{"name":"Real.ceil_pi_eq_four","matched_by":{"name":null,"words":[{"word":"pi","in":["name"]}],"mentions":["Real.pi"],"axioms":[]}}]}
+```
+
+A query that does not parse is refused with `bad_request`, and the message names the character
+where it failed. So is a constant no recorded statement mentions, or an axiom no listed theorem
+rests on, when the search finds nothing:
+
+```console
+$ curl -s 'http://127.0.0.1:8791/api/v1/theorems?q=prime+mention:Real.sin' | jq -c .error
+{"code":"bad_request","did_you_mean":["mentions:"],"message":"mention: (character 7) is not a qualifier.","next":"Write mentions:Real.sin. The qualifiers are mentions:, project:, status:, axiom: and field:."}
+```
 
 ## Has this been proved already?
 

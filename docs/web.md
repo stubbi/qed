@@ -18,7 +18,7 @@ thing, breadcrumbs say where it sits, and it links back to search.
 | `/p/{project}/feed.xml` | Atom feed of the project's verifications | |
 | `/s`, `/s/{source}` | Sources, and one source with its candidates by state | yes; a source with no listed theorem no |
 | `/f`, `/f/{field}` | Fields; mathematics by area from module paths, physics, computer science, newest first (`?after=` continues) | the first page of a field with theorems |
-| `/search` | Search by name or words; `?mode=statement` asks whether a statement has been proved already | the empty form only |
+| `/search` | Search by name or words, narrowed by `?project=`, `?field=`, `?status=`, `?mentions=` and `?axiom=` or the same as qualifiers in the box; `?mode=statement` asks whether a statement has been proved already | the empty form only |
 | `/v/{id}` | A verification run, shown like a CI run | no |
 | `/v/{id}/steps/{n}/log.txt`, `/v/{id}/attestation.json`, `/v/{id}/events` | A step's log, the attestation, server-sent events while a run is in progress | no |
 | `/log`, `/log/{seq}` | The log with its signed head and how to check it; one entry | `/log` yes, entries no |
@@ -47,6 +47,28 @@ Only what QED verified is listed. A theorem's status comes from its latest run.
 
 Unlisted pages carry `<meta name="robots" content="noindex, follow">` and the same `X-Robots-Tag`
 header. Robots.txt allows everything, so that crawlers can read the `noindex`.
+
+## Search
+
+The box takes words, a Lean name, and qualifiers: `mentions:Real.sin` (a constant the statement
+mentions, as Lean checked it; the proof never counts; repeat it or separate names with commas),
+`project:mathlib`, `status:verified`, `axiom:Classical.choice` and
+`field:mathematics/number-theory`. `qed_core::read::query` parses them, for the page, REST and
+MCP alike. A submitted query with qualifiers is redirected to its address with each filter as a
+parameter (`/search?q=prime&project=mathlib&mentions=Nat.Prime`), and the parameters that existed
+before keep working. A qualifier typed in the box wins over the form's lists, which show the
+filters in force. Every filter in force is listed above the results with a link that removes it;
+`mentions` and `axiom` travel with the form as hidden fields. Each result says what it matched:
+how the name matched, where each word is (name, the author's title or docstring, statement), the
+constants and axioms of the filters. A qualifier that does not parse, or a project, constant or
+axiom QED does not have, is explained under the box with the character where it failed and what is
+valid, and the text stays in the box to be fixed. With `mentions:`, the page says how many listed
+theorems have no statement constants recorded, so cannot be searched by them.
+
+Matching a pattern against a statement's conclusion or its subterms on the exported type is the
+second step of issue 8. It needs an ADR that chooses the matcher and its cost limits, and is not
+built. It would be one more qualifier in `query`, narrowed first by the constants the pattern
+names.
 
 ## The theorem page
 
@@ -141,6 +163,12 @@ Every list is built so that its cost does not grow with the registry.
   cached for ten minutes.
 - "Used by" counts up to 1,000. "Has this been proved already?" finds exact text through
   `web_declarations_statement_key` and close statements among at most 2,000 that share its words.
+- `mentions:` and `axiom:` find their theorems through the GIN indexes on
+  `declarations.statement_constants` and `declarations.axioms`. When they select at most 5,000
+  listed theorems (`query::NARROW_CAP`), the list or search reads those by id; above that, the
+  filter is a semi-join on the latest declaration, and a list by date meets its matches early.
+  Queries with these filters run as unnamed statements, so each is planned for its own constants:
+  a generic plan cannot tell a constant in one statement from one in half of them.
 - The site test checks that each of these queries can be served by its index.
 
 Measured on 2 Dec 2026 with 600,600 listed theorems in one project (the seed's Mathlib theorems
@@ -161,7 +189,35 @@ copied 1,560 times, 1.9 GB of Postgres 16), a debug build, warm cache, each rout
 | `/sitemaps/theorems-7.xml` (45,000 URLs) | 705 ms | 5.8 MB |
 
 Before these changes the same database gave 3.2 s for `/`, 2.7 s for `/p/mathlib?ns=Nat`, 6.4 s
-for a name search and 22 s for a statement lookup. Refreshing the summary views took 6 s in all
+for a name search and 22 s for a statement lookup.
+
+The statement filters were measured on 3 Dec 2026 on a database of the same shape built so that
+the GIN indexes see real sizes: 601,002 listed theorems, each copy of a seed Mathlib theorem with
+its own declaration, statement hash and a declaration of an older run (1,201,966 declarations,
+3.2 GB), one copy in ten without statement constants, and one constant in a single statement.
+Times are Postgres execution times of the list query (newest first, 26 rows) on custom plans,
+warm, on a machine shared by four agents:
+
+| Filter | Listed matches | One query, planner's choice | With `narrow` |
+| --- | --- | --- | --- |
+| `mentions:Scale.rare` | 1 | 0.2 ms, GIN | the same, by id |
+| a constant no statement mentions | 0 | 0.1 ms, GIN | the same |
+| `mentions:Real.sin mentions:Real.pi` | 1,405 | 49 ms, GIN | the same, by id |
+| `mentions:Real.sin` | 4,215 | 437 ms, date index, 47,728 rows read | 80 ms to find them, 49 ms by id |
+| `mentions:Real.pi` | 21,075 | 42 ms, date index | the same (above the cap) |
+| `mentions:Nat` | 283,810 | 0.9 ms, date index | the same |
+| `mentions:Nat mentions:Real.pi` | at most 21,075 | 287 ms, date index | the same |
+| `sum mentions:Real.pi`, the word matches | 2,000 ranked | 210 ms (10 ms without the filter) | the same |
+| `axiom:` an axiom one theorem rests on | 1 | 3.1 s (page, median) | 22 ms (page, median) |
+
+On the same machine the pages took: `mentions:Real.sin` 531 ms before `narrow` and 349 ms after,
+`mentions:Nat` 32 to 102 ms, a constant in one statement 7 to 12 ms, while the unchanged
+`/search?q=add` took 158 to 209 ms (67 ms in the table above, on an idle machine).
+
+Not done for scale: a filter just above the cap whose matches come late in date order still reads
+a long stretch of the date index (287 ms above), and words with a common constant check the
+constant per word match (210 ms). Copying each theorem's statement constants onto `theorems`
+would let one table's indexes combine; it is not built. Refreshing the summary views took 6 s in all
 (namespaces 1.8 s, modules 1.6 s). PISA was unreachable for the measurement, so its search is not
 in these times.
 
@@ -200,7 +256,9 @@ ingress does not route.
 
 - 385 Mathlib theorems with the names, signatures, docstrings, modules, lines, axioms and constants
   Lean itself reports for Mathlib `0df444a3` (`fixtures/ExtractMathlib.lean` wrote them), verified
-  twice: once with four kernels on Lean 4.33.1 and once with six on Lean 4.36.0.
+  twice: once with four kernels on Lean 4.33.1 and once with six on Lean 4.36.0. The constants Lean
+  reports for each type alone (`type_uses`) are recorded as their statement constants; the other
+  runs and the pairs have none, as theorems recorded before migration 3080 do.
 - Three small projects whose runs were made on this machine with Lean 4.36.0 and its six kernels.
   Their logs are kept verbatim: one passes, one uses `native_decide` (con-leche and con-ron decline
   its axiom; an earlier run had no verdict because nanoda stopped on it), one fails to build.

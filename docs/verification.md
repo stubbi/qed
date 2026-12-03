@@ -334,6 +334,13 @@ All hashes are SHA-256 over a tagged binary encoding of the export's expressions
 Statement identity is the hash of the exported type and the closures it depends on, never the
 display text. The text QED prints from the export is shown beside the hash.
 
+**Statement constants.** The `analyze` step also lists, for each declaration, the constants its
+exported type mentions (`Export::statement_constants`): exactly the names `statement_sha256`
+covers, apart from the constants of the proof, which `uses` adds. For a pair, those of the
+solution's theorem. They come from the parsed export, never from printed text. They are search
+data (`mentions:`), outside `DeclarationHashes`, the declarations digest and the attestation, and
+no verdict depends on them, so the trusted side reads nothing more than before.
+
 ## The core check
 
 A submission can declare its own `prelude` and forge `Eq`, `Nat` or `propext`. Every environment
