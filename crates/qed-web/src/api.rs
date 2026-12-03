@@ -45,6 +45,8 @@ pub struct ApiError {
 pub struct Hints {
     pub next_mcp: Option<String>,
     pub did_you_mean: Vec<Value>,
+    /// Where in `q` the request failed: a character position counted from 1.
+    pub at: Option<usize>,
     /// Response headers, such as the rate limit or `Retry-After`.
     pub headers: Vec<(&'static str, String)>,
 }
@@ -73,6 +75,14 @@ impl ApiError {
     pub fn suggest(mut self, items: Vec<Value>) -> ApiError {
         self.hints.get_or_insert_default().did_you_mean = items.into_iter().take(3).collect();
         self
+    }
+    /// Where in `q` the request failed.
+    pub fn at(mut self, at: Option<usize>) -> ApiError {
+        self.hints.get_or_insert_default().at = at;
+        self
+    }
+    pub fn position(&self) -> Option<usize> {
+        self.hints.as_ref().and_then(|h| h.at)
     }
     pub fn header(&mut self, name: &'static str, value: String) {
         self.hints
@@ -173,6 +183,9 @@ impl IntoResponse for ApiError {
         if !self.did_you_mean().is_empty() {
             body["error"]["did_you_mean"] = json!(self.did_you_mean());
         }
+        if let Some(at) = self.position() {
+            body["error"]["at"] = json!(at);
+        }
         let mut resp = (self.status, Json(body)).into_response();
         for (k, v) in self.hints.map(|h| h.headers).unwrap_or_default() {
             if let Ok(v) = HeaderValue::from_str(&v) {
@@ -222,7 +235,7 @@ pub async fn read_limits(
 
 /// The query parameters each endpoint takes. Any other parameter is refused, so that a typo such
 /// as `since=` does not silently return everything.
-const PARAMS: &[(&str, &[&str])] = &[
+pub const PARAMS: &[(&str, &[&str])] = &[
     ("/theorems", LIST_PARAMS),
     (
         "/statements/find",
@@ -351,6 +364,12 @@ pub struct ListRequest {
     pub mentions: Option<String>,
     /// Axioms the theorem must rest on, comma-separated.
     pub axiom: Option<String>,
+    /// MCP's `mentions`, checked item by item; REST uses `mentions`.
+    #[serde(skip)]
+    pub mentions_items: Option<Vec<String>>,
+    /// MCP's `axiom`, checked item by item; REST uses `axiom`.
+    #[serde(skip)]
+    pub axiom_items: Option<Vec<String>>,
     pub sort: Option<String>,
     pub first_verified_after: Option<String>,
     pub verified_after: Option<String>,
@@ -419,10 +438,10 @@ pub struct FilterParams<'a> {
     pub project: Option<&'a str>,
     pub field: Option<&'a str>,
     pub status: Option<&'a str>,
-    /// Comma-separated constants.
-    pub mentions: Option<&'a str>,
-    /// Comma-separated axioms.
-    pub axiom: Option<&'a str>,
+    /// Constants, each checked to be a Lean name (`query::Filters::list_param`, `list_values`).
+    pub mentions: &'a [String],
+    /// Axioms, each checked to be a Lean name.
+    pub axiom: &'a [String],
 }
 
 /// A search as read: its words and qualifiers, the filters in force, and the project they name.
@@ -464,24 +483,27 @@ impl SearchRefusal {
         match self {
             SearchRefusal::Query(e) => {
                 let near = e.did_you_mean.iter().cloned().map(Value::String).collect();
-                ApiError::bad_request(e.message, e.next).suggest(near)
+                let err = if e.unknown {
+                    ApiError::not_found(e.message, e.next)
+                } else {
+                    ApiError::bad_request(e.message, e.next)
+                };
+                err.suggest(near).at(e.at)
             }
             SearchRefusal::UnknownProject { slug, at, near } => {
                 let hint = match near.first() {
                     Some(n) => format!("Did you mean {n}? "),
                     None => String::new(),
                 };
-                let place = at
-                    .map(|a| format!(" (character {a} of q)"))
-                    .unwrap_or_default();
                 ApiError::not_found(
-                    format!("QED has no project {slug}{place}."),
+                    format!("QED has no project {slug}{}.", query::QueryError::place(at)),
                     format!("{hint}GET /api/v1/projects lists every project with verified theorems."),
                 )
                 .mcp(format!(
                     "{hint}Call list_projects for every project, or search_theorems without a project."
                 ))
                 .suggest(near.into_iter().map(Value::String).collect())
+                .at(at)
             }
             SearchRefusal::Db(e) => e.into(),
         }
@@ -506,14 +528,8 @@ pub async fn read_search(
         project: p.project.map(String::from),
         field: p.field.map(String::from),
         status: p.status.map(String::from),
-        mentions: match p.mentions {
-            Some(m) => query::Filters::list_param(query::Key::Mentions, m)?,
-            None => vec![],
-        },
-        axioms: match p.axiom {
-            Some(a) => query::Filters::list_param(query::Key::Axiom, a)?,
-            None => vec![],
-        },
+        mentions: p.mentions.to_vec(),
+        axioms: p.axiom.to_vec(),
         ..Default::default()
     };
     let mut filters = given.combine(&parsed, conflict)?;
@@ -541,7 +557,9 @@ pub async fn read_search(
 }
 
 /// When a search with `mentions` or `axiom` found nothing: the error that names the constant or
-/// axiom no listed theorem has, if one is the reason.
+/// axiom no listed theorem has, if one is the reason. A constant is named only when QED holds the
+/// statement constants of every listed theorem in scope; otherwise the empty answer stands, with
+/// `mentions_unsearched` saying how many it could not look at.
 pub async fn unknown_name(
     st: &AppState,
     search: &Search,
@@ -549,16 +567,36 @@ pub async fn unknown_name(
     if !search.filters.reads_declarations() {
         return Ok(None);
     }
-    let Some((key, name)) = query::unknown_name(&st.db, &search.filters).await? else {
+    let unsearched = if search.filters.mentions.is_empty() {
+        0
+    } else {
+        query::unsearched(&st.db, None).await?
+    };
+    let Some((key, name)) = query::unknown_name(&st.db, &search.filters, unsearched).await? else {
         return Ok(None);
     };
-    let unsearched = query::unsearched(&st.db, search.filters.project.as_deref()).await?;
     Ok(Some(query::QueryError::unknown_name(
         key,
         &name,
         Some(&search.parsed),
-        unsearched,
     )))
+}
+
+/// The longest `q` the API takes, in characters; the search page keeps the first 300 as well.
+pub const MAX_Q_CHARS: usize = 300;
+
+/// The `mentions` and `axiom` lists of a request: MCP's items, or REST's comma-separated text.
+fn request_lists(req: &ListRequest) -> Result<(Vec<String>, Vec<String>), ApiError> {
+    let read = |items: &Option<Vec<String>>, text: &Option<String>, key| match items {
+        Some(items) => query::Filters::list_values(key, items.iter().map(String::as_str)),
+        None => match some(text) {
+            Some(t) => query::Filters::list_param(key, t),
+            None => Ok(vec![]),
+        },
+    };
+    let lists = read(&req.mentions_items, &req.mentions, query::Key::Mentions)
+        .and_then(|m| read(&req.axiom_items, &req.axiom, query::Key::Axiom).map(|a| (m, a)));
+    lists.map_err(|e| SearchRefusal::Query(e).into_api())
 }
 
 /// Ranked matches for `q`, or with no `q` the newest verified theorems (by first verification,
@@ -602,12 +640,20 @@ pub async fn theorem_page(
     let verified_after = some(&req.verified_after)
         .map(|v| parse_date("verified_after", v))
         .transpose()?;
+    let n = q.chars().count();
+    if n > MAX_Q_CHARS {
+        return Err(ApiError::bad_request(
+            format!("q is {n} characters long; the most is {MAX_Q_CHARS}."),
+            "Shorten q: a Lean name, a few words, and qualifiers. Pass long lists of constants in mentions.",
+        ));
+    }
+    let (mentions, axioms) = request_lists(req)?;
     let params = FilterParams {
         project: some(&req.project),
         field,
         status: some(&req.status),
-        mentions: some(&req.mentions),
-        axiom: some(&req.axiom),
+        mentions: &mentions,
+        axiom: &axioms,
     };
     let search = read_search(st, &q, params, query::Conflict::Refuse)
         .await

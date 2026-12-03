@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use sqlx::{Postgres, QueryBuilder};
 
-use super::query::Filters;
+use super::query::{self, Filters, Strategy};
 use super::{LISTED, LISTED_SQL};
 
 /// One row of a theorem list.
@@ -121,8 +121,11 @@ impl RecentKey {
 }
 
 /// Listed theorems newest first by `sort`, narrowed by `filters`, after `after`. Reads the
-/// partial indexes of `migrations/0103_web_scale.sql` and `0104_web_first_verified.sql`, and for
-/// `mentions:` and `axiom:` the indexes of `3080_statement_constants.sql`.
+/// partial indexes of `migrations/0103_web_scale.sql` and `0104_web_first_verified.sql`. With
+/// `mentions:` or `axiom:`, as [`query::Strategy`] says: few matches ([`query::few`]) from the GIN
+/// indexes of `3080_statement_constants.sql`; many from a bounded walk of the date index, and from
+/// the GIN indexes when the walk does not fill the page. No step reads more than its bound or the
+/// matches.
 pub async fn recent_page(
     pool: &PgPool,
     filters: &Filters,
@@ -130,19 +133,35 @@ pub async fn recent_page(
     after: Option<RecentKey>,
     limit: i64,
 ) -> Result<Vec<TheoremRow>, sqlx::Error> {
-    let col = sort.column();
-    let filters = &super::query::narrow(pool, filters).await?;
-    let mut q: QueryBuilder<Postgres> = QueryBuilder::new(format!("{ROW_SELECT} where"));
-    filters.push_sql(&mut q);
-    if let Some(k) = after {
-        q.push(format!(" and ({col}, t.id) < ("))
-            .push_bind(k.at)
-            .push(", ")
-            .push_bind(k.id)
-            .push(")");
+    if !filters.reads_declarations() {
+        return date_page(pool, filters, sort, after, limit, Strategy::Plain).await;
     }
-    q.push(format!(" order by {col} desc nulls last, t.id desc limit "))
-        .push_bind(limit);
+    if !query::few(pool, filters).await? {
+        let rows = date_page(pool, filters, sort, after, limit, Strategy::Walk).await?;
+        if rows.len() as i64 >= limit {
+            return Ok(rows);
+        }
+    }
+    date_page(pool, filters, sort, after, limit, Strategy::Matches).await
+}
+
+async fn date_page(
+    pool: &PgPool,
+    filters: &Filters,
+    sort: Sort,
+    after: Option<RecentKey>,
+    limit: i64,
+    strategy: Strategy,
+) -> Result<Vec<TheoremRow>, sqlx::Error> {
+    let mut q: QueryBuilder<Postgres> = QueryBuilder::new("");
+    filters.push_date_list(
+        &mut q,
+        ROW_SELECT,
+        sort.column(),
+        after.map(|k| (k.at, k.id)),
+        limit,
+        strategy,
+    );
     q.build_query_as()
         .persistent(filters.persistent())
         .fetch_all(pool)

@@ -754,6 +754,9 @@ pub struct ErrorDetail {
     /// Up to three names, slugs or parameters the caller may have meant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub did_you_mean: Option<Vec<Value>>,
+    /// For a search whose `q` was refused: the character of `q` where it failed, counted from 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
 }
 
 /// Every error: `{"error": {"code", "message", "next"}}`.

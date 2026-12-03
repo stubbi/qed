@@ -3,14 +3,16 @@
 //! A query is words and qualifiers: `prime mentions:Real.sin mentions:Real.pi project:mathlib
 //! status:verified axiom:Classical.choice field:mathematics/number-theory`. [`parse`] splits the
 //! text; [`Filters::combine`] adds the qualifiers to the filters a caller passed as parameters;
-//! [`Filters::push_sql`] narrows `theorems t` by them; [`explain`] says, for each result, what it
-//! matched. The site's search box, `GET /api/v1/theorems` and the MCP tool `search_theorems` all go
-//! through this module, so a qualifier means the same everywhere.
+//! [`Filters::push_sql`] narrows `theorems t` by them; [`narrow`] decides how a list or search
+//! reads them; [`explain`] says, for each result, what it matched. The site's search box,
+//! `GET /api/v1/theorems` and the MCP tool `search_theorems` all go through this module, so a
+//! qualifier means the same everywhere.
 //!
-//! `mentions:` reads `declarations.statement_constants`: the constants the statement mentions, as
-//! the run read them from the exported type (`migrations/3080_statement_constants.sql`). A theorem
-//! whose latest declaration has none recorded is never shown as matching; [`unsearched`] counts
-//! such theorems so that a search can say how many it could not look at.
+//! `mentions:` and `axiom:` read `theorems.statement_constants` and `theorems.axioms`, copies of
+//! the theorem's latest declaration (`migrations/3080_statement_constants.sql`). The constants are
+//! those the run read from the exported type. A theorem whose constants are not recorded is never
+//! shown as matching; [`unsearched`] counts such theorems so that a search can say how many it
+//! could not look at.
 
 use std::collections::HashMap;
 
@@ -75,6 +77,30 @@ impl Key {
     fn is_list(self) -> bool {
         matches!(self, Key::Mentions | Key::Axiom)
     }
+
+    /// What one value of the qualifier is, for messages.
+    fn what(self) -> &'static str {
+        match self {
+            Key::Mentions => "constants",
+            Key::Axiom => "axioms",
+            _ => "values",
+        }
+    }
+
+    /// Whether `v` reads as a value of this qualifier: with a misspelt key, only then is the
+    /// word taken for a qualifier.
+    fn takes(self, v: &str) -> bool {
+        match self {
+            Key::Mentions | Key::Axiom => is_lean_name(v),
+            Key::Status => LISTED.contains(&v.to_ascii_lowercase().as_str()),
+            Key::Field => fields::field(&v.to_ascii_lowercase()).is_some(),
+            Key::Project => {
+                !v.is_empty()
+                    && v.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            }
+        }
+    }
 }
 
 /// The qualifiers as a sentence, for the next step of an error.
@@ -86,8 +112,8 @@ pub const MAX_NAMES: usize = 20;
 /// The longest name a qualifier takes, in bytes.
 const MAX_NAME_BYTES: usize = 1024;
 
-/// One qualifier as written: its key, one value, and where it starts (a character position
-/// counted from 1).
+/// One qualifier as written: its key, one value, and where the value starts (a character
+/// position counted from 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Qualifier {
     pub key: Key,
@@ -116,22 +142,19 @@ impl Parsed {
 /// Why a query or a filter was refused: what, where, and what to write instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryError {
-    /// The qualifier or parameter that failed.
-    pub key: Option<Key>,
     /// Where in the text it failed: a character position counted from 1. None for a parameter.
     pub at: Option<usize>,
     pub message: String,
     pub next: String,
     pub did_you_mean: Vec<String>,
-    /// True when the query names something QED does not have (a project, a constant, an axiom),
-    /// rather than something written wrongly.
+    /// True when the query is well formed and names something QED does not have (a field, a
+    /// constant, an axiom): REST and MCP answer `not_found`, as for a project.
     pub unknown: bool,
 }
 
 impl QueryError {
-    fn new(key: Option<Key>, at: Option<usize>, message: String, next: String) -> QueryError {
+    fn new(at: Option<usize>, message: String, next: String) -> QueryError {
         QueryError {
-            key,
             at,
             message,
             next,
@@ -141,20 +164,15 @@ impl QueryError {
     }
 
     /// ` (character 17)` when the value is in the text, nothing for a parameter.
-    fn place(at: Option<usize>) -> String {
+    pub fn place(at: Option<usize>) -> String {
         at.map(|at| format!(" (character {at})"))
             .unwrap_or_default()
     }
 
-    /// `name` is a well formed value that QED has nothing for: no listed theorem's statement
-    /// mentions the constant, no listed theorem rests on the axiom. `unsearched` listed theorems
-    /// have no statement constants recorded, so for them QED cannot say.
-    pub fn unknown_name(
-        key: Key,
-        name: &str,
-        parsed: Option<&Parsed>,
-        unsearched: i64,
-    ) -> QueryError {
+    /// `name` is a well formed value that no listed theorem has: no listed statement mentions the
+    /// constant, no listed theorem rests on the axiom. Asked only when QED can tell, so never for
+    /// a constant while some listed theorems have no statement constants recorded.
+    pub fn unknown_name(key: Key, name: &str, parsed: Option<&Parsed>) -> QueryError {
         let at = parsed.and_then(|p| p.position(key, name));
         let place = QueryError::place(at);
         let (message, next) = match key {
@@ -162,37 +180,28 @@ impl QueryError {
                 format!("No theorem QED lists rests on the axiom {name}{place}."),
                 "Give the axiom's full Lean name, such as axiom:Classical.choice or axiom:Lean.ofReduceBool. A theorem page lists the axioms it rests on.".to_string(),
             ),
-            _ if unsearched > 0 => (
-                format!(
-                    "No statement whose constants QED has recorded mentions {name}{place}."
-                ),
-                format!(
-                    "Give the constant's full Lean name as the statement has it, such as mentions:Real.sin or mentions:Nat.Prime. {} listed theorems were recorded before QED kept the constants of statements, and mentions: does not search them until they are recorded again.",
-                    thousands(unsearched)
-                ),
-            ),
             _ => (
                 format!("No statement QED lists mentions {name}{place}."),
                 "Give the constant's full Lean name as the statement has it, such as mentions:Real.sin or mentions:Nat.Prime.".to_string(),
             ),
         };
-        let mut e = QueryError::new(Some(key), at, message, next);
+        let mut e = QueryError::new(at, message, next);
         e.unknown = true;
         e
     }
-}
 
-/// `12,345`, as the site writes counts.
-fn thousands(v: i64) -> String {
-    let s = v.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && c.is_ascii_digit() && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
+    fn too_many(key: Key, n: usize, at: Option<usize>) -> QueryError {
+        QueryError::new(
+            at,
+            format!(
+                "{}: lists {n} {}{}; the most is {MAX_NAMES}.",
+                key.name(),
+                key.what(),
+                QueryError::place(at)
+            ),
+            format!("Give at most {MAX_NAMES} {}.", key.what()),
+        )
     }
-    out
 }
 
 /// A piece of the text between spaces, and where it starts.
@@ -201,14 +210,15 @@ struct Token {
     at: usize,
 }
 
-/// Split on whitespace, keeping a `«…»` part of a Lean name whole even when it has spaces.
-fn tokens(q: &str) -> Vec<Token> {
+/// Split on whitespace, keeping a `«…»` part of a Lean name whole even when it has spaces. A `«`
+/// that is never closed is refused where it opens.
+fn tokens(q: &str) -> Result<Vec<Token>, QueryError> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut at = 0;
-    let mut quoted = false;
+    let mut opened: Option<usize> = None;
     for (i, c) in q.chars().enumerate() {
-        if c.is_whitespace() && !quoted {
+        if c.is_whitespace() && opened.is_none() {
             if !cur.is_empty() {
                 out.push(Token {
                     text: std::mem::take(&mut cur),
@@ -221,16 +231,23 @@ fn tokens(q: &str) -> Vec<Token> {
             at = i + 1;
         }
         match c {
-            '«' => quoted = true,
-            '»' => quoted = false,
+            '«' => opened = Some(i + 1),
+            '»' => opened = None,
             _ => {}
         }
         cur.push(c);
     }
+    if let Some(o) = opened {
+        return Err(QueryError::new(
+            Some(o),
+            format!("The « at character {o} is never closed."),
+            "Close a quoted part of a Lean name with », as in mentions:Stmt.«my theorem».".into(),
+        ));
+    }
     if !cur.is_empty() {
         out.push(Token { text: cur, at });
     }
-    out
+    Ok(out)
 }
 
 /// Split `s` at `sep` outside `«…»`.
@@ -276,6 +293,11 @@ pub fn is_lean_name(s: &str) -> bool {
             .all(|p| !p.is_empty() && *p != "«»")
 }
 
+/// A name as the export writes it: Lean's `_root_.` prefix names the same constant without it.
+fn exported_name(s: &str) -> &str {
+    s.strip_prefix("_root_.").unwrap_or(s)
+}
+
 /// Edit distance, for "did you mean" on qualifier names (a handful of ASCII letters).
 fn distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
@@ -291,26 +313,63 @@ fn distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-/// The qualifier someone probably meant by `key:`, when it is close to one. Anything else with a
-/// colon (`n:ℕ`, `https:`) stays words.
-fn near_key(key: &str) -> Option<Key> {
+/// The qualifier someone probably meant by `key:value`: a key one letter off a qualifier, or the
+/// start of one, followed by a value that qualifier takes. Anything else with a colon (`n:ℕ`,
+/// `https:`, `stats:x`, `yield:x`) stays words.
+fn near_key(key: &str, value: &str) -> Option<Key> {
     let n = key.chars().count();
     Key::ALL.into_iter().find(|k| {
         let name = k.name();
-        (n >= 3 && name.starts_with(key))
-            || (n >= 4 && (key.starts_with(name) || distance(key, name) <= 2))
+        ((n >= 3 && name.starts_with(key)) || (n >= 4 && distance(key, name) == 1))
+            && k.takes(value)
     })
+}
+
+/// Text that reads as a Lean statement: binders, arrows, relations. Pasted statements are words,
+/// so that a binder such as `∀ field:ℕ, …` is never read as a qualifier.
+fn looks_like_lean(q: &str) -> bool {
+    q.contains(" : ")
+        || q.contains(":=")
+        || q.contains("=>")
+        || q.contains("->")
+        || q.chars().any(|c| {
+            matches!(
+                c,
+                '∀' | '∃'
+                    | 'λ'
+                    | '↦'
+                    | '→'
+                    | '↔'
+                    | '⊢'
+                    | '≤'
+                    | '≥'
+                    | '≠'
+                    | '∈'
+                    | '∉'
+                    | '∧'
+                    | '∨'
+                    | '¬'
+            )
+        })
 }
 
 /// Split a query into words and qualifiers. A qualifier is `name:value` with a name from
 /// [`Key::ALL`] in any letter case; `mentions:` and `axiom:` take a comma-separated list. A word
-/// that looks like a misspelt qualifier (`mention:Real.sin`) is refused with the right spelling;
-/// any other text with a colon is words. Values are checked for form here; whether QED has the
-/// project, field, constant or axiom is the caller's to ask.
+/// that looks like a misspelt qualifier with a value it takes (`mention:Real.sin`) is refused with
+/// the right spelling; any other text with a colon is words, and so is text that reads as a Lean
+/// statement. Values are checked for form here; whether QED has the project, constant or axiom is
+/// the caller's to ask.
 pub fn parse(q: &str) -> Result<Parsed, QueryError> {
+    if looks_like_lean(q) {
+        return Ok(Parsed {
+            words: q.trim().to_string(),
+            qualifiers: Vec::new(),
+        });
+    }
     let mut words: Vec<String> = Vec::new();
     let mut qualifiers: Vec<Qualifier> = Vec::new();
-    for t in tokens(q) {
+    let mut names = 0;
+    for t in tokens(q)? {
         let Some((raw_key, value)) = t.text.split_once(':') else {
             words.push(t.text);
             continue;
@@ -321,9 +380,8 @@ pub fn parse(q: &str) -> Result<Parsed, QueryError> {
         }
         let lower = raw_key.to_ascii_lowercase();
         let Some(key) = Key::parse(&lower) else {
-            if let Some(k) = near_key(&lower) {
+            if let Some(k) = near_key(&lower, value) {
                 let mut e = QueryError::new(
-                    None,
                     Some(t.at),
                     format!("{raw_key}: (character {}) is not a qualifier.", t.at),
                     format!("Write {}. {QUALIFIERS}", k.example()),
@@ -336,7 +394,6 @@ pub fn parse(q: &str) -> Result<Parsed, QueryError> {
         };
         if value.is_empty() {
             return Err(QueryError::new(
-                Some(key),
                 Some(t.at),
                 format!("{}: (character {}) has no value.", key.name(), t.at),
                 format!(
@@ -356,11 +413,18 @@ pub fn parse(q: &str) -> Result<Parsed, QueryError> {
             // An empty value is a comma with nothing on one side: point at that comma.
             let check_at = if v.is_empty() && i > 0 { at - 1 } else { at };
             check_value(key, v, check_at)?;
-            qualifiers.push(Qualifier {
-                key,
-                value: v.to_string(),
-                at,
-            });
+            let value = match key {
+                Key::Mentions | Key::Axiom => exported_name(v).to_string(),
+                Key::Status | Key::Field => v.to_ascii_lowercase(),
+                Key::Project => v.to_string(),
+            };
+            if key.is_list() {
+                names += 1;
+                if names > MAX_NAMES {
+                    return Err(QueryError::too_many(key, names, Some(at)));
+                }
+            }
+            qualifiers.push(Qualifier { key, value, at });
             at += v.chars().count() + 1;
         }
     }
@@ -377,7 +441,6 @@ fn check_value(key: Key, v: &str, at: usize) -> Result<(), QueryError> {
     let place = format!("{v} (character {at})");
     match key {
         Key::Mentions | Key::Axiom if !is_lean_name(v) => Err(QueryError::new(
-            Some(key),
             Some(at),
             if v.is_empty() {
                 format!(
@@ -393,20 +456,22 @@ fn check_value(key: Key, v: &str, at: usize) -> Result<(), QueryError> {
             ),
         )),
         Key::Project if v.contains(',') => Err(QueryError::new(
-            Some(key),
             Some(at),
             format!("project:{place} names more than one project."),
             "A theorem belongs to one project: give one slug, such as project:mathlib.".into(),
         )),
-        Key::Status if !LISTED.contains(&v) => Err(status_error(v, Some(at))),
-        Key::Field if fields::field(v).is_none() => Err(field_error(v, Some(at))),
+        Key::Status if !LISTED.contains(&v.to_ascii_lowercase().as_str()) => {
+            Err(status_error(v, Some(at)))
+        }
+        Key::Field if fields::field(&v.to_ascii_lowercase()).is_none() => {
+            Err(field_error(v, Some(at)))
+        }
         _ => Ok(()),
     }
 }
 
 fn status_error(v: &str, at: Option<usize>) -> QueryError {
     QueryError::new(
-        Some(Key::Status),
         at,
         format!("{v}{} is not a status QED lists.", QueryError::place(at)),
         "Use status:verified or status:conditional. Theorems that are pending, failed, incomplete or unchecked are not listed.".into(),
@@ -415,7 +480,6 @@ fn status_error(v: &str, at: Option<usize>) -> QueryError {
 
 fn field_error(v: &str, at: Option<usize>) -> QueryError {
     let mut e = QueryError::new(
-        Some(Key::Field),
         at,
         format!("There is no field {v}{}.", QueryError::place(at)),
         "Field ids look like mathematics/number-theory. /f and GET /api/v1/fields list them."
@@ -459,14 +523,15 @@ pub struct Filters {
     pub first_verified_after: Option<DateTime<Utc>>,
     /// Last run at or after this time.
     pub verified_after: Option<DateTime<Utc>>,
-    /// The listed theorems `mentions` and `axiom` select, when they are few: set by [`narrow`],
-    /// never by callers.
-    pub candidates: Option<Vec<Uuid>>,
 }
 
-/// When `mentions` and `axiom` select at most this many listed theorems, lists and searches read
-/// them by id ([`narrow`]).
-pub const NARROW_CAP: i64 = 5000;
+/// When `mentions` and `axiom` select at most this many listed theorems, a list by date reads
+/// them from the GIN indexes ([`Strategy::Matches`]).
+pub const FEW: i64 = 5000;
+
+/// With more matches than [`FEW`], a list by date first reads at most this many of the newest
+/// listed theorems for them ([`Strategy::Walk`]).
+pub const WALK_ROWS: i64 = 2000;
 
 /// One filter in force, as the search page shows it with a link that removes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -478,12 +543,19 @@ pub struct Active {
 impl Filters {
     /// Read a comma-separated list parameter (`mentions=Real.sin,Real.pi`), checking each name.
     pub fn list_param(key: Key, raw: &str) -> Result<Vec<String>, QueryError> {
+        Filters::list_values(key, split_outside_quotes(raw.trim(), ',').into_iter())
+    }
+
+    /// Check a list given item by item (MCP's arrays): each item is one name.
+    pub fn list_values<'a>(
+        key: Key,
+        items: impl Iterator<Item = &'a str>,
+    ) -> Result<Vec<String>, QueryError> {
         let mut out: Vec<String> = Vec::new();
-        for v in split_outside_quotes(raw.trim(), ',') {
+        for v in items {
             let v = v.trim();
             if !is_lean_name(v) {
                 return Err(QueryError::new(
-                    Some(key),
                     None,
                     if v.is_empty() {
                         format!("{} has an empty name.", key.name())
@@ -491,14 +563,14 @@ impl Filters {
                         format!("{} {v} is not a Lean name.", key.name())
                     },
                     format!(
-                        "Give full Lean names separated by commas, such as {}={}.",
-                        key.name(),
+                        "Give full Lean names, one per item or separated by commas, such as {}. Write a part with spaces or commas as «…».",
                         key.example().split_once(':').map(|x| x.1).unwrap_or("")
                     ),
                 ));
             }
-            if !out.iter().any(|o| o == v) {
-                out.push(v.to_string());
+            push_unique(&mut out, exported_name(v));
+            if out.len() > MAX_NAMES {
+                return Err(QueryError::too_many(key, out.len(), None));
             }
         }
         Ok(out)
@@ -515,7 +587,7 @@ impl Filters {
 
     /// These filters with the qualifiers of `parsed` added. A single-valued filter given twice
     /// in the text with different values is refused; between a parameter and a qualifier,
-    /// `conflict` decides. Lists are joined.
+    /// `conflict` decides. Lists are joined. Project slugs compare in any letter case.
     pub fn combine(mut self, parsed: &Parsed, conflict: Conflict) -> Result<Filters, QueryError> {
         let given = self.clone();
         let mut seen: HashMap<Key, &Qualifier> = HashMap::new();
@@ -534,10 +606,9 @@ impl Filters {
                 Key::Field => (&mut self.field, &given.field),
             };
             if let Some(first) = seen.get(&q.key)
-                && first.value != q.value
+                && !first.value.eq_ignore_ascii_case(&q.value)
             {
                 return Err(QueryError::new(
-                    Some(q.key),
                     Some(q.at),
                     format!(
                         "{}: is given twice: {} (character {}) and {} (character {}).",
@@ -556,7 +627,6 @@ impl Filters {
                 && conflict == Conflict::Refuse
             {
                 return Err(QueryError::new(
-                    Some(q.key),
                     Some(q.at),
                     format!(
                         "The query says {}:{} (character {}) and the {} parameter says {p}.",
@@ -575,19 +645,14 @@ impl Filters {
         }
         for (key, list) in [(Key::Mentions, &self.mentions), (Key::Axiom, &self.axioms)] {
             if list.len() > MAX_NAMES {
-                return Err(QueryError::new(
-                    Some(key),
-                    None,
-                    format!("{} names {} constants or axioms.", key.name(), list.len()),
-                    format!("Give at most {MAX_NAMES}."),
-                ));
+                return Err(QueryError::too_many(key, list.len(), None));
             }
         }
         Ok(self)
     }
 
-    /// Whether any filter that `mentions:` or `axiom:` adds is in force: results then say what
-    /// they matched.
+    /// Whether `mentions` or `axiom` is in force: results then say what they matched, and lists
+    /// choose how to read them ([`narrow`]).
     pub fn reads_declarations(&self) -> bool {
         !self.mentions.is_empty() || !self.axioms.is_empty()
     }
@@ -595,7 +660,7 @@ impl Filters {
     /// Whether a query with these filters may run as a cached prepared statement. Not with
     /// `mentions` or `axiom`: a constant or axiom selects anything from one theorem to most of
     /// the registry, and a generic plan cannot tell which, so such a query is planned for its own
-    /// values every time (measured in docs/web.md, "At millions of theorems").
+    /// values every time.
     pub fn persistent(&self) -> bool {
         !self.reads_declarations()
     }
@@ -661,9 +726,17 @@ impl Filters {
         out
     }
 
-    /// The filters as SQL on `theorems t`: listed and public first, then each filter. Every
-    /// predicate is one the indexes of `migrations/0101`–`0104` and `3080` serve.
+    /// The filters as SQL on `theorems t`: listed and public first, then each filter, all on the
+    /// one table, so that the planner can combine their indexes (`migrations/0101`–`0104`,
+    /// `3080`). A theorem whose statement constants are not recorded has them null, which no
+    /// `@>` matches: it is never shown as matching `mentions:`.
     pub fn push_sql(&self, b: &mut QueryBuilder<'_, Postgres>) {
+        self.push_base_sql(b);
+        self.push_declaration_sql(b, "t");
+    }
+
+    /// [`Self::push_sql`] without the `mentions` and `axiom` predicates.
+    fn push_base_sql(&self, b: &mut QueryBuilder<'_, Postgres>) {
         b.push(format!(
             " t.status in {LISTED_SQL} and t.visibility = 'public'"
         ));
@@ -691,65 +764,116 @@ impl Filters {
         if let Some(d) = self.verified_after {
             b.push(" and t.last_verified_at >= ").push_bind(d);
         }
-        if let Some(ids) = &self.candidates {
-            b.push(" and t.id = any(").push_bind(ids.clone()).push(")");
-        } else if self.reads_declarations() {
-            b.push(
-                " and exists (select 1 from declarations d where d.id = t.latest_declaration_id",
-            );
-            self.push_declaration_sql(b);
-            b.push(")");
-        }
     }
 
-    /// The `mentions` and `axiom` predicates on `declarations d`. A declaration without recorded
-    /// constants has `statement_constants` null, which no `@>` matches: its theorem is never
-    /// shown as matching `mentions:`.
-    fn push_declaration_sql(&self, b: &mut QueryBuilder<'_, Postgres>) {
+    /// The `mentions` and `axiom` predicates on the theorem row `alias`.
+    fn push_declaration_sql(&self, b: &mut QueryBuilder<'_, Postgres>, alias: &str) {
         if !self.mentions.is_empty() {
-            b.push(" and d.statement_constants @> ")
+            b.push(format!(" and {alias}.statement_constants @> "))
                 .push_bind(self.mentions.clone())
                 .push("::text[]");
         }
         if !self.axioms.is_empty() {
-            b.push(" and d.axioms @> ")
+            b.push(format!(" and {alias}.axioms @> "))
                 .push_bind(self.axioms.clone())
                 .push("::text[]");
         }
     }
 }
 
-/// These filters, ready to run. With `mentions` or `axiom`, the listed theorems they select are
-/// looked up first through the GIN indexes of `migrations/3080`, at most [`NARROW_CAP`] + 1 of
-/// them. When there are no more than the cap, the list or search reads them by id. When there are
-/// more, the filter is common and a list ordered by date meets its matches early. Without this,
-/// the planner walks a date index hoping to meet a rare constant's theorems soon, and at 600,000
-/// theorems a rare axiom took 3 s (docs/web.md, "At millions of theorems").
-pub async fn narrow(pool: &PgPool, filters: &Filters) -> Result<Filters, sqlx::Error> {
-    let mut f = filters.clone();
-    if !f.reads_declarations() || f.candidates.is_some() {
-        return Ok(f);
-    }
-    let mut b: QueryBuilder<Postgres> = QueryBuilder::new(format!(
-        "select t.id from declarations d join theorems t on t.latest_declaration_id = d.id
-         where t.status in {LISTED_SQL} and t.visibility = 'public'"
-    ));
-    f.push_declaration_sql(&mut b);
-    b.push(" limit ").push_bind(NARROW_CAP + 1);
-    let ids: Vec<Uuid> = b
-        .build_query_scalar()
-        .persistent(false)
-        .fetch_all(pool)
-        .await?;
-    if ids.len() as i64 <= NARROW_CAP {
-        f.candidates = Some(ids);
-    }
-    Ok(f)
-}
-
 fn push_unique(v: &mut Vec<String>, s: &str) {
     if !v.iter().any(|x| x == s) {
         v.push(s.to_string());
+    }
+}
+
+/// Whether `mentions` and `axiom`, with the other filters, select at most [`FEW`] listed
+/// theorems: one lookup through the GIN indexes on `theorems`, bounded by the cap.
+pub async fn few(pool: &PgPool, filters: &Filters) -> Result<bool, sqlx::Error> {
+    let mut b: QueryBuilder<Postgres> =
+        QueryBuilder::new("select count(*) from (select 1 from theorems t where");
+    filters.push_sql(&mut b);
+    b.push(" limit ").push_bind(FEW + 1).push(") x");
+    let n: i64 = b
+        .build_query_scalar()
+        .persistent(false)
+        .fetch_one(pool)
+        .await?;
+    Ok(n <= FEW)
+}
+
+/// How a list by date reads its filters. The planner cannot see how a constant's theorems spread
+/// over the date order: for a constant whose theorems are all old, its own plan walks the date
+/// index through nearly every listed theorem. So the walk is bounded, and the GIN indexes give
+/// the rest, at a cost that grows with the matches and never with the registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Strategy {
+    /// No `mentions` or `axiom`: one query in date order.
+    Plain,
+    /// The newest [`WALK_ROWS`] listed theorems the other filters select, streamed: it stops at
+    /// the first `limit` that match. Exact when it fills the page, since the first matches in date
+    /// order are the newest.
+    Walk,
+    /// Every match through the GIN indexes, the newest `limit` of them by a sort on `theorems`
+    /// alone, then their rows.
+    Matches,
+}
+
+impl Filters {
+    /// The SQL of a list in date order (`col` desc, then id desc) of these filters, after `after`,
+    /// at most `limit` rows, read the way `strategy` says. `select` is the row's select list
+    /// ending in `from theorems t …`, with `t` the theorem.
+    pub fn push_date_list(
+        &self,
+        b: &mut QueryBuilder<'_, Postgres>,
+        select: &str,
+        col: &str,
+        after: Option<(DateTime<Utc>, Uuid)>,
+        limit: i64,
+        strategy: Strategy,
+    ) {
+        let keyset = |b: &mut QueryBuilder<'_, Postgres>| {
+            if let Some((at, id)) = after {
+                b.push(format!(" and ({col}, t.id) < ("))
+                    .push_bind(at)
+                    .push(", ")
+                    .push_bind(id)
+                    .push(")");
+            }
+        };
+        match strategy {
+            Strategy::Plain => {
+                b.push(format!("{select} where"));
+                self.push_sql(b);
+                keyset(b);
+            }
+            Strategy::Walk => {
+                b.push(
+                    "with w as (select x.id from (select t.id, t.statement_constants, t.axioms from theorems t where",
+                );
+                self.push_base_sql(b);
+                keyset(b);
+                b.push(format!(" order by {col} desc nulls last, t.id desc limit "))
+                    .push_bind(WALK_ROWS)
+                    .push(") x where true");
+                self.push_declaration_sql(b, "x");
+                b.push(" limit ")
+                    .push_bind(limit)
+                    .push(format!(") {select} where t.id in (select id from w)"));
+            }
+            Strategy::Matches => {
+                b.push(format!(
+                    "with m as materialized (select t.id, {col} as at from theorems t where"
+                ));
+                self.push_sql(b);
+                keyset(b);
+                b.push("), top as (select id from m order by at desc nulls last, id desc limit ")
+                    .push_bind(limit)
+                    .push(format!(") {select} where t.id in (select id from top)"));
+            }
+        }
+        b.push(format!(" order by {col} desc nulls last, t.id desc limit "))
+            .push_bind(limit);
     }
 }
 
@@ -806,9 +930,9 @@ const PARTS: [(&str, &str); 4] = [
 ];
 
 /// For each of `ids`, what it matched: where its name, title, docstring and statement have each
-/// of `terms`, and which constants and axioms of `filters` its latest declaration has. A term is
-/// `(word, start)`: the word of the query and the word start the search looked for, letters and
-/// digits only (`search::query_terms`). One query over the page's rows.
+/// of `terms`, and which constants and axioms of `filters` it has. A term is `(word, start)`: the
+/// word of the query and the word start the search looked for, letters and digits only
+/// (`search::query_terms`). One query over the page's rows.
 pub async fn explain(
     pool: &PgPool,
     ids: &[Uuid],
@@ -828,9 +952,9 @@ pub async fn explain(
                 array(select p from unnest($2::text[]) p
                       where t.search @@ to_tsquery('simple',
                           '''' || split_part(p, ':', 1) || ''':*' || split_part(p, ':', 2))) as words,
-                array(select c from unnest($3::text[]) c where c = any(d.statement_constants)) as mentions,
-                array(select a from unnest($4::text[]) a where a = any(d.axioms)) as axioms
-         from theorems t left join declarations d on d.id = t.latest_declaration_id
+                array(select c from unnest($3::text[]) c where c = any(t.statement_constants)) as mentions,
+                array(select a from unnest($4::text[]) a where a = any(t.axioms)) as axioms
+         from theorems t
          where t.id = any($1)",
     )
     .bind(ids)
@@ -868,23 +992,31 @@ pub async fn explain(
     Ok(out)
 }
 
-/// The first constant of `mentions` or axiom of `axiom` that no listed theorem has: why a search
-/// with these filters can find nothing. Asked only when a search found nothing, so that a
-/// misspelt name gets an error rather than an empty page. Only listed, public theorems count, so
-/// the answer says nothing about private runs.
+/// The first constant of `mentions` or axiom of `axiom` that no listed theorem of a public project
+/// has: why a search with these filters found nothing. Constants are asked only when every listed
+/// theorem has its statement constants recorded (`unsearched` is 0); otherwise QED cannot tell.
+/// Only listed theorems of public projects count, so the answer says nothing about private runs.
 pub async fn unknown_name(
     pool: &PgPool,
     filters: &Filters,
+    unsearched: i64,
 ) -> Result<Option<(Key, String)>, sqlx::Error> {
+    let constants = if unsearched == 0 {
+        &filters.mentions[..]
+    } else {
+        &[]
+    };
     for (key, column, names) in [
-        (Key::Mentions, "statement_constants", &filters.mentions),
-        (Key::Axiom, "axioms", &filters.axioms),
+        (Key::Mentions, "statement_constants", constants),
+        (Key::Axiom, "axioms", &filters.axioms[..]),
     ] {
         for name in names {
             let found: bool = sqlx::query_scalar(&format!(
-                "select exists (select 1 from declarations d join theorems t on t.latest_declaration_id = d.id
-                                where d.{column} @> array[$1]::text[] and t.status in {LISTED_SQL}
-                                  and t.visibility = 'public')"
+                "select exists (select 1 from theorems t
+                                where t.{column} @> array[$1]::text[] and t.status in {LISTED_SQL}
+                                  and t.visibility = 'public'
+                                  and exists (select 1 from projects p
+                                              where p.id = t.project_id and p.visibility = 'public'))"
             ))
             .bind(name)
             .persistent(false)
@@ -898,9 +1030,9 @@ pub async fn unknown_name(
     Ok(None)
 }
 
-/// Listed theorems, in one project or all, whose latest declaration has no statement constants
-/// recorded: `mentions:` cannot search them. From the summary view
-/// `web_statement_constants_stats`, refreshed with the others.
+/// Listed theorems, in one project or all, whose statement constants are not recorded:
+/// `mentions:` cannot search them. From the summary view `web_statement_constants_stats`,
+/// refreshed with the others.
 pub async fn unsearched(pool: &PgPool, project: Option<&str>) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "select coalesce(sum(s.missing), 0)::bigint from web_statement_constants_stats s
@@ -986,7 +1118,7 @@ mod tests {
         assert!(e.next.contains("mentions:Real.sin"), "{e:?}");
 
         let e = err("mentions: prime");
-        assert_eq!((e.key, e.at), (Some(Key::Mentions), Some(1)));
+        assert_eq!(e.at, Some(1));
         assert!(e.message.contains("has no value"), "{e:?}");
 
         let e = err("x mentions:Real..sin");
@@ -1013,10 +1145,41 @@ mod tests {
             "axioms:propext",
             "proj:mathlib",
             "statu:verified",
-            "FIELDS:x",
+            "FIELDS:mathematics",
+            "mention:Real.sin",
         ] {
             assert!(!err(typo).did_you_mean.is_empty(), "{typo}");
         }
+        // Ordinary words with a colon, and values the near qualifier does not take, stay words.
+        for words in [
+            "state:foo",
+            "axis:x",
+            "stats:x",
+            "yield:x",
+            "projection:onto",
+            "mentioned:",
+        ] {
+            let p = q(words);
+            assert!(p.qualifiers.is_empty(), "{words}: {p:?}");
+            assert_eq!(p.words, words);
+        }
+        // So does text that reads as a Lean statement, with its binders.
+        for stmt in [
+            "∀ field:ℕ, field = field",
+            "fun status:Bool => status",
+            "x : field:F",
+        ] {
+            assert!(q(stmt).qualifiers.is_empty(), "{stmt}");
+        }
+        // A « that is never closed is refused where it opens.
+        let e = err("«x mentions:Real.sin");
+        assert_eq!(e.at, Some(1));
+        assert!(e.message.contains("never closed"), "{e:?}");
+        // Status and field in any letter case, and Lean's _root_ prefix.
+        let p = q("status:Verified field:Mathematics mentions:_root_.Nat");
+        assert_eq!(p.qualifiers[0].value, "verified");
+        assert_eq!(p.qualifiers[1].value, "mathematics");
+        assert_eq!(p.qualifiers[2].value, "Nat");
     }
 
     #[test]
@@ -1057,14 +1220,22 @@ mod tests {
                 .is_ok()
         );
 
-        let many = (0..=MAX_NAMES)
+        // Too many names stop the parse at the first one over the cap, with its position.
+        let many = (0..60_000)
             .map(|i| format!("mentions:C{i}"))
             .collect::<Vec<_>>()
             .join(" ");
+        let e = err(&many);
         assert!(
-            Filters::default()
-                .combine(&q(&many), Conflict::Refuse)
-                .is_err()
+            e.message.starts_with("mentions: lists 21 constants"),
+            "{e:?}"
+        );
+        assert!(e.at.is_some());
+        let params: Vec<String> = (0..60_000).map(|i| format!("C{i}")).collect();
+        let e = Filters::list_param(Key::Mentions, &params.join(",")).unwrap_err();
+        assert!(
+            e.message.contains("lists 21 constants; the most is 20"),
+            "{e:?}"
         );
     }
 
@@ -1079,6 +1250,14 @@ mod tests {
         assert!(e.message.contains("empty name"), "{e:?}");
         assert!(Filters::check_param(Key::Status, "failed").is_err());
         assert!(Filters::check_param(Key::Field, "mathematics").is_ok());
+        // MCP's arrays: each item is one name, never split at a comma.
+        assert_eq!(
+            Filters::list_values(Key::Mentions, ["Real.sin", "_root_.Real.pi"].into_iter())
+                .unwrap(),
+            vec!["Real.sin", "Real.pi"]
+        );
+        assert!(Filters::list_values(Key::Mentions, ["Real.sin,Real.pi"].into_iter()).is_err());
+        assert!(Filters::list_values(Key::Mentions, ["«Real", "sin»"].into_iter()).is_err());
     }
 
     #[test]
@@ -1116,11 +1295,11 @@ mod tests {
         assert_eq!(back, f);
     }
 
-    /// Few matches are read by id; above [`NARROW_CAP`] the filter is a semi-join that a list
-    /// ordered by date can stop early on. Both plan for their own values.
+    /// Every filter is on `theorems`; a list by date walks a bounded, streamed stretch of the
+    /// date index, or takes the newest matches from the GIN index before it reads their rows.
     #[test]
-    fn declaration_filters_read_by_id_or_by_exists() {
-        let mut f = Filters {
+    fn declaration_filters_walk_or_read_the_matches() {
+        let f = Filters {
             mentions: vec!["Real.pi".into()],
             axioms: vec!["Classical.choice".into()],
             ..Default::default()
@@ -1129,17 +1308,53 @@ mod tests {
         let mut b = QueryBuilder::<Postgres>::new("select t.id from theorems t where");
         f.push_sql(&mut b);
         assert!(
-            b.sql().contains(
-                "exists (select 1 from declarations d where d.id = t.latest_declaration_id and d.statement_constants @> $1::text[] and d.axioms @> $2::text[])"
-            ),
+            b.sql()
+                .ends_with("and t.statement_constants @> $1::text[] and t.axioms @> $2::text[]"),
             "{}",
             b.sql()
         );
-        f.candidates = Some(vec![]);
-        let mut b = QueryBuilder::<Postgres>::new("select t.id from theorems t where");
-        f.push_sql(&mut b);
-        assert!(b.sql().contains("t.id = any($1)"), "{}", b.sql());
-        assert!(!b.sql().contains("exists"), "{}", b.sql());
+        assert!(!b.sql().contains("declarations"), "{}", b.sql());
+        let date = |f: &Filters, s: Strategy| {
+            let mut b = QueryBuilder::<Postgres>::new("");
+            f.push_date_list(
+                &mut b,
+                "select t.id from theorems t",
+                "t.first_verified_at",
+                None,
+                26,
+                s,
+            );
+            b.sql().to_string()
+        };
+        let walk = date(&f, Strategy::Walk);
+        assert!(
+            walk.starts_with("with w as (select x.id from (select t.id, t.statement_constants, t.axioms from theorems t where"),
+            "{walk}"
+        );
+        let inner = &walk[..walk.find(") x where").unwrap()];
+        assert!(
+            !inner.contains("@>"),
+            "the walk reads the date index alone: {walk}"
+        );
+        assert!(
+            inner.ends_with("order by t.first_verified_at desc nulls last, t.id desc limit $1"),
+            "{walk}"
+        );
+        assert!(
+            walk.contains(") x where true and x.statement_constants @> $2::text[] and x.axioms @> $3::text[] limit $4)"),
+            "the walk stops at the first page of matches: {walk}"
+        );
+        let matches = date(&f, Strategy::Matches);
+        assert!(
+            matches.starts_with("with m as materialized (select t.id, t.first_verified_at as at from theorems t where"),
+            "{matches}"
+        );
+        assert!(
+            matches.contains(
+                "top as (select id from m order by at desc nulls last, id desc limit $3)"
+            ),
+            "the newest matches are chosen before their rows are read: {matches}"
+        );
         assert!(Filters::default().persistent());
     }
 

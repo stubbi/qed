@@ -34,6 +34,14 @@ pub async fn refresh(pool: &PgPool) -> Result<bool, sqlx::Error> {
     if !got {
         return Ok(false);
     }
+    // The site's connections stop long statements; a refresh at millions of theorems takes
+    // longer, so it lifts the limit on this connection and puts it back after.
+    let timeout: String = sqlx::query_scalar("select current_setting('statement_timeout')")
+        .fetch_one(&mut *conn)
+        .await?;
+    sqlx::query("select set_config('statement_timeout', '0', false)")
+        .execute(&mut *conn)
+        .await?;
     let mut result = Ok(true);
     for view in VIEWS {
         let sql = format!("refresh materialized view concurrently {view}");
@@ -42,6 +50,10 @@ pub async fn refresh(pool: &PgPool) -> Result<bool, sqlx::Error> {
             break;
         }
     }
+    sqlx::query("select set_config('statement_timeout', $1, false)")
+        .bind(&timeout)
+        .execute(&mut *conn)
+        .await?;
     sqlx::query("select pg_advisory_unlock($1)")
         .bind(LOCK)
         .execute(&mut *conn)

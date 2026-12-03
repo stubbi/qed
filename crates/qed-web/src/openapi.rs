@@ -157,14 +157,16 @@ pub fn document(origin: &str) -> Value {
     let paths = json!({
         "/api/v1/theorems": {"get": {
             "tags": ["theorems"], "operationId": "listTheorems", "summary": "Search or list verified theorems",
-            "description": "Only verified and conditional theorems are returned. With q, results are ranked: q matches the start of a Lean name and the words of names, statements and docstrings, and QED ranks at most 2,000 matches. Without q, theorems come newest first. Both page by keyset cursor.",
+            "description": "Only verified and conditional theorems are returned. With words in q, results are ranked: the words match the start of a Lean name and the words of names, statements and docstrings, and QED ranks at most 2,000 matches. Without words, theorems come newest first, also when q holds only qualifiers. mentions keeps theorems whose statement, as Lean checked it, mentions every constant listed; the proof's constants never count. axiom keeps theorems that rest on every axiom listed. q also takes these, and project, status and field, as qualifiers: mentions:Real.sin project:mathlib. Each item's matched_by says what it matched; with mentions, mentions_unsearched counts listed theorems whose statement constants are not recorded. Both orders page by keyset cursor.",
             "parameters": [
-                query("q", "Words, a Lean name or part of one", json!({"type": "string", "maxLength": 300})),
+                query("q", "Words, a Lean name or part of one, and qualifiers: mentions:, project:, status:, axiom:, field:", json!({"type": "string", "maxLength": 300})),
                 query("project", "A project slug, such as mathlib", json!({"type": "string"})),
                 query("field", "A field id from /api/v1/fields, such as mathematics/number-theory", json!({"type": "string"})),
                 query("status", "verified or conditional", json!({"type": "string", "enum": ["verified", "conditional"]})),
+                query("mentions", "Constants the statement must mention, every one: full Lean names separated by commas, at most 20, such as Real.sin,Real.pi. Write a part with a comma or a space as «…»", json!({"type": "string"})),
+                query("axiom", "Axioms the theorem must rest on, every one: full Lean names separated by commas, at most 20", json!({"type": "string"})),
                 query("limit", "At most 100", json!({"type": "integer", "minimum": 1, "maximum": 100, "default": 20})),
-                query("sort", "Without q only: first_verified (new results first, the default) or last_verified (latest runs first)", json!({"type": "string", "enum": ["first_verified", "last_verified"]})),
+                query("sort", "Without words in q only: first_verified (new results first, the default) or last_verified (latest runs first)", json!({"type": "string", "enum": ["first_verified", "last_verified"]})),
                 query("first_verified_after", "First verified at or after this day (2026-12-01) or time (RFC 3339)", json!({"type": "string"})),
                 query("verified_after", "Last run at or after this day or time", json!({"type": "string"})),
                 query("cursor", "next_cursor from the previous page", json!({"type": "string"}))
@@ -286,4 +288,38 @@ pub fn summaries(origin: &str) -> Vec<(String, String, String)> {
         out.push((method.to_uppercase(), path.to_string(), summary));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    /// The query parameters each operation declares are exactly those its route accepts
+    /// (`api::PARAMS`, which refuses any other): a client generated from the document can pass
+    /// every one, and none that is refused.
+    #[test]
+    fn every_route_declares_the_query_parameters_it_accepts() {
+        let doc = super::document("https://qed.so");
+        for (method, path) in super::PATHS {
+            let declared: BTreeSet<&str> = doc["paths"][path][method]["parameters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p["in"] == "query")
+                .filter_map(|p| p["name"].as_str())
+                .collect();
+            let route = path.trim_start_matches("/api/v1");
+            let accepted: BTreeSet<&str> = crate::api::PARAMS
+                .iter()
+                .find(|(r, _)| *r == route)
+                .map(|(_, ps)| ps.iter().copied().collect())
+                .unwrap_or_default();
+            // A body carries a POST's input; its query may hold nothing the route refuses.
+            if *method == "get" {
+                assert_eq!(declared, accepted, "{method} {path}");
+            } else {
+                assert!(declared.is_subset(&accepted), "{method} {path}");
+            }
+        }
+    }
 }

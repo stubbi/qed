@@ -88,6 +88,7 @@ fn output<T: JsonSchema>() -> Arc<serde_json::Map<String, Value>> {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchArgs {
+    #[schemars(length(max = 300))]
     /// Words, a Lean name or part of one, such as "Nat.Prime.two_le" or "infinitely many primes". May hold qualifiers, as the site's search box does: mentions:Real.sin, project:mathlib, status:verified, axiom:Classical.choice, field:mathematics/number-theory.
     pub query: Option<String>,
     /// Full Lean names of constants the statement must mention, every one, such as ["Real.sin", "Real.pi"]. Only the statement counts, never the proof.
@@ -495,6 +496,9 @@ fn tool_error(e: ApiError) -> CallToolResult {
     if !e.fields.is_empty() {
         body["error"]["fields"] = json!(e.fields.iter().map(|f| json!({"field": f.field, "code": f.code, "message": f.message, "next": f.next})).collect::<Vec<_>>());
     }
+    if let Some(at) = e.position() {
+        body["error"]["at"] = json!(at);
+    }
     let mut r = CallToolResult::error(vec![ContentBlock::text(format!("{} {}", e.message, next))]);
     r.structured_content = Some(body);
     r
@@ -539,22 +543,20 @@ impl QedMcp {
         match name {
             "search_theorems" => {
                 let a: SearchArgs = read_args(name, args)?;
-                // A name with a comma is written with «…» as Lean does, so joining with commas
-                // keeps every name whole.
-                let join =
-                    |v: Option<Vec<String>>| v.filter(|v| !v.is_empty()).map(|v| v.join(","));
+                // Each item is one name, checked as it is: never split at a comma.
                 let req = api::ListRequest {
                     q: a.query,
                     project: a.project,
                     field: a.field,
                     status: a.status,
-                    mentions: join(a.mentions),
-                    axiom: join(a.axiom),
+                    mentions_items: a.mentions,
+                    axiom_items: a.axiom,
                     sort: a.sort,
                     first_verified_after: a.first_verified_after,
                     verified_after: a.verified_after,
                     limit: Some(a.limit.unwrap_or(10)),
                     cursor: a.cursor,
+                    ..Default::default()
                 };
                 let page = api::theorem_page(st, &req, 10).await?;
                 let mut out = api::page_json(st, &page);

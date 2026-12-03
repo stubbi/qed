@@ -280,8 +280,6 @@ pub async fn search(
 ) -> Result<Results, sqlx::Error> {
     let q = q.trim();
     let terms = query_terms(q);
-    let narrowed = query::narrow(pool, filters).await?;
-    let filters = &narrowed;
     let (mut hits, mut total, mut capped) =
         ranked(pool, q, &all_words(&terms), filters, after, limit).await?;
     let mut partial = false;

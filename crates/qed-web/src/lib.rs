@@ -4,6 +4,9 @@
 /// The version of this build, `YYYY.M.DHHMM+sha` from the commit (see build.rs).
 pub const VERSION: &str = env!("QED_VERSION");
 
+/// The statement timeout of the site's database connections, in milliseconds.
+pub const STATEMENT_TIMEOUT_MS: u64 = 10_000;
+
 #[cfg(test)]
 mod build_version;
 

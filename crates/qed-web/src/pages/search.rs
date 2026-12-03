@@ -113,6 +113,8 @@ pub struct Chip {
 pub struct Refused {
     pub message: String,
     pub next: String,
+    /// Whether the text in the box is at fault (rather than a filter of the address).
+    pub in_box: bool,
 }
 
 #[derive(Template)]
@@ -178,6 +180,7 @@ pub fn matched_text(m: &query::Matched) -> Option<String> {
 fn refused(r: api::SearchRefusal) -> Result<Refused, sqlx::Error> {
     Ok(match r {
         api::SearchRefusal::Query(e) => Refused {
+            in_box: e.at.is_some(),
             message: e.message,
             next: match e.did_you_mean.first() {
                 Some(d) => format!("Did you mean {d}? {}", e.next),
@@ -185,10 +188,8 @@ fn refused(r: api::SearchRefusal) -> Result<Refused, sqlx::Error> {
             },
         },
         api::SearchRefusal::UnknownProject { slug, at, near } => Refused {
-            message: format!(
-                "QED has no project {slug}{}.",
-                at.map(|a| format!(" (character {a})")).unwrap_or_default()
-            ),
+            in_box: at.is_some(),
+            message: format!("QED has no project {slug}{}.", query::QueryError::place(at)),
             next: match near.first() {
                 Some(n) => format!("Did you mean project:{n}? /p lists every project."),
                 None => "/p lists every project.".into(),
@@ -196,6 +197,21 @@ fn refused(r: api::SearchRefusal) -> Result<Refused, sqlx::Error> {
         },
         api::SearchRefusal::Db(e) => return Err(e),
     })
+}
+
+/// The `mentions` and `axiom` parameters of the address, each checked to be a list of names.
+fn address_lists(
+    mentions: Option<&str>,
+    axiom: Option<&str>,
+) -> Result<(Vec<String>, Vec<String>), api::SearchRefusal> {
+    let read = |v: Option<&str>, key| {
+        v.map(|v| query::Filters::list_param(key, v))
+            .unwrap_or(Ok(vec![]))
+    };
+    Ok((
+        read(mentions, query::Key::Mentions)?,
+        read(axiom, query::Key::Axiom)?,
+    ))
 }
 
 pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Response {
@@ -207,18 +223,22 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         let nonempty = |v: &Option<String>| v.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(String::from);
         let (project_p, field_p, status_p) = (nonempty(&q.project), nonempty(&q.field), nonempty(&q.status));
         let (mentions_p, axiom_p) = (nonempty(&q.mentions), nonempty(&q.axiom));
-        let params = api::FilterParams {
-            project: project_p.as_deref(),
-            field: field_p.as_deref(),
-            status: status_p.as_deref(),
-            mentions: mentions_p.as_deref(),
-            axiom: axiom_p.as_deref(),
-        };
         // The box and the form's lists: what someone just typed in the box wins over a list.
         let (search, mut error) = if statement_mode {
             (None, None)
         } else {
-            match api::read_search(&st, &text, params, query::Conflict::QualifierWins).await {
+            let read = async {
+                let (mentions, axioms) = address_lists(mentions_p.as_deref(), axiom_p.as_deref())?;
+                let params = api::FilterParams {
+                    project: project_p.as_deref(),
+                    field: field_p.as_deref(),
+                    status: status_p.as_deref(),
+                    mentions: &mentions,
+                    axiom: &axioms,
+                };
+                api::read_search(&st, &text, params, query::Conflict::QualifierWins).await
+            };
+            match read.await {
                 Ok(s) => (Some(s), None),
                 Err(e) => (None, Some(refused(e)?)),
             }
@@ -317,7 +337,7 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         let unsearched = if searched && !filters.mentions.is_empty() {
             let n = query::unsearched(&st.db, filters.project.as_deref()).await?;
             (n > 0).then(|| format!(
-                "{} recorded before QED kept the constants of statements. mentions: does not search them until they are verified again.",
+                "{} recorded before QED kept the constants of statements. mentions: does not search them until QED records them again.",
                 util::plural(n, "verified theorem was", "verified theorems were")
             ))
         } else {

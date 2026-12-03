@@ -324,5 +324,96 @@ async fn private_records_appear_nowhere() {
             );
         }
     }
+
+    // mentions: and axiom: (issue 8). The private theorems state a constant and rest on an axiom
+    // no public theorem has; the one in the private project is itself marked public, so only the
+    // project's visibility hides it. One keeps no statement constants. Every answer is the one for
+    // a name that exists nowhere, and mentions_unsearched counts public theorems only.
+    sqlx::query(
+        "update declarations set statement_constants = '{Hidden.secret_constant}', axioms = '{Hidden.secret_axiom}'
+         where name = $1",
+    )
+    .bind(IN_PRIVATE_PROJECT)
+    .execute(&db.pool)
+    .await
+    .expect("private constants");
+    sqlx::query(
+        "update theorems t set visibility = 'public', statement_constants = d.statement_constants, axioms = d.axioms
+         from declarations d where d.id = t.latest_declaration_id and t.name = $1",
+    )
+    .bind(IN_PRIVATE_PROJECT)
+    .execute(&db.pool)
+    .await
+    .expect("a public theorem in the private project");
+    sqlx::query("update theorems set axioms = '{Hidden.secret_axiom}' where name = $1")
+        .bind(PRIVATE_IN_PUBLIC)
+        .execute(&db.pool)
+        .await
+        .expect("a private axiom");
+    qed_core::read::stats::refresh(&db.pool)
+        .await
+        .expect("refresh");
+    let unrecorded: i64 = sqlx::query_scalar(
+        "select count(*) from theorems t join projects p on p.id = t.project_id
+         where t.status in ('verified', 'conditional') and t.visibility = 'public'
+           and p.visibility = 'public' and t.statement_constants is null",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("count");
+    let same = |hidden: &str, nowhere: &str, what: &str| {
+        assert_eq!(
+            hidden
+                .replace("Hidden.secret_constant", "X")
+                .replace("Hidden.secret_axiom", "X"),
+            nowhere.replace("Nowhere.at_all", "X"),
+            "{what}: a private name answers differently from one that exists nowhere"
+        );
+    };
+    for (hidden, nowhere) in [
+        ("mentions=Hidden.secret_constant", "mentions=Nowhere.at_all"),
+        (
+            "q=mentions:Hidden.secret_constant",
+            "q=mentions:Nowhere.at_all",
+        ),
+        ("axiom=Hidden.secret_axiom", "axiom=Nowhere.at_all"),
+        (
+            "q=secret+axiom:Hidden.secret_axiom",
+            "q=secret+axiom:Nowhere.at_all",
+        ),
+    ] {
+        let path = format!("/api/v1/theorems?{hidden}");
+        let r = a.get(&path).await;
+        assert_absent(&path, &r.body, &p, true);
+        let n = a.get(&format!("/api/v1/theorems?{nowhere}")).await;
+        assert_eq!(r.status, n.status, "{path}");
+        same(&r.body, &n.body, &path);
+        if hidden.contains("mentions") {
+            let v: Value = serde_json::from_str(&r.body).expect("json");
+            assert_eq!(v["mentions_unsearched"], unrecorded, "{path}: {v}");
+        }
+        let path = format!("/search?q=&{hidden}");
+        let r = a.get(&path).await;
+        assert_absent(&path, &r.body, &p, true);
+        assert_unlinked(&path, &r.body);
+    }
+    for (hidden, nowhere) in [
+        (
+            serde_json::json!({"mentions": ["Hidden.secret_constant"]}),
+            serde_json::json!({"mentions": ["Nowhere.at_all"]}),
+        ),
+        (
+            serde_json::json!({"axiom": ["Hidden.secret_axiom"]}),
+            serde_json::json!({"axiom": ["Nowhere.at_all"]}),
+        ),
+    ] {
+        let body = mcp_call(&a, "search_theorems", hidden.clone()).await;
+        assert_absent(&format!("MCP search_theorems {hidden}"), &body, &p, true);
+        same(
+            &body,
+            &mcp_call(&a, "search_theorems", nowhere).await,
+            &format!("MCP {hidden}"),
+        );
+    }
     db.drop().await;
 }

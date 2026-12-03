@@ -21,7 +21,7 @@
   <form class="sform" role="search" action="/search" method="get">
     <div class="q">
       <label class="sr-only" for="sq">Search verified theorems</label>
-      <input id="sq" type="search" name="q" value="{{ q }}" placeholder="A Lean name, words, or mentions:Real.sin" autocomplete="off" spellcheck="false" data-live="results"{% if results.error.is_some() %} aria-invalid="true" aria-describedby="query-error"{% endif %}>
+      <input id="sq" type="search" name="q" value="{{ q }}" placeholder="A Lean name, words, or mentions:Real.sin" autocomplete="off" spellcheck="false" data-live="results"{% if let Some(e) = results.error %}{% if e.in_box %} aria-invalid="true" aria-describedby="query-error"{% endif %}{% endif %}>
       <button class="primary" type="submit">Search</button>
     </div>
     {%- if !mentions.is_empty() %}<input type="hidden" name="mentions" value="{{ mentions }}">{% endif %}
