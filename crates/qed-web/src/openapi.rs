@@ -75,9 +75,9 @@ impl Schemas {
     }
 }
 
-/// The schema of a type as a standalone JSON Schema, with its definitions inlined: what MCP's
-/// `outputSchema` and `inputSchema` hold.
-pub fn standalone<T: JsonSchema>(contract: Contract) -> Value {
+/// The schema of a type as a standalone JSON Schema, with its definitions inlined and the marks
+/// of `crate::select` still in it.
+pub fn marked<T: JsonSchema>(contract: Contract) -> Value {
     SchemaSettings::draft2020_12()
         .with(|s| {
             s.inline_subschemas = true;
@@ -87,6 +87,12 @@ pub fn standalone<T: JsonSchema>(contract: Contract) -> Value {
         .into_generator()
         .into_root_schema_for::<T>()
         .to_value()
+}
+
+/// The schema of a type as a standalone JSON Schema, with its definitions inlined: what MCP's
+/// `outputSchema` and `inputSchema` hold.
+pub fn standalone<T: JsonSchema>(contract: Contract) -> Value {
+    marked::<T>(contract)
 }
 
 fn json_body(desc: &str, schema: Value) -> Value {

@@ -22,6 +22,7 @@ pub mod render;
 pub mod responses;
 pub mod schema_check;
 pub mod seed;
+pub mod select;
 pub mod seo;
 pub mod shell;
 pub mod state;
