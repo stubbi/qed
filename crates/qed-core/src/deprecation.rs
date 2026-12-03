@@ -3,9 +3,9 @@
 //!
 //! The attribute is metadata about the source, written by the project's authors, and the compiled
 //! module it is read from is untrusted. QED shows it beside a theorem, returns it over the API and
-//! MCP, and ranks a deprecated theorem below others in search. It is never part of a verdict, a hash,
-//! an attestation or a listing rule. What a source may put in it is bounded here, and every page
-//! escapes it like any other text from a source.
+//! MCP, and ranks a deprecated theorem below others in search. It decides no verdict, no listing
+//! and no rename, and it is in no hash or attestation. What a source may put in it is bounded here,
+//! and every page escapes it like any other text from a source.
 
 use serde::{Deserialize, Serialize};
 
@@ -50,13 +50,34 @@ impl Deprecation {
     }
 }
 
-/// Characters that do not show as themselves: control characters, and the marks that change the
+/// Characters that do not show as themselves: control characters, line and paragraph separators,
+/// and the invisible format characters (Unicode's `Cf`), which include every mark that changes the
 /// direction or the joining of the text around them.
 fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+            '\u{00AD}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
         )
 }
 
@@ -80,7 +101,7 @@ mod tests {
         assert_eq!(long.since.unwrap().chars().count(), MAX_SINCE_CHARS);
         let hidden = Deprecation::bounded(
             Some("Dep.a\u{202E}b".into()),
-            Some("2025\u{202E}-01\n-15\u{0}".into()),
+            Some("2025\u{202E}-\u{2028}01\n-\u{2029}15\u{0}\u{061C}\u{2061}\u{E0041}".into()),
         );
         assert_eq!(hidden.replacement, None);
         assert_eq!(hidden.since.as_deref(), Some("2025-01-15"));
