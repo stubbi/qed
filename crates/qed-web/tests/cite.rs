@@ -97,7 +97,7 @@ async fn a_listed_theorem_is_cited_in_every_format() {
         );
         assert!(
             head(&r, header::CONTENT_DISPOSITION)
-                .starts_with("inline; filename=\"qed-mathlib-Nat.exists_infinite_primes."),
+                .starts_with("inline; filename=\"qed-mathlib-Nat.exists_infinite_primes-x1."),
             "{file}"
         );
         assert!(
@@ -112,7 +112,7 @@ async fn a_listed_theorem_is_cited_in_every_format() {
         );
         assert!(
             cite.contains(&format!(
-                "href=\"{PAGE}/{file}\" download=\"qed-mathlib-Nat.exists_infinite_primes."
+                "href=\"{PAGE}/{file}\" download=\"qed-mathlib-Nat.exists_infinite_primes-x1."
             )),
             "{file}"
         );
@@ -130,13 +130,18 @@ async fn a_listed_theorem_is_cited_in_every_format() {
         }
     }
     let bib = a.get(&format!("{PAGE}/cite.bib")).await.body;
-    assert!(bib.starts_with("@misc{qed:mathlib:Nat.exists_infinite_primes,\n"));
+    assert!(bib.starts_with("@misc{qed:mathlib:Nat.exists_infinite_primes-x1,\n"));
     assert!(bib.contains("  author       = {{Mathlib contributors}},\n"));
     let ris = a.get(&format!("{PAGE}/cite.ris")).await.body;
-    assert!(ris.starts_with("TY  - COMP\r\n") && ris.ends_with("ER  - \r\n"));
+    assert!(ris.starts_with("TY  - COMP\r\nID  - qed:mathlib:Nat.exists_infinite_primes-x1\r\n"));
+    assert!(ris.ends_with("ER  - \r\n"));
     let csl: Value =
         serde_json::from_str(&a.get(&format!("{PAGE}/cite.csl.json")).await.body).expect("json");
-    assert_eq!(csl[0]["type"], "software");
+    assert_eq!(csl[0]["type"], "dataset");
+    assert_eq!(
+        csl[0]["genre"],
+        "Lean 4 theorem, verified by QED on 2026-12-01"
+    );
     assert_eq!(csl[0]["issued"], json!({"date-parts": [[2026, 12, 1]]}));
     let text = block(html, "cite-text").expect("plain text");
     assert!(text.starts_with(
@@ -147,13 +152,13 @@ async fn a_listed_theorem_is_cited_in_every_format() {
         "{text}"
     );
 
-    // Dublin Core in the head, declared with schema.DC, and no citation_* tag.
+    // Dublin Core in the head, declared with schema.DC, and no citation_* tag. No DC.creator:
+    // reference managers split a group's name there into a given and a family name.
     for (name, content) in [
         ("DC.title", "Nat.exists_infinite_primes"),
-        ("DC.creator", "Mathlib contributors"),
         ("DC.date", "2026-12-01"),
         ("DC.identifier", url.as_str()),
-        ("DC.type", "Software"),
+        ("DC.type", "Dataset"),
     ] {
         assert!(
             html.contains(&format!("<meta name=\"{name}\" content=\"{content}\">")),
@@ -168,6 +173,7 @@ async fn a_listed_theorem_is_cited_in_every_format() {
         !html.contains("citation_"),
         "pages carry no citation_* tags"
     );
+    assert!(!html.contains("DC.creator"));
 
     // FAIR Signposting: the address to cite, the type, each format and the record, the licence.
     let link = head(&page, header::LINK);
@@ -284,22 +290,45 @@ async fn conditional_unlisted_and_unknown_theorems() {
         .collect();
     assert!(!extra.is_empty(), "{axioms:?}");
     let page = a.get(CONDITIONAL).await;
-    let status = format!("Verified by QED on 2026-12-02, conditional on {}", extra[0]);
-    for (file, _, _) in FILES {
-        let body = a.get(&format!("{CONDITIONAL}/{file}")).await.body;
-        // BibTeX escapes the underscores of the axiom's name.
-        let body = body.replace("\\_", "_");
-        assert!(body.contains(&status), "{file}\n{body}");
+    let title = format!("QedNative.fib_thirty, conditional on {}", extra[0]);
+    // The title, which every style prints, names the condition, and the field each format's styles
+    // print names the verdict and the date: BibTeX howpublished, RIS PB, CSL genre.
+    for (file, printed) in [
+        ("cite.bib", ". Verified by QED on 2026-12-02},\n"),
+        ("cite.ris", ". Verified by QED on 2026-12-02\r\n"),
+        (
+            "cite.csl.json",
+            "\"genre\": \"Lean 4 theorem, verified by QED on 2026-12-02\"",
+        ),
+    ] {
+        // BibTeX escapes the underscores of the names.
+        let body = a
+            .get(&format!("{CONDITIONAL}/{file}"))
+            .await
+            .body
+            .replace("\\_", "_");
+        assert!(body.contains(&title), "{file}\n{body}");
+        assert!(body.contains(printed), "{file}\n{body}");
     }
+    let bib = a.get(&format!("{CONDITIONAL}/cite.bib")).await.body;
+    assert!(bib.contains("  howpublished = {Lean 4 theorem in QED native\\_decide example, module QedNative.Basic, commit "), "{bib}");
+    let status = format!("Verified by QED on 2026-12-02, conditional on {}", extra[0]);
+    assert!(
+        page.body
+            .contains(&format!("<meta name=\"DC.title\" content=\"{title}\">"))
+    );
     assert!(
         page.body
             .contains(&format!("<meta name=\"DC.description\" content=\"{status}"))
     );
     let text = block(&page.body, "cite-text").expect("plain text");
-    assert!(text.contains(&format!(
-        "Verified by QED on 2 Dec 2026, conditional on {}",
-        extra[0]
-    )));
+    assert!(
+        text.contains(&format!(
+            "QED native_decide example contributors. {title}. "
+        )),
+        "{text}"
+    );
+    assert!(text.contains(". Verified by QED on 2 Dec 2026. "), "{text}");
 
     // A theorem QED does not list has no citation: its files are 404s that link the page, and its
     // page carries neither Dublin Core nor Signposting.
@@ -307,6 +336,12 @@ async fn conditional_unlisted_and_unknown_theorems() {
         let r = a.get(&format!("{UNLISTED}/{file}")).await;
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{file}");
         assert!(r.body.contains("so it offers no citation"), "{file}");
+        assert!(
+            r.body.contains(&format!(
+                "<link rel=\"canonical\" href=\"https://qed.so{UNLISTED}\">"
+            )),
+            "{file}: the error answers for the theorem's page"
+        );
         assert!(r.body.contains(&format!("href=\"{UNLISTED}\"")), "{file}");
         assert!(head(&r, header::HeaderName::from_static("x-robots-tag")).contains("noindex"));
     }
@@ -406,5 +441,47 @@ async fn the_record_cites_it_over_rest_and_mcp() {
     assert_eq!(&full["cite"], c, "MCP and REST agree");
     let concise = mcp(call(Some("concise"))).await;
     assert!(concise.get("cite").is_none(), "{concise}");
+    db.drop().await;
+}
+
+/// pandoc's grammar of a citation key without braces: a letter, digit or `_` first, then letters,
+/// digits, `_`, and punctuation from `:.#$%&-+?<>~/` that a letter, digit or `_` follows.
+fn pandoc_reads(key: &str) -> bool {
+    let regular = |c: char| c.is_alphanumeric() || c == '_';
+    let cs: Vec<char> = key.chars().collect();
+    cs.first().is_some_and(|&c| regular(c))
+        && cs.iter().enumerate().skip(1).all(|(i, &c)| {
+            regular(c)
+                || (":.#$%&-+?<>~/".contains(c) && cs.get(i + 1).is_some_and(|&n| regular(n)))
+        })
+}
+
+#[tokio::test]
+async fn every_theorem_has_its_own_key() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "select p.slug, t.name from theorems t join projects p on p.id = t.project_id",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("theorems");
+    assert!(rows.len() > 100, "{}", rows.len());
+    assert!(
+        rows.iter().any(|(_, n)| n.ends_with('\'')),
+        "the seed has primed names"
+    );
+    // BibTeX compares keys without regard to case, so they must differ in lower case too.
+    let mut seen = std::collections::BTreeMap::new();
+    for (project, name) in &rows {
+        let k = qed_web::cite::key(project, name);
+        assert!(pandoc_reads(&k), "{project}/{name}: {k}");
+        if let Some(other) = seen.insert(k.to_ascii_lowercase(), name.clone()) {
+            panic!("{name} and {other} share the key {k}");
+        }
+    }
     db.drop().await;
 }

@@ -206,7 +206,11 @@ pub async fn get(
         let stem = name.strip_suffix(&suffix)?;
         uri.path().ends_with(&suffix).then(|| (f, stem.to_string()))
     });
-    let path = util::theorem_path(&project, &name);
+    // An error answers for the theorem's page, never for a theorem named `…/cite.bib`.
+    let path = match &file {
+        Some((_, stem)) => util::theorem_path(&project, stem),
+        None => util::theorem_path(&project, &name),
+    };
     let r = match &file {
         Some((format, stem)) => citation_file(&st, &project, stem, *format).await,
         None => inner(&st, &project, &name, &headers).await,

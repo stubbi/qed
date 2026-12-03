@@ -526,8 +526,8 @@ async fn what_the_first_review_found() {
     );
     assert!(c.body.contains("Verified by QED, conditional</b> on <time"));
     assert!(
-        c.body
-            .contains("Verified by QED on 2 Dec 2026, conditional on "),
+        c.body.contains("QedNative.fib_thirty, conditional on ")
+            && c.body.contains(". Verified by QED on 2 Dec 2026. "),
         "citation"
     );
     assert!(

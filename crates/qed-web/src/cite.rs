@@ -157,9 +157,16 @@ impl Citation {
         }
     }
 
-    /// The title: the Lean name, or "Disproof of" it.
+    /// The title: the Lean name, or "Disproof of" it, and for a conditional theorem ", conditional
+    /// on" the axioms. Every style prints the title, so the condition reaches every citation made
+    /// from these formats.
     pub fn title(&self) -> String {
-        crate::render::record_title(&self.name, self.disproof.then_some("disproof"))
+        let mut t = crate::render::record_title(&self.name, self.disproof.then_some("disproof"));
+        if !self.conditional_on.is_empty() {
+            t.push_str(", conditional on ");
+            t.push_str(&self.conditional_on.join(", "));
+        }
+        t
     }
 
     /// The address to cite: the DOI when QED registered one, which resolves to the page, else the
@@ -171,10 +178,10 @@ impl Citation {
         }
     }
 
-    /// The status and the date of the run, with `day` writing the date: "Verified by QED on
-    /// 2026-12-01, conditional on Lean.ofReduceBool".
-    pub fn status(&self, day: fn(&DateTime<Utc>) -> String) -> String {
-        let mut s = format!(
+    /// The verdict and the date of the run, with `day` writing the date: "Verified by QED on
+    /// 2026-12-01". The fields styles print carry it; the title carries the condition.
+    pub fn verdict(&self, day: fn(&DateTime<Utc>) -> String) -> String {
+        format!(
             "{} by QED on {}",
             if self.disproof {
                 "Disproof verified"
@@ -185,7 +192,25 @@ impl Citation {
                 .as_ref()
                 .map(day)
                 .unwrap_or_else(|| "a date QED did not record".into())
-        );
+        )
+    }
+
+    /// What kind of record it is and its verdict, for the field styles print as the genre: "Lean 4
+    /// theorem, verified by QED on 2026-12-01".
+    pub fn genre(&self) -> String {
+        let v = self.verdict(util::iso_day);
+        let mut cs = v.chars();
+        let lower: String = cs
+            .next()
+            .map(|c| c.to_lowercase().chain(cs).collect())
+            .unwrap_or_default();
+        format!("Lean 4 theorem, {lower}")
+    }
+
+    /// The verdict, the date of the run and the condition: "Verified by QED on 2026-12-01,
+    /// conditional on Lean.ofReduceBool".
+    pub fn status(&self, day: fn(&DateTime<Utc>) -> String) -> String {
+        let mut s = self.verdict(day);
         if !self.conditional_on.is_empty() {
             s.push_str(", conditional on ");
             s.push_str(&self.conditional_on.join(", "));
@@ -205,6 +230,12 @@ impl Citation {
             s.push_str(&format!(", commit {c}"));
         }
         s
+    }
+
+    /// Where it is published and its verdict, for the field styles print as the publisher: "Lean 4
+    /// theorem in Mathlib, module M, commit fc4f59e577fe. Verified by QED on 2026-12-01".
+    fn howpublished(&self) -> String {
+        format!("{}. {}", self.published(), self.verdict(util::iso_day))
     }
 
     /// "verification <id>, log entry 12", or empty: the run behind the status, and its place in
@@ -232,23 +263,26 @@ impl Citation {
         s
     }
 
-    /// A BibTeX `@misc` entry, which BibTeX and biblatex both read.
+    /// A BibTeX `@misc` entry, which BibTeX and biblatex both read. `howpublished`, which BibTeX's
+    /// styles, biblatex and pandoc print, carries the verdict and the date of the run; the title
+    /// carries the condition. Zotero keeps neither `howpublished` nor `note` in a citation, so the
+    /// title is what reaches it.
     pub fn bibtex(&self) -> String {
         let authors: Vec<String> = self
             .authors
             .iter()
             .map(|a| format!("{{{}}}", bibtex_text(&a.name)))
             .collect();
-        let mut note = self.status(util::iso_day);
+        let mut note = String::new();
         let evidence = self.evidence();
         if !evidence.is_empty() {
-            note.push_str(&format!(", {evidence}"));
+            note.push_str(&format!("QED {evidence}. "));
         }
-        note.push_str(". QED checked the Lean statement only.");
+        note.push_str("QED checked the Lean statement only.");
         let mut fields: Vec<(&str, String)> = vec![
             ("title", format!("{{{}}}", bibtex_text(&self.title()))),
             ("author", authors.join(" and ")),
-            ("howpublished", bibtex_text(&self.published())),
+            ("howpublished", bibtex_text(&self.howpublished())),
         ];
         if let Some(c) = &self.commit {
             fields.push(("version", bibtex_text(c)));
@@ -270,10 +304,19 @@ impl Citation {
     }
 
     /// A RIS record of type `COMP` (computer program), lines ended with CR LF as the format asks.
+    /// `PB`, which Zotero, EndNote and pandoc print as the publisher, carries what BibTeX's
+    /// `howpublished` does: the project, module and commit, the verdict and the date of the run.
+    /// The title carries the condition. An author ends with a comma: by the RIS specification that
+    /// is a family name with no given name, which Zotero, EndNote and pandoc keep whole. `ID` is
+    /// the key the other formats use.
     pub fn ris(&self) -> String {
-        let mut lines: Vec<(&str, String)> = vec![("TY", "COMP".into()), ("TI", self.title())];
+        let mut lines: Vec<(&str, String)> = vec![
+            ("TY", "COMP".into()),
+            ("ID", self.key.clone()),
+            ("TI", self.title()),
+        ];
         for a in &self.authors {
-            lines.push(("AU", a.name.clone()));
+            lines.push(("AU", format!("{},", a.name)));
         }
         if let Some(d) = &self.verified {
             lines.push(("PY", format!("{:04}", d.year())));
@@ -282,6 +325,7 @@ impl Citation {
         if let Some(c) = &self.commit {
             lines.push(("ET", c.clone()));
         }
+        lines.push(("PB", self.howpublished()));
         lines.push(("LA", "Lean 4".into()));
         lines.push(("DP", "QED".into()));
         lines.push(("UR", self.url.clone()));
@@ -297,16 +341,18 @@ impl Citation {
         out
     }
 
-    /// A CSL JSON item of type `software`. CSL JSON is an array of items; [`Citation::csl_json`]
-    /// writes the one-item array.
+    /// A CSL JSON item of type `dataset`, a type Zotero imports (it refuses `software`). `genre`,
+    /// which citeproc styles print and Zotero keeps as the item's type, carries the verdict and the
+    /// date of the run; the title carries the condition. CSL JSON is an array of items;
+    /// [`Citation::csl_json`] writes the one-item array.
     pub fn csl(&self) -> Value {
         let mut item = json!({
             "id": self.key,
             "citation-key": self.key,
-            "type": "software",
-            "title": csl_title(&self.title(), &self.name),
+            "type": "dataset",
+            "title": csl_title(&self.title()),
             "author": self.authors.iter().map(|a| json!({"literal": a.name})).collect::<Vec<_>>(),
-            "genre": "Lean 4 theorem",
+            "genre": self.genre(),
             "source": "QED",
             "URL": self.url,
             "note": self.note(),
@@ -349,7 +395,7 @@ impl Citation {
             "{}. {}. {place}. {}. {}",
             authors.join(", "),
             self.title(),
-            self.status(util::day),
+            self.verdict(util::day),
             self.cite_as()
         )
     }
@@ -369,18 +415,17 @@ impl Citation {
     }
 
     /// Dublin Core elements for the page's `<head>`, as `DC.<element>` names and values, in the
-    /// form docs/seo.md describes: title, one creator per author, the date of the run, the address
-    /// to cite, the DCMI type and the note.
+    /// form docs/seo.md describes: the title, the date of the run, the address to cite, the DCMI
+    /// type and the note. No `DC.creator`: a group's name has no form there that reference managers
+    /// keep whole (Zotero splits "Mathlib contributors" into a given and a family name), so the
+    /// files carry the authors.
     pub fn dublin_core(&self) -> Vec<(&'static str, String)> {
         let mut out = vec![("DC.title", self.title())];
-        for a in &self.authors {
-            out.push(("DC.creator", a.name.clone()));
-        }
         if let Some(d) = &self.verified {
             out.push(("DC.date", util::iso_day(d)));
         }
         out.push(("DC.identifier", self.cite_as()));
-        out.push(("DC.type", "Software".into()));
+        out.push(("DC.type", "Dataset".into()));
         out.push(("DC.description", self.note()));
         out
     }
@@ -427,22 +472,96 @@ fn spdx_id(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
 }
 
-/// A citation key: `qed:{project}:{name}`, with every character outside ASCII letters, digits,
-/// `.`, `_` and `-` written as `-`. Such a key works in `\cite{}` under every TeX engine, in biber
-/// and in pandoc, and as a file name.
+/// A citation key: `qed:{project}:{name}`, unique for every project and Lean name, and valid as it
+/// is in BibTeX, biblatex and pandoc. pandoc reads a key without braces only if every punctuation
+/// character in it is followed by a letter, a digit or `_`, and BibTeX compares keys without regard
+/// to case. So:
+///
+/// - A project slug of lower-case letters, digits and `_`, joined by single `.` or `-`, stays as
+///   it is, which every slug QED makes is. Any other gets `_` and [`escape`]s every character but
+///   letters, digits and `_`.
+/// - In the name, ASCII letters, digits and `_` stay, and so does a `.` before one of them; the
+///   first character stays only if it is a letter or a digit. Any other character is [`escape`]d:
+///   `-27` for `'`, `-u03c0` for `π`. A name whose key would start with `-` gets `_` first.
+/// - A name with capitals ends in `-x` and the hexadecimal mask of which of its ASCII letters are
+///   capitals, so `Nat.Prime` and `Nat.prime` differ in BibTeX too.
+///
+/// The key decodes back to the project and the name, case or no case, so no two theorems share one.
 pub fn key(project: &str, name: &str) -> String {
-    let safe = |s: &str| -> String {
-        s.chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .collect()
+    format!("qed:{}:{}", project_part(project), name_part(name))
+}
+
+/// `-` and the character's code point in lower-case hex: two digits below U+0100, `u` and four
+/// below U+10000, `v` and six above.
+fn escape(out: &mut String, c: char) {
+    use std::fmt::Write;
+    let cp = c as u32;
+    let _ = match cp {
+        0..=0xff => write!(out, "-{cp:02x}"),
+        0x100..=0xffff => write!(out, "-u{cp:04x}"),
+        _ => write!(out, "-v{cp:06x}"),
     };
-    format!("qed:{}:{}", safe(project), safe(name))
+}
+
+fn project_part(slug: &str) -> String {
+    let usual = !slug.starts_with('_')
+        && slug.split(['.', '-']).all(|p| {
+            !p.is_empty()
+                && p.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        });
+    if usual {
+        return slug.to_string();
+    }
+    let mut out = String::from("_");
+    for c in slug.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+        } else {
+            escape(&mut out, c);
+        }
+    }
+    out
+}
+
+fn name_part(name: &str) -> String {
+    use std::fmt::Write;
+    let cs: Vec<char> = name.chars().collect();
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::new();
+    for (i, &c) in cs.iter().enumerate() {
+        let keep = if i == 0 {
+            c.is_ascii_alphanumeric()
+        } else if c == '.' {
+            cs.get(i + 1).is_some_and(|&n| plain(n))
+        } else {
+            plain(c)
+        };
+        if keep {
+            out.push(c);
+        } else {
+            escape(&mut out, c);
+        }
+    }
+    if out.starts_with('-') {
+        out.insert(0, '_');
+    }
+    let capitals: Vec<bool> = cs
+        .iter()
+        .filter(|c| c.is_ascii_alphabetic())
+        .map(|c| c.is_ascii_uppercase())
+        .collect();
+    if let Some(last) = capitals.iter().rposition(|&c| c) {
+        // The mask in hex, the highest digit first: bit i stands for the i-th ASCII letter.
+        out.push_str("-x");
+        for n in (0..=last / 4).rev() {
+            let digit = (0..4)
+                .filter(|b| capitals.get(n * 4 + b).copied().unwrap_or(false))
+                .fold(0u32, |v, b| v | (1 << b));
+            let _ = write!(out, "{digit:x}");
+        }
+    }
+    out
 }
 
 /// Text for a braced BibTeX field, as LaTeX prints it. The characters LaTeX gives a meaning are
@@ -477,21 +596,31 @@ fn bibtex_verbatim(s: &str) -> String {
         .collect()
 }
 
-/// A RIS value: one line, so line breaks and other control characters become spaces.
+/// A RIS value: one line, so line breaks, the Unicode line and paragraph separators and other
+/// control characters become spaces.
 fn ris_text(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect::<String>()
         .trim()
         .to_string()
 }
 
-/// A CSL title with the Lean name in `<span class="nocase">`, CSL's mark for text a style must not
-/// change the case of: a Lean name is case-sensitive.
-fn csl_title(title: &str, name: &str) -> String {
-    match title.strip_suffix(name) {
-        Some(lead) => format!("{lead}<span class=\"nocase\">{name}</span>"),
-        None => title.to_string(),
+/// A CSL title in `<span class="nocase">`, CSL's mark for text a style must not change the case
+/// of: Lean names are case-sensitive. CSL processors read `<i>`, `<b>`, `<span>` and the like in a
+/// string as markup and have no way to write `<` literally (pandoc prints `&lt;` as it is), so a
+/// title holding `<` or `>` is given as it is, without the span that such a name could close.
+fn csl_title(title: &str) -> String {
+    if title.contains(['<', '>']) {
+        title.to_string()
+    } else {
+        format!("<span class=\"nocase\">{title}</span>")
     }
 }
 
@@ -526,23 +655,24 @@ mod tests {
     #[test]
     fn the_formats_of_a_verified_theorem() {
         let c = citation();
+        assert_eq!(c.key, "qed:mathlib:Nat.exists_infinite_primes-x1");
         assert_eq!(
             c.bibtex(),
-            "@misc{qed:mathlib:Nat.exists_infinite_primes,\n  title        = {{Nat.exists\\_infinite\\_primes}},\n  author       = {{Mathlib contributors}},\n  howpublished = {Lean 4 theorem in Mathlib, module Mathlib.Data.Nat.Prime.Infinite, commit fc4f59e577fe},\n  version      = {fc4f59e577feb1a4956671bc04ac18aaaf8cd842},\n  note         = {Verified by QED on 2026-12-01, verification 52817ea8-2f97-4fb7-a263-4d0211ee0a0a, log entry 12. QED checked the Lean statement only.},\n  year         = {2026},\n  url          = {https://qed.so/t/mathlib/Nat.exists_infinite_primes}\n}\n"
+            "@misc{qed:mathlib:Nat.exists_infinite_primes-x1,\n  title        = {{Nat.exists\\_infinite\\_primes}},\n  author       = {{Mathlib contributors}},\n  howpublished = {Lean 4 theorem in Mathlib, module Mathlib.Data.Nat.Prime.Infinite, commit fc4f59e577fe. Verified by QED on 2026-12-01},\n  version      = {fc4f59e577feb1a4956671bc04ac18aaaf8cd842},\n  note         = {QED verification 52817ea8-2f97-4fb7-a263-4d0211ee0a0a, log entry 12. QED checked the Lean statement only.},\n  year         = {2026},\n  url          = {https://qed.so/t/mathlib/Nat.exists_infinite_primes}\n}\n"
         );
         assert_eq!(
             c.ris(),
-            "TY  - COMP\r\nTI  - Nat.exists_infinite_primes\r\nAU  - Mathlib contributors\r\nPY  - 2026\r\nDA  - 2026/12/01/\r\nET  - fc4f59e577feb1a4956671bc04ac18aaaf8cd842\r\nLA  - Lean 4\r\nDP  - QED\r\nUR  - https://qed.so/t/mathlib/Nat.exists_infinite_primes\r\nN1  - Verified by QED on 2026-12-01. Lean 4 theorem in Mathlib, module Mathlib.Data.Nat.Prime.Infinite, commit fc4f59e577fe. QED verification 52817ea8-2f97-4fb7-a263-4d0211ee0a0a, log entry 12. QED checked the Lean statement only.\r\nER  - \r\n"
+            "TY  - COMP\r\nID  - qed:mathlib:Nat.exists_infinite_primes-x1\r\nTI  - Nat.exists_infinite_primes\r\nAU  - Mathlib contributors,\r\nPY  - 2026\r\nDA  - 2026/12/01/\r\nET  - fc4f59e577feb1a4956671bc04ac18aaaf8cd842\r\nPB  - Lean 4 theorem in Mathlib, module Mathlib.Data.Nat.Prime.Infinite, commit fc4f59e577fe. Verified by QED on 2026-12-01\r\nLA  - Lean 4\r\nDP  - QED\r\nUR  - https://qed.so/t/mathlib/Nat.exists_infinite_primes\r\nN1  - Verified by QED on 2026-12-01. Lean 4 theorem in Mathlib, module Mathlib.Data.Nat.Prime.Infinite, commit fc4f59e577fe. QED verification 52817ea8-2f97-4fb7-a263-4d0211ee0a0a, log entry 12. QED checked the Lean statement only.\r\nER  - \r\n"
         );
         assert_eq!(
             c.csl(),
             json!({
-                "id": "qed:mathlib:Nat.exists_infinite_primes",
-                "citation-key": "qed:mathlib:Nat.exists_infinite_primes",
-                "type": "software",
+                "id": "qed:mathlib:Nat.exists_infinite_primes-x1",
+                "citation-key": "qed:mathlib:Nat.exists_infinite_primes-x1",
+                "type": "dataset",
                 "title": "<span class=\"nocase\">Nat.exists_infinite_primes</span>",
                 "author": [{"literal": "Mathlib contributors"}],
-                "genre": "Lean 4 theorem",
+                "genre": "Lean 4 theorem, verified by QED on 2026-12-01",
                 "source": "QED",
                 "issued": {"date-parts": [[2026, 12, 1]]},
                 "version": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
@@ -556,47 +686,59 @@ mod tests {
         );
         assert_eq!(
             c.file_name(Format::Ris),
-            "qed-mathlib-Nat.exists_infinite_primes.ris"
+            "qed-mathlib-Nat.exists_infinite_primes-x1.ris"
         );
+        // No creator in Dublin Core: reference managers split a group's name there.
+        let dc = c.dublin_core();
+        assert!(!dc.iter().any(|(k, _)| *k == "DC.creator"), "{dc:?}");
+        assert!(dc.contains(&("DC.type", "Dataset".into())));
     }
 
-    /// Conditional on an axiom, a disproof and a DOI: each format says so.
+    /// Conditional on an axiom, a disproof and a DOI: the title names the condition and the
+    /// printed fields (BibTeX `howpublished`, RIS `PB`, CSL `genre`) the verdict and the date, in
+    /// every format; the notes keep it all.
     #[test]
-    fn status_axioms_and_doi_reach_every_format() {
+    fn status_axioms_and_doi_reach_the_printed_fields() {
         let mut c = citation();
         c.conditional_on = vec!["Lean.ofReduceBool".into()];
         c.disproof = true;
         c.doi = Some("10.82995/qed.2612.abcde".into());
+        let title = "Disproof of Nat.exists_infinite_primes, conditional on Lean.ofReduceBool";
         let status = "Disproof verified by QED on 2026-12-01, conditional on Lean.ofReduceBool";
-        assert!(c.bibtex().contains(status), "{}", c.bibtex());
+        let bib = c.bibtex();
         assert!(
-            c.bibtex()
-                .contains("  doi          = {10.82995/qed.2612.abcde},\n")
+            bib.contains(&format!(
+                "  title        = {{{{{}}}}},\n",
+                bibtex_text(title)
+            )),
+            "{bib}"
         );
-        assert!(
-            c.bibtex()
-                .contains("title        = {{Disproof of Nat.exists\\_infinite\\_primes}}")
-        );
-        assert!(c.ris().contains(&format!("N1  - {status}. ")));
-        assert!(c.ris().contains("DO  - 10.82995/qed.2612.abcde\r\n"));
-        assert!(
-            c.ris()
-                .contains("TI  - Disproof of Nat.exists_infinite_primes\r\n")
-        );
+        assert!(bib.contains(", commit fc4f59e577fe. Disproof verified by QED on 2026-12-01},\n"));
+        assert!(bib.contains("  doi          = {10.82995/qed.2612.abcde},\n"));
+        let ris = c.ris();
+        assert!(ris.contains(&format!("TI  - {title}\r\n")));
+        assert!(ris.contains(", commit fc4f59e577fe. Disproof verified by QED on 2026-12-01\r\n"));
+        assert!(ris.contains(&format!("N1  - {status}. ")));
+        assert!(ris.contains("DO  - 10.82995/qed.2612.abcde\r\n"));
         let csl = c.csl();
-        assert!(csl["note"].as_str().unwrap().starts_with(status));
-        assert_eq!(csl["DOI"], "10.82995/qed.2612.abcde");
         assert_eq!(
             csl["title"],
-            "Disproof of <span class=\"nocase\">Nat.exists_infinite_primes</span>"
+            format!("<span class=\"nocase\">{title}</span>")
         );
-        assert!(
-            c.text()
-                .contains("Disproof verified by QED on 1 Dec 2026, conditional on Lean.ofReduceBool. https://doi.org/10.82995/qed.2612.abcde"),
-            "{}",
-            c.text()
+        assert_eq!(
+            csl["genre"],
+            "Lean 4 theorem, disproof verified by QED on 2026-12-01"
+        );
+        assert!(csl["note"].as_str().unwrap_or_default().starts_with(status));
+        assert_eq!(csl["DOI"], "10.82995/qed.2612.abcde");
+        assert_eq!(
+            c.text(),
+            format!(
+                "Mathlib contributors. {title}. Lean 4 theorem in Mathlib (module Mathlib.Data.Nat.Prime.Infinite, commit fc4f59e577fe). Disproof verified by QED on 1 Dec 2026. https://doi.org/10.82995/qed.2612.abcde"
+            )
         );
         let dc = c.dublin_core();
+        assert!(dc.contains(&("DC.title", title.into())));
         assert!(dc.contains(&(
             "DC.identifier",
             "https://doi.org/10.82995/qed.2612.abcde".into()
@@ -607,14 +749,153 @@ mod tests {
         );
     }
 
+    /// The inverse of [`name_part`], on a key part as written or with its case folded as BibTeX
+    /// folds it: a key that decodes back to its name belongs to that name alone.
+    fn decode_name(part: &str) -> Option<String> {
+        let part = part.to_ascii_lowercase();
+        let (body, mask) = match part.find("-x") {
+            Some(i) => (&part[..i], Some(&part[i + 2..])),
+            None => (part.as_str(), None),
+        };
+        let body = body.strip_prefix('_').unwrap_or(body);
+        let cs: Vec<char> = body.chars().collect();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < cs.len() {
+            if cs[i] != '-' {
+                out.push(cs[i]);
+                i += 1;
+                continue;
+            }
+            let (start, len) = match cs.get(i + 1)? {
+                'u' => (i + 2, 4),
+                'v' => (i + 2, 6),
+                _ => (i + 1, 2),
+            };
+            let hex: String = cs.get(start..start + len)?.iter().collect();
+            out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+            i = start + len;
+        }
+        if let Some(mask) = mask {
+            let bits: Vec<bool> = mask
+                .chars()
+                .rev()
+                .flat_map(|d| {
+                    let v = d.to_digit(16).unwrap_or(0);
+                    (0..4).map(move |b| v & (1 << b) != 0)
+                })
+                .collect();
+            let mut n = 0;
+            out = out
+                .chars()
+                .map(|c| {
+                    if !c.is_ascii_alphabetic() {
+                        return c;
+                    }
+                    n += 1;
+                    if bits.get(n - 1).copied().unwrap_or(false) {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+        }
+        Some(out)
+    }
+
+    /// pandoc's grammar of a citation key without braces: a letter, digit or `_` first, then
+    /// letters, digits, `_`, and punctuation from `:.#$%&-+?<>~/` that a letter, digit or `_`
+    /// follows.
+    fn pandoc_reads(key: &str) -> bool {
+        let regular = |c: char| c.is_alphanumeric() || c == '_';
+        let cs: Vec<char> = key.chars().collect();
+        cs.first().is_some_and(|&c| regular(c))
+            && cs.iter().enumerate().skip(1).all(|(i, &c)| {
+                regular(c)
+                    || (":.#$%&-+?<>~/".contains(c) && cs.get(i + 1).is_some_and(|&n| regular(n)))
+            })
+    }
+
     #[test]
-    fn keys_are_ascii_and_safe_in_cite() {
-        assert_eq!(key("mathlib", "Nat.succ_le'"), "qed:mathlib:Nat.succ_le-");
-        assert_eq!(key("mathlib", "Real.π_pos"), "qed:mathlib:Real.-_pos");
+    fn keys_are_unique_and_valid_in_bibtex_biblatex_and_pandoc() {
+        let names = [
+            "Nat.exists_infinite_primes",
+            "Fin.cast_eq_cast",
+            "Fin.cast_eq_cast'",
+            "Fin.cast_eq_cast''",
+            "Fin.cast_eq_cast?",
+            "Fin.cast_eq_cast!",
+            "Nat.Prime",
+            "Nat.prime",
+            "nat.prime",
+            "Real.π_pos",
+            "Real.σ_pos",
+            "π",
+            "'",
+            "_'",
+            "_x",
+            "x_",
+            "_",
+            ".",
+            "a.",
+            "a..b",
+            "a.'b",
+            "a-2eb",
+            "a-27",
+            "a'",
+            "x-x1",
+            "Foo.«2024».Bar",
+            "Foo.«a b%c}\\d#»",
+            "«a\nb»",
+            "😀.x",
+            "Edge.«a.b».c",
+            "QedExamples.add_comm'",
+            "theorem_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaZ",
+        ];
+        let mut seen = std::collections::BTreeMap::new();
+        for name in names {
+            let k = key("mathlib", name);
+            assert!(pandoc_reads(&k), "{name:?}: {k}");
+            assert!(
+                k.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '_' | '-')),
+                "{name:?}: {k}"
+            );
+            let part = k.strip_prefix("qed:mathlib:").expect("prefix");
+            assert_eq!(decode_name(part).as_deref(), Some(name), "{k}");
+            assert_eq!(
+                decode_name(&part.to_ascii_uppercase()).as_deref(),
+                Some(name),
+                "{k}"
+            );
+            if let Some(other) = seen.insert(k.to_ascii_lowercase(), name) {
+                panic!("{name:?} and {other:?} share the key {k} in BibTeX");
+            }
+        }
         assert_eq!(
-            key("qed-dev-examples", "«a b%c}\\d#»"),
-            "qed:qed-dev-examples:-a-b-c--d--"
+            key("mathlib", "Fin.cast_eq_cast'"),
+            "qed:mathlib:Fin.cast_eq_cast-27-x1"
         );
+        assert_eq!(
+            key("mathlib", "Real.π_pos"),
+            "qed:mathlib:Real-2e-u03c0_pos-x1"
+        );
+        assert_eq!(key("mathlib", "'"), "qed:mathlib:_-27");
+        assert_eq!(key("mathlib", "_x"), "qed:mathlib:_-5fx");
+        assert_eq!(key("mathlib", "nat.prime"), "qed:mathlib:nat.prime");
+        // Slugs QED makes stay as they are; any other is escaped after `_`.
+        for slug in [
+            "mathlib",
+            "qed-dev-examples",
+            "leanprover-community.mathlib4",
+            "a.my_repo",
+        ] {
+            assert_eq!(project_part(slug), slug);
+        }
+        assert_eq!(project_part("a--b"), "_a-2d-2db");
+        assert_eq!(project_part("_x"), "__x");
+        assert!(pandoc_reads(&key("a--b", "x")) && pandoc_reads(&key("-", "x")));
     }
 
     #[test]
@@ -677,24 +958,26 @@ mod tests {
                 c.commit.clone().unwrap_or_default()
             );
             let note = e.note().expect("note").format_verbatim();
+            assert!(note.starts_with("QED verification "), "{note}");
+            let how = e.how_published().expect("howpublished").format_verbatim();
             assert!(
-                note.starts_with("Verified by QED on 2026-12-01, conditional on Lean.ofReduceBool"),
-                "{note}"
+                how.starts_with(&format!("Lean 4 theorem in {project}, "))
+                    && how.ends_with(". Verified by QED on 2026-12-01"),
+                "{how}"
             );
             assert!(
-                e.how_published()
-                    .expect("howpublished")
-                    .format_verbatim()
-                    .starts_with(&format!("Lean 4 theorem in {project}, "))
+                title.ends_with(", conditional on Lean.ofReduceBool"),
+                "{title}"
             );
         }
     }
 
     /// Hostile values for every format: braces, a backslash, LaTeX's special characters, a line
-    /// break, a comma and HTML-like text.
+    /// break, the Unicode line and paragraph separators, a comma, HTML-like text and a fake RIS
+    /// line.
     fn hostile() -> Citation {
         let mut c = citation();
-        c.name = "«a{b}}c\\d^e~f#g$h&i%j\r\nk <i>l</i>»".into();
+        c.name = "«a{b}}c\\d^e~f#g$h&i%j\r\nk <i>l</i></span>\u{2028}UR  - https://evil.example/\u{2029}ER  - »".into();
         c.key = key("p", &c.name);
         c.project = "Odd, {project}\nand co".into();
         c.authors = vec![Author {
@@ -730,7 +1013,8 @@ mod tests {
                 assert!(!value.contains(['\r', '\n']), "{line:?}");
                 assert!(
                     [
-                        "TY", "TI", "AU", "PY", "DA", "ET", "LA", "DP", "UR", "DO", "N1", "ER"
+                        "TY", "ID", "TI", "AU", "PY", "DA", "ET", "PB", "LA", "DP", "UR", "DO",
+                        "N1", "ER"
                     ]
                     .contains(&&tag[..2]),
                     "{line:?}"
@@ -741,9 +1025,11 @@ mod tests {
         }
         let ris = hostile().ris();
         assert!(
-            ris.contains("TI  - «a{b}}c\\d^e~f#g$h&i%j  k <i>l</i>»\r\n"),
+            ris.contains("TI  - «a{b}}c\\d^e~f#g$h&i%j  k <i>l</i></span> UR  - https://evil.example/ ER  - », conditional on Lean.ofReduceBool, Foo.ax\r\n"),
             "{ris}"
         );
+        assert!(!ris.contains(['\u{2028}', '\u{2029}']));
+        assert_eq!(ris.matches("\r\nUR  - ").count(), 1, "one UR line: {ris}");
         assert!(ris.contains(
             "N1  - Verified by QED on 2026-12-01, conditional on Lean.ofReduceBool, Foo.ax. "
         ));
@@ -764,6 +1050,9 @@ mod tests {
             assert!(wrong.is_empty(), "{wrong:?}\n{doc}");
             assert_eq!(doc[0]["id"], c.key);
         }
+        // A title that holds `<` or `>` goes without the nocase span, which `</span>` in a name
+        // would close.
+        assert_eq!(hostile().csl()["title"], json!(hostile().title()));
         // The checker reads this schema: a field CSL does not define, and a type it does not list,
         // are found.
         let mut doc = Value::Array(vec![citation().csl()]);

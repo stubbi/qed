@@ -240,7 +240,7 @@
 
 <section class="section stack" aria-labelledby="h-cite" data-tabs>
   <header><h2 id="h-cite">Cite</h2></header>
-  <p>Each format names the status, the date of the run and any axiom beyond the standard three. A reference manager can import the file or save this page.</p>
+  <p>Every format states the status and the date of the run, and the title of a conditional theorem names the axioms it rests on. To add the theorem to a reference manager, import one of the three files. A reference manager that saves this page instead records no author.</p>
   <div class="tabs" role="tablist" aria-label="Citation formats" hidden>
     {%- for c in cites %}<button type="button" role="tab" id="tab-{{ c.id }}" aria-controls="panel-{{ c.id }}" aria-selected="{% if loop.first %}true{% else %}false{% endif %}" tabindex="{% if loop.first %}0{% else %}-1{% endif %}">{{ c.label }}</button>{% endfor %}
   </div>

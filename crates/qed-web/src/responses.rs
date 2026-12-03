@@ -258,8 +258,8 @@ pub struct UseIt {
 }
 
 /// A listed theorem's citation in the formats reference managers read, as its page's "Cite" block
-/// and its files give it (`crate::cite`). Each format names the status, the date of the run and
-/// any axiom the theorem is conditional on.
+/// and its files give it. Each format names the status and the date of the run, and the title of a
+/// conditional theorem names the axioms it rests on.
 #[derive(Serialize, JsonSchema)]
 pub struct Cite {
     /// The address to cite: the DOI once QED registered one, which leads to the theorem's page;
@@ -271,7 +271,7 @@ pub struct Cite {
     pub bibtex: String,
     /// A RIS record of type COMP, its lines ended with CR LF.
     pub ris: String,
-    /// CSL JSON: an array with one item of type `software`, as citeproc and pandoc read it.
+    /// CSL JSON: an array with one item of type `dataset`, as citeproc, pandoc and Zotero read it.
     pub csl_json: Value,
     /// The address of each format as a file.
     pub files: CiteFiles,
