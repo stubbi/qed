@@ -134,7 +134,7 @@ So where counted kernels read modules, the counted step `check:modules` runs `qe
 with `qed-export` for each toolchain) on every run module after the build. It reads every part with
 Lean's own reader and rejects the run when a module's two lists differ in length, disagree on a name
 or hold a name twice; a module it cannot read faults the run. `qed-export` checks every module it
-imports the same way, as a second line, in every profile. An environment whose counted kernels
+exports the same way, as a second line, in every profile. An environment whose counted kernels
 read modules and that has no `qed-modcheck` faults every run (ADR 0005, decision 5).
 
 What is left is replayed by every counted module kernel: the project's modules and every fetched

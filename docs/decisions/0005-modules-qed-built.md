@@ -89,7 +89,7 @@ The kernels load only compiled modules QED built from source in the run, or the 
    reads every part of each run module with Lean's own reader and refuses a module whose two lists
    differ in length, disagree on a name (`constants[i].name ≠ constNames[i]`), or hold a name
    twice. It runs after the build and before the export, so the kernels and every importer read the
-   same table. `qed-export` checks the modules it imports the same way, as a second line, in every
+   same table. `qed-export` checks the modules it exports the same way, as a second line, in every
    profile. An environment whose counted kernels read modules and that has no `qed-modcheck`
    faults every run.
 6. **Whole-closure replay where it fits.** A kernel's input may be `fresh`: `qed-modcheck --root`
