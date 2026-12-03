@@ -86,6 +86,7 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `get_log_head` | Get the log head | true | Position, hash, signature, whether it checks out, Rekor entry |
 | `get_log_entries` | Get log entries | true | Log entries after a position, oldest first, with how to check each entry's hash and its link to the one before |
 | `list_sources` | List sources | true | Sources with verified theorems, projects and candidates by state |
+| `get_status` | Get QED's status | true | What `GET /api/v1/status` gives: the database, the Lean checker, counts, jobs by kind and state, workers, candidates by state, the newest verification and the signed log head |
 | `submit_repository` | Submit a repository | false | Queue a public repository at a full commit hash |
 | `submit_pair` | Submit a challenge and a solution (refused) | false | Refused with code `not_supported` until the worker can derive a pair's target from two files; `next` says to use `submit_repository` |
 | `get_submission` | Get a submission | true | State, queue position, runs, the run under way (`running`), listed theorems, theorems a run checked and did not list with the reason, each with its status and `checked_at`, and `poll_after_seconds` while it runs |
@@ -133,6 +134,7 @@ get_run_file	true	Get a run's file
 get_log_head	true	Get the log head
 get_log_entries	true	Get log entries
 list_sources	true	List sources
+get_status	true	Get QED's status
 submit_repository	false	Submit a repository
 submit_pair	false	Submit a challenge and a solution (refused)
 get_submission	true	Get a submission

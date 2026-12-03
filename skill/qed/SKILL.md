@@ -77,7 +77,9 @@ you pass `detail: "concise"`.
    is under way, `running.id` names it: `get_verification` with that id gives the steps so far
    (`result: "running"`, `sealed: false`), and `get_step_log` the output of each. `listed` and
    `not_listed` name at most 100 theorems together: `get_build` with the project and the commit
-   (a run's `subject` names both) pages through every theorem the build lists.
+   (a run's `subject` names both) pages through every theorem the build lists. If a call answers
+   `unavailable`, or a submission waits far longer than `poll_after_seconds`, `get_status` says
+   whether QED's database, queue and workers are up.
 3. If a run failed, call `get_verification` with the run's id and read `steps`. Call
    `get_step_log` for the failing step's output.
 4. `check_lean` checks one file without a listing, on a server that runs a Lean checker. qed.so
@@ -178,6 +180,7 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `get_log_head` | The signed head of the log |
 | `get_log_entries` | Log entries, to walk the hash chain |
 | `list_sources` | Where QED reads candidates from |
+| `get_status` | Whether QED is up: the database, the queue, the workers and the log head |
 | `submit_repository` | Queue a repository at a commit for verification |
 | `get_submission` | Follow a submission |
 | `check_lean` | Check one file without a listing. Offered only where a Lean checker runs; qed.so runs none at launch |

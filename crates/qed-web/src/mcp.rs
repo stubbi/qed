@@ -503,6 +503,14 @@ pub fn tools() -> Vec<Tool> {
         .with_raw_output_schema(output::<r::SourceList>(Required::AsGenerated))
         .with_annotations(read_only("List sources")),
         Tool::new(
+            "get_status",
+            "Whether QED is up and how busy it is: the database, the Lean checker (pisa.status), the registry's counts and when they were counted, jobs by kind and state with the oldest queued, the workers, candidates by state, the newest verification and the signed log head. Call it when a call answers unavailable, or when a submission waits longer than poll_after_seconds suggests.",
+            input::<NoArgs>(),
+        )
+        .with_title("Get QED's status")
+        .with_raw_output_schema(output::<r::Status>(Required::AsGenerated))
+        .with_annotations(read_only("Get QED's status")),
+        Tool::new(
             "submit_repository",
             "Queue a public Lean repository at a full commit hash for verification. QED builds it in a sandbox, replays it through the kernels of its Lean version and checks axioms. Returns a submission id; follow it with get_submission. The same repository and commit submitted twice joins the existing candidate.",
             input::<RepositoryArgs>(),
@@ -802,6 +810,10 @@ impl QedMcp {
             "list_fields" => {
                 let _: NoArgs = read_args(name, args)?;
                 done(api::fields_json(st).await?)
+            }
+            "get_status" => {
+                let _: NoArgs = read_args(name, args)?;
+                done(api::status_json(st).await?)
             }
             "get_step_log" => {
                 let a: StepLogArgs = read_args(name, args)?;

@@ -96,7 +96,7 @@ Not done for scale:
   `list_projects`, `get_project`, `list_fields`, `get_log_entries` and `get_run_file` read
   projects, fields, the log's hash chain and a run's files. `get_build` (REST:
   `/api/v1/projects/{slug}/builds/{commit}`) reads a project at one commit with its runs and its
-  listed theorems a page at a time.
+  listed theorems a page at a time, and `get_status` what `/api/v1/status` gives.
 - Errors carry `code`, `message`, `next` and, where QED can tell, `did_you_mean`. Over MCP `next`
   names the tool to call. Project ids match in any letter case.
 

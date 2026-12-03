@@ -2774,13 +2774,13 @@ pub async fn post_witness(
     }
 }
 
-/// `GET /api/v1/status`
-pub async fn status(State(st): State<Shared>) -> ApiResult {
+/// The state of the database, PISA, the queue and the log. Shared with MCP.
+pub async fn status_json(st: &AppState) -> Result<r::Status, ApiError> {
     let q = registry::queue(&st.db).await?;
     let c = st.counts().await?;
     let pisa = st.pisa.health().await;
     let head = qlog::latest_head(&st.db).await?;
-    let mut resp = Json(r::Status {
+    Ok(r::Status {
         database: "ok",
         pisa,
         counts: c,
@@ -2815,10 +2815,14 @@ pub async fn status(State(st): State<Shared>) -> ApiResult {
             .collect(),
         last_verification_at: q.last_verification.as_ref().map(util::rfc3339),
         verifications_last_day: q.verifications_last_day,
-        log_head: head.as_ref().map(|h| head_json(&st, h)),
+        log_head: head.as_ref().map(|h| head_json(st, h)),
         fixtures: st.has_fixtures(),
     })
-    .into_response();
+}
+
+/// `GET /api/v1/status`
+pub async fn status(State(st): State<Shared>) -> ApiResult {
+    let mut resp = Json(status_json(&st).await?).into_response();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     Ok(resp)

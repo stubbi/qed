@@ -389,6 +389,7 @@ async fn answers_match_the_generated_schemas() {
         ("get_log_head", json!({})),
         ("get_log_entries", json!({"after": 0, "limit": 3})),
         ("list_sources", json!({})),
+        ("get_status", json!({})),
         (
             "submit_repository",
             json!({"repository": "https://github.com/example/other", "commit": commit}),

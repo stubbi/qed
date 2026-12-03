@@ -1,5 +1,6 @@
 //! A project build over REST and MCP (issue #32): `GET /api/v1/projects/{slug}/builds/{commit}`
-//! and MCP `get_build`. Needs `DATABASE_URL`; without it each test prints a note and passes.
+//! and MCP `get_build`, and MCP `get_status`. Needs `DATABASE_URL`; without it each test prints a
+//! note and passes.
 
 mod common;
 
@@ -596,5 +597,31 @@ async fn mcp_reads_a_build_as_rest_does() {
             .contains("get_project"),
         "{bad}"
     );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn mcp_get_status_answers_as_rest_does() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let keys = |v: &Value| -> BTreeSet<String> {
+        v.as_object()
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let status = tool(&a, "get_status", json!({})).await;
+    assert_ne!(status["isError"], true, "{status}");
+    let rest = json(&get(&a, "/api/v1/status").await);
+    let s = &status["structuredContent"];
+    assert_eq!(keys(s), keys(&rest));
+    assert_eq!(s["database"], "ok");
+    assert_eq!(s["counts"], rest["counts"]);
+    assert_eq!(s["log_head"]["seq"], rest["log_head"]["seq"]);
+    assert_eq!(s["pisa"]["status"], rest["pisa"]["status"]);
+    let refused = tool(&a, "get_status", json!({"verbose": true})).await;
+    assert_eq!(refused["isError"], true);
     db.drop().await;
 }
