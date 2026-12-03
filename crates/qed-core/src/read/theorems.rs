@@ -513,9 +513,14 @@ pub struct TheoremLink {
     pub project_slug: String,
     pub status: String,
     pub type_text: Option<String>,
+    /// `disproof` when the record is a disproof of `name` (`super::is_disproof`).
+    pub polarity: Option<String>,
+    pub first_verified_at: Option<DateTime<Utc>>,
+    pub last_verified_at: Option<DateTime<Utc>>,
 }
 
-const LINK_SELECT: &str = "select t.slug, t.name, p.slug as project_slug, t.status, d.type_text
+const LINK_SELECT: &str = "select t.slug, t.name, p.slug as project_slug, t.status, d.type_text,
+        t.polarity, t.first_verified_at, t.last_verified_at
     from theorems t join projects p on p.id = t.project_id and p.visibility = 'public'
     left join declarations d on d.id = t.latest_declaration_id";
 
@@ -529,7 +534,8 @@ pub async fn by_names(
         return Ok(vec![]);
     }
     let sql =
-        "select distinct on (t.name) t.slug, t.name, p.slug as project_slug, t.status, d.type_text
+        "select distinct on (t.name) t.slug, t.name, p.slug as project_slug, t.status, d.type_text,
+                t.polarity, t.first_verified_at, t.last_verified_at
          from theorems t join projects p on p.id = t.project_id and p.visibility = 'public'
          left join declarations d on d.id = t.latest_declaration_id
          where t.name = any($1) and t.status = any($2) and t.visibility = 'public'

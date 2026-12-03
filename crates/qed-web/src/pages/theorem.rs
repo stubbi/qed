@@ -33,8 +33,13 @@ pub struct RunRow {
 
 pub struct LinkView {
     pub href: String,
+    /// The name, as "Disproof of …" for a disproof.
     pub name_html: String,
     pub statement: String,
+    /// "Verified", "Verified, conditional" or "Disproof verified", with the date beside it.
+    pub status: &'static str,
+    pub date: String,
+    pub date_iso: String,
 }
 
 pub struct Pkg {
@@ -272,13 +277,28 @@ fn unlisted(st: &Shared, t: &TheoremDetail) -> Response {
 }
 
 fn link_view(l: &TheoremLink) -> LinkView {
+    let disproof = qed_core::read::is_disproof(l.polarity.as_deref());
+    let conditional = l.status == "conditional";
+    let at = l.first_verified_at.or(l.last_verified_at);
     LinkView {
         href: util::slug_path(&l.slug),
-        name_html: super::name_html(&l.name),
+        name_html: if disproof {
+            format!("Disproof of {}", super::name_html(&l.name))
+        } else {
+            super::name_html(&l.name)
+        },
         statement: util::clip(
             super::list_statement(l.type_text.as_deref().unwrap_or("")),
             120,
         ),
+        status: match (disproof, conditional) {
+            (true, true) => "Disproof verified, conditional",
+            (true, false) => "Disproof verified",
+            (false, true) => "Verified, conditional",
+            (false, false) => "Verified",
+        },
+        date: util::day_opt(&at),
+        date_iso: at.as_ref().map(util::rfc3339).unwrap_or_default(),
     }
 }
 
@@ -319,15 +339,11 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         .filter(|k| k.verdict == kernels::Verdict::Declined)
         .count();
     let (dependents, dependents_total) = theorems::dependents(&st.db, &t.name, 24).await?;
-    let related = theorems::related(&st.db, t.id, &t.name, t.module.as_deref(), 8).await?;
-    let runs = theorems::runs(
-        &st.db,
-        t.project_id,
-        &t.name,
-        t.verification_id,
-        t.candidate_kind.as_deref() == Some("pair") || t.polarity.is_some(),
-    )
-    .await?;
+    let pair = t.candidate_kind.as_deref() == Some("pair") || t.polarity.is_some();
+    // Every pair's solution is compiled as one module, so a pair's module relates it to nothing.
+    let module = t.module.as_deref().filter(|_| !pair);
+    let related = theorems::related(&st.db, t.id, &t.name, module, 8).await?;
+    let runs = theorems::runs(&st.db, t.project_id, &t.name, t.verification_id, pair).await?;
     let latest_hash = t.type_sha256.clone();
     let run_rows: Vec<RunRow> = runs
         .iter()
