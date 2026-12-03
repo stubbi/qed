@@ -120,7 +120,7 @@ the statement is `theorem t (n : ℕ) : ∃ p, n ≤ p ∧ Nat.Prime p`; the run
 | Check 20 lemma names | 20 calls of `get_theorem`: 145,583 | 1 call of `get_theorems`: 8,304 (`detail: full`: 146,334) |
 | Find a statement | `find_statement`: 3,613 | `find_statement`: 1,396 (`detail: full`: 3,721) |
 | Read a verification | `get_verification`: 20,061 | `get_verification` with `detail: concise`: 1,153 (the default stays full: 20,061) |
-| Search | `search_theorems`: 9,919 | `search_theorems`: 4,059 (`detail: full`: 10,279) |
+| Search | `search_theorems`: 9,992 | `search_theorems`: 4,120 (`detail: full`: 10,352) |
 
 `full` grew by `checked_at` in every theorem. `crates/qed-web/tests/batch_reads.rs`
 (`concise_answers_stay_small`) fails when the concise answers for these tasks grow past their
