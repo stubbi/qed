@@ -1627,3 +1627,113 @@ async fn mcp_errors_and_pages_say_what_holds() {
     );
     db.drop().await;
 }
+
+/// Review round 3: the MCP transport's size limit, unknown body keys, array `fields` and a long
+/// statement in an MCP batch each answer a clear error of their own.
+#[tokio::test]
+async fn round_three_edges_answer_clear_errors() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let ip = "10.7.0.16";
+    // R3-1: 50 statements of 21,212 bytes fit the schema and pass 1 MB; the answer is the JSON
+    // error every other refusal gets.
+    let statement = format!("theorem t : {}", "∀ n : ℕ, n ≤ n → ".repeat(848));
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "find_statements",
+        "arguments": {"statements": vec![json!({"statement": statement}); 50]}}});
+    assert!(body.to_string().len() > 1 << 20);
+    let r = send(&a, "POST", "/mcp", Some(body), ip).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{:.300}", r.body);
+    let e = &json(&r)["error"];
+    assert_eq!(e["code"], "bad_request");
+    assert_eq!(
+        e["message"],
+        "The request is larger than 1 MB, the most QED's MCP server reads."
+    );
+    assert!(
+        e["next"].as_str().unwrap_or("").contains("smaller calls"),
+        "{e}"
+    );
+
+    // R3-2: an unknown key of 500 kB is named, cut short.
+    let mut batch =
+        json!({"theorems": [{"project": "mathlib", "name": "Nat.exists_infinite_primes"}]});
+    batch["k".repeat(500_000)] = json!(1);
+    let r = send(&a, "POST", "/api/v1/theorems/batch", Some(batch), ip).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.len() < 2_000, "an error of {} bytes", r.body.len());
+    assert!(r.body.contains("unknown field"), "{:.300}", r.body);
+
+    // R3-6: an array names each field once, without commas; an empty one keeps only what every
+    // answer keeps.
+    let one = json!([{"project": "mathlib", "name": "Nat.exists_infinite_primes"}]);
+    for (fields, says) in [
+        (
+            json!(["name,slug"]),
+            "The name name,slug in fields holds a comma.",
+        ),
+        (
+            json!(vec!["statement"; 120]),
+            "fields names 120 fields; a theorem has 45.",
+        ),
+    ] {
+        let r = send(
+            &a,
+            "POST",
+            "/api/v1/theorems/batch",
+            Some(json!({"theorems": one, "fields": fields})),
+            ip,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+        assert_eq!(json(&r)["error"]["message"], says);
+    }
+    let r = send(
+        &a,
+        "POST",
+        "/api/v1/theorems/batch",
+        Some(json!({"theorems": one, "fields": []})),
+        ip,
+    )
+    .await;
+    assert_eq!(
+        keys(&json(&r)["items"][0]),
+        set(&["status", "checked_at", "polarity"])
+    );
+
+    // R3-7: a statement over 20,000 characters is its own item's error over MCP, as over REST.
+    let long = format!("theorem t : {}", "x".repeat(20_005));
+    let asked = json!([{"statement": "theorem t : 2 ^ 10 = 1024"}, {"statement": long}]);
+    let res = tool(&a, "find_statements", json!({"statements": asked}), ip).await;
+    assert_ne!(res["isError"], true, "{:.300}", res.to_string());
+    let items = res["structuredContent"]["items"].clone();
+    assert!(items[0]["answer"].is_string());
+    assert_eq!(
+        items[1]["error"]["message"],
+        "The statement is longer than 20,000 characters."
+    );
+    let r = send(
+        &a,
+        "POST",
+        "/api/v1/statements/find/batch",
+        Some(json!({"statements": asked})),
+        ip,
+    )
+    .await;
+    assert_eq!(json(&r)["items"][1]["error"], items[1]["error"]);
+
+    // R3-3: a name of three-byte characters two edits from a field is still suggested.
+    let r = send(
+        &a,
+        "GET",
+        "/api/v1/theorems?q=prime&fields=s%E2%86%92a%E2%86%92us",
+        None,
+        ip,
+    )
+    .await;
+    assert_eq!(json(&r)["error"]["did_you_mean"], json!(["status"]));
+    db.drop().await;
+}

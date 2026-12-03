@@ -248,6 +248,18 @@ async fn mcp_dispatch(State(st): State<Shared>, req: Request) -> Response {
     }
     let svc = mcp::service(st.clone());
     let Ok(r) = svc.oneshot(req).await;
+    // The transport refuses a body over its limit with a plain-text 413; answer it the way every
+    // other error is answered.
+    if r.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return api::ApiError::bad_request(
+            format!(
+                "The request is larger than {} MB, the most QED's MCP server reads.",
+                mcp::MAX_BODY >> 20
+            ),
+            "Send at most 1 MB in one call: split find_statements or get_theorems into smaller calls.",
+        )
+        .into_response();
+    }
     r.map(Body::new).into_response()
 }
 

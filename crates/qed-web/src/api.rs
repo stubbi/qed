@@ -21,7 +21,7 @@ use crate::pages::run::head_valid;
 use crate::pisa::CheckRequest;
 use crate::ratelimit::{self, Decision};
 use crate::responses as r;
-use crate::select::{self, FieldNames, Pick, Selectable, Shape};
+use crate::select::{FieldNames, Pick, Selectable, Shape};
 use crate::state::{AppState, Shared};
 use crate::submit::{self, Invalid, Via};
 use crate::util;
@@ -412,8 +412,18 @@ pub fn body_error(e: axum::extract::rejection::JsonRejection, example: &str) -> 
             ),
         );
     }
+    // serde names an unknown key in its message, and may name it twice; cut each long word, as
+    // every echo of the input is cut, and keep what serde says about it.
+    let text: Vec<String> = e
+        .body_text()
+        .split_whitespace()
+        .map(|w| util::clip(w, 60))
+        .collect();
     ApiError::bad_request(
-        format!("The body is not the JSON QED expects: {}", e.body_text()),
+        format!(
+            "The body is not the JSON QED expects: {}",
+            util::clip(&text.join(" "), 400)
+        ),
         example,
     )
 }
@@ -1557,7 +1567,7 @@ pub async fn post_theorem_batch(
             "Send {\"theorems\": [{\"project\": \"mathlib\", \"name\": \"Nat.Prime.two_le\"}]} with Content-Type: application/json, and fields if you want fewer fields.",
         )
     })?;
-    let pick = Pick::fields(select::names_of(&b.fields), r::TheoremRecord::shape())?;
+    let pick = Pick::from_body(&b.fields, r::TheoremRecord::shape())?;
     let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
     let (batch, d) = theorem_batch(&st, &b.theorems, &pick, Via::Api, &ip).await?;
     if pick == Pick::Full {
@@ -2790,7 +2800,7 @@ pub async fn post_find_statement(
             "Send {\"statement\": \"...\"} or {\"type_sha256\": \"...\"} with Content-Type: application/json.",
         )
     })?;
-    let pick = Pick::fields(select::names_of(&b.fields), r::MatchedItem::shape())?;
+    let pick = Pick::from_body(&b.fields, r::MatchedItem::shape())?;
     let m = find_statement_json(&st, &b).await?;
     let mut r = picked(m, &pick, trim_matches)?;
     r.headers_mut()
@@ -2803,7 +2813,7 @@ pub async fn get_find_statement(
     State(st): State<Shared>,
     ApiQuery(b): ApiQuery<FindBody>,
 ) -> ApiResult {
-    let pick = Pick::fields(select::names_of(&b.fields), r::MatchedItem::shape())?;
+    let pick = Pick::from_body(&b.fields, r::MatchedItem::shape())?;
     picked(find_statement_json(&st, &b).await?, &pick, trim_matches)
 }
 
@@ -2811,8 +2821,9 @@ pub async fn get_find_statement(
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StatementQuery {
-    /// A Lean statement, with or without `theorem name`, such as `theorem t (n : ℕ) : n + 0 = n`.
-    #[schemars(length(max = 20000))]
+    /// A Lean statement of at most 20,000 characters, with or without `theorem name`, such as
+    /// `theorem t (n : ℕ) : n + 0 = n`. A longer one answers its own item's error; the schema
+    /// states no `maxLength`, so that MCP's argument check does not refuse the whole batch for it.
     pub statement: Option<String>,
     /// SHA-256 of the exported type, 64 hexadecimal digits, as theorem records give it.
     #[schemars(regex(pattern = r"^[0-9a-fA-F]{64}$"))]
@@ -2901,7 +2912,7 @@ pub async fn post_statement_batch(
             "Send {\"statements\": [{\"statement\": \"theorem t (n : ℕ) : n + 0 = n\"}]} with Content-Type: application/json, and limit or fields if you want.",
         )
     })?;
-    let pick = Pick::fields(select::names_of(&b.fields), r::MatchedItem::shape())?;
+    let pick = Pick::from_body(&b.fields, r::MatchedItem::shape())?;
     let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
     let (batch, d) = statement_batch(&st, &b.statements, b.limit, Via::Api, &ip).await?;
     if pick == Pick::Full {

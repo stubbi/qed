@@ -369,7 +369,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Has this been proved already?")),
         Tool::new(
             "find_statements",
-            "find_statement for up to 50 statements or hashes in one call. One answer per statement, in the order given: what find_statement answers for it, or an error with code, message and next for one QED cannot look up. Each answer lists at most limit similar statements, 3 by default. The call counts one request per statement against the limit.",
+            "find_statement for up to 50 statements or hashes in one call. One answer per statement, in the order given: what find_statement answers for it, or an error with code, message and next for one QED cannot look up, such as a statement over 20,000 characters. Each answer lists at most limit similar statements, 3 by default. The call counts one request per statement against the limit. One call is at most 1 MB; split longer lists into smaller calls.",
             input_detail::<FindManyArgs>(
                 "concise",
                 r::MatchedItem::shape(),
@@ -1020,6 +1020,9 @@ impl ServerHandler for QedMcp {
     }
 }
 
+/// The largest request body the MCP server reads: 1 MB.
+pub const MAX_BODY: usize = 1 << 20;
+
 /// The tower service for `/mcp`.
 pub fn service(st: Shared) -> StreamableHttpService<QedMcp, LocalSessionManager> {
     let mut hosts: Vec<String> = vec![
@@ -1040,7 +1043,7 @@ pub fn service(st: Shared) -> StreamableHttpService<QedMcp, LocalSessionManager>
         .with_json_response(true)
         .with_sse_keep_alive(None)
         .with_allowed_hosts(hosts)
-        .with_max_request_body_bytes(1 << 20);
+        .with_max_request_body_bytes(MAX_BODY);
     StreamableHttpService::new(
         move || Ok(QedMcp::new(st.clone())),
         Arc::new(LocalSessionManager::default()),

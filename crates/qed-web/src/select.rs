@@ -158,25 +158,51 @@ impl Pick {
             return Ok(Pick::Full);
         }
         if let Some(bad) = names.iter().find(|n| !shape.fields.contains(n)) {
-            let always = if shape.always.is_empty() {
-                String::new()
-            } else {
-                format!(" {} come in every answer.", words(&shape.always))
-            };
-            return Err(ApiError::bad_request(
-                format!(
-                    "There is no field {} in a {}.",
-                    crate::util::clip(bad, 60),
-                    shape.record
-                ),
-                format!(
-                    "fields takes a comma-separated list of: {}.{always}",
-                    shape.fields.join(", ")
-                ),
-            )
-            .suggest(near(bad, &shape.fields)));
+            return Err(unknown(bad, shape));
         }
         Ok(Pick::Only(names))
+    }
+
+    /// What a request body's `fields` asks of records shaped as `shape`: a string as
+    /// [`Pick::fields`] reads it, or an array of names. An array names each field once, without
+    /// commas; an empty array asks for the fields every answer keeps and no others.
+    pub fn from_body<T>(fields: &Option<FieldNames<T>>, shape: &Shape) -> Result<Pick, ApiError> {
+        let names = match fields.as_ref().map(|f| &f.form) {
+            None => return Ok(Pick::Full),
+            Some(Form::Text(t)) => return Pick::fields(Some(t), shape),
+            Some(Form::Names(n)) => n,
+        };
+        let listed = format!(
+            "Name each field once, such as [\"name\", \"statement\"]. A {} has: {}.",
+            shape.record,
+            shape.fields.join(", ")
+        );
+        if names.len() > shape.fields.len() {
+            return Err(ApiError::bad_request(
+                format!(
+                    "fields names {} fields; a {} has {}.",
+                    names.len(),
+                    shape.record,
+                    shape.fields.len()
+                ),
+                listed,
+            ));
+        }
+        if let Some(bad) = names.iter().find(|n| n.contains(',')) {
+            return Err(ApiError::bad_request(
+                format!(
+                    "The name {} in fields holds a comma.",
+                    crate::util::clip(bad, 60)
+                ),
+                format!(
+                    "Send each field as its own name in the array, or the whole list as one comma-separated string. {listed}"
+                ),
+            ));
+        }
+        if let Some(bad) = names.iter().find(|n| !shape.fields.contains(n)) {
+            return Err(unknown(bad, shape));
+        }
+        Ok(Pick::Only(names.iter().cloned().collect()))
     }
 
     /// What MCP's `detail` asks for, `default` when it is missing. The tool's input schema has
@@ -233,6 +259,27 @@ impl Pick {
     }
 }
 
+/// The error for a name that is not a field of records shaped as `shape`.
+fn unknown(bad: &str, shape: &Shape) -> ApiError {
+    let always = if shape.always.is_empty() {
+        String::new()
+    } else {
+        format!(" {} come in every answer.", words(&shape.always))
+    };
+    ApiError::bad_request(
+        format!(
+            "There is no field {} in a {}.",
+            crate::util::clip(bad, 60),
+            shape.record
+        ),
+        format!(
+            "fields takes a comma-separated list of: {}.{always}",
+            shape.fields.join(", ")
+        ),
+    )
+    .suggest(near(bad, &shape.fields))
+}
+
 /// `a, b and c`.
 pub fn words<S: AsRef<str>>(names: &[S]) -> String {
     let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
@@ -244,15 +291,16 @@ pub fn words<S: AsRef<str>>(names: &[S]) -> String {
 }
 
 /// Up to three names close to `name`: one holds the other, or they differ in at most two letters.
-/// Names whose lengths differ by more than two cannot be two edits apart, so the edit distance
-/// runs only on names of about the same length as the field names.
+/// Names whose lengths in characters differ by more than two cannot be two edits apart, so the
+/// edit distance runs only on names of about the same length as the field names.
 fn near(name: &str, names: &[String]) -> Vec<Value> {
+    let len = name.chars().count();
     names
         .iter()
         .filter(|n| {
             n.contains(name)
                 || name.contains(n.as_str())
-                || (name.len().abs_diff(n.len()) <= 2 && distance(name, n) <= 2)
+                || (len.abs_diff(n.chars().count()) <= 2 && distance(name, n) <= 2)
         })
         .take(3)
         .map(|n| Value::String(n.clone()))
@@ -280,35 +328,29 @@ fn distance(a: &str, b: &str) -> usize {
 }
 
 /// The `fields` of a request body: a comma-separated string, as the query parameter takes it, or
-/// an array of the field names of a `T` record. Its schema lists those names.
-#[derive(Debug, Clone, Default)]
+/// an array of the field names of a `T` record. Its schema lists those names. [`Pick::from_body`]
+/// reads it.
+#[derive(Debug, Clone)]
 pub struct FieldNames<T> {
-    /// The names, comma-separated.
-    pub list: String,
+    form: Form,
     record: PhantomData<T>,
 }
 
-/// The list a request body's `fields` holds, if it has one.
-pub fn names_of<T>(fields: &Option<FieldNames<T>>) -> Option<&str> {
-    fields.as_ref().map(|f| f.list.as_str())
+/// The form `fields` came in.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum Form {
+    Text(String),
+    Names(Vec<String>),
 }
 
 impl<'de, T> Deserialize<'de> for FieldNames<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Either {
-            Text(String),
-            Names(Vec<String>),
-        }
-        let list = match Either::deserialize(d).map_err(|_| {
+        let form = Form::deserialize(d).map_err(|_| {
             serde::de::Error::custom("fields must be a string or an array of field names")
-        })? {
-            Either::Text(t) => t,
-            Either::Names(n) => n.join(","),
-        };
+        })?;
         Ok(FieldNames {
-            list,
+            form,
             record: PhantomData,
         })
     }
@@ -331,10 +373,10 @@ impl<T: Selectable> JsonSchema for FieldNames<T> {
             format!(" {} come in every answer.", words(&shape.always))
         };
         json_schema!({
-            "description": format!("The fields of each {} to send: a comma-separated string or an array of names. Every field when left out.{always}", shape.record),
+            "description": format!("The fields of each {} to send: a comma-separated string or an array of names. Every field when left out; an empty array sends only the fields every answer keeps.{always}", shape.record),
             "anyOf": [
                 {"type": "string", "maxLength": MAX_FIELDS},
-                {"type": "array", "items": {"type": "string", "enum": shape.fields}}
+                {"type": "array", "uniqueItems": true, "maxItems": shape.fields.len(), "items": {"type": "string", "enum": shape.fields}}
             ]
         })
     }
@@ -516,16 +558,37 @@ mod tests {
 
     #[test]
     fn body_fields_take_a_string_or_an_array() {
-        let a: FieldNames<Thing> = serde_json::from_value(json!("name, extra")).expect("string");
-        assert_eq!(a.list, "name, extra");
-        let b: FieldNames<Thing> = serde_json::from_value(json!(["name", "extra"])).expect("array");
-        assert_eq!(b.list, "name,extra");
+        let s = Shape::of::<Thing>();
+        let pick = |v: Value| {
+            let f: Option<FieldNames<Thing>> = serde_json::from_value(v).expect("fields");
+            Pick::from_body(&f, &s)
+        };
+        let names = |n: &[&str]| Pick::Only(n.iter().map(|x| x.to_string()).collect());
+        assert_eq!(
+            pick(json!("name, extra")).expect("string"),
+            names(&["name", "extra"])
+        );
+        assert_eq!(
+            pick(json!(["name", "extra"])).expect("array"),
+            names(&["name", "extra"])
+        );
+        assert_eq!(pick(json!(null)).expect("none"), Pick::Full);
+        // An empty array names no field beyond those always sent.
+        assert_eq!(pick(json!([])).expect("empty"), names(&[]));
+        let e = pick(json!(["name,extra"])).expect_err("a comma in a name");
+        assert_eq!(e.message, "The name name,extra in fields holds a comma.");
+        let e = pick(json!(vec!["name"; 5])).expect_err("more names than fields");
+        assert_eq!(e.message, "fields names 5 fields; a thing has 4.");
+        let e = pick(json!(["nmae"])).expect_err("unknown");
+        assert_eq!(e.did_you_mean(), [json!("name")]);
         assert!(serde_json::from_value::<FieldNames<Thing>>(json!(3)).is_err());
         let schema = crate::openapi::marked::<FieldNames<Thing>>(Contract::Deserialize);
         assert_eq!(
             schema["anyOf"][1]["items"]["enum"],
             json!(["extra", "name", "score", "status"])
         );
+        assert_eq!(schema["anyOf"][1]["maxItems"], 4);
+        assert_eq!(schema["anyOf"][1]["uniqueItems"], true);
     }
 
     #[test]
@@ -590,5 +653,8 @@ mod tests {
             [json!("first_verified_at"), json!("last_verified_at")]
         );
         assert!(near("zzz", &names).is_empty());
+        // Lengths count characters, as the edit distance does: two edits from status.
+        let fields = vec!["status".to_string()];
+        assert_eq!(near("s→a→us", &fields), [json!("status")]);
     }
 }

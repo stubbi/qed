@@ -90,7 +90,8 @@ when, with the disproof and any extra axioms named.
 
 `fields` names the fields of each record to send, comma-separated. Every read of records takes it:
 theorems, statements, verifications, projects, sources, fields, log entries and submissions. The
-JSON bodies take it as the same comma-separated string or as an array of names. Each record keeps
+JSON bodies take it as the same comma-separated string or as an array that names each field once,
+without commas; an empty array sends only the fields every answer keeps. Each record keeps
 its status and the date of the run behind it whatever `fields` names: a theorem keeps `status`,
 `checked_at` and `polarity`, a verification `result` and `finished_at`, a log entry `result` and
 `logged_at`, a submission `state` and `finished` (and each theorem it names carries `status` and
@@ -126,11 +127,11 @@ the answer to a submission whose fields fail their checks.
 `POST /api/v1/theorems/batch` reads up to 100 theorems by project and name. It answers one item per
 reference, in the order sent: the record, the same one `GET /api/v1/theorems/{project}/{name}`
 gives, or `{"error": {"code", "message", "next"}}` for a reference QED has no theorem for, with
-`did_you_mean` where QED can tell, each suggestion by `project` and `name`. A project is found in
-any letter case, as everywhere. A project slug longer than 200 characters, a name longer than
-1,000, or one holding a NUL character answers that reference's `bad_request`; the others are
-answered. A miss longer than a search query searches near names with its last parts, and `next`
-names that same search.
+`did_you_mean` where QED can tell: a theorem by `project` and `name`, a project by its slug. A
+project is found in any letter case, as everywhere. A project slug longer than 200 characters, a
+name longer than 1,000, or one holding a NUL character answers that reference's `bad_request`; the
+others are answered. A miss longer than a search query searches near names with its last parts,
+and `next` names that same search.
 
 ```console
 $ curl -s -X POST http://127.0.0.1:8791/api/v1/theorems/batch -H 'content-type: application/json' \

@@ -70,9 +70,9 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | --- | --- | --- | --- |
 | `search_theorems` | Search verified theorems | true | A name (whole, its start or its last part) or words, and on a server with a Lean checker, PISA's search by meaning in `similar_in_meaning`; without `query`, newest first. `project`, `field`, `status`, `first_verified_after`, `verified_after`, `sort`, `limit` (1 to 50), `cursor`. At most 2,000 matches by words are ranked (`total_is_lower_bound`) |
 | `find_statement` | Has this been proved already? | true | A Lean statement, a statement hash or a type hash: exact matches by hash, then the same statement once the name, bound variable names and notation are set aside, then close statements with a score from 0 to 1. `disproved` lists verified theorems that state its negation (`match: negation`). `parsed: false` says the text does not read as Lean |
-| `find_statements` | Have these been proved already? | true | `find_statement` for up to 50 statements or hashes: one answer per statement, in order, or an error with `code`, `message` and `next` for one QED cannot look up. `limit` (close statements per answer) is 3 by default |
+| `find_statements` | Have these been proved already? | true | `find_statement` for up to 50 statements or hashes: one answer per statement, in order, or an error with `code`, `message` and `next` for one QED cannot look up. `limit` (close statements per answer) is 3 by default. A statement over 20,000 characters answers its own item's error |
 | `get_theorem` | Get a theorem | true | The search item and the statement, hashes, author's docstring, each kernel's verdict and whether it counted, axioms, environment, runs, the constants it uses and the listed theorems that use it |
-| `get_theorems` | Get many theorems | true | Up to 100 theorems by `project` and `name`: one answer per reference, in order, the record or an error with `code`, `message`, `next` and `did_you_mean` (each suggestion by `project` and `name`) |
+| `get_theorems` | Get many theorems | true | Up to 100 theorems by `project` and `name`: one answer per reference, in order, the record or an error with `code`, `message`, `next` and `did_you_mean` (a theorem by `project` and `name`, a project by its slug) |
 | `list_project_theorems` | List a project's theorems | true | A project's theorems by first verification or last run, with the date filters |
 | `list_projects` | List projects | true | Every project with verified theorems: slug, name, page and counts; with `detail: full` also repository, licence, source, latest commit and toolchain |
 | `get_project` | Get a project | true | One project, by slug in any letter case |
@@ -188,8 +188,9 @@ and that a listed theorem proves its Lean statement and nothing about what it is
 300 MCP requests a minute per client address, and inside them the REST API's limits: 20 submissions
 an hour and 10 Lean checks a minute. Every HTTP request to `/mcp` counts one, a tool call included.
 `get_theorems` and `find_statements` count one more for each reference or statement after the
-first, so a batch of 100 counts as 100 requests. A request body is at most 1 MB. A request over the limit is refused with HTTP 429,
-`Retry-After` and the error as JSON. A batch whose other items do not fit in what is left of the
+first, so a batch of 100 counts as 100 requests. A request over the limit is refused with HTTP
+429, `Retry-After` and the error as JSON. A request body is at most 1 MB; a larger one answers 400
+`bad_request` with the error as JSON and the next step: split the batch into smaller calls. A batch whose other items do not fit in what is left of the
 minute returns `isError` with code `rate_limited`, takes nothing beyond its own request, and says
 how many requests are left.
 
