@@ -1433,6 +1433,32 @@ mod tests {
         );
     }
 
+    /// Review 1, R1-3 (A): when the old name's own run was taken back too, taking back the rename
+    /// leaves it failed, never listed on a run a re-check rejected.
+    #[tokio::test]
+    async fn a_taken_back_rename_never_lists_a_rejected_run() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let pid = setup(&pool).await;
+        let ok = || v433(StepVerdict::Ok);
+        let c1 = candidate(&pool, pid, "c1", 2).await;
+        let c2 = candidate(&pool, pid, "c2", 1).await;
+        let a = [typed("Demo.a", "d1", None)];
+        let b = [typed("Demo.b", "d1", None)];
+        record_candidate_run(&pool, pid, c1, &run_after("c1", &[], ok()), &a).await;
+        record_candidate_run(&pool, pid, c2, &run_after("c2", &["c1"], ok()), &b).await;
+        let rejected = || v433(StepVerdict::Rejected);
+        let f1 = record_candidate_run(&pool, pid, c1, &run_after("c1", &[], rejected()), &a).await;
+        assert_eq!(
+            theorem(&pool, "Demo.a").await.map(|t| t.0),
+            Some("renamed".into())
+        );
+        record_candidate_run(&pool, pid, c2, &run_after("c2", &["c1"], rejected()), &b).await;
+        assert_eq!(theorem(&pool, "Demo.a").await, Some(("failed".into(), f1)));
+    }
+
     /// Review 1, R1-4 (A): the renames list is in log order, which is commit order, whatever time
     /// each recording transaction started; and an address follows a chain of renames to its end.
     #[tokio::test]

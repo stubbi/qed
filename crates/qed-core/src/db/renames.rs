@@ -210,16 +210,27 @@ pub(crate) async fn write(
 
 /// A failed QED run of `subject` in `environment` takes back the passing runs of that subject there,
 /// and with them their renames: each renamed theorem that rests on such a run goes back to the run
-/// of its own last declaration, with the listing that run's judgement gave it. A declaration with no
-/// recorded judgement (from before migration 3060) leaves the theorem `pending`, never listed.
+/// of its own last declaration, with the listing that run's judgement gave it. When a failed run of
+/// that run's own subject, in its environment, took that run back too, the theorem shows `failed`
+/// and rests on the newest such failed run, as the take-back of a listed theorem does. A declaration
+/// with no recorded judgement (from before migration 3060) leaves the theorem `pending`, never
+/// listed.
 pub(crate) async fn take_back(
     tx: &mut Transaction<'_, Postgres>,
     subject_sha256: &str,
     environment_id: &str,
 ) -> anyhow::Result<()> {
     sqlx::query(
-        "update theorems t set status = coalesce(d.listing, 'pending'), latest_verification_id = d.verification_id
+        "update theorems t
+         set status = case when back.id is null then coalesce(d.listing, 'pending') else 'failed' end,
+             latest_verification_id = coalesce(back.id, d.verification_id)
          from verifications v, declarations d
+         join verifications dv on dv.id = d.verification_id
+         left join lateral (
+             select f.id from verifications f
+             where f.subject_sha256 = dv.subject_sha256 and f.environment_id = dv.environment_id
+               and f.result = 'fail' and f.runner = 'qed' and f.created_at > dv.created_at
+             order by f.created_at desc limit 1) back on true
          where t.status = 'renamed' and t.latest_verification_id = v.id and v.result = 'pass'
            and v.runner = 'qed' and v.subject_sha256 = $1 and v.environment_id = $2
            and d.id = t.latest_declaration_id",

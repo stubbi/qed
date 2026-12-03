@@ -35,7 +35,8 @@ says that a changed statement is a new entry with a new DOI.
   run.
 - **A rename goes when its run goes.** A failed re-check of the same subject in the same
   environment takes the run back (docs/verification.md, "Listing"); the theorems it renamed go back
-  to the run of their own last declaration, with the listing rule's judgement of it. The rename row
+  to the run of their own last declaration, with the listing rule's judgement of it, or `failed`
+  when a failed run took that run back too. The rename row
   stays, and the list marks it `taken_back`. Every row is recomputable: replaying the recorded runs
   in log order through `db::record` writes the same rows and statuses.
 - **A renamed address answers 301** to the new name, on pages, `.md` and the REST API, with

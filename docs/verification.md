@@ -546,7 +546,8 @@ A new run never edits an earlier one. What it changes is the listing:
   declarations and verdicts are not touched, and a theorem with no successor, or with two, stays
   listed at the commit that had it. A failed run that takes back a pass also takes back the
   renames that pass made: each theorem it renamed goes back to the run of its own last declaration,
-  with the listing rule's judgement of that declaration.
+  with the listing rule's judgement of that declaration, or shows `failed` when a failed run took
+  that run back as well.
 
 ## Attestations
 
