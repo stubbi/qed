@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use crate::analysis::{self, Described, Finding, Listed, PairVerdict};
 use crate::env::{Environment, KernelInput, Reference};
 use crate::export::{Export, Kind, Limits, STANDARD_AXIOMS};
+use crate::libraries::{self, Rules};
 use crate::local::{self, Command, Outcome, Sandbox, Stage};
 use crate::spec::{
     PairSpec, PairStyle, ProjectSpec, SUBMISSION, check_challenge_module, module_path,
@@ -729,7 +730,7 @@ pub async fn run_env_replay(ctx: &Context<'_>, roots: &[String]) -> anyhow::Resu
     for d in ["exports", "scratch"] {
         mkdir(&w.join(d))?;
     }
-    let lp = ctx.env.lean_path_with(&[]);
+    let lp = ctx.env.lean_path(&[], &[]);
     let needs_export = ctx
         .env
         .kernels
@@ -1108,8 +1109,9 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
     // 1. Stage the inputs.
     let mut inputs: Vec<InputFile> = Vec::new();
     let mut problems = Vec::new();
+    let env_roots = ctx.env.module_roots(&[]);
     for f in &spec.challenge {
-        if let Err(e) = check_challenge_module(&f.module, &ctx.env.roots) {
+        if let Err(e) = check_challenge_module(&f.module, &env_roots) {
             problems.push(e.to_string());
         }
     }
@@ -1200,7 +1202,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         mkdir(&out_dir)?;
         let olean = out_dir.join("out.olean");
         let src = w.join("in/challenge").join(&rel);
-        let lp = ctx.env.lean_path_with(std::slice::from_ref(&sealed_c));
+        let lp = ctx.env.lean_path(&[], std::slice::from_ref(&sealed_c));
         let mut c = ctx.base_cmd(
             vec![
                 ctx.env.lean().display().to_string(),
@@ -1266,7 +1268,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         argv.extend(prims.iter().cloned());
         argv.extend(mods.iter().cloned());
         let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
-        c.env = ctx.lean_env(&ctx.env.lean_path_with(std::slice::from_ref(&sealed_c)));
+        c.env = ctx.lean_env(&ctx.env.lean_path(&[], std::slice::from_ref(&sealed_c)));
         c.ro.push(sealed_c.clone());
         c.rw.push(described_dir.clone());
         c.stdout_to = Some(ch_export.clone());
@@ -1306,7 +1308,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
             ],
             &out_dir,
         );
-        c.env = ctx.lean_env(&ctx.env.lean_path_with(std::slice::from_ref(&sealed_c)));
+        c.env = ctx.lean_env(&ctx.env.lean_path(&[], std::slice::from_ref(&sealed_c)));
         c.ro.extend([w.join("in/solution"), sealed_c.clone()]);
         c.rw.push(out_dir.clone());
         let (o, idx) = rec
@@ -1362,7 +1364,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
     let sol_export = w.join("exports/solution.ndjson");
     let sol_lp = ctx
         .env
-        .lean_path_with(&[sealed_s.clone(), sealed_c.clone()]);
+        .lean_path(&[], &[sealed_s.clone(), sealed_c.clone()]);
     if rec.decided() {
         rec.skip(
             "export:solution",
@@ -1481,7 +1483,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                     );
                     out.insert("type_sha256".into(), json!(v.type_sha256));
                     out.insert("statement_sha256".into(), json!(v.statement_sha256));
-                    shown = Some(pair_statement(&ce, &se, &ch_desc, &sol_desc, &target, &v));
+                    shown = Some(pair_statement(&ce, &se, &ch_desc, &sol_desc, spec, &v));
                     pv = Some(v);
                     (StepVerdict::Ok, String::new(), out)
                 }
@@ -1626,7 +1628,11 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                     axioms: p.axioms.clone(),
                 },
                 value_sha256: None,
-                module: spec.target_module.clone(),
+                module: if st.module.is_empty() {
+                    spec.target_module.clone()
+                } else {
+                    st.module
+                },
                 line: st.line,
                 type_text: st.text,
                 doc: st.doc,
@@ -1704,39 +1710,64 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
 #[derive(Debug, Default)]
 struct PairStatement {
     text: String,
+    module: String,
     line: u64,
     doc: Option<String>,
 }
 
 /// A proof shows the target as the challenge states it, with the challenge's binder names, line and
-/// docstring. A disproof shows the solution's theorem, the target's negation, with no docstring:
-/// the challenge's would describe the claim it refutes.
+/// docstring. A disproof shows the solution's theorem, the target's negation, with the solution's
+/// module and line and no docstring: the challenge's would describe the claim it refutes. A target
+/// that is a `def … : Prop` is shown by its value, which is what a proof of it proves (COR2-03).
 fn pair_statement(
     ce: &Export,
     se: &Export,
     ch_desc: &[Described],
     sol_desc: &[Described],
-    target: &str,
+    spec: &PairSpec,
     v: &PairVerdict,
 ) -> PairStatement {
+    let target = spec.target.as_str();
     let find = |d: &[Described], name: &str| {
         d.iter()
             .find(|x| x.name().as_deref() == Some(name))
             .cloned()
     };
-    let (x, name, desc) = if v.polarity == "disproof" {
-        (se, v.theorem.as_str(), find(sol_desc, &v.theorem))
+    let mut run = analysis::run_names(ch_desc);
+    run.extend(analysis::run_names(sol_desc));
+    let disproof = v.polarity == "disproof";
+    let (x, name, desc, module) = if disproof {
+        (
+            se,
+            v.theorem.as_str(),
+            find(sol_desc, &v.theorem),
+            SUBMISSION,
+        )
     } else {
-        (ce, target, find(ch_desc, target))
+        (
+            ce,
+            target,
+            find(ch_desc, target),
+            spec.target_module.as_str(),
+        )
     };
     let Some(i) = x.index_of(name) else {
         return PairStatement::default();
     };
     let binders = desc.as_ref().and_then(|d| d.own_binders());
+    let def_target = ce
+        .index_of(target)
+        .filter(|&t| matches!(ce.consts[t].kind, Kind::Def | Kind::Opaque));
+    let text = match def_target.and_then(|t| crate::pretty::value_text(ce, t, &run)) {
+        Some(value) if disproof => format!("¬({value})"),
+        Some(value) => value,
+        None => crate::pretty::type_text(x, i, binders.as_deref(), &run),
+    };
     PairStatement {
-        text: crate::pretty::type_text(x, i, binders.as_deref()),
+        text,
+        module: module.to_string(),
         line: desc.as_ref().map(|d| d.line).unwrap_or(0),
-        doc: if v.polarity == "disproof" {
+        doc: if disproof {
             None
         } else {
             desc.and_then(|d| d.doc)
@@ -1898,11 +1929,15 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
                 "the project asks for {toolchain_file}; this environment is {}",
                 ctx.env.toolchain
             );
+        } else if let Err(why) = libraries::refuse_compiled(&fetched, None) {
+            s.verdict = StepVerdict::Fault;
+            s.reason = why;
         }
     }
     // 1b. Dependencies, at the manifest's revisions: the environment's own build of a package when
-    // it has the same revision, otherwise fetched with network access (git hosts and the Mathlib
-    // cache only, by NetworkPolicy in production) and built by Lake in the next step. An
+    // it has the same revision, otherwise fetched with network access (git hosts only, by
+    // NetworkPolicy in production) and built from source by Lake in the next step. No build cache
+    // is fetched: the kernels may load only modules QED built (docs/decisions/0005). An
     // environment package is linked read-only. Lake writes trace files next to a package's compiled
     // modules when they are missing, so an environment must be complete (`lake build --no-build`
     // succeeds in it); otherwise the build faults on the read-only file system. Mirroring the build
@@ -1912,6 +1947,23 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     } else {
         manifest_packages(&fetched)
     };
+    // A package of the environment at another revision would be built under the environment's
+    // module roots, which a run may not use; say so before anything is fetched or built.
+    let replaced = replaced_packages(&deps, &ctx.env.packages);
+    if !replaced.is_empty() {
+        let why = format!(
+            "the project pins {}; a run cannot replace a package the environment provides. \
+             Pin the environment's revision, or submit the project to an environment that has it",
+            replaced.join(", ")
+        );
+        rec.trusted(
+            "fetch:dependencies",
+            StepKind::Fetch,
+            vec!["qed-verify".into(), "dependencies".into()],
+            |_| (StepVerdict::Fault, why, BTreeMap::new()),
+        )
+        .await;
+    }
     let gitconfig = wtmp.join("gitconfig");
     let provided: Vec<(String, PathBuf)> = deps
         .iter()
@@ -1924,29 +1976,23 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         })
         .filter(|(_, p)| p.is_dir())
         .collect();
-    if !deps.is_empty() {
+    if !deps.is_empty() && !rec.decided() {
         // The packages belong to other users; git must accept them. Only the sandbox reads this.
         std::fs::write(&gitconfig, "[safe]\n\tdirectory = *\n")?;
-        let fetch_mathlib = deps.iter().any(|d| d.name == "mathlib")
-            && !provided.iter().any(|(n, _)| n == "mathlib");
         let mut argv = vec![
             "/bin/sh".into(),
             "-c".into(),
             "set -e; mkdir -p .lake/packages; for l in \"$@\"; do ln -sfn \"${l#*=}\" \".lake/packages/${l%%=*}\"; done; \
-             lake env true; if [ \"$QED_MATHLIB_CACHE\" = 1 ]; then lake exe cache get; fi"
+             lake env true"
                 .into(),
             "fetch-dependencies".into(),
         ];
         argv.extend(provided.iter().map(|(n, p)| format!("{n}={}", p.display())));
         let mut c = ctx.base_cmd(argv, &fetched);
-        c.env = ctx.lean_env(&ctx.env.lean_path_with(&[]));
+        c.env = ctx.lean_env(&ctx.env.lean_path(&[], &[]));
         c.env
             .push(("GIT_CONFIG_GLOBAL".into(), gitconfig.display().to_string()));
         c.env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
-        c.env.push((
-            "QED_MATHLIB_CACHE".into(),
-            if fetch_mathlib { "1" } else { "0" }.into(),
-        ));
         fetch_network_env(&mut c, &wtmp)?;
         c.network = true;
         c.rw.push(fetched.clone());
@@ -1967,29 +2013,37 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             "from_environment".into(),
             json!(provided.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()),
         );
-        outputs.insert("mathlib_cache".into(), json!(fetch_mathlib));
-        rec.exec(
-            "fetch:dependencies",
-            StepKind::Fetch,
-            c,
-            true,
-            |o, head, work| match o.exit_code {
-                Some(0) => (StepVerdict::Ok, String::new()),
-                _ => (
-                    StepVerdict::Fault,
-                    format!(
-                        "the dependencies could not be fetched: {}",
-                        first_error(head, work)
+        let (o, idx) = rec
+            .exec(
+                "fetch:dependencies",
+                StepKind::Fetch,
+                c,
+                true,
+                |o, head, work| match o.exit_code {
+                    Some(0) => (StepVerdict::Ok, String::new()),
+                    _ => (
+                        StepVerdict::Fault,
+                        format!(
+                            "the dependencies could not be fetched: {}",
+                            first_error(head, work)
+                        ),
                     ),
-                ),
-            },
-            outputs,
-        )
-        .await;
+                },
+                outputs,
+            )
+            .await;
+        // The fetch step ran the packages' lakefiles with write access to the checkout.
+        if o.ok()
+            && let Err(why) = libraries::refuse_compiled(&fetched, Some(&provided))
+        {
+            let s = &mut rec.steps[idx as usize];
+            s.verdict = StepVerdict::Fault;
+            s.reason = why;
+        }
     }
     // A package the environment provides is read from the environment's own directory, never
     // through the run's tree, which the fetch step could change. Every other package is the
-    // run's own, and is checked like the project (`replayed_modules`).
+    // run's own, and is checked like the project (`libraries::run_modules`).
     let lib_of = |p: &Path| p.join(".lake/build/lib/lean");
     let env_libs: Vec<PathBuf> = provided.iter().map(|(_, p)| lib_of(p)).collect();
     let run_libs: Vec<PathBuf> = deps
@@ -2015,7 +2069,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             ],
             &fetched,
         );
-        c.env = ctx.lean_env(&ctx.env.lean_path_with(&[]));
+        c.env = ctx.lean_env(&ctx.env.lean_path(&[], &[]));
         if !deps.is_empty() {
             c.env
                 .push(("GIT_CONFIG_GLOBAL".into(), gitconfig.display().to_string()));
@@ -2055,18 +2109,25 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     }
     // 3. Export every module the build produced, and describe them for display.
     let build_lib = fetched.join(".lake/build/lib/lean");
-    let replays_modules = ctx
-        .env
-        .kernels
-        .iter()
-        .any(|k| k.input == KernelInput::Module);
+    let env_libs: Vec<PathBuf> = env_libs.into_iter().filter(|p| p.is_dir()).collect();
+    let env_roots = ctx.env.module_roots(&env_libs);
+    let rules = Rules {
+        module_kernels: ctx
+            .env
+            .kernels
+            .iter()
+            .any(|k| k.counts && k.input == KernelInput::Module),
+        env_roots: &env_roots,
+    };
     let mut modules = Vec::new();
+    let mut packages = Vec::new();
     let mut replay = Vec::new();
     let mut libs = vec![build_lib.clone()];
     if !rec.decided() {
-        match replayed_modules(&fetched, &build_lib, &run_libs, replays_modules) {
+        match libraries::run_modules(&fetched, &build_lib, &run_libs, &rules) {
             Ok(m) => {
                 modules = m.own;
+                packages = m.packages;
                 replay = m.replay;
                 libs.extend(m.libs);
             }
@@ -2079,13 +2140,14 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             }
         }
     }
-    libs.extend(env_libs.iter().filter(|p| p.is_dir()).cloned());
     let export = w.join("exports/project.ndjson");
     // The export step also names the project's own declarations, with their positions,
-    // docstrings and binders (`--describe-out`); it runs no code the modules registered.
+    // docstrings and binders (`--describe-out`); it runs no code the modules registered. The
+    // fetched packages' modules are exported and described too: their constants are the run's,
+    // and the statement text never hides one of their instances (`pretty::Printer::run_meaning`).
     let described_dir = w.join("exports/describe");
     let describe = described_dir.join("project.jsonl");
-    let lp = ctx.env.lean_path_with(&libs);
+    let lp = ctx.env.lean_path(&env_libs, &libs);
     if rec.decided() {
         rec.skip(
             "export:project",
@@ -2111,6 +2173,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             describe.display().to_string(),
         ];
         argv.extend(modules.iter().cloned());
+        argv.extend(packages.iter().cloned());
         let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
         c.env = ctx.lean_env(&lp);
         c.ro.push(fetched.clone());
@@ -2164,7 +2227,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
                 Err(Finding::Rejected(m)) | Err(Finding::Fault(m)) => return (StepVerdict::Rejected, m, out),
             }
             ax = pe.consts.iter().filter(|c| c.kind == Kind::Axiom).map(|c| c.name.clone()).collect();
-            let listed = described.and_then(|d| analysis::list(&pe, &d, &modules));
+            let listed = described.and_then(|d| analysis::list(&pe, &d, &modules, &packages));
             l2 = match listed {
                 Ok(l) => l,
                 Err(e) => return (StepVerdict::Fault, e, out),
@@ -2278,6 +2341,17 @@ struct Package {
     url: String,
 }
 
+/// The packages the manifest pins at another revision than the environment has.
+fn replaced_packages(deps: &[Package], env: &BTreeMap<String, String>) -> Vec<String> {
+    deps.iter()
+        .filter_map(|d| {
+            let have = env.get(&d.name)?;
+            (*have != d.rev)
+                .then(|| format!("{} at {} (the environment has {have})", d.name, d.rev))
+        })
+        .collect()
+}
+
 /// The packages `lake-manifest.json` pins, read with a size cap. The manifest is untrusted: what is
 /// read here only decides which of the environment's packages to mount; Lake does the fetching in
 /// the sandbox. Names are restricted so that they stay single path segments.
@@ -2326,127 +2400,6 @@ fn fetch_network_env(c: &mut Command, dir: &Path) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-/// The modules a project run wrote, read from directory listings alone.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct RunModules {
-    /// The project's own modules: exported, described and listed.
-    own: Vec<String>,
-    /// What module kernels replay: the project's modules and, when the profile has module kernels,
-    /// every module of every package the run fetched and built.
-    replay: Vec<String>,
-    /// The package libraries to put on `LEAN_PATH` after the project's.
-    libs: Vec<PathBuf>,
-}
-
-/// The project's modules and the modules of the packages it built itself (`run_libs`, under
-/// `root`). An error is a fault with its reason: a library that is a link, a link or a special file
-/// inside one, or a module whose name QED cannot pass on. Nothing on `LEAN_PATH` under the run is
-/// ever left out of the replay.
-fn replayed_modules(
-    root: &Path,
-    build_lib: &Path,
-    run_libs: &[PathBuf],
-    with_packages: bool,
-) -> Result<RunModules, String> {
-    let own = library_modules(root, build_lib)?.unwrap_or_default();
-    let mut replay = own.clone();
-    let mut libs = Vec::new();
-    for lib in run_libs {
-        let Some(m) = library_modules(root, lib)? else {
-            continue;
-        };
-        libs.push(lib.clone());
-        if with_packages {
-            replay.extend(m);
-        }
-    }
-    replay.sort();
-    replay.dedup();
-    Ok(RunModules { own, replay, libs })
-}
-
-/// Module names of the `.olean` files under `lib`, which must be a directory inside `root` reached
-/// without a link. `None` when it does not exist. The names come from paths alone: every part must
-/// be a plain module name part, so that the name QED passes to a kernel is the module Lean loads.
-fn library_modules(root: &Path, lib: &Path) -> Result<Option<Vec<String>>, String> {
-    let rel = lib
-        .strip_prefix(root)
-        .map_err(|_| format!("{} is outside the run", lib.display()))?;
-    let mut cur = root.to_path_buf();
-    for part in rel.components() {
-        cur.push(part);
-        match std::fs::symlink_metadata(&cur) {
-            Err(_) => return Ok(None),
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(format!(
-                    "{} is a link; a library on the module path must be the run's own directory",
-                    shown(root, &cur)
-                ));
-            }
-            Ok(m) if !m.is_dir() => return Ok(None),
-            Ok(_) => {}
-        }
-    }
-    let mut out = Vec::new();
-    let mut stack = vec![lib.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let entries = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", shown(root, &d)))?;
-        for e in entries {
-            let e = e.map_err(|e| format!("{}: {e}", shown(root, &d)))?;
-            let p = e.path();
-            let ft = e
-                .file_type()
-                .map_err(|e| format!("{}: {e}", shown(root, &p)))?;
-            if ft.is_symlink() {
-                return Err(format!(
-                    "the build left a link on the module path: {}",
-                    shown(root, &p)
-                ));
-            }
-            if ft.is_dir() {
-                stack.push(p);
-                continue;
-            }
-            if p.extension().is_none_or(|x| x != "olean") {
-                continue;
-            }
-            if !ft.is_file() {
-                return Err(format!(
-                    "the build left a module that is not a file: {}",
-                    shown(root, &p)
-                ));
-            }
-            let rel = p.strip_prefix(lib).map_err(|e| e.to_string())?;
-            let stem = rel.with_extension("");
-            let parts: Vec<String> = stem
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().to_string())
-                .collect();
-            let name = parts.join(".");
-            if parts
-                .iter()
-                .any(|part| part.contains('.') || module_path(part).is_err())
-            {
-                return Err(format!(
-                    "the build left a module QED cannot name for its kernels, {name} ({}); \
-                     QED checks modules whose name parts are ASCII letters, digits, _ and '",
-                    shown(root, &p)
-                ));
-            }
-            out.push(name);
-        }
-    }
-    out.sort();
-    Ok(Some(out))
-}
-
-/// A path for a reason: relative to the run's source when it is inside it.
-fn shown(root: &Path, p: &Path) -> String {
-    p.strip_prefix(root)
-        .map(|r| r.display().to_string())
-        .unwrap_or_else(|_| p.display().to_string())
 }
 
 #[cfg(test)]
@@ -2512,59 +2465,22 @@ mod tests {
         assert!(restrict(&link, &scratch, Limits::default()).is_err());
     }
 
-    fn olean(dir: &Path, rel: &str) {
-        let p = dir.join(rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, b"olean").unwrap();
-    }
-
-    /// Every module on the run's part of `LEAN_PATH` is replayed or the run faults: a name QED
-    /// cannot pass on, a link and a package library that is a link are faults, never left out.
     #[test]
-    fn every_module_the_run_wrote_is_replayed_or_the_run_faults() {
-        let t = tempfile::tempdir().unwrap();
-        let root = t.path().join("src");
-        let lib = root.join(".lake/build/lib/lean");
-        let dep = root.join(".lake/packages/dep/.lake/build/lib/lean");
-        olean(&lib, "Proj.olean");
-        olean(&lib, "Proj/Sub.olean");
-        std::fs::write(lib.join("Proj.ilean"), b"x").unwrap();
-        olean(&dep, "Dep.olean");
-        let missing = root.join(".lake/packages/gone/.lake/build/lib/lean");
-        let m = replayed_modules(&root, &lib, &[dep.clone(), missing.clone()], true).unwrap();
-        assert_eq!(m.own, ["Proj", "Proj.Sub"]);
-        assert_eq!(m.replay, ["Dep", "Proj", "Proj.Sub"]);
-        assert_eq!(m.libs, std::slice::from_ref(&dep));
-        let m = replayed_modules(&root, &lib, std::slice::from_ref(&dep), false).unwrap();
+    fn a_package_the_environment_has_at_another_revision_is_refused() {
+        let env = BTreeMap::from([
+            ("mathlib".to_string(), "aaa".to_string()),
+            ("batteries".to_string(), "bbb".to_string()),
+        ]);
+        let p = |name: &str, rev: &str| Package {
+            name: name.into(),
+            rev: rev.into(),
+            url: String::new(),
+        };
+        assert!(replaced_packages(&[p("mathlib", "aaa"), p("dep", "x")], &env).is_empty());
         assert_eq!(
-            m.replay,
-            ["Proj", "Proj.Sub"],
-            "an export profile replays no package"
+            replaced_packages(&[p("mathlib", "aaa"), p("batteries", "ccc")], &env),
+            ["batteries at ccc (the environment has bbb)"]
         );
-
-        olean(&lib, "Badα.olean");
-        let e = replayed_modules(&root, &lib, &[], true).unwrap_err();
-        assert!(e.contains("Badα"), "{e}");
-        std::fs::remove_file(lib.join("Badα.olean")).unwrap();
-        olean(&lib, "A.B/C.olean");
-        assert!(
-            replayed_modules(&root, &lib, &[], true).is_err(),
-            "a dotted directory"
-        );
-        std::fs::remove_dir_all(lib.join("A.B")).unwrap();
-
-        std::os::unix::fs::symlink(t.path().join("elsewhere.olean"), lib.join("Link.olean"))
-            .unwrap();
-        let e = replayed_modules(&root, &lib, &[], true).unwrap_err();
-        assert!(e.contains("link"), "{e}");
-        std::fs::remove_file(lib.join("Link.olean")).unwrap();
-
-        let fake = root.join(".lake/packages/fake");
-        std::fs::create_dir_all(root.join(".lake/packages")).unwrap();
-        std::os::unix::fs::symlink(t.path(), &fake).unwrap();
-        let e =
-            replayed_modules(&root, &lib, &[fake.join(".lake/build/lib/lean")], true).unwrap_err();
-        assert!(e.contains("is a link"), "{e}");
     }
 
     #[test]

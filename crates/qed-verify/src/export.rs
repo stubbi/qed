@@ -594,6 +594,11 @@ impl Export {
         self.consts[i].ty
     }
 
+    /// The root expression of constant `i`'s value, for a definition, theorem or opaque.
+    pub(crate) fn value_root(&self, i: usize) -> Option<u32> {
+        self.consts[i].value
+    }
+
     /// The type of the constant called `name`, when the export declares it.
     pub(crate) fn const_type_by_name(&self, name: &str) -> Option<u32> {
         self.by_name.get(name).map(|&i| self.consts[i].ty)

@@ -52,6 +52,14 @@ pub struct DefView {
     pub href: Option<String>,
 }
 
+/// An axiom outside the standard three: its statement when the run declared it, and what it means
+/// when QED knows (`read::axiom_meaning`).
+pub struct AxiomView {
+    pub name: String,
+    pub statement: Option<String>,
+    pub meaning: Option<&'static str>,
+}
+
 /// One model review, in the words docs/reviews.md allows.
 pub struct ReviewView {
     pub who: String,
@@ -91,6 +99,7 @@ pub struct TheoremPage {
     pub disproof: bool,
     pub axioms: Vec<String>,
     pub other_axioms: Vec<String>,
+    pub axiom_views: Vec<AxiomView>,
     pub toolchain: String,
     pub environment_id: String,
     pub image_digest: Option<String>,
@@ -394,6 +403,23 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         None => vec![],
     };
     deps_other.retain(|n| !definitions.iter().any(|d| &d.name == n));
+    let declared_axioms = match t.verification_id {
+        Some(v) if !other_axioms.is_empty() => {
+            theorems::definitions(&st.db, v, &other_axioms, 30).await?
+        }
+        _ => vec![],
+    };
+    let axiom_views: Vec<AxiomView> = other_axioms
+        .iter()
+        .map(|a| AxiomView {
+            name: a.clone(),
+            statement: declared_axioms
+                .iter()
+                .find(|d| &d.name == a && d.kind == "axiom")
+                .map(|d| crate::render::lean_statement(&d.kind, &d.name, &d.type_text)),
+            meaning: qed_core::read::axiom_meaning(a),
+        })
+        .collect();
     let deps_other_more = deps_other.len().saturating_sub(60);
     deps_other.truncate(60);
     let pair_files: Vec<(String, String, Option<String>)> =
@@ -659,6 +685,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         marks: mk,
         axioms,
         other_axioms,
+        axiom_views,
         toolchain,
         environment_id: t.environment_id.clone().unwrap_or_default(),
         image_digest: t.image_digest.clone(),

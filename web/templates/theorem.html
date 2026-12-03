@@ -80,6 +80,11 @@
   <p class="small dim mt">All of these are among Lean's three standard axioms: <code>propext</code>, <code>Classical.choice</code> and <code>Quot.sound</code>.</p>
   {%- else %}
   <p class="note warn mt">This theorem rests on {% for a in other_axioms %}<code>{{ a }}</code>{% if !loop.last %}, {% endif %}{% endfor %}, beyond the three standard axioms. The kernels checked the proof from these axioms. Whether they are true is not something a kernel can check.</p>
+  <ul class="links mt">
+  {%- for a in axiom_views %}
+    <li><code>{{ a.name }}</code>{% if let Some(m) = a.meaning %}<br><span class="small">{{ m }}</span>{% endif %}{% if let Some(st) = a.statement %}<pre class="wrapcode small" tabindex="0">{{ st }}</pre>{% endif %}</li>
+  {%- endfor %}
+  </ul>
   {%- endif %}
   {%- endif %}
 </section>

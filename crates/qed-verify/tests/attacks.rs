@@ -44,6 +44,15 @@ fn read(p: &Path) -> String {
 
 /// Run `proof` against `statement` (declaring `QED.Statement.main` in module `QedStatement`).
 fn attempt(statement: &Path, proof: &Path, timeout: Option<u64>) -> Option<Attestation> {
+    attempt_output(statement, proof, timeout).map(|o| o.attestation)
+}
+
+/// [`attempt`], with what the run lists.
+fn attempt_output(
+    statement: &Path,
+    proof: &Path,
+    timeout: Option<u64>,
+) -> Option<pipeline::RunOutput> {
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let (mut env, reference, reference_sha256, sandbox) = setup()?;
     if let Some(t) = timeout {
@@ -96,10 +105,8 @@ fn attempt(statement: &Path, proof: &Path, timeout: Option<u64>) -> Option<Attes
         limits: Default::default(),
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let a = rt
-        .block_on(pipeline::run_pair(&ctx, &spec))
-        .unwrap()
-        .attestation;
+    let out = rt.block_on(pipeline::run_pair(&ctx, &spec)).unwrap();
+    let a = &out.attestation;
     assert!(a.check_seal(), "every attestation is sealed");
     eprintln!(
         "{}: {} — {}",
@@ -107,7 +114,7 @@ fn attempt(statement: &Path, proof: &Path, timeout: Option<u64>) -> Option<Attes
         a.claim.result.as_str(),
         a.claim.reason
     );
-    Some(a)
+    Some(out)
 }
 
 fn non_pass(a: &Attestation, result: Option<RunResult>, reason: &str) {
@@ -638,6 +645,41 @@ fn disproof_is_recognised() {
     );
 }
 
+/// COR2-03: a statement written as `def main : Prop := …` is shown by its value, which is what
+/// the proof proves, never as `theorem main : Prop`.
+#[test]
+fn a_prop_definition_is_shown_by_its_value() {
+    let dir = fixtures().join("hypothesis");
+    let Some(out) = attempt_output(&dir.join("Statement.lean"), &dir.join("Proof.lean"), None)
+    else {
+        return;
+    };
+    assert_eq!(
+        out.attestation.claim.result,
+        RunResult::Pass,
+        "{}",
+        out.attestation.claim.reason
+    );
+    let d = &out.declarations[0];
+    assert_eq!(d.type_text, "∀ (n : Nat), n + 0 = n");
+    assert_eq!(d.module, "QedStatement");
+}
+
+/// COR2-08: a disproof's line is the solution's, so its module is the solution's too.
+#[test]
+fn a_disproof_names_the_solutions_module() {
+    let Some(out) = attempt_output(
+        &fixtures().join("disproof/Statement.lean"),
+        &fixtures().join("disproof/Proof.lean"),
+        None,
+    ) else {
+        return;
+    };
+    let d = &out.declarations[0];
+    assert_eq!(d.type_text, "¬∀ (n : Nat), n = 0");
+    assert_eq!((d.module.as_str(), d.line), (SUBMISSION, 2));
+}
+
 #[test]
 fn wrong_statement_is_rejected() {
     let Some(a) = plain("wrong_statement") else {
@@ -734,12 +776,16 @@ fn readable_tempdir(prefix: &str) -> tempfile::TempDir {
     d
 }
 
-/// Commit `dir` as a repository on the environment's toolchain and return its commit.
+/// Commit `dir` as a repository on the environment's toolchain and return its commit. A
+/// `.lake/build` the fixture made is committed too: some attacks ship compiled modules in it.
 fn commit_project(dir: &Path, env: &Environment) -> String {
     std::fs::write(dir.join("lean-toolchain"), format!("{}\n", env.toolchain)).unwrap();
     std::fs::write(dir.join(".gitignore"), "/.lake\n").unwrap();
     git(dir, &["init", "-q"]);
     git(dir, &["add", "-A"]);
+    if dir.join(".lake/build").exists() {
+        git(dir, &["add", "-f", ".lake/build"]);
+    }
     git(dir, &["commit", "-qm", "fixture"]);
     git(dir, &["rev-parse", "HEAD"])
 }
@@ -750,8 +796,20 @@ fn attempt_project(
     name: &str,
     prepare: impl FnOnce(&Environment, &Path, &Path),
 ) -> Option<pipeline::RunOutput> {
+    attempt_project_in(name, |_, _| {}, prepare)
+}
+
+/// [`attempt_project`] in the test environment as `adjust` changes it; `adjust` also gets a
+/// directory the sandbox can read, which lives as long as the run.
+fn attempt_project_in(
+    name: &str,
+    adjust: impl FnOnce(&mut Environment, &Path),
+    prepare: impl FnOnce(&Environment, &Path, &Path),
+) -> Option<pipeline::RunOutput> {
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let (env, reference, reference_sha256, sandbox) = setup()?;
+    let (mut env, reference, reference_sha256, sandbox) = setup()?;
+    let extra = readable_tempdir("qed-attack-env-");
+    adjust(&mut env, extra.path());
     let work = readable_tempdir("qed-attack-");
     let repo = readable_tempdir("qed-attack-repo-");
     let fixture = fixtures().join("projects").join(name);
@@ -789,6 +847,12 @@ fn attempt_project(
     eprintln!("{name}: {} — {}", a.claim.result.as_str(), a.claim.reason);
     for s in &a.steps {
         eprintln!("  {} {} {}", s.name, s.verdict.as_str(), s.reason);
+    }
+    for d in &out.declarations {
+        eprintln!(
+            "  listed {} : {} {:?}",
+            d.hashes.name, d.type_text, d.hashes.axioms
+        );
     }
     Some(out)
 }
@@ -850,4 +914,182 @@ fn n11_module_name_left_out() {
         return;
     };
     non_pass(&out.attestation, Some(RunResult::Fault), "Badα");
+}
+
+/// Compile `src` (under `root`) with the environment's `lean` into `out`, with `lean_path` before
+/// the toolchain's library.
+fn compile(env: &Environment, root: &Path, src: &Path, out: &Path, lean_path: &[&Path]) {
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+    let mut lp: Vec<String> = lean_path.iter().map(|p| p.display().to_string()).collect();
+    lp.push(env.toolchain_dir.join("lib/lean").display().to_string());
+    let o = std::process::Command::new(env.lean())
+        .arg("-R")
+        .arg(root)
+        .arg("-o")
+        .arg(out)
+        .arg(src)
+        .env("LEAN_PATH", lp.join(":"))
+        .env(
+            "PATH",
+            format!("{}/bin:/usr/bin:/bin", env.toolchain_dir.display()),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "lean {}: {}{}",
+        src.display(),
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+/// Whether the environment's counted kernels replay compiled modules (v4.33.1's profile).
+fn replays_modules(env: &Environment) -> bool {
+    env.kernels
+        .iter()
+        .any(|k| k.counts && k.input == qed_verify::env::KernelInput::Module)
+}
+
+/// SEC2-01, committed: `Fake`'s compiled module comes in three parts. Its first part, which Lean's
+/// import reads, holds `Fake.bad : False` unchecked; its last part, which v4.33.1's `leanchecker`
+/// and lean4lean replay, does not. At bcc6ea0 this listed `1 = 2` as verified on v4.33.1. A
+/// repository that holds a compiled module is refused before the build.
+#[test]
+fn n12_split_module_parts() {
+    let Some(out) = attempt_project("n12_split_module_parts", |env, _, proj| {
+        let craft = proj.join("craft");
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("Fake.olean");
+        compile(env, &craft, &craft.join("Fake.lean"), &fake, &[]);
+        let lib = proj.join(".lake/build/lib/lean");
+        std::fs::create_dir_all(&lib).unwrap();
+        let o = std::process::Command::new(env.lean())
+            .arg("--run")
+            .arg(fixtures().join("tools/SplitParts.lean"))
+            .arg(&fake)
+            .arg("Fake")
+            .arg(lib.join("Fake"))
+            .env(
+                "PATH",
+                format!("{}/bin:/usr/bin:/bin", env.toolchain_dir.display()),
+            )
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        std::fs::remove_dir_all(&craft).unwrap();
+    }) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    non_pass(
+        &out.attestation,
+        FAULT,
+        "is a Lake build or package directory",
+    );
+}
+
+/// The test environment with two packages of its own, `base` and `top` (`Top.thm : Base.foo = 0`),
+/// compiled into `lib`, as the Mathlib environment has Mathlib and Batteries.
+fn with_two_packages(env: &mut Environment, lib: &Path) {
+    let src = fixtures().join("projects/n13_shadows_environment_root/env");
+    compile(
+        env,
+        &src,
+        &src.join("Base.lean"),
+        &lib.join("Base.olean"),
+        &[],
+    );
+    compile(
+        env,
+        &src,
+        &src.join("Top.lean"),
+        &lib.join("Top.olean"),
+        &[lib],
+    );
+    env.lean_path.push(lib.to_path_buf());
+    env.roots.extend(["Base".to_string(), "Top".to_string()]);
+}
+
+/// SEC2-02, committed: the project ships its own `Base` (`Base.foo = 1`) and a `P` compiled
+/// against it and the environment's `Top`. With the run's library first on `LEAN_PATH`, every
+/// import of `Base` took the run's copy, the environment's `Top` included, and `P.bad : False`
+/// passed on v4.33.1 at bcc6ea0. Now the repository is refused before the build.
+#[test]
+fn n13_shadows_environment_root() {
+    let Some(out) = attempt_project_in(
+        "n13_shadows_environment_root",
+        with_two_packages,
+        |env, _, proj| {
+            let env_lib = env.lean_path.last().unwrap().clone();
+            let shadow = proj.join("shadow");
+            let lib = proj.join(".lake/build/lib/lean");
+            compile(
+                env,
+                &shadow,
+                &shadow.join("Base.lean"),
+                &lib.join("Base.olean"),
+                &[],
+            );
+            compile(
+                env,
+                &shadow,
+                &shadow.join("P.lean"),
+                &lib.join("P.olean"),
+                &[&lib, &env_lib],
+            );
+            std::fs::remove_dir_all(proj.join("env")).unwrap();
+        },
+    ) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    non_pass(
+        &out.attestation,
+        FAULT,
+        "is a Lake build or package directory",
+    );
+}
+
+/// SEC2-01 with nothing committed: Lake builds `Writer`, whose `#eval` writes `Fake` in parts and
+/// a `P` that uses `Fake.bad` into the build's library. Where module kernels count, a module in
+/// parts faults the run; the export kernels read the module through Lean's own import, which
+/// holds `Fake.bad`, and reject it.
+#[test]
+fn n14_parts_written_during_build() {
+    let Some(out) = attempt_project("n14_parts_written_during_build", |_, _, _| {}) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    let (env, ..) = setup().unwrap();
+    if replays_modules(&env) {
+        non_pass(&out.attestation, FAULT, "a module in parts");
+    } else {
+        non_pass(&out.attestation, FAIL, "kernel:");
+    }
+}
+
+/// SEC2-02 with nothing committed: Lake builds `Writer`, whose `#eval` compiles a `Base` of the
+/// project's own and a `P` against it and the environment's `Top`. A run module under a root of
+/// the environment faults the run, on every toolchain.
+#[test]
+fn n15_root_written_during_build() {
+    let Some(out) = attempt_project_in(
+        "n15_root_written_during_build",
+        with_two_packages,
+        |env, _, proj| {
+            let env_lib = env.lean_path.last().unwrap().display().to_string();
+            let w = read(&proj.join("Writer.lean.in")).replace("@ENVLIB@", &env_lib);
+            std::fs::write(proj.join("Writer.lean"), w).unwrap();
+            std::fs::remove_file(proj.join("Writer.lean.in")).unwrap();
+        },
+    ) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    non_pass(
+        &out.attestation,
+        FAULT,
+        "a library the environment provides",
+    );
 }

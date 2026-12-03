@@ -5,10 +5,13 @@
 //! run, on what (the export, or a compiled module), and whether their verdict counts. See
 //! `docs/verification.md`, "Kernels per toolchain".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+/// The module roots of every toolchain's own library.
+pub const CORE_ROOTS: [&str; 4] = ["Init", "Std", "Lean", "Lake"];
 
 /// What a kernel reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,12 +126,50 @@ impl Environment {
         self.toolchain_dir.join("bin/lean")
     }
 
-    /// `LEAN_PATH` for code built in this environment, with extra directories first.
-    pub fn lean_path_with(&self, first: &[PathBuf]) -> String {
-        let mut parts: Vec<String> = first.iter().map(|p| p.display().to_string()).collect();
-        parts.extend(self.lean_path.iter().map(|p| p.display().to_string()));
-        parts.push(self.toolchain_dir.join("lib/lean").display().to_string());
-        parts.join(":")
+    /// The environment's own library directories: the toolchain's, then `lean_path`.
+    pub fn library_dirs(&self) -> Vec<PathBuf> {
+        let mut v = vec![self.toolchain_dir.join("lib/lean")];
+        v.extend(self.lean_path.iter().cloned());
+        v
+    }
+
+    /// `LEAN_PATH` for a run: the environment's libraries, then `env_libs` (its packages a project
+    /// links), then the run's own libraries. Lean takes a module root from the first directory that
+    /// has it, so with the environment first a run can never put its copy in place of one of the
+    /// environment's modules; [`Environment::module_roots`] faults a run that tries.
+    pub fn lean_path(&self, env_libs: &[PathBuf], run: &[PathBuf]) -> String {
+        self.library_dirs()
+            .iter()
+            .chain(env_libs)
+            .chain(run)
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(":")
+    }
+
+    /// Every module root the environment provides: the toolchain's four, the declared `roots`, and
+    /// the name of each module file or directory at the top of its libraries and of `env_libs`. A
+    /// module of a run under one of these would resolve to the environment's copy, or replace it.
+    pub fn module_roots(&self, env_libs: &[PathBuf]) -> BTreeSet<String> {
+        let mut out: BTreeSet<String> = CORE_ROOTS.iter().map(|r| r.to_string()).collect();
+        out.extend(self.roots.iter().cloned());
+        for dir in self.library_dirs().iter().chain(env_libs) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+                if let Some((root, ext)) = name.split_once('.') {
+                    if !is_dir && ext.starts_with("olean") && !root.is_empty() {
+                        out.insert(root.to_string());
+                    }
+                } else if is_dir {
+                    out.insert(name);
+                }
+            }
+        }
+        out
     }
 
     /// Every directory a Lean process of this environment must read.
@@ -184,5 +225,68 @@ impl Reference {
         let bytes = std::fs::read(path)?;
         let sha = qed_core::sha256_hex(&bytes);
         Ok((serde_json::from_slice(&bytes)?, sha))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_at(toolchain: &Path, lean_path: Vec<PathBuf>) -> Environment {
+        Environment {
+            id: "t".into(),
+            toolchain: "leanprover/lean4:v4.33.1".into(),
+            toolchain_dir: toolchain.to_path_buf(),
+            lean_path,
+            read_only: vec![],
+            packages: BTreeMap::new(),
+            packages_dir: None,
+            roots: vec!["Mathlib".into()],
+            exporter: PathBuf::from("/x/qed-export"),
+            reference: PathBuf::from("/x/reference.json"),
+            kernel_profile: "p".into(),
+            kernels: vec![],
+            comparator: None,
+            images: BTreeMap::new(),
+            step_timeout_secs: 1,
+        }
+    }
+
+    #[test]
+    fn the_environment_comes_first_on_the_module_path() {
+        let e = env_at(Path::new("/tc"), vec![PathBuf::from("/env/mathlib")]);
+        assert_eq!(
+            e.lean_path(&[PathBuf::from("/env/pkg")], &[PathBuf::from("/run/lib")]),
+            "/tc/lib/lean:/env/mathlib:/env/pkg:/run/lib"
+        );
+    }
+
+    #[test]
+    fn module_roots_are_read_from_the_libraries() {
+        let t = tempfile::tempdir().unwrap();
+        let tc = t.path().join("tc");
+        let lib = tc.join("lib/lean");
+        std::fs::create_dir_all(lib.join("Init")).unwrap();
+        for f in [
+            "Init.olean",
+            "LakeMain.olean.server",
+            "libInit.a",
+            "Leanc.ilean",
+        ] {
+            std::fs::write(lib.join(f), b"").unwrap();
+        }
+        let pkg = t.path().join("base");
+        std::fs::create_dir_all(pkg.join("Base")).unwrap();
+        std::fs::write(pkg.join("Top.olean"), b"").unwrap();
+        let e = env_at(&tc, vec![]);
+        let roots = e.module_roots(&[pkg]);
+        for r in [
+            "Init", "Std", "Lean", "Lake", "Mathlib", "LakeMain", "Base", "Top",
+        ] {
+            assert!(roots.contains(r), "{r} in {roots:?}");
+        }
+        for r in ["libInit", "Leanc", "lib"] {
+            assert!(!roots.contains(r), "{r} in {roots:?}");
+        }
     }
 }
