@@ -44,14 +44,17 @@ cluster's k3s `v1.36.5+k3s1`. bubblewrap 0.9.0 ran as uid 65534.
 | The demo project (v4.36.0, six kernels), `qed-verify run --sandbox none` in the bundle | pass, 11 steps, 36 s |
 | The same with the profile applied | pass |
 | The corpus's good pair on v4.36.0 and on v4.33.1, the same way | pass on both. `lake comparator` ran and counted on v4.36.0. On v4.33.1 `leanchecker` took 22 s and lean4lean 15 s, each under 1 GB |
+| The good pair through `KubeExecutor`, each step Job in a runsc sandbox of its own built from the Job's pod spec (`QED_FAKE_CLUSTER_RUNSC`, `kube/tests.rs`) | pass on both toolchains: 27 Jobs each, for 11 steps on v4.36.0 and 12 on v4.33.1. Every build, export, kernel and comparator step ran as uid 65534 with only the pod's `subPath` mounts and no network |
+| The other 14 tests of the executor, the same way | pass, among them a write to a read-only mount and an output over its limit |
 
 What differed from a pod: the root file system was the test machine's Ubuntu 24.04, not the verify
 image, which has no bubblewrap. runsc ran directly with `--ignore-cgroups`, not through containerd
 and the kubelet, so there was no memory limit and no pause container. The network was an empty
-namespace with only a loopback interface, where a pod has its interface and the NetworkPolicy. One
-container ran every step with the whole work directory writable, where each step pod mounts only
-its own paths. The machine was a Firecracker VM with Linux 6.18, on gVisor's default systrap
-platform.
+namespace with only a loopback interface, where a pod has its interface and the NetworkPolicy, so
+no step fetched over the network. In the runs through `qed-verify run` one container ran every
+step with the whole work directory writable; the runs through `KubeExecutor` gave each step its
+pod's mounts. `collect` Jobs ran in the test process with memory staging, not in a sandbox. The
+machine was a Firecracker VM with Linux 6.18, on gVisor's default systrap platform.
 
 ## Decision
 
@@ -62,6 +65,13 @@ platform.
    rootless variant is added.
 3. `lake comparator` keeps `--inadvisably-no-sandbox`. Its step reads two exports and runs no code
    of the submission.
+
+A pair runs in the cluster as every run does: the worker writes the challenge and the solution
+(`fetch:inputs`), then each of `build:challenge:<module>`, `export:challenge`, `build:solution`,
+`export:solution`, every kernel and `compare:comparator` is a Job of its own on the run's volume,
+with `collect` Jobs moving files in and out; `analyze` and `seal` run in the worker. The comparator's
+own sandbox exists to keep a solution's build away from the comparison. Here the builds ran in
+earlier pods, and the comparator's pod sees only the two exports, its configuration and a `/tmp`.
 
 ### The two sandboxes side by side
 
@@ -92,5 +102,6 @@ platform.
 - stubbi/cloud's item 1 under "To check before activation" is answered: bubblewrap is neither needed
   nor used in a pod. Item 2, a Mathlib build and replay under runsc within the step's memory limit,
   stays open.
-- After a gVisor upgrade, run the same checks again with the new release. The bundle generator and
-  the commands are in the pull request that adds this record.
+- After a gVisor upgrade, run the executor's tests with `QED_FAKE_CLUSTER_RUNSC` pointing at the new
+  runsc and `QED_TEST_ENV` at each toolchain's environment. The bundle generator and the commands
+  of the other checks are in the pull request that adds this record.
