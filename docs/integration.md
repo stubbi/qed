@@ -671,6 +671,50 @@ Postgres 16 on a Unix socket under `/tmp/fixr2w/pg` (port 55671); builds with
 | `statement_shapes` on the seeded site | 403 rows, 0 pending, 400 shapes, 8 negations |
 | MCP `tools/list` on the seeded site (no `QED_PISA_URL`) | 16 tools, no `check_lean` |
 
+## Round 3 fixes (experience)
+
+`fix-r3-experience`, from `integration` at `b1165bc`, fixes the statement lookup and the site's
+words from review round 3 (lenses: people, agents, SEO and copy, and SEC3-03 of security). The
+soundness branch fixes the printer and the rest. Each fix is its own commit, test first.
+
+| Finding | Commit | What changed |
+| --- | --- | --- |
+| SEC3-03 | `7838bfa` | The statement parser measures how deep brackets, `¬` and binders nest before anything recurses and refuses more than 400 levels with a reason (`parsed: false`). It works on slices of one token buffer and strips leading `¬` in a loop. On the debug build, 9,990 nested brackets (REST) answer `parsed: false` in 38 ms and 3,500 `¬` (the site) in 12 ms, and the server goes on serving |
+| SEO3-1, AGT3-1, UX3-1, AGT3-5, AGT3-6, SEO3-5, UX3-5, UX3-3 (answer) | `abfcf09` | The shape keeps every binder type (`∀`, `∃`, `fun`) and the brackets of a premise of more than one word, reads a binder's body to the end of its group, and does not split `p ↔ q → r` at the arrow. Migration 0107 stores the shape without binder types, so a type one side leaves out agrees with any type; a type the stored text leaves out never counts for a negation. Only a hash match is exact: text matches are candidates in `similar` (`same_shape`, `similar_statement`) and `negations` (`negated_shape`), on the site, REST, MCP, the skill and both docs. The site words its own answer and shows each candidate's whole statement. The answer names conditional candidates |
+| UX3-2 | `d6eb5c9` | The shape reads `#check` forms: a leading `Name :`, field notation on a list, a tuple or a term that starts with a bound variable, `max` and `min`, and `↑x` as a coercion whose target is compared like a binder type |
+| UX3-7 | `84ca328` | Brackets that Lean's precedences make redundant are dropped (`p ∨ (¬p)`, `(m * n) % 2`); `/\` and `\/` read as `∧` and `∨`. Lean 4.36 with `pp.parens` confirmed the groupings the tests rely on |
+| SEO3-3 | `de5704b` | Uses, Used by and Related statements name a disproof "Disproof of X" and give each item its status and date; a pair's page does not look for related statements in its module, which all solutions share |
+| SEO3-4 | `b7cdc30` | The theorem page's JSON-LD has no `alternativeHeadline`: the author's docstring is not given as QED's headline |
+| AGT3-3, UX3-6 | `ebb828f` | An unsealed run has no kernel verdicts in the API and no strip on its page; the live page replaces the breadcrumb when it swaps in the recorded run |
+| SEO3-7 | `590ce58` | List rows label docstring text "(from the author's docstring)", as the theorem page does |
+| SEO3-8 | `f497dc5` | A disproof's namespace is its declaration's; an axiom is not listed again as a definition; no double colon in the disproof's markdown; the DOI miss title has no full stop |
+| AGT3-7 | `5169c2a` | docs/mcp.md's error and resource examples were run again; `tests/openapi.rs` now runs the MCP examples as it runs docs/api.md's |
+
+The commit `abfcf09` lacks the scope its subject should have (`fix(web): …`); rewriting it would
+need a force push, which was not made.
+
+### Checks
+
+Postgres 16 on a Unix socket under `/tmp/fx3w` (port 55491); builds with `CARGO_INCREMENTAL=0
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0` in a target of this branch's own. qed-web at
+`5169c2a` on 127.0.0.1:8491, seeded with `qed-seed --reset` (402 theorems, 16 verifications, 240
+candidates, 16 log entries, all fixtures).
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` | clean |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | clean |
+| `cargo test --workspace --locked --no-fail-fast` against Postgres 16 | 410 pass, 0 fail, in 48 binaries: qed-core 90, qed-doi 45, qed-review 41, qed-verify 100 (`attacks` 59 and `statements` 1 skip their Lean runs without `QED_TEST_ENV`), qed-web 99, qed-worker 35 |
+| `qed-core` `statement::tests` | 20,000-character inputs of `¬`, `(`, `[`, `¬(`, `fun`, `∀ x :` and `∃ x,` are refused in under 5 s on a 2 MiB thread, as a tokio worker has; inputs at 400 levels, up to 16,800 characters, still have a shape. The old parser overflows that stack on the same test. 47 input and stored pairs share a shape; 14 pairs from SEO3-1, AGT3-1 and UX3-1 are neither the same nor a negation; 8 pairs agree only where one side leaves a type out; 16 pairs of different statements, 11 of them with brackets that change the grouping, keep different shapes |
+| `tests/find_statement.rs` | over MCP and REST: 20 inputs find their theorem as `same_shape`, 5 with a type left out as `similar_statement` with a score, 9 of Lean's `#check` forms and 3 UX3-7 spellings find theirs, and the 10 SEO3-1, AGT3-1 and UX3-1 inputs list their old match neither as `same_shape` nor in `negations`. A disproof is a negation candidate under 4 spellings; `¬ ∀ n : Nat, n + 0 = n` lists the proof (AGT3-6). No answer, page, tool description or schema says "Probably", "same statement", "disproved", "does not hold as written" or "do not try to prove". 9,990 nested brackets and 3,500 `¬` answer `parsed: false` on REST, MCP and the site |
+| `tests/disproof.rs`, `tests/trust.rs`, `tests/running_run.rs`, `tests/openapi.rs` | SEO3-3, SEO3-4, SEO3-7, SEO3-8, AGT3-3 and UX3-6 as in the table; each new assertion fails without its fix. The MCP example runner fails when docs/mcp.md shows `exact` where the server sends `similar` |
+| headless Chrome on a page with a fake event stream (UX3-6) | after the swap the breadcrumb reads the recorded run's id; with the old `site.js` it kept the live run's |
+| `TOOLS_DIR=/tmp/fx3w/tools scripts/install-ci-tools.sh python`; `python-ci -m unittest discover -s scripts/tests -t scripts/tests` | 88 pass |
+| `python3 -I crates/qed-web/tests/e2e/check_site.py http://127.0.0.1:8491 <out> axe.min.js --quick` (Chrome, axe-core 4.10.3, npm integrity checked) | exit 0: "0 problems in 32 page types x 2 widths x 2 themes", including "Already proved?" with a negation candidate (`statement-negation`) |
+| `statement_shapes` on the seeded site | 403 rows, 0 pending, version 4: 400 shapes, 400 loose shapes, 11 negations |
+| `GET /api/v1/statements/find` on the seeded site | `theorem t (m n : Nat) : m + n = n + m`, `theorem t : 2 ^ 10 = 1024` and `QedExamples.reverse_reverse' : ∀ {α : Type} (l : List α), l.reverse.reverse = l` answer "No exact match" with the fixture as `same_shape`, in 7 to 11 ms |
+| grep of every added line for the words AGENTS.md "Writing" bans, em dashes, exclamation marks and other registries' names | none |
+
 ## What remains
 
 - **The catalogue's Mathlib environment** (`v4.33.1-mathlib-0df444a3`) was built with Mathlib's
