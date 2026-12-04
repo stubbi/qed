@@ -9,7 +9,7 @@
 {%- if native_page || !native.is_empty() %}
 <section class="section mt" aria-labelledby="h-native">
   <header><h2 id="h-native">Published QED proofs</h2></header>
-  {% if native.is_empty() %}<p>No more published proofs match.</p>{% else %}
+  {% if native.is_empty() %}<p>No more ranked proofs on this page.</p>{% else %}
   <ul class="tlist native-results">{% for proof in native %}
     <li>
       <div class="tn"><a href="{{ proof.href }}">{{ proof.name_html|safe }}</a></div>

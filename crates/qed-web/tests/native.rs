@@ -160,7 +160,7 @@ async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
         .get(&format!("/search?{query}&native_after=-1_{}", Uuid::nil()))
         .await;
     assert_eq!(end.status, StatusCode::OK);
-    assert!(end.body.contains("No more published proofs match."));
+    assert!(end.body.contains("No more ranked proofs on this page."));
     assert!(end.body.contains("Add a word to narrow the results."));
 
     let response = site.get(&api).await;
