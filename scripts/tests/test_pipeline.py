@@ -336,6 +336,13 @@ class Publishing(unittest.TestCase):
         for name in dockerfiles:
             self.assertRegex(smoke, rf"\n{name}\) binaries=", name)
 
+    def test_fast_image_compression_only_applies_to_local_loads(self):
+        script = (ROOT / "scripts" / "build-image.sh").read_text()
+        load, push = script.split('if [[ "$mode" == load ]]; then\n', 1)[1].split("\nfi\n", 1)
+        self.assertIn("type=docker,compression=gzip,compression-level=1", load)
+        self.assertIn('type=image,name=$image:$tag,push=true,rewrite-timestamp=true', push)
+        self.assertNotIn("compression", push)
+
     def test_the_publish_job_builds_the_images_the_release_chose(self):
         publish = steps(self.workflow["jobs"]["publish"])
         chooser = [i for i, s in enumerate(publish) if "scripts/release-images.sh" in s.get("run", "")]
