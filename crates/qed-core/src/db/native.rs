@@ -97,7 +97,7 @@ pub async fn authenticate(pool: &PgPool, token: &str) -> Result<Option<Account>,
     sqlx::query_as(
         "select i.id, substr(i.handle, 5) as name
          from native_tokens t join identities i on i.id = t.owner_id
-         where t.token_sha256 = $1 and t.revoked_at is null and t.expires_at > now()
+         where not t.browser_only and t.token_sha256 = $1 and t.revoked_at is null and t.expires_at > now()
            and i.handle like 'qed:%'",
     )
     .bind(crate::sha256_hex(token.as_bytes()))
@@ -484,7 +484,7 @@ pub async fn start_browser_session(
     let done = sqlx::query(
         "insert into native_sessions (session_sha256, token_id, expires_at)
          select $2, id, least(expires_at, now() + make_interval(secs => $3::double precision))
-         from native_tokens where token_sha256 = $1 and revoked_at is null and expires_at > now()",
+         from native_tokens where not browser_only and token_sha256 = $1 and revoked_at is null and expires_at > now()",
     )
     .bind(crate::sha256_hex(token.as_bytes()))
     .bind(session_sha256)
@@ -812,3 +812,4 @@ mod tests {
         Ok(())
     }
 }
+

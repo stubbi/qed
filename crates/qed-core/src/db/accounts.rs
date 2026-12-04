@@ -16,6 +16,8 @@ pub enum Error {
     CredentialsChanged,
     #[error("Revoke an existing access token before creating another.")]
     TokenLimit,
+    #[error("That active token name is in use. Choose another name.")]
+    TokenNameTaken,
     #[error(transparent)]
     Database(#[from] sqlx::Error),
 }
@@ -199,6 +201,12 @@ pub async fn create_token(
     if count >= 20 {
         return Err(Error::TokenLimit);
     }
+    let duplicate: bool = sqlx::query_scalar(
+        "select exists (select 1 from native_tokens where owner_id = $1
+         and not browser_only and revoked_at is null and expires_at > now()
+         and lower(label) = lower($2))",
+    ).bind(owner).bind(label).fetch_one(&mut *tx).await?;
+    if duplicate { return Err(Error::TokenNameTaken); }
     sqlx::query(
         "insert into native_tokens (owner_id, token_sha256, expires_at, label)
          values ($1, $2, now() + interval '30 days', $3)",
@@ -256,4 +264,23 @@ pub async fn replace_recovery(
         .await?;
     tx.commit().await?;
     Ok(())
+}
+
+pub async fn enroll(
+    pool: &PgPool,
+    owner: Uuid,
+    password_hash: &str,
+    recovery_sha256: &str,
+) -> Result<bool, Error> {
+    let done = sqlx::query(
+        "insert into native_credentials (owner_id, password_hash, recovery_sha256)
+         select id, $2, $3 from identities where id = $1 and handle like 'qed:%'
+         on conflict (owner_id) do nothing",
+    )
+    .bind(owner)
+    .bind(password_hash)
+    .bind(recovery_sha256)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
 }

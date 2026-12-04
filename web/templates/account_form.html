@@ -7,6 +7,7 @@
 </header>
 {% if let Some(message) = error %}<p role="alert" class="note bad">{{ message }}</p>{% endif %}
 <form action="{% if recovery %}/workspace/recover{% else %}/workspace/register{% endif %}" method="post" class="stack">
+  {% if let Some(draft) = draft %}<input type="hidden" name="draft" value="{{ draft }}">{% endif %}
   <div class="field">
     <label for="account-name">Account name</label>
     <input id="account-name" name="name" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required minlength="2" maxlength="39" pattern="[a-z0-9]+(-[a-z0-9]+)*" value="{{ name }}" aria-describedby="name-help">
@@ -26,6 +27,6 @@
   {% if recovery %}<p>Recovery ends your current sessions and revokes existing access tokens.</p>{% endif %}
   <p><button class="primary" type="submit">{% if recovery %}Reset password{% else %}Create account{% endif %}</button></p>
 </form>
-<p><a href="/workspace">Sign in to QED</a></p>
+<p><a href="/workspace{% if let Some(draft) = draft %}?draft={{ draft }}{% endif %}">Sign in to QED</a></p>
 </article>
 {% endblock %}

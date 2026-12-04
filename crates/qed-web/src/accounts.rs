@@ -4,7 +4,7 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use argon2::{Algorithm, Argon2, Params, Version};
 use askama::Template;
 use axum::Form;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use qed_core::db::accounts::{self, Credentials};
@@ -85,7 +85,7 @@ fn password_problem(password: &str) -> Option<ApiError> {
         "letmeinletmeinletmein",
     ]
     .contains(&lower.as_str())
-        || password.chars().all(|c| Some(c) == password.chars().next())
+        || password.chars().all(|c| password.starts_with(c))
     {
         return Some(ApiError::bad_request(
             "Choose a less predictable password.",
@@ -162,10 +162,11 @@ struct AccountPage {
     chrome: Chrome,
     recovery: bool,
     name: String,
+    draft: Option<Uuid>,
     error: Option<String>,
 }
 
-fn form(state: &AppState, recovery: bool, name: String, error: Option<ApiError>) -> Response {
+fn form(state: &AppState, recovery: bool, name: String, draft: Option<Uuid>, error: Option<ApiError>) -> Response {
     let path = if recovery { RECOVER } else { REGISTER };
     let title = if recovery {
         "Recover your account"
@@ -179,6 +180,7 @@ fn form(state: &AppState, recovery: bool, name: String, error: Option<ApiError>)
             chrome: Chrome::new(state, "submit", vec![]),
             recovery,
             name,
+            draft,
             error: error.map(|e| format!("{} {}", e.message, e.next)),
         },
         Some("noindex, nofollow"),
@@ -186,12 +188,12 @@ fn form(state: &AppState, recovery: bool, name: String, error: Option<ApiError>)
     )
 }
 
-pub(crate) async fn register_page(State(state): State<Shared>) -> Response {
-    form(&state, false, String::new(), None)
+pub(crate) async fn register_page(State(state): State<Shared>, Query(resume): Query<workspace::Resume>) -> Response {
+    form(&state, false, String::new(), resume.draft, None)
 }
 
-pub(crate) async fn recover_page(State(state): State<Shared>) -> Response {
-    form(&state, true, String::new(), None)
+pub(crate) async fn recover_page(State(state): State<Shared>, Query(resume): Query<workspace::Resume>) -> Response {
+    form(&state, true, String::new(), resume.draft, None)
 }
 
 async fn signed_in(
@@ -242,10 +244,14 @@ pub(crate) async fn register(
         .map_err(db_error)?;
         let response = secret_page(&state, "Save your recovery code", &recovery,
             "Save this code in your password manager. It restores account access if you lose your password. QED shows it once.");
-        signed_in(&state, &headers, owner.id, &hash, response).await
+        match signed_in(&state, &headers, owner.id, &hash, response).await {
+            Ok(response) => Ok(response),
+            Err(_) => Ok(secret_page(&state, "Save your recovery code", &recovery,
+                "Your account was created. Save this recovery code, then sign in with your password to continue.")),
+        }
     }
     .await;
-    result.unwrap_or_else(|error| form(&state, false, name, Some(error)))
+    result.unwrap_or_else(|error| form(&state, false, name, input.draft, Some(error)))
 }
 
 pub(crate) async fn login(
@@ -254,9 +260,9 @@ pub(crate) async fn login(
     headers: HeaderMap,
     Form(input): Form<AccountForm>,
 ) -> Response {
+    let name = input.name.trim().to_ascii_lowercase();
     let result = async {
         limit(&state, &headers, peer)?;
-        let name = input.name.trim().to_ascii_lowercase();
         let credentials = verify(&state, &name, input.password).await?;
         let destination = input.draft.map_or_else(
             || "/workspace".into(),
@@ -272,7 +278,10 @@ pub(crate) async fn login(
         .await
     }
     .await;
-    result.unwrap_or_else(|error| workspace::browser_error(&state, "/workspace", error))
+    match result {
+        Ok(response) => response,
+        Err(error) => workspace::password_error(&state, name, input.draft, error).await,
+    }
 }
 
 pub(crate) async fn recover(
@@ -290,7 +299,7 @@ pub(crate) async fn recover(
         let code = input.recovery.trim();
         if !code.strip_prefix("qed_recovery_").is_some_and(|s|
             s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) {
-            return Err(invalid_credentials());
+            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid_recovery", "QED could not use this recovery code.", "Check the account name and use your latest saved recovery code."));
         }
         let (hash, _) = password_hash(input.password, None).await?;
         let replacement = random_secret("qed_recovery_")?;
@@ -298,13 +307,13 @@ pub(crate) async fn recover(
             &qed_core::sha256_hex(code.as_bytes()), &hash,
             &qed_core::sha256_hex(replacement.as_bytes())).await.map_err(db_error)?;
         if !changed {
-            return Err(invalid_credentials());
+            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid_recovery", "QED could not use this recovery code.", "Check the account name and use your latest saved recovery code."));
         }
         Ok(secret_page(&state, "Save your replacement recovery code", &replacement,
             "Your password has changed. Save this replacement code, then sign in again. Account recovery ended your previous sessions and access tokens."))
     }
     .await;
-    result.unwrap_or_else(|error| form(&state, true, name, Some(error)))
+    result.unwrap_or_else(|error| form(&state, true, name, input.draft, Some(error)))
 }
 
 #[derive(Template)]
@@ -338,6 +347,7 @@ struct TokensPage {
     chrome: Chrome,
     name: String,
     tokens: Vec<accounts::Token>,
+    enrolled: bool,
 }
 
 pub(crate) async fn settings(State(state): State<Shared>, headers: HeaderMap) -> Response {
@@ -345,6 +355,7 @@ pub(crate) async fn settings(State(state): State<Shared>, headers: HeaderMap) ->
         let Some(owner) = workspace::account(&state, &headers).await? else {
             return Ok(Redirect::to("/workspace").into_response());
         };
+        let enrolled = accounts::credentials(&state.db, &owner.name).await.map_err(db_error)?.is_some();
         let tokens = accounts::tokens(&state.db, owner.id)
             .await
             .map_err(db_error)?;
@@ -360,6 +371,7 @@ pub(crate) async fn settings(State(state): State<Shared>, headers: HeaderMap) ->
                 chrome: Chrome::new(&state, "submit", vec![]),
                 name: owner.name,
                 tokens,
+                enrolled,
             },
             Some("noindex, nofollow"),
             StatusCode::OK,
@@ -408,6 +420,9 @@ pub(crate) async fn revoke_token(
         let owner: Account = workspace::account(&state, &headers)
             .await?
             .ok_or_else(invalid_credentials)?;
+        if accounts::credentials(&state.db, &owner.name).await.map_err(db_error)?.is_none() {
+            return Err(ApiError::bad_request("Set your account password first.", "Open Account access and save a password and recovery code before revoking tokens."));
+        }
         accounts::revoke_token(&state.db, owner.id, id)
             .await
             .map_err(db_error)?;
@@ -451,5 +466,28 @@ pub(crate) async fn replace_recovery(
         ))
     }
     .await;
+    result.unwrap_or_else(|error| workspace::browser_error(&state, SETTINGS, error))
+}
+
+pub(crate) async fn enroll(
+    State(state): State<Shared>,
+    Peer(peer): Peer,
+    headers: HeaderMap,
+    Form(input): Form<RecoveryForm>,
+) -> Response {
+    let result = async {
+        limit(&state, &headers, peer)?;
+        let owner = workspace::account(&state, &headers).await?.ok_or_else(invalid_credentials)?;
+        if let Some(error) = password_problem(&input.password) {
+            return Err(error);
+        }
+        let (hash, _) = password_hash(input.password, None).await?;
+        let code = random_secret("qed_recovery_")?;
+        if !accounts::enroll(&state.db, owner.id, &hash, &qed_core::sha256_hex(code.as_bytes())).await.map_err(db_error)? {
+            return Err(ApiError::bad_request("This account already has a password.", "Use your existing password or recovery code."));
+        }
+        Ok(secret_page(&state, "Save your recovery code", &code,
+            "Your account now has a password. Save this recovery code in your password manager."))
+    }.await;
     result.unwrap_or_else(|error| workspace::browser_error(&state, SETTINGS, error))
 }

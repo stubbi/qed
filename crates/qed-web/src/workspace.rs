@@ -151,6 +151,7 @@ struct Workspace {
     error: Option<String>,
     file_helper: String,
     resume: Option<Uuid>,
+    auth_name: String,
 }
 
 async fn workspace(
@@ -159,6 +160,7 @@ async fn workspace(
     form: SourceForm,
     error: Option<ApiError>,
     resume: Option<Uuid>,
+    auth_name: String,
 ) -> Response {
     let toolchains = if account.is_some() {
         match native::supported_toolchains(&state.db).await {
@@ -184,13 +186,14 @@ async fn workspace(
         error: error.map(|e| format!("{} {}", e.message, e.next)),
         file_helper: state.assets.url("workspace.js"),
         resume,
+        auth_name,
     };
     private(html_status(&page, Some("noindex, follow"), status))
 }
 
 #[derive(Deserialize)]
 pub(crate) struct Resume {
-    draft: Option<Uuid>,
+    pub(crate) draft: Option<Uuid>,
 }
 
 pub(crate) async fn get(
@@ -202,9 +205,18 @@ pub(crate) async fn get(
         Ok(Some(_)) if resume.draft.is_some() => private(
             Redirect::to(&resume.draft.map_or_else(|| PATH.into(), draft_path)).into_response(),
         ),
-        Ok(owner) => workspace(&state, owner, SourceForm::default(), None, resume.draft).await,
+        Ok(owner) => workspace(&state, owner, SourceForm::default(), None, resume.draft, String::new()).await,
         Err(error) => browser_error(&state, PATH, error),
     }
+}
+
+pub(crate) async fn password_error(
+    state: &AppState,
+    name: String,
+    draft: Option<Uuid>,
+    error: ApiError,
+) -> Response {
+    workspace(state, None, SourceForm::default(), Some(error), draft, name).await
 }
 
 fn draft_path(id: Uuid) -> String {
@@ -279,6 +291,7 @@ pub(crate) async fn sign_in(
                     "Check that your QED access token is current.",
                 )),
                 form.draft,
+                String::new(),
             )
             .await
         }
@@ -319,6 +332,7 @@ pub(crate) async fn push(
             form,
             Some(ApiError::limited(&limit, "draft uploads an hour")),
             None,
+            String::new(),
         )
         .await;
     }
@@ -330,7 +344,7 @@ pub(crate) async fn push(
     };
     match result {
         Ok((draft, _)) => private(Redirect::to(&format!("{PATH}/drafts/{draft}")).into_response()),
-        Err(error) => workspace(&state, Some(owner), form, Some(error), None).await,
+        Err(error) => workspace(&state, Some(owner), form, Some(error), None, String::new()).await,
     }
 }
 
@@ -480,3 +494,4 @@ pub(crate) async fn publish(
         },
     }
 }
+

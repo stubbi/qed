@@ -346,7 +346,7 @@ pub async fn page_markdown(
             md
         }
         "submit.md" => format!(
-            "# Submit a proof\n\nOpen {o}/workspace and sign in with your QED access token. Paste Lean source or upload a Lean file, then follow the private run. If it passes, preview and publish the release.\n\n## Terminal\n\n```sh\nqed push --project my-proof Proof.lean --token-file qed-token\nqed status <draft-id> --token-file qed-token\nqed publish <draft-id> --verification <verification-id> --token-file qed-token\nqed clone <release-id> restored-proof\n```\n\nUse the verification ID shown by status. If your file has no lean-toolchain pin, pass `--toolchain` with a supported Lean release. To import a file from a local Git checkout, first run `qed import ./checkout --file Proof.lean --output proof.json`, then push `proof.json`. For the API and its authentication, see {o}/api.md. Earlier repository submissions are still available through GET {o}/api/v1/submissions/{{id}}.\n"
+            "# Submit a proof\n\nOpen {o}/workspace and create a QED account, or sign in with your account name and password. Paste Lean source or upload a Lean file, then follow the private run. If it passes, preview and publish the release.\n\n## Terminal\n\n```sh\nqed push --project my-proof Proof.lean --token-file qed-token\nqed status <draft-id> --token-file qed-token\nqed publish <draft-id> --verification <verification-id> --token-file qed-token\nqed clone <release-id> restored-proof\n```\n\nUse the verification ID shown by status. If your file has no lean-toolchain pin, pass `--toolchain` with a supported Lean release. To import a file from a local Git checkout, first run `qed import ./checkout --file Proof.lean --output proof.json`, then push `proof.json`. For the API and its authentication, see {o}/api.md. Earlier repository submissions are still available through GET {o}/api/v1/submissions/{{id}}.\n"
         ),
         "log.md" => format!(
             "# The QED log\n\nEach verification's attestation is appended to a hash-chained log. entry_sha256 is SHA-256 of {{\"attestation_sha256\",\"prev\",\"seq\"}} as JSON with sorted keys and no whitespace. Every hour QED signs the newest entry (the head) with Ed25519 over `qed-log-head/v1\\n{{seq}}\\n{{head}}` and records it in Sigstore's Rekor.\n\n- Head: {o}/api/v1/log/head\n- Entries: {o}/api/v1/log/entries?after=0\n- Public keys: {o}/log/key.pem; the head's own key is at its public_key_url, {o}/log/keys/{{key_id}}.pem\n- Page with commands: {o}/log\n"
@@ -378,3 +378,4 @@ pub async fn page_markdown(
         None,
     )
 }
+

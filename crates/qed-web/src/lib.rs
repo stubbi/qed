@@ -115,6 +115,7 @@ pub fn app(st: Shared) -> Router {
             get(accounts::recover_page).post(accounts::recover),
         )
         .route("/workspace/account", get(accounts::settings))
+        .route("/workspace/account/password", post(accounts::enroll))
         .route("/workspace/account/tokens", post(accounts::create_token))
         .route(
             "/workspace/account/recovery",
@@ -432,3 +433,4 @@ async fn security_headers(req: Request, next: Next) -> Response {
     );
     r
 }
+
