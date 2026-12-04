@@ -30,6 +30,7 @@ parser.add_argument("out")
 parser.add_argument("axe_js", type=Path)
 parser.add_argument("--quick", action="store_true")
 parser.add_argument("--native-only", action="store_true")
+parser.add_argument("--allow-http-loopback", action="store_true")
 parser.add_argument("--token-file", type=Path)
 parser.add_argument("--draft", type=uuid.UUID)
 parser.add_argument("--release", type=uuid.UUID)
@@ -39,6 +40,23 @@ args = parser.parse_args()
 
 base, out = args.base_url.rstrip("/"), args.out
 if args.native_only:
+    origin = urllib.parse.urlsplit(base)
+    if (
+        origin.hostname is None
+        or origin.username is not None
+        or origin.password is not None
+        or origin.path
+        or origin.query
+        or origin.fragment
+    ):
+        parser.error("use an origin without credentials, path, query or fragment")
+    local_http = (
+        args.allow_http_loopback
+        and origin.scheme == "http"
+        and origin.hostname in {"localhost", "127.0.0.1", "::1"}
+    )
+    if origin.scheme != "https" and not local_http:
+        parser.error("use HTTPS for a test token, or enable loopback HTTP for local testing")
     if not all((args.token_file, args.draft, args.release, args.theorem, args.collection)):
         parser.error("--native-only requires --token-file, --draft, --release, --theorem and --collection")
     if not re.fullmatch(r"/c/[a-z0-9-]+/[a-z0-9-]+/[A-Za-z0-9.-]+", args.collection):
@@ -109,7 +127,7 @@ LONG = "Edge.Algebra.Order.Lattice.Complete.Supremum.Distributive.Infinite.Frame
 STRETCH = """(long) => {
   const set = (sel) => document.querySelectorAll(sel).forEach(e => { e.textContent = long; });
   set('.crumbs li:last-child span'); set('.section > header h2'); set('main h1');
-  set('main pre[aria-label="Lean statement"]');
+  set('main pre[aria-label="Lean statement"]'); set('.proof-graph code');
   return document.documentElement.scrollWidth - window.innerWidth;
 }"""
 
@@ -118,6 +136,34 @@ FOCUS = """() => {
   const s = getComputedStyle(el);
   return (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) >= 2) ? 'ok' : ('no ring on ' + el.tagName);
 }"""
+
+NATIVE_TARGETS = """() => {
+  const selectors = 'a[href], button, input, select, textarea, summary, [tabindex="0"]';
+  const visible = [...document.querySelectorAll(selectors)].filter(el =>
+    el.tabIndex >= 0 && !el.matches(':disabled') && el.getClientRects().length &&
+    getComputedStyle(el).visibility === 'visible');
+  const targets = visible.filter(el => el.closest('main'));
+  for (const [i, el] of targets.entries()) el.dataset.keyboardTest = String(i);
+  return {total: visible.length, main: targets.length};
+}"""
+
+def check_native_keyboard(page):
+    counts = page.evaluate(NATIVE_TARGETS)
+    seen, errors = set(), []
+    for _ in range(counts["total"] + 2):
+        page.keyboard.press("Tab")
+        target = page.evaluate("() => document.activeElement?.dataset.keyboardTest")
+        if target is None or target in seen:
+            continue
+        seen.add(target)
+        focus = page.evaluate(FOCUS)
+        if focus != "ok":
+            errors.append(focus)
+        if len(seen) == counts["main"]:
+            break
+    if len(seen) != counts["main"]:
+        errors.append(f"reached {len(seen)} of {counts['main']} native keyboard targets")
+    return errors
 
 with sync_playwright() as p:
     b = p.chromium.launch(executable_path="/usr/bin/google-chrome", args=["--no-sandbox"])
@@ -130,6 +176,10 @@ with sync_playwright() as p:
                 if page.url != base + "/workspace":
                     sys.exit("The workspace redirected before sign-in.")
                 token_input = page.get_by_label("QED access token", exact=True)
+                action = token_input.evaluate("input => input.form?.action")
+                method = token_input.evaluate("input => input.form?.method")
+                if action != base + "/workspace/sign-in" or method != "post":
+                    sys.exit("The sign-in form did not point to the expected workspace endpoint.")
                 token_input.fill(token)
                 token_input.press("Enter")
                 page.get_by_text("Signed in as", exact=False).wait_for()
@@ -151,11 +201,15 @@ with sync_playwright() as p:
                 if r["h1"] != 1:
                     failures.append(f"{name} {w} {theme}: {r['h1']} h1 elements")
                 if w in (390, 1280):
-                    page.keyboard.press("Tab")
-                    page.keyboard.press("Tab")
-                    f = page.evaluate(FOCUS)
-                    if f != "ok":
-                        failures.append(f"{name} {w} {theme}: focus {f}")
+                    if args.native_only:
+                        for error in check_native_keyboard(page):
+                            failures.append(f"{name} {w} {theme}: {error}")
+                    else:
+                        page.keyboard.press("Tab")
+                        page.keyboard.press("Tab")
+                        f = page.evaluate(FOCUS)
+                        if f != "ok":
+                            failures.append(f"{name} {w} {theme}: focus {f}")
                 if w in (390, 1280):
                     page.add_script_tag(content=axe)
                     res = page.evaluate("""async () => { const r = await axe.run(document, {runOnly: {type: 'tag', values: ['wcag2a','wcag2aa','wcag21a','wcag21aa','wcag22aa']}}); return r.violations.map(v => v.id + ' (' + v.impact + '): ' + v.nodes.slice(0,3).map(n => n.target.join(' ')).join(' | ')); }""")

@@ -231,7 +231,8 @@ python3 -I crates/qed-web/tests/e2e/check_site.py http://127.0.0.1:8791 /tmp/sho
 Run the native release smoke against the held verifier before browser qualification.
 Use its author account and the verified draft and release IDs, plus one theorem and
 a published collection containing that revision. The browser check reads existing
-records after sign-in.
+records after sign-in. Use an HTTPS origin. For a local loopback server, pass
+`--allow-http-loopback` to test over HTTP.
 
 ```sh
 python3 -I crates/qed-web/tests/e2e/check_site.py "$QED_BASE_URL" /tmp/qed-shots \
