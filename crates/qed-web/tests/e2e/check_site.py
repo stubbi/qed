@@ -17,6 +17,7 @@ light and dark. Credentials stay in memory and are masked in screenshots.
 Exit status 1 if any page fails a check. Needs Playwright for Python and Chrome.
 """
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ import re
 import secrets
 import stat
 import sys
+from tempfile import TemporaryDirectory
 import urllib.parse
 import urllib.request
 import uuid
@@ -41,6 +43,10 @@ mode.add_argument("--native-only", action="store_true",
 mode.add_argument("--account-flow", action="store_true",
                   help="create one disposable account and test account forms on a held deployment")
 parser.add_argument("--allow-http-loopback", action="store_true")
+parser.add_argument("--loopback-tls-port", type=int,
+                    help="map https://qed.so to this unprivileged loopback bridge port")
+parser.add_argument("--loopback-tls-spki",
+                    help="one base64 SHA-256 SPKI fingerprint from the loopback bridge")
 parser.add_argument("--token-file", type=Path)
 parser.add_argument("--draft", type=uuid.UUID)
 parser.add_argument("--release", type=uuid.UUID)
@@ -50,6 +56,23 @@ args = parser.parse_args()
 
 base, out = args.base_url.rstrip("/"), args.out
 private_mode = args.native_only or args.account_flow
+loopback_tls = args.loopback_tls_port is not None or args.loopback_tls_spki is not None
+chrome_args = ["--no-sandbox"]
+if loopback_tls:
+    if (
+        not private_mode
+        or base != "https://qed.so"
+        or args.allow_http_loopback
+        or args.loopback_tls_port is None
+        or not 1024 <= args.loopback_tls_port <= 65535
+        or not re.fullmatch(r"[A-Za-z0-9+/]{43}=", args.loopback_tls_spki or "")
+    ):
+        parser.error("held TLS requires private mode, https://qed.so, a loopback port and exactly one SPKI fingerprint")
+    chrome_args += [
+        "--no-proxy-server",
+        f"--host-resolver-rules=MAP qed.so 127.0.0.1:{args.loopback_tls_port}",
+        f"--ignore-certificate-errors-spki-list={args.loopback_tls_spki}",
+    ]
 if private_mode:
     origin = urllib.parse.urlsplit(base)
     if (
@@ -400,8 +423,25 @@ def test_account_flow(browser):
         context.close()
 
 
-with sync_playwright() as p:
-    b = p.chromium.launch(executable_path="/usr/bin/google-chrome", args=["--no-sandbox"])
+@contextmanager
+def chrome_tmp():
+    if not loopback_tls:
+        yield
+        return
+    with TemporaryDirectory(prefix="qed-held-chrome-") as directory:
+        previous = os.environ.get("TMPDIR")
+        # Playwright creates its Chromium user-data directory under this driver temp directory.
+        os.environ["TMPDIR"] = directory
+        try:
+            yield
+        finally:
+            if previous is None:
+                del os.environ["TMPDIR"]
+            else:
+                os.environ["TMPDIR"] = previous
+
+with chrome_tmp(), sync_playwright() as p:
+    b = p.chromium.launch(executable_path="/usr/bin/google-chrome", args=chrome_args)
     session = None
     if args.account_flow:
         test_account_flow(b)
