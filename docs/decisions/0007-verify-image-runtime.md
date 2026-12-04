@@ -1,6 +1,6 @@
-# 0007: The verify image runs on Debian as uid 65534 and is released when its inputs change
+# 0007 The verify image runs on Debian and tracks its inputs
 
-Status: proposed, 3 Dec 2026. Visibility decided by the owner, 3 Dec 2026: private.
+Status: proposed, 3 Dec 2026. Public verifier image confirmed 4 Dec 2026.
 
 ## Context
 
@@ -44,36 +44,35 @@ even one that changes only the site, every release would look like a new verifie
    hand-off sends exactly the images the release published.
 4. Nothing else departs from AGENTS.md. The image holds no secret, its build context is what
    `.dockerignore` lets in, and it is signed and attested like the others.
-5. The image stays private, like `qed-web` and `qed-worker`. Step and `collect` pods name the
-   Secret `QED_VERIFY_PULL_SECRET` gives in `imagePullSecrets` (`pod_spec` in
-   `crates/qed-worker/src/kube/spec.rs`); unset, they name none. The worker does not start when
-   the value is not a Kubernetes Secret name. Only the kubelet uses the Secret: no volume,
-   environment variable or container of the pod holds it, and step pods still mount no service
-   account token.
+5. The verifier image is public. For deployments using authenticated registries, step and
+   `collect` pods support a pull Secret. When the worker has `QED_VERIFY_PULL_SECRET` set, it
+   validates the Secret name and adds it to each pod's `imagePullSecrets`
+   (`crates/qed-worker/src/kube/spec.rs`). The kubelet uses the credential. Step containers
+   receive neither the credential nor a service account token.
 
 `test_pipeline.py` lists this departure (`RUNTIMES`) with this record; another image cannot take it
 without a record of its own. It also checks that `VERIFY_PATHS` covers the verifier's workspace
 crates and fails when one of them gains an untracked workspace dependency.
 
-## Visibility: private
+## Registry visibility and production admission
 
-This record recommended a public image. The owner decided to keep `ghcr.io/stubbi/qed-verify`
-private. Pulling it then takes a credential:
+An earlier revision of this record described a private verifier package. The owner chose public
+verifier and environment images in the [go-live decision](https://github.com/stubbi/qed/issues/39).
+On 4 Dec 2026 GitHub reported public visibility for the verifier package and GHCR returned the
+manifest for the digest pinned in production to an anonymous request. The digest was
+`sha256:feee302f84b8b6474bc77949e0315af85131f8c9c8acdc1f12d2abafa22c5101`.
 
-- stubbi/cloud adds a `kubernetes.io/dockerconfigjson` Secret to namespace `qed-verify` from a
-  1Password item, raises the namespace's quota from `secrets: '0'` to `'1'`, and sets
-  `QED_VERIFY_PULL_SECRET` on the worker to the Secret's name. Its admission policy can also
-  require that `imagePullSecrets` names that Secret and no other.
-- The worker's own pod, in namespace `qed`, pulls the image for its read-only mount of `/opt`
-  (ADR 0008) with the `ghcr-pull` Secret it names already.
-- Without the Secret, a step pod cannot pull the image. It waits in `ImagePullBackOff` until its
-  Job's deadline, ten minutes past the step's time limit, and the step faults with the reason
-  "time limit" (`start_failure` in `crates/qed-worker/src/kube/cluster.rs` gives image pulls
-  time).
+The `stubbi/cloud` runbook still describes `qed-verify-pull` as a registry requirement. The worker
+passes that Secret name to step and `collect` pods because the current admission policy requires
+it. The worker's pod uses `ghcr-pull` for its image pulls, including the verifier image volume
+that supplies `/opt` (ADR 0008). Updating those settings and qualifying image pulls on a fresh
+node belong to the GitOps rollout. The production boundary uses an image pinned by digest, the
+`gvisor-qed` RuntimeClass and the step pod's admission and network policies.
 
-### Reproducing a verdict without the image
+## Reproducing a verdict
 
-Three things are public, and none needs the image:
+Use the digest in the attestation to retrieve the published verifier image. The attestation
+also records the inputs needed for an independent reproduction:
 
 1. **The attestation's recorded inputs.** `/v/<id>/attestation.json` and the log's public mirror
    hold the subject's file hashes, or its repository and commit; the toolchain and `lean_githash`;
@@ -87,42 +86,23 @@ Three things are public, and none needs the image:
    (`deploy/verify/environments`). Anyone who downloads the same release can compare each file's
    SHA-256 with `environment.tools`.
 3. **The source build.** The image's tag, `main-<UTC yyyymmddhhmmss>-<7-char commit>`, names the
-   commit it was built from. At that commit, `scripts/build-image.sh verify <commit> <tag> load`
-   builds the same Dockerfile. Without Docker, `cargo build --locked --release -p qed-verify` and
-   `deploy/lean/build.sh` build the two programs QED wrote, and lean4lean builds from its pinned
-   commit. A witness then runs `qed-verify witness run` with an environment file for its own
-   machine, and QED compares the two runs (docs/verification.md, "Witnesses").
+   commit it was built from. With access to the source repository, check out that commit and
+   run `scripts/build-image.sh verify <commit> <tag> load`. The script builds the same Dockerfile.
+   For a local build, `cargo build --locked --release -p qed-verify` and `deploy/lean/build.sh`
+   build QED's tools. Build lean4lean from its pinned commit. A witness then runs
+   `qed-verify witness run` with an environment file for its machine (docs/verification.md,
+   "Witnesses").
 
-QED compares a witness's run step by step and hash by hash: each verdict, each export, the
-declaration digest. Agreement therefore does not need identical binaries. Not checked: whether a
-rebuild gives the same image digest, or the same bytes of `qed-export` and lean4lean.
-
-"Evidence anyone can check" (AGENTS.md, principle 4) stays true. The attestation, the signed log
-and its Rekor anchors need no image. The reproduction commands on a run's page use Lean's release
-and the project's repository (`reproduce` in `crates/qed-web/src/pages/run.rs`).
-
-### What a private image costs
-
-- Nobody outside QED can run the exact bytes an attestation names. A witness's `qed-verify`,
-  `qed-export` and v4.33.1 lean4lean are its own builds, and their hashes may differ from QED's.
-  Agreement then rests on outputs and verdicts.
-- The signature and the SBOM attestation are stored with the image in its package, so they are
-  private too. An outsider cannot run `cosign verify` on the image an attestation names.
-- While stubbi/qed is private, only people with access to it can build from source. Until the
-  repository is public, others can check the log, the seals, the toolchain and kernel hashes, and
-  Lean's own checker on a project. They cannot run QED's pipeline.
-- A registry credential sits in `qed-verify`, the namespace where submitted code runs. No pod there
-  can read it. The kubelet of each QED Lean node fetches it, so code that escapes gVisor onto a node
-  can reach it. The `ghcr-pull` item reads every package of the account (docs/deployment.md, owner
-  step 5). The credential for `qed-verify` should read no more than ghcr.io requires.
-- stubbi/cloud carries one Secret, a quota change and a worker setting that a public image would not
-  need.
+QED compares a witness's verdicts, export hashes and declaration digest. This checks agreement
+on the observed outputs. The witness can build its own tools. Run pages link to the attestation
+and provide reproduction commands for the subject (`reproduce` in
+`crates/qed-web/src/pages/run.rs`).
 
 ## Consequences
 
 - The image is about 7 GB unpacked: the two Lean toolchains (2.9 GB and 3.1 GB, measured on the
   same release tarballs unpacked), lean4lean and the two `qed-export` builds (about 0.24 GB each).
-  A QED Lean node pulls it once after it boots, with the pull secret. CI and the Images workflow
+  A QED Lean node pulls it on its first use. CI and the Images workflow
   delete preinstalled software from the runner first (`scripts/free-runner-disk.sh`).
 - An attestation's verify image changes only when the verifier's inputs change.
 - While a release's hand-off fails (the owner steps in docs/deployment.md are not done), the last
