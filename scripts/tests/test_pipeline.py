@@ -235,7 +235,13 @@ class HandOff(unittest.TestCase):
         self.assertIn("gh api --method POST repos/stubbi/cloud/actions/workflows/image-handoff.yaml/dispatches", run)
         self.assertIn("-f ref=main ", run)
         self.assertEqual(set(re.findall(r"inputs\[(\w+)\]", run)), {"app", "image", "digest", "tag"})
-        self.assertIn("inputs[app]=qed", run)
+        for field, value in {
+            "app": "qed",
+            "image": "ghcr.io/stubbi/qed-$name",
+            "digest": "$digest",
+            "tag": "$TAG",
+        }.items():
+            self.assertIn(f"inputs[{field}]={value}", run)
 
     def test_waits_for_the_publish_job_to_succeed(self):
         self.assertEqual(self.job["needs"], "publish")
