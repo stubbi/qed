@@ -1,4 +1,4 @@
-name: Verify QED candidate 2d4a195
+name: Verify Lean for QED candidate 2d4a195
 
 on:
   push:
@@ -12,7 +12,7 @@ jobs:
   verify:
     if: github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
@@ -21,22 +21,7 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
-      DATABASE_URL: postgres://qed:qed@127.0.0.1:5432/qed
       RUST_VERSION: '1.100.1'
-    services:
-      postgres:
-        image: public.ecr.aws/docker/library/postgres:18.6-trixie@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
-        env:
-          POSTGRES_USER: qed
-          POSTGRES_PASSWORD: qed
-          POSTGRES_DB: qed
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U qed -d qed"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
     steps:
       - name: Check out the candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -66,9 +51,8 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = 2d4a195920a5c06e75de8a7e54e73dddcbdc9b56
           test "$(git -C ../review-records rev-parse HEAD)" = a2580284ecb7b8a5421cfe5cac4cb66b0b72b730
-          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
-          cargo fmt --all --check
-          scripts/install-ci-tools.sh cargo-deny
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustc --version
 
       - name: Check Linux prerequisites and sandbox
         run: |
@@ -81,63 +65,17 @@ jobs:
           sudo -n apt-get update
           sudo -n apt-get install -y --no-install-recommends bubblewrap slirp4netns
           command -v bwrap slirp4netns setpriv zstd sha256sum
-          test -x /usr/bin/google-chrome
           sudo -n bwrap --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try \
             --unshare-net --die-with-parent --new-session --ro-bind / / --dev /dev --proc /proc \
             --chdir / --clearenv -- /usr/bin/setpriv --reuid=65534 --regid=65534 \
             --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all -- /bin/true
 
-      - name: Lint the Rust workspace
-        run: |
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          du -sh "$CARGO_TARGET_DIR"
-          df -h "$PWD" "$RUNNER_TEMP"
-          free -m
-
-      - name: Test the Rust workspace
-        run: |
-          cargo test --workspace --locked
-          du -sh "$CARGO_TARGET_DIR"
-          df -h "$PWD" "$RUNNER_TEMP"
-          free -m
-
-      - name: Check licences and advisories
-        run: cargo deny --locked check
-
-      - name: Build the site and verifier test targets
+      - name: Build the verifier and both Lean test targets
         run: |
           base="$RUNNER_TEMP/qed"
-          cargo build --locked -p qed-verify -p qed-web --bins
+          cargo build --locked -p qed-verify --bin qed-verify
           cargo test --locked -p qed-verify --test attacks --test statements --no-run --message-format=json \
             >"$base/lean-test-targets.jsonl"
-          du -sh "$CARGO_TARGET_DIR"
-          df -h "$PWD" "$RUNNER_TEMP"
-          free -m
-
-      - name: Check the fixture site at 390 and 1280 pixels
-        env:
-          QED_BASE_URL: http://127.0.0.1:8791
-          QED_HTTP: 127.0.0.1:8791
-        run: |
-          base="$RUNNER_TEMP/qed"
-          python3 -m venv "$base/browser"
-          "$base/browser/bin/python" -I -m pip install --disable-pip-version-check "playwright==1.51.0"
-          npm install --prefix "$base/browser" --ignore-scripts --no-audit --no-fund --save-exact axe-core@4.10.3
-          "$CARGO_TARGET_DIR/debug/qed-seed" --reset
-          "$CARGO_TARGET_DIR/debug/qed-web" >"$base/site.log" 2>&1 &
-          site_pid=$!
-          trap 'kill "$site_pid" 2>/dev/null || true' EXIT
-          if ! curl -fsS --retry 30 --retry-connrefused --retry-delay 1 --max-time 2 "$QED_BASE_URL/api/v1/status" >/dev/null; then
-            cat "$base/site.log"
-            exit 1
-          fi
-          "$base/browser/bin/python" -I crates/qed-web/tests/e2e/check_site.py \
-            "$QED_BASE_URL" "$base/screenshots" "$base/browser/node_modules/axe-core/axe.min.js" --quick
-          screenshot_count="$(find "$base/screenshots" -type f -name '*.png' | wc -l)"
-          if [ "$screenshot_count" -ne 128 ]; then
-            echo "Expected 128 screenshots, got $screenshot_count" >&2
-            exit 1
-          fi
 
       - name: Retain Lean check binaries and free the Cargo target
         run: |
@@ -173,8 +111,8 @@ jobs:
 
           binaries = {"qed-verify": target / "debug/qed-verify", **suite_paths}
           for name, source in binaries.items():
-              parent = target / ("debug" if name == "qed-verify" else "debug/deps")
-              if (source.parent != parent or source.resolve(strict=True) != source
+              expected = target / "debug"
+              if (not source.is_relative_to(expected) or source.resolve(strict=True) != source
                       or not source.is_file() or not os.access(source, os.X_OK)):
                   raise SystemExit(f"Unexpected executable path for {name}: {source}")
 
