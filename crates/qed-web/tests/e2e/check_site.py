@@ -174,7 +174,7 @@ def production_pages(request):
     return {
         "home": "/", "projects": "/p", "sources": "/s", "fields": "/f",
         "revision": release, "theorem-connections": f"{release}/theorems/{proof}",
-        "search": f"/search?q={proof}&partial=1", "search-empty": "/search",
+        "search": f"/search?q={proof}", "search-empty": "/search",
         "log": "/log", "log-entry": f"/log/{seq}", "submit": "/submit",
         "workspace-sign-in": "/workspace",
         "cli": "/cli", "about": "/about", "api": "/api", "mcp": "/mcp",
@@ -584,6 +584,10 @@ with chrome_tmp(), sync_playwright() as p:
                                     or not response.headers.get("content-type", "").startswith("text/html")):
                                 failures.append(f"{name} {width} {theme}: expected HTTP {status} HTML without a redirect")
                                 continue
+                            if name == "search":
+                                theorem_link = page.locator(f'main a[href="{pages["theorem-connections"]}"]')
+                                if theorem_link.count() == 0:
+                                    failures.append(f"{name} {width} {theme}: missing the exact published theorem link")
                         if args.native_only and (
                             not response or response.status != 200 or page.url != base + path
                         ):

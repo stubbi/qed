@@ -261,11 +261,13 @@ python3 -I crates/qed-web/tests/e2e/check_site.py https://qed.so "$QED_SHOTS" \
 ```
 
 The script uses the public release API to find a listed theorem in that
-exact revision. Pass `--theorem` to select a particular listed name. It
+exact revision. Use the current release of its project so public search
+can find it. Pass `--theorem` to select a particular listed name. It
 visits that revision, its theorem connections and a public log entry, along with the
 public indices, search, sign-in and documentation pages at 390 and 1280 px in
 both themes. Every page must return its expected HTTP status without
-a redirect and pass the layout, focus and axe checks. The run uses no
+a redirect and pass the layout, focus and axe checks. Search must link
+to the selected theorem in that exact revision. The run uses no
 account credentials and writes screenshots to `QED_SHOTS`.
 
 On macOS, pass the installed Chrome binary with

@@ -16,7 +16,7 @@ RELEASE = "00000000-0000-4000-8000-000000000001"
 
 
 class ProductionBrowserTest(unittest.TestCase):
-    def run_check(self, *, withdrawn=False, reject=None, options=()):
+    def run_check(self, *, withdrawn=False, reject=None, search_link=True, options=()):
         playwright = MagicMock()
         request = playwright.request.new_context.return_value
         reply = MagicMock()
@@ -35,6 +35,7 @@ class ProductionBrowserTest(unittest.TestCase):
         browser = playwright.chromium.launch.return_value
         context = browser.new_context.return_value
         page = context.new_page.return_value
+        page.locator.return_value.count.return_value = int(search_link)
         visited = []
 
         def goto(url, **_):
@@ -77,6 +78,10 @@ class ProductionBrowserTest(unittest.TestCase):
         code, output, visited, playwright = self.run_check(options=("--chrome-executable", executable))
         self.assertEqual(code, 0)
         self.assertEqual(visited.count(f"/r/{RELEASE}/theorems/Smoke.%C3%A9%27x"), 4)
+        self.assertEqual(visited.count("/search?q=Smoke.%C3%A9%27x"), 4)
+        playwright.chromium.launch.return_value.new_context.return_value.new_page.return_value.locator.assert_called_with(
+            f'main a[href="/r/{RELEASE}/theorems/Smoke.%C3%A9%27x"]',
+        )
         self.assertEqual(visited.count("/no/such/page"), 4)
         self.assertEqual(visited.count("/log/71"), 4)
         self.assertIn("0 problems", output)
@@ -98,6 +103,11 @@ class ProductionBrowserTest(unittest.TestCase):
         code, output, _, _ = self.run_check(reject=ORIGIN + "/")
         self.assertEqual(code, 1)
         self.assertIn("expected HTTP 200 HTML without a redirect", output)
+
+    def test_search_must_link_to_the_exact_release(self):
+        code, output, _, _ = self.run_check(search_link=False)
+        self.assertEqual(code, 1)
+        self.assertEqual(output.count("missing the exact published theorem link"), 4)
 
     def test_rejects_withdrawn_or_unlisted_evidence(self):
         for settings in ({"withdrawn": True}, {"options": ("--theorem", "Private")}):
