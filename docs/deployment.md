@@ -130,9 +130,9 @@ the production check reads `commit`, which is all it needs.
 
 ## CLI releases
 
-The public [CLI download page](https://qed.so/cli) links to the assets for the Cargo
-workspace version. The archives install without a Git checkout, Rust or Lean. They
-contain a native executable and the licence for Linux (x86-64 and ARM64, glibc
+The public [CLI download page](https://qed.so/cli) links to an independently selected,
+published CLI version. The archives install without a Git checkout, Rust or Lean. They
+contain a native executable and licence notices for Linux (x86-64 and ARM64, glibc
 2.35 or later), macOS (Intel and Apple silicon) and Windows (x86-64).
 
 On a pull request, the CLI archives workflow builds each archive, extracts it into
@@ -142,25 +142,37 @@ Lean proof. For a release, dispatch **CLI release** on `main` with the Cargo
 version after the merged commit's CI succeeds. The existing main gate checks the
 exact revision again before publication.
 
-The CLI release workflow uses the first-party `actions/upload-artifact` and
-`actions/download-artifact` actions to pass archives from the read-only platform
-jobs to the signing job. Add those actions to the repository Actions allowlist
-with the pinned commit SHAs in `.github/workflows/cli-release.yaml` before dispatch.
+Before the first dispatch, the repository owner needs to configure:
+
+1. **Settings → General → Releases**. Enable release immutability.
+2. **Settings → Actions → General → Actions permissions**. Add
+   `actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f` and
+   `actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c` to the
+   allowlist. The release workflow uses these pins to transfer the platform
+   archives from read-only build jobs to the signing job.
+3. **Settings → Secrets and variables → Actions → Variables**. Set the repository
+   variable `QED_CLI_IMMUTABLE_RELEASES` to `enabled` after enabling the setting.
+   The workflow requires this owner confirmation and reads the published release's
+   immutable status with its existing token. Remove the variable if the setting changes.
 
 The workflow publishes `cli-v<version>` with the five archives, `release.json`
 with the workspace version and full source commit, `SHA256SUMS` covering all six
 files and a Sigstore bundle for the checksum manifest. It verifies the signature
-before publishing. Download verification uses the workflow's identity on `main`
-and GitHub Actions' OIDC issuer. Publish new versions instead of replacing existing
-tags or assets. If an attempted release left a draft, inspect its source commit
-and assets before clearing the draft and retrying.
+before creating the tag at the approved commit and publishing the completed draft.
+It checks the published release's immutable state and the tag's source commit.
+Download verification uses the workflow's identity on `main` and GitHub Actions'
+OIDC issuer. Use a new version for each release. If an attempt leaves a draft or
+tag, inspect the source commit and publication state before clearing the draft and
+unpublished tag for a retry.
 
-A version bump changes the versioned download links on `/cli`. Coordinate the
-release and web deployment so these links have public artifacts when announced.
-Before announcing CLI availability, anonymously download the artifacts linked
-from `/cli` and run `scripts/smoke-native-release.sh` against qed.so with
-`QED_BIN` pointing to the verified binary. The downloadable archive signature
-proves its origin and integrity and is separate from OS publisher signing.
+After the workflow passes, check anonymous downloads and signature verification.
+Run `scripts/smoke-native-release.sh` against qed.so with `QED_BIN` pointing to
+the verified binary. Then update `PUBLISHED_CLI_VERSION` in
+`crates/qed-web/src/pages/docs.rs` to direct `/cli` to that release. The page
+keeps serving the previous release across Cargo version changes. While the pin
+is empty, the page directs researchers to browser submission. The downloadable
+archive signature proves its origin and integrity and is separate from OS
+publisher signing.
 
 ## qed-verify, the second step
 

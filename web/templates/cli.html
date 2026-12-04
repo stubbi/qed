@@ -3,26 +3,29 @@
 <article class="stack-l">
   <header class="stack">
     <h1>QED CLI</h1>
+    {% if release.is_some() %}
     <p>Download the CLI to submit Lean proofs and follow verification from your terminal.</p>
+    {% endif %}
   </header>
 
+  {% if let Some(release) = release %}
   <section class="section stack" aria-labelledby="cli-download">
-    <h2 id="cli-download">Download {{ version }}</h2>
+    <h2 id="cli-download">Download {{ release.version }}</h2>
     <ul>
-      <li><a href="{{ assets }}/qed-{{ version }}-aarch64-apple-darwin.tar.gz">macOS · Apple silicon</a></li>
-      <li><a href="{{ assets }}/qed-{{ version }}-x86_64-apple-darwin.tar.gz">macOS · Intel</a></li>
-      <li><a href="{{ assets }}/qed-{{ version }}-x86_64-unknown-linux-gnu.tar.gz">Linux · x86-64</a></li>
-      <li><a href="{{ assets }}/qed-{{ version }}-aarch64-unknown-linux-gnu.tar.gz">Linux · ARM64</a></li>
-      <li><a href="{{ assets }}/qed-{{ version }}-x86_64-pc-windows-msvc.zip">Windows · x86-64</a></li>
+      <li><a href="{{ release.assets }}/qed-{{ release.version }}-aarch64-apple-darwin.tar.gz">macOS · Apple silicon</a></li>
+      <li><a href="{{ release.assets }}/qed-{{ release.version }}-x86_64-apple-darwin.tar.gz">macOS · Intel</a></li>
+      <li><a href="{{ release.assets }}/qed-{{ release.version }}-x86_64-unknown-linux-gnu.tar.gz">Linux · x86-64</a></li>
+      <li><a href="{{ release.assets }}/qed-{{ release.version }}-aarch64-unknown-linux-gnu.tar.gz">Linux · ARM64</a></li>
+      <li><a href="{{ release.assets }}/qed-{{ release.version }}-x86_64-pc-windows-msvc.zip">Windows · x86-64</a></li>
     </ul>
     <p>Built and tested on macOS 15, Ubuntu 22.04 and Windows Server 2025. Linux requires glibc 2.35 or later.</p>
-    <p>Downloads are public. The archive contains the executable and its licence.</p>
+    <p>Downloads are public. The archive contains the executable and licence notices.</p>
   </section>
 
   <section class="section stack" aria-labelledby="cli-install">
     <h2 id="cli-install">Verify and run</h2>
     <ol>
-      <li>Download <a href="{{ assets }}/SHA256SUMS">SHA256SUMS</a> and its <a href="{{ assets }}/SHA256SUMS.sigstore.json">Sigstore signature bundle</a> to the same folder as the archive. With <a href="https://docs.sigstore.dev/cosign/system_config/installation/">Cosign installed</a>, verify the signed manifest from that folder.
+      <li>Download <a href="{{ release.assets }}/SHA256SUMS">SHA256SUMS</a> and its <a href="{{ release.assets }}/SHA256SUMS.sigstore.json">Sigstore signature bundle</a> to the same folder as the archive. With <a href="https://docs.sigstore.dev/cosign/system_config/installation/">Cosign installed</a>, verify the signed manifest from that folder.
         <pre class="cmd" tabindex="0"><code>cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity https://github.com/stubbi/qed/.github/workflows/cli-release.yaml@refs/heads/main --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS</code></pre>
       </li>
       <li>Compare your archive's SHA-256 with the line in the verified manifest matching its filename. Replace <code>ARCHIVE</code> with the downloaded filename.
@@ -32,7 +35,7 @@
           <li>Windows PowerShell <code>Get-FileHash -Algorithm SHA256 "ARCHIVE"</code></li>
         </ul>
       </li>
-      <li>Extract the verified archive. On macOS or Linux, run <code>tar -xzf "ARCHIVE"</code> and <code>./qed --version</code>. In PowerShell, run <code>Expand-Archive "ARCHIVE" -DestinationPath qed-cli</code> and <code>.\qed-cli\qed.exe --version</code>.</li>
+      <li>Extract the verified archive into a new directory. On macOS or Linux, run <code>mkdir qed-cli &amp;&amp; tar -xzf "ARCHIVE" -C qed-cli</code> and <code>./qed-cli/qed --version</code>. In PowerShell, run <code>Expand-Archive "ARCHIVE" -DestinationPath qed-cli</code> and <code>.\qed-cli\qed.exe --version</code>.</li>
       <li>Put the executable in a folder on your <code>PATH</code> to use <code>qed</code> from any directory.</li>
     </ol>
   </section>
@@ -43,5 +46,8 @@
     <pre class="cmd" tabindex="0"><code>qed push --project my-proof Proof.lean --toolchain leanprover/lean4:v4.36.0 --token-file qed-token</code></pre>
     <p>Use your proof's Lean version. <a href="/submit.md">Follow the draft and publish a passing verification</a>.</p>
   </section>
+  {% else %}
+  <p>The first signed CLI release is being prepared. <a href="/workspace">Submit a proof in your browser</a>.</p>
+  {% endif %}
 </article>
 {% endblock %}

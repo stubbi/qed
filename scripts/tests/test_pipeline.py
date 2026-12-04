@@ -147,6 +147,8 @@ class Actions(unittest.TestCase):
         self.assertEqual(gate["env"]["SHA"], "${{ github.sha }}")
         self.assertEqual(set(json.loads(gate["env"]["REQUIRED_JOBS"])), ci_job_names())
         self.assertTrue(download["uses"].startswith("actions/download-artifact@"))
+        self.assertEqual(steps(publish)[-1]["env"]["QED_CLI_IMMUTABLE_RELEASES"],
+                         "${{ vars.QED_CLI_IMMUTABLE_RELEASES }}")
 
     def test_caches_cannot_be_written_from_a_pull_request(self):
         for file, name, job in jobs():

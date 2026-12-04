@@ -11,19 +11,27 @@ use super::{Chrome, Meta, PageResult, html};
 use crate::state::Shared;
 use crate::util;
 
+// Set after the signed release and its anonymous downloads have been checked.
+const PUBLISHED_CLI_VERSION: Option<&str> = None;
+
+struct PublishedCli {
+    version: &'static str,
+    assets: String,
+}
+
 #[derive(Template)]
 #[template(path = "cli.html")]
-pub struct CliPage {
-    pub meta: Meta,
-    pub chrome: Chrome,
-    pub version: &'static str,
-    pub assets: String,
+struct CliPage {
+    meta: Meta,
+    chrome: Chrome,
+    release: Option<PublishedCli>,
 }
 
 pub async fn cli(State(st): State<Shared>) -> Response {
-    // qed-cli and qed-web use the same Cargo workspace version.
-    let version = env!("CARGO_PKG_VERSION");
-    let assets = format!("https://github.com/stubbi/qed/releases/download/cli-v{version}");
+    let release = PUBLISHED_CLI_VERSION.map(|version| PublishedCli {
+        version,
+        assets: format!("https://github.com/stubbi/qed/releases/download/cli-v{version}"),
+    });
     let meta = Meta::new(
         &st,
         "/cli",
@@ -35,15 +43,13 @@ pub async fn cli(State(st): State<Shared>) -> Response {
         "@type": "SoftwareApplication",
         "name": "QED CLI",
         "url": st.cfg.url("/cli"),
-        "softwareVersion": version,
         "operatingSystem": ["Linux", "macOS", "Windows"]
     }));
     html(
         &CliPage {
             meta,
             chrome: Chrome::new(&st, "", vec![]),
-            version,
-            assets,
+            release,
         },
         None,
     )

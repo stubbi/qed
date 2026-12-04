@@ -98,4 +98,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.sha }}
           VERSION: ${{ inputs.version }}
+          QED_CLI_IMMUTABLE_RELEASES: ${{ vars.QED_CLI_IMMUTABLE_RELEASES }}
         run: bash scripts/publish-cli.sh "$VERSION" "$SHA"

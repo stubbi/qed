@@ -19,6 +19,7 @@ TARGETS = (
     "aarch64-apple-darwin",
     "x86_64-pc-windows-msvc",
 )
+NOTICE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "COPYRIGHT", "UNLICENSE")
 
 
 def version():
@@ -62,25 +63,46 @@ def check(binary, directory, release):
     print(f"Checked {installed}: standalone snapshot and restore")
 
 
-def package(target, output, release):
+def dependency_notices(build_log, workspace):
+    packages = set()
+    for line in build_log.read_text(encoding="utf-8").splitlines():
+        event = json.loads(line)
+        if event["reason"] == "compiler-artifact" and "custom-build" not in event["target"]["kind"]:
+            package = Path(event["manifest_path"]).resolve().parent
+            if not package.is_relative_to(workspace):
+                packages.add(package)
+    if not packages:
+        raise SystemExit("The Cargo build recorded no third-party artifacts")
+
+    for package in sorted(packages):
+        for file in sorted(package.iterdir()):
+            if file.is_file() and file.name.upper().startswith(NOTICE_PREFIXES):
+                yield file, f"licenses/{package.name}/{file.name}"
+
+
+def package(target, output, build_log, release):
     windows = target.endswith("-msvc")
     executable = "qed.exe" if windows else "qed"
     binary = Path("target") / target / "release" / executable
-    files = (binary, Path("LICENSE"))
+    files = [
+        (binary, executable),
+        (Path("LICENSE"), "LICENSE"),
+        *dependency_notices(build_log, Path.cwd()),
+    ]
     output.mkdir(parents=True, exist_ok=True)
     archive = output / archive_name(release, target)
     with tempfile.TemporaryDirectory(prefix="qed-cli-") as work:
         directory = Path(work).resolve()
         if windows:
             with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zipped:
-                for file in files:
-                    zipped.write(file, file.name)
+                for file, name in files:
+                    zipped.write(file, name)
             with zipfile.ZipFile(archive) as zipped:
                 zipped.extractall(directory)
         else:
             with tarfile.open(archive, "w:gz") as tar:
-                for file in files:
-                    tar.add(file, arcname=file.name)
+                for file, name in files:
+                    tar.add(file, arcname=name)
             subprocess.run(
                 ["tar", "-xzf", str(archive.resolve()), "-C", str(directory)], check=True
             )
@@ -109,6 +131,7 @@ def main():
     pack = operations.add_parser("package")
     pack.add_argument("target", choices=TARGETS)
     pack.add_argument("directory", type=Path)
+    pack.add_argument("build_log", type=Path)
     pack.add_argument("--version")
     release = operations.add_parser("manifest")
     release.add_argument("directory", type=Path)
@@ -122,7 +145,7 @@ def main():
     if args.version is not None and actual != args.version:
         raise SystemExit(f"Requested version {args.version!r}, but Cargo declares {actual!r}")
     if args.operation == "package":
-        package(args.target, args.directory, actual)
+        package(args.target, args.directory, args.build_log, actual)
     else:
         manifest(args.directory, actual, args.commit)
 
