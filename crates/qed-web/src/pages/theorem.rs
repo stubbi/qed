@@ -933,7 +933,7 @@ pub fn check_commands(st: &Shared, t: &TheoremDetail, toolchain: &str, pair: boo
         let into_project = match &t.project_path {
             Some(p) => format!(
                 "# The Lake project sits in a directory of the repository\ncd {}\n",
-                quote(p)
+                quote(&format!("./{p}"))
             ),
             None => String::new(),
         };

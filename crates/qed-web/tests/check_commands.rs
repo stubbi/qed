@@ -216,7 +216,7 @@ async fn commands_build_a_project_in_its_directory() {
     .expect("a listed theorem of a project from GitHub with an attestation");
     // Recorded as the pipeline records it; the hostile part checks the quoting only, since
     // `qed_core::project::project_directory` never lets such a directory reach a run.
-    let dir = "projects/eth'; touch pwned; echo '";
+    let dir = "-projects/eth'; touch pwned; echo '";
     sqlx::query(
         "update verifications set attestation = jsonb_set(attestation, '{subject,path}', to_jsonb($2::text)) where id = $1",
     )
@@ -233,7 +233,7 @@ async fn commands_build_a_project_in_its_directory() {
     assert!(!injected, "the commands ran something else:\n{script}");
     let cd = calls
         .iter()
-        .position(|c| c == &vec!["cd".to_string(), dir.to_string()])
+        .position(|c| c == &vec!["cd".to_string(), format!("./{dir}")])
         .unwrap_or_else(|| panic!("no cd into the directory: {calls:?}"));
     let build = calls
         .iter()
