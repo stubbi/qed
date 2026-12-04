@@ -253,6 +253,8 @@ pub fn compare_names(
     solution: &Export,
     names: &[String],
     reference: &Reference,
+    challenge_names: &std::collections::BTreeSet<String>,
+    solution_names: &std::collections::BTreeSet<String>,
 ) -> Vec<(String, Result<PairVerdict, Finding>)> {
     let core = check_core(challenge, reference).and_then(|_| check_core(solution, reference));
     names
@@ -261,6 +263,12 @@ pub fn compare_names(
             let r = match &core {
                 Err(Finding::Rejected(m)) => Err(Finding::Rejected(m.clone())),
                 Err(Finding::Fault(m)) => Err(Finding::Fault(m.clone())),
+                Ok(_) if !challenge_names.contains(n) => Err(Finding::Fault(format!(
+                    "the challenge module does not declare {n}"
+                ))),
+                Ok(_) if !solution_names.contains(n) => Err(Finding::Rejected(format!(
+                    "the solution module does not declare {n}"
+                ))),
                 Ok(_) => check_same_name(challenge, solution, std::slice::from_ref(n), reference)
                     .and_then(|mut v| {
                         v.pop()
@@ -759,7 +767,30 @@ mod tests {
         let challenge = identity_export(false, "6", "4");
         let solution = identity_export(true, "6", "4");
         let names = vec!["t".to_string(), "missing".to_string()];
-        let r = compare_names(&challenge, &solution, &names, &reference);
+        let owned = std::collections::BTreeSet::from(["t".to_string()]);
+        let imported = compare_names(
+            &challenge,
+            &solution,
+            &names[..1],
+            &reference,
+            &owned,
+            &Default::default(),
+        );
+        assert!(
+            matches!(&imported[0].1, Err(Finding::Rejected(m)) if m.contains("module does not declare t"))
+        );
+        let imported_challenge = compare_names(
+            &challenge,
+            &solution,
+            &names[..1],
+            &reference,
+            &Default::default(),
+            &owned,
+        );
+        assert!(
+            matches!(&imported_challenge[0].1, Err(Finding::Fault(m)) if m.contains("challenge module does not declare t"))
+        );
+        let r = compare_names(&challenge, &solution, &names, &reference, &owned, &owned);
         assert_eq!(r.len(), 2);
         let ok = r[0].1.as_ref().expect("t matches");
         assert_eq!(ok.theorem, "t");
@@ -771,7 +802,7 @@ mod tests {
         );
         // The solution states ∀ (x : Prop), x → (x → x)... rather: a different binder body.
         let other = identity_export(true, "6", "7");
-        let r = compare_names(&challenge, &other, &names[..1], &reference);
+        let r = compare_names(&challenge, &other, &names[..1], &reference, &owned, &owned);
         assert!(
             matches!(&r[0].1, Err(Finding::Rejected(_))),
             "a different statement is rejected: {:?}",

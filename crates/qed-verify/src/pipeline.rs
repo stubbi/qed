@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 
 use crate::analysis::{self, Described, Finding, Listed, PairVerdict};
 use crate::comparator::{self, ComparatorConfig};
-use crate::env::{Environment, KernelInput, Reference};
+use crate::env::{Environment, KernelInput, KernelSpec, Reference};
 use crate::export::{Export, Kind, Limits, STANDARD_AXIOMS};
 use crate::libraries::{self, Rules};
 use crate::local::{self, Command, Outcome, Sandbox, Stage};
@@ -499,6 +499,22 @@ impl<'a> Recorder<'a> {
     }
 
     async fn skip(&mut self, name: &str, kind: StepKind, counts: bool, why: &str) {
+        let verdict = if why.starts_with("not applicable") {
+            StepVerdict::NotApplicable
+        } else {
+            StepVerdict::Skipped
+        };
+        self.unrun(name, kind, counts, verdict, why).await;
+    }
+
+    async fn unrun(
+        &mut self,
+        name: &str,
+        kind: StepKind,
+        counts: bool,
+        verdict: StepVerdict,
+        why: &str,
+    ) {
         let idx = self.next_idx();
         let rec = StepRecord {
             idx,
@@ -514,11 +530,7 @@ impl<'a> Recorder<'a> {
             peak_memory_bytes: 0,
             exit_code: None,
             signal: None,
-            verdict: if why.starts_with("not applicable") {
-                StepVerdict::NotApplicable
-            } else {
-                StepVerdict::Skipped
-            },
+            verdict,
             counts,
             reason: why.into(),
             log: None,
@@ -868,6 +880,7 @@ pub async fn run_env_replay(ctx: &Context<'_>, roots: &[String]) -> anyhow::Resu
         needs_export.then_some(export.as_path()),
         roots,
         None,
+        &[],
         &lp,
         &w.join("scratch"),
         &axioms,
@@ -920,6 +933,71 @@ fn restrict(
     Ok((path, left_out, written))
 }
 
+/// One isolated input to an export kernel. Restricted kernels can share its filtered file.
+struct KernelExport<'a> {
+    module: Option<&'a str>,
+    path: &'a Path,
+    dir: PathBuf,
+    restricted: Option<Result<(PathBuf, usize, String), String>>,
+}
+
+impl KernelExport<'_> {
+    fn arguments(
+        &mut self,
+        k: &KernelSpec,
+        limits: Limits,
+        axioms: &[String],
+        evidence: &mut BTreeMap<String, Value>,
+    ) -> Result<Vec<String>, String> {
+        mkdir(&self.dir).map_err(|e| e.to_string())?;
+        evidence.insert(
+            "export_sha256".into(),
+            json!(file_sha256(self.path).map_err(|e| e.to_string())?),
+        );
+        let checked = if k.standard_axioms_only {
+            let restriction = self
+                .restricted
+                .get_or_insert_with(|| restrict(self.path, &self.dir, limits));
+            let (path, left_out, sha) = restriction.as_ref().map_err(Clone::clone)?;
+            if *left_out > 0 {
+                evidence.insert("left_out".into(), json!(left_out));
+                evidence.insert("checked_export_sha256".into(), json!(sha));
+            }
+            path.as_path()
+        } else {
+            self.path
+        };
+        let config = self
+            .dir
+            .join(format!("{}.json", k.name.replace(['/', ' '], "-")));
+        if k.argv.iter().any(|arg| arg.contains("{config}")) {
+            let extra_axioms;
+            let allowed = if self.module.is_some() {
+                extra_axioms = read_export(self.path, limits)?
+                    .consts
+                    .into_iter()
+                    .filter(|c| c.kind == Kind::Axiom)
+                    .map(|c| c.name)
+                    .collect::<Vec<_>>();
+                &extra_axioms
+            } else {
+                axioms
+            };
+            let cfg = json!({"use_stdin": false, "export_file_path": checked,
+                "permitted_axioms": allowed, "unpermitted_axiom_hard_error": false,
+                "num_threads": 2, "nat_extension": true, "string_extension": true});
+            std::fs::write(&config, cfg.to_string()).map_err(|e| e.to_string())?;
+        }
+        Ok(k.argv
+            .iter()
+            .map(|a| {
+                a.replace("{export}", &checked.display().to_string())
+                    .replace("{config}", &config.display().to_string())
+            })
+            .collect())
+    }
+}
+
 /// Kernel steps for the exports and modules of a run. `axioms` are the axioms the kernels take as
 /// given: for a pair the three standard ones, for a project every axiom it declares, because which
 /// axioms a declaration rests on is the analysis's finding, and a kernel that refuses an axiom
@@ -931,11 +1009,31 @@ async fn kernels(
     export: Option<&Path>,
     modules: &[String],
     root: Option<&Path>,
+    challenges: &[(String, PathBuf)],
     lean_path: &str,
     scratch: &Path,
     axioms: &[String],
 ) {
-    let mut restricted: Option<Result<(PathBuf, usize, String), String>> = None;
+    let mut inputs: Vec<_> = export
+        .into_iter()
+        .map(|path| (None, path))
+        .chain(
+            challenges
+                .iter()
+                .map(|(module, path)| (Some(module.as_str()), path.as_path())),
+        )
+        .enumerate()
+        .map(|(index, (module, path))| KernelExport {
+            module,
+            path,
+            dir: if index == 0 {
+                scratch.to_path_buf()
+            } else {
+                scratch.join(format!("challenge-{index}"))
+            },
+            restricted: None,
+        })
+        .collect();
     for k in &ctx.env.kernels {
         let name = format!("kernel:{}", k.name);
         if rec.decided() {
@@ -973,7 +1071,7 @@ async fn kernels(
         outputs.insert("standard_axioms_only".into(), json!(k.standard_axioms_only));
         let cmd = match k.input {
             KernelInput::Export => {
-                let Some(export) = export else {
+                if inputs.is_empty() {
                     rec.skip(
                         &name,
                         StepKind::Kernel,
@@ -982,50 +1080,40 @@ async fn kernels(
                     )
                     .await;
                     continue;
-                };
-                if let Ok(h) = file_sha256(export) {
-                    outputs.insert("export_sha256".into(), json!(h));
                 }
-                let export: &Path = if k.standard_axioms_only {
-                    if restricted.is_none() {
-                        restricted = Some(restrict(export, scratch, ctx.limits));
-                    }
-                    match restricted.as_ref() {
-                        Some(Ok((path, left_out, sha))) => {
-                            if *left_out > 0 {
-                                outputs.insert("left_out".into(), json!(left_out));
-                                outputs.insert("checked_export_sha256".into(), json!(sha));
-                            }
-                            path.as_path()
+                let mut challenge_evidence = Vec::new();
+                let commands: Result<Vec<_>, String> = inputs
+                    .iter_mut()
+                    .map(|input| {
+                        let mut evidence = BTreeMap::new();
+                        let argv = input.arguments(k, ctx.limits, axioms, &mut evidence)?;
+                        if let Some(module) = input.module {
+                            evidence.insert("module".into(), json!(module));
+                            challenge_evidence.push(evidence);
+                        } else {
+                            outputs.extend(evidence);
                         }
-                        Some(Err(e)) => {
-                            rec.skip(
-                                &name,
-                                StepKind::Kernel,
-                                k.counts,
-                                &format!("the export could not be restricted: {e}"),
-                            )
-                            .await;
-                            continue;
-                        }
-                        None => export,
-                    }
-                } else {
-                    export
-                };
-                let config = scratch.join(format!("{}.json", k.name.replace(['/', ' '], "-")));
-                let cfg = json!({"use_stdin": false, "export_file_path": export.display().to_string(),
-                    "permitted_axioms": axioms,
-                    "unpermitted_axiom_hard_error": false, "num_threads": 2, "nat_extension": true, "string_extension": true});
-                let _ = std::fs::write(&config, serde_json::to_vec(&cfg).unwrap_or_default());
-                let argv: Vec<String> = k
-                    .argv
-                    .iter()
-                    .map(|a| {
-                        a.replace("{export}", &export.display().to_string())
-                            .replace("{config}", &config.display().to_string())
+                        Ok(argv)
                     })
                     .collect();
+                let commands = match commands {
+                    Ok(commands) => commands,
+                    Err(reason) => {
+                        rec.unrun(
+                            &name,
+                            StepKind::Kernel,
+                            k.counts,
+                            StepVerdict::Fault,
+                            &format!("could not prepare the kernel input: {reason}"),
+                        )
+                        .await;
+                        continue;
+                    }
+                };
+                if !challenge_evidence.is_empty() {
+                    outputs.insert("challenge_exports".into(), json!(challenge_evidence));
+                }
+                let argv = kernel_commands(commands);
                 let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
                 c.env = ctx.lean_env(lean_path);
                 if let Some(d) = &k.toolchain_dir {
@@ -1034,9 +1122,11 @@ async fn kernels(
                     c.env
                         .push(("PATH".into(), format!("{}/bin:/usr/bin:/bin", d.display())));
                 }
-                if let Some(dir) = export.parent() {
-                    c.ro.push(dir.to_path_buf());
-                }
+                let mounts: std::collections::BTreeSet<_> = inputs
+                    .iter()
+                    .filter_map(|input| input.path.parent().map(Path::to_path_buf))
+                    .collect();
+                c.ro.extend(mounts);
                 c.ro.push(scratch.to_path_buf());
                 c
             }
@@ -1078,11 +1168,23 @@ async fn kernels(
                     .await;
                     continue;
                 };
-                let argv: Vec<String> = k
-                    .argv
-                    .iter()
-                    .map(|a| a.replace("{root}", crate::env::ROOT_MODULE))
+                let roots: Vec<&str> = std::iter::once(crate::env::ROOT_MODULE)
+                    .chain(challenges.iter().map(|(module, _)| module.as_str()))
                     .collect();
+                if !challenges.is_empty() {
+                    outputs.insert("roots".into(), json!(roots));
+                }
+                let argv = kernel_commands(
+                    roots
+                        .iter()
+                        .map(|root| {
+                            k.argv
+                                .iter()
+                                .map(|arg| arg.replace("{root}", root))
+                                .collect()
+                        })
+                        .collect(),
+                );
                 let lp = format!("{lean_path}:{}", root.display());
                 let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
                 c.env = ctx.lean_env(&lp);
@@ -1103,6 +1205,32 @@ async fn kernels(
         )
         .await;
     }
+}
+
+/// Each process checks one independent input. Only positional references enter the shell
+/// script. The kernel and its arguments come from the trusted profile as separate arguments.
+fn kernel_commands(mut commands: Vec<Vec<String>>) -> Vec<String> {
+    if commands.len() <= 1 {
+        return commands.pop().unwrap_or_default();
+    }
+    let width = commands[0].len();
+    if width == 0 {
+        return Vec::new();
+    }
+    let arguments = (1..=width)
+        .map(|i| format!("\"${{{i}}}\""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let script =
+        format!("while [ \"$#\" -gt 0 ]; do {arguments} || exit \"$?\"; shift {width}; done");
+    let mut argv = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        script,
+        "kernel-replay".into(),
+    ];
+    argv.extend(commands.into_iter().flatten());
+    argv
 }
 
 /// Whether counted kernels read the run's compiled modules (module or fresh replay).
@@ -1750,6 +1878,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         Some(&sol_export),
         &modules,
         root.as_deref(),
+        &[],
         &sol_lp,
         &w.join("scratch"),
         &standard,
@@ -2630,9 +2759,13 @@ async fn run_project_input(
         // unchecked challenge statements alongside the solutions that declare those names.
         challenges.sort();
         check_modules(&mut rec, ctx, &challenges, &lp, ModuleCheck::Challenges).await?;
-        replay.retain(|module| challenges.binary_search(module).is_err());
     }
-    let root = check_modules(&mut rec, ctx, &replay, &lp, ModuleCheck::Replay).await?;
+    let solution_modules: Vec<_> = replay
+        .iter()
+        .filter(|module| challenges.binary_search(module).is_err())
+        .cloned()
+        .collect();
+    let root = check_modules(&mut rec, ctx, &solution_modules, &lp, ModuleCheck::Replay).await?;
     // The export step also names the project's own declarations, with their positions,
     // docstrings and binders (`--describe-out`); it runs no code the modules registered. The
     // fetched packages' modules are exported and described too: their constants are the run's,
@@ -2738,37 +2871,44 @@ async fn run_project_input(
         reference_constants = rc;
         declared_axioms = ax;
     }
-    // 5. Kernels. A module kernel replays every module the run wrote, the project's and its
-    // fetched packages', so that nothing a listed theorem rests on is taken from the run unchecked;
-    // a fresh kernel replays all they import.
+    // Export the disjoint comparator environments before replay. A challenge may occur in
+    // several configurations; each kernel needs to check its compiled module only once.
+    let comparisons_to_run: Vec<_> = configs
+        .iter()
+        .enumerate()
+        .map(|(index, (rel, cfg, sha))| CompareInputs {
+            index,
+            rel,
+            cfg,
+            config_sha256: sha,
+            built: &built,
+            lean_path: &lp,
+            project_dir: &project_dir,
+        })
+        .collect();
+    let mut challenge_exports = BTreeMap::new();
+    for x in &comparisons_to_run {
+        export_comparison(&mut rec, ctx, x).await?;
+        challenge_exports
+            .entry(x.cfg.challenge_module.clone())
+            .or_insert_with(|| x.export(w, "challenge"));
+    }
+    let challenge_exports: Vec<_> = challenge_exports.into_iter().collect();
     kernels(
         &mut rec,
         ctx,
         Some(&export),
         &replay,
         root.as_deref(),
+        &challenge_exports,
         &lp,
         &w.join("scratch"),
         &declared_axioms,
     )
     .await;
-    // 6. Comparator configurations, each as the pair pipeline compares a same-name pair.
     let mut comparisons = Vec::new();
-    for (i, (rel, cfg, sha)) in configs.iter().enumerate() {
-        let (cmp, refs) = compare_config(
-            &mut rec,
-            ctx,
-            CompareInputs {
-                index: i,
-                rel,
-                cfg,
-                config_sha256: sha,
-                built: &built,
-                lean_path: &lp,
-                project_dir: &project_dir,
-            },
-        )
-        .await?;
+    for x in comparisons_to_run {
+        let (cmp, refs) = compare_config(&mut rec, ctx, x).await?;
         exports.extend(refs);
         comparisons.push(cmp);
     }
@@ -2883,22 +3023,27 @@ struct CompareInputs<'a> {
     project_dir: &'a Path,
 }
 
-/// Compare one configuration: export the challenge module and the solution module on their own,
-/// check every named theorem with QED's same-name check (counted), then run `lake comparator` on
-/// the two exports where the environment's profile has it. Returns the comparison for the
-/// attestation and the exports it read.
-async fn compare_config(
+impl CompareInputs<'_> {
+    fn export(&self, work: &Path, role: &str) -> PathBuf {
+        work.join(format!("exports/compare-{}-{role}.ndjson", self.index))
+    }
+
+    fn describe_dir(&self, work: &Path, role: &str) -> PathBuf {
+        work.join(format!("exports/describe/compare-{}-{role}", self.index))
+    }
+}
+
+async fn export_comparison(
     rec: &mut Recorder<'_>,
     ctx: &Context<'_>,
-    x: CompareInputs<'_>,
-) -> anyhow::Result<(Comparison, Vec<ExportRef>)> {
+    x: &CompareInputs<'_>,
+) -> anyhow::Result<()> {
     let w = &ctx.work;
     let rel = x.rel;
     let mut prims: Vec<String> = Vec::new();
     for p in COMPARATOR_PRIMITIVES {
         prims.extend(["--also".to_string(), p.to_string()]);
     }
-    let out_of = |role: &str| w.join(format!("exports/compare-{}-{role}.ndjson", x.index));
     for (role, module) in [
         ("challenge", &x.cfg.challenge_module),
         ("solution", &x.cfg.solution_module),
@@ -2924,13 +3069,20 @@ async fn compare_config(
             .await;
             continue;
         }
-        let mut argv = vec![ctx.env.exporter.display().to_string()];
+        let dir = x.describe_dir(w, role);
+        mkdir(&dir)?;
+        let mut argv = vec![
+            ctx.env.exporter.display().to_string(),
+            "--describe-out".into(),
+            dir.join("names.jsonl").display().to_string(),
+        ];
         argv.extend(prims.iter().cloned());
         argv.push(module.clone());
         let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
         c.env = ctx.lean_env(x.lean_path);
         c.ro.push(x.project_dir.to_path_buf());
-        c.stdout_to = Some(out_of(role));
+        c.rw.push(dir);
+        c.stdout_to = Some(x.export(w, role));
         rec.exec(
             &name,
             StepKind::Export,
@@ -2941,6 +3093,17 @@ async fn compare_config(
         )
         .await;
     }
+    Ok(())
+}
+
+/// Bind each named theorem to its module and compare the exports the kernels checked.
+async fn compare_config(
+    rec: &mut Recorder<'_>,
+    ctx: &Context<'_>,
+    x: CompareInputs<'_>,
+) -> anyhow::Result<(Comparison, Vec<ExportRef>)> {
+    let w = &ctx.work;
+    let rel = x.rel;
     let skipped = |why: &str| -> Vec<ComparedTheorem> {
         x.cfg
             .theorem_names
@@ -2969,14 +3132,25 @@ async fn compare_config(
         cmp.theorems = skipped(why);
         return Ok((cmp, refs));
     }
-    let ce = read_export(&out_of("challenge"), ctx.limits);
-    let se = read_export(&out_of("solution"), ctx.limits);
+    let ce = read_export(&x.export(w, "challenge"), ctx.limits);
+    let se = read_export(&x.export(w, "solution"), ctx.limits);
     for (role, e) in [("challenge", &ce), ("solution", &se)] {
         if let Ok(e) = e {
-            let keep = keep_export(ctx, &out_of(role), e.bytes).await;
+            let keep = keep_export(ctx, &x.export(w, role), e.bytes).await;
             refs.push(export_ref(&format!("{role}:{rel}"), e, keep));
         }
     }
+    let owners = |role: &str, module: &str| -> Result<std::collections::BTreeSet<String>, String> {
+        Ok(
+            analysis::read_described(&x.describe_dir(w, role).join("names.jsonl"))?
+                .into_iter()
+                .filter(|d| d.module == module)
+                .filter_map(|d| d.name())
+                .collect(),
+        )
+    };
+    let owned = owners("challenge", &x.cfg.challenge_module)
+        .and_then(|c| owners("solution", &x.cfg.solution_module).map(|s| (c, s)));
     let mut theorems = Vec::new();
     let verdict = rec
         .trusted(
@@ -2990,11 +3164,20 @@ async fn compare_config(
                     (Err(e), _) => return (StepVerdict::Fault, format!("challenge: {e}"), out),
                     (_, Err(e)) => return (StepVerdict::Fault, format!("solution: {e}"), out),
                 };
+                let (challenge_names, solution_names) = match owned {
+                    Ok(names) => names,
+                    Err(reason) => return (StepVerdict::Fault, reason, out),
+                };
                 let mut first_rejected = None;
                 let mut first_fault = None;
-                for (name, r) in
-                    analysis::compare_names(&ce, &se, &x.cfg.theorem_names, ctx.reference)
-                {
+                for (name, r) in analysis::compare_names(
+                    &ce,
+                    &se,
+                    &x.cfg.theorem_names,
+                    ctx.reference,
+                    &challenge_names,
+                    &solution_names,
+                ) {
                     let (verdict, reason, statement) = match r {
                         Ok(v) => (StepVerdict::Ok, String::new(), Some(v.statement_sha256)),
                         Err(Finding::Rejected(m)) => (StepVerdict::Rejected, m, None),
@@ -3053,6 +3236,14 @@ async fn compare_config(
             },
         )
         .await;
+    if theorems.is_empty()
+        && let Some(step) = rec.steps.last()
+    {
+        theorems = skipped(&step.reason);
+        for theorem in &mut theorems {
+            theorem.verdict = verdict;
+        }
+    }
     cmp.verdict = verdict;
     cmp.theorems = theorems;
     // `lake comparator` on the same two exports, as the pair pipeline runs it.
@@ -3081,9 +3272,9 @@ async fn compare_config(
                 lc.lake.display().to_string(),
                 "comparator".into(),
                 "--challenge-from-export".into(),
-                out_of("challenge").display().to_string(),
+                x.export(w, "challenge").display().to_string(),
                 "--solution-from-export".into(),
-                out_of("solution").display().to_string(),
+                x.export(w, "solution").display().to_string(),
                 "--config".into(),
                 config.display().to_string(),
                 "--inadvisably-no-sandbox".into(),
@@ -3224,6 +3415,35 @@ fn fetch_network_env(c: &mut Command, dir: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fresh_kernel_must_accept_each_root() {
+        let template = vec![
+            "/bin/sh".to_string(),
+            "-c".into(),
+            "test \"$1\" != Challenge".into(),
+            "kernel".into(),
+            "{root}".into(),
+        ];
+        for (roots, expected) in [(vec!["QedRoot"], 0), (vec!["QedRoot", "Challenge"], 1)] {
+            let argv = kernel_commands(
+                roots
+                    .iter()
+                    .map(|root| {
+                        template
+                            .iter()
+                            .map(|arg| arg.replace("{root}", root))
+                            .collect()
+                    })
+                    .collect(),
+            );
+            let status = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(expected));
+        }
+    }
 
     #[test]
     fn a_project_directory_is_a_real_directory_of_the_checkout() {

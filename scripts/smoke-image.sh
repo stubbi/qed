@@ -98,3 +98,51 @@ for env in v4.36.0-core v4.33.1-core; do
   [[ "$out" == pass\ * ]] || fail "the good pair did not pass in $env: $out"
   echo "ok: the good pair passes in $env"
 done
+
+# A directory-scoped project can contain a challenge and solution that declare the
+# same theorem. Exercise the real kernels, export ownership and final comparison.
+project_fixtures=crates/qed-verify/tests/fixtures/projects
+for env in v4.36.0-core v4.33.1-core; do
+  for case_name in accepted weaker linked; do
+    repo="$spec/$env-$case_name"
+    mkdir -p "$repo/proof"
+    fixture=a_projects_comparison_records_each_name
+    path=proof
+    case "$case_name" in
+    weaker) fixture=n16_comparison_weaker_statement ;;
+    linked) ln -s proof "$repo/link"; path="link" ;;
+    esac
+    cp "$project_fixtures/$fixture/"* "$repo/proof/"
+    echo "leanprover/lean4:${env%-core}" >"$repo/proof/lean-toolchain"
+    git -C "$repo" init -q
+    git -C "$repo" add .
+    git -C "$repo" -c user.name=QED -c user.email=smoke@example.invalid commit -qm fixture
+    file="$env-$case_name.json"
+    jq -n --arg repo "/spec/$env-$case_name" --arg path "$path" \
+      --arg commit "$(git -C "$repo" rev-parse HEAD)" \
+      '{kind:"project", source:"smoke", external_id:"project", $repo, $commit, $path}' >"$spec/$file"
+    chmod -R a+rX "$repo" "$spec/$file"
+    # The image shell expands the profile and spec arguments.
+    # shellcheck disable=SC2016
+    out="$(confined --tmpfs /tmp:rw,exec,size=4g --env HOME=/tmp --volume "$spec:/spec:ro" \
+      --entrypoint /bin/sh "$ref" -c '
+        qed-verify run --env "/opt/qed/environments/env-$1.json" --spec "/spec/$2" \
+          --out /tmp/a.json --blobs /tmp/blobs --work /tmp/run --sandbox none >&2
+        cat /tmp/a.json' smoke "$env" "$file")" || fail "no project attestation for $env $case_name"
+    case "$case_name" in
+    accepted)
+      jq -e '.claim.result == "pass" and
+        (.claim.comparisons[0].theorems[0] | .name == "Cmp.main" and .verdict == "ok") and
+        ([.steps[] | select(.kind == "kernel" and .counts)] |
+          length >= 2 and all(.verdict == "ok" and
+            (if .outputs.input == "fresh" then .outputs.roots == ["QedRoot","Challenge"]
+             else .outputs.challenge_exports[0].module == "Challenge" end)))' <<<"$out" >/dev/null ;;
+    weaker)
+      jq -e '.claim.result == "fail" and
+        (.claim.comparisons[0].theorems[0] | .name == "Cmp.main" and .verdict == "rejected")' <<<"$out" >/dev/null ;;
+    linked)
+      jq -e '.claim.result == "fault" and (.claim.reason | contains("is a link"))' <<<"$out" >/dev/null ;;
+    esac
+    echo "ok: $env project $case_name"
+  done
+done

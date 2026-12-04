@@ -75,8 +75,9 @@ the challenge's module and declares the expected theorem.
 | 1c | `check:modules` | Where counted kernels read modules: `qed-modcheck` refuses a module whose names and constants disagree | none |
 | 2 | `export:project` | Exports every module the build produced, the project's and its fetched packages', except challenge modules, and writes a describe line for each of their declarations | none |
 | 3 | `analyze` | Core check, the list of declarations, axioms per declaration | n/a |
-| 4.. | `kernel:<name>` | One step per kernel | none |
-| 5.. | `export:challenge:<config>`, `export:solution:<config>`, `analyze:<config>`, `compare:comparator:<config>` | Per comparator configuration (below) | none |
+| 3b | `export:challenge:<config>`, `export:solution:<config>` | Export each comparator module with its declaration ownership table | none |
+| 4.. | `kernel:<name>` | One step per kernel, including the disjoint challenge inputs | none |
+| 5.. | `analyze:<config>`, `compare:comparator:<config>` | Per comparator configuration (below) | none |
 | n | `seal` | Writes the attestation | n/a |
 
 **A project in a directory.** A candidate may name the Lake project's directory inside its
@@ -115,12 +116,18 @@ configuration only chooses which theorems are compared:
    targets. A module that does not compile rejects the run.
 2. The challenge module is left out of the project's export, because it declares the same names as
    its solution. Where kernels read compiled modules, QED checks the challenge modules separately
-   before it creates the replay root for the solutions. A module cannot serve both roles.
+   before replay. A module kernel receives every run module. A fresh kernel checks the solutions
+   and their dependencies through `QedRoot`, then starts a new process for each challenge module
+   and its import closure. A module cannot serve both roles.
 3. `export:challenge:<config>` and `export:solution:<config>` export each module on its own, with
-   the comparator's primitives (`--also`).
+   the comparator's primitives (`--also`) and the exporter's declaration ownership table
+   (`--describe-out`). Each export kernel replays the project export and each distinct challenge
+   export. Its step records their hashes and any restriction to standard axioms. Every counted
+   kernel must accept all its inputs before QED compares the statements.
 4. `analyze:<config>`, trusted and counted, runs the pair pipeline's same-name check on every named
-   theorem: a theorem of the solution with the challenge's statement hash and universe parameters,
-   resting only on the standard three axioms. A name that does not match rejects the run; a name
+   theorem. QED checks the ownership table from each side before looking up the theorem in the
+   exports. The solution theorem must have the challenge's statement hash and universe parameters,
+   and rest only on the standard three axioms. A name that does not match rejects the run; a name
    the challenge does not declare is a fault.
 5. `compare:comparator:<config>` runs `lake comparator` on the two exports where the environment's
    profile has it, counted as for pairs.

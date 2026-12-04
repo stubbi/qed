@@ -1183,6 +1183,23 @@ fn a_projects_comparison_records_each_name() {
     assert!(
         matches!(&a.subject, qed_core::attestation::Subject::Project(p) if p.path.as_deref() == Some(path))
     );
+    for step in a
+        .steps
+        .iter()
+        .filter(|s| s.counts && s.kind == qed_core::run::StepKind::Kernel)
+    {
+        match step.outputs["input"].as_str() {
+            Some("fresh") => assert_eq!(
+                step.outputs["roots"],
+                serde_json::json!(["QedRoot", "Challenge"])
+            ),
+            Some("module") => assert!(step.command.iter().any(|arg| arg == "Challenge")),
+            Some("export") => {
+                assert_eq!(step.outputs["challenge_exports"][0]["module"], "Challenge")
+            }
+            other => panic!("unrecognized kernel input {other:?}"),
+        }
+    }
     let c = &a.claim.comparisons;
     assert_eq!(c.len(), 1, "{c:?}");
     assert_eq!(c[0].config, "comparator.json");
@@ -1192,6 +1209,83 @@ fn a_projects_comparison_records_each_name() {
     assert!(
         out.declarations.iter().all(|d| d.module != "Challenge"),
         "the challenge's sorry statements are never listed"
+    );
+}
+
+/// A harmless test kernel declines the challenge input alone. Structural acceptance of
+/// the valid compiled module must never let that rejection through to a comparison.
+#[test]
+fn a_challenge_kernel_rejection_decides_the_project() {
+    use qed_verify::env::KernelInput;
+    for input in [KernelInput::Fresh, KernelInput::Module] {
+        let Some(out) = attempt_project_in(
+            "a_projects_comparison_records_each_name",
+            |env, _| {
+                env.module_check = Some(env.exporter.with_file_name("qed-modcheck"));
+                let mut k = env.kernels[0].clone();
+                k.name = "test-challenge-kernel".into();
+                k.counts = true;
+                k.input = input;
+                let placeholder = if input == KernelInput::Fresh {
+                    "{root}"
+                } else {
+                    "{module}"
+                };
+                k.argv = [
+                    "/bin/sh",
+                    "-c",
+                    r#"for module do [ "$module" != Challenge ] || exit 1; done"#,
+                    "test-kernel",
+                    placeholder,
+                ]
+                .map(String::from)
+                .to_vec();
+                env.kernels = vec![k];
+            },
+            |_, _, _| {},
+        ) else {
+            eprintln!("QED_TEST_ENV not set; skipped");
+            return;
+        };
+        let a = &out.attestation;
+        non_pass(a, FAIL, "kernel:test-challenge-kernel");
+        assert!(
+            a.steps
+                .iter()
+                .any(|s| s.name == "check:challenge-modules" && s.verdict == StepVerdict::Ok)
+        );
+        assert!(a.steps.iter().any(
+            |s| s.name == "kernel:test-challenge-kernel" && s.verdict == StepVerdict::Rejected
+        ));
+        assert_eq!(a.claim.comparisons[0].verdict, StepVerdict::Skipped);
+    }
+}
+
+/// Both exported closures contain `Cmp.extra` as a dependency of their own declaration.
+#[test]
+fn a_comparison_must_name_a_theorem_of_the_challenge() {
+    let Some(out) = attempt_project(
+        "a_projects_comparison_records_each_name",
+        |_, _, project| {
+            let source = "import Main\ntheorem Cmp.main : 1 + 1 = 2 := Cmp.extra\n";
+            for file in ["Challenge.lean", "Solution.lean"] {
+                std::fs::write(project.join(file), source).unwrap();
+            }
+            let path = project.join("comparator.json");
+            std::fs::write(&path, read(&path).replace("Cmp.main", "Cmp.extra")).unwrap();
+        },
+    ) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    non_pass(
+        &out.attestation,
+        FAULT,
+        "challenge module does not declare Cmp.extra",
+    );
+    assert_eq!(
+        out.attestation.claim.comparisons[0].theorems[0].verdict,
+        StepVerdict::Fault
     );
 }
 
