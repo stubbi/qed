@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -8,8 +9,8 @@ use qed_core::blob::LocalBlobStore;
 use qed_core::run::{RunResult, StepVerdict};
 use qed_source::{Revision, SOURCE_FILE};
 use qed_verify::env::{Environment, Reference};
-use qed_verify::local::{Command, Outcome, Sandbox, Stage};
-use qed_verify::pipeline::{self, Context, Executor, LocalExecutor, NoObserver, RunOutput};
+use qed_verify::local::{Command, LOG_QUEUE_CHUNKS, Outcome, Sandbox, Stage};
+use qed_verify::pipeline::{self, Context, Executor, LocalExecutor, NoObserver, Observer, RunOutput};
 use qed_verify::spec::{SourceSpec, Spec};
 
 const PROOF: &str = "theorem nativeProof : True := True.intro\n";
@@ -75,6 +76,7 @@ async fn run(
     reference_sha256: String,
     work: &Path,
     spec: &SourceSpec,
+    observer: &dyn Observer,
 ) -> Result<RunOutput> {
     let directory = tempfile::tempdir()?;
     let blobs = LocalBlobStore::new(directory.path());
@@ -84,7 +86,7 @@ async fn run(
         reference_sha256,
         executor,
         blobs: &blobs,
-        observer: &NoObserver,
+        observer,
         work: work.to_path_buf(),
         run_id: "native-test".into(),
         runner: "qed".into(),
@@ -118,6 +120,7 @@ async fn native_build_receives_exact_read_only_source_and_no_network() -> Result
         String::new(),
         directory.path(),
         &spec,
+        &NoObserver,
     )
     .await?;
     let commands = executor.0.lock().unwrap();
@@ -169,6 +172,7 @@ async fn mismatched_toolchain_stops_before_build() -> Result<()> {
         String::new(),
         directory.path(),
         &spec,
+        &NoObserver,
     )
     .await?;
     assert!(executor.0.lock().unwrap().is_empty());
@@ -213,6 +217,7 @@ async fn native_proof_passes_the_real_pipeline() -> Result<()> {
         reference_sha256,
         work.path(),
         &spec,
+        &NoObserver,
     )
     .await?;
     assert_eq!(
@@ -228,5 +233,108 @@ async fn native_proof_passes_the_real_pipeline() -> Result<()> {
             .any(|declaration| declaration.hashes.name == "nativeProof")
     );
     assert!(result.attestation.check_seal());
+    Ok(())
+}
+
+const STREAM_CHUNK: &[u8] = b"small output without a newline";
+const STREAM_CHUNKS: usize = LOG_QUEUE_CHUNKS * 3;
+
+struct StreamingBuild {
+    incomplete: bool,
+}
+
+#[async_trait]
+impl Executor for StreamingBuild {
+    async fn run(
+        &self,
+        command: Command,
+        log: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> Result<Outcome> {
+        let produce = async {
+            for _ in 0..STREAM_CHUNKS {
+                log.send(STREAM_CHUNK.to_vec()).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(command.timeout, produce).await??;
+        Ok(Outcome {
+            exit_code: Some(1),
+            log_incomplete: self.incomplete,
+            ..Default::default()
+        })
+    }
+
+    fn sandbox(&self) -> String {
+        "test".into()
+    }
+
+    fn image(&self) -> String {
+        "test".into()
+    }
+
+    fn host(&self) -> String {
+        "test".into()
+    }
+}
+
+struct StalledLiveWriter;
+
+#[async_trait]
+impl Observer for StalledLiveWriter {
+    async fn step_log(&self, _idx: u32, chunk: &[u8]) {
+        if chunk == STREAM_CHUNK {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn authoritative_capture_does_not_wait_for_live_storage() -> Result<()> {
+    let env = test_environment();
+    let reference = Reference {
+        toolchain: env.toolchain.clone(),
+        lean_githash: String::new(),
+        export_sha256: String::new(),
+        constants: Default::default(),
+    };
+    let spec = SourceSpec {
+        revision: Revision::new(TOOLCHAIN.into(), PROOF.into(), None)?,
+    };
+    for incomplete in [false, true] {
+        let directory = tempfile::tempdir()?;
+        let executor = StreamingBuild { incomplete };
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            run(
+                &executor,
+                &env,
+                &reference,
+                String::new(),
+                directory.path(),
+                &spec,
+                &StalledLiveWriter,
+            ),
+        )
+        .await??;
+        assert_eq!(result.attestation.claim.result, RunResult::Fail);
+        let build = result
+            .attestation
+            .steps
+            .iter()
+            .find(|step| step.kind == qed_core::run::StepKind::Build)
+            .expect("recorded build");
+        if incomplete {
+            assert!(build.log.is_none());
+            assert_eq!(build.outputs["log_incomplete"], true);
+        } else {
+            let log = build.log.as_ref().expect("complete capture");
+            let mut observed = format!("$ {}\n", build.command.join(" ")).into_bytes();
+            for _ in 0..STREAM_CHUNKS {
+                observed.extend_from_slice(STREAM_CHUNK);
+            }
+            assert_eq!(log.bytes, observed.len() as u64);
+            assert_eq!(log.stream_sha256, qed_core::sha256_hex(&observed));
+        }
+    }
     Ok(())
 }
