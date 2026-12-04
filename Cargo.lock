@@ -2464,6 +2464,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "qed-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "qed-source",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "qed-core"
 version = "0.1.0"
 dependencies = [
@@ -2522,6 +2533,18 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "qed-source"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "url",
 ]
 
 [[package]]
