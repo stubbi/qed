@@ -230,7 +230,10 @@ mod tests {
         let chunks = live_log(&pool, run, 0, 0).await?;
         assert_eq!(chunks.len(), 2);
         assert_eq!(
-            chunks.iter().map(|(_, data)| data.len() as i64).sum::<i64>(),
+            chunks
+                .iter()
+                .map(|(_, data)| data.len() as i64)
+                .sum::<i64>(),
             LIVE_LOG_BYTE_CAP
         );
 
