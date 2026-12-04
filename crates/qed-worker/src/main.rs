@@ -303,6 +303,7 @@ async fn main() -> anyhow::Result<()> {
     {
         let (fetch, recorded) = run.fetch()?;
         let adapter = ingest::erdos::ErdosProblems {
+            full: run.full,
             source: ingest::erdos::source(),
             fetch,
             commit: database_commit.clone(),
@@ -523,6 +524,7 @@ async fn main() -> anyhow::Result<()> {
             );
             let (fetch, _) = run.fetch()?;
             let adapter = ingest::erdos::ErdosProblems {
+                full: run.full,
                 source: ingest::erdos::source(),
                 fetch,
                 commit: database_commit,

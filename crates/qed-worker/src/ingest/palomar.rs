@@ -221,6 +221,7 @@ impl Registry {
     async fn listing(
         &self,
         limit: Option<usize>,
+        seen: &BTreeMap<String, u64>,
     ) -> anyhow::Result<(Vec<Listed>, Vec<(String, String)>)> {
         let mut restarted = false;
         'again: loop {
@@ -256,6 +257,7 @@ impl Registry {
                     .ok_or_else(|| anyhow::anyhow!("the listing has no entries array"))?;
                 for e in entries {
                     match listed(e) {
+                        Ok(l) if !self.full && seen.get(&l.id) == Some(&l.version) => {}
                         Ok(l) => out.push(l),
                         Err(why) => {
                             refused.push((e["id"].as_str().unwrap_or("?").to_string(), why))
@@ -288,24 +290,26 @@ impl SourceAdapter for Registry {
     }
 
     async fn discover(&self, cursor: &Value, limit: Option<usize>) -> anyhow::Result<Discovery> {
-        let (mut seen, mut subjects): (BTreeMap<String, u64>, BTreeMap<String, Subject>) =
-            if self.full && limit.is_none() {
-                Default::default()
-            } else {
-                (
-                    serde_json::from_value(cursor["seen"].clone()).unwrap_or_default(),
-                    serde_json::from_value(cursor["subjects"].clone()).unwrap_or_default(),
-                )
-            };
-        let (entries, mut refused) = self.listing(limit).await?;
+        let environments = qed_core::sha256_hex(&serde_json::to_vec(&self.environments)?);
+        let changed = cursor["environments"]
+            .as_str()
+            .is_some_and(|v| v != environments);
+        let mut seen: BTreeMap<String, u64> = match cursor.get("seen") {
+            Some(stored) if !changed => serde_json::from_value(stored.clone())?,
+            _ => BTreeMap::new(),
+        };
+        // The checkout and its configurations are pinned by commit. Refreshing
+        // environments or retrying a partial listing must retain earlier comparisons.
+        let mut subjects: BTreeMap<String, Subject> = match cursor.get("subjects") {
+            Some(stored) => serde_json::from_value(stored.clone())?,
+            None => BTreeMap::new(),
+        };
+        let (entries, mut refused) = self.listing(limit, &seen).await?;
         // Entries that pin one repository, commit and directory are one candidate: one run builds
         // the project and compares every entry's configuration. What earlier runs saw of a subject
         // is in the cursor, so a new entry adds its configuration instead of replacing the others.
         let mut touched: BTreeMap<String, Found> = BTreeMap::new();
         for l in &entries {
-            if !self.full && seen.get(&l.id) == Some(&l.version) {
-                continue;
-            }
             let url = format!("{}/{}", self.base, l.path);
             let record = match self.json(&url, MAX_ENTRY).await {
                 Ok(r) => r,
@@ -347,7 +351,7 @@ impl SourceAdapter for Registry {
             project: None,
             candidates,
             catalogue: vec![],
-            cursor: json!({"seen": seen, "subjects": subjects}),
+            cursor: json!({"seen": seen, "subjects": subjects, "environments": environments}),
             refused,
         })
     }
@@ -534,8 +538,8 @@ mod tests {
     }
 
     /// The adapter over the first recorded listing page and its 25 records: every entry becomes a
-    /// candidate with its comparator configuration, none of them in a day-one environment. A second
-    /// read with the returned cursor reads nothing again. Public fields name no registry.
+    /// candidate with its comparator configuration, none of them in a day-one environment. A limited
+    /// read resumes with the next unseen entry. Public fields name no registry.
     #[tokio::test]
     async fn a_dry_run_over_the_recorded_first_page() {
         let a = Registry {
@@ -580,18 +584,30 @@ mod tests {
             .filter(|c| matches!(&c.spec, Spec::Project(p) if p.path.is_some()))
             .count();
         assert_eq!(in_dir, 2);
-        let again = a.discover(&d.cursor, Some(25)).await.unwrap();
-        assert!(
-            again.candidates.is_empty(),
-            "every entry was seen at its version"
+        let first = a.discover(&json!({}), Some(1)).await.unwrap();
+        let next = a.discover(&first.cursor, Some(1)).await.unwrap();
+        assert_eq!(next.cursor["seen"].as_object().unwrap().len(), 2);
+        assert_ne!(
+            first.candidates[0].external_id,
+            next.candidates[0].external_id
         );
+
+        let mut previous = d.cursor.clone();
+        previous["environments"] = json!("previous environments");
+        let refreshed = a.discover(&previous, Some(1)).await.unwrap();
+        assert_eq!(refreshed.cursor["seen"].as_object().unwrap().len(), 1);
+        assert_eq!(
+            refreshed.cursor["subjects"][&shared.external_id],
+            previous["subjects"][&shared.external_id]
+        );
+
         // A later run that sees one of the three entries anew keeps the other configurations.
         let mut cursor = d.cursor.clone();
         cursor["seen"]
             .as_object_mut()
             .unwrap()
             .remove("PALOMAR-2026-12-02-000002");
-        let later = a.discover(&cursor, Some(25)).await.unwrap();
+        let later = a.discover(&cursor, Some(1)).await.unwrap();
         assert_eq!(later.candidates.len(), 1);
         let Spec::Project(p) = &later.candidates[0].spec else {
             panic!("{:?}", later.candidates[0].spec)
@@ -656,7 +672,7 @@ mod tests {
             environments: vec![],
             full: false,
         };
-        let (listed, refused) = a.listing(None).await.unwrap();
+        let (listed, refused) = a.listing(None, &BTreeMap::new()).await.unwrap();
         assert!(refused.is_empty());
         assert_eq!(
             listed.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),

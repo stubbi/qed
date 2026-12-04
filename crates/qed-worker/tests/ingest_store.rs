@@ -181,6 +181,7 @@ async fn linked_solutions_are_stored_only_with_a_licence() {
         return;
     };
     let adapter = erdos::ErdosProblems {
+        full: false,
         source: erdos::source(),
         fetch: Arc::new(RecordedFetch::open(&data("erdos")).unwrap()),
         commit: erdos::DATABASE_COMMIT.into(),

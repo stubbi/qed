@@ -301,6 +301,8 @@ pub fn detect_licence(text: &str) -> Option<&'static str> {
 }
 
 pub struct ErdosProblems {
+    /// Revisit previously recorded projects of this snapshot.
+    pub full: bool,
     pub source: SourceInfo,
     pub fetch: Arc<dyn Fetch>,
     /// The database's commit to read (40 hex digits).
@@ -379,7 +381,7 @@ impl SourceAdapter for ErdosProblems {
         self.source.clone()
     }
 
-    async fn discover(&self, _cursor: &Value, limit: Option<usize>) -> anyhow::Result<Discovery> {
+    async fn discover(&self, cursor: &Value, limit: Option<usize>) -> anyhow::Result<Discovery> {
         let url = raw(
             &format!("https://github.com/{DATABASE}"),
             &self.commit,
@@ -482,8 +484,20 @@ impl SourceAdapter for ErdosProblems {
                 .push(json!({"number": p.number, "url": u, "path": l.path,
                     "database_status": p.status}));
         }
+        let environments = qed_core::sha256_hex(&serde_json::to_vec(&self.environments)?);
+        let mut seen: std::collections::BTreeSet<(String, String, String)> = if !self.full
+            && cursor["database_commit"].as_str() == Some(&self.commit)
+            && cursor["environments"].as_str() == Some(&environments)
+        {
+            serde_json::from_value(cursor["seen"].clone())?
+        } else {
+            Default::default()
+        };
         let mut candidates = Vec::new();
-        for (_, x) in projects {
+        for (key, x) in projects {
+            if seen.contains(&key) {
+                continue;
+            }
             if limit.is_some_and(|n| candidates.len() >= n) {
                 break;
             }
@@ -533,13 +547,14 @@ impl SourceAdapter for ErdosProblems {
                 Ok(e) => f.environment = Some(e.id.clone()),
                 Err(why) => f.skip = Some(why),
             }
+            seen.insert(key);
             candidates.push(f);
         }
         Ok(Discovery {
             project: None,
             candidates,
             catalogue: vec![],
-            cursor: json!({"database_commit": self.commit}),
+            cursor: json!({"database_commit": self.commit, "environments": environments, "seen": seen}),
             refused,
         })
     }
@@ -683,12 +698,19 @@ mod tests {
     #[tokio::test]
     async fn a_dry_run_over_the_recorded_responses() {
         let a = ErdosProblems {
+            full: false,
             source: source(),
             fetch: Arc::new(RecordedFetch::open(&data("erdos")).unwrap()),
             commit: DATABASE_COMMIT.into(),
             environments: EnvSummary::load(&data("environments-day-one.json")).unwrap(),
         };
         let d = a.discover(&json!({}), None).await.unwrap();
+        let first = a.discover(&json!({}), Some(1)).await.unwrap();
+        let next = a.discover(&first.cursor, Some(1)).await.unwrap();
+        assert_ne!(
+            first.candidates[0].external_id,
+            next.candidates[0].external_id
+        );
         let queued: Vec<_> = d.candidates.iter().filter(|c| c.skip.is_none()).collect();
         assert_eq!(
             (d.candidates.len(), queued.len(), d.refused.len()),
