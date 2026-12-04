@@ -62,11 +62,11 @@ pub async fn checkpoint(
     ))
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Deserialize)]
 struct StepLog {
     idx: u32,
     sha256: String,
-    bytes: u64,
+    bytes: Option<u64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -100,7 +100,8 @@ pub async fn blob_hashes(
                     v.attestation_sha256 as verification_seal, v.attestation, r.id as run_id,
                     coalesce((select jsonb_agg(jsonb_build_object('idx', s.idx, 'sha256', s.log_sha256,
                                      'bytes', s.log_stored_bytes) order by s.idx)
-                              from run_steps s where s.run_id = r.id and s.log_sha256 is not null),
+                              from run_steps s where s.run_id = r.id and s.state = 'done'
+                                and s.log_sha256 is not null),
                              '[]'::jsonb) as logs
              from log_entries e join verifications v on v.id = e.verification_id
              join runs r on r.id = v.run_id and r.verification_id = v.id and r.state = 'finished'
@@ -160,20 +161,23 @@ fn referenced_objects(row: EntryRow) -> anyhow::Result<Vec<String>> {
         "entry {} does not match its sealed verification",
         row.seq
     );
-    let mut logs: Vec<StepLog> = att
+    let logs: Vec<_> = att
         .steps
         .iter()
-        .filter_map(|step| {
-            step.log.as_ref().map(|log| StepLog {
-                idx: step.idx,
-                sha256: log.sha256.clone(),
-                bytes: log.stored_bytes,
-            })
-        })
+        .filter_map(|step| step.log.as_ref().map(|log| (step.idx, log)))
         .collect();
-    logs.sort_unstable();
+    // Progress persistence is best-effort. Only compare completed refs that made it to Postgres.
     ensure!(
-        logs == row.logs.0,
+        row.logs
+            .0
+            .iter()
+            .all(|recorded| logs.iter().any(|(idx, signed)| {
+                *idx == recorded.idx
+                    && signed.sha256 == recorded.sha256
+                    && recorded
+                        .bytes
+                        .is_none_or(|bytes| signed.stored_bytes == bytes)
+            })),
         "entry {} has step logs that differ from its sealed attestation",
         row.seq
     );
@@ -186,7 +190,7 @@ fn referenced_objects(row: EntryRow) -> anyhow::Result<Vec<String>> {
                 .filter(|export| export.stored)
                 .map(|export| export.sha256),
         )
-        .chain(logs.into_iter().map(|log| log.sha256))
+        .chain(logs.into_iter().map(|(_, log)| log.sha256.clone()))
         .collect())
 }
 
@@ -204,6 +208,64 @@ mod tests {
     use crate::db::{record, runs, testdb};
     use crate::log::LogSigner;
     use crate::run::LogRef;
+
+    #[test]
+    fn signed_logs_supply_required_objects_when_observer_rows_are_missing() -> anyhow::Result<()> {
+        let run = Uuid::new_v4();
+        let mut att = sample();
+        att.run.run_id = run.to_string();
+        let log_hash = crate::sha256_hex(b"log");
+        let idx = att.steps[0].idx;
+        att.steps[0].log = Some(LogRef {
+            sha256: log_hash.clone(),
+            bytes: 3,
+            stored_bytes: 3,
+            truncated: false,
+            stream_sha256: log_hash.clone(),
+        });
+        let att = att.seal()?;
+        let attestation = serde_json::to_value(&att)?;
+        let row = |logs| EntryRow {
+            seq: 1,
+            prev: String::new(),
+            attestation_sha256: att.attestation_sha256.clone(),
+            entry_sha256: String::new(),
+            verification_seal: att.attestation_sha256.clone(),
+            attestation: attestation.clone(),
+            run_id: run,
+            logs: Json(logs),
+        };
+        let expected = vec![crate::sha256_hex(&att.canonical_bytes()?), log_hash.clone()];
+        assert_eq!(referenced_objects(row(vec![]))?, expected);
+        assert_eq!(
+            referenced_objects(row(vec![StepLog {
+                idx,
+                sha256: log_hash.clone(),
+                bytes: None,
+            }]))?,
+            expected,
+        );
+        for conflicting in [
+            StepLog {
+                idx,
+                sha256: crate::sha256_hex(b"other"),
+                bytes: Some(5),
+            },
+            StepLog {
+                idx,
+                sha256: log_hash.clone(),
+                bytes: Some(4),
+            },
+            StepLog {
+                idx: idx + 1,
+                sha256: log_hash.clone(),
+                bytes: Some(3),
+            },
+        ] {
+            assert!(referenced_objects(row(vec![conflicting])).is_err());
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn the_manifest_covers_only_the_pinned_prefix_and_checks_step_logs() -> anyhow::Result<()>
@@ -276,21 +338,29 @@ mod tests {
 
         let mut connection = pool.acquire().await?;
         assert!(checkpoint(&mut connection, 1).await.is_err());
-        assert_eq!(
-            blob_hashes(&mut connection, &head, 3).await?,
-            BTreeSet::from([
-                crate::sha256_hex(&att.canonical_bytes()?),
-                export_hash,
-                log_hash
-            ]),
-        );
+        let expected = BTreeSet::from([
+            crate::sha256_hex(&att.canonical_bytes()?),
+            export_hash,
+            log_hash,
+        ]);
+        assert_eq!(blob_hashes(&mut connection, &head, 3).await?, expected);
         assert!(blob_hashes(&mut connection, &head, 2).await.is_err());
-        sqlx::query("update run_steps set log_sha256 = $2 where run_id = $1")
+        sqlx::query("update run_steps set state = 'running', log_sha256 = $2 where run_id = $1")
             .bind(run)
             .bind(crate::sha256_hex(b"other log"))
             .execute(&mut *connection)
             .await?;
+        assert_eq!(blob_hashes(&mut connection, &head, 3).await?, expected);
+        sqlx::query("update run_steps set state = 'done' where run_id = $1")
+            .bind(run)
+            .execute(&mut *connection)
+            .await?;
         assert!(blob_hashes(&mut connection, &head, 3).await.is_err());
+        sqlx::query("delete from run_steps where run_id = $1")
+            .bind(run)
+            .execute(&mut *connection)
+            .await?;
+        assert_eq!(blob_hashes(&mut connection, &head, 3).await?, expected);
         Ok(())
     }
 }
