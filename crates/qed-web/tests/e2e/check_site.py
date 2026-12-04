@@ -6,6 +6,10 @@ least 24 px tall and wide, that focus is visible, that there is one h1, and runs
 
   python3 -I check_site.py BASE_URL OUTDIR AXE_JS [--quick]
 
+For public production, pass --production and a --release UUID from a published native smoke.
+The check discovers a listed theorem in that exact public release, or uses --theorem if given.
+It visits public pages at 390 and 1280 px in light and dark without signing in.
+
 For a held native deployment, pass --native-only with the test author's token file,
 draft id, release id, theorem name and collection path. The script signs in and checks
 the already published records without creating new ones.
@@ -37,7 +41,11 @@ parser.add_argument("base_url")
 parser.add_argument("out")
 parser.add_argument("axe_js", type=Path)
 parser.add_argument("--quick", action="store_true")
+parser.add_argument("--chrome-executable", type=Path, default=Path("/usr/bin/google-chrome"),
+                    help="path to the Chrome binary when it is outside /usr/bin")
 mode = parser.add_mutually_exclusive_group()
+mode.add_argument("--production", action="store_true",
+                  help="check public pages and a published native release without signing in")
 mode.add_argument("--native-only", action="store_true",
                   help="inspect existing native records with a test access token")
 mode.add_argument("--account-flow", action="store_true",
@@ -56,6 +64,11 @@ args = parser.parse_args()
 
 base, out = args.base_url.rstrip("/"), args.out
 private_mode = args.native_only or args.account_flow
+if args.production:
+    if not args.release:
+        parser.error("--production requires --release from a published native smoke")
+    if args.token_file or args.draft or args.collection:
+        parser.error("--production accepts only public release and theorem selection")
 loopback_tls = args.loopback_tls_port is not None or args.loopback_tls_spki is not None
 chrome_args = ["--no-sandbox"]
 if loopback_tls:
@@ -73,7 +86,7 @@ if loopback_tls:
         f"--host-resolver-rules=MAP qed.so 127.0.0.1:{args.loopback_tls_port}",
         f"--ignore-certificate-errors-spki-list={args.loopback_tls_spki}",
     ]
-if private_mode:
+if private_mode or args.production:
     origin = urllib.parse.urlsplit(base)
     if (
         origin.hostname is None
@@ -111,14 +124,71 @@ if private_mode:
         parser.error("private screenshots need an output directory owned by the tester with mode 0700")
 else:
     os.makedirs(out, exist_ok=True)
-axe = args.axe_js.read_text()
+try:
+    axe = args.axe_js.read_text()
+except (OSError, UnicodeError):
+    if args.production:
+        parser.error("could not read axe-core JavaScript")
+    raise
+
+
+def production_json(request, path, label):
+    try:
+        response = request.get(base + path, max_redirects=0, timeout=15000)
+        if response.status != 200:
+            sys.exit(f"Public {label} lookup returned HTTP {response.status}.")
+        result = response.json()
+    except (BrowserError, ValueError):
+        sys.exit(f"The public {label} API did not return a readable JSON response.")
+    if not isinstance(result, dict):
+        sys.exit(f"The public {label} API did not return the expected record.")
+    return result
+
+
+def production_pages(request):
+    release = f"/r/{args.release}"
+    result = production_json(request, f"/api/v1/native/releases/{args.release}", "release")
+    if (
+        result.get("id") != str(args.release)
+        or result.get("withdrawn") is not False
+        or not isinstance(result.get("results"), list)
+    ):
+        sys.exit("The public release API did not identify the expected active release.")
+    names = [
+        item["name"] for item in result["results"]
+        if isinstance(item, dict) and item.get("status") in ("verified", "conditional")
+        and isinstance(item.get("name"), str) and item["name"] not in ("", ".", "..")
+    ]
+    if not names:
+        sys.exit("The public release has no listed theorem to check.")
+    theorem = args.theorem if args.theorem is not None else names[0]
+    if theorem not in names:
+        sys.exit("The selected theorem is absent from the public release's listed results.")
+    proof = urllib.parse.quote(theorem, safe="")
+    entries = production_json(request, "/api/v1/log/entries?limit=1", "log").get("entries")
+    if not isinstance(entries, list) or not entries or not isinstance(entries[0], dict):
+        sys.exit("The public log has no entry to check.")
+    seq = entries[0].get("seq")
+    if type(seq) is not int or seq < 1:
+        sys.exit("The public log did not return a valid entry number.")
+    return {
+        "home": "/", "projects": "/p", "sources": "/s", "fields": "/f",
+        "revision": release, "theorem-connections": f"{release}/theorems/{proof}",
+        "search": f"/search?q={proof}", "search-empty": "/search",
+        "log": "/log", "log-entry": f"/log/{seq}", "submit": "/submit",
+        "workspace-sign-in": "/workspace",
+        "cli": "/cli", "about": "/about", "api": "/api", "mcp": "/mcp",
+        "status": "/status", "data": "/data", "witness": "/witness",
+        "not-found": "/no/such/page",
+    }
+
 
 def first(path, prefix):
     html = urllib.request.urlopen(base + path).read().decode()
     i = html.find('href="' + prefix)
     return html[i + 6: html.find('"', i + 6)] if i >= 0 else None
 
-if args.account_flow:
+if args.account_flow or args.production:
     pages = {}
 elif args.native_only:
     release = f"/r/{args.release}"
@@ -157,7 +227,7 @@ else:
         pages["theorem-disproof"] = "/t/" + disproof["slug"].split("/", 1)[0] + "/" + urllib.parse.quote(disproof["name"], safe=".'")
         refuted = disproof["statement"].split(": ¬", 1)[-1]
         pages["statement-negation"] = "/search?mode=statement&statement=" + urllib.parse.quote(refuted)
-widths = [390, 1280] if args.quick else [320, 390, 768, 1280, 1920]
+widths = [390, 1280] if args.quick or args.production else [320, 390, 768, 1280, 1920]
 themes = ["light", "dark"]
 failures = []
 
@@ -237,7 +307,10 @@ def check_page(page, name, width, theme, *, mask=(), stretch=True):
             focus = page.evaluate(FOCUS)
             if focus != "ok":
                 failures.append(f"{label}: focus {focus}")
-            page.add_script_tag(content=axe)
+            if args.production:
+                page.evaluate(axe)
+            else:
+                page.add_script_tag(content=axe)
         violations = page.evaluate("""async () => {
           const result = await axe.run(document, {runOnly: {type: 'tag',
             values: ['wcag2a','wcag2aa','wcag21a','wcag21aa','wcag22aa']}});
@@ -455,7 +528,18 @@ def chrome_tmp():
                 os.environ["TMPDIR"] = previous
 
 with chrome_tmp(), sync_playwright() as p:
-    b = p.chromium.launch(executable_path="/usr/bin/google-chrome", args=chrome_args)
+    if args.production:
+        request = p.request.new_context()
+        try:
+            pages = production_pages(request)
+        finally:
+            request.dispose()
+    try:
+        b = p.chromium.launch(executable_path=args.chrome_executable, args=chrome_args)
+    except BrowserError:
+        if args.production:
+            sys.exit("Could not launch Chrome for the public browser check.")
+        raise
     session = None
     if args.account_flow:
         test_account_flow(b)
@@ -484,20 +568,36 @@ with chrome_tmp(), sync_playwright() as p:
                 ctx = new_browser_context(b,
                     viewport={"width": width, "height": 900},
                     color_scheme=theme,
-                    bypass_csp=not args.native_only,
+                    bypass_csp=not (args.native_only or args.production),
                     storage_state=session,
                 )
                 page = ctx.new_page()
                 for name, path in pages.items():
                     if not path:
                         continue
-                    response = page.goto(base + path, wait_until="networkidle")
-                    if args.native_only and (
-                        not response or response.status != 200 or page.url != base + path
-                    ):
-                        failures.append(f"{name} {width} {theme}: expected the signed-in or public page at {path}")
-                        continue
-                    check_page(page, name, width, theme)
+                    try:
+                        response = page.goto(base + path, wait_until="networkidle")
+                        if args.production:
+                            status = 404 if name == "not-found" else 200
+                            if (not response or response.status != status or page.url != base + path
+                                    or response.request.redirected_from is not None
+                                    or not response.headers.get("content-type", "").startswith("text/html")):
+                                failures.append(f"{name} {width} {theme}: expected HTTP {status} HTML without a redirect")
+                                continue
+                            if name == "search":
+                                theorem_link = page.locator(f'main a[href="{pages["theorem-connections"]}"]')
+                                if theorem_link.count() == 0:
+                                    failures.append(f"{name} {width} {theme}: missing the exact published theorem link")
+                        if args.native_only and (
+                            not response or response.status != 200 or page.url != base + path
+                        ):
+                            failures.append(f"{name} {width} {theme}: expected the signed-in or public page at {path}")
+                            continue
+                        check_page(page, name, width, theme)
+                    except BrowserError:
+                        if not args.production:
+                            raise
+                        failures.append(f"{name} {width} {theme}: could not load or check the public page")
                 ctx.close()
     b.close()
 
