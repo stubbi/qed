@@ -109,7 +109,7 @@ pub async fn append_log(
     }
 
     let total = stored.saturating_add(data.len() as i64);
-    let fits = total <= LIVE_LOG_BYTE_CAP && seq <= LIVE_LOG_CHUNK_CAP;
+    let fits = total <= LIVE_LOG_BYTE_CAP && (1..=LIVE_LOG_CHUNK_CAP).contains(&seq);
     if fits {
         sqlx::query("insert into run_log_chunks (run_id, step_idx, seq, data) values ($1, $2, $3, $4)")
             .bind(run)
