@@ -310,8 +310,18 @@ def check_account_page(page, name):
                        mask=(page.locator("#credential, input[type=password]"),), stretch=False)
 
 
+def new_browser_context(browser, **options):
+    if loopback_tls:
+        # The held profile routes only the canonical name to the local TLS bridge.
+        # The same listener refuses other hosts and plaintext proxy requests.
+        options["proxy"] = {
+            "server": f"http://127.0.0.1:{args.loopback_tls_port}",
+            "bypass": "qed.so",
+        }
+    return browser.new_context(**options)
+
 def test_account_flow(browser):
-    context = browser.new_context(viewport={"width": 390, "height": 900},
+    context = new_browser_context(browser, viewport={"width": 390, "height": 900},
                                   bypass_csp=False, service_workers="block")
     page = context.new_page()
     token_context = None
@@ -350,7 +360,7 @@ def test_account_flow(browser):
         check_account_page(page, "account-token-secret")
 
         stage = "access token sign-in"
-        token_context = browser.new_context(bypass_csp=False, service_workers="block")
+        token_context = new_browser_context(browser, bypass_csp=False, service_workers="block")
         token_page = token_context.new_page()
         load_account_page(token_page, workspace)
         token_page.get_by_text("Sign in with an access token", exact=True).press("Enter")
@@ -446,7 +456,7 @@ with chrome_tmp(), sync_playwright() as p:
     if args.account_flow:
         test_account_flow(b)
     if args.native_only:
-        login_context = b.new_context()
+        login_context = new_browser_context(b)
         login = login_context.new_page()
         login.goto(base + "/workspace", wait_until="networkidle")
         if login.url != base + "/workspace":
@@ -467,7 +477,7 @@ with chrome_tmp(), sync_playwright() as p:
     if pages:
         for theme in themes:
             for width in widths:
-                ctx = b.new_context(
+                ctx = new_browser_context(b,
                     viewport={"width": width, "height": 900},
                     color_scheme=theme,
                     bypass_csp=not args.native_only,
