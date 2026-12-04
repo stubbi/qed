@@ -68,6 +68,11 @@ async fn a_running_run_reads_over_rest_and_mcp() {
     )
     .await
     .expect("step 1");
+    assert!(
+        dbruns::append_log(pool, run, 0, 1, b"Retained fetch output\n")
+            .await
+            .expect("log")
+    );
     dbruns::step_finished(
         pool,
         run,
@@ -89,11 +94,25 @@ async fn a_running_run_reads_over_rest_and_mcp() {
             counts: true,
             reason: String::new(),
             log: None,
-            outputs: BTreeMap::new(),
+            outputs: BTreeMap::from([("log_incomplete".into(), json!(true))]),
         },
     )
     .await
     .expect("step 1 finished");
+    let terminal_flag: bool = sqlx::query_scalar(
+        "select log_truncated from run_steps where run_id = $1 and idx = 0",
+    )
+    .bind(run)
+    .fetch_one(pool)
+    .await
+    .expect("terminal truncation flag");
+    assert!(terminal_flag);
+    // Older rows can have an incomplete attestation with an inconsistent live flag.
+    sqlx::query("update run_steps set log_truncated = false where run_id = $1 and idx = 0")
+        .bind(run)
+        .execute(pool)
+        .await
+        .expect("stale live flag");
     dbruns::step_started(
         pool,
         run,
@@ -179,6 +198,35 @@ async fn a_running_run_reads_over_rest_and_mcp() {
     )
     .await;
     assert!(m.to_string().contains("Building Demo.Basic"), "{m}");
+
+    let retained = a
+        .get(&format!("/api/v1/verifications/{run}/steps/1/log"))
+        .await;
+    assert_eq!(retained.status, StatusCode::OK);
+    assert_eq!(retained.body, "Retained fetch output\n");
+    assert_eq!(retained.headers["x-qed-log-truncated"], "true");
+    let m = tool(
+        &a,
+        "get_step_log",
+        json!({ "id": run.to_string(), "step": 1 }),
+    )
+    .await;
+    assert_eq!(m["structuredContent"]["cut_when_stored"], true, "{m}");
+
+    // Simulate a live prefix retained by a worker from before the storage cap.
+    sqlx::query("insert into run_log_chunks (run_id, step_idx, seq, data) values ($1, 1, 2, $2)")
+        .bind(run)
+        .bind(vec![b'x'; qed_core::blob::LOG_HEAD_CAP + 1])
+        .execute(pool)
+        .await
+        .expect("legacy oversized chunk");
+    let capped = a
+        .get(&format!("/api/v1/verifications/{run}/steps/2/log"))
+        .await;
+    assert_eq!(capped.status, StatusCode::OK);
+    assert_eq!(capped.body.len(), qed_core::blob::LOG_HEAD_CAP);
+    assert!(capped.body.starts_with("Building Demo.Basic\n"));
+    assert_eq!(capped.headers["x-qed-log-truncated"], "true");
 
     // A sealed verification is still sealed, with its files.
     let sealed: Uuid = sqlx::query_scalar(

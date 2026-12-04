@@ -184,10 +184,13 @@ When the step ends, the log is stored in object storage under its SHA-256 (`sha2
 the live chunks are deleted, and the step row keeps the digest and sizes.
 
 A log is capped at 4 MiB of head and 1 MiB of tail. What is dropped is replaced by one marker line,
-`[qed: log truncated: N bytes dropped here; …]`, and the step records `truncated`, the stored size,
-the full size, and the SHA-256 of the full stream. If the transport fails before EOF, the step
-records `log_incomplete` and leaves out the full-stream digest. Its verdict still comes from
-the sandboxed process and verification checks. Storage is behind the `BlobStore` port: a local
+`[qed: log truncated: N bytes dropped here; …]`, and the step records the size before and after the
+cap. A complete capture includes the full-stream SHA-256. A transport interruption or a capture
+from the Kubernetes pod log API records `log_incomplete` and `log_capture_sha256`, the SHA-256 of
+the observed bytes before the cap. The pod log API can start after rotation, even when it reaches
+EOF. The log endpoint marks such captures truncated and omits the original byte count. Step
+verdicts still come from the process and verification checks. An incomplete comparator log makes
+an ambiguous exit code a verifier fault. Storage is behind the `BlobStore` port: a local
 directory (`LocalBlobStore`) and S3-compatible storage (`S3BlobStore`, via `object_store`).
 
 ## Sandboxes

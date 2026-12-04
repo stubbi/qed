@@ -70,7 +70,7 @@ pub async fn step_started(
 // Keep the live prefix in PostgreSQL only until the final capped blob is available. The
 // chunk limit also bounds row and query overhead when the process emits many small writes.
 const LIVE_LOG_BYTE_CAP: i64 = crate::blob::LOG_HEAD_CAP as i64;
-const LIVE_LOG_CHUNK_CAP: i32 = 1024;
+pub(crate) const LIVE_LOG_CHUNK_CAP: i32 = 1024;
 
 /// Return whether the chunk was recorded. When the prefix fills, the caller can stop sending it
 /// to PostgreSQL. The verifier still drains the whole stream for the final log and its hash.
@@ -144,6 +144,9 @@ pub async fn mark_live_log_truncated(pool: &PgPool, run: Uuid, idx: u32) -> anyh
 /// Record a finished step. Once its log is in the blob store, its live chunks go.
 pub async fn step_finished(pool: &PgPool, run: Uuid, s: &StepRecord) -> anyhow::Result<()> {
     let log = s.log.as_ref();
+    let incomplete = s.outputs.get("log_incomplete").and_then(|v| v.as_bool()) == Some(true);
+    let truncated = incomplete.then_some(true).or_else(|| log.map(|l| l.truncated));
+    let stream_sha256 = log.map(|l| l.stream_sha256.as_str()).filter(|s| !s.is_empty());
     sqlx::query(
         "insert into run_steps (run_id, idx, name, kind, state, command, image, sandbox, started_at, finished_at, wall_ms, cpu_ms,
                                 peak_memory_bytes, exit_code, signal, verdict, counts, reason, log_sha256, log_bytes,
@@ -178,8 +181,8 @@ pub async fn step_finished(pool: &PgPool, run: Uuid, s: &StepRecord) -> anyhow::
     .bind(log.map(|l| l.sha256.clone()))
     .bind(log.map(|l| l.bytes as i64))
     .bind(log.map(|l| l.stored_bytes as i64))
-    .bind(log.map(|l| l.truncated))
-    .bind(log.map(|l| l.stream_sha256.clone()))
+    .bind(truncated)
+    .bind(stream_sha256)
     .bind(serde_json::to_value(&s.outputs)?)
     .execute(pool)
     .await?;

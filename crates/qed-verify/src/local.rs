@@ -58,7 +58,7 @@ pub struct Outcome {
     pub wall_ms: u64,
     pub cpu_ms: u64,
     pub peak_memory_bytes: u64,
-    /// Output stopped before its complete stream could be recorded.
+    /// The log may omit bytes from the original output stream.
     pub log_incomplete: bool,
     /// Set when the sandbox itself could not be started (bubblewrap's own error).
     pub sandbox_error: Option<String>,

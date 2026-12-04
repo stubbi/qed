@@ -325,18 +325,25 @@ async fn authoritative_capture_does_not_wait_for_live_storage() -> Result<()> {
             .iter()
             .find(|step| step.kind == qed_core::run::StepKind::Build)
             .expect("recorded build");
-        if incomplete {
-            assert!(build.log.is_none());
-            assert_eq!(build.outputs["log_incomplete"], true);
-        } else {
-            let log = build.log.as_ref().expect("complete capture");
-            let mut observed = format!("$ {}\n", build.command.join(" ")).into_bytes();
-            for _ in 0..STREAM_CHUNKS {
-                observed.extend_from_slice(STREAM_CHUNK);
-            }
-            assert_eq!(log.bytes, observed.len() as u64);
-            assert_eq!(log.stream_sha256, qed_core::sha256_hex(&observed));
+        let mut observed = format!("$ {}\n", build.command.join(" ")).into_bytes();
+        for _ in 0..STREAM_CHUNKS {
+            observed.extend_from_slice(STREAM_CHUNK);
         }
+        let digest = qed_core::sha256_hex(&observed);
+        let log = build.log.as_ref().expect("stored capture");
+        assert_eq!(log.bytes, observed.len() as u64);
+        assert_eq!(log.sha256, digest);
+        if incomplete {
+            assert_eq!(build.outputs["log_incomplete"], true);
+            assert_eq!(build.outputs["log_capture_sha256"], digest);
+            let encoded = serde_json::to_value(log)?;
+            assert!(encoded.get("stream_sha256").is_none());
+            let decoded = serde_json::from_value::<qed_core::run::LogRef>(encoded)?;
+            assert!(decoded.stream_sha256.is_empty());
+        } else {
+            assert_eq!(log.stream_sha256, digest);
+        }
+        assert!(result.attestation.check_seal());
     }
     Ok(())
 }

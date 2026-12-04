@@ -123,6 +123,10 @@ pub struct StepLog {
     pub full_bytes: Option<i64>,
 }
 
+fn log_incomplete(step: &serde_json::Value) -> bool {
+    step["outputs"]["log_incomplete"] == true
+}
+
 fn step_from(index: usize, v: &serde_json::Value) -> Step {
     let key = jstr(v, "key")
         .or_else(|| jstr(v, "step"))
@@ -165,11 +169,11 @@ fn step_from(index: usize, v: &serde_json::Value) -> Step {
         command: jstr(v, "command"),
         log_bytes: ji64(v, "log_bytes").or_else(|| log.and_then(|l| ji64(l, "bytes"))),
         log_sha256: jstr(v, "log_sha256").or_else(|| log.and_then(|l| jstr(l, "sha256"))),
-        log_truncated: v
-            .get("log_truncated")
-            .or_else(|| log.and_then(|l| l.get("truncated")))
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false),
+        log_truncated: log_incomplete(v)
+            || v.get("log_truncated")
+                .or_else(|| log.and_then(|l| l.get("truncated")))
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false),
         outputs,
         cpu_seconds: jf64(v, "cpu_seconds").or_else(|| jf64(v, "cpu_s")),
         peak_memory_mb: jf64(v, "peak_memory_mb").or_else(|| jf64(v, "max_rss_mb")),
@@ -242,11 +246,11 @@ fn engine_step(index: usize, run: Option<Uuid>, v: &serde_json::Value) -> Step {
         command: command.filter(|c| !c.is_empty()),
         log_bytes: ji64(v, "log_bytes").or_else(|| log.and_then(|l| ji64(l, "bytes"))),
         log_sha256: jstr(v, "log_sha256").or_else(|| log.and_then(|l| jstr(l, "sha256"))),
-        log_truncated: v
-            .get("log_truncated")
-            .or_else(|| log.and_then(|l| l.get("truncated")))
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false),
+        log_truncated: log_incomplete(v)
+            || v.get("log_truncated")
+                .or_else(|| log.and_then(|l| l.get("truncated")))
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false),
         outputs,
         cpu_seconds: ji64(v, "cpu_ms").map(|ms| ms as f64 / 1000.0),
         peak_memory_mb: ji64(v, "peak_memory_bytes").map(|b| b as f64 / 1_048_576.0),
@@ -379,19 +383,46 @@ pub async fn step_log(
     step: &Step,
     attestation: &serde_json::Value,
 ) -> Result<Option<StepLog>, sqlx::Error> {
+    let full_bytes = if log_incomplete(&step.raw) {
+        None
+    } else {
+        step.log_bytes
+    };
     if let (Some(run), Some(idx)) = (step.run, step.ordinal) {
         if step.status == StepStatus::Running || step.log_sha256.is_none() {
-            let chunks: Vec<Vec<u8>> = sqlx::query_scalar(
-                "select data from run_log_chunks where run_id = $1 and step_idx = $2 order by seq",
+            // Older abandoned runs can still hold chunks written before the live write cap.
+            // Compute the prefix in PostgreSQL so the reader receives only the capped bytes.
+            let chunks: Vec<(Vec<u8>, bool)> = sqlx::query_as(
+                "with ordered as (
+                     select seq, data, octet_length(data) as bytes from run_log_chunks
+                     where run_id = $1 and step_idx = $2 order by seq limit $3
+                 ), prefix as (
+                     select seq, data, bytes, row_number() over (order by seq) as chunk_idx,
+                            sum(bytes) over (order by seq) - bytes as prior_bytes
+                     from ordered
+                 )
+                 select case when chunk_idx < $3 and prior_bytes < $4
+                         then substring(data from 1 for least(bytes, $4 - prior_bytes)::int)
+                         else ''::bytea end,
+                        chunk_idx = $3 or prior_bytes + bytes > $4
+                 from prefix order by seq",
             )
             .bind(run)
             .bind(idx as i32)
+            .bind(i64::from(crate::db::runs::LIVE_LOG_CHUNK_CAP) + 1)
+            .bind(crate::blob::LOG_HEAD_CAP as i64)
             .fetch_all(pool)
             .await?;
             if !chunks.is_empty() {
+                let mut bytes = Vec::new();
+                let mut truncated = step.log_truncated;
+                for (chunk, cut) in chunks {
+                    bytes.extend(chunk);
+                    truncated |= cut;
+                }
                 return Ok(Some(StepLog {
-                    text: String::from_utf8_lossy(&chunks.concat()).into_owned(),
-                    truncated: step.log_truncated,
+                    text: String::from_utf8_lossy(&bytes).into_owned(),
+                    truncated,
                     full_bytes: None,
                 }));
             }
@@ -402,7 +433,7 @@ pub async fn step_log(
                     return Ok(Some(StepLog {
                         text: String::from_utf8_lossy(&bytes).into_owned(),
                         truncated: step.log_truncated,
-                        full_bytes: step.log_bytes,
+                        full_bytes,
                     }));
                 }
                 Err(e) => {
@@ -420,7 +451,7 @@ pub async fn step_log(
         return Ok(Some(StepLog {
             text,
             truncated: step.log_truncated,
-            full_bytes: step.log_bytes,
+            full_bytes,
         }));
     }
     if step.index == 1

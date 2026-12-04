@@ -392,12 +392,14 @@ impl<'a> Recorder<'a> {
                 format!("the step could not be run: {e}"),
             ),
         };
-        let log = if outcome.log_incomplete {
+        let mut log = capture.store(self.ctx.blobs).await.ok();
+        if outcome.log_incomplete {
             outputs.insert("log_incomplete".into(), json!(true));
-            None
-        } else {
-            capture.store(self.ctx.blobs).await.ok()
-        };
+            if let Some(log) = &mut log {
+                let observed_sha256 = std::mem::take(&mut log.stream_sha256);
+                outputs.insert("log_capture_sha256".into(), json!(observed_sha256));
+            }
+        }
         if log.is_none() {
             observer.step_log_truncated(idx).await;
         }

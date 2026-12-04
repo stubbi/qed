@@ -235,8 +235,8 @@ impl LogCapture {
         if truncated {
             out.extend_from_slice(
                 format!(
-                    "\n[qed: log truncated: {dropped} bytes dropped here; {} bytes written in all; \
-                     sha256 of everything written {stream_sha256}]\n",
+                    "\n[qed: log truncated: {dropped} bytes dropped here; {} bytes captured in all; \
+                     sha256 of all captured bytes {stream_sha256}]\n",
                     self.total
                 )
                 .as_bytes(),
