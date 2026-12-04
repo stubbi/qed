@@ -33,6 +33,7 @@ OWN_INPUTS = {
             "Cargo.toml",
             "Cargo.lock",
             "crates/qed-core/**",
+            "crates/qed-source/**",
             "crates/qed-verify/**",
             "migrations/**",
             "deploy/verify/**",
@@ -446,10 +447,10 @@ class Publishing(unittest.TestCase):
             for other in ("crates/**", "crates/qed-web/**", "crates/qed-worker/**", "web/**", "deploy/**"):
                 self.assertNotIn(other, paths, f"{name}: {other} is not an input of the image alone")
 
-    def test_the_verifier_is_built_from_qed_core_and_itself_alone(self):
-        # VERIFY_PATHS names these two crates; a further workspace crate behind qed-verify would
-        # change the binary without publishing it.
-        for crate, allowed in (("qed-verify", {"qed-core"}), ("qed-core", set())):
+    def test_verifier_workspace_dependencies_are_covered_by_the_rebuild_filter(self):
+        # Adding another dependency can change the image without triggering a rebuild.
+        dependencies = {"qed-verify": {"qed-core", "qed-source"}, "qed-core": set(), "qed-source": set()}
+        for crate, allowed in dependencies.items():
             manifest = tomllib.loads((ROOT / "crates" / crate / "Cargo.toml").read_text())
             sections = [manifest.get("dependencies", {}), manifest.get("build-dependencies", {})]
             local = {d for s in sections for d in s if d.startswith("qed-")}

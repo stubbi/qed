@@ -78,7 +78,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.sha }}
-          REQUIRED_JOBS: '["rust", "pipeline", "image (web)", "image (worker)"]'
+          REQUIRED_JOBS: '["rust", "pipeline", "image (web)", "image (worker)", "image (verify)"]'
           DEPLOY_WORKFLOW: cli-release.yaml
           DEPLOY_ENVIRONMENT: cli-release
           DEPLOY_PATHS: 'crates/qed-cli/**'

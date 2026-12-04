@@ -5,7 +5,7 @@ import unittest
 from support import Scratch
 
 IMAGES = "web worker verify"
-VERIFY_PATHS = "\n".join(["Cargo.lock", "crates/qed-verify/**", "deploy/verify/**", "!**/*.md"])
+VERIFY_PATHS = "\n".join(["Cargo.lock", "crates/qed-source/**", "crates/qed-verify/**", "deploy/verify/**", "!**/*.md"])
 
 
 class ReleaseImages(unittest.TestCase):
@@ -15,6 +15,7 @@ class ReleaseImages(unittest.TestCase):
         self.base = self.s.commit(
             {
                 "crates/qed-web/src/main.rs": "a",
+                "crates/qed-source/src/lib.rs": "a",
                 "crates/qed-verify/src/main.rs": "a",
                 "deploy/verify/Dockerfile": "a",
                 "deploy/verify/README.md": "a",
@@ -77,7 +78,7 @@ class ReleaseImages(unittest.TestCase):
 
     def test_publishes_the_verifier_when_one_of_its_inputs_changed(self):
         self.record(self.base, "success")
-        for path in ("crates/qed-verify/src/main.rs", "deploy/verify/Dockerfile", "Cargo.lock"):
+        for path in ("crates/qed-source/src/lib.rs", "crates/qed-verify/src/main.rs", "deploy/verify/Dockerfile", "Cargo.lock"):
             with self.subTest(path=path):
                 sha = self.s.commit({path: f"changed {path}"})
                 self.assertChooses(self.choose(sha), "web worker verify")
