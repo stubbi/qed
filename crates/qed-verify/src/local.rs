@@ -9,7 +9,7 @@
 //! it and the kernel ends every process of the step.
 //!
 //! In Kubernetes the pod is the sandbox (gVisor, no network, read-only root, uid 65534), and the
-//! same commands run without bubblewrap; see `docs/decisions/0006-step-pod-is-the-sandbox.md`.
+//! same commands run without bubblewrap; see `docs/operations.md`.
 
 use std::io::Read;
 use std::os::unix::process::CommandExt;

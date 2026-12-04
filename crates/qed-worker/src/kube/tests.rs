@@ -3,9 +3,10 @@
 //! says so, and a `collect` Job by `qed-verify collect`'s own code. Staging is memory; each
 //! pre-signed URL allows one method on one key.
 //!
-//! With `QED_FAKE_CLUSTER_RUNSC` set to a runsc binary, each step runs instead in a gVisor
-//! sandbox of its own, as the pod spec's user with its capabilities, privilege escalation, root
-//! file system, mounts, environment and working directory, and no network (ADR 0006).
+//! `QED_FAKE_CLUSTER_RUNSC` and `QED_FAKE_CLUSTER_ROOTFS` select a gVisor sandbox per step
+//! using the verifier image's filesystem (ADR 0006).
+
+mod runsc;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -87,6 +88,7 @@ struct FakeCluster {
     jobs: Mutex<Vec<Job>>,
     /// Host paths the steps may read (toolchains), besides the system's own directories.
     read_only: Vec<PathBuf>,
+    runsc: Option<runsc::Runtime>,
     listed: Mutex<Vec<Labelled>>,
     deleted: Mutex<Vec<String>>,
 }
@@ -129,89 +131,9 @@ impl FakeCluster {
         }
     }
 
-    /// A step in its own runsc sandbox, shaped by the pod spec. The host's root file system,
-    /// read-only, stands in for the verify image. The volume belongs to the pod's `fsGroup`, as the
-    /// kubelet makes it. Not modelled: memory and CPU limits, the pause container, the pod's
-    /// network interface, and the seccomp profile, which runsc ignores without `--oci-seccomp`.
-    fn run_step_runsc(&self, runsc: &Path, vol: &Path, pod: &Value) -> (i32, String) {
-        use std::os::unix::fs::chown;
-        let c = &pod["containers"][0];
-        let sc = &pod["securityContext"];
-        let uid = sc["runAsUser"].as_u64().unwrap() as u32;
-        let gid = sc["runAsGroup"].as_u64().unwrap() as u32;
-        let group = sc["fsGroup"].as_u64().unwrap() as u32;
-        let security = &c["securityContext"];
-        assert_eq!(security["capabilities"]["drop"][0], "ALL");
-        assert_eq!(security["readOnlyRootFilesystem"], true);
-        assert_eq!(security["allowPrivilegeEscalation"], false);
-        let mut mounts = vec![
-            serde_json::json!({"destination": "/proc", "type": "proc", "source": "proc"}),
-            serde_json::json!({"destination": "/dev", "type": "tmpfs", "source": "tmpfs"}),
-            serde_json::json!({"destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["ro"]}),
-            serde_json::json!({"destination": "/tmp", "type": "tmpfs", "source": "tmpfs", "options": ["mode=1777"]}),
-        ];
-        for m in c["volumeMounts"].as_array().unwrap() {
-            if m["name"] == "tmp" {
-                continue;
-            }
-            let src = vol.join(m["subPath"].as_str().unwrap_or(""));
-            std::fs::create_dir_all(&src).unwrap();
-            let rw = if m["readOnly"] == true { "ro" } else { "rw" };
-            mounts.push(
-                serde_json::json!({"destination": m["mountPath"], "type": "bind",
-                "source": src, "options": ["rbind", rw]}),
-            );
-        }
-        for e in walkdir(vol) {
-            chown(&e, Some(uid), Some(group)).unwrap();
-        }
-        let mut env =
-            vec!["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string()];
-        for e in c["env"].as_array().unwrap() {
-            env.push(format!(
-                "{}={}",
-                e["name"].as_str().unwrap(),
-                e["value"].as_str().unwrap()
-            ));
-        }
-        let spec = serde_json::json!({
-            "ociVersion": "1.1.0",
-            "process": {
-                "user": {"uid": uid, "gid": gid, "additionalGids": [group]},
-                "args": c["command"], "env": env, "cwd": c["workingDir"],
-                "capabilities": {"bounding": [], "effective": [], "inheritable": [], "permitted": [], "ambient": []},
-                "noNewPrivileges": true,
-            },
-            "root": {"path": "/", "readonly": true},
-            "hostname": "qed-step",
-            "mounts": mounts,
-            "linux": {"namespaces": [{"type": "pid"}, {"type": "ipc"}, {"type": "uts"}, {"type": "mount"}, {"type": "network"}]},
-        });
-        let bundle = tempfile::tempdir().unwrap();
-        std::fs::write(
-            bundle.path().join("config.json"),
-            serde_json::to_vec(&spec).unwrap(),
-        )
-        .unwrap();
-        let state = tempfile::tempdir().unwrap();
-        let id = format!("qed-step-{}", uuid::Uuid::new_v4().simple());
-        let out = std::process::Command::new(runsc)
-            .arg("--root")
-            .arg(state.path())
-            .args(["--ignore-cgroups", "--network=none", "run", "--bundle"])
-            .arg(bundle.path())
-            .arg(&id)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
-        let mut log = String::from_utf8_lossy(&out.stdout).to_string();
-        log.push_str(&String::from_utf8_lossy(&out.stderr));
-        (out.status.code().unwrap_or(-1), log)
-    }
-
     fn run_step(&self, vol: &Path, pod: &Value) -> (i32, String) {
-        if let Some(runsc) = std::env::var_os("QED_FAKE_CLUSTER_RUNSC") {
-            return self.run_step_runsc(Path::new(&runsc), vol, pod);
+        if let Some(runsc) = &self.runsc {
+            return runsc.run(vol, pod);
         }
         let c = &pod["containers"][0];
         let mut a: Vec<String> = [
@@ -341,22 +263,6 @@ impl Cluster for FakeCluster {
     }
 }
 
-/// Every path under `root`, itself included, without following links.
-fn walkdir(root: &Path) -> Vec<PathBuf> {
-    let mut out = vec![root.to_path_buf()];
-    let mut i = 0;
-    while i < out.len() {
-        let p = out[i].clone();
-        if p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-            for e in std::fs::read_dir(&p).unwrap() {
-                out.push(e.unwrap().path());
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
 struct Setup {
     _root: tempfile::TempDir,
     exec: KubeExecutor,
@@ -374,7 +280,8 @@ fn setup_with(
     read_only: Vec<PathBuf>,
     adjust: impl FnOnce(&mut JobSettings),
 ) -> Option<Setup> {
-    if !Sandbox::available() {
+    let runsc = runsc::Runtime::from_env();
+    if runsc.is_none() && !Sandbox::available() {
         eprintln!("bubblewrap does not work here; skipped");
         return None;
     }
@@ -391,6 +298,7 @@ fn setup_with(
         staging: staging.clone(),
         jobs: Mutex::new(vec![]),
         read_only,
+        runsc,
         listed: Mutex::new(vec![]),
         deleted: Mutex::new(vec![]),
     });
@@ -640,6 +548,7 @@ fn a_pull_secret_that_is_not_a_kubernetes_name_stops_the_executor() {
         staging: staging.clone(),
         jobs: Mutex::new(vec![]),
         read_only: vec![],
+        runsc: None,
         listed: Mutex::new(vec![]),
         deleted: Mutex::new(vec![]),
     });
@@ -731,10 +640,20 @@ async fn the_good_pair_passes_when_every_step_is_a_job() {
     use qed_verify::pipeline::{self, Context, NoObserver};
     use qed_verify::spec::{PairSpec, PairStyle, SUBMISSION, SourceFile};
     let Some(path) = std::env::var_os("QED_TEST_ENV") else {
+        assert!(
+            std::env::var_os("QED_FAKE_CLUSTER_RUNSC").is_none(),
+            "set QED_TEST_ENV to a core environment from the verifier image"
+        );
         eprintln!("QED_TEST_ENV not set; skipped");
         return;
     };
-    let env = Environment::load(Path::new(&path)).unwrap();
+    let path = Path::new(&path);
+    let env = if std::env::var_os("QED_FAKE_CLUSTER_RUNSC").is_some() {
+        Environment::load_mounted(path)
+    } else {
+        Environment::load(path)
+    }
+    .unwrap();
     let (reference, reference_sha256) = Reference::load(&env.reference).unwrap();
     let mut ro: Vec<PathBuf> = env.mounts();
     ro.push(env.exporter.clone());
