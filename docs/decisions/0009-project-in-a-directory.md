@@ -32,11 +32,9 @@ ADR 0004 says a repository has one project.
 
 ## Consequences
 
-- Anthropic's `formal-math` projects, `openai/math`'s `lean/`, FlashProve's `lean/` and 328
-  registry entries in subdirectories can be checked (docs/sources.md).
 - The theorem page's commands change into the directory before they build, and source links and
   the API's `file` name the file from the repository's root.
 - A project at the root keeps its key, slug, candidates and attestation digests.
-- A package the project requires by a path outside its directory (`require x from "../x"`) is not
-  in the build's mounts; such a build fails or faults with Lake's message.
+- The project directory is writable during the build. A dependency outside it can fail when Lake
+  tries to write build artifacts there.
 - ADR 0004 still holds for each directory: one project per repository and directory.
