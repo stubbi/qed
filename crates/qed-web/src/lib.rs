@@ -165,6 +165,7 @@ pub fn app(st: Shared) -> Router {
         .route("/log/{seq}", get(pages::log::entry))
         .route("/submit", get(pages::submit::get).post(pages::submit::post))
         .route("/submit/{id}", get(pages::submit::status))
+        .route("/cli", get(pages::docs::cli))
         .route("/about", get(pages::docs::about))
         .route("/api", get(pages::docs::api))
         .route("/data", get(pages::docs::data))

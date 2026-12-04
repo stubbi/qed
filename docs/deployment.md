@@ -128,6 +128,35 @@ it can fill them from a ConfigMap that kustomize's image transformer rewrites, t
 `QED_VERIFY_IMAGE` on the worker (`deploy/apps/qed/verify.yaml`). Until then `images` is empty and
 the production check reads `commit`, which is all it needs.
 
+## CLI releases
+
+The public [CLI download page](https://qed.so/cli) links to the assets for the Cargo
+workspace version. The archives install without a Git checkout, Rust or Lean. They
+contain a native executable and the licence for Linux (x86-64 and ARM64, glibc
+2.35 or later), macOS (Intel and Apple silicon) and Windows (x86-64).
+
+On a pull request, the CLI release workflow builds each archive, extracts it into
+a temporary directory and runs the packaged executable with an empty PATH. It
+checks the version and round-trips the exact bytes and toolchain of a standalone
+Lean proof. For a release, dispatch **CLI release** on `main` with the Cargo
+version after the merged commit's CI succeeds. The existing main gate checks the
+exact revision again before publication.
+
+The workflow publishes `cli-v<version>` with the five archives, `release.json`
+with the workspace version and full source commit, `SHA256SUMS` covering all six
+files and a Sigstore bundle for the checksum manifest. It verifies the signature
+before publishing. Download verification uses the workflow's identity on `main`
+and GitHub Actions' OIDC issuer. Publish new versions instead of replacing existing
+tags or assets. If an attempted release left a draft, inspect its source commit
+and assets before clearing the draft and retrying.
+
+A version bump changes the versioned download links on `/cli`. Coordinate the
+release and web deployment so these links have public artifacts when announced.
+Before announcing CLI availability, anonymously download the artifacts linked
+from `/cli` and run `scripts/smoke-native-release.sh` against qed.so with
+`QED_BIN` pointing to the verified binary. The downloadable archive signature
+proves its origin and integrity and is separate from OS publisher signing.
+
 ## qed-verify, the second step
 
 The verifier image is not published yet. The `engine` branch defines it in

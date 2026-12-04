@@ -119,13 +119,34 @@ class Actions(unittest.TestCase):
         for file, name, job in jobs():
             self.assertIn("permissions", job, f"{file} {name} must state its permissions")
             self.assertNotIn(job["permissions"], ("write-all", "read-all"), f"{file} {name}")
-            self.assertNotEqual(job["permissions"].get("contents"), "write", f"{file} {name}")
+            if job["permissions"].get("contents") == "write":
+                self.assertEqual((file, name), ("cli-release.yaml", "publish"))
 
-    def test_only_the_publish_job_can_sign_and_push_images(self):
+    def test_only_publish_jobs_can_sign_and_push(self):
         for file, name, job in jobs():
-            for permission in ("id-token", "packages"):
-                if job["permissions"].get(permission) == "write":
-                    self.assertEqual((file, name), ("images.yaml", "publish"), permission)
+            if job["permissions"].get("packages") == "write":
+                self.assertEqual((file, name), ("images.yaml", "publish"))
+            if job["permissions"].get("id-token") == "write":
+                self.assertIn((file, name), {("images.yaml", "publish"), ("cli-release.yaml", "publish")})
+
+    def test_cli_publishes_only_from_a_reviewed_main_dispatch(self):
+        workflow = WORKFLOWS["cli-release.yaml"]
+        self.assertEqual(set(on(workflow)), {"pull_request", "workflow_dispatch"})
+        publish = workflow["jobs"]["publish"]
+        self.assertTrue(only_on_main(publish["if"]))
+        self.assertIn("github.event_name == 'workflow_dispatch'", publish["if"])
+        self.assertIn("github.repository == 'stubbi/qed'", publish["if"])
+        self.assertEqual(publish["needs"], "package")
+        self.assertEqual(publish["permissions"], {
+            "contents": "write", "actions": "read", "pull-requests": "read", "id-token": "write",
+        })
+        checkout = steps(publish)[0]
+        self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
+        gate, download = steps(publish)[1:3]
+        self.assertIn("scripts/check-merged-pr.sh", gate["run"])
+        self.assertEqual(gate["env"]["SHA"], "${{ github.sha }}")
+        self.assertEqual(set(json.loads(gate["env"]["REQUIRED_JOBS"])), ci_job_names())
+        self.assertTrue(download["uses"].startswith("actions/download-artifact@"))
 
     def test_caches_cannot_be_written_from_a_pull_request(self):
         for file, name, job in jobs():

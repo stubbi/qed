@@ -95,6 +95,7 @@ if args.native_only:
         "theorem-connections": f"{release}/theorems/{theorem}",
         "collection-form": "/workspace/collections/new",
         "collection-release": args.collection,
+        "cli": "/cli",
     }
 else:
     theorem = first("/p/mathlib", "/t/")
@@ -105,7 +106,7 @@ else:
         "build": first("/p/mathlib", "/p/mathlib/b/"), "source": "/s/mathlib", "sources": "/s", "fields": "/f",
         "field": "/f/mathematics/number-theory", "field-empty": "/f/physics", "search": "/search?q=prime",
         "search-empty": "/search", "run": run, "log": "/log", "log-entry": "/log/1", "submit": "/submit",
-        "workspace-sign-in": "/workspace",
+        "workspace-sign-in": "/workspace", "cli": "/cli",
         "submission": "/submit/00000000-0000-4000-8000-000000000001", "about": "/about", "api": "/api",
         "mcp": "/mcp", "status": "/status", "data": "/data", "witness": "/witness", "not-found": "/no/such/page",
         "project-namespace": "/p/mathlib?ns=Nat", "project-modules": "/p/mathlib?module=Mathlib",

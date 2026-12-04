@@ -111,10 +111,12 @@ and preserve the current selection after switching between graph and list.
 
 ## Hosted commands
 
-An operator can issue an account token with
-`qed-worker issue-native-token --account alice --out alice-token` and revoke it with
-`qed-worker revoke-native-token <id>`. The token is stored as a digest on the server and
-expires after 30 days. The CLI reads it from `--token-file` or `QED_TOKEN`.
+[Download the QED CLI](https://qed.so/cli) for Linux, macOS or Windows. Downloading and
+running it needs no Git installation, checkout or GitHub account. `qed import` uses
+local Git and `qed check` uses local Elan.
+
+Create a QED access token on the **Account access** page and save it in a private file.
+Tokens expire after 30 days. The CLI reads the token from `--token-file` or `QED_TOKEN`.
 
 ```sh
 qed push --project research Proof.lean --token-file alice-token

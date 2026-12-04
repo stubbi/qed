@@ -7,12 +7,12 @@ Find a theorem and see its exact statement, the axioms it uses and the run that 
 
 ## What QED verifies
 
-QED builds a Lean 4 project at a specific Git commit in a sandbox. It exports the compiled Lean
+QED builds a pinned revision of Lean 4 source in a sandbox. It exports the compiled Lean
 environment and rechecks it with the kernels required for that toolchain. The result records the
 axioms each theorem depends on. QED puts attestations in an append-only log and signs the log head.
 
 The checked claim is the Lean statement on the record. When you cite a result, use the theorem
-record and its source commit. Use the verification link to cite the specific run.
+record and its source revision. Use the verification link to cite the specific run.
 
 See [how verification works](docs/verification.md) and [how to repeat a run](https://qed.so/witness).
 
@@ -26,6 +26,7 @@ curl -fsS 'https://qed.so/api/v1/theorems?q=prime&limit=5'
 
 | Interface | Reference |
 | --- | --- |
+| CLI | [Download and submit a proof](https://qed.so/cli) |
 | REST API | [API guide](https://qed.so/api) · [OpenAPI schema](https://qed.so/api/openapi.json) |
 | MCP | [Connection instructions](https://qed.so/mcp) |
 | Bulk downloads | [Theorems and verification log](https://qed.so/data) |

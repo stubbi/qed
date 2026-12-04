@@ -1,0 +1,122 @@
+# Check installable archives on pull requests. A maintainer can release an exact
+# Cargo version from a tested main commit after the code review is complete.
+name: CLI release
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/cli-release.yaml'
+      - 'scripts/package-cli.py'
+      - 'scripts/publish-cli.sh'
+      - 'crates/qed-cli/**'
+      - 'crates/qed-source/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'LICENSE'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The qed-cli Cargo version to publish
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  package:
+    name: Package (${{ matrix.target }})
+    if: github.event_name == 'pull_request' || (github.ref == 'refs/heads/main' && github.repository == 'stubbi/qed')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Test, build and check the archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ inputs.version }}
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+        run: |
+          rustup target add "$TARGET"
+          cargo test --release --locked -p qed-cli --target "$TARGET"
+          cargo build --release --locked -p qed-cli --bin qed --target "$TARGET"
+          if [[ -n "$VERSION" ]]; then
+            python scripts/package-cli.py package "$TARGET" packages --version="$VERSION"
+          else
+            python scripts/package-cli.py package "$TARGET" packages
+          fi
+
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: cli-${{ matrix.target }}
+          path: packages/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish the signed CLI release
+    needs: package
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.repository == 'stubbi/qed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: cli-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write # publish the release and tag
+      actions: read # check CI on the exact commit
+      pull-requests: read # check the pull request that merged it
+      id-token: write # sign the manifest with Sigstore
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check that main came from a pull request whose checks passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          REQUIRED_JOBS: '["rust", "pipeline", "image (web)", "image (worker)"]'
+          DEPLOY_WORKFLOW: cli-release.yaml
+          DEPLOY_ENVIRONMENT: cli-release
+          DEPLOY_PATHS: 'crates/qed-cli/**'
+        run: scripts/check-merged-pr.sh "$SHA"
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: cli-*
+          merge-multiple: true
+          path: packages
+
+      - name: Install pinned Cosign
+        run: scripts/install-ci-tools.sh cosign
+
+      - name: Sign the manifest and publish the versioned assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          VERSION: ${{ inputs.version }}
+        run: bash scripts/publish-cli.sh "$VERSION" "$SHA"
