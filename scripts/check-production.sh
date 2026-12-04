@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# Checks from the outside that production runs main's latest release. It reads the newest release
+# Checks the public version and database health even before the first image hand-off.
+# Compares production with main's latest release when a hand-off exists. It reads the newest release
 # the Images workflow handed to stubbi/cloud (scripts/last-deploy.sh, environment image-handoff)
 # and the commit that $SITE/api/v1/version reports. It passes when production runs that commit or
 # a later one, and while the release is younger than LAG_MINUTES. It fails when production still
@@ -38,20 +39,23 @@ problem() {
   exit 1
 }
 
-last="$(bash "$(dirname "${BASH_SOURCE[0]}")/last-deploy.sh" image-handoff images.yaml success)" ||
-  problem "Unable to read the releases recorded in image-handoff."
-if [[ -z "$last" ]]; then
-  say "ok: the Images workflow has not handed off a release yet."
-  exit 0
-fi
-read -r _ released written <<<"$last"
-age=$(((now - $(date -u -d "$written" +%s)) / 60))
-
 version="$(curl -fsS --max-time 10 --retry 2 "$SITE/api/v1/version" 2>/dev/null)" ||
   problem "$SITE/api/v1/version does not answer."
 running="$(jq -r '.commit // empty' <<<"$version" 2>/dev/null || true)"
 [[ "$running" =~ ^[0-9a-f]{40}$ ]] ||
   problem "$SITE/api/v1/version names no commit: $(head -c 200 <<<"$version")"
+
+curl -fsS --max-time 10 --retry 2 "$SITE/healthz" >/dev/null 2>&1 ||
+  problem "$SITE/healthz does not answer successfully. Check the web service and database."
+
+last="$(bash "$(dirname "${BASH_SOURCE[0]}")/last-deploy.sh" image-handoff images.yaml success)" ||
+  problem "Unable to read the releases recorded in image-handoff."
+if [[ -z "$last" ]]; then
+  say "ok: production runs ${running:0:7} and its database health check passes. The Images workflow has not handed off a release yet, so release freshness cannot be compared."
+  exit 0
+fi
+read -r _ released written <<<"$last"
+age=$(((now - $(date -u -d "$written" +%s)) / 60))
 
 if [[ "$running" == "$released" ]]; then
   say "ok: production runs ${running:0:7}, main's latest release, handed off $age minutes ago."
