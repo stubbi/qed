@@ -232,11 +232,10 @@ pub fn measuring_shim() -> Option<PathBuf> {
 
 /// Read at most `cap` bytes of a regular file written by untrusted code, without following a link.
 pub fn read_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)?;
     if !f.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
@@ -244,6 +243,30 @@ pub fn read_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     f.take(cap).read_to_end(&mut out)?;
     Ok(out)
+}
+
+const MAX_MEASUREMENT_BYTES: usize = 64 * 1024;
+
+fn read_measurement(path: &Path) -> Option<(u64, u64)> {
+    let bytes = read_capped(path, (MAX_MEASUREMENT_BYTES + 1) as u64).ok()?;
+    if bytes.len() > MAX_MEASUREMENT_BYTES {
+        return None;
+    }
+    let value = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    Some((
+        value["cpu_ms"].as_u64().unwrap_or(0),
+        value["peak_memory_bytes"].as_u64().unwrap_or(0),
+    ))
+}
+
+fn write_measurement(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    // The preceding command could have left a file at this path, including a symlink or FIFO.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?
+        .write_all(bytes)
 }
 
 /// The bubblewrap command line for `cmd`.
@@ -763,11 +786,10 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
     let mut peak_memory_bytes = ru.ru_maxrss as u64 * 1024;
     let mut cpu_ms = cpu_ms;
     if let Some(f) = stats_file
-        && let Ok(bytes) = std::fs::read(&f)
-        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some((measured_cpu, measured_memory)) = read_measurement(&f)
     {
-        cpu_ms = cpu_ms.max(v["cpu_ms"].as_u64().unwrap_or(0));
-        peak_memory_bytes = peak_memory_bytes.max(v["peak_memory_bytes"].as_u64().unwrap_or(0));
+        cpu_ms = cpu_ms.max(measured_cpu);
+        peak_memory_bytes = peak_memory_bytes.max(measured_memory);
     }
     drop(stats_dir);
     let log_incomplete = !streams_closed || read_failed.load(std::sync::atomic::Ordering::Relaxed);
@@ -804,7 +826,7 @@ pub fn measure_main(stats: &Path, argv: &[String]) -> ! {
         ru.ru_maxrss as u64 * 1024,
         started.elapsed().as_millis()
     );
-    let _ = std::fs::write(stats, line);
+    let _ = write_measurement(stats, line.as_bytes());
     match status {
         Ok(s) => {
             if let Some(code) = s.code() {
@@ -925,6 +947,45 @@ mod tests {
         .unwrap();
         assert!(o.ok());
         assert_eq!(total, 30_000_000);
+    }
+
+    #[test]
+    fn optional_measurement_requires_a_bounded_regular_file() {
+        let d = tempfile::tempdir().unwrap();
+        let stats = d.path().join("stats.json");
+        let json = br#"{"cpu_ms":7,"peak_memory_bytes":1024}"#;
+        write_measurement(&stats, json).unwrap();
+        assert_eq!(read_measurement(&stats), Some((7, 1024)));
+
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&stats, &link).unwrap();
+        assert_eq!(read_measurement(&link), None);
+        assert_eq!(
+            write_measurement(&link, b"other").unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(read_measurement(&stats), Some((7, 1024)));
+
+        let mut oversized = json.to_vec();
+        oversized.resize(MAX_MEASUREMENT_BYTES + 1, b' ');
+        std::fs::write(&stats, oversized).unwrap();
+        assert_eq!(read_measurement(&stats), None);
+
+        let fifo = d.path().join("fifo");
+        let raw_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // The owned C string is NUL-terminated and lives through mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(raw_path.as_ptr(), 0o600) }, 0);
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let read = read_measurement(&fifo);
+            let write = write_measurement(&fifo, json).unwrap_err().kind();
+            send.send((read, write)).unwrap();
+        });
+        assert_eq!(
+            receive.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (None, std::io::ErrorKind::AlreadyExists)
+        );
+        worker.join().unwrap();
     }
 
     #[test]
