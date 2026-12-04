@@ -58,6 +58,16 @@ can then create identical locked versions. Check the key's versions after a time
 retrying. Extra versions incur storage charges and remain locked through their own expiry.
 Use the version in the receipt for restore.
 
+A dedicated publisher job can run `qed-worker archive-pending-native-releases --limit 10`
+with the same archive credentials and the approved positive `QED_ARCHIVE_RETENTION_DAYS`.
+The batch accepts 1 to 100 releases. It selects the oldest published releases without receipts
+and continues through the batch if an individual release fails. Retries use the same per-release
+lock and exact-version verification as the single-release command.
+
+The version must retain COMPLIANCE through the approved number of UTC days after the later of
+its publication date and its stored version date. This gives late uploads a full retention term
+and keeps the minimum fixed across retries of the same version.
+
 - `QED_ARCHIVE_DATABASE_URL` uses a role with SELECT on `native_public_release_evidence` and SELECT
   and INSERT on `native_evidence_archive_receipts`. Grant the role access to these relations and
   their schema. It needs no access to candidates, private runs, logs, exports or account data.

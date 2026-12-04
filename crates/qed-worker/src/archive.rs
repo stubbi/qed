@@ -3,14 +3,15 @@
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Days, Utc};
 use object_store::aws::{AmazonS3, AmazonS3Builder, Checksum};
 use object_store::list::{PaginatedListOptions, PaginatedListStore};
 use object_store::path::Path;
 use object_store::signer::{Method, SignedUrlOptions, Signer};
 use object_store::{ClientOptions, ObjectStoreExt as _, RetryConfig};
 use qed_core::db::native;
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, LAST_MODIFIED};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -38,6 +39,40 @@ pub(crate) struct ArchiveReadback {
     observed_retain_until: DateTime<Utc>,
 }
 
+struct Publisher {
+    pool: PgPool,
+    bucket: String,
+    store: AmazonS3,
+}
+
+#[derive(Clone, Copy)]
+enum RequiredRetention {
+    Until(DateTime<Utc>),
+    ForPublishedRelease {
+        published_at: DateTime<Utc>,
+        days: Days,
+    },
+}
+
+impl RequiredRetention {
+    fn expiry(self, headers: &HeaderMap) -> anyhow::Result<DateTime<Utc>> {
+        match self {
+            Self::Until(expiry) => Ok(expiry),
+            Self::ForPublishedRelease { published_at, days } => {
+                let modified = headers
+                    .get(LAST_MODIFIED)
+                    .context("the archived version did not report its Last-Modified date")?;
+                let modified =
+                    DateTime::parse_from_rfc2822(modified.to_str()?)?.with_timezone(&Utc);
+                published_at
+                    .max(modified)
+                    .checked_add_days(days)
+                    .context("the scheduled archive expiry is outside the supported date range")
+            }
+        }
+    }
+}
+
 pub(crate) async fn promote(
     release_id: Uuid,
     minimum: DateTime<Utc>,
@@ -46,10 +81,76 @@ pub(crate) async fn promote(
         minimum > Utc::now(),
         "the minimum retention expiry must be in the future"
     );
+    promote_release(
+        &publisher().await?,
+        release_id,
+        RequiredRetention::Until(minimum),
+    )
+    .await
+}
+
+pub(crate) async fn promote_pending(limit: i64) -> anyhow::Result<()> {
+    let days: u64 = required("QED_ARCHIVE_RETENTION_DAYS")?
+        .parse()
+        .context("QED_ARCHIVE_RETENTION_DAYS must be a positive number of UTC days")?;
+    ensure!(
+        days > 0 && Utc::now().checked_add_days(Days::new(days)).is_some(),
+        "QED_ARCHIVE_RETENTION_DAYS must be positive and fit in the supported date range"
+    );
+    let days = Days::new(days);
+    let publisher = publisher().await?;
+    let pending = native::pending_archive_releases(&publisher.pool, limit).await?;
+    let selected = pending.len();
+    let mut failed = 0;
+    for (release_id, published_at) in pending {
+        let retention = RequiredRetention::ForPublishedRelease { published_at, days };
+        match promote_release(&publisher, release_id, retention).await {
+            Ok(readback) => tracing::info!(
+                %release_id,
+                retain_until = %readback.observed_retain_until,
+                "archived native release"
+            ),
+            Err(error) => {
+                failed += 1;
+                tracing::error!(%release_id, error = %error, "native release archive failed");
+            }
+        }
+    }
+    tracing::info!(
+        selected,
+        archived = selected - failed,
+        failed,
+        "native archive batch finished"
+    );
+    ensure!(
+        failed == 0,
+        "archiving failed for {failed} of {selected} selected releases"
+    );
+    Ok(())
+}
+
+async fn publisher() -> anyhow::Result<Publisher> {
     let database_url = required("QED_ARCHIVE_DATABASE_URL")?;
     let bucket = required("QED_ARCHIVE_BUCKET")?;
     let store = archive_store(&bucket)?;
     let pool = qed_core::db::connect(&database_url, 1, 10_000).await?;
+    Ok(Publisher {
+        pool,
+        bucket,
+        store,
+    })
+}
+
+async fn promote_release(
+    publisher: &Publisher,
+    release_id: Uuid,
+    retention: RequiredRetention,
+) -> anyhow::Result<ArchiveReadback> {
+    let Publisher {
+        pool,
+        bucket,
+        store,
+    } = publisher;
     let mut tx = pool.begin().await?;
     let evidence = native::public_release_evidence(&mut tx, release_id)
         .await?
@@ -78,12 +179,18 @@ pub(crate) async fn promote(
             receipt.verification_id == evidence.verification_id
                 && receipt.attestation_sha256 == evidence.attestation_sha256
                 && receipt.stored_sha256 == stored_sha256
-                && receipt.bucket == bucket
+                && receipt.bucket == *bucket
                 && receipt.bucket_key == bucket_key,
             "archive receipt does not match the selected release or archive bucket"
         );
-        let observed_retain_until =
-            verify_version(&store, &path, &receipt.version_id, &evidence.bytes, minimum).await?;
+        let observed_retain_until = verify_version(
+            store,
+            &path,
+            &receipt.version_id,
+            &evidence.bytes,
+            retention,
+        )
+        .await?;
         ensure_retention_floor(receipt.retain_until, observed_retain_until)?;
         tx.commit().await?;
         return Ok(ArchiveReadback {
@@ -92,7 +199,7 @@ pub(crate) async fn promote(
         });
     }
 
-    let version_id = if already_present(&store, &path).await? {
+    let version_id = if already_present(store, &path).await? {
         store.head(&path).await?.version
     } else {
         store
@@ -106,7 +213,8 @@ pub(crate) async fn promote(
     let version_id = version_id
         .filter(|id| !id.is_empty() && id != "null")
         .context("archive storage did not return an object version")?;
-    let retain_until = verify_version(&store, &path, &version_id, &evidence.bytes, minimum).await?;
+    let retain_until =
+        verify_version(store, &path, &version_id, &evidence.bytes, retention).await?;
 
     let receipt = sqlx::query_as(
         "insert into native_evidence_archive_receipts
@@ -195,7 +303,7 @@ async fn verify_version(
     path: &Path,
     version: &str,
     bytes: &[u8],
-    minimum: DateTime<Utc>,
+    retention: RequiredRetention,
 ) -> anyhow::Result<DateTime<Utc>> {
     let options = SignedUrlOptions::new().with_query([("versionId", version)]);
     let url = store
@@ -216,7 +324,7 @@ async fn verify_version(
         "archive version read returned HTTP {}",
         response.status()
     );
-    let retain_until = check_retention(response.headers(), version, minimum, Utc::now())?;
+    let retain_until = check_retention(response.headers(), version, retention, Utc::now())?;
     let mut consumed = 0;
     while let Some(chunk) = response
         .chunk()
@@ -239,7 +347,7 @@ async fn verify_version(
 fn check_retention(
     headers: &HeaderMap,
     version: &str,
-    minimum: DateTime<Utc>,
+    retention: RequiredRetention,
     now: DateTime<Utc>,
 ) -> anyhow::Result<DateTime<Utc>> {
     ensure!(
@@ -256,7 +364,7 @@ fn check_retention(
         .to_str()?
         .parse()?;
     ensure!(
-        until > now && until >= minimum,
+        until > now && until >= retention.expiry(headers)?,
         "archive version expires before the required retention"
     );
     Ok(until)
@@ -281,18 +389,50 @@ mod tests {
     fn retention_requires_exact_version_mode_and_expiry() -> anyhow::Result<()> {
         let now = "2026-12-04T00:00:00Z".parse()?;
         let minimum = "2027-12-04T00:00:00Z".parse()?;
+        let retention = RequiredRetention::Until(minimum);
         let mut headers = HeaderMap::new();
         headers.insert(VERSION, "v1".parse()?);
         headers.insert(MODE, "COMPLIANCE".parse()?);
         headers.insert(UNTIL, "2027-12-04T00:00:00Z".parse()?);
-        assert_eq!(check_retention(&headers, "v1", minimum, now)?, minimum);
-        assert!(check_retention(&headers, "v2", minimum, now).is_err());
-        assert!(check_retention(&headers, "v1", minimum, minimum).is_err());
+        assert_eq!(check_retention(&headers, "v1", retention, now)?, minimum);
+        assert!(check_retention(&headers, "v2", retention, now).is_err());
+        assert!(check_retention(&headers, "v1", retention, minimum).is_err());
         headers.insert(UNTIL, "2027-12-03T00:00:00Z".parse()?);
-        assert!(check_retention(&headers, "v1", minimum, now).is_err());
+        assert!(check_retention(&headers, "v1", retention, now).is_err());
         headers.insert(UNTIL, "2027-12-04T00:00:00Z".parse()?);
         headers.insert(MODE, "GOVERNANCE".parse()?);
-        assert!(check_retention(&headers, "v1", minimum, now).is_err());
+        assert!(check_retention(&headers, "v1", retention, now).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_retention_uses_publication_and_version_dates_across_retries() -> anyhow::Result<()>
+    {
+        let retention = RequiredRetention::ForPublishedRelease {
+            published_at: "2026-12-04T00:00:00Z".parse()?,
+            days: Days::new(30),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(VERSION, "v1".parse()?);
+        headers.insert(MODE, "COMPLIANCE".parse()?);
+        headers.insert(LAST_MODIFIED, "Thu, 03 Dec 2026 00:00:00 GMT".parse()?);
+        let published_floor = "2027-01-03T00:00:00Z".parse::<DateTime<Utc>>()?;
+        assert_eq!(retention.expiry(&headers)?, published_floor);
+
+        headers.insert(LAST_MODIFIED, "Fri, 01 Jan 2027 00:00:00 GMT".parse()?);
+        headers.insert(UNTIL, "2027-01-03T00:00:00Z".parse()?);
+        let first_try = "2027-01-01T01:00:00Z".parse()?;
+        assert!(check_retention(&headers, "v1", retention, first_try).is_err());
+        headers.insert(UNTIL, "2027-01-31T00:00:00Z".parse()?);
+        let first_expiry = check_retention(&headers, "v1", retention, first_try)?;
+        let retry = "2027-01-09T00:00:00Z".parse()?;
+        assert_eq!(
+            check_retention(&headers, "v1", retention, retry)?,
+            first_expiry
+        );
+        assert!(check_retention(&headers, "v1", retention, first_expiry).is_err());
+        headers.remove(LAST_MODIFIED);
+        assert!(check_retention(&headers, "v1", retention, first_try).is_err());
         Ok(())
     }
 }
