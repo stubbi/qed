@@ -154,13 +154,17 @@ impl KubeCluster {
             follow: true,
             ..Default::default()
         };
-        if let Ok(stream) = self.pods.log_stream(&pod_name, &lp).await {
-            let _ = tokio::time::timeout(
-                deadline.saturating_duration_since(Instant::now()),
-                follow_pod_logs(stream, log),
-            )
-            .await;
-        }
+        let log_complete = tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            async {
+                match self.pods.log_stream(&pod_name, &lp).await {
+                    Ok(stream) => follow_pod_logs(stream, log).await,
+                    Err(_) => false,
+                }
+            },
+        )
+        .await
+        .unwrap_or(false);
         loop {
             let p = self.pods.get(&pod_name).await?;
             let phase = p
@@ -169,11 +173,14 @@ impl KubeCluster {
                 .and_then(|s| s.phase.clone())
                 .unwrap_or_default();
             if phase == "Succeeded" || phase == "Failed" {
-                return Ok(outcome_of(&p, started.elapsed().as_millis() as u64));
+                let mut outcome = outcome_of(&p, started.elapsed().as_millis() as u64);
+                outcome.log_incomplete = !log_complete;
+                return Ok(outcome);
             }
             if Instant::now() > deadline {
                 return Ok(Outcome {
                     timed_out: true,
+                    log_incomplete: !log_complete,
                     wall_ms: started.elapsed().as_millis() as u64,
                     ..Default::default()
                 });
@@ -186,12 +193,19 @@ impl KubeCluster {
 const POD_LOG_CHUNK_BYTES: usize = 16 * 1024;
 
 /// Keep the raw log stream for hashing and leave framing and display to the receiver.
-async fn follow_pod_logs(stream: impl AsyncRead, log: &Sender<Vec<u8>>) {
+async fn follow_pod_logs(stream: impl AsyncRead, log: &Sender<Vec<u8>>) -> bool {
     futures::pin_mut!(stream);
     let mut buffer = [0; POD_LOG_CHUNK_BYTES];
-    while let Ok(n) = stream.read(&mut buffer).await {
-        if n == 0 || log.send(buffer[..n].to_vec()).await.is_err() {
-            break;
+    loop {
+        match stream.read(&mut buffer).await {
+            Ok(0) => return true,
+            Ok(n) => {
+                if log.send(buffer[..n].to_vec()).await.is_err() {
+                    return false;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
         }
     }
 }
@@ -373,8 +387,23 @@ mod tests {
             reconstructed
         };
 
-        let (_, reconstructed) = tokio::join!(send, receive);
+        let (complete, reconstructed) = tokio::join!(send, receive);
+        assert!(complete);
         assert_eq!(reconstructed, input);
+    }
+
+    #[tokio::test]
+    async fn a_broken_pod_log_stream_is_incomplete() {
+        use futures::TryStreamExt;
+
+        let stream = futures::stream::iter([
+            Ok(&b"first chunk"[..]),
+            Err(std::io::Error::other("a dropped connection")),
+        ])
+        .into_async_read();
+        let (log, mut messages) = tokio::sync::mpsc::channel(2);
+        assert!(!follow_pod_logs(stream, &log).await);
+        assert_eq!(messages.recv().await.as_deref(), Some(&b"first chunk"[..]));
     }
 
     #[test]
