@@ -107,8 +107,7 @@ An operator can issue an account token with
 expires after 30 days. The CLI reads it from `--token-file` or `QED_TOKEN`.
 
 ```sh
-qed snapshot Proof.lean -o proof.qed.json
-qed push --project research proof.qed.json --token-file alice-token
+qed push --project research Proof.lean --token-file alice-token
 qed status <draft-id> --token-file alice-token
 qed publish <draft-id> --verification <verification-id> --token-file alice-token
 qed clone <release-id> restored-proof

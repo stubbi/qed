@@ -4,13 +4,13 @@ use anyhow::{Context, Result, anyhow, ensure};
 use reqwest::{Client, Method, Url, redirect::Policy};
 use serde_json::Value;
 
-use crate::{read_revision, restore, write_json};
+use crate::{restore, write_json};
 
 pub(crate) async fn push(
     server: &str,
     token_file: Option<&Path>,
     project: &str,
-    path: &Path,
+    revision: &qed_source::Revision,
     json: bool,
 ) -> Result<()> {
     let url = endpoint(server, &["native", "projects", project, "drafts"])?;
@@ -18,7 +18,7 @@ pub(crate) async fn push(
         Method::POST,
         url,
         Some(token(token_file)?),
-        Some(serde_json::to_value(read_revision(path)?)?),
+        Some(serde_json::to_value(revision)?),
     )
     .await?;
     print_draft(&result, json)

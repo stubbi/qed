@@ -94,7 +94,13 @@ enum Action {
     Push {
         #[arg(long)]
         project: String,
+        /// Standalone Lean file or prepared QED revision.
         revision: PathBuf,
+        /// Override the toolchain pin for a Lean file.
+        #[arg(long)]
+        toolchain: Option<String>,
+        #[command(flatten)]
+        citation: Cite,
         #[arg(long)]
         json: bool,
     },
@@ -157,8 +163,22 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Action::Push {
             project,
             revision,
+            toolchain,
+            citation,
             json,
-        } => hosted::push(server, token, &project, &revision, json).await,
+        } => {
+            let citation = citation.into();
+            let revision = if is_lean(&revision) {
+                snapshot(&revision, toolchain, citation)?
+            } else {
+                ensure!(
+                    toolchain.is_none() && citation.is_none(),
+                    "the revision already contains its toolchain and citation; pass a Lean file to set them"
+                );
+                read_revision(&revision)?
+            };
+            hosted::push(server, token, &project, &revision, json).await
+        }
         Action::Status { draft, json } => hosted::status(server, token, &draft, json).await,
         Action::Publish {
             draft,
