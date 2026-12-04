@@ -177,15 +177,17 @@ fail.
 
 ### Logs
 
-While a step runs, the database retains the first 4 MiB or 1,024 chunks of its output
-(`run_log_chunks`), whichever fills first. The live view marks a truncated log. The verifier
-continues draining output through bounded queues for the final capture and stream digest.
+While a step runs, the database retains a prefix of at most 4 MiB or 1,024 chunks of its output
+(`run_log_chunks`). The live view marks a truncated prefix. The verifier drains and hashes
+output independently when the optional live writer falls behind.
 When the step ends, the log is stored in object storage under its SHA-256 (`sha256/<2>/<hex>`),
 the live chunks are deleted, and the step row keeps the digest and sizes.
 
 A log is capped at 4 MiB of head and 1 MiB of tail. What is dropped is replaced by one marker line,
 `[qed: log truncated: N bytes dropped here; …]`, and the step records `truncated`, the stored size,
-the full size, and the SHA-256 of the full stream. Storage is behind the `BlobStore` port: a local
+the full size, and the SHA-256 of the full stream. If the transport fails before EOF, the step
+records `log_incomplete` and leaves out the full-stream digest. Its verdict still comes from
+the sandboxed process and verification checks. Storage is behind the `BlobStore` port: a local
 directory (`LocalBlobStore`) and S3-compatible storage (`S3BlobStore`, via `object_store`).
 
 ## Sandboxes
