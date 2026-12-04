@@ -36,6 +36,33 @@ pub async fn latest_head(pool: &PgPool) -> anyhow::Result<Option<SignedHead>> {
     .transpose()
 }
 
+#[derive(Debug, Default, PartialEq, Eq, sqlx::FromRow)]
+pub struct HeadMetrics {
+    pub seq: i64,
+    pub signed_timestamp_seconds: i64,
+    pub oldest_unsigned_timestamp_seconds: i64,
+}
+
+/// Persisted timestamps of the newest signed head and the oldest entry it does not cover.
+pub async fn head_metrics(pool: &PgPool) -> Result<HeadMetrics, sqlx::Error> {
+    sqlx::query_as(
+        "with signed as (
+             select seq, created_at from log_heads order by seq desc limit 1
+         ), latest as (
+             select coalesce((select seq from signed), 0) as seq,
+                    coalesce((select floor(extract(epoch from created_at))::bigint from signed), 0)
+                        as signed_timestamp_seconds
+         )
+         select latest.*, coalesce((
+             select floor(extract(epoch from created_at))::bigint
+             from log_entries where log_entries.seq > latest.seq order by seq limit 1
+         ), 0) as oldest_unsigned_timestamp_seconds
+         from latest",
+    )
+    .fetch_one(pool)
+    .await
+}
+
 pub async fn insert_head(pool: &PgPool, h: &SignedHead) -> anyhow::Result<bool> {
     let r = sqlx::query("insert into log_heads (seq, head, key_id, signature) values ($1, $2, $3, $4) on conflict (seq) do nothing")
         .bind(h.seq as i64)
@@ -98,4 +125,57 @@ pub async fn unanchored_heads(pool: &PgPool) -> anyhow::Result<Vec<SignedHead>> 
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn head_metrics_use_the_persisted_signing_time() -> anyhow::Result<()> {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            return Ok(());
+        };
+        use super::{HeadMetrics, head_metrics};
+        assert_eq!(head_metrics(&pool).await?, HeadMetrics::default());
+        sqlx::query(
+            "with fixture as (
+                 insert into verifications
+                     (verifier_version, started_at, finished_at, result, attestation, attestation_sha256)
+                 select 'fixture', now(), now(), 'pass', '{}', n::text
+                 from generate_series(1, 3) n
+                 returning id, attestation_sha256
+             )
+             insert into log_entries
+                 (seq, prev, verification_id, attestation_sha256, entry_sha256, created_at)
+             select attestation_sha256::bigint, 'previous', id, attestation_sha256,
+                    attestation_sha256, to_timestamp(1767456000 + attestation_sha256::bigint)
+             from fixture",
+        )
+        .execute(&pool)
+        .await?;
+        assert_eq!(
+            head_metrics(&pool).await?,
+            HeadMetrics {
+                oldest_unsigned_timestamp_seconds: 1_767_456_001,
+                ..Default::default()
+            }
+        );
+        for (seq, oldest) in [(1, 1_767_456_002), (3, 0)] {
+            sqlx::query(
+                "insert into log_heads (seq, head, key_id, signature, created_at)
+                 values ($1, 'head', 'key', 'signature', to_timestamp(1767456100 + $1))",
+            )
+            .bind(seq)
+            .execute(&pool)
+            .await?;
+            assert_eq!(
+                head_metrics(&pool).await?,
+                HeadMetrics {
+                    seq,
+                    signed_timestamp_seconds: 1_767_456_100 + seq,
+                    oldest_unsigned_timestamp_seconds: oldest,
+                }
+            );
+        }
+        Ok(())
+    }
 }

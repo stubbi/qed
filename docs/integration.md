@@ -181,13 +181,13 @@ Where cloud's manifests and the app disagree and cloud's choice is the one to ch
      integration", 3).
 2. **`QED_ENV=production`** on qed-web: the app now treats `https://qed.so` as production, but the
    setting also turns on JSON logs.
-3. **Metric names.** Cloud's `qed-rules.yaml` expects `qed_queue_jobs{state}`,
-   `qed_queue_oldest_queued_seconds`, `qed_jobs_finished_total{outcome}`,
-   `qed_verifications_total{outcome}` and `qed_log_head_signed_timestamp_seconds`. The worker
-   exports `qed_jobs{kind,state}`, `qed_runs_total{result}`, `qed_run_seconds`,
-   `qed_step_seconds{kind,verdict}` and `qed_log_head_seq` (docs/operations.md). Cloud should use
-   the worker's names; the worker should add the age of the oldest queued job and the time of the
-   last signed head.
+3. **Metric names.** The worker exports `qed_jobs{kind,state}` for enabled cost classes,
+   `qed_queue_oldest_queued_seconds` for the oldest job that is ready to run, and
+   `qed_log_head_signed_timestamp_seconds` for the last stored signed head.
+   `qed_log_oldest_unsigned_timestamp_seconds` identifies the oldest entry still awaiting
+   signing. Check `qed_queue_snapshot_unixtime_seconds` for freshness before using these gauges.
+   The worker also exports `qed_runs_total{result}`, `qed_run_seconds`,
+   `qed_step_seconds{kind,verdict}` and `qed_log_head_seq` (docs/operations.md).
 4. **`QED_IMAGE_WEB`, `QED_IMAGE_WORKER`, `QED_IMAGE_VERIFY`** on qed-web, for
    `GET /api/v1/version` (docs/deployment.md).
 5. **Environments for the worker.** The worker reads `env-*.json` and reference files from
@@ -297,11 +297,12 @@ either form. The pattern is the owner-scoped one of GitHub, Hugging Face and Res
 
 ### 3. The Kubernetes executor
 
-One Job per step in `qed-verify` on a volume per run; `collect` Jobs move files through the
-artifacts bucket with pre-signed URLs for exactly the objects involved, valid for 15 minutes; the
-exit code from the container status; deletion, a TTL and a reaper for cleanup; a recorded fault for
-every failure. The design is in `docs/verification.md`, "Kubernetes"; the cluster's side is change 1
-under "Changes for stubbi/cloud".
+The executor runs one Job per step in `qed-verify` and allocates one volume per run. The
+`collect` Jobs move files through the artifacts bucket with pre-signed URLs for exactly the
+objects involved. Each URL covers the collector Job deadline plus one minute, 26 minutes with the
+production settings. The worker reads the exit code from the container status and records each
+failure as a fault. It uses deletion, a TTL and a reaper for cleanup. See "Kubernetes" in
+`docs/verification.md` and change 1 under "Changes for stubbi/cloud".
 
 | Command | Result |
 | --- | --- |

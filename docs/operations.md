@@ -100,7 +100,18 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 | `qed_run_seconds` | histogram | |
 | `qed_step_seconds` | histogram | `kind`, `verdict` |
 | `qed_jobs` | gauge | `kind`, `state` |
+| `qed_queue_oldest_queued_seconds` | gauge | |
+| `qed_queue_snapshot_unixtime_seconds` | gauge | |
 | `qed_log_head_seq` | gauge | |
+| `qed_log_head_signed_timestamp_seconds` | gauge | |
+| `qed_log_oldest_unsigned_timestamp_seconds` | gauge | |
+
+Queue metrics cover cost classes with a positive `QED_CLASSES` slot count. The oldest queued
+job's age starts when it becomes eligible to run. The age is zero when no jobs are ready.
+The worker refreshes queue and log metrics every 30 seconds. The snapshot timestamp is the
+start of the last successful refresh. A failed refresh leaves that timestamp in place.
+The signed head timestamp is zero before the first head is signed. The oldest unsigned entry
+timestamp is zero when the latest signed head covers the entire log or the log is empty.
 
 Alerts to add in `stubbi/cloud`: no head signed for two intervals; `qed_jobs{state="queued"}`
 growing for an hour with no `qed_runs_total` increase; a run share of `fault` above 20 % over an

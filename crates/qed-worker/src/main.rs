@@ -205,12 +205,14 @@ async fn main() -> anyhow::Result<()> {
     match cli.cmd {
         Cmd::Serve | Cmd::Drain => {
             let (tx, rx) = tokio::sync::watch::channel(false);
+            let mut handles = Vec::new();
             if let Some(addr) = app.config.metrics_addr.clone() {
                 tokio::spawn(async move {
                     if let Err(e) = metrics::serve(addr).await {
                         tracing::error!(error = %e, "metrics endpoint stopped");
                     }
                 });
+                handles.push(tokio::spawn(app::metrics_loop(app.clone(), rx.clone())));
             }
             if let Some(addr) = app.config.http_addr.clone() {
                 tokio::spawn(async move {
@@ -219,7 +221,6 @@ async fn main() -> anyhow::Result<()> {
                     }
                 });
             }
-            let mut handles = Vec::new();
             for (class, slots) in app.config.classes.clone() {
                 if slots > 0 {
                     handles.push(tokio::spawn(app::job_loop(
