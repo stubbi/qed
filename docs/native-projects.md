@@ -47,6 +47,10 @@ of the build dependency lock.
 | Project lineage | Derived from an earlier project revision | The source identity saved when a contributor creates the derived project |
 | Collection contents | Included in a research release | The collection release manifest |
 
+The published theorem page links to the other published theorems it uses and the results
+that use it in the same verification. Each connected name opens the same view around that
+theorem, under the original revision's URL.
+
 Start each view with immediate neighbors and let the reader expand the branch they need.
 The list view uses the same records and remains available on small screens and to readers
 using the keyboard. When comparing revisions, surface changes to statements, axioms and

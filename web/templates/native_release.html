@@ -19,7 +19,7 @@
   <header><h2 id="results">Theorems</h2></header>
   {% for theorem in theorems %}
   <article class="stack">
-    <h3><code>{{ theorem.name }}</code></h3>
+    <h3><a href="{{ self.theorem_path(theorem.name.as_str()) }}"><code>{{ theorem.name }}</code></a></h3>
     <p class="row">
       {% if withdrawn %}<span class="result">Original verdict: {{ theorem.status }}</span>
       {% else if theorem.status == "verified" %}

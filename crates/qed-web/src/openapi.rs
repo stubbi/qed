@@ -39,6 +39,7 @@ pub const PATHS: &[(&str, &str)] = &[
     ("get", "/api/v1/native/drafts/{id}/runs/{run}"),
     ("post", "/api/v1/native/drafts/{id}/publish"),
     ("get", "/api/v1/native/releases/{id}"),
+    ("get", "/api/v1/native/releases/{id}/theorems/{name}"),
     ("post", "/api/v1/native/collections"),
     (
         "get",
@@ -168,6 +169,7 @@ pub fn document(origin: &str) -> Value {
     let publish_request = s.inp::<crate::native::PublishRequest>();
     let native_publication = s.out::<crate::native::PublishReply>();
     let native_release = s.out::<qed_core::db::native::Release>();
+    let native_proof_graph = s.out::<qed_core::db::native_graph::Graph>();
     let collection_manifest = s.inp::<qed_core::db::collections::Manifest>();
     let collection_publication = s.out::<crate::collections::Publication>();
     let collection_record = s.out::<crate::collections::Record>();
@@ -309,6 +311,13 @@ pub fn document(origin: &str) -> Value {
             "parameters": [path_param("id", "submission_id")],
             "responses": with(json!({"200": ok("Published revision", native_release),
                                       "404": err("Release not found")}))
+        }},
+        "/api/v1/native/releases/{id}/theorems/{name}": {"get": {
+            "tags": ["native projects"], "operationId": "getNativeProofGraph",
+            "summary": "Read a theorem and its connections in an exact release",
+            "parameters": [path_param("id", "Release UUID"), path_param("name", "Exact Lean name")],
+            "responses": with(json!({"200": ok("Published theorem and its connections", native_proof_graph),
+                                      "404": err("Theorem not found in the release")}))
         }},
         "/api/v1/native/collections": {"post": {
             "tags": ["native projects"], "operationId": "publishCollection",

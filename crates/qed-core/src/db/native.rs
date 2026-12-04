@@ -527,6 +527,7 @@ mod tests {
     use super::*;
     use crate::attestation::{InputFile, SourceSubject};
     use crate::db::record::{self, DeclarationRow};
+    use crate::db::{collections, native_graph};
     use crate::run::StepVerdict;
 
     #[tokio::test]
@@ -542,7 +543,8 @@ mod tests {
         let mut attestation = crate::attestation::tests::sample();
         let revision = Revision::new(
             attestation.environment.toolchain.clone(),
-            "theorem proof : True := trivial".into(),
+            "theorem logic.proof : True := trivial\ntheorem logic.dependent : True := logic.proof\n"
+                .into(),
             None,
         )?;
         sqlx::query("insert into environments (id, toolchain) values ($1, $2)")
@@ -599,14 +601,25 @@ mod tests {
             docstring: None,
             uses: vec![],
         };
-        attestation.evidence.declarations.count = 1;
-        attestation.evidence.declarations.sha256 = declarations_sha256(&[DeclarationHashes {
-            name: theorem.name.clone(),
-            kind: theorem.kind.clone(),
-            type_sha256: theorem.type_sha256.clone(),
-            statement_sha256: theorem.statement_sha256.clone(),
-            axioms: theorem.axioms.clone(),
-        }])?;
+        let dependent = DeclarationRow {
+            name: "logic.dependent".into(),
+            line: Some(2),
+            uses: vec!["logic.proof".into(), "True".into()],
+            ..theorem.clone()
+        };
+        let declarations = [theorem, dependent];
+        let hashes: Vec<_> = declarations
+            .iter()
+            .map(|row| DeclarationHashes {
+                name: row.name.clone(),
+                kind: row.kind.clone(),
+                type_sha256: row.type_sha256.clone(),
+                statement_sha256: row.statement_sha256.clone(),
+                axioms: row.axioms.clone(),
+            })
+            .collect();
+        attestation.evidence.declarations.count = hashes.len() as u64;
+        attestation.evidence.declarations.sha256 = declarations_sha256(&hashes)?;
         let attestation = attestation.seal()?;
         let run = Uuid::new_v4();
         super::super::runs::create_run(
@@ -626,7 +639,7 @@ mod tests {
             Some(candidate),
             Some(project),
             &attestation,
-            &[theorem],
+            &declarations,
             &[],
         )
         .await?
@@ -651,7 +664,25 @@ mod tests {
         );
         assert_eq!(published.results[0].status, "verified");
 
-        use crate::db::collections;
+        let premise = native_graph::get(&pool, id, "logic.proof")
+            .await?
+            .expect("published theorem");
+        assert!(premise.uses.is_empty());
+        assert_eq!(premise.used_by.len(), 1);
+        assert_eq!(premise.used_by[0].name, "logic.dependent");
+        let dependent = native_graph::get(&pool, id, "logic.dependent")
+            .await?
+            .expect("published theorem");
+        assert_eq!(dependent.uses.len(), 1);
+        assert_eq!(dependent.uses[0].name, "logic.proof");
+        assert!(dependent.used_by.is_empty());
+        assert!(
+            native_graph::get(&pool, candidate, "logic.proof")
+                .await?
+                .is_none()
+        );
+        assert!(native_graph::get(&pool, id, "True").await?.is_none());
+
         let mut manifest = collections::Manifest {
             slug: "research".into(),
             version: "v1.0".into(),
@@ -685,7 +716,7 @@ mod tests {
         assert_eq!(members[0].id, id);
         assert_eq!(members[0].toolchain, revision.toolchain());
         assert!(!members[0].withdrawn && !members[0].conditional);
-        assert_eq!(members[0].theorems, 1);
+        assert_eq!(members[0].theorems, 2);
 
         manifest.notes = "A changed collection release".into();
         assert!(matches!(

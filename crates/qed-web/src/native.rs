@@ -260,6 +260,7 @@ pub(crate) async fn release(
 struct ReleasePage {
     meta: crate::pages::Meta,
     chrome: crate::pages::Chrome,
+    id: Uuid,
     account: String,
     project: String,
     published_at: String,
@@ -272,6 +273,12 @@ struct ReleasePage {
     theorems: Vec<native::ReleasedTheorem>,
     collections: Vec<crate::collections::CollectionLink>,
     withdrawn: bool,
+}
+
+impl ReleasePage {
+    fn theorem_path(&self, name: &str) -> String {
+        crate::proof_graph::path(self.id, name)
+    }
 }
 
 pub(crate) async fn page(State(state): State<Shared>, Path(id): Path<Uuid>) -> Response {
@@ -317,6 +324,7 @@ pub(crate) async fn page(State(state): State<Shared>, Path(id): Path<Uuid>) -> R
     let page = ReleasePage {
         meta,
         chrome: Chrome::new(&state, "", vec![]),
+        id,
         account: release.account,
         project: release.project,
         published_at: release.published_at.to_rfc3339(),

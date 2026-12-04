@@ -19,6 +19,7 @@ pub mod og;
 pub mod openapi;
 pub mod pages;
 pub mod pisa;
+mod proof_graph;
 pub mod ratelimit;
 pub mod render;
 pub mod responses;
@@ -76,6 +77,10 @@ pub fn app(st: Shared) -> Router {
         .route("/native/drafts/{id}/runs/{run}", get(native::run))
         .route("/native/drafts/{id}/publish", post(native::publish))
         .route("/native/releases/{id}", get(native::release))
+        .route(
+            "/native/releases/{id}/theorems/{*name}",
+            get(proof_graph::get_api),
+        )
         .route("/native/collections", post(collections::post_api))
         .route(
             "/native/collections/{account}/{slug}/{version}",
@@ -115,6 +120,7 @@ pub fn app(st: Shared) -> Router {
         .route("/t/{project}/{*name}", get(pages::theorem::get))
         .route("/r/{id}", get(native::page))
         .route("/r/{id}/source.json", get(native::download))
+        .route("/r/{id}/theorems/{*name}", get(proof_graph::page))
         .route("/c/{account}/{slug}/{version}", get(collections::page))
         .route("/p", get(pages::browse::projects))
         .route("/p/{slug}", get(pages::browse::project))

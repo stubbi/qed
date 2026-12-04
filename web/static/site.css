@@ -364,3 +364,30 @@ form.filters input, form.filters select { width: 100%; }
 .groups { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 0; margin: 0 0 8px; }
 .groups li { list-style: none; min-width: 0; overflow-wrap: anywhere; }
 .groups a { display: inline-block; padding: 3px 0; min-height: 24px; }
+
+/* Connections between the published theorems of one verification. */
+.proof-graph {
+  display: grid; gap: 16px; grid-template-areas: "focus" "inputs" "outputs";
+  grid-template-columns: minmax(0, 1fr); align-items: start;
+}
+.proof-node {
+  min-width: 0; overflow-wrap: anywhere; border: 1px solid var(--line);
+  border-radius: 4px; padding: 14px; background: var(--surface);
+}
+.proof-focus { grid-area: focus; border-color: var(--accent); background: var(--accent-soft); }
+.proof-inputs { grid-area: inputs; }
+.proof-outputs { grid-area: outputs; }
+.proof-node li { padding-block: 8px; border-top: 1px solid var(--rule); }
+.proof-node li span { display: block; }
+@media (min-width: 900px) {
+  .proof-graph {
+    grid-template-areas: "inputs focus outputs"; grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 30px; align-items: center;
+  }
+  .proof-focus { position: relative; text-align: center; }
+  .proof-focus::before, .proof-focus::after {
+    position: absolute; top: 50%; width: 30px; border-top: 1px solid var(--line); content: "";
+  }
+  .proof-focus::before { right: 100%; }
+  .proof-focus::after { left: 100%; }
+}

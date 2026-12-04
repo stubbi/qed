@@ -196,6 +196,7 @@ async fn answers_match_the_generated_schemas() {
         ("get", "/api/v1/native/drafts/{id}/runs/{run}"),
         ("post", "/api/v1/native/drafts/{id}/publish"),
         ("get", "/api/v1/native/releases/{id}"),
+        ("get", "/api/v1/native/releases/{id}/theorems/{name}"),
         ("post", "/api/v1/native/collections"),
         (
             "get",
@@ -609,12 +610,15 @@ async fn published_collections_render_and_match_openapi() -> anyhow::Result<()> 
         return Ok(());
     };
     let a = app(&db.pool).await;
-    let (verification, candidate): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(
-        "select id, candidate_id from verifications
-         where result = 'pass' and candidate_id is not null limit 1",
-    )
-    .fetch_one(&db.pool)
-    .await?;
+    let (verification, candidate, name, statement): (uuid::Uuid, uuid::Uuid, String, String) =
+        sqlx::query_as(
+            "select v.id, v.candidate_id, d.name, d.type_text
+             from verifications v join declarations d on d.verification_id = v.id
+             where v.result = 'pass' and v.candidate_id is not null and d.kind = 'theorem'
+             limit 1",
+        )
+        .fetch_one(&db.pool)
+        .await?;
     let revision = qed_source::Revision::new(
         TOOLCHAIN.into(),
         "theorem sample : True := trivial".into(),
@@ -627,7 +631,7 @@ async fn published_collections_render_and_match_openapi() -> anyhow::Result<()> 
     .bind(candidate)
     .bind(verification)
     .bind(json!(&revision))
-    .bind(json!([{"name": "sample", "statement": "True", "axioms": [], "status": "verified"}]))
+    .bind(json!([{"name": name, "statement": statement, "axioms": [], "status": "verified"}]))
     .fetch_one(&db.pool)
     .await?;
     let token = format!("qed_{}", "e".repeat(64));
@@ -708,6 +712,17 @@ async fn published_collections_render_and_match_openapi() -> anyhow::Result<()> 
     );
 
     let doc: Value = serde_json::from_str(&a.get("/api/openapi.json").await.body)?;
+    let theorem = qed_web::util::seg(&name);
+    let theorem_page = format!("/r/{revision_id}/theorems/{theorem}");
+    let graph = a.get(&theorem_page).await;
+    assert_eq!(graph.status, StatusCode::OK);
+    assert!(graph.body.contains("Theorem connections"));
+    let theorem_api = format!("/api/v1/native/releases/{revision_id}/theorems/{theorem}");
+    let read_graph = a.get(&theorem_api).await;
+    assert_eq!(read_graph.status, StatusCode::OK);
+    let problems = violations(&doc, "get", &theorem_api, 200, &read_graph.body);
+    assert!(problems.is_empty(), "{problems:?}");
+
     let read_path = "/api/v1/native/collections/collector/research/v1.0";
     let read = a.get(read_path).await;
     assert_eq!(read.status, StatusCode::OK);
