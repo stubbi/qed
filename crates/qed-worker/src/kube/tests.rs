@@ -2,6 +2,11 @@
 //! bubblewrap with the volume's sub-paths bound where the spec mounts them, read-only where it
 //! says so, and a `collect` Job by `qed-verify collect`'s own code. Staging is memory; each
 //! pre-signed URL allows one method on one key.
+//!
+//! `QED_FAKE_CLUSTER_RUNSC` and `QED_FAKE_CLUSTER_ROOTFS` select a gVisor sandbox per step
+//! using the verifier image's filesystem (ADR 0006).
+
+mod runsc;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -83,6 +88,7 @@ struct FakeCluster {
     jobs: Mutex<Vec<Job>>,
     /// Host paths the steps may read (toolchains), besides the system's own directories.
     read_only: Vec<PathBuf>,
+    runsc: Option<runsc::Runtime>,
     listed: Mutex<Vec<Labelled>>,
     deleted: Mutex<Vec<String>>,
 }
@@ -126,6 +132,9 @@ impl FakeCluster {
     }
 
     fn run_step(&self, vol: &Path, pod: &Value) -> (i32, String) {
+        if let Some(runsc) = &self.runsc {
+            return runsc.run(vol, pod);
+        }
         let c = &pod["containers"][0];
         let mut a: Vec<String> = [
             "--unshare-net",
@@ -271,7 +280,8 @@ fn setup_with(
     read_only: Vec<PathBuf>,
     adjust: impl FnOnce(&mut JobSettings),
 ) -> Option<Setup> {
-    if !Sandbox::available() {
+    let runsc = runsc::Runtime::from_env();
+    if runsc.is_none() && !Sandbox::available() {
         eprintln!("bubblewrap does not work here; skipped");
         return None;
     }
@@ -288,6 +298,7 @@ fn setup_with(
         staging: staging.clone(),
         jobs: Mutex::new(vec![]),
         read_only,
+        runsc,
         listed: Mutex::new(vec![]),
         deleted: Mutex::new(vec![]),
     });
@@ -537,6 +548,7 @@ fn a_pull_secret_that_is_not_a_kubernetes_name_stops_the_executor() {
         staging: staging.clone(),
         jobs: Mutex::new(vec![]),
         read_only: vec![],
+        runsc: None,
         listed: Mutex::new(vec![]),
         deleted: Mutex::new(vec![]),
     });
@@ -628,10 +640,20 @@ async fn the_good_pair_passes_when_every_step_is_a_job() {
     use qed_verify::pipeline::{self, Context, NoObserver};
     use qed_verify::spec::{PairSpec, PairStyle, SUBMISSION, SourceFile};
     let Some(path) = std::env::var_os("QED_TEST_ENV") else {
+        assert!(
+            std::env::var_os("QED_FAKE_CLUSTER_RUNSC").is_none(),
+            "set QED_TEST_ENV to a core environment from the verifier image"
+        );
         eprintln!("QED_TEST_ENV not set; skipped");
         return;
     };
-    let env = Environment::load(Path::new(&path)).unwrap();
+    let path = Path::new(&path);
+    let env = if std::env::var_os("QED_FAKE_CLUSTER_RUNSC").is_some() {
+        Environment::load_mounted(path)
+    } else {
+        Environment::load(path)
+    }
+    .unwrap();
     let (reference, reference_sha256) = Reference::load(&env.reference).unwrap();
     let mut ro: Vec<PathBuf> = env.mounts();
     ro.push(env.exporter.clone());

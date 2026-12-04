@@ -41,6 +41,8 @@ pub struct Config {
     /// Concurrent verify jobs per cost class; a class with 0 is parked.
     pub classes: BTreeMap<String, usize>,
     pub lease_secs: i64,
+    /// Seconds for running jobs to finish after SIGTERM or SIGINT.
+    pub shutdown_grace_secs: u64,
     pub head_interval_secs: u64,
     /// `/healthz`, for the kubelet (`QED_HTTP`).
     pub http_addr: Option<String>,
@@ -139,6 +141,10 @@ impl Config {
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(120),
+            shutdown_grace_secs: var("QED_SHUTDOWN_GRACE_SECS")
+                .map(|s| s.parse())
+                .transpose()?
+                .unwrap_or(25),
             head_interval_secs: var("QED_HEAD_INTERVAL_SECS")
                 .map(|s| s.parse())
                 .transpose()?

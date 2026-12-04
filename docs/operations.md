@@ -97,12 +97,14 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_WORK_ROOT` | `/var/tmp` | Where runs make their work directories. With the Kubernetes executor an absolute path outside `/tmp`, on a volume of its own that holds a run's files and its staged archives |
 | `QED_CLASSES` | `S=2,M=1,L=1,XL=0` | Concurrent jobs per cost class |
 | `QED_LEASE_SECS` | 120 | Job lease; renewed every third of it |
+| `QED_SHUTDOWN_GRACE_SECS` | 25 | Seconds the worker waits for running jobs after SIGTERM or SIGINT. The worker stops claiming jobs and exits when the jobs finish or the grace period ends. The usual lease expiry handles unfinished jobs. Keep this below the pod's `terminationGracePeriodSeconds` (30 by default) |
 | `QED_HEAD_INTERVAL_SECS` | 3600 | Head signing interval |
 | `QED_HTTP` | none (off) | `/healthz`, for the kubelet, for example `0.0.0.0:8080` |
 | `QED_METRICS` | none (off) | `/metrics` and `/healthz`, for example `0.0.0.0:9090` |
 | `QED_KEEP_EXPORTS_UP_TO` | 256 MiB | Store exports up to this many bytes in the blob store |
 | `QED_PISA_URL` | none | PISA client, off when unset; never a verdict source |
 | `QED_VERIFY_NAMESPACE`, `QED_VERIFY_IMAGE`, `QED_VERIFY_RUNTIME_CLASS` | `qed-verify`, none, `gvisor-qed` | Kubernetes executor: where Jobs run, the verifier image by digest, the RuntimeClass |
+| `QED_VERIFY_PULL_SECRET` | none | Optional Secret name for kubelet image pulls from an authenticated registry |
 | `QED_VERIFY_POOL`, `QED_VERIFY_PRIORITY_CLASS` | `sciencehub.sh/pool=qed-lean`, `qed` | The node selector and toleration of the QED Lean pool; the Jobs' priority class |
 | `QED_VERIFY_VOLUME_SIZE`, `QED_VERIFY_STORAGE_CLASS` | `20Gi`, the cluster's default | Each run's PersistentVolumeClaim |
 | `QED_STEP_MEMORY`, `QED_STEP_CPU` | `14Gi`, `1` | A step's memory (requested at the limit) and CPU request |
@@ -132,17 +134,18 @@ the bytes read from its recorded object version.
 ## What the Kubernetes manifests need
 
 - **Namespaces.** `qed` for the worker and the site; `qed-verify` for step pods.
-- **RBAC.** A Role in `qed-verify` for the worker's service account: `pods` create, get, list, delete;
-  `pods/log` get. Nothing else, and no ClusterRole.
-- **Step pods.** No service account token, no secrets, public verify image (no pull secret),
-  RuntimeClass `gvisor-qed` on the tainted node pool, label `qed.so/step` (`fetch`, `build` or
-  `replay`). Requests and limits for CPU, memory and
-  `ephemeral-storage` (1 GiB request, 8 GiB limit); every `emptyDir` has a `sizeLimit`.
-- **Work volume.** One per run, mounted at `/work` by the orchestrator and the step pods; step pods
-  are pinned to the orchestrator's node.
-- **NetworkPolicies.** Default deny in `qed-verify`. Pods labelled `qed.so/step: fetch` may reach
-  the git hosts by FQDN, and nothing else: no run fetches a build cache (ADR 0005); `build` and
-  `replay` pods reach nothing.
+- **RBAC.** A Role in `qed-verify` lets the worker manage Jobs and claims and read pods, pod logs
+  and events. It has no access to Secrets or `pods/exec`.
+- **Step pods.** RuntimeClass `gvisor-qed` on the tainted QED Lean pool. The verifier image is
+  public. The production manifests still require a pull Secret for the kubelet (ADR 0007).
+  Containers receive neither a service account token nor a Secret. The step specifies CPU and
+  memory requests, a memory limit and 1 GiB of ephemeral storage requested with an 8 GiB limit.
+  Each `emptyDir` has a `sizeLimit`.
+- **Work volume.** One claim per run. Each step mounts its inputs and outputs by `subPath`.
+  The worker exchanges files with it through `collect` Jobs using pre-signed URLs.
+- **NetworkPolicies.** Default deny in `qed-verify`. Pods labelled `qed.so/step: fetch` can reach
+  the named git and package hosts. `collect` can reach the named storage host. `build` and
+  `replay` have no egress.
 - **Secrets** (1Password items, as stubbi/cloud names them): the database URL from CloudNativePG
   (`qed-db-app`), `qed-log-signing` (worker only), `qed-object-storage` (the S3 keys of the
   artifacts bucket), `qed-app` (`QED_SECRET`); with DOIs or reviews on, `qed-datacite`,
@@ -213,3 +216,36 @@ QED_TEST_ENV=/path/env-test-v4.36.0-core.json cargo test -p qed-verify --test at
 The same run checks that `COMPARATOR_PRIMITIVES` covers the list in the comparator's own source
 (`Lake/CLI/Check.lean` of the environment's comparator toolchain), so a new toolchain that adds a
 primitive fails there first.
+
+### Check step Jobs with runsc
+
+Use a disposable Linux x86-64 VM with root access, Docker, Rust and the runsc binary being
+qualified. Set `verify_image` to the public verifier image by digest. For a private registry,
+authenticate Docker before pulling. Run these commands as root from the QED checkout. The VM's
+`/opt` must be available as a mount point. This gives the test controller the same measured
+profiles, tools and reference files as the steps.
+
+```sh
+set -eu
+scratch=$(mktemp -d)
+mkdir -m 0755 "$scratch/rootfs"
+container=$(docker create --platform linux/amd64 "$verify_image")
+docker export --output "$scratch/verify.tar" "$container"
+docker rm "$container"
+tar -xf "$scratch/verify.tar" -C "$scratch/rootfs"
+mount --bind "$scratch/rootfs/opt" /opt
+mount -o remount,bind,ro /opt
+
+export QED_FAKE_CLUSTER_RUNSC=/absolute/path/to/runsc
+export QED_FAKE_CLUSTER_ROOTFS="$scratch/rootfs"
+"$QED_FAKE_CLUSTER_RUNSC" --version
+for version in 4.33.1 4.36.0; do
+  QED_TEST_ENV="/opt/qed/environments/env-v${version}-core.json" \
+    cargo test --locked -p qed-worker --lib kube:: -- --nocapture
+done
+```
+
+Each step gets a separate runsc sandbox using its pod's command, user, working directory and
+volume mounts. `collect` runs in the test process against in-memory staging. The harness
+uses loopback only, including for fetch steps. Kubelet, admission, Cilium, pod resource limits
+and the OCI seccomp profile remain outside this test.

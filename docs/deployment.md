@@ -66,8 +66,8 @@ Before the first dispatch, the repository owner needs to configure:
 
 1. **Settings → General → Releases**. Enable release immutability.
 2. **Settings → Actions → General → Actions permissions**. Add
-   `actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f` and
-   `actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c` to the
+   `actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9` and
+   `actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333` to the
    allowlist. The release workflow uses these pins to transfer the platform
    archives from read-only build jobs to the signing job.
 3. **Settings → Secrets and variables → Actions → Variables**. Set the repository

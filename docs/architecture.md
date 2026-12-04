@@ -22,12 +22,12 @@ earlier ones, and the environment each ran in.
 
 ## What a verification checks
 
-1. **Sandboxed build.** The project is fetched at its commit; Lake resolves dependencies from the
-   manifest with network access limited to the git hosts, and builds every package the environment
-   does not provide from source (no build cache, no compiled file from the repository); the build
-   runs with no network, as an unprivileged user, under gVisor and bubblewrap, with CPU, memory, time and disk
-   limits. Building runs the project's own code (lakefiles, macros, `initialize`), so nothing the
-   build prints or writes is trusted.
+1. **Sandboxed build.** QED fetches the project at its commit. Lake resolves dependencies from the
+   manifest with egress limited to the hosts named in the fetch policy. QED builds each package the
+   environment lacks from source (ADR 0005). The build runs as an unprivileged user in its own
+   gVisor pod, with network access denied and limits on memory, time and disk (ADR 0006).
+   Building runs the project's own code, including lakefiles, macros and `initialize`.
+   The worker treats its output as untrusted.
 2. **Export.** `lean4export` writes the compiled environment of each module, as Lean's import loads
    it. The trusted side and the v4.36 kernels read the export. On v4.33.1 the counted kernels read
    the compiled modules, after `qed-modcheck` has refused any module whose names and constants
@@ -67,9 +67,9 @@ image digests of every component.
 - `qed-worker`: ingest adapters on schedules, the job queue in Postgres (`FOR UPDATE SKIP LOCKED`),
   verification orchestration, re-verification sweeps (once per new environment, and a daily
   sample), signing the log head every hour.
-- `qed-verify` jobs: every check, from a single pair to a whole project. One pod per check on the
-  `qed-lean` nodes under gVisor, with no service-account token and no secrets. Every verdict comes
-  from one of these jobs.
+- `qed-verify` Jobs run each command in its own gVisor pod on the `qed-lean` nodes.
+  The pod is the step's sandbox (ADR 0006). Its containers receive neither a service account
+  token nor a Secret. The verifier image is public and pinned by digest (ADR 0007).
 - PISA (`aqora-io/pisa`) is not part of the launch. Its workers run submitted code in a long-lived
   container that also holds their database credentials, so a hostile submission could change other
   checks. It can return for fast checks and search once a per-check sandbox is qualified under
