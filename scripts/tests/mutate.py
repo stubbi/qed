@@ -43,6 +43,7 @@ MUTATIONS = [
     ("the verifier is published on every release", IMAGES,
      "          for name in $RELEASE_IMAGES; do\n", "          for name in $IMAGES; do\n", "test_pipeline"),
     ("the verifier's inputs leave out its own crate", IMAGES, "    crates/qed-verify/**\n", "", "test_pipeline"),
+    ("the verifier's inputs leave out the source crate", IMAGES, "    crates/qed-source/**\n", "", "test_pipeline"),
     ("the choice of images ignores the verifier's inputs", RELEASE,
      'if [[ -n "$since" && -n "${!inputs:-}" ]]; then', "if false; then", "test_release_images"),
     ("the choice of images compares with a failed release", RELEASE,
@@ -150,19 +151,22 @@ def copy():
         shutil.copytree(ROOT / part, scratch / part, ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copy(ROOT / "rust-toolchain.toml", scratch / "rust-toolchain.toml")
     shutil.copytree(ROOT / "docs" / "decisions", scratch / "docs" / "decisions")
-    for crate in ("qed-core", "qed-verify"):
+    for crate in ("qed-core", "qed-source", "qed-verify"):
         (scratch / "crates" / crate).mkdir(parents=True)
         shutil.copy(ROOT / "crates" / crate / "Cargo.toml", scratch / "crates" / crate / "Cargo.toml")
     return scratch
 
 
-def fails(scratch, module):
+def fails(scratch, module, *, show_failure=False):
     result = subprocess.run(
         [sys.executable, "-m", "unittest", "--failfast", module],
         cwd=scratch / "scripts" / "tests",
         capture_output=True,
         text=True,
     )
+    if result.returncode != 0 and show_failure:
+        print(result.stdout, end="")
+        print(result.stderr, end="", file=sys.stderr)
     return result.returncode != 0
 
 
@@ -170,7 +174,7 @@ def main():
     scratch = copy()
     try:
         modules = sorted({m[-1] for m in MUTATIONS})
-        broken = [m for m in modules if fails(scratch, m)]
+        broken = [m for m in modules if fails(scratch, m, show_failure=True)]
         if broken:
             print(f"FAIL: the unchanged copy fails {', '.join(broken)}")
             return 1
