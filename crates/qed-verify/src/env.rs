@@ -132,12 +132,22 @@ impl Environment {
         serde_json::from_str(&text).with_context(|| format!("read environment {}", path.display()))
     }
 
-    /// Read an environment file and check that every file it names is here. The trusted side
+    /// Load the files needed for a complete local verdict. Missing advisory tools can report a
+    /// fault during a run without invalidating a verdict from the counted kernels.
+    pub fn load(path: &Path) -> anyhow::Result<Environment> {
+        Self::load_for_run(path, false)
+    }
+
+    /// Read a mounted environment and check that its verification tools are installed. The trusted side
     /// lists the libraries for the module roots a run may not use ([`Environment::module_roots`])
     /// and hashes the tools for the attestation, so an environment with a library or a tool
     /// missing is refused instead of checking less. In a cluster the worker reads them from the
     /// verify image, mounted at the paths the image has (docs/decisions/0008-environment-images.md).
-    pub fn load(path: &Path) -> anyhow::Result<Environment> {
+    pub fn load_mounted(path: &Path) -> anyhow::Result<Environment> {
+        Self::load_for_run(path, true)
+    }
+
+    fn load_for_run(path: &Path, mounted: bool) -> anyhow::Result<Environment> {
         let env = Self::read(path)?;
         let missing = |what: &str, p: &Path| {
             anyhow::anyhow!(
@@ -177,10 +187,16 @@ impl Environment {
         files.extend(
             env.kernels
                 .iter()
+                .filter(|kernel| mounted || kernel.counts)
                 .filter_map(|k| k.argv.first().map(PathBuf::from))
                 .filter(|p| p.is_absolute()),
         );
-        files.extend(env.comparator.iter().map(|c| c.lake.clone()));
+        files.extend(
+            env.comparator
+                .iter()
+                .filter(|comparator| mounted || comparator.counts)
+                .map(|c| c.lake.clone()),
+        );
         for f in &files {
             if !f.is_file() {
                 return Err(missing("the file", f));
@@ -374,6 +390,24 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let (file, e) = complete_env(t.path());
         assert_eq!(Environment::load(&file).unwrap(), e);
+    }
+
+    #[test]
+    fn local_runs_can_report_missing_advisory_tools() {
+        let t = tempfile::tempdir().unwrap();
+        let (file, mut env) = complete_env(t.path());
+        let mut advisory = env.kernels[0].clone();
+        advisory.counts = false;
+        advisory.argv[0] = t.path().join("advisory-checker").display().to_string();
+        env.kernels.push(advisory);
+        let comparator = env.comparator.as_mut().unwrap();
+        comparator.counts = false;
+        comparator.lake = t.path().join("advisory-lake");
+        std::fs::write(&file, serde_json::to_vec(&env).unwrap()).unwrap();
+
+        assert_eq!(Environment::load(&file).unwrap(), env);
+        let error = Environment::load_mounted(&file).unwrap_err();
+        assert!(error.to_string().contains("advisory-checker"));
     }
 
     #[test]

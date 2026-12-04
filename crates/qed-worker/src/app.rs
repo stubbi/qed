@@ -28,8 +28,9 @@ pub struct App {
 
 impl App {
     pub async fn new(config: Config) -> anyhow::Result<App> {
-        let mut environments = Environments::load(&config.environments_dir)?;
-        if config.executor == "kube" {
+        let kube_executor = config.executor == "kube";
+        let mut environments = Environments::load(&config.environments_dir, kube_executor)?;
+        if kube_executor {
             environments.bind_verify_image(&config.verify_image)?;
         }
         let pool = qed_core::db::connect(&config.database_url, 8, 120_000).await?;

@@ -157,7 +157,7 @@ pub struct Environments {
 }
 
 impl Environments {
-    pub fn load(dir: &Path) -> anyhow::Result<Environments> {
+    pub fn load(dir: &Path, mounted: bool) -> anyhow::Result<Environments> {
         let mut by_id = BTreeMap::new();
         if dir.is_dir() {
             let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
@@ -170,7 +170,11 @@ impl Environments {
                 .collect();
             files.sort();
             for f in files {
-                let env = Environment::load(&f)?;
+                let env = if mounted {
+                    Environment::load_mounted(&f)?
+                } else {
+                    Environment::load(&f)?
+                };
                 let (r, sha) = Reference::load(&env.reference)?;
                 by_id.insert(env.id.clone(), (env, r, sha));
             }
