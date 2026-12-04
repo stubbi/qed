@@ -126,6 +126,13 @@ async fn verify(state: &AppState, name: &str, password: String) -> Result<Creden
     if password.len() > 512 {
         return Err(invalid_credentials());
     }
+    if let Some(seconds) = accounts::reserve_password_attempt(&state.db, name).await.map_err(db_error)? {
+        let mut error = ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited",
+            "This account has reached its password attempt limit.",
+            "Wait up to ten minutes, or use your recovery code to reset account access.");
+        error.header("retry-after", seconds.to_string());
+        return Err(error);
+    }
     let credentials = accounts::credentials(&state.db, name)
         .await
         .map_err(db_error)?;
@@ -180,18 +187,19 @@ fn form(
         "Create your QED account"
     };
     let status = error.as_ref().map_or(StatusCode::OK, |e| e.status);
-    html_status(
+    let response = html_status(
         &AccountPage {
             meta: Meta::new(state, path, title, "Manage access to your QED account.").noindex(),
             chrome: Chrome::new(state, "submit", vec![]),
             recovery,
             name,
             draft,
-            error: error.map(|e| format!("{} {}", e.message, e.next)),
+            error: error.as_ref().map(|e| format!("{} {}", e.message, e.next)),
         },
         Some("noindex, nofollow"),
         status,
-    )
+    );
+    workspace::error_headers(response, error.as_ref())
 }
 
 pub(crate) async fn register_page(

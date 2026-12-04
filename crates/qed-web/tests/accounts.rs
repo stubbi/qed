@@ -284,3 +284,35 @@ async fn an_existing_account_can_enroll_a_password_and_replace_recovery() -> any
     db.drop().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn password_attempts_share_an_account_budget_and_recovery_unblocks_it() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else { return Ok(()); };
+    let site = app(&db.pool).await;
+    let registered = post(&site, "/workspace/register", &form(&[("name", "rate-author"), ("password", PASSWORD)]), "").await;
+    assert_eq!(registered.status, StatusCode::OK);
+    let recovery = shown_secret(&registered.body).to_string();
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..20 {
+        let pool = db.pool.clone();
+        tasks.spawn(async move {
+            let name = if i % 2 == 0 { "RATE-AUTHOR" } else { " rate-author " };
+            qed_core::db::accounts::reserve_password_attempt(&pool, name).await
+        });
+    }
+    let mut accepted = 0;
+    while let Some(result) = tasks.join_next().await {
+        if result??.is_none() { accepted += 1; }
+    }
+    assert_eq!(accepted, 10);
+    let blocked = post(&site, "/workspace/password", &form(&[("name", "rate-author"), ("password", PASSWORD)]), "").await;
+    assert_eq!(blocked.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(blocked.headers[header::RETRY_AFTER].to_str()?.parse::<i64>()? > 0);
+    assert!(qed_core::db::accounts::reserve_password_attempt(&db.pool, "other-author").await?.is_none());
+    let reset = post(&site, "/workspace/recover", &form(&[("name", "rate-author"), ("password", REPLACEMENT), ("recovery", &recovery)]), "").await;
+    assert_eq!(reset.status, StatusCode::OK);
+    let login = post(&site, "/workspace/password", &form(&[("name", "rate-author"), ("password", REPLACEMENT)]), "").await;
+    assert_eq!(login.status, StatusCode::SEE_OTHER);
+    db.drop().await;
+    Ok(())
+}

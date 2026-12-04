@@ -17,3 +17,11 @@ create table native_enrollments (
     expires_at timestamptz not null default now() + interval '24 hours',
     consumed_at timestamptz
 );
+
+create table native_password_attempts (
+    account_sha256 text primary key check (length(account_sha256) = 64),
+    window_started timestamptz not null default now(),
+    attempts integer not null check (attempts between 1 and 10)
+);
+
+create index native_password_attempts_expired on native_password_attempts (window_started);

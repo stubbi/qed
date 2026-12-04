@@ -28,6 +28,50 @@ pub struct Credentials {
     pub password_hash: String,
 }
 
+fn account_key(name: &str) -> String {
+    crate::sha256_hex(format!("qed-password-attempts/v1\n{}", name.trim().to_ascii_lowercase()).as_bytes())
+}
+
+/// Reserve before hashing so concurrent requests and replicas share the same limit.
+/// A successful password recovery clears the window independently.
+pub async fn reserve_password_attempt(pool: &PgPool, name: &str) -> Result<Option<i64>, Error> {
+    let key = account_key(name);
+    let accepted: Option<i32> = sqlx::query_scalar(
+        "insert into native_password_attempts (account_sha256, attempts) values ($1, 1)
+         on conflict (account_sha256) do update set
+             attempts = case when native_password_attempts.window_started <= now() - interval '10 minutes'
+                 then 1 else native_password_attempts.attempts + 1 end,
+             window_started = case when native_password_attempts.window_started <= now() - interval '10 minutes'
+                 then now() else native_password_attempts.window_started end
+         where native_password_attempts.window_started <= now() - interval '10 minutes'
+            or native_password_attempts.attempts < 10
+         returning attempts",
+    )
+    .bind(&key)
+    .fetch_optional(pool)
+    .await?;
+    sqlx::query(
+        "delete from native_password_attempts where account_sha256 in (
+             select account_sha256 from native_password_attempts
+             where window_started < now() - interval '20 minutes'
+             order by window_started limit 100 for update skip locked
+         )",
+    )
+    .execute(pool)
+    .await?;
+    if accepted.is_some() {
+        return Ok(None);
+    }
+    let retry: i64 = sqlx::query_scalar(
+        "select coalesce(max(ceil(extract(epoch from window_started + interval '10 minutes' - now())))::bigint, 1)
+         from native_password_attempts where account_sha256 = $1",
+    )
+    .bind(key)
+    .fetch_one(pool)
+    .await?;
+    Ok(Some(retry.max(1)))
+}
+
 pub async fn credentials(pool: &PgPool, name: &str) -> Result<Option<Credentials>, Error> {
     Ok(sqlx::query_as(
         "select c.owner_id, c.password_hash from native_credentials c
@@ -160,6 +204,10 @@ pub async fn recover(
     .bind(owner)
     .execute(&mut *tx)
     .await?;
+    sqlx::query("delete from native_password_attempts where account_sha256 = $1")
+        .bind(account_key(name))
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(true)
 }
