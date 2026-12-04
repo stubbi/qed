@@ -1,0 +1,328 @@
+name: Verify QED Lean suites with a regular runner resolver
+
+on:
+  push:
+    branches: [ci/qed-lean-resolver]
+    paths: [.github/workflows/qed-lean-resolver.yaml]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Lean ${{ matrix.lean }}
+    strategy:
+      fail-fast: false
+      matrix:
+        lean: ["4.33.1", "4.36.0"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
+        working-directory: candidate
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUST_VERSION: '1.100.1'
+    steps:
+      - name: Check out the candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2d4a195920a5c06e75de8a7e54e73dddcbdc9b56
+          path: candidate
+          persist-credentials: false
+      - name: Check out the review fixtures
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a2580284ecb7b8a5421cfe5cac4cb66b0b72b730
+          path: review-records
+          sparse-checkout: test-envs
+          persist-credentials: false
+
+      - name: Restore cached Cargo downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('candidate/Cargo.lock') }}
+          restore-keys: cargo-downloads-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install pinned Rust and check the candidate
+        run: |
+          test "$(git rev-parse HEAD)" = 2d4a195920a5c06e75de8a7e54e73dddcbdc9b56
+          test "$(git -C ../review-records rev-parse HEAD)" = a2580284ecb7b8a5421cfe5cac4cb66b0b72b730
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustc --version
+
+      - name: Check Linux prerequisites and sandbox
+        run: |
+          base="$(realpath "$RUNNER_TEMP")/qed"
+          mkdir -p "$base"/{lean,envs,tools}
+          mkdir "$base/cargo-target"
+          printf 'CARGO_TARGET_DIR=%s\n' "$base/cargo-target" >>"$GITHUB_ENV"
+          df -h "$PWD" "$RUNNER_TEMP"
+          free -m
+          sudo -n apt-get update
+          sudo -n apt-get install -y --no-install-recommends bubblewrap slirp4netns
+          command -v bwrap slirp4netns setpriv zstd sha256sum
+          sudo -n bwrap --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try \
+            --unshare-net --die-with-parent --new-session --ro-bind / / --dev /dev --proc /proc \
+            --chdir / --clearenv -- /usr/bin/setpriv --reuid=65534 --regid=65534 \
+            --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all -- /bin/true
+
+      - name: Make the disposable runner resolver bindable
+        run: |
+          # Bubblewrap masks /run. A host resolver symlink into /run is then dangling inside it.
+          # Preserve the runner's DNS configuration in a regular file so QED can bind its own.
+          if [ -L /etc/resolv.conf ]; then
+            resolver="$(sudo -n mktemp /etc/.qed-resolv.conf.XXXXXX)"
+            sudo -n install -m 0644 "$(readlink -f /etc/resolv.conf)" "$resolver"
+            sudo -n mv -Tf "$resolver" /etc/resolv.conf
+          fi
+          test -f /etc/resolv.conf && test ! -L /etc/resolv.conf
+
+      - name: Build the verifier and both Lean test targets
+        run: |
+          base="$RUNNER_TEMP/qed"
+          cargo build --locked -p qed-verify --bin qed-verify
+          cargo test --locked -p qed-verify --test attacks --test statements --no-run --message-format=json \
+            >"$base/lean-test-targets.jsonl"
+
+      - name: Check the verifier's isolated network setup
+        run: |
+          base="$RUNNER_TEMP/qed"
+          sudo -n install -d -m 755 "$base/host-probe-bin"
+          install -m 600 /dev/null "$base/slirp.stderr"
+          {
+            echo '#!/bin/bash'
+            printf 'exec /usr/bin/slirp4netns "$@" 2>>%q\n' "$base/slirp.stderr"
+          } >"$base/slirp-wrapper"
+          sudo -n install -m 755 "$base/slirp-wrapper" "$base/host-probe-bin/slirp4netns"
+          uname -r
+          bwrap --version
+          /usr/bin/slirp4netns --version
+          ls -l /dev/net/tun || true
+          df -h /var/tmp
+          df -i /var/tmp
+
+          cargo test --locked -p qed-verify --lib --no-run --message-format=json >"$base/lib-test-targets.jsonl"
+          lib_test="$(python3 -I - "$base/lib-test-targets.jsonl" "$CARGO_TARGET_DIR" <<'PY_ARTIFACT'
+          import json
+          from pathlib import Path
+          import sys
+
+          artifacts, target = map(Path, sys.argv[1:])
+          executable = [
+              Path(entry["executable"]) for entry in map(json.loads, artifacts.read_text().splitlines())
+              if entry["reason"] == "compiler-artifact" and entry["profile"]["test"]
+              and entry["target"]["kind"] == ["lib"] and entry["target"]["name"] == "qed_verify"
+          ]
+          if len(executable) != 1:
+              raise SystemExit("Expected one qed-verify library test binary")
+          test = executable[0].resolve(strict=True)
+          if not test.is_relative_to(target / "debug") or not test.is_file():
+              raise SystemExit("Unexpected qed-verify library test path")
+          print(test)
+          PY_ARTIFACT
+          )"
+          export PATH="$base/host-probe-bin:$PATH"
+          if ! sudo -n env "PATH=$PATH" "$lib_test" local::tests::a_fetch_step_never_reaches_the_hosts_loopback \
+            --exact --nocapture 2>&1 | tee "$base/network-preflight.log"; then
+            tail -n 100 "$base/slirp.stderr"
+            exit 1
+          fi
+          if grep -F 'not available here; skipped' "$base/network-preflight.log"; then
+            exit 1
+          fi
+          grep -F '1 passed; 0 failed; 0 ignored' "$base/network-preflight.log"
+
+      - name: Retain Lean check binaries and free the Cargo target
+        run: |
+          du -sh "$CARGO_TARGET_DIR"
+          df -h "$PWD" "$RUNNER_TEMP"
+          python3 -I - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+
+          base = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True) / "qed"
+          target = Path(os.environ["CARGO_TARGET_DIR"])
+          if target != base / "cargo-target" or target.resolve(strict=True) != target or not target.is_dir():
+              raise SystemExit(f"Refusing to remove unexpected Cargo target: {target}")
+          suite_names = {"attacks", "statements"}
+          suite_paths = {}
+          test_sources = Path.cwd() / "crates/qed-verify/tests"
+          for line in (base / "lean-test-targets.jsonl").read_text().splitlines():
+              entry = json.loads(line)
+              if entry["reason"] != "compiler-artifact" or entry["target"]["kind"] != ["test"]:
+                  continue
+              name = entry["target"]["name"]
+              if name not in suite_names:
+                  continue
+              if (name in suite_paths or not entry["profile"]["test"]
+                      or Path(entry["target"]["src_path"]).resolve(strict=True) != test_sources / f"{name}.rs"):
+                  raise SystemExit(f"Unexpected Cargo test artifact: {name}")
+              suite_paths[name] = Path(entry["executable"])
+          if set(suite_paths) != suite_names:
+              raise SystemExit("Cargo did not report both required test executables")
+
+          binaries = {"qed-verify": target / "debug/qed-verify", **suite_paths}
+          for name, source in binaries.items():
+              expected = target / "debug"
+              if (not source.is_relative_to(expected) or source.resolve(strict=True) != source
+                      or not source.is_file() or not os.access(source, os.X_OK)):
+                  raise SystemExit(f"Unexpected executable path for {name}: {source}")
+
+          def sha256(path):
+              with path.open("rb") as fd:
+                  return hashlib.file_digest(fd, "sha256").hexdigest()
+
+          retained = base / "lean-bins"
+          retained.mkdir(mode=0o755)
+          checksums = []
+          for name, source in sorted(binaries.items()):
+              destination = retained / name
+              checksum = sha256(source)
+              shutil.copyfile(source, destination)
+              destination.chmod(0o755)
+              if sha256(destination) != checksum:
+                  raise SystemExit(f"Checksum mismatch after retaining {name}")
+              checksums.append(f"{checksum}  {name}\n")
+          (retained / "SHA256SUMS").write_text("".join(checksums))
+          shutil.rmtree(target)
+          PY
+          (cd "$RUNNER_TEMP/qed/lean-bins" && sha256sum --check SHA256SUMS)
+          df -h "$PWD" "$RUNNER_TEMP"
+          free -m
+
+      - name: Prepare pinned Lean tools and core environments
+        run: |
+          base="$RUNNER_TEMP/qed"
+          df -h "$base"
+          free -m
+          for pin in \
+            4.33.1:890afd185370f85666025b883914ab4f4b339136f8c96167b69cfb62aecaf235 \
+            4.36.0:2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+          do
+            version="${pin%%:*}"
+            checksum="${pin#*:}"
+            archive="$base/lean-$version.tar.zst"
+            printf "Preparing Lean %s\n" "$version"
+            curl -fsSL --retry 3 --max-time 180 -o "$archive" \
+              "https://github.com/leanprover/lean4/releases/download/v$version/lean-$version-linux.tar.zst"
+            echo "$checksum  $archive" | sha256sum -c -
+            mkdir -p "$base/lean/v$version"
+            tar --zstd -xf "$archive" -C "$base/lean/v$version" --strip-components=1
+            rm -f "$archive"
+            "$base/lean/v$version/bin/lean" --version
+            du -sh "$base/lean/v$version"
+            df -h "$base"
+          done
+
+          clone_at() {
+            git init -q "$3"
+            git -C "$3" fetch --depth 1 "$1" "$2"
+            git -C "$3" checkout --detach -q FETCH_HEAD
+            test "$(git -C "$3" rev-parse HEAD)" = "$2"
+          }
+
+          clone_at https://github.com/leanprover/lean4export \
+            15f6055e299ad5b89345e533cc2192f4cc00f659 "$base/lean4export"
+          clone_at https://github.com/digama0/lean4lean \
+            61ff34ddcc852e9cec61a73f3e688b6b2011b78e "$base/lean4lean"
+          PATH="$base/lean/v4.33.1/bin:$PATH" sh deploy/lean/build.sh \
+            leanprover/lean4:v4.33.1 "$base/tools/v4.33.1" "$base/lean4export"
+          PATH="$base/lean/v4.36.0/bin:$PATH" sh deploy/lean/build.sh \
+            leanprover/lean4:v4.36.0 "$base/tools/v4.36.0"
+          (cd "$base/lean4lean" && PATH="$base/lean/v4.33.1/bin:$PATH" lake build lean4lean)
+
+          python3 -I - "$base" ../review-records/test-envs <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          base, source = map(Path, sys.argv[1:])
+          old = "/home/claude"
+          for version in ("4.33.1", "4.36.0"):
+              name = f"env-test-v{version}-core.json"
+              text = (source / name).read_text()
+              for lean in ("4.33.1", "4.36.0"):
+                  text = text.replace(f"{old}/lean/elan/toolchains/leanprover--lean4---v{lean}",
+                                      str(base / f"lean/v{lean}"))
+                  text = text.replace(f"{old}/qed-tools/qed-export-{lean.rsplit('.', 1)[0]}-r1",
+                                      str(base / f"tools/v{lean}"))
+              text = text.replace(f"{old}/qed-tools/src/lean4lean", str(base / "lean4lean"))
+              env = json.loads(text)
+              env["reference"] = str(base / f"envs/reference-v{version}.json")
+              assert old not in json.dumps(env)
+              env["step_timeout_secs"] = 600
+              if version == "4.33.1":
+                  env["kernel_profile"] = "v4.33-fresh+v4.36-advisory"
+                  env["module_check"] = str(base / "tools/v4.33.1/bin/qed-modcheck")
+                  for kernel in env["kernels"]:
+                      if kernel["counts"]:
+                          assert kernel["input"] == "module"
+                          kernel["input"] = "fresh"
+                          kernel["argv"] = [kernel["argv"][0], "--fresh", "{root}"]
+                  assert sum(kernel["counts"] for kernel in env["kernels"]) == 2
+              else:
+                  assert sum(kernel["counts"] for kernel in env["kernels"]) == 6
+              (base / "envs" / name).write_text(json.dumps(env))
+          PY
+          du -sh "$base"/lean "$base"/tools
+          df -h "$base"
+          free -m
+
+      - name: Prepare the Lean suite launcher
+        run: |
+          base="$RUNNER_TEMP/qed"
+          cat >"$base/run-lean-suites" <<'QED_BASH'
+          set -euo pipefail
+          base="$RUNNER_TEMP/qed"
+          version="$1"
+          bin="$base/lean-bins"
+          (cd "$bin" && sha256sum --check SHA256SUMS)
+          df -h "$PWD" "$base"
+          free -m
+          env_file="$base/envs/env-test-v$version-core.json"
+          reference="$base/envs/reference-v$version.json"
+          sudo -n "$bin/qed-verify" reference --sandbox bwrap --env "$env_file" --out "$reference"
+          test -s "$reference"
+
+          status=0
+          export PATH="$base/host-probe-bin:$PATH"
+          for suite in attacks statements; do
+            log="$base/$version-$suite.log"
+            if ! sudo -n env "PATH=$PATH" "QED_TEST_ENV=$env_file" "QED_VERIFY_BIN=$bin/qed-verify" \
+              "$bin/$suite" --nocapture --test-threads=1 2>&1 | tee "$log"; then
+              status=1
+            fi
+            if grep -E 'QED_TEST_ENV not set; skipped| has no comparator; skipped' "$log"; then
+              echo "Missing Lean coverage in $version $suite" >&2
+              status=1
+            fi
+            if [ "$suite" = attacks ]; then
+              grep -F '61 passed; 0 failed; 0 ignored' "$log" || status=1
+            else
+              grep -F '1 passed; 0 failed; 0 ignored' "$log" || status=1
+              grep -F '57 statements read back as the same term' "$log" || status=1
+            fi
+          done
+          if [ "$status" -ne 0 ]; then
+            tail -n 100 "$base/slirp.stderr"
+            exit "$status"
+          fi
+          df -h "$PWD" "$base"
+          free -m
+          QED_BASH
+
+      - name: Run the Lean corpus and statement tests in bubblewrap
+        env:
+          LEAN_VERSION: ${{ matrix.lean }}
+        run: bash "$RUNNER_TEMP/qed/run-lean-suites" "$LEAN_VERSION"
