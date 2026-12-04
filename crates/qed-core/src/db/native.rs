@@ -35,7 +35,7 @@ pub struct Account {
     pub name: String,
 }
 
-fn is_name(name: &str) -> bool {
+pub(super) fn is_name(name: &str) -> bool {
     (2..=39).contains(&name.len())
         && !name.starts_with('-')
         && !name.ends_with('-')
@@ -444,17 +444,8 @@ pub struct Release {
 
 pub async fn release(pool: &PgPool, id: Uuid) -> Result<Option<Release>, Error> {
     sqlx::query_as(
-        "select l.id, l.project, l.account, l.published_at, l.revision, v.attestation, l.results,
-            coalesce((
-                select r.result = 'fail' from verifications r
-                where r.candidate_id = v.candidate_id and r.subject_sha256 = v.subject_sha256
-                  and r.environment_id = v.environment_id and r.runner = 'qed'
-                  and r.result in ('pass', 'fail')
-                order by r.finished_at desc, r.id desc limit 1
-            ), false) as withdrawn
-         from native_releases l
-         join verifications v on v.id = l.verification_id and v.candidate_id = l.candidate_id
-         where l.id = $1 and v.result = 'pass'",
+        "select id, project, account, published_at, revision, attestation, results, withdrawn
+         from native_public_releases where id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -659,6 +650,55 @@ mod tests {
             attestation.attestation_sha256
         );
         assert_eq!(published.results[0].status, "verified");
+
+        use crate::db::collections;
+        let mut manifest = collections::Manifest {
+            slug: "research".into(),
+            version: "v1.0".into(),
+            title: "Research proofs".into(),
+            notes: String::new(),
+            releases: vec![candidate],
+        };
+        assert!(matches!(
+            collections::publish(&pool, &alice, &manifest).await,
+            Err(collections::Error::UnavailableMember)
+        ));
+        assert!(
+            collections::release(&pool, "alice", "research", "v1.0")
+                .await?
+                .is_none()
+        );
+        manifest.releases = vec![id];
+        let (collection, created) = collections::publish(&pool, &alice, &manifest).await?;
+        assert!(created);
+        assert_eq!(
+            collections::publish(&pool, &alice, &manifest).await?,
+            (collection, false)
+        );
+        let record = collections::release(&pool, "alice", "research", "v1.0")
+            .await?
+            .expect("published collection");
+        assert_eq!(record.id, collection);
+        assert_eq!(record.title, "Research proofs");
+        let members = collections::members(&pool, collection).await?;
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].id, id);
+        assert_eq!(members[0].toolchain, revision.toolchain());
+        assert!(!members[0].withdrawn && !members[0].conditional);
+        assert_eq!(members[0].theorems, 1);
+
+        manifest.notes = "A changed collection release".into();
+        assert!(matches!(
+            collections::publish(&pool, &alice, &manifest).await,
+            Err(collections::Error::VersionExists)
+        ));
+        manifest.version = "v2.0".into();
+        assert!(collections::publish(&pool, &alice, &manifest).await?.1);
+        assert_eq!(
+            collections::versions(&pool, "alice", "research").await?.len(),
+            2
+        );
+        assert_eq!(collections::containing(&pool, id).await?.len(), 2);
         assert_eq!(
             sqlx::query_scalar::<_, String>("select visibility from runs where id = $1")
                 .bind(run)

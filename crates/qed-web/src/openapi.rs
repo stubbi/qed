@@ -39,6 +39,8 @@ pub const PATHS: &[(&str, &str)] = &[
     ("get", "/api/v1/native/drafts/{id}/runs/{run}"),
     ("post", "/api/v1/native/drafts/{id}/publish"),
     ("get", "/api/v1/native/releases/{id}"),
+    ("post", "/api/v1/native/collections"),
+    ("get", "/api/v1/native/collections/{account}/{slug}/{version}"),
 ];
 
 fn generator(contract: Contract) -> SchemaGenerator {
@@ -163,6 +165,9 @@ pub fn document(origin: &str) -> Value {
     let publish_request = s.inp::<crate::native::PublishRequest>();
     let native_publication = s.out::<crate::native::PublishReply>();
     let native_release = s.out::<qed_core::db::native::Release>();
+    let collection_manifest = s.inp::<qed_core::db::collections::Manifest>();
+    let collection_publication = s.out::<crate::collections::Publication>();
+    let collection_record = s.out::<crate::collections::Record>();
     let paths = json!({
         "/api/v1/theorems": {"get": {
             "tags": ["theorems"], "operationId": "listTheorems", "summary": "Search or list verified theorems",
@@ -301,6 +306,24 @@ pub fn document(origin: &str) -> Value {
             "parameters": [path_param("id", "submission_id")],
             "responses": with(json!({"200": ok("Published revision", native_release),
                                       "404": err("Release not found")}))
+        }},
+        "/api/v1/native/collections": {"post": {
+            "tags": ["native projects"], "operationId": "publishCollection",
+            "summary": "Publish an ordered collection of public QED revisions",
+            "security": [{"qedAccessToken": []}],
+            "requestBody": request(collection_manifest),
+            "responses": with(json!({"200": json_body("Identical collection release", collection_publication.clone()),
+                                      "201": json_body("New collection release", collection_publication),
+                                      "401": err("A current QED access token is required"),
+                                      "409": err("The version already exists with different contents"),
+                                      "422": err("One or more revisions are unavailable")}))
+        }},
+        "/api/v1/native/collections/{account}/{slug}/{version}": {"get": {
+            "tags": ["native projects"], "operationId": "getCollectionRelease",
+            "summary": "Read a collection release and the status of its exact revisions",
+            "parameters": [path_param("account", "QED account"), path_param("slug", "Collection name"), path_param("version", "Collection version")],
+            "responses": with(json!({"200": ok("The collection release", collection_record),
+                                      "404": err("Collection release not found")}))
         }},
         "/api/v1/status": {"get": {"tags": ["registry"], "operationId": "getStatus", "summary": "Queue, workers, PISA and the log", "responses": with(json!({"200": ok("Status", status)}))}},
         "/api/v1/version": {"get": {"tags": ["registry"], "operationId": "getVersion", "summary": "What this server was built from", "responses": {"200": json_body("The version", version)}}}

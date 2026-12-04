@@ -35,5 +35,16 @@
   </article>
   {% endfor %}
 </section>
+
+{% if !collections.is_empty() %}
+<section class="section" aria-labelledby="collections">
+  <header><h2 id="collections">Collections</h2></header>
+  <ul class="links">
+    {% for collection in collections %}
+    <li><a href="{{ collection.href }}">{{ collection.title }} <code>{{ collection.version }}</code></a></li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
 </div>
 {% endblock %}

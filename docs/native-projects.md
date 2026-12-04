@@ -28,6 +28,11 @@ on different Lean versions. A lab can group results that live in one Lean librar
 several projects. Each entry shows its own verification status and evidence. An unformalized
 manuscript can appear as a linked research artifact with its own explicit status.
 
+Open **Publish a collection** from the workspace to enter its title, version, notes and
+up to 100 public revision links. The links retain their order on the collection release. The API accepts
+the same fields as a manifest and returns the exact public URL. A new version keeps all
+earlier versions available. A revision later withdrawn shows that status in each collection.
+
 A project release names a single revision for reproducible reuse. Projects can resolve a
 dependency to a released QED revision, and retain its resolved digest in the lockfile.
 A paper citation or a reference to another theorem records a relationship independently

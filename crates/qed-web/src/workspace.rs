@@ -74,7 +74,7 @@ fn cookie_response(state: &AppState, response: Response, secret: &str, age: i64)
     response
 }
 
-fn verify_origin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+pub(crate) fn verify_origin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
     if headers
         .get(header::ORIGIN)
         .and_then(|origin| origin.to_str().ok())
@@ -90,7 +90,7 @@ fn verify_origin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> 
     ))
 }
 
-async fn account(state: &AppState, headers: &HeaderMap) -> Result<Option<Account>, ApiError> {
+pub(crate) async fn account(state: &AppState, headers: &HeaderMap) -> Result<Option<Account>, ApiError> {
     let Some(session) = cookie_digest(state, headers) else {
         return Ok(None);
     };
@@ -99,7 +99,7 @@ async fn account(state: &AppState, headers: &HeaderMap) -> Result<Option<Account
         .map_err(api_error)
 }
 
-fn browser_error(state: &AppState, path: &str, error: ApiError) -> Response {
+pub(crate) fn browser_error(state: &AppState, path: &str, error: ApiError) -> Response {
     if error.status == StatusCode::NOT_FOUND {
         return private(PageError::not_found(error.message, error.next).render(state, path));
     }

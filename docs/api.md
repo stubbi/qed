@@ -38,8 +38,8 @@ The whole registry is at `/data/theorems.jsonl` and the log at `/data/log.jsonl`
 
 ## Native projects
 
-Draft endpoints use a QED access token in the Authorization header. Published releases
-have a public source download and evidence link.
+Draft endpoints and collection publication use a QED access token in the Authorization
+header. Published revisions have a public source download and evidence link.
 
 | Endpoint | Result |
 | --- | --- |
@@ -48,6 +48,8 @@ have a public source download and evidence link.
 | `GET /api/v1/native/drafts/{id}/runs/{run}` | Read the steps of an exact run. |
 | `POST /api/v1/native/drafts/{id}/publish` | Publish the passing verification selected by `verification_id`. |
 | `GET /api/v1/native/releases/{id}` | Read the published source, theorem results and attestation. |
+| `POST /api/v1/native/collections` | Publish an ordered list of public revision IDs as a named collection version. A matching retry returns the earlier release |
+| `GET /api/v1/native/collections/{account}/{slug}/{version}` | Read the frozen release and the current verification status of its revisions |
 
 ## Search and read
 

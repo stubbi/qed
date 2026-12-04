@@ -15,7 +15,7 @@ use crate::api::ApiError;
 use crate::ratelimit;
 use crate::state::Shared;
 
-pub(crate) struct Owner(native::Account);
+pub(crate) struct Owner(pub(crate) native::Account);
 
 impl FromRequestParts<Shared> for Owner {
     type Rejection = ApiError;
@@ -99,7 +99,7 @@ pub(crate) fn api_error(error: native::Error) -> ApiError {
     }
 }
 
-fn body_error(error: JsonRejection) -> ApiError {
+pub(crate) fn body_error(error: JsonRejection) -> ApiError {
     ApiError::new(
         error.status(),
         "invalid_body",
@@ -108,7 +108,7 @@ fn body_error(error: JsonRejection) -> ApiError {
     )
 }
 
-fn no_store(status: StatusCode, value: impl Serialize) -> Response {
+pub(crate) fn no_store(status: StatusCode, value: impl Serialize) -> Response {
     let mut response = (status, Json(value)).into_response();
     response.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -270,6 +270,7 @@ struct ReleasePage {
     download: String,
     api: String,
     theorems: Vec<native::ReleasedTheorem>,
+    collections: Vec<crate::collections::CollectionLink>,
     withdrawn: bool,
 }
 
@@ -306,6 +307,13 @@ pub(crate) async fn page(State(state): State<Shared>, Path(id): Path<Uuid>) -> R
         "programmingLanguage": "Lean",
         "codeRepository": state.cfg.url(&format!("{path}/source.json")),
     }));
+    let collections = match qed_core::db::collections::containing(&state.db, id).await {
+        Ok(rows) => rows
+            .into_iter()
+            .map(crate::collections::CollectionLink::from)
+            .collect(),
+        Err(error) => return PageError::Db(error).render(&state, &path),
+    };
     let page = ReleasePage {
         meta,
         chrome: Chrome::new(&state, "", vec![]),
@@ -319,6 +327,7 @@ pub(crate) async fn page(State(state): State<Shared>, Path(id): Path<Uuid>) -> R
         download: format!("{path}/source.json"),
         api: format!("/api/v1/native/releases/{id}"),
         theorems: release.results,
+        collections,
         withdrawn: release.withdrawn,
     };
     html(&page, None)

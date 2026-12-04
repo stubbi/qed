@@ -4,6 +4,7 @@
 //! Queries are checked by the integration tests against a real Postgres (`DATABASE_URL`); see
 //! `docs/engine-status.md` for why they are not yet compile-time checked.
 
+pub mod collections;
 pub mod jobs;
 pub mod log;
 pub mod lookup;

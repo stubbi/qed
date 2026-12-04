@@ -9,6 +9,7 @@ mod build_version;
 
 pub mod api;
 pub mod assets;
+mod collections;
 pub mod config;
 pub mod mcp;
 pub mod metrics;
@@ -75,6 +76,11 @@ pub fn app(st: Shared) -> Router {
         .route("/native/drafts/{id}/runs/{run}", get(native::run))
         .route("/native/drafts/{id}/publish", post(native::publish))
         .route("/native/releases/{id}", get(native::release))
+        .route("/native/collections", post(collections::post_api))
+        .route(
+            "/native/collections/{account}/{slug}/{version}",
+            get(collections::get_api),
+        )
         .route_layer(middleware::from_fn(api::known_params))
         .fallback(api::not_found)
         .layer(middleware::from_fn_with_state(st.clone(), api::read_limits))
@@ -94,6 +100,10 @@ pub fn app(st: Shared) -> Router {
         .route("/workspace", get(workspace::get))
         .route("/workspace/sign-in", post(workspace::sign_in))
         .route("/workspace/sign-out", post(workspace::sign_out))
+        .route(
+            "/workspace/collections/new",
+            get(collections::new_page).post(collections::post_form),
+        )
         .route("/workspace/drafts", post(workspace::push))
         .route("/workspace/drafts/{id}", get(workspace::draft))
         .route("/workspace/drafts/{id}/publish", post(workspace::publish))
@@ -105,6 +115,7 @@ pub fn app(st: Shared) -> Router {
         .route("/t/{project}/{*name}", get(pages::theorem::get))
         .route("/r/{id}", get(native::page))
         .route("/r/{id}/source.json", get(native::download))
+        .route("/c/{account}/{slug}/{version}", get(collections::page))
         .route("/p", get(pages::browse::projects))
         .route("/p/{slug}", get(pages::browse::project))
         .route("/p/{slug}/feed.xml", get(seo::project_feed))

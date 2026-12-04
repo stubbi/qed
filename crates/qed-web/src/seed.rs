@@ -89,7 +89,7 @@ pub async fn run(pool: &PgPool, opts: &Options) -> anyhow::Result<Summary> {
     if opts.reset {
         sqlx::query(
             "truncate log_heads, log_entries, submissions, jobs, theorems, declarations, verifications,
-             candidates, builds, projects, environments, sources restart identity cascade",
+             candidates, builds, projects, environments, sources, native_collections restart identity cascade",
         )
         .execute(&mut *tx)
         .await?;
