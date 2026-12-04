@@ -1,12 +1,13 @@
 # Runs on every pull request and every push to main, whatever it changes. The Images workflow
 # publishes a commit of main only when every job below passed on its tree, and the merge train
 # merges a pull request only when they passed on its head (REQUIRED_JOBS in images.yaml and
-# merge-train.yaml; scripts/check-merged-pr.sh). No job here reads a secret or writes anywhere.
+# merge-train.yaml; scripts/check-merged-pr.sh). CI runs on drafts. Marking an unchanged
+# draft ready wakes the merge train, which reads the existing checks for its head.
 name: CI
 
 on:
   pull_request:
-    types: [opened, reopened, synchronize, ready_for_review]
+    types: [opened, reopened, synchronize]
   push:
     branches: [main]
 
