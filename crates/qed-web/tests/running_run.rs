@@ -104,9 +104,11 @@ async fn a_running_run_reads_over_rest_and_mcp() {
     )
     .await
     .expect("step 2");
-    dbruns::append_log(pool, run, 1, 0, b"Building Demo.Basic\n")
-        .await
-        .expect("log");
+    assert!(
+        dbruns::append_log(pool, run, 1, 1, b"Building Demo.Basic\n")
+            .await
+            .expect("log")
+    );
 
     // The submission names the run under way.
     let r = a
