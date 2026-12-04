@@ -213,9 +213,12 @@ pub struct RunModules {
 
 /// How [`run_modules`] judges the run's libraries.
 pub struct Rules<'a> {
-    /// Module kernels count in this profile, so they replay every package module, and a module in
-    /// parts faults the run.
+    /// Counted kernels read the run's modules (module replay or fresh replay), so every package
+    /// module is checked and replayed too.
     pub module_kernels: bool,
+    /// Module-replay kernels count, which read a module's last part where Lean's import reads its
+    /// first: a module in parts faults the run.
+    pub single_part: bool,
     /// Every root the environment provides (`Environment::module_roots`).
     pub env_roots: &'a BTreeSet<String>,
 }
@@ -235,6 +238,11 @@ pub fn run_modules(
     let mut claim = |modules: &[String], lib: &Path| -> Result<(), String> {
         for m in modules {
             let r = m.split('.').next().unwrap_or_default().to_string();
+            if r == crate::env::ROOT_MODULE {
+                return Err(format!(
+                    "the run built module {m}; {r} is the name of the module QED's kernels replay"
+                ));
+            }
             if rules.env_roots.contains(&r) {
                 return Err(format!(
                     "the run built module {m} under {r}, a library the environment provides; \
@@ -258,12 +266,12 @@ pub fn run_modules(
         }
         Ok(())
     };
-    let own = library_modules(root, build_lib, rules.module_kernels)?.unwrap_or_default();
+    let own = library_modules(root, build_lib, rules.single_part)?.unwrap_or_default();
     claim(&own, build_lib)?;
     let mut packages = Vec::new();
     let mut libs = Vec::new();
     for lib in run_libs {
-        let Some(m) = library_modules(root, lib, rules.module_kernels)? else {
+        let Some(m) = library_modules(root, lib, rules.single_part)? else {
             continue;
         };
         claim(&m, lib)?;
@@ -518,6 +526,7 @@ mod tests {
     fn rules(module_kernels: bool, env_roots: &BTreeSet<String>) -> Rules<'_> {
         Rules {
             module_kernels,
+            single_part: module_kernels,
             env_roots,
         }
     }
@@ -634,6 +643,10 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("two libraries of the run"), "{e}");
+        remove(&dep.join("P"));
+        olean(&lib, "QedRoot.olean");
+        let e = run_modules(&root, &lib, &[], &rules(false, &env_roots)).unwrap_err();
+        assert!(e.contains("the module QED's kernels replay"), "{e}");
     }
 
     /// SEC2-01: a module in parts faults a profile whose counted kernels replay modules; an export

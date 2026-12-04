@@ -82,3 +82,75 @@ async fn a_submission_says_what_it_checked_and_did_not_list() {
     );
     db.drop().await;
 }
+
+/// AGT3-2: a fault that QED will try again is not a result. The submission stays unfinished, with
+/// no queue position contradicting it, until the last attempt.
+#[tokio::test]
+async fn a_fault_qed_tries_again_is_not_finished() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let pool = &db.pool;
+    let candidate: uuid::Uuid = sqlx::query_scalar(
+        "update candidates set state = 'fault'
+          where id = (select id from candidates order by created_at limit 1) returning id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("a candidate");
+    sqlx::query("delete from jobs where payload->>'candidate' = $1::text")
+        .bind(candidate)
+        .execute(pool)
+        .await
+        .expect("no other job");
+    let id: uuid::Uuid = sqlx::query_scalar(
+        "insert into submissions (candidate_id, via) values ($1, 'api') returning id",
+    )
+    .bind(candidate)
+    .fetch_one(pool)
+    .await
+    .expect("submission");
+    let job: uuid::Uuid = sqlx::query_scalar(
+        "insert into jobs (kind, payload, attempts, run_after)
+         values ('verify', jsonb_build_object('candidate', $1::text), 1, now() + interval '4 minutes')
+         returning id",
+    )
+    .bind(candidate)
+    .fetch_one(pool)
+    .await
+    .expect("the retry");
+    let api = |body: String| -> serde_json::Value { serde_json::from_str(&body).expect("json") };
+
+    let s = api(a.get(&format!("/api/v1/submissions/{id}")).await.body);
+    assert_eq!(s["state"], "fault", "{s}");
+    assert_eq!(s["finished"], false, "{s}");
+    let wait = s["poll_after_seconds"]
+        .as_i64()
+        .expect("poll_after_seconds");
+    assert!(
+        (230..=241).contains(&wait),
+        "poll when the retry is due: {s}"
+    );
+    assert!(
+        s["queue_position"].as_i64().is_some(),
+        "it waits in the queue: {s}"
+    );
+    let page = a.get(&format!("/submit/{id}")).await.body;
+    assert!(page.contains("QED tries the run again"), "the page says so");
+    assert!(page.contains("reload it"), "the page is not final");
+
+    sqlx::query("update jobs set state = 'done' where id = $1")
+        .bind(job)
+        .execute(pool)
+        .await
+        .expect("the last attempt");
+    let s = api(a.get(&format!("/api/v1/submissions/{id}")).await.body);
+    assert_eq!(s["finished"], true, "{s}");
+    assert!(s["poll_after_seconds"].is_null(), "{s}");
+    assert!(s["queue_position"].is_null(), "{s}");
+    let page = a.get(&format!("/submit/{id}")).await.body;
+    assert!(!page.contains("QED tries the run again"));
+    db.drop().await;
+}

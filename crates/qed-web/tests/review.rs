@@ -231,11 +231,11 @@ async fn what_the_first_review_found() {
         keys(&over_mcp["structuredContent"]["items"][0]),
         "REST and MCP items differ"
     );
-    let exact = keys(&found["exact"][0]);
+    let candidate = keys(&found["similar"][0]);
     assert!(
-        base.is_subset(&exact),
+        base.is_subset(&candidate),
         "find_statement items lack {:?}",
-        base.difference(&exact).collect::<Vec<_>>()
+        base.difference(&candidate).collect::<Vec<_>>()
     );
     let t = json(
         &a.get("/api/v1/theorems/mathlib/Nat.exists_infinite_primes")
@@ -385,15 +385,15 @@ async fn what_the_first_review_found() {
         let v = tool(&a, "find_statement", serde_json::json!({"statement": text})).await;
         let sc = &v["structuredContent"];
         assert!(
-            sc["exact"]
-                .as_array()
-                .is_some_and(|e| e.iter().any(|x| x["name"] == "Nat.exists_infinite_primes")),
+            sc["similar"].as_array().is_some_and(|e| e
+                .iter()
+                .any(|x| x["name"] == "Nat.exists_infinite_primes" && x["match"] == "same_shape")),
             "{text}: {sc}"
         );
         assert!(
             sc["answer"]
                 .as_str()
-                .is_some_and(|x| x.starts_with("Probably")),
+                .is_some_and(|x| x.starts_with("No exact match.")),
             "{sc}"
         );
     }
@@ -416,7 +416,7 @@ async fn what_the_first_review_found() {
     )
     .await;
     let sc = &v["structuredContent"];
-    if sc["exact"].as_array().is_some_and(|e| e.is_empty()) {
+    if sc["similar"].as_array().is_some_and(|e| e.is_empty()) {
         assert_eq!(
             sc["answer"],
             "No match. QED compared the statement as text, so this does not mean it is unproved."
@@ -428,8 +428,11 @@ async fn what_the_first_review_found() {
         .into_iter()
         .flatten()
     {
+        if x["match"] == "same_shape" {
+            continue;
+        }
         let s = x["score"].as_f64().expect("score");
-        assert!((0.5..=1.0).contains(&s), "{x}");
+        assert!((0.0..=1.0).contains(&s), "{x}");
     }
     assert!(
         v["structuredContent"]["similar"]

@@ -1019,7 +1019,12 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<r::Verificatio
         None => None,
     };
     let witnesses = runs::witnesses(&st.db, v.id).await?;
-    let ks = kernels::from_json(&v.kernels);
+    // An unsealed run has no verdicts yet: its kernel steps say how far each kernel has got.
+    let ks = if sealed {
+        kernels::from_json(&v.kernels)
+    } else {
+        vec![]
+    };
     Ok(r::VerificationRecord {
         id: v.id,
         url: st.cfg.url(&format!("/v/{}", v.id)),
@@ -1695,10 +1700,15 @@ pub async fn submission_json(st: &AppState, id: &str) -> Result<r::Submission, A
         Some(c) => runs::running_for_candidate(&st.db, c).await?,
         None => None,
     };
-    let finished = matches!(
-        s.state.as_deref(),
-        Some("verified" | "failed" | "fault" | "skipped")
-    );
+    let retry_in = match (s.state.as_deref(), s.candidate_id) {
+        (Some("fault"), Some(c)) => submissions::next_attempt_in(&st.db, c).await?,
+        _ => None,
+    };
+    let finished = retry_in.is_none()
+        && matches!(
+            s.state.as_deref(),
+            Some("verified" | "failed" | "fault" | "skipped")
+        );
     let checked = |(slug, name, status): &(String, String, String)| {
         let project = slug.split_once('/').map(|(p, _)| p).unwrap_or("");
         r::CheckedTheorem {
@@ -1719,8 +1729,8 @@ pub async fn submission_json(st: &AppState, id: &str) -> Result<r::Submission, A
         state: s.state.clone(),
         reason: s.reason.clone(),
         finished,
-        queue_position: position,
-        poll_after_seconds: (!finished).then_some(30),
+        queue_position: position.filter(|_| !finished),
+        poll_after_seconds: (!finished).then(|| retry_in.unwrap_or(0).clamp(30, 3600)),
         runs: runs
             .iter()
             .map(|x| r::SubmissionRun {
@@ -2059,31 +2069,70 @@ pub async fn find_statement_json(
     Ok(statement_answer(st, &m, statement.is_some()))
 }
 
-/// What "has this been proved already?" answers, the same on the site, over REST and over MCP.
-pub fn answer_text(m: &search::StatementMatches, text_given: bool) -> String {
+/// Where an answer to "has this been proved already?" is read: over REST and MCP, where it names
+/// the response's lists, or on the search page, which shows them below it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    Api,
+    Site,
+}
+
+/// What "has this been proved already?" answers. Only a hash match is exact. Anything found from
+/// the text is a candidate and is named as one: the text leaves out types Lean infers.
+pub fn answer_text(m: &search::StatementMatches, text_given: bool, surface: Surface) -> String {
     if let Some(p) = &m.problem {
         return format!("This does not read as a Lean statement: {p} QED compared nothing.");
     }
-    let found = if !m.by_statement.is_empty() {
-        "Yes. QED has verified a theorem with exactly this statement: the same type about the same definitions."
+    let site = surface == Surface::Site;
+    let similar = !m.by_shape.is_empty() || !m.similar.is_empty();
+    let negations = !m.negations.is_empty();
+    let mut out: Vec<&str> = Vec::new();
+    if !m.by_statement.is_empty() {
+        out.push("Yes. QED has verified a theorem with exactly this statement: the same type about the same definitions.");
     } else if !m.by_hash.is_empty() {
-        "Yes. QED has verified a theorem with exactly this type."
-    } else if !m.by_shape.is_empty() {
-        "Probably. QED has verified a theorem whose statement is the same once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside. QED compared the statements as text, so compare the type hash to be sure."
-    } else if !m.disproved.is_empty() {
-        return "Probably disproved. QED has verified a theorem that states the negation of this statement, once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside: see disproved. QED compared the statements as text, so read the disproof's statement to be sure.".into();
+        out.push("Yes. QED has verified a theorem with exactly this type.");
+    } else if similar || negations {
+        out.push("No exact match.");
     } else if text_given {
-        "No match. QED compared the statement as text, so this does not mean it is unproved."
+        return "No match. QED compared the statement as text, so this does not mean it is unproved.".into();
     } else {
-        "No match. QED lists no verified theorem with this hash."
-    };
-    if m.disproved.is_empty() {
-        found.into()
-    } else {
-        format!(
-            "{found} QED has also verified the negation of a statement of the same shape: see disproved."
-        )
+        return "No match. QED lists no verified theorem with this hash.".into();
     }
+    if similar {
+        out.push(if site {
+            "QED found verified theorems with a similar statement. They are listed below."
+        } else {
+            "QED found verified theorems with a similar statement: see similar."
+        });
+    }
+    if negations {
+        out.push(if site {
+            "QED found verified theorems whose statement reads as the negation of yours, or yours as the negation of theirs. They are listed below."
+        } else {
+            "QED found verified theorems whose statement reads as the negation of yours, or yours as the negation of theirs: see negations."
+        });
+    }
+    if similar || negations {
+        out.push(if site {
+            "QED compared the text, not the types, so each one may state something else. Read its Lean statement, and check it in Lean before you rely on it."
+        } else {
+            "QED compared the text, not the types, so each may state something else. Read each statement and check it in Lean before you rely on it."
+        });
+        let conditional = m
+            .by_shape
+            .iter()
+            .chain(m.similar.iter().map(|(r, _)| r))
+            .chain(&m.negations)
+            .any(|r| r.status == "conditional");
+        if conditional {
+            out.push(if site {
+                "A theorem marked conditional rests on an axiom beyond the standard three, and its page names it."
+            } else {
+                "One with status conditional rests on an axiom beyond the standard three, named in nonstandard_axioms."
+            });
+        }
+    }
+    out.join(" ")
 }
 
 fn statement_answer(
@@ -2091,43 +2140,38 @@ fn statement_answer(
     m: &search::StatementMatches,
     text_given: bool,
 ) -> r::StatementMatches {
-    let exact = m
-        .by_statement
-        .iter()
-        .map(|x| (x, "statement_sha256"))
-        .chain(m.by_hash.iter().map(|x| (x, "type_sha256")))
-        .chain(m.by_shape.iter().map(|x| (x, "same_statement")))
-        .map(|(x, how)| r::MatchedItem {
-            item: item(st, x),
-            how,
-            score: None,
-        })
-        .collect();
-    let similar = m
-        .similar
-        .iter()
-        .map(|(x, score)| r::MatchedItem {
-            item: item(st, x),
-            how: "similar_statement",
-            score: Some((score * 100.0).round() / 100.0),
-        })
-        .collect();
-    let disproved = m
-        .disproved
-        .iter()
-        .map(|x| r::MatchedItem {
-            item: item(st, x),
-            how: "negation",
-            score: None,
-        })
-        .collect();
+    let matched = |x, how, score| r::MatchedItem {
+        item: item(st, x),
+        how,
+        score,
+    };
     r::StatementMatches {
-        answer: answer_text(m, text_given),
+        answer: answer_text(m, text_given, Surface::Api),
         parsed: m.problem.is_none(),
-        exact,
-        similar,
-        disproved,
-        note: "QED matches by the statement's SHA-256 (the type and every definition it uses), then by the exported type's SHA-256, then by the statement's text once the theorem name, the names of bound variables and notation such as Nat for ℕ are set aside, then by text similarity with a score from 0 to 1. disproved lists theorems that state the negation of this statement, found the same way: their polarity is disproof for a pair, and their statement starts with ¬. QED does not elaborate the statement. Only theorems QED verified are searched.",
+        exact: m
+            .by_statement
+            .iter()
+            .map(|x| matched(x, "statement_sha256", None))
+            .chain(m.by_hash.iter().map(|x| matched(x, "type_sha256", None)))
+            .collect(),
+        similar: m
+            .by_shape
+            .iter()
+            .map(|x| matched(x, "same_shape", None))
+            .chain(m.similar.iter().map(|(x, score)| {
+                matched(
+                    x,
+                    "similar_statement",
+                    Some((score * 100.0).round() / 100.0),
+                )
+            }))
+            .collect(),
+        negations: m
+            .negations
+            .iter()
+            .map(|x| matched(x, "negated_shape", None))
+            .collect(),
+        note: "exact holds only hash matches: the same statement_sha256 (the type and every definition it uses) or the same type_sha256 (the exported type). similar and negations hold candidates QED found from the text, which it does not elaborate. same_shape: the same text once the theorem name, the names of bound variables and notation such as Nat for ℕ are set aside, binder types included. similar_statement: text similarity, with score from 0 to 1; a statement that differs only where one side leaves a binder type out is among them. negated_shape: the statement reads as the negation of yours (¬ before your statement's shape), or yours as the negation of it. A candidate can state something else, for example about another type or with a numeral of another type: read its statement and check it in Lean before you rely on it. Only theorems QED verified are searched.",
     }
 }
 

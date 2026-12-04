@@ -504,23 +504,41 @@ async fn the_docs_agents_read_match_the_code() {
         .await;
     });
     let base = format!("http://{addr}");
+    let failures = example_failures(api_md, &base, "").await;
+    assert!(
+        failures.is_empty(),
+        "docs/api.md examples:\n{}",
+        failures.join("\n\n")
+    );
+    // AGT3-7: the MCP examples run too, with the headers the page sets once.
+    let headers = "HEADERS=\"-H content-type:application/json -H accept:application/json,text/event-stream -H mcp-protocol-version:2025-06-18\"\n";
+    let failures = example_failures(mcp_md, &base, headers).await;
+    assert!(
+        failures.is_empty(),
+        "docs/mcp.md examples:\n{}",
+        failures.join("\n\n")
+    );
+    db.drop().await;
+}
+
+/// Runs the `$ curl` examples of a doc's console blocks against `base` and compares the JSON each
+/// prints with the JSON the doc shows, by shape. A command goes on while a line ends with `\` or
+/// the next line is indented. Returns what disagrees.
+async fn example_failures(md: &str, base: &str, prelude: &str) -> Vec<String> {
     let mut blocks = Vec::new();
-    let mut rest = api_md;
+    let mut rest = md;
     while let Some(i) = rest.find("```console\n") {
         let after = &rest[i + 11..];
         let end = after.find("\n```").expect("a closed block");
         blocks.push(&after[..end]);
         rest = &after[end..];
     }
-    assert!(
-        blocks.len() >= 5,
-        "docs/api.md has {} console blocks",
-        blocks.len()
-    );
+    assert!(blocks.len() >= 3, "{} console blocks", blocks.len());
     let mut failures = Vec::new();
     for block in blocks {
-        // Commands start with "$ curl" and go on while a line ends with "\"; the lines after a
-        // command up to the next one are its documented output.
+        // Commands start with "$ curl" and go on while a line ends with "\" or a quote is open;
+        // the lines after a command up to the next one are its documented output.
+        let open_quote = |s: &str| s.matches('\'').count() % 2 == 1;
         let mut cmds: Vec<(String, String)> = Vec::new();
         let mut cont = false;
         for line in block.lines() {
@@ -530,20 +548,20 @@ async fn the_docs_agents_read_match_the_code() {
                 .filter(|c| c.starts_with("curl ") || c.contains("=$(curl "))
             {
                 cmds.push((c.to_string(), String::new()));
-                cont = c.ends_with('\\');
+                cont = c.ends_with('\\') || open_quote(c);
             } else if cont {
                 let last = cmds.last_mut().expect("a command");
                 last.0.push('\n');
                 last.0.push_str(line);
-                cont = line.ends_with('\\');
+                cont = line.ends_with('\\') || open_quote(&last.0);
             } else if let Some(last) = cmds.last_mut() {
                 last.1.push_str(line);
                 last.1.push('\n');
             }
         }
-        let mut script = String::from("set -u\n");
+        let mut script = format!("set -u\n{prelude}");
         for (c, _) in &cmds {
-            let c = c.replace("http://127.0.0.1:8791", &base);
+            let c = c.replace("http://127.0.0.1:8791", base);
             script.push_str(&format!(
                 "{{\n{c}\n}} 2>&1; printf '\\n@@QED-EXIT %s@@\\n' $?\n"
             ));
@@ -590,10 +608,5 @@ async fn the_docs_agents_read_match_the_code() {
             }
         }
     }
-    assert!(
-        failures.is_empty(),
-        "docs/api.md examples:\n{}",
-        failures.join("\n\n")
-    );
-    db.drop().await;
+    failures
 }

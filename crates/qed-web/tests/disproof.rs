@@ -98,6 +98,16 @@ async fn a_disproof_says_so_everywhere_and_advisory_kernels_do_not_count() {
         page.body.contains("<b>Lean default 4.36</b>"),
         "v4.36's Lean kernel has its own verdict on the page"
     );
+    // SEO3-8: the namespace shown is the disproof's own, `Cat`, not the refuted name's.
+    assert!(page.body.contains("?ns=Cat\""), "the disproof's namespace");
+    if let Some((ns, _)) = name.rsplit_once('.') {
+        assert!(
+            !page
+                .body
+                .contains(&format!("namespace <a href=\"/p/{project}?ns={ns}\"")),
+            "the refuted name's namespace"
+        );
+    }
     assert!(page.body.contains("class=\"k acc adv\""), "advisory marks");
 
     // The API and MCP.
@@ -308,6 +318,123 @@ async fn a_disproof_says_so_everywhere_and_advisory_kernels_do_not_count() {
         mdpage.body.starts_with(&format!("# {label}")),
         "{}",
         mdpage.body
+    );
+    assert!(
+        mdpage
+            .body
+            .contains("Status: verified disproof. The statement below is the negation"),
+        "{}",
+        mdpage.body
+    );
+    db.drop().await;
+}
+
+/// SEO3-3: a list of related theorems names a disproof as one, with its status and date, and a
+/// pair is not related to every other pair because all solutions share one module.
+#[tokio::test]
+async fn related_lists_name_a_disproof_with_its_status_and_date() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let pool = db.pool.clone();
+    seed(&pool).await;
+    // Two listed theorems of one module: the second becomes a pair's disproof.
+    let module: String = sqlx::query_scalar(
+        "select d.module from theorems t join declarations d on d.id = t.latest_declaration_id
+         where t.status = 'verified' and t.visibility = 'public' and t.polarity is null and d.module is not null
+         group by d.module having count(*) >= 2 order by count(*) desc, d.module limit 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let pairs: Vec<(String, String, String)> = sqlx::query_as(
+        "select t.slug, p.slug, t.name from theorems t join projects p on p.id = t.project_id
+         join declarations d on d.id = t.latest_declaration_id
+         where t.status = 'verified' and t.visibility = 'public' and t.polarity is null and d.module = $1
+         order by t.name limit 2",
+    )
+    .bind(&module)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let (a, b) = (&pairs[0], &pairs[1]);
+    sqlx::query(
+        "update theorems set kind = 'pair', polarity = 'disproof',
+                first_verified_at = '2026-12-02T10:00:00Z', last_verified_at = '2026-12-02T10:00:00Z'
+         where slug = $1",
+    )
+    .bind(&b.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Two more pairs in different namespaces, whose solutions are compiled as the same module, as
+    // every pair's is.
+    let others: Vec<(String, String, String)> = sqlx::query_as(
+        "select distinct on (split_part(t.name, '.', 1)) t.slug, p.slug, t.name
+         from theorems t join projects p on p.id = t.project_id
+         join declarations d on d.id = t.latest_declaration_id
+         where t.status = 'verified' and t.visibility = 'public' and t.polarity is null
+           and d.module is distinct from $1 and t.name ~ '^[A-Za-z0-9_]+[.][A-Za-z0-9_.]+$'
+         order by split_part(t.name, '.', 1), t.name limit 2",
+    )
+    .bind(&module)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    for (slug, _, _) in &others {
+        sqlx::query("update theorems set kind = 'pair', polarity = 'proof' where slug = $1")
+            .bind(slug)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "update declarations d set module = 'QedSubmission' from theorems t
+             where t.slug = $1 and d.id = t.latest_declaration_id",
+        )
+        .bind(slug)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let app = app_seeded(&pool, |_| {}).await;
+    let page = app
+        .get(&format!("/t/{}/{}", a.1, qed_web::util::seg(&a.2)))
+        .await;
+    assert_eq!(page.status, StatusCode::OK);
+    let related = page
+        .body
+        .split("aria-labelledby=\"h-related\"")
+        .nth(1)
+        .and_then(|s| s.split("</section>").next())
+        .expect("a related list");
+    let b_html = b.2.replace('.', ".<wbr>").replace('_', "_<wbr>");
+    let item = related
+        .split("<li>")
+        .find(|li| li.contains(&b_html))
+        .unwrap_or_else(|| panic!("{} is related to {}: {related}", b.2, a.2));
+    assert!(item.contains(&format!("Disproof of {b_html}")), "{item}");
+    assert!(item.contains("Disproof verified"), "{item}");
+    assert!(item.contains("<time datetime=\"2026-12-02"), "{item}");
+    for li in related.split("<li>").skip(1) {
+        assert!(
+            li.contains("<time datetime="),
+            "every item has its date: {li}"
+        );
+        assert!(li.contains("erified"), "every item has its status: {li}");
+    }
+    let page = app
+        .get(&format!(
+            "/t/{}/{}",
+            others[0].1,
+            qed_web::util::seg(&others[0].2)
+        ))
+        .await;
+    assert_eq!(page.status, StatusCode::OK);
+    let other_html = others[1].2.replace('.', ".<wbr>").replace('_', "_<wbr>");
+    assert!(
+        !page.body.contains(&format!(">{other_html}</a>")),
+        "a pair is not related to another pair by their shared module"
     );
     db.drop().await;
 }

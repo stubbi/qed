@@ -274,6 +274,7 @@ pre.cmd { font: 400 13.5px/1.6 var(--mono); background: var(--code-bg); border: 
 .links { list-style: none; padding: 0; margin: 0; }
 .links li { padding: 6px 0; border-bottom: 1px solid var(--rule); font: 400 14px/1.45 var(--mono); overflow-wrap: anywhere; }
 .links li .ts { display: block; color: var(--ink-3); font-size: 12.5px; }
+.links li .lm { display: block; color: var(--ink-3); font: 400 12.5px/1.45 var(--body); }
 .links.plain li { font-family: var(--body); font-size: 14.5px; }
 .cols2 { columns: 2 260px; column-gap: 28px; }
 .cols2 li { break-inside: avoid; }

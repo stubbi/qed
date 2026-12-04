@@ -38,7 +38,7 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | Tool | Title | `readOnlyHint` | What it does |
 | --- | --- | --- | --- |
 | `search_theorems` | Search verified theorems | true | A name (whole, its start or its last part) or words, and on a server with a Lean checker, PISA's search by meaning in `similar_in_meaning`; without `query`, newest first. `project`, `field`, `status`, `first_verified_after`, `verified_after`, `sort`, `limit` (1 to 50), `cursor`. At most 2,000 matches by words are ranked (`total_is_lower_bound`) |
-| `find_statement` | Has this been proved already? | true | A Lean statement, a statement hash or a type hash: exact matches by hash, then the same statement once the name, bound variable names and notation are set aside, then close statements with a score from 0 to 1. `disproved` lists verified theorems that state its negation (`match: negation`). `parsed: false` says the text does not read as Lean |
+| `find_statement` | Has this been proved already? | true | A Lean statement, a statement hash or a type hash. `exact` holds hash matches only. From text, candidates: `similar` (`match: same_shape` once the name, bound variable names and notation are set aside, binder types included; `similar_statement` with a score from 0 to 1) and `negations` (`match: negated_shape`, statements that read as its negation). A candidate can state something else; read it before relying on it. `parsed: false` says the text does not read as Lean |
 | `get_theorem` | Get a theorem | true | The search item and the statement, hashes, author's docstring, each kernel's verdict and whether it counted, axioms, environment, runs, the constants it uses and the listed theorems that use it |
 | `list_project_theorems` | List a project's theorems | true | A project's theorems by first verification or last run, with the date filters |
 | `list_projects` | List projects | true | Every project with verified theorems: slug, repository, licence, latest commit and toolchain, counts |
@@ -104,20 +104,23 @@ A tool answers with `structuredContent` (the same JSON as the REST API) and the 
 ```console
 $ curl -s -X POST http://127.0.0.1:8791/mcp $HEADERS -d '{"jsonrpc":"2.0","id":3,"method":"tools/call",
     "params":{"name":"find_statement","arguments":{"statement":"theorem t : 2 ^ 10 = 1024"}}}' \
-    | jq -c '.result.structuredContent | {answer, exact: [.exact[] | {name, project, match}]}'
-{"answer":"Probably. QED has verified a theorem whose statement is the same once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside. QED compared the statements as text, so compare the type hash to be sure.","exact":[{"name":"QedExamples.two_pow_ten","project":"qed-dev-examples","match":"same_statement"}]}
+    | jq -c '.result.structuredContent | {answer, similar: [.similar[] | {name, project, match}]}'
+{"answer":"No exact match. QED found verified theorems with a similar statement: see similar. QED compared the text, not the types, so each may state something else. Read each statement and check it in Lean before you rely on it.","similar":[{"name":"QedExamples.two_pow_ten","project":"qed-dev-examples","match":"same_shape"}]}
 ```
 
 ## Errors
 
 A tool that fails returns `isError: true` with the error as structured content and as text: a code,
-what went wrong and what to do next.
+what went wrong and what to do next. A theorem or project that is not found also has
+`did_you_mean`: the closest names, each with its page and its API address. The examples on this
+page run in `crates/qed-web/tests/openapi.rs` against a seeded server, which fails when the JSON
+they print changes shape.
 
 ```console
 $ curl -s -X POST http://127.0.0.1:8791/mcp $HEADERS -d '{"jsonrpc":"2.0","id":4,"method":"tools/call",
     "params":{"name":"get_theorem","arguments":{"project":"mathlib","name":"Nat.no_such"}}}' \
-    | jq -c '.result | {isError, error: .structuredContent.error}'
-{"isError":true,"error":{"code":"not_found","message":"QED has no theorem Nat.no_such in mathlib.","next":"Search with GET /api/v1/theorems?q=Nat.no_such. Only verified theorems have records."}}
+    | jq -c '.result | {isError, error: (.structuredContent.error | {code, message, next})}'
+{"isError":true,"error":{"code":"not_found","message":"QED has no theorem Nat.no_such in mathlib.","next":"Did you mean Finset.exists_card_fiber_le_of_card_le_mul? Call search_theorems with query \"Nat.no_such\"."}}
 ```
 
 ## Resources
@@ -137,7 +140,7 @@ QED checked this Lean statement. It did not check whether the statement means wh
 ## Statement
 
 ```lean
-theorem Nat.Prime.two_le {p : ℕ} : Nat.Prime p → 2 ≤ p
+theorem Nat.Prime.two_le : ∀ {p : Nat}, Nat.Prime p → 2 ≤ p
 ```
 ```
 
