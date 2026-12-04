@@ -3418,7 +3418,7 @@ mod tests {
 
     #[test]
     fn a_fresh_kernel_must_accept_each_root() {
-        let template = vec![
+        let template = [
             "/bin/sh".to_string(),
             "-c".into(),
             "test \"$1\" != Challenge".into(),
