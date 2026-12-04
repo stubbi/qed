@@ -136,10 +136,17 @@ Open `/workspace` and create an account with a name and a password. Save the rec
 code shown after registration. Sign in with your password to upload and publish work.
 The **Account access** page creates named CLI and MCP access tokens after password
 confirmation. Tokens expire after 30 days and can be revoked from the same page.
+Managing credentials requires a browser session created with your password. A token
+session links to password sign-in before showing those controls. Public sign-in attempts
+and credential confirmations have independent limits across web replicas.
 Browser sessions expire after eight hours. Recovery replaces a lost password and ends
 existing sessions and access tokens. You can replace a lost recovery code after signing in.
 
-Existing accounts can also sign in with a QED access token. QED exchanges the token for a
+Existing token-only accounts can sign in with a QED access token and set a password
+from **Account access** using a separate one-use setup code. An operator issues that
+code with `qed-worker issue-native-enrollment --account alice --out alice-setup`.
+The code expires after 24 hours and grants password setup for that account once.
+Access tokens alone cannot establish a password or recovery credential. QED exchanges the token for a
 short-lived browser session. Paste Lean source or load a local file, choose the toolchain,
 and optionally enter a paper URL and result locator. The draft page preserves a private
 link across reloads and shows each verification step and its diagnostic.
@@ -147,6 +154,19 @@ link across reloads and shows each verification step and its diagnostic.
 A passing draft previews the theorem results before publication. The public link opens
 the frozen release and source download. Signing out ends the browser session. Revoking
 the original access token also ends access through sessions that used it.
+
+## Account browser checks
+
+On a held deployment, run the Chrome checker with `--account-flow` and a private
+screenshot directory. This opt-in creates one disposable QED account, checks the
+account screens at 390 and 1280 px in both themes, and revokes the token it issues.
+The test account remains on the held deployment. Passwords and recovery codes stay in
+memory and credential fields are masked in screenshots. Use `--native-only` separately
+to inspect existing native records with a test access token.
+
+```sh
+python3 -I crates/qed-web/tests/e2e/check_site.py "$QED_HELD_ORIGIN" "$PRIVATE_SCREENSHOTS" "$AXE_JS" --account-flow
+```
 
 ## Delivery order
 

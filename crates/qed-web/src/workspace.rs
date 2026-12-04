@@ -57,6 +57,20 @@ pub(crate) async fn uncached(request: Request, next: Next) -> Response {
     private(next.run(request).await)
 }
 
+pub(crate) fn error_headers(mut response: Response, error: Option<&ApiError>) -> Response {
+    if let Some(hints) = error.and_then(|e| e.hints.as_ref()) {
+        for (name, value) in &hints.headers {
+            if let (Ok(name), Ok(value)) = (
+                axum::http::HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_str(value),
+            ) {
+                response.headers_mut().insert(name, value);
+            }
+        }
+    }
+    response
+}
+
 pub(crate) fn cookie_response(
     state: &AppState,
     response: Response,
@@ -114,10 +128,13 @@ pub(crate) fn browser_error(state: &AppState, path: &str, error: ApiError) -> Re
     let page = ErrorView {
         meta: Meta::new(state, path, "QED workspace", "Open your QED workspace.").noindex(),
         chrome: Chrome::new(state, "submit", vec![]),
-        message: error.message,
-        next: error.next,
+        message: error.message.clone(),
+        next: error.next.clone(),
     };
-    private(html_status(&page, Some("noindex, follow"), error.status))
+    error_headers(
+        private(html_status(&page, Some("noindex, follow"), error.status)),
+        Some(&error),
+    )
 }
 
 #[derive(Template)]
@@ -183,12 +200,15 @@ async fn workspace(
         account: account.map(|a| a.name),
         form,
         toolchains,
-        error: error.map(|e| format!("{} {}", e.message, e.next)),
+        error: error.as_ref().map(|e| format!("{} {}", e.message, e.next)),
         file_helper: state.assets.url("workspace.js"),
         resume,
         auth_name,
     };
-    private(html_status(&page, Some("noindex, follow"), status))
+    error_headers(
+        private(html_status(&page, Some("noindex, follow"), status)),
+        error.as_ref(),
+    )
 }
 
 #[derive(Deserialize)]
@@ -227,6 +247,14 @@ pub(crate) async fn password_error(
     error: ApiError,
 ) -> Response {
     workspace(state, None, SourceForm::default(), Some(error), draft, name).await
+}
+
+pub(crate) async fn password_page(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    let name = match account(&state, &headers).await {
+        Ok(owner) => owner.map_or_else(String::new, |owner| owner.name),
+        Err(error) => return browser_error(&state, PATH, error),
+    };
+    workspace(&state, None, SourceForm::default(), None, None, name).await
 }
 
 fn draft_path(id: Uuid) -> String {
@@ -459,7 +487,7 @@ async fn draft_view(
         draft,
         steps,
         theorems,
-        error: error.map(|e| format!("{} {}", e.message, e.next)),
+        error: error.as_ref().map(|e| format!("{} {}", e.message, e.next)),
     };
     Ok(private(html_status(&page, Some("noindex, follow"), status)))
 }
