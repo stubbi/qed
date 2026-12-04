@@ -327,7 +327,10 @@ async fn answers_match_the_generated_schemas() {
             "{tool}: the answer does not fit its outputSchema: {found:?}\n{out}"
         );
         match *tool {
-            "push_native_draft" | "get_native_draft" | "get_native_run" | "publish_native_draft"
+            "push_native_draft"
+            | "get_native_draft"
+            | "get_native_run"
+            | "publish_native_draft"
             | "publish_collection" => {
                 assert_eq!(out["error"]["code"], "authentication_required");
             }

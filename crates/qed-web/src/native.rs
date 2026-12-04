@@ -292,7 +292,10 @@ pub(crate) async fn release(
     Ok(Json(public_release(&state, id).await?))
 }
 
-pub(crate) async fn public_release(state: &AppState, id: Uuid) -> Result<native::Release, ApiError> {
+pub(crate) async fn public_release(
+    state: &AppState,
+    id: Uuid,
+) -> Result<native::Release, ApiError> {
     native::release(&state.db, id)
         .await
         .map_err(api_error)?
