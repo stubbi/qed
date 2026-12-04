@@ -3,7 +3,7 @@
 use askama::Template;
 use axum::Json;
 use axum::extract::{ConnectInfo, FromRequestParts, Path, State, rejection::JsonRejection};
-use axum::http::{HeaderValue, StatusCode, header, request::Parts};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts};
 use axum::response::{IntoResponse, Response};
 use qed_core::db::native;
 use qed_source::Revision;
@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::api::ApiError;
 use crate::ratelimit;
-use crate::state::Shared;
+use crate::state::{AppState, Shared};
 
 pub(crate) struct Owner(pub(crate) native::Account);
 
@@ -21,34 +21,42 @@ impl FromRequestParts<Shared> for Owner {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &Shared) -> Result<Self, ApiError> {
-        let token = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split_once(' '))
-            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
-            .map(|(_, token)| token)
-            .ok_or_else(unauthenticated)?;
         let peer = parts
             .extensions
             .get::<ConnectInfo<std::net::SocketAddr>>()
             .map(|info| info.0);
         let ip = crate::net::client_ip(&parts.headers, peer, state.cfg.trust_proxy);
-        let limit = state
-            .limiter
-            .hit(ratelimit::READ, &format!("native-auth:{ip}"));
-        if !limit.allowed {
-            return Err(ApiError::limited(
-                &limit,
-                "authentication requests a minute",
-            ));
-        }
-        native::authenticate(&state.db, token)
+        authenticate(state, Some(&parts.headers), &ip)
             .await
-            .map_err(api_error)?
             .map(Self)
-            .ok_or_else(unauthenticated)
     }
+}
+
+pub(crate) async fn authenticate(
+    state: &AppState,
+    headers: Option<&HeaderMap>,
+    ip: &str,
+) -> Result<native::Account, ApiError> {
+    let token = headers
+        .and_then(|headers| headers.get(header::AUTHORIZATION))
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+        .map(|(_, token)| token)
+        .ok_or_else(unauthenticated)?;
+    let limit = state
+        .limiter
+        .hit(ratelimit::READ, &format!("native-auth:{ip}"));
+    if !limit.allowed {
+        return Err(ApiError::limited(
+            &limit,
+            "authentication requests a minute",
+        ));
+    }
+    native::authenticate(&state.db, token)
+        .await
+        .map_err(api_error)?
+        .ok_or_else(unauthenticated)
 }
 
 fn unauthenticated() -> ApiError {
@@ -141,18 +149,8 @@ pub(crate) async fn push(
     Path(project): Path<String>,
     body: Result<Json<Revision>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let limit = state.limiter.hit(ratelimit::SUBMIT, &owner.id.to_string());
-    if !limit.allowed {
-        return Err(ApiError::limited(&limit, "draft uploads an hour"));
-    }
     let Json(revision) = body.map_err(body_error)?;
-    let (id, created) = native::enqueue(&state.db, &owner, &project, &revision)
-        .await
-        .map_err(api_error)?;
-    let draft = native::draft(&state.db, owner.id, id)
-        .await
-        .map_err(api_error)?;
-    let body = reply(draft);
+    let (body, created) = push_reply(&state, &owner, &project, &revision).await?;
     let status = if created {
         StatusCode::ACCEPTED
     } else {
@@ -166,15 +164,42 @@ pub(crate) async fn push(
     Ok(response)
 }
 
+pub(crate) async fn push_reply(
+    state: &AppState,
+    owner: &native::Account,
+    project: &str,
+    revision: &Revision,
+) -> Result<(DraftReply, bool), ApiError> {
+    let limit = state.limiter.hit(ratelimit::SUBMIT, &owner.id.to_string());
+    if !limit.allowed {
+        return Err(ApiError::limited(&limit, "draft uploads an hour"));
+    }
+    let (id, created) = native::enqueue(&state.db, owner, project, revision)
+        .await
+        .map_err(api_error)?;
+    Ok((draft_reply(state, owner.id, id).await?, created))
+}
+
+pub(crate) async fn draft_reply(
+    state: &AppState,
+    owner: Uuid,
+    id: Uuid,
+) -> Result<DraftReply, ApiError> {
+    native::draft(&state.db, owner, id)
+        .await
+        .map(reply)
+        .map_err(api_error)
+}
+
 pub(crate) async fn status(
     State(state): State<Shared>,
     Owner(owner): Owner,
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    let draft = native::draft(&state.db, owner.id, id)
-        .await
-        .map_err(api_error)?;
-    Ok(no_store(StatusCode::OK, reply(draft)))
+    Ok(no_store(
+        StatusCode::OK,
+        draft_reply(&state, owner.id, id).await?,
+    ))
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
@@ -188,7 +213,19 @@ pub(crate) async fn run(
     Owner(owner): Owner,
     Path((draft, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Response, ApiError> {
-    let run = native::run(&state.db, owner.id, draft, id)
+    Ok(no_store(
+        StatusCode::OK,
+        run_reply(&state, owner.id, draft, id).await?,
+    ))
+}
+
+pub(crate) async fn run_reply(
+    state: &AppState,
+    owner: Uuid,
+    draft: Uuid,
+    id: Uuid,
+) -> Result<DraftRunReply, ApiError> {
+    let run = native::run(&state.db, owner, draft, id)
         .await
         .map_err(api_error)?;
     let steps = qed_core::read::runs::run_steps(&state.db, id).await?;
@@ -203,7 +240,7 @@ pub(crate) async fn run(
             })
         })
         .collect();
-    Ok(no_store(StatusCode::OK, DraftRunReply { run, steps }))
+    Ok(DraftRunReply { run, steps })
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -226,24 +263,37 @@ pub(crate) async fn publish(
     body: Result<Json<PublishRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(request) = body.map_err(body_error)?;
-    let id = native::publish(&state.db, owner.id, id, request.verification_id)
-        .await
-        .map_err(api_error)?;
     Ok(no_store(
         StatusCode::OK,
-        PublishReply {
-            id,
-            release_url: state.cfg.url(&format!("/r/{id}")),
-            api_url: state.cfg.url(&format!("/api/v1/native/releases/{id}")),
-        },
+        publication(&state, owner.id, id, request.verification_id).await?,
     ))
+}
+
+pub(crate) async fn publication(
+    state: &AppState,
+    owner: Uuid,
+    draft: Uuid,
+    verification: Uuid,
+) -> Result<PublishReply, ApiError> {
+    let id = native::publish(&state.db, owner, draft, verification)
+        .await
+        .map_err(api_error)?;
+    Ok(PublishReply {
+        id,
+        release_url: state.cfg.url(&format!("/r/{id}")),
+        api_url: state.cfg.url(&format!("/api/v1/native/releases/{id}")),
+    })
 }
 
 pub(crate) async fn release(
     State(state): State<Shared>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<native::Release>, ApiError> {
-    let release = native::release(&state.db, id)
+    Ok(Json(public_release(&state, id).await?))
+}
+
+pub(crate) async fn public_release(state: &AppState, id: Uuid) -> Result<native::Release, ApiError> {
+    native::release(&state.db, id)
         .await
         .map_err(api_error)?
         .ok_or_else(|| {
@@ -251,8 +301,7 @@ pub(crate) async fn release(
                 "QED could not find this release.",
                 "Use the published release link.",
             )
-        })?;
-    Ok(Json(release))
+        })
 }
 
 #[derive(Template)]

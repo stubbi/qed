@@ -274,7 +274,9 @@ async fn mcp_dispatch(State(st): State<Shared>, req: Request) -> Response {
         return api::ApiError::limited(&d, "MCP requests a minute").into_response();
     }
     let svc = mcp::service(st.clone());
-    let Ok(r) = svc.oneshot(req).await;
+    let Ok(mut r) = svc.oneshot(req).await;
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r.map(Body::new).into_response()
 }
 

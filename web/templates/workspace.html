@@ -65,6 +65,7 @@
 {% else %}
 <section class="section" aria-labelledby="sign-in">
 <header><h2 id="sign-in">Sign in</h2></header>
+<p>Use the QED access token issued for your account.</p>
 <form action="/workspace/sign-in" method="post" class="stack">
   <div class="field">
     {% if let Some(draft) = resume %}<input type="hidden" name="draft" value="{{ draft }}">{% endif %}

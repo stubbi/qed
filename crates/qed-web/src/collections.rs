@@ -75,14 +75,25 @@ pub(crate) async fn post_api(
     body: Result<Json<Manifest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(manifest) = body.map_err(body_error)?;
-    let (id, created) = publish(&state, &owner, &manifest).await?;
-    let path = release_path(&owner.name, &manifest.slug, &manifest.version);
+    let (release, created) = publication(&state, &owner, &manifest).await?;
     Ok(no_store(
         if created {
             StatusCode::CREATED
         } else {
             StatusCode::OK
         },
+        release,
+    ))
+}
+
+pub(crate) async fn publication(
+    state: &AppState,
+    owner: &Account,
+    manifest: &Manifest,
+) -> Result<(Publication, bool), ApiError> {
+    let (id, created) = publish(state, owner, manifest).await?;
+    let path = release_path(&owner.name, &manifest.slug, &manifest.version);
+    Ok((
         Publication {
             id,
             release_url: state.cfg.url(&path),
@@ -91,6 +102,7 @@ pub(crate) async fn post_api(
                 owner.name, manifest.slug, manifest.version
             )),
         },
+        created,
     ))
 }
 
@@ -102,7 +114,7 @@ pub(crate) struct Record {
     revisions: Vec<Member>,
 }
 
-async fn record(
+pub(crate) async fn record(
     state: &AppState,
     account: &str,
     slug: &str,

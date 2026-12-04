@@ -58,7 +58,9 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
 
 Upload a Lean file at https://qed.so/workspace or run `qed push` with a QED access token.
 Follow the private draft with `qed status`, then use `qed publish` with the exact passing
-verification ID. The draft REST API is documented at https://qed.so/api.md.
+verification ID. MCP clients can send the QED access token in the HTTP Authorization
+header and use `push_native_draft`, `get_native_draft`, `get_native_run` and
+`publish_native_draft`. The draft REST API is documented at https://qed.so/api.md.
 
 For an earlier repository submission, call `get_submission` with its id. It links to
 verification records and says when to poll again. On servers that offer it, `check_lean`
@@ -153,7 +155,13 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `get_log_head` | The signed head of the log |
 | `get_log_entries` | Log entries, to walk the hash chain |
 | `list_sources` | Where QED reads candidates from |
-| `get_submission` | Follow a submission |
+| `get_submission` | Follow an earlier repository submission |
+| `push_native_draft` | Upload a native revision in private |
+| `get_native_draft`, `get_native_run` | Read a draft and its verification |
+| `publish_native_draft` | Release an exact passing run |
+| `get_native_release` | Read a public revision and its evidence |
+| `publish_collection`, `get_collection_release` | Publish and read versioned collections |
+| `get_native_proof_graph` | Read connections among released theorems |
 | `check_lean` | Check one file without a listing. Offered only where a Lean checker runs; qed.so runs none at launch |
 
 Every tool checks its arguments against its input schema. A wrong type or a value out of range is

@@ -1,11 +1,11 @@
-//! The MCP server at `/mcp`: streamable HTTP, stateless, no sign-in. Its tools share the REST
-//! API's public read and check functions.
+//! Streamable HTTP MCP with public reads and token-authenticated QED drafts.
 
 use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::ConnectInfo;
+use axum::http::{HeaderMap, request::Parts};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
@@ -21,11 +21,15 @@ use serde_json::{Value, json};
 use schemars::JsonSchema;
 use schemars::generate::Contract;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::api::{self, ApiError};
+use crate::collections;
+use crate::native;
 use crate::net::client_ip;
 use crate::openapi;
 use crate::pisa::CheckRequest;
+use crate::proof_graph;
 use crate::ratelimit;
 use crate::responses as r;
 use crate::schema_check;
@@ -48,6 +52,14 @@ fn read_only(title: &str) -> ToolAnnotations {
         .destructive(false)
         .idempotent(true)
         .open_world(false)
+}
+
+fn writes(title: &str) -> ToolAnnotations {
+    ToolAnnotations::with_title(title)
+        .read_only(false)
+        .destructive(false)
+        .idempotent(true)
+        .open_world(true)
 }
 
 /// A tool's input schema, from the type its arguments are read into.
@@ -204,6 +216,48 @@ pub struct EntriesArgs {
     pub limit: Option<i64>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NativeDraftArgs {
+    project: String,
+    revision: qed_source::Revision,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NativeIdArgs {
+    id: Uuid,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NativeRunArgs {
+    draft_id: Uuid,
+    run_id: Uuid,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NativePublishArgs {
+    draft_id: Uuid,
+    verification_id: Uuid,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NativeCollectionArgs {
+    account: String,
+    slug: String,
+    version: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NativeProofArgs {
+    release_id: Uuid,
+    name: String,
+}
+
 /// Arguments of a tool that takes none.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -334,6 +388,70 @@ pub fn tools() -> Vec<Tool> {
         .with_title("Get a submission")
         .with_raw_output_schema(output::<r::Submission>())
         .with_annotations(read_only("Get a submission")),
+        Tool::new(
+            "push_native_draft",
+            "Queue a private verification of a QED source revision. Requires a QED access token in the HTTP Authorization header. Repeating the same upload returns its draft id.",
+            input::<NativeDraftArgs>(),
+        )
+        .with_title("Upload a private Lean draft")
+        .with_raw_output_schema(output::<native::DraftReply>())
+        .with_annotations(writes("Upload a private Lean draft")),
+        Tool::new(
+            "get_native_draft",
+            "Get the current state and verification of a draft owned by the account in the HTTP Authorization header.",
+            input::<NativeIdArgs>(),
+        )
+        .with_title("Read a private draft")
+        .with_raw_output_schema(output::<native::DraftReply>())
+        .with_annotations(read_only("Read a private draft")),
+        Tool::new(
+            "get_native_run",
+            "Read the steps and verdict of an exact verification run for a draft you own. Requires a QED access token in the HTTP Authorization header.",
+            input::<NativeRunArgs>(),
+        )
+        .with_title("Read a private verification")
+        .with_raw_output_schema(output::<native::DraftRunReply>())
+        .with_annotations(read_only("Read a private verification")),
+        Tool::new(
+            "publish_native_draft",
+            "Publish the source and theorem results of a selected passing verification of your draft. This creates a public release. Requires a QED access token in the HTTP Authorization header.",
+            input::<NativePublishArgs>(),
+        )
+        .with_title("Publish a verified revision")
+        .with_raw_output_schema(output::<native::PublishReply>())
+        .with_annotations(writes("Publish a verified revision")),
+        Tool::new(
+            "get_native_release",
+            "Read a public QED release by id, including its source, exact theorem results and attestation.",
+            input::<NativeIdArgs>(),
+        )
+        .with_title("Read a public QED release")
+        .with_raw_output_schema(output::<qed_core::db::native::Release>())
+        .with_annotations(read_only("Read a public QED release")),
+        Tool::new(
+            "publish_collection",
+            "Publish a named version of an ordered collection of exact public revisions. Requires a QED access token in the HTTP Authorization header.",
+            input::<qed_core::db::collections::Manifest>(),
+        )
+        .with_title("Publish a collection release")
+        .with_raw_output_schema(output::<collections::Publication>())
+        .with_annotations(writes("Publish a collection release")),
+        Tool::new(
+            "get_collection_release",
+            "Read a public collection release by account, name and version, with the current verification status of its pinned revisions.",
+            input::<NativeCollectionArgs>(),
+        )
+        .with_title("Read a collection release")
+        .with_raw_output_schema(output::<collections::Record>())
+        .with_annotations(read_only("Read a collection release")),
+        Tool::new(
+            "get_native_proof_graph",
+            "Read the exact Lean theorem, proof connections in its published revision, and withdrawal status.",
+            input::<NativeProofArgs>(),
+        )
+        .with_title("Read a theorem's proof connections")
+        .with_raw_output_schema(output::<qed_core::db::native_graph::Graph>())
+        .with_annotations(read_only("Read a theorem's proof connections")),
         Tool::new(
             "check_lean",
             "Check one Lean file with PISA and return its check result (ok, messages, sorries, axioms per declaration). PISA checks the file once; QED does not list or log the answer. 10 checks a minute per client.",
@@ -483,6 +601,7 @@ impl QedMcp {
         name: &str,
         args: serde_json::Map<String, Value>,
         ip: &str,
+        headers: Option<&HeaderMap>,
     ) -> Result<Value, ApiError> {
         let st = &self.st;
         match name {
@@ -609,6 +728,45 @@ impl QedMcp {
                 done(api::sources_json(st).await?)
             }
             "submit_repository" | "submit_pair" => Err(api::retired_submission()),
+            "push_native_draft" => {
+                let owner = native::authenticate(st, headers, ip).await?;
+                let args: NativeDraftArgs = read_args(name, args)?;
+                let (draft, _) =
+                    native::push_reply(st, &owner, &args.project, &args.revision).await?;
+                done(draft)
+            }
+            "get_native_draft" => {
+                let owner = native::authenticate(st, headers, ip).await?;
+                let args: NativeIdArgs = read_args(name, args)?;
+                done(native::draft_reply(st, owner.id, args.id).await?)
+            }
+            "get_native_run" => {
+                let owner = native::authenticate(st, headers, ip).await?;
+                let args: NativeRunArgs = read_args(name, args)?;
+                done(native::run_reply(st, owner.id, args.draft_id, args.run_id).await?)
+            }
+            "publish_native_draft" => {
+                let owner = native::authenticate(st, headers, ip).await?;
+                let args: NativePublishArgs = read_args(name, args)?;
+                done(native::publication(st, owner.id, args.draft_id, args.verification_id).await?)
+            }
+            "get_native_release" => {
+                let args: NativeIdArgs = read_args(name, args)?;
+                done(native::public_release(st, args.id).await?)
+            }
+            "publish_collection" => {
+                let owner = native::authenticate(st, headers, ip).await?;
+                let manifest: qed_core::db::collections::Manifest = read_args(name, args)?;
+                done(collections::publication(st, &owner, &manifest).await?.0)
+            }
+            "get_collection_release" => {
+                let args: NativeCollectionArgs = read_args(name, args)?;
+                done(collections::record(st, &args.account, &args.slug, &args.version).await?)
+            }
+            "get_native_proof_graph" => {
+                let args: NativeProofArgs = read_args(name, args)?;
+                done(proof_graph::load(st, args.release_id, &args.name).await?)
+            }
             "check_lean" => {
                 let req: CheckRequest = read_args(name, args)?;
                 done(api::check(st, ip, req).await?.0)
@@ -669,7 +827,8 @@ impl ServerHandler for QedMcp {
         }
         let args = request.arguments.clone().unwrap_or_default();
         let name: Cow<'static, str> = request.name.clone();
-        Ok(match self.call(&name, args, &ip).await {
+        let headers = ctx.extensions.get::<Parts>().map(|parts| &parts.headers);
+        Ok(match self.call(&name, args, &ip, headers).await {
             Ok(v) => CallToolResult::structured(v),
             Err(e) => tool_error(e),
         }

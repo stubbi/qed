@@ -17,7 +17,7 @@ pub(crate) fn path(release: Uuid, name: &str) -> String {
     format!("/r/{release}/theorems/{}", util::seg(name))
 }
 
-async fn load(state: &Shared, release: Uuid, name: &str) -> Result<Graph, ApiError> {
+pub(crate) async fn load(state: &Shared, release: Uuid, name: &str) -> Result<Graph, ApiError> {
     native_graph::get(&state.db, release, name)
         .await?
         .ok_or_else(|| {

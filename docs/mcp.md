@@ -51,6 +51,14 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `get_log_entries` | Get log entries | true | Log entries after a position, oldest first, with how to check each entry's hash and its link to the one before |
 | `list_sources` | List sources | true | Sources with verified theorems, projects and candidates by state |
 | `get_submission` | Get a submission | true | State, queue position, runs, the run under way (`running`), listed theorems, theorems a run checked and did not list with the reason, and `poll_after_seconds` while it runs |
+| `push_native_draft` | Upload a private Lean draft | false | Queue the exact revision for an account |
+| `get_native_draft` | Read a private draft | true | Check the status of a draft you own |
+| `get_native_run` | Read a private verification | true | Get the steps of one run on a draft you own |
+| `publish_native_draft` | Publish a verified revision | false | Release the exact passing verification of a draft you own |
+| `get_native_release` | Read a public QED release | true | Get the source, results and attestation |
+| `publish_collection` | Publish a collection release | false | Save a versioned collection of exact revisions |
+| `get_collection_release` | Read a collection release | true | Get its members and verification status |
+| `get_native_proof_graph` | Read a theorem's proof connections | true | Follow direct references among released theorems |
 | `check_lean` | Check a Lean file | true | PISA's check of one file. QED does not list or log the answer. Listed only on a server with a Lean checker; qed.so runs none at launch, and a call answers `not_available` |
 
 Every tool checks its arguments against its `inputSchema` before it runs: an argument of the wrong
@@ -66,8 +74,10 @@ from the Rust types the tool reads and writes (`crates/qed-web/src/mcp.rs`, `res
 `verification` with its id. A failed call sets `isError` and returns `error` with `code`,
 `message`, `next` (the tool to call next) and, where QED can tell, `did_you_mean`.
 
-Every tool has `destructiveHint: false`. To upload Lean source, use the browser workspace,
-`qed push`, or the [native draft API](api.md#native-projects).
+Every tool has `destructiveHint: false`. Authenticate draft and publish tools with
+`Authorization: Bearer <QED access token>` in the client's HTTP configuration.
+A token stays in the request header. Use the same revision JSON as `qed snapshot` for
+`push_native_draft` and pass the verification ID from `get_native_draft` to publish.
 
 The examples send two headers, the content type and the `Accept` that streamable HTTP asks for:
 
@@ -89,6 +99,14 @@ get_log_head	true	Get the log head
 get_log_entries	true	Get log entries
 list_sources	true	List sources
 get_submission	true	Get a submission
+push_native_draft	false	Upload a private Lean draft
+get_native_draft	true	Read a private draft
+get_native_run	true	Read a private verification
+publish_native_draft	false	Publish a verified revision
+get_native_release	true	Read a public QED release
+publish_collection	false	Publish a collection release
+get_collection_release	true	Read a collection release
+get_native_proof_graph	true	Read a theorem's proof connections
 check_lean	true	Check a Lean file
 ```
 

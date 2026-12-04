@@ -286,6 +286,23 @@ async fn answers_match_the_generated_schemas() {
         ("get_log_entries", json!({"after": 0, "limit": 3})),
         ("list_sources", json!({})),
         ("get_submission", json!({"id": submission})),
+        ("push_native_draft", json!({})),
+        ("get_native_draft", json!({})),
+        ("get_native_run", json!({})),
+        ("publish_native_draft", json!({})),
+        (
+            "get_native_release",
+            json!({"id": "00000000-0000-4000-8000-00000000ffff"}),
+        ),
+        ("publish_collection", json!({})),
+        (
+            "get_collection_release",
+            json!({"account": "missing", "slug": "research", "version": "v1.0"}),
+        ),
+        (
+            "get_native_proof_graph",
+            json!({"release_id": "00000000-0000-4000-8000-00000000ffff", "name": "sample"}),
+        ),
         ("check_lean", json!({"code": "theorem t : True := trivial"})),
     ];
     let called: BTreeSet<&str> = calls.iter().map(|(n, _)| *n).collect();
@@ -309,9 +326,16 @@ async fn answers_match_the_generated_schemas() {
             found.is_empty(),
             "{tool}: the answer does not fit its outputSchema: {found:?}\n{out}"
         );
-        let missing_file = *tool == "get_run_file" && res["isError"] == true;
-        if !missing_file {
-            assert_ne!(res["isError"], true, "{tool} failed: {out}");
+        match *tool {
+            "push_native_draft" | "get_native_draft" | "get_native_run" | "publish_native_draft"
+            | "publish_collection" => {
+                assert_eq!(out["error"]["code"], "authentication_required");
+            }
+            "get_native_release" | "get_collection_release" | "get_native_proof_graph" => {
+                assert_eq!(out["error"]["code"], "not_found");
+            }
+            "get_run_file" => {}
+            _ => assert_ne!(res["isError"], true, "{tool} failed: {out}"),
         }
     }
 

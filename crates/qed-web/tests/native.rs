@@ -194,3 +194,90 @@ async fn browser_sign_in_and_draft_submission_stay_on_the_qed_origin() -> anyhow
     db.drop().await;
     Ok(())
 }
+
+async fn mcp_call(
+    app: &common::App,
+    token: &str,
+    name: &str,
+    arguments: Value,
+) -> anyhow::Result<Value> {
+    let authorization = format!("Bearer {token}");
+    let body = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    })
+    .to_string();
+    let response = app
+        .req(
+            "POST",
+            "/mcp",
+            &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/event-stream"),
+                ("authorization", &authorization),
+            ],
+            Some(&body),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
+    let json: Value = serde_json::from_str(&response.body)?;
+    Ok(json["result"]["structuredContent"].clone())
+}
+
+#[tokio::test]
+async fn mcp_uses_the_same_account_and_draft_as_the_native_api() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the native MCP test");
+        return Ok(());
+    };
+    let site = app(&db.pool).await;
+    let owner = format!("qed_{}", "a".repeat(64));
+    let other = format!("qed_{}", "b".repeat(64));
+    let (token, _) =
+        native::issue_token(&db.pool, "alice", &qed_core::sha256_hex(owner.as_bytes())).await?;
+    native::issue_token(&db.pool, "bob", &qed_core::sha256_hex(other.as_bytes())).await?;
+    let revision = qed_source::Revision::new(
+        TOOLCHAIN.into(),
+        "theorem sample : True := trivial".into(),
+        None,
+    )?;
+    let arguments = json!({"project": "research", "revision": revision});
+    let draft = mcp_call(&site, &owner, "push_native_draft", arguments.clone()).await?;
+    assert!(draft["id"].is_string(), "{draft}");
+    assert_eq!(
+        mcp_call(&site, &owner, "push_native_draft", arguments).await?["id"],
+        draft["id"]
+    );
+
+    let id = json!({"id": draft["id"]});
+    let own = mcp_call(&site, &owner, "get_native_draft", id.clone()).await?;
+    assert_eq!(own, draft);
+    let api = site
+        .req(
+            "GET",
+            draft["status_url"].as_str().expect("status URL"),
+            &[("authorization", &format!("Bearer {owner}"))],
+            None,
+        )
+        .await;
+    assert_eq!(api.status, StatusCode::OK);
+    assert_eq!(serde_json::from_str::<Value>(&api.body)?, draft);
+
+    let denied = mcp_call(&site, &other, "get_native_draft", id.clone()).await?;
+    assert_eq!(denied["error"]["code"], "not_found", "{denied}");
+    let denied = mcp_call(
+        &site,
+        &other,
+        "publish_native_draft",
+        json!({"draft_id": draft["id"], "verification_id": Uuid::new_v4()}),
+    )
+    .await?;
+    assert_eq!(denied["error"]["code"], "not_found", "{denied}");
+
+    assert!(native::revoke_token(&db.pool, token).await?);
+    let revoked = mcp_call(&site, &owner, "get_native_draft", id).await?;
+    assert_eq!(revoked["error"]["code"], "authentication_required");
+    db.drop().await;
+    Ok(())
+}
