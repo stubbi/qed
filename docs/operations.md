@@ -100,6 +100,25 @@ Use the version in the receipt for restore.
 | `QED_DOI_ENABLED` and the DataCite settings | off | [dois.md](dois.md) |
 | `QED_REVIEWS_ENABLED` and the provider settings | off | [reviews.md](reviews.md) |
 
+## Verify an artifact backup snapshot
+
+Run `qed-worker backup-manifest --snapshot-id <uuid> --expected-seq <sequence>
+--expected-head <digest> --public-key-file <file> --out <new-file>` against an
+independently restored database. Set `QED_BACKUP_DATABASE_URL` to a read-only identity.
+It reads signed heads, Rekor anchors, log entries, completed verification attestations and
+step log references. The public-key file contains the base64 QED Ed25519 public key.
+Take the expected sequence, hash and public key from trusted inputs outside the restore.
+
+The command verifies the pinned signature, the recorded anchor against public Rekor, and each
+entry and sealed attestation through the expected sequence. The private JSON output contains
+the snapshot ID, signed sequence and head, and sorted unique stored-byte SHA-256 addresses
+for attestations, stored exports and step logs in that signed prefix. The sealed attestation
+supplies a step's log address even if the worker could not record its progress in Postgres.
+The command rejects a completed step log reference that conflicts with the attestation.
+`--max-objects` defaults to 1,000,000. The command fails without writing a final manifest
+if a check fails or the limit is exceeded. The archive restore compares each address against
+the bytes read from its recorded object version.
+
 ## What the Kubernetes manifests need
 
 - **Namespaces.** `qed` for the worker and the site; `qed-verify` for step pods.

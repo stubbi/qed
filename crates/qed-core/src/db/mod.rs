@@ -5,6 +5,7 @@
 //! `docs/engine-status.md` for why they are not yet compile-time checked.
 
 pub mod accounts;
+pub mod backup;
 pub mod collections;
 pub mod jobs;
 pub mod log;
