@@ -384,7 +384,10 @@ impl<'a> Recorder<'a> {
                 (o, v, r)
             }
             Err(e) => (
-                Outcome::default(),
+                Outcome {
+                    log_incomplete: true,
+                    ..Outcome::default()
+                },
                 StepVerdict::Fault,
                 format!("the step could not be run: {e}"),
             ),
@@ -583,6 +586,10 @@ fn classify_comparator(o: &Outcome, head: &[u8], _work: &Path) -> (StepVerdict, 
         .collect::<String>();
     match o.exit_code {
         Some(0) => (StepVerdict::Ok, String::new()),
+        Some(1) if o.log_incomplete => (
+            StepVerdict::Fault,
+            "the comparator's incomplete log could not distinguish a rejection from a fault".into(),
+        ),
         Some(1) if last_error.contains("Error while interacting with") => {
             (StepVerdict::Fault, last_error)
         }
@@ -2902,6 +2909,15 @@ mod tests {
             )
             .0,
             StepVerdict::Rejected
+        );
+        let incomplete = Outcome {
+            exit_code: Some(1),
+            log_incomplete: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_comparator(&incomplete, b"", Path::new("/")).0,
+            StepVerdict::Fault
         );
         assert_eq!(run(Some(2), None, "").0, StepVerdict::Fault);
         assert_eq!(run(None, Some(9), "").0, StepVerdict::Fault);
