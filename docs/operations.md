@@ -93,7 +93,7 @@ Use the version in the receipt for restore.
 | `QED_KEEP_EXPORTS_UP_TO` | 256 MiB | Store exports up to this many bytes in the blob store |
 | `QED_PISA_URL` | none | PISA client, off when unset; never a verdict source |
 | `QED_VERIFY_NAMESPACE`, `QED_VERIFY_IMAGE`, `QED_VERIFY_RUNTIME_CLASS` | `qed-verify`, none, `gvisor-qed` | Kubernetes executor: where Jobs run, the verifier image by digest, the RuntimeClass |
-| `QED_VERIFY_PULL_SECRET` | none | Name of the Secret the kubelet uses to pull the private verifier image |
+| `QED_VERIFY_PULL_SECRET` | none | Optional Secret name for kubelet image pulls from an authenticated registry |
 | `QED_VERIFY_POOL`, `QED_VERIFY_PRIORITY_CLASS` | `sciencehub.sh/pool=qed-lean`, `qed` | The node selector and toleration of the QED Lean pool; the Jobs' priority class |
 | `QED_VERIFY_VOLUME_SIZE`, `QED_VERIFY_STORAGE_CLASS` | `20Gi`, the cluster's default | Each run's PersistentVolumeClaim |
 | `QED_STEP_MEMORY`, `QED_STEP_CPU` | `14Gi`, `1` | A step's memory (requested at the limit) and CPU request |
@@ -125,10 +125,11 @@ the bytes read from its recorded object version.
 - **Namespaces.** `qed` for the worker and the site; `qed-verify` for step pods.
 - **RBAC.** A Role in `qed-verify` lets the worker manage Jobs and claims and read pods, pod logs
   and events. It has no access to Secrets or `pods/exec`.
-- **Step pods.** RuntimeClass `gvisor-qed` on the tainted QED Lean pool. The kubelet pulls the
-  private verifier image using `QED_VERIFY_PULL_SECRET`. Containers receive neither a service
-  account token nor a Secret. The step specifies CPU and memory requests, a memory limit and
-  1 GiB of ephemeral storage requested with an 8 GiB limit. Each `emptyDir` has a `sizeLimit`.
+- **Step pods.** RuntimeClass `gvisor-qed` on the tainted QED Lean pool. The verifier image is
+  public. The production manifests still require a pull Secret for the kubelet (ADR 0007).
+  Containers receive neither a service account token nor a Secret. The step specifies CPU and
+  memory requests, a memory limit and 1 GiB of ephemeral storage requested with an 8 GiB limit.
+  Each `emptyDir` has a `sizeLimit`.
 - **Work volume.** One claim per run. Each step mounts its inputs and outputs by `subPath`.
   The worker exchanges files with it through `collect` Jobs using pre-signed URLs.
 - **NetworkPolicies.** Default deny in `qed-verify`. Pods labelled `qed.so/step: fetch` can reach
@@ -208,8 +209,8 @@ primitive fails there first.
 ### Check step Jobs with runsc
 
 Use a disposable Linux x86-64 VM with root access, Docker, Rust and the runsc binary being
-qualified. Set `verify_image` to the verifier image by digest. The image is private, so Docker
-needs read access to its package. Run these commands as root from the QED checkout. The VM's
+qualified. Set `verify_image` to the public verifier image by digest. For a private registry,
+authenticate Docker before pulling. Run these commands as root from the QED checkout. The VM's
 `/opt` must be available as a mount point. This gives the test controller the same measured
 profiles, tools and reference files as the steps.
 

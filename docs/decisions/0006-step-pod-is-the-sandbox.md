@@ -20,9 +20,10 @@ inside those pods with the pinned runtime.
 The step pod is the production sandbox. `KubeExecutor` starts the command
 inside that pod and records `job:gvisor-qed` in the attestation. The pod
 has a read-only root, no service account token, no capabilities and no
-privilege escalation. Only the kubelet uses the pull Secret. The container
-sees its working mounts and `/tmp`. Cilium enforces egress policy using the
-step label required by admission. Build and replay pods have no egress.
+privilege escalation. The verifier image is public. When a deployment
+configures a pull Secret, only the kubelet uses it. The container sees its
+working mounts and `/tmp`. Cilium enforces egress policy using the step label
+required by admission. Build and replay pods have no egress.
 
 Local runs and witnesses continue to use `--sandbox bwrap`. On both paths,
 `lake comparator` uses `--inadvisably-no-sandbox` because QED runs it in its

@@ -245,12 +245,13 @@ directory must be one of its mounts.
 
 **Every Job.** RuntimeClass `gvisor-qed`; the QED Lean pool's node selector and toleration
 (`sciencehub.sh/pool=qed-lean`, `QED_VERIFY_POOL`) and priority class `qed`. The pod mounts the
-run's claim and an `emptyDir` at `/tmp`. The kubelet uses `QED_VERIFY_PULL_SECRET` to pull the
-private image pinned by `QED_VERIFY_IMAGE` (ADR 0007). Containers receive neither a service
-account token nor a Secret. They run as uid and gid 65534 with `runAsNonRoot`, `fsGroup` 65534,
-a read-only root, no privilege escalation and all capabilities dropped. Pod Security requires
-`RuntimeDefault`. The pinned runsc handler measured in ADR 0006 ignores OCI seccomp profiles
-with its configured flags. Memory is requested at its limit. The Job uses `restartPolicy: Never`,
+run's claim and an `emptyDir` at `/tmp`. `QED_VERIFY_IMAGE` pins the public verifier image by
+digest. If `QED_VERIFY_PULL_SECRET` is set, only the kubelet uses that Secret (ADR 0007).
+Containers receive neither a service account token nor a Secret. They run as uid and gid 65534
+with `runAsNonRoot`, `fsGroup` 65534, a read-only root, no privilege escalation and all capabilities
+dropped. Pod Security requires `RuntimeDefault`. The pinned runsc handler measured in ADR 0006
+ignores OCI seccomp profiles with its configured flags. Memory is requested at its limit.
+The Job uses `restartPolicy: Never`,
 `backoffLimit: 0` and `ttlSecondsAfterFinished: 600`. The pod's `activeDeadlineSeconds` is the step's
 time limit. The Job's deadline is ten minutes longer for scheduling and the image pull.
 `qed.so/step` is `fetch`, `build`, `replay` or `collect`. `qed.so/run` holds the run's id.

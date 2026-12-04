@@ -69,7 +69,7 @@ image digests of every component.
   sample), signing the log head every hour.
 - `qed-verify` Jobs run each command in its own gVisor pod on the `qed-lean` nodes.
   The pod is the step's sandbox (ADR 0006). Its containers receive neither a service account
-  token nor a Secret. The kubelet uses a pull Secret to fetch the private image (ADR 0007).
+  token nor a Secret. The verifier image is public and pinned by digest (ADR 0007).
 - PISA (`aqora-io/pisa`) is not part of the launch. Its workers run submitted code in a long-lived
   container that also holds their database credentials, so a hostile submission could change other
   checks. It can return for fast checks and search once a per-check sandbox is qualified under
