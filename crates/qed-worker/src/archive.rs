@@ -19,7 +19,7 @@ const MODE: &str = "x-amz-object-lock-mode";
 const UNTIL: &str = "x-amz-object-lock-retain-until-date";
 
 #[derive(serde::Serialize, sqlx::FromRow)]
-pub(crate) struct Receipt {
+struct Receipt {
     release_id: Uuid,
     verification_id: Uuid,
     attestation_sha256: String,
@@ -31,7 +31,17 @@ pub(crate) struct Receipt {
     retain_until: DateTime<Utc>,
 }
 
-pub(crate) async fn promote(release_id: Uuid, minimum: DateTime<Utc>) -> anyhow::Result<Receipt> {
+#[derive(serde::Serialize)]
+pub(crate) struct ArchiveReadback {
+    #[serde(flatten)]
+    receipt: Receipt,
+    observed_retain_until: DateTime<Utc>,
+}
+
+pub(crate) async fn promote(
+    release_id: Uuid,
+    minimum: DateTime<Utc>,
+) -> anyhow::Result<ArchiveReadback> {
     ensure!(
         minimum > Utc::now(),
         "the minimum retention expiry must be in the future"
@@ -48,8 +58,8 @@ pub(crate) async fn promote(release_id: Uuid, minimum: DateTime<Utc>) -> anyhow:
     let bucket_key = qed_core::blob::key_for(&stored_sha256);
     let path = Path::from(bucket_key.as_str());
 
-    // Hetzner doesn't support conditional PUT on a versioned bucket. Serialize attempts for
-    // this release, and let a new invocation recover a successful PUT with a lost response.
+    // Hetzner doesn't support conditional PUT on a versioned bucket. This lock serializes
+    // publisher transactions. A PUT that times out may still complete after the lock is released.
     sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("qed-native-evidence:{release_id}"))
         .execute(&mut *tx)
@@ -72,14 +82,14 @@ pub(crate) async fn promote(release_id: Uuid, minimum: DateTime<Utc>) -> anyhow:
                 && receipt.bucket_key == bucket_key,
             "archive receipt does not match the selected release or archive bucket"
         );
-        let retention =
+        let observed_retain_until =
             verify_version(&store, &path, &receipt.version_id, &evidence.bytes, minimum).await?;
-        ensure!(
-            retention.timestamp_micros() == receipt.retain_until.timestamp_micros(),
-            "exact archived version no longer agrees with its retention receipt"
-        );
+        ensure_retention_floor(receipt.retain_until, observed_retain_until)?;
         tx.commit().await?;
-        return Ok(receipt);
+        return Ok(ArchiveReadback {
+            receipt,
+            observed_retain_until,
+        });
     }
 
     let version_id = if already_present(&store, &path).await? {
@@ -87,7 +97,10 @@ pub(crate) async fn promote(release_id: Uuid, minimum: DateTime<Utc>) -> anyhow:
     } else {
         store
             .put(&path, evidence.bytes.clone().into())
-            .await?
+            .await
+            .context(
+                "archive PUT did not confirm a version; check the key's versions before retrying",
+            )?
             .version
     };
     let version_id = version_id
@@ -114,7 +127,18 @@ pub(crate) async fn promote(release_id: Uuid, minimum: DateTime<Utc>) -> anyhow:
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(receipt)
+    Ok(ArchiveReadback {
+        receipt,
+        observed_retain_until: retain_until,
+    })
+}
+
+fn ensure_retention_floor(recorded: DateTime<Utc>, observed: DateTime<Utc>) -> anyhow::Result<()> {
+    ensure!(
+        observed >= recorded,
+        "exact archived version expires earlier than its recorded retention"
+    );
+    Ok(())
 }
 
 fn required(name: &str) -> anyhow::Result<String> {
@@ -241,6 +265,17 @@ fn check_retention(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_version_retention_can_extend_beyond_the_original_receipt() -> anyhow::Result<()> {
+        let recorded = "2027-12-04T00:00:00Z".parse()?;
+        let extended = "2028-12-04T00:00:00Z".parse()?;
+        let earlier = "2027-12-03T00:00:00Z".parse()?;
+        ensure_retention_floor(recorded, recorded)?;
+        ensure_retention_floor(recorded, extended)?;
+        assert!(ensure_retention_floor(recorded, earlier).is_err());
+        Ok(())
+    }
 
     #[test]
     fn retention_requires_exact_version_mode_and_expiry() -> anyhow::Result<()> {

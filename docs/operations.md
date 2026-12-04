@@ -45,9 +45,18 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 Run `archive-native-release` in a dedicated archive job after publication commits. The job reads
 the canonical sealed attestation for the release's exact verification and frozen source revision.
 The receipt names the release, verification, attestation seal, stored-byte digest, bucket, key,
-version and retention expiry. The job reads back the bytes and requires COMPLIANCE retention
-through the supplied date before it records and prints the receipt. A retry rechecks the exact
-version from the receipt. Native publication continues independently of this command.
+version and originally recorded expiry (`retain_until`). The job reads back the bytes and
+requires COMPLIANCE retention through the supplied date before it records the receipt. The
+command output also reports the exact version's current expiry (`observed_retain_until`).
+A retry reads the version from the receipt. A later expiry remains valid and leaves the original
+receipt intact. Native publication continues independently of this command.
+
+Each release has one database receipt. The archive normally reuses an existing version at the
+content-addressed key. Hetzner does not support conditional PUT on versioned buckets. An upload
+can finish after an ambiguous timeout and after a retry has found the key absent. Both attempts
+can then create identical locked versions. Check the key's versions after a timeout before
+retrying. Extra versions incur storage charges and remain locked through their own expiry.
+Use the version in the receipt for restore.
 
 - `QED_ARCHIVE_DATABASE_URL` uses a role with SELECT on `native_public_release_evidence` and SELECT
   and INSERT on `native_evidence_archive_receipts`. Grant the role access to these relations and
