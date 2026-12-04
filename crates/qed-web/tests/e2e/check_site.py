@@ -109,7 +109,7 @@ LONG = "Edge.Algebra.Order.Lattice.Complete.Supremum.Distributive.Infinite.Frame
 STRETCH = """(long) => {
   const set = (sel) => document.querySelectorAll(sel).forEach(e => { e.textContent = long; });
   set('.crumbs li:last-child span'); set('.section > header h2'); set('main h1');
-  if (document.querySelector('.proof-graph')) set('main pre.lean');
+  set('main pre[aria-label="Lean statement"]');
   return document.documentElement.scrollWidth - window.innerWidth;
 }"""
 

@@ -89,4 +89,5 @@ url=$(jq -er '.release_url' <<< "$published")
 "${qed[@]}" clone "$url" "$scratch/released"
 cmp -- "$source" "$scratch/released/Proof.lean"
 assert_private
-printf 'Verified revision %s and downloaded its exact Lean bytes from %s\n' "$revision" "$url"
+printf 'Draft %s passed verification %s.\n' "$draft" "$verification"
+printf 'Downloaded exact Lean bytes for revision %s from %s\n' "$revision" "$url"

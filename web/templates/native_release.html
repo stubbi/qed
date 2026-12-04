@@ -28,7 +28,7 @@
       <span class="result">Conditional</span>
       {% endif %}
     </p>
-    <pre class="code" tabindex="0" aria-label="Lean statement"><code>{{ theorem.statement }}</code></pre>
+    <pre class="lean" tabindex="0" aria-label="Lean statement"><code>{{ theorem.statement }}</code></pre>
     {% if !theorem.axioms.is_empty() %}
       <p class="small">Axioms {% for axiom in theorem.axioms %}<code>{{ axiom }}</code>{% if !loop.last %}, {% endif %}{% endfor %}</p>
     {% endif %}
