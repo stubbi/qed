@@ -182,6 +182,10 @@ pub async fn record(
         }
         None => "public".into(),
     };
+    anyhow::ensure!(
+        !matches!(&a.subject, Subject::Source(_)) || visibility == "private",
+        "native source evidence belongs to a private candidate"
+    );
     let build_id: Option<Uuid> = match (&a.subject, project_id) {
         (Subject::Project(p), Some(pid)) => {
             let r = sqlx::query(
@@ -219,7 +223,7 @@ pub async fn record(
     });
     let kind = match a.subject {
         Subject::Pair(_) => "pair",
-        Subject::Project(_) => "project",
+        Subject::Project(_) | Subject::Source(_) => "project",
     };
     let vid: Uuid = sqlx::query_scalar(
         "insert into verifications (candidate_id, build_id, environment_id, verifier_version, started_at, finished_at, result,
@@ -328,6 +332,8 @@ pub async fn record(
                     }
                 }
             }
+            // Native revisions are drafts until an owner publishes the passing run.
+            Subject::Source(_) => {}
         }
     }
     // A run that a counted kernel or check rejected, of the same subject in the same environment as
@@ -902,6 +908,80 @@ mod tests {
             2,
             "advisory kernels are never in a verdict"
         );
+    }
+
+    #[tokio::test]
+    async fn a_passing_native_run_records_evidence_without_listing_a_theorem() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let pid = setup(&pool).await;
+        let prior = project_run("c1", "v4.33.1-core", v433(StepVerdict::Ok));
+        let public_rows = [theorem_row("Demo.t", None, "True")];
+        let prior_id = record_run(&pool, pid, &prior, &public_rows).await;
+        let mut draft = project_run("c2", "v4.33.1-core", v433(StepVerdict::Ok));
+        draft.subject = Subject::Source(crate::attestation::SourceSubject {
+            revision_sha256: "ab".repeat(32),
+            toolchain: "leanprover/lean4:v4.33.1".into(),
+            input: crate::attestation::InputFile {
+                role: "source".into(),
+                module: "Proof".into(),
+                path: "Proof.lean".into(),
+                sha256: "ef".repeat(32),
+                bytes: 42,
+            },
+            lakefile_sha256: "bc".repeat(32),
+            manifest_sha256: "cd".repeat(32),
+        });
+        let draft = draft.seal().unwrap();
+        let draft_rows = [
+            theorem_row("Demo.t", None, "False"),
+            theorem_row("Draft.new", None, "True"),
+        ];
+        let candidate: Uuid = sqlx::query_scalar(
+            "insert into candidates (source_id, external_id, kind, project_id, visibility)
+             values ('s', 'native-test-revision', 'build', $1, 'private') returning id",
+        )
+        .bind(pid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let draft_id = record(
+            &mut tx,
+            Uuid::new_v4(),
+            Some(candidate),
+            Some(pid),
+            &draft,
+            &draft_rows,
+            &[],
+        )
+        .await
+        .unwrap()
+        .verification_id;
+        tx.commit().await.unwrap();
+
+        let visibility: String =
+            sqlx::query_scalar("select visibility from verifications where id = $1")
+                .bind(draft_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(visibility, "private");
+        assert_ne!(prior_id, draft_id);
+        assert_eq!(
+            theorem(&pool, "Demo.t").await,
+            Some(("verified".into(), prior_id))
+        );
+        assert_eq!(theorem(&pool, "Draft.new").await, None);
+        let count: i64 =
+            sqlx::query_scalar("select count(*) from declarations where verification_id = $1")
+                .bind(draft_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 2);
     }
 
     /// A pass lists its theorems; a later run of the same subject in the same environment that a
