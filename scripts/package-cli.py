@@ -94,7 +94,10 @@ def package(target, output, build_log, release):
     with tempfile.TemporaryDirectory(prefix="qed-cli-") as work:
         directory = Path(work).resolve()
         if windows:
-            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zipped:
+            # Cargo's source archives may assign notice files a Unix-epoch timestamp.
+            with zipfile.ZipFile(
+                archive, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False
+            ) as zipped:
                 for file, name in files:
                     zipped.write(file, name)
             with zipfile.ZipFile(archive) as zipped:
