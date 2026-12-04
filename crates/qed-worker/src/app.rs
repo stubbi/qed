@@ -57,6 +57,7 @@ impl App {
                 region,
                 endpoint,
                 prefix,
+                ..
             } => Arc::new(S3BlobStore::new(
                 bucket,
                 region,

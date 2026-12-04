@@ -1,4 +1,4 @@
-//! Where archives and plans wait between the worker and a `collect` Job: the artifacts bucket under
+//! Where archives and plans wait between the worker and a `collect` Job: the staging bucket under
 //! `tmp/runs/`, which expires on its own after seven days (stubbi/cloud's bucket lifecycle). The
 //! worker reads and writes with its own key; a Job gets pre-signed URLs, each for one object and
 //! one method, valid for minutes.
@@ -33,8 +33,7 @@ pub struct S3Staging {
 }
 
 impl S3Staging {
-    /// The artifacts bucket, as `QED_ARTIFACTS_*` names it; credentials from `AWS_ACCESS_KEY_ID`
-    /// and `AWS_SECRET_ACCESS_KEY`.
+    /// The staging bucket, using the artifacts endpoint, region and AWS credentials.
     pub fn new(bucket: &str, region: &str, endpoint: Option<&str>) -> anyhow::Result<S3Staging> {
         let mut b = object_store::aws::AmazonS3Builder::from_env()
             .with_bucket_name(bucket)
