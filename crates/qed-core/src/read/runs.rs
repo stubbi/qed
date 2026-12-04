@@ -391,7 +391,7 @@ pub async fn step_log(
             if !chunks.is_empty() {
                 return Ok(Some(StepLog {
                     text: String::from_utf8_lossy(&chunks.concat()).into_owned(),
-                    truncated: false,
+                    truncated: step.log_truncated,
                     full_bytes: None,
                 }));
             }
