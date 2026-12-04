@@ -2,12 +2,13 @@
 
 use qed_worker::{app, config, ingest, metrics, signer, sweep, trust};
 
-mod backup;
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
+
+mod archive;
+mod backup;
 
 #[derive(Parser)]
 #[command(name = "qed-worker", about = "QED's worker")]
@@ -119,6 +120,13 @@ enum Cmd {
     SignHead,
     /// Re-check every link of the log and the latest signed head.
     VerifyLog,
+    /// Archive the sealed attestation of one published native release and print its receipt.
+    ArchiveNativeRelease {
+        id: uuid::Uuid,
+        /// The minimum acceptable expiry of the exact archived version (RFC 3339).
+        #[arg(long)]
+        retain_until: chrono::DateTime<chrono::Utc>,
+    },
     /// Register a witness's public key.
     RegisterWitness {
         #[arg(long)]
@@ -176,6 +184,11 @@ async fn main() -> anyhow::Result<()> {
         println!("public_key {}", k.public_key);
         return Ok(());
     }
+    if let Cmd::ArchiveNativeRelease { id, retain_until } = cli.cmd {
+        let receipt = archive::promote(id, retain_until).await?;
+        println!("{}", serde_json::to_string(&receipt)?);
+        return Ok(());
+    }
     let config = config::Config::from_env()?;
     match &cli.cmd {
         Cmd::IssueNativeToken { account, out } => {
@@ -212,12 +225,14 @@ async fn main() -> anyhow::Result<()> {
     match cli.cmd {
         Cmd::Serve | Cmd::Drain => {
             let (tx, rx) = tokio::sync::watch::channel(false);
+            let mut handles = Vec::new();
             if let Some(addr) = app.config.metrics_addr.clone() {
                 tokio::spawn(async move {
                     if let Err(e) = metrics::serve(addr).await {
                         tracing::error!(error = %e, "metrics endpoint stopped");
                     }
                 });
+                handles.push(tokio::spawn(app::metrics_loop(app.clone(), rx.clone())));
             }
             if let Some(addr) = app.config.http_addr.clone() {
                 tokio::spawn(async move {
@@ -226,7 +241,6 @@ async fn main() -> anyhow::Result<()> {
                     }
                 });
             }
-            let mut handles = Vec::new();
             for (class, slots) in app.config.classes.clone() {
                 if slots > 0 {
                     handles.push(tokio::spawn(app::job_loop(
@@ -522,7 +536,8 @@ async fn main() -> anyhow::Result<()> {
         | Cmd::Keygen
         | Cmd::IssueNativeToken { .. }
         | Cmd::RevokeNativeToken { .. }
-        | Cmd::IssueNativeEnrollment { .. } => {}
+        | Cmd::IssueNativeEnrollment { .. }
+        | Cmd::ArchiveNativeRelease { .. } => {}
     }
     Ok(())
 }

@@ -22,6 +22,7 @@ qed-worker drain                         run jobs until the queue is empty, then
 qed-worker keygen                        new log signing key (prints the seed once)
 qed-worker sign-head                     sign the head now and anchor it
 qed-worker verify-log                    re-check every link, every stored attestation, the latest head
+qed-worker archive-native-release <release-id> --retain-until <RFC 3339 timestamp>
 qed-worker ingest-catalogue --repo … --feed … --source-id … --environment … --layout …
 qed-worker ingest-releases …             a library's release tags as projects
 qed-worker ingest-reservoir --index …    every buildable, OSI-licensed package version
@@ -38,6 +39,34 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 ```
 
 `qed-verify run` exits 0 on pass, 1 on fail and 3 on fault.
+
+## Archive a published native release
+
+Run `archive-native-release` in a dedicated archive job after publication commits. The job reads
+the canonical sealed attestation for the release's exact verification and frozen source revision.
+The receipt names the release, verification, attestation seal, stored-byte digest, bucket, key,
+version and originally recorded expiry (`retain_until`). The job reads back the bytes and
+requires COMPLIANCE retention through the supplied date before it records the receipt. The
+command output also reports the exact version's current expiry (`observed_retain_until`).
+A retry reads the version from the receipt. A later expiry remains valid and leaves the original
+receipt intact. Native publication continues independently of this command.
+
+Each release has one database receipt. The archive normally reuses an existing version at the
+content-addressed key. Hetzner does not support conditional PUT on versioned buckets. An upload
+can finish after an ambiguous timeout and after a retry has found the key absent. Both attempts
+can then create identical locked versions. Check the key's versions after a timeout before
+retrying. Extra versions incur storage charges and remain locked through their own expiry.
+Use the version in the receipt for restore.
+
+- `QED_ARCHIVE_DATABASE_URL` uses a role with SELECT on `native_public_release_evidence` and SELECT
+  and INSERT on `native_evidence_archive_receipts`. Grant the role access to these relations and
+  their schema. It needs no access to candidates, private runs, logs, exports or account data.
+- `QED_ARCHIVE_BUCKET`, `QED_ARCHIVE_ENDPOINT` (an HTTPS origin) and `QED_ARCHIVE_REGION` identify
+  the dedicated final evidence bucket. The bucket needs versioning and default COMPLIANCE
+  retention. The command copies only the committed release attestation to its SHA-256 key.
+- `QED_ARCHIVE_ACCESS_KEY_ID` and `QED_ARCHIVE_SECRET_ACCESS_KEY` identify a dedicated archive
+  writer. It needs exact-key listing under `sha256/`, object creation, object and version reads,
+  and retention reads. Keep policy changes, retention writes and deletion outside this role.
 
 ## Configuration of `qed-worker`
 
@@ -119,7 +148,18 @@ the bytes read from its recorded object version.
 | `qed_run_seconds` | histogram | |
 | `qed_step_seconds` | histogram | `kind`, `verdict` |
 | `qed_jobs` | gauge | `kind`, `state` |
+| `qed_queue_oldest_queued_seconds` | gauge | |
+| `qed_queue_snapshot_unixtime_seconds` | gauge | |
 | `qed_log_head_seq` | gauge | |
+| `qed_log_head_signed_timestamp_seconds` | gauge | |
+| `qed_log_oldest_unsigned_timestamp_seconds` | gauge | |
+
+Queue metrics cover cost classes with a positive `QED_CLASSES` slot count. The oldest queued
+job's age starts when it becomes eligible to run. The age is zero when no jobs are ready.
+The worker refreshes queue and log metrics every 30 seconds. The snapshot timestamp is the
+start of the last successful refresh. A failed refresh leaves that timestamp in place.
+The signed head timestamp is zero before the first head is signed. The oldest unsigned entry
+timestamp is zero when the latest signed head covers the entire log or the log is empty.
 
 Alerts to add in `stubbi/cloud`: no head signed for two intervals; `qed_jobs{state="queued"}`
 growing for an hour with no `qed_runs_total` increase; a run share of `fault` above 20 % over an

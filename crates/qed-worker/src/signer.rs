@@ -24,7 +24,6 @@ pub async fn sign_and_anchor(app: &App) -> anyhow::Result<Option<u64>> {
     if latest.as_ref().map(|h| h.seq) != Some(head.seq) {
         let h = signer.sign_head(head.seq, &head.entry_sha256);
         if dblog::insert_head(&app.pool, &h).await? {
-            crate::metrics::head_signed(h.seq);
             tracing::info!(seq = h.seq, head = %h.head, key = %h.key_id, "signed the log head");
             signed = Some(h.seq);
         }
