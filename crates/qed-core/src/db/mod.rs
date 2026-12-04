@@ -162,4 +162,3 @@ pub(crate) mod testdb {
             .expect("an unknown later migration does not stop the start");
     }
 }
-

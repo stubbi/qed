@@ -38,7 +38,10 @@ fn db_error(error: accounts::Error) -> ApiError {
             "That account name is already in use.",
             "Choose another name or sign in to your existing account.",
         ),
-        error => ApiError::bad_request(error.to_string(), "Review the account details and try again."),
+        error => ApiError::bad_request(
+            error.to_string(),
+            "Review the account details and try again.",
+        ),
     }
 }
 
@@ -48,12 +51,21 @@ fn random_secret(prefix: &str) -> Result<String, ApiError> {
     Ok(format!("{prefix}{}", hex::encode(bytes)))
 }
 
-fn limit(state: &AppState, headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> Result<(), ApiError> {
+fn limit(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+) -> Result<(), ApiError> {
     workspace::verify_origin(state, headers)?;
     let ip = client_ip(headers, peer, state.cfg.trust_proxy);
-    let decision = state.limiter.hit(ratelimit::SUBMIT, &format!("account:{ip}"));
+    let decision = state
+        .limiter
+        .hit(ratelimit::SUBMIT, &format!("account:{ip}"));
     if !decision.allowed {
-        return Err(ApiError::limited(&decision, "account access attempts an hour"));
+        return Err(ApiError::limited(
+            &decision,
+            "account access attempts an hour",
+        ));
     }
     Ok(())
 }
@@ -66,8 +78,13 @@ fn password_problem(password: &str) -> Option<ApiError> {
         ));
     }
     let lower = password.to_lowercase();
-    if ["123456789012345", "passwordpassword", "qwertyuiopasdfgh", "letmeinletmeinletmein"]
-        .contains(&lower.as_str())
+    if [
+        "123456789012345",
+        "passwordpassword",
+        "qwertyuiopasdfgh",
+        "letmeinletmeinletmein",
+    ]
+    .contains(&lower.as_str())
         || password.chars().all(|c| Some(c) == password.chars().next())
     {
         return Some(ApiError::bad_request(
@@ -79,7 +96,10 @@ fn password_problem(password: &str) -> Option<ApiError> {
 }
 
 // Holding the permit inside the blocking task bounds memory even when a client disconnects.
-async fn password_hash(password: String, expected: Option<String>) -> Result<(String, bool), ApiError> {
+async fn password_hash(
+    password: String,
+    expected: Option<String>,
+) -> Result<(String, bool), ApiError> {
     let permit = HASH_SLOTS.try_acquire().map_err(|_| unavailable())?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -93,7 +113,9 @@ async fn password_hash(password: String, expected: Option<String>) -> Result<(St
         let mut salt = [0; 16];
         getrandom::fill(&mut salt).map_err(|_| unavailable())?;
         let salt = SaltString::encode_b64(&salt).map_err(|_| unavailable())?;
-        let encoded = argon.hash_password(password.as_bytes(), &salt).map_err(|_| unavailable())?;
+        let encoded = argon
+            .hash_password(password.as_bytes(), &salt)
+            .map_err(|_| unavailable())?;
         Ok((encoded.to_string(), false))
     })
     .await
@@ -104,10 +126,14 @@ async fn verify(state: &AppState, name: &str, password: String) -> Result<Creden
     if password.len() > 512 {
         return Err(invalid_credentials());
     }
-    let credentials = accounts::credentials(&state.db, name).await.map_err(db_error)?;
+    let credentials = accounts::credentials(&state.db, name)
+        .await
+        .map_err(db_error)?;
     let expected = credentials.as_ref().map(|c| c.password_hash.clone());
     let (_, valid) = password_hash(password, expected).await?;
-    credentials.filter(|_| valid).ok_or_else(invalid_credentials)
+    credentials
+        .filter(|_| valid)
+        .ok_or_else(invalid_credentials)
 }
 
 fn invalid_credentials() -> ApiError {
@@ -141,7 +167,11 @@ struct AccountPage {
 
 fn form(state: &AppState, recovery: bool, name: String, error: Option<ApiError>) -> Response {
     let path = if recovery { RECOVER } else { REGISTER };
-    let title = if recovery { "Recover your account" } else { "Create your QED account" };
+    let title = if recovery {
+        "Recover your account"
+    } else {
+        "Create your QED account"
+    };
     let status = error.as_ref().map_or(StatusCode::OK, |e| e.status);
     html_status(
         &AccountPage {
@@ -183,7 +213,12 @@ async fn signed_in(
     )
     .await
     .map_err(db_error)?;
-    Ok(workspace::cookie_response(state, response, &secret, 8 * 60 * 60))
+    Ok(workspace::cookie_response(
+        state,
+        response,
+        &secret,
+        8 * 60 * 60,
+    ))
 }
 
 pub(crate) async fn register(
@@ -224,10 +259,17 @@ pub(crate) async fn login(
         let name = input.name.trim().to_ascii_lowercase();
         let credentials = verify(&state, &name, input.password).await?;
         let destination = input.draft.map_or_else(
-            || "/workspace".into(), |id| format!("/workspace/drafts/{id}"),
+            || "/workspace".into(),
+            |id| format!("/workspace/drafts/{id}"),
         );
-        signed_in(&state, &headers, credentials.owner_id, &credentials.password_hash,
-            Redirect::to(&destination).into_response()).await
+        signed_in(
+            &state,
+            &headers,
+            credentials.owner_id,
+            &credentials.password_hash,
+            Redirect::to(&destination).into_response(),
+        )
+        .await
     }
     .await;
     result.unwrap_or_else(|error| workspace::browser_error(&state, "/workspace", error))
@@ -303,10 +345,18 @@ pub(crate) async fn settings(State(state): State<Shared>, headers: HeaderMap) ->
         let Some(owner) = workspace::account(&state, &headers).await? else {
             return Ok(Redirect::to("/workspace").into_response());
         };
-        let tokens = accounts::tokens(&state.db, owner.id).await.map_err(db_error)?;
+        let tokens = accounts::tokens(&state.db, owner.id)
+            .await
+            .map_err(db_error)?;
         Ok(html_status(
             &TokensPage {
-                meta: Meta::new(&state, SETTINGS, "Account access", "Manage QED access tokens.").noindex(),
+                meta: Meta::new(
+                    &state,
+                    SETTINGS,
+                    "Account access",
+                    "Manage QED access tokens.",
+                )
+                .noindex(),
                 chrome: Chrome::new(&state, "submit", vec![]),
                 name: owner.name,
                 tokens,
@@ -314,7 +364,8 @@ pub(crate) async fn settings(State(state): State<Shared>, headers: HeaderMap) ->
             Some("noindex, nofollow"),
             StatusCode::OK,
         ))
-    }.await;
+    }
+    .await;
     result.unwrap_or_else(|error| workspace::browser_error(&state, SETTINGS, error))
 }
 
@@ -354,10 +405,15 @@ pub(crate) async fn revoke_token(
 ) -> Response {
     let result = async {
         workspace::verify_origin(&state, &headers)?;
-        let owner: Account = workspace::account(&state, &headers).await?.ok_or_else(invalid_credentials)?;
-        accounts::revoke_token(&state.db, owner.id, id).await.map_err(db_error)?;
+        let owner: Account = workspace::account(&state, &headers)
+            .await?
+            .ok_or_else(invalid_credentials)?;
+        accounts::revoke_token(&state.db, owner.id, id)
+            .await
+            .map_err(db_error)?;
         Ok(Redirect::to(SETTINGS).into_response())
-    }.await;
+    }
+    .await;
     result.unwrap_or_else(|error| workspace::browser_error(&state, SETTINGS, error))
 }
 
@@ -374,13 +430,26 @@ pub(crate) async fn replace_recovery(
 ) -> Response {
     let result = async {
         limit(&state, &headers, peer)?;
-        let owner = workspace::account(&state, &headers).await?.ok_or_else(invalid_credentials)?;
+        let owner = workspace::account(&state, &headers)
+            .await?
+            .ok_or_else(invalid_credentials)?;
         let credentials = verify(&state, &owner.name, input.password).await?;
         let recovery = random_secret("qed_recovery_")?;
-        accounts::replace_recovery(&state.db, owner.id, &credentials.password_hash,
-            &qed_core::sha256_hex(recovery.as_bytes())).await.map_err(db_error)?;
-        Ok(secret_page(&state, "Save your replacement recovery code", &recovery,
-            "Save this replacement code in your password manager. It takes effect now."))
-    }.await;
+        accounts::replace_recovery(
+            &state.db,
+            owner.id,
+            &credentials.password_hash,
+            &qed_core::sha256_hex(recovery.as_bytes()),
+        )
+        .await
+        .map_err(db_error)?;
+        Ok(secret_page(
+            &state,
+            "Save your replacement recovery code",
+            &recovery,
+            "Save this replacement code in your password manager. It takes effect now.",
+        ))
+    }
+    .await;
     result.unwrap_or_else(|error| workspace::browser_error(&state, SETTINGS, error))
 }

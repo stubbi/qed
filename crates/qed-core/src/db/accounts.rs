@@ -152,10 +152,12 @@ pub async fn recover(
     let Some(owner) = owner else {
         return Ok(false);
     };
-    sqlx::query("update native_tokens set revoked_at = now() where owner_id = $1 and revoked_at is null")
-        .bind(owner)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "update native_tokens set revoked_at = now() where owner_id = $1 and revoked_at is null",
+    )
+    .bind(owner)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(true)
 }

@@ -57,7 +57,12 @@ pub(crate) async fn uncached(request: Request, next: Next) -> Response {
     private(next.run(request).await)
 }
 
-pub(crate) fn cookie_response(state: &AppState, response: Response, secret: &str, age: i64) -> Response {
+pub(crate) fn cookie_response(
+    state: &AppState,
+    response: Response,
+    secret: &str,
+    age: i64,
+) -> Response {
     let mut response = private(response);
     let secure = if state.cfg.origin.starts_with("https://") {
         "; Secure"
@@ -475,4 +480,3 @@ pub(crate) async fn publish(
         },
     }
 }
-
