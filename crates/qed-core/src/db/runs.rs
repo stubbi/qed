@@ -145,8 +145,13 @@ pub async fn mark_live_log_truncated(pool: &PgPool, run: Uuid, idx: u32) -> anyh
 pub async fn step_finished(pool: &PgPool, run: Uuid, s: &StepRecord) -> anyhow::Result<()> {
     let log = s.log.as_ref();
     let incomplete = s.outputs.get("log_incomplete").and_then(|v| v.as_bool()) == Some(true);
-    let truncated = incomplete.then_some(true).or_else(|| log.map(|l| l.truncated));
-    let stream_sha256 = log.map(|l| l.stream_sha256.as_str()).filter(|s| !s.is_empty());
+    let truncated = incomplete
+        .then_some(true)
+        .or_else(|| log.map(|l| l.truncated));
+    let stream_sha256 = log
+        .filter(|_| !incomplete)
+        .map(|l| l.stream_sha256.as_str())
+        .filter(|s| !s.is_empty());
     sqlx::query(
         "insert into run_steps (run_id, idx, name, kind, state, command, image, sandbox, started_at, finished_at, wall_ms, cpu_ms,
                                 peak_memory_bytes, exit_code, signal, verdict, counts, reason, log_sha256, log_bytes,

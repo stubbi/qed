@@ -127,6 +127,13 @@ fn log_incomplete(step: &serde_json::Value) -> bool {
     step["outputs"]["log_incomplete"] == true
 }
 
+fn full_log_bytes(step: &serde_json::Value, log: Option<&serde_json::Value>) -> Option<i64> {
+    if log_incomplete(step) {
+        return None;
+    }
+    ji64(step, "log_bytes").or_else(|| log.and_then(|l| ji64(l, "bytes")))
+}
+
 fn step_from(index: usize, v: &serde_json::Value) -> Step {
     let key = jstr(v, "key")
         .or_else(|| jstr(v, "step"))
@@ -167,7 +174,7 @@ fn step_from(index: usize, v: &serde_json::Value) -> Step {
         exit_code: ji64(v, "exit_code"),
         image_digest: jstr(v, "image_digest").or_else(|| jstr(v, "image")),
         command: jstr(v, "command"),
-        log_bytes: ji64(v, "log_bytes").or_else(|| log.and_then(|l| ji64(l, "bytes"))),
+        log_bytes: full_log_bytes(v, log),
         log_sha256: jstr(v, "log_sha256").or_else(|| log.and_then(|l| jstr(l, "sha256"))),
         log_truncated: log_incomplete(v)
             || v.get("log_truncated")
@@ -244,7 +251,7 @@ fn engine_step(index: usize, run: Option<Uuid>, v: &serde_json::Value) -> Step {
         exit_code: ji64(v, "exit_code"),
         image_digest: jstr(v, "image"),
         command: command.filter(|c| !c.is_empty()),
-        log_bytes: ji64(v, "log_bytes").or_else(|| log.and_then(|l| ji64(l, "bytes"))),
+        log_bytes: full_log_bytes(v, log),
         log_sha256: jstr(v, "log_sha256").or_else(|| log.and_then(|l| jstr(l, "sha256"))),
         log_truncated: log_incomplete(v)
             || v.get("log_truncated")
@@ -383,11 +390,6 @@ pub async fn step_log(
     step: &Step,
     attestation: &serde_json::Value,
 ) -> Result<Option<StepLog>, sqlx::Error> {
-    let full_bytes = if log_incomplete(&step.raw) {
-        None
-    } else {
-        step.log_bytes
-    };
     if let (Some(run), Some(idx)) = (step.run, step.ordinal) {
         if step.status == StepStatus::Running || step.log_sha256.is_none() {
             // Older abandoned runs can still hold chunks written before the live write cap.
@@ -433,7 +435,7 @@ pub async fn step_log(
                     return Ok(Some(StepLog {
                         text: String::from_utf8_lossy(&bytes).into_owned(),
                         truncated: step.log_truncated,
-                        full_bytes,
+                        full_bytes: step.log_bytes,
                     }));
                 }
                 Err(e) => {
@@ -451,7 +453,7 @@ pub async fn step_log(
         return Ok(Some(StepLog {
             text,
             truncated: step.log_truncated,
-            full_bytes,
+            full_bytes: step.log_bytes,
         }));
     }
     if step.index == 1

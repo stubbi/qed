@@ -99,20 +99,21 @@ async fn a_running_run_reads_over_rest_and_mcp() {
     )
     .await
     .expect("step 1 finished");
-    let terminal_flag: bool = sqlx::query_scalar(
-        "select log_truncated from run_steps where run_id = $1 and idx = 0",
-    )
-    .bind(run)
-    .fetch_one(pool)
-    .await
-    .expect("terminal truncation flag");
+    let terminal_flag: bool =
+        sqlx::query_scalar("select log_truncated from run_steps where run_id = $1 and idx = 0")
+            .bind(run)
+            .fetch_one(pool)
+            .await
+            .expect("terminal truncation flag");
     assert!(terminal_flag);
     // Older rows can have an incomplete attestation with an inconsistent live flag.
-    sqlx::query("update run_steps set log_truncated = false where run_id = $1 and idx = 0")
-        .bind(run)
-        .execute(pool)
-        .await
-        .expect("stale live flag");
+    sqlx::query(
+        "update run_steps set log_truncated = false, log_bytes = 1048576 where run_id = $1 and idx = 0",
+    )
+    .bind(run)
+    .execute(pool)
+    .await
+    .expect("stale live flag");
     dbruns::step_started(
         pool,
         run,
@@ -181,6 +182,8 @@ async fn a_running_run_reads_over_rest_and_mcp() {
         !page.body.contains("class=\"strip"),
         "a strip of kernels not run yet"
     );
+    assert!(page.body.contains("QED kept only part of this log."));
+    assert!(!page.body.contains("The full log was"));
     let log = a
         .req(
             "GET",

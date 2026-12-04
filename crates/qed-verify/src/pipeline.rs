@@ -379,13 +379,29 @@ impl<'a> Recorder<'a> {
                         ),
                     )
                 } else {
-                    classify(&o, &head, &self.ctx.work)
+                    let recent;
+                    let diagnostic = if kind == StepKind::Compare {
+                        recent = capture.recent(256 * 1024);
+                        if capture.total() > recent.len() as u64 {
+                            // The cut can fall in the middle of a diagnostic line.
+                            recent
+                                .iter()
+                                .position(|&byte| byte == b'\n')
+                                .map_or(&[][..], |newline| &recent[newline + 1..])
+                        } else {
+                            recent.as_slice()
+                        }
+                    } else {
+                        head.as_slice()
+                    };
+                    classify(&o, diagnostic, &self.ctx.work)
                 };
                 (o, v, r)
             }
             Err(e) => (
                 Outcome {
                     log_incomplete: true,
+                    log_transport_interrupted: true,
                     ..Outcome::default()
                 },
                 StepVerdict::Fault,
@@ -397,7 +413,7 @@ impl<'a> Recorder<'a> {
             outputs.insert("log_incomplete".into(), json!(true));
             if let Some(log) = &mut log {
                 let observed_sha256 = std::mem::take(&mut log.stream_sha256);
-                outputs.insert("log_capture_sha256".into(), json!(observed_sha256));
+                outputs.insert("log_capture_digest".into(), json!(observed_sha256));
             }
         }
         if log.is_none() {
@@ -576,8 +592,8 @@ fn classify_kernel(o: &Outcome, head: &[u8], _work: &Path) -> (StepVerdict, Stri
 
 /// `lake comparator` exits 1 for a rejection and for its own failures alike; its last `error:` line
 /// says which.
-fn classify_comparator(o: &Outcome, head: &[u8], _work: &Path) -> (StepVerdict, String) {
-    let text = String::from_utf8_lossy(head);
+fn classify_comparator(o: &Outcome, tail: &[u8], _work: &Path) -> (StepVerdict, String) {
+    let text = String::from_utf8_lossy(tail);
     let last_error = text
         .lines()
         .rev()
@@ -588,7 +604,7 @@ fn classify_comparator(o: &Outcome, head: &[u8], _work: &Path) -> (StepVerdict, 
         .collect::<String>();
     match o.exit_code {
         Some(0) => (StepVerdict::Ok, String::new()),
-        Some(1) if o.log_incomplete => (
+        Some(1) if o.log_transport_interrupted => (
             StepVerdict::Fault,
             "the comparator's incomplete log could not distinguish a rejection from a fault".into(),
         ),
@@ -601,6 +617,10 @@ fn classify_comparator(o: &Outcome, head: &[u8], _work: &Path) -> (StepVerdict, 
                 "QED's export of the statement lacks a constant the comparator needs: {last_error}"
             ),
         ),
+        Some(1) if o.log_incomplete && !comparator_rejected(&last_error) => (
+            StepVerdict::Fault,
+            "the comparator did not report a recognized rejection in its retained log".into(),
+        ),
         Some(1) if last_error.is_empty() => (
             StepVerdict::Rejected,
             "comparator rejected the solution".into(),
@@ -611,6 +631,25 @@ fn classify_comparator(o: &Outcome, head: &[u8], _work: &Path) -> (StepVerdict, 
             format!("comparator could not run (exit {other:?}): {last_error}"),
         ),
     }
+}
+
+fn comparator_rejected(line: &str) -> bool {
+    let Some(detail) = line.strip_prefix("error: ") else {
+        return false;
+    };
+    detail == "Lean default exited with 1"
+        || [
+            "Challenge and solution constant kind don't match:",
+            "Challenge and solution theorem statement do not match:",
+            "Const does not match between challenge and target ",
+            "Const not found in solution",
+            "Constant not found in solution ",
+            "Illegal axiom detected:",
+            "Solution constant is not a definition:",
+            "Solution constant is not a theorem:",
+        ]
+        .iter()
+        .any(|prefix| detail.starts_with(*prefix))
 }
 
 fn classify_export(o: &Outcome, head: &[u8], work: &Path) -> (StepVerdict, String) {
@@ -2919,6 +2958,23 @@ mod tests {
         };
         assert_eq!(
             classify_comparator(&incomplete, b"", Path::new("/")).0,
+            StepVerdict::Fault
+        );
+        let rejection = b"error: Lean default exited with 1\n";
+        assert_eq!(
+            classify_comparator(&incomplete, rejection, Path::new("/")).0,
+            StepVerdict::Rejected
+        );
+        assert_eq!(
+            classify_comparator(&incomplete, b"error: failed to load export\n", Path::new("/")).0,
+            StepVerdict::Fault
+        );
+        let interrupted = Outcome {
+            log_transport_interrupted: true,
+            ..incomplete
+        };
+        assert_eq!(
+            classify_comparator(&interrupted, rejection, Path::new("/")).0,
             StepVerdict::Fault
         );
         assert_eq!(run(Some(2), None, "").0, StepVerdict::Fault);

@@ -335,9 +335,9 @@ async fn authoritative_capture_does_not_wait_for_live_storage() -> Result<()> {
         assert_eq!(log.sha256, digest);
         if incomplete {
             assert_eq!(build.outputs["log_incomplete"], true);
-            assert_eq!(build.outputs["log_capture_sha256"], digest);
+            assert_eq!(build.outputs["log_capture_digest"], digest);
             let encoded = serde_json::to_value(log)?;
-            assert!(encoded.get("stream_sha256").is_none());
+            assert_eq!(encoded["stream_sha256"], "");
             let decoded = serde_json::from_value::<qed_core::run::LogRef>(encoded)?;
             assert!(decoded.stream_sha256.is_empty());
         } else {

@@ -73,8 +73,7 @@ pub struct LogRef {
     pub stored_bytes: u64,
     /// True when the stored log was cut; it then holds an explicit `[qed: … bytes dropped …]` marker.
     pub truncated: bool,
-    /// SHA-256 of the full stream when QED can establish complete capture.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    /// SHA-256 of the full stream, or empty when QED cannot establish completeness.
     pub stream_sha256: String,
 }
 

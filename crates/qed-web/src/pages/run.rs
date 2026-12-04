@@ -541,9 +541,7 @@ pub async fn step_log_txt(
         };
         let mut body = render::strip_ansi(&log.text);
         if log.truncated {
-            body.push_str(
-                "\n[QED kept only part of this log. The rest was cut when the run was sealed.]\n",
-            );
+            body.push_str("\n[QED kept only part of this log.]\n");
         }
         let fname = format!("qed-{}-step-{n}.log", util::short(&v.id.to_string(), 8));
         Ok((

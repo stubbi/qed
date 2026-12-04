@@ -60,6 +60,8 @@ pub struct Outcome {
     pub peak_memory_bytes: u64,
     /// The log may omit bytes from the original output stream.
     pub log_incomplete: bool,
+    /// Transport failed before EOF, so the final diagnostics may also be missing.
+    pub log_transport_interrupted: bool,
     /// Set when the sandbox itself could not be started (bubblewrap's own error).
     pub sandbox_error: Option<String>,
 }
@@ -768,6 +770,7 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         peak_memory_bytes = peak_memory_bytes.max(v["peak_memory_bytes"].as_u64().unwrap_or(0));
     }
     drop(stats_dir);
+    let log_incomplete = !streams_closed || read_failed.load(std::sync::atomic::Ordering::Relaxed);
     Ok(Outcome {
         exit_code,
         signal,
@@ -775,7 +778,8 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         wall_ms,
         cpu_ms,
         peak_memory_bytes,
-        log_incomplete: !streams_closed || read_failed.load(std::sync::atomic::Ordering::Relaxed),
+        log_incomplete,
+        log_transport_interrupted: log_incomplete,
         sandbox_error,
     })
 }

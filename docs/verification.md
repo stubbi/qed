@@ -186,11 +186,12 @@ the live chunks are deleted, and the step row keeps the digest and sizes.
 A log is capped at 4 MiB of head and 1 MiB of tail. What is dropped is replaced by one marker line,
 `[qed: log truncated: N bytes dropped here; …]`, and the step records the size before and after the
 cap. A complete capture includes the full-stream SHA-256. A transport interruption or a capture
-from the Kubernetes pod log API records `log_incomplete` and `log_capture_sha256`, the SHA-256 of
-the observed bytes before the cap. The pod log API can start after rotation, even when it reaches
-EOF. The log endpoint marks such captures truncated and omits the original byte count. Step
-verdicts still come from the process and verification checks. An incomplete comparator log makes
-an ambiguous exit code a verifier fault. Storage is behind the `BlobStore` port: a local
+from the Kubernetes pod log API records `log_incomplete` and `log_capture_digest`, the SHA-256 of
+the observed bytes before the cap. `stream_sha256` is empty in this case. The pod log API can start
+after rotation, even when it reaches EOF. The log endpoint marks such captures truncated and omits
+the original byte count. A comparator rejection can use the recognized final diagnostic from a
+retained stream that reached EOF. An ambiguous comparator exit is a verifier fault. Storage is
+behind the `BlobStore` port: a local
 directory (`LocalBlobStore`) and S3-compatible storage (`S3BlobStore`, via `object_store`).
 
 ## Sandboxes
