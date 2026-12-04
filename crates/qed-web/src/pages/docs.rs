@@ -13,6 +13,7 @@ use crate::util;
 
 // Set after the signed release and its anonymous downloads have been checked.
 const PUBLISHED_CLI_VERSION: Option<&str> = None;
+const FIXTURE_CLI_VERSION: &str = "0.0.0-fixture";
 
 struct PublishedCli {
     version: &'static str,
@@ -28,7 +29,13 @@ struct CliPage {
 }
 
 pub async fn cli(State(st): State<Shared>) -> Response {
-    let release = PUBLISHED_CLI_VERSION.map(|version| PublishedCli {
+    let fixture = !st.cfg.production && st.has_fixtures();
+    let version = if fixture {
+        Some(FIXTURE_CLI_VERSION)
+    } else {
+        PUBLISHED_CLI_VERSION
+    };
+    let release = version.map(|version| PublishedCli {
         version,
         assets: format!("https://github.com/stubbi/qed/releases/download/cli-v{version}"),
     });
@@ -47,7 +54,7 @@ pub async fn cli(State(st): State<Shared>) -> Response {
     }));
     html(
         &CliPage {
-            meta,
+            meta: if fixture { meta.noindex() } else { meta },
             chrome: Chrome::new(&st, "", vec![]),
             release,
         },

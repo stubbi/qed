@@ -174,6 +174,11 @@ is empty, the page directs researchers to browser submission. The downloadable
 archive signature proves its origin and integrity and is separate from OS
 publisher signing.
 
+The development fixture shows the full download and install page before assets
+exist. The browser check visits `/cli` at 390 and 1280 pixels in light and dark
+mode. Run it on the held deployment again with the real release pin before
+announcing availability.
+
 ## qed-verify, the second step
 
 The verifier image is not published yet. The `engine` branch defines it in
