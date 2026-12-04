@@ -219,15 +219,19 @@ pub async fn upsert_candidate(pool: &PgPool, c: &NewCandidate) -> anyhow::Result
         .bind(&c.external_id)
         .fetch_optional(&mut *tx)
         .await?;
+    let skip = c.payload["skip"].as_str();
+    let disposition = if skip.is_some() { "skipped" } else { "new" };
     let (id, needs_run) = match existing {
         Some(r) => {
             let id: Uuid = r.try_get("id")?;
             let payload: Value = r.try_get("payload")?;
             let state: String = r.try_get("state")?;
             if payload != c.payload {
-                sqlx::query("update candidates set payload = $2, state = 'new', reason = null, updated_at = now() where id = $1")
+                sqlx::query("update candidates set payload = $2, state = $3, reason = $4, updated_at = now() where id = $1")
                     .bind(id)
                     .bind(&c.payload)
+                    .bind(disposition)
+                    .bind(skip)
                     .execute(&mut *tx)
                     .await?;
                 (id, true)
@@ -237,13 +241,16 @@ pub async fn upsert_candidate(pool: &PgPool, c: &NewCandidate) -> anyhow::Result
         }
         None => {
             let r = sqlx::query(
-                "insert into candidates (source_id, external_id, kind, project_id, payload) values ($1, $2, $3, $4, $5) returning id",
+                "insert into candidates (source_id, external_id, kind, project_id, payload, state, reason)
+                 values ($1, $2, $3, $4, $5, $6, $7) returning id",
             )
             .bind(&c.source_id)
             .bind(&c.external_id)
             .bind(&c.kind)
             .bind(c.project_id)
             .bind(&c.payload)
+            .bind(disposition)
+            .bind(skip)
             .fetch_one(&mut *tx)
             .await?;
             (r.try_get("id")?, true)
@@ -259,7 +266,7 @@ pub async fn upsert_candidate(pool: &PgPool, c: &NewCandidate) -> anyhow::Result
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok((id, needs_run))
+    Ok((id, needs_run && skip.is_none()))
 }
 
 /// Move a candidate along its lifecycle: new → queued → running → verified / failed / fault.
@@ -278,34 +285,90 @@ pub async fn set_candidate_state<'e, E: sqlx::PgExecutor<'e>>(
     Ok(())
 }
 
-/// The environment of the candidate's latest QED pass, if it ever passed: the environment its
-/// listing and its state belong to. A run in any other environment is another check
-/// (docs/verification.md, "Re-verification").
+/// The inputs a verify job was queued to check. Generation zero covers jobs and records from
+/// before input generations were introduced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CandidateInput {
+    pub id: Uuid,
+    pub generation: i64,
+}
+
+impl CandidateInput {
+    pub fn initial(id: Uuid) -> Self {
+        Self { id, generation: 0 }
+    }
+}
+
+/// Lock the row that ingest updates so a projection can only change while its inputs are current.
+pub(super) async fn lock_candidate_input(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    input: CandidateInput,
+) -> anyhow::Result<(String, bool)> {
+    Ok(sqlx::query_as(
+        "select visibility, input_generation = $2 and state not in ('skipped', 'parked')
+         from candidates where id = $1 for update",
+    )
+    .bind(input.id)
+    .bind(input.generation)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// The environment of the latest QED pass for these inputs. A check in another environment adds
+/// evidence without moving the current listing.
 pub async fn pass_environment<'e, E: sqlx::PgExecutor<'e>>(
     exec: E,
-    candidate: Uuid,
+    input: CandidateInput,
 ) -> anyhow::Result<Option<String>> {
     Ok(sqlx::query_scalar(
         "select environment_id from verifications
-         where candidate_id = $1 and result = 'pass' and runner = 'qed' and environment_id is not null
+         where candidate_id = $1 and candidate_input_generation = $2
+           and result = 'pass' and runner = 'qed' and environment_id is not null
          order by finished_at desc limit 1",
     )
-    .bind(candidate)
+    .bind(input.id)
+    .bind(input.generation)
     .fetch_optional(exec)
     .await?)
 }
 
-/// A run of the candidate in `environment` starts: the candidate becomes `running`, unless it
-/// passed in another environment. Such a run changes neither its state nor its listing, so a
-/// sweep never leaves it `running` (COR3-01). Returns whether the run is elsewhere.
-pub async fn begin_run(pool: &PgPool, candidate: Uuid, environment: &str) -> anyhow::Result<bool> {
-    let elsewhere = pass_environment(pool, candidate)
+/// Start a run if these inputs are still runnable. `None` means the job was superseded or its
+/// candidate is skipped or parked. Otherwise return whether the run is in another environment.
+pub async fn begin_run(
+    pool: &PgPool,
+    input: CandidateInput,
+    environment: &str,
+) -> anyhow::Result<Option<bool>> {
+    let mut tx = pool.begin().await?;
+    let (_, current) = lock_candidate_input(&mut tx, input).await?;
+    if !current {
+        return Ok(None);
+    }
+    let elsewhere = pass_environment(&mut *tx, input)
         .await?
         .is_some_and(|e| e != environment);
     if !elsewhere {
-        set_candidate_state(pool, candidate, "running", None).await?;
+        set_candidate_state(&mut *tx, input.id, "running", None).await?;
     }
-    Ok(elsewhere)
+    tx.commit().await?;
+    Ok(Some(elsewhere))
+}
+
+pub async fn skip_candidate_input(
+    pool: &PgPool,
+    input: CandidateInput,
+    reason: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "update candidates set state = 'skipped', reason = $3, updated_at = now()
+         where id = $1 and input_generation = $2 and state not in ('skipped', 'parked')",
+    )
+    .bind(input.id)
+    .bind(input.generation)
+    .bind(reason)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Up to `size` candidates a listed theorem rests on, at random, each with the environment its
@@ -315,7 +378,8 @@ pub async fn sample_candidates(pool: &PgPool, size: i64) -> anyhow::Result<Vec<(
         "select c.id, v.environment_id from candidates c
          join lateral (select v.environment_id from theorems t
                        join verifications v on v.id = t.latest_verification_id
-                       where v.candidate_id = c.id and t.status in ('verified', 'conditional')
+                       where v.candidate_id = c.id and v.candidate_input_generation = c.input_generation
+                         and t.status in ('verified', 'conditional')
                          and v.environment_id is not null
                        limit 1) v on true
          where c.state = 'verified'
@@ -329,22 +393,22 @@ pub async fn sample_candidates(pool: &PgPool, size: i64) -> anyhow::Result<Vec<(
         .collect()
 }
 
-pub async fn candidate(
-    pool: &PgPool,
-    id: Uuid,
-) -> anyhow::Result<(String, String, String, Option<Uuid>, Value, String)> {
-    let r = sqlx::query("select source_id, external_id, kind, project_id, payload, state from candidates where id = $1")
-        .bind(id)
-        .fetch_one(pool)
-        .await?;
-    Ok((
-        r.try_get("source_id")?,
-        r.try_get("external_id")?,
-        r.try_get("kind")?,
-        r.try_get("project_id")?,
-        r.try_get("payload")?,
-        r.try_get("state")?,
-    ))
+#[derive(sqlx::FromRow)]
+pub struct Candidate {
+    pub external_id: String,
+    pub project_id: Option<Uuid>,
+    pub payload: Value,
+    pub state: String,
+    pub input_generation: i64,
+}
+
+pub async fn candidate(pool: &PgPool, id: Uuid) -> anyhow::Result<Candidate> {
+    Ok(sqlx::query_as(
+        "select external_id, project_id, payload, state, input_generation from candidates where id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// An entry of a source's catalogue: a problem, a section, a statement. It is a description, never a

@@ -139,6 +139,23 @@ pub async fn heartbeat(
     Ok(r.rows_affected() == 1)
 }
 
+/// Lock the job while recording its result, before taking the candidate lock. The lease
+/// reaper uses the same order to abandon the job and update its candidate.
+pub async fn lock_running(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+    worker: &str,
+) -> anyhow::Result<bool> {
+    let locked: Option<Uuid> = sqlx::query_scalar(
+        "select id from jobs where id = $1 and locked_by = $2 and state = 'running' for update",
+    )
+    .bind(id)
+    .bind(worker)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(locked.is_some())
+}
+
 /// Mark a job done, in the caller's transaction when it has one.
 pub async fn complete<'e, E: sqlx::PgExecutor<'e>>(
     exec: E,
@@ -198,12 +215,14 @@ const LEFT_BEHIND: &str = "with run as (
         where state = 'running' and job_id = $1
         returning id
      )
-     update candidates set
+     update candidates c set
         state = case when $3 then 'fault' else 'queued' end,
         reason = case when $3 then $2 else 'a run stopped and is tried again: ' || $2 end,
         updated_at = now()
-     where id::text = (select payload->>'candidate' from jobs where id = $1)
-       and state in ('queued', 'running')";
+     from jobs j
+     where j.id = $1 and c.id::text = j.payload->>'candidate'
+       and c.input_generation::text = coalesce(j.payload->>'input_generation', '0')
+       and c.state in ('queued', 'running')";
 
 /// Record a failed attempt: queued again after a backoff, or `failed` after the last attempt.
 pub async fn fail(pool: &PgPool, id: Uuid, worker: &str, error: &str) -> anyhow::Result<()> {
@@ -270,6 +289,7 @@ pub async fn release_expired(pool: &PgPool) -> anyhow::Result<u64> {
                reason = 'the worker stopped renewing its lease', updated_at = now()
             from released r
             where c.id::text = r.payload->>'candidate' and c.state in ('queued', 'running')
+              and c.input_generation::text = coalesce(r.payload->>'input_generation', '0')
             returning c.id
          )
          select count(*) from released",
@@ -585,6 +605,58 @@ mod tests {
                 .unwrap();
             assert_eq!(run_state, "abandoned");
         }
+    }
+
+    #[tokio::test]
+    async fn stale_job_failures_and_expired_leases_leave_newer_inputs_running() -> anyhow::Result<()>
+    {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return Ok(());
+        };
+        sqlx::query("insert into sources (id, name, kind) values ('s', 's', 'library')")
+            .execute(&pool)
+            .await?;
+        let kinds = ["verify".to_owned()];
+        let classes = ["M".to_owned()];
+        for expired in [false, true] {
+            let id: Uuid = sqlx::query_scalar(
+                "insert into candidates (source_id, external_id, kind, payload, state)
+                 values ('s', $1, 'build', '{}', 'running') returning id",
+            )
+            .bind(expired.to_string())
+            .fetch_one(&pool)
+            .await?;
+            let mut job = NewJob::new("verify", json!({"candidate": id, "input_generation": 0}));
+            job.max_attempts = 1;
+            let job = enqueue(&pool, job).await?;
+            assert_eq!(
+                claim(&pool, "w", &kinds, &classes, 60).await?.unwrap().id,
+                job
+            );
+            sqlx::query("update candidates set payload = '{\"spec\": \"changed\"}' where id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await?;
+            if expired {
+                sqlx::query(
+                    "update jobs set lease_expires_at = now() - interval '1 second' where id = $1",
+                )
+                .bind(job)
+                .execute(&pool)
+                .await?;
+                assert_eq!(release_expired(&pool).await?, 1);
+            } else {
+                fail(&pool, job, "w", "old inputs failed").await?;
+            }
+            let state: (String, i64) =
+                sqlx::query_as("select state, input_generation from candidates where id = $1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await?;
+            assert_eq!(state, ("running".into(), 1));
+        }
+        Ok(())
     }
 
     #[tokio::test]

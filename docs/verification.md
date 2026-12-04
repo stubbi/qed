@@ -640,6 +640,14 @@ A new run never edits an earlier one. What it changes is the listing:
   queues it, the worker that starts it and the record that ends it leave the state as it was. So
   the candidate's submission stays finished, and the sweeps keep picking the candidate.
 
+The verify job carries the candidate's input generation. Ingest advances that generation when it
+changes the payload. A run already in progress can still record its attestation after the candidate
+changes. The worker locks the candidate row before changing its listing or state and checks that
+the run used the current inputs. A failure takes back a listing only when its subject digest and
+environment match the pass behind that listing. Different explicit comparator sets have different
+subject digests. A source that withdraws all its selections leaves a skipped candidate and keeps
+the earlier evidence.
+
 ## Native source revisions
 
 A standalone QED revision carries one Lean file, an exact Lean toolchain pin and an optional
@@ -661,9 +669,12 @@ An attestation (`qed.attestation/v3`, `crates/qed-core/src/attestation.rs`) is c
 RFC 8785 rules for keys (sorted by UTF-16 code units) and strings, integers only, no floats. Its
 `attestation_sha256` is the SHA-256 of the canonical bytes with that field empty. It holds:
 
-- `subject` records a pair and its file hashes, a project at a repository commit and optional directory, or a native
-  revision. For a native revision it records the revision digest, toolchain, source file hash
-  and the hashes of the generated Lake configuration and manifest.
+- `subject` records a pair and its file hashes, a project at a repository commit and optional
+  directory, or a native revision. A project with explicitly selected comparators records their
+  relative paths in `comparators` as a sorted set, including when a step faults. With default
+  comparator discovery this field is omitted so earlier attestations keep their subject digests.
+  For a native revision the subject records the revision digest, toolchain, source file hash and
+  the hashes of the generated Lake configuration and manifest.
 - `environment`: id, toolchain, packages with revisions, kernel profile, image digests, the
   reference's SHA-256;
 - `tools`: every binary with its SHA-256;

@@ -4,7 +4,7 @@
 //! record without that field. The log chains these digests; nothing else about a verification is
 //! ever signed. The format is documented field by field in `docs/verification.md`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -54,6 +54,10 @@ pub struct ProjectSubject {
     /// the canonical form when absent, so attestations of root projects keep their digests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Explicit comparator configurations, relative to the project directory. An empty set
+    /// uses the default discovery rule and keeps the canonical shape of earlier attestations.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub comparators: BTreeSet<String>,
     /// The lean-toolchain file's content and the lake-manifest.json's SHA-256, as fetched (from
     /// the project's directory).
     pub toolchain_file: String,
@@ -395,6 +399,39 @@ pub(crate) mod tests {
         let mut b = a.clone();
         b.claim.axioms.push("sorryAx".into());
         assert!(!b.check_seal());
+    }
+
+    #[test]
+    fn a_project_subject_seals_the_explicit_comparator_set() -> anyhow::Result<()> {
+        let legacy = serde_json::json!({
+            "kind": "project", "source": "s", "external_id": "p", "repo": "https://github.com/o/p",
+            "commit": "sha", "toolchain_file": "leanprover/lean4:v4.36.0", "manifest_sha256": "hash"
+        });
+        let implicit: Subject = serde_json::from_value(legacy.clone())?;
+        assert_eq!(serde_json::to_value(&implicit)?, legacy);
+        assert_eq!(
+            implicit.digest()?,
+            canonical::sha256_of_serializable(&legacy)?
+        );
+
+        let explicit = |paths| -> anyhow::Result<Subject> {
+            let mut value = legacy.clone();
+            value["comparators"] = serde_json::json!(paths);
+            Ok(serde_json::from_value(value)?)
+        };
+        let a = explicit(vec!["z.json", "a.json", "z.json"])?;
+        let b = explicit(vec!["a.json", "z.json"])?;
+        assert_eq!(a.digest()?, b.digest()?);
+        assert_eq!(
+            serde_json::to_value(&a)?["comparators"],
+            serde_json::json!(["a.json", "z.json"])
+        );
+        assert_ne!(a.digest()?, explicit(vec!["a.json"])?.digest()?);
+        assert_ne!(
+            implicit.digest()?,
+            explicit(vec!["comparator.json"])?.digest()?
+        );
+        Ok(())
     }
 
     #[test]

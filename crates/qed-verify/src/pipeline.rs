@@ -2394,6 +2394,7 @@ async fn fetch_repository(
             repo: spec.repo.clone(),
             commit: spec.commit.clone(),
             path: spec.path.clone(),
+            comparators: spec.comparators.iter().cloned().collect(),
             toolchain_file,
             manifest_sha256,
         }),

@@ -4,6 +4,7 @@
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
+use super::registry::{self, CandidateInput};
 use crate::attestation::{Attestation, Subject};
 use crate::listing;
 use crate::log::Entry;
@@ -162,7 +163,7 @@ async fn insert_declarations(
 pub async fn record(
     tx: &mut Transaction<'_, Postgres>,
     run_id: Uuid,
-    candidate_id: Option<Uuid>,
+    candidate_input: Option<CandidateInput>,
     project_id: Option<Uuid>,
     attestation: &Attestation,
     declarations: &[DeclarationRow],
@@ -173,15 +174,20 @@ pub async fn record(
         "the attestation's seal does not hold"
     );
     let a = attestation;
-    let visibility: String = match candidate_id {
-        Some(c) => {
-            sqlx::query_scalar("select visibility from candidates where id = $1")
-                .bind(c)
-                .fetch_one(&mut **tx)
-                .await?
-        }
-        None => "public".into(),
+    let (visibility, current) = match candidate_input {
+        Some(input) => registry::lock_candidate_input(tx, input).await?,
+        None => ("public".into(), true),
     };
+    // Read the pass environment before inserting this verification. A stale run still gets
+    // its own sealed historical record, but only current inputs can change the projection.
+    let elsewhere = match candidate_input.filter(|_| current) {
+        Some(input) => registry::pass_environment(&mut **tx, input)
+            .await?
+            .is_some_and(|env| env != a.environment.id),
+        None => false,
+    };
+    let update_projection = current && !elsewhere;
+    let candidate_id = candidate_input.map(|input| input.id);
     anyhow::ensure!(
         !matches!(&a.subject, Subject::Source(_)) || visibility == "private",
         "native source evidence belongs to a private candidate"
@@ -191,7 +197,8 @@ pub async fn record(
             let r = sqlx::query(
                 "insert into builds (project_id, commit, environment_id, toolchain, manifest_sha256, visibility)
                  values ($1, $2, $3, $4, $5, $6)
-                 on conflict (project_id, commit, toolchain) do update set manifest_sha256 = excluded.manifest_sha256
+                 on conflict (project_id, commit, toolchain) do update set manifest_sha256 =
+                     case when $7 then excluded.manifest_sha256 else builds.manifest_sha256 end
                  returning id",
             )
             .bind(pid)
@@ -200,6 +207,7 @@ pub async fn record(
             .bind(&a.environment.toolchain)
             .bind(&p.manifest_sha256)
             .bind(&visibility)
+            .bind(current)
             .fetch_one(&mut **tx)
             .await?;
             Some(r.try_get("id")?)
@@ -228,8 +236,9 @@ pub async fn record(
     let vid: Uuid = sqlx::query_scalar(
         "insert into verifications (candidate_id, build_id, environment_id, verifier_version, started_at, finished_at, result,
                                     reason, kernels, stats, attestation, attestation_sha256, kind, runner, subject_sha256,
-                                    run_id, visibility)
-         values ($1, $2, $3, $4, $5::timestamptz, $6::timestamptz, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+                                    run_id, visibility, candidate_input_generation)
+         values ($1, $2, $3, $4, $5::timestamptz, $6::timestamptz, $7, $8, $9, $10, $11,
+                 $12, $13, $14, $15, $16, $17, $18)
          returning id",
     )
     .bind(candidate_id)
@@ -249,6 +258,7 @@ pub async fn record(
     .bind(a.subject.digest()?)
     .bind(run_id)
     .bind(&visibility)
+    .bind(candidate_input.map_or(0, |input| input.generation))
     .fetch_one(&mut **tx)
     .await?;
     // Each declaration is judged on its own (crate::listing); a run that did not pass judges none.
@@ -262,16 +272,6 @@ pub async fn record(
         .map(|d| (a.claim.result == RunResult::Pass).then(|| listing::judge(&d.axioms, &counted)))
         .collect();
     let ids = insert_declarations(tx, vid, declarations, &judgements).await?;
-    // A run in another environment than the one the candidate last passed in is another check:
-    // it is recorded and logged, and changes neither the listing nor the candidate (COR2-06,
-    // COR3-01). The worker leaves the candidate's state alone for it too
-    // (`registry::begin_run`).
-    let elsewhere = match candidate_id {
-        Some(c) => super::registry::pass_environment(&mut **tx, c)
-            .await?
-            .is_some_and(|env| env != a.environment.id),
-        None => false,
-    };
     let mut decl_ids: Vec<(&DeclarationRow, Uuid, &'static str)> = Vec::new();
     for ((d, id), j) in declarations.iter().zip(ids).zip(&judgements) {
         let status = j.as_ref().map(|j| j.status).unwrap_or("pending");
@@ -280,7 +280,7 @@ pub async fn record(
     // Theorems: a passing run lists what it proved; a run that did not pass, or ran elsewhere,
     // changes no listing.
     if a.claim.result == RunResult::Pass
-        && !elsewhere
+        && update_projection
         && let Some(pid) = project_id
     {
         let slug_project: String = sqlx::query_scalar("select slug from projects where id = $1")
@@ -340,7 +340,7 @@ pub async fn record(
     // the passing run a theorem is listed by, takes the listing back: the theorem is `failed`,
     // never listed or indexed, and its latest verification is the failed one. A fault is no verdict
     // and changes nothing (docs/architecture.md, "Re-verification").
-    if a.claim.result == RunResult::Fail {
+    if a.claim.result == RunResult::Fail && update_projection {
         sqlx::query(
             "update theorems t set status = 'failed', latest_verification_id = $1
              from verifications v
@@ -362,7 +362,7 @@ pub async fn record(
         .bind(a.subject.digest()?)
         .execute(&mut **tx)
         .await?;
-    if let Some(c) = candidate_id.filter(|_| !elsewhere) {
+    if let Some(c) = candidate_id.filter(|_| update_projection) {
         let state = match a.claim.result {
             RunResult::Pass => "verified",
             RunResult::Fail => "failed",
@@ -805,6 +805,7 @@ mod tests {
             repo: "https://github.com/o/p".into(),
             commit: commit.into(),
             path: None,
+            comparators: Default::default(),
             toolchain_file: "leanprover/lean4:v4.33.1".into(),
             manifest_sha256: String::new(),
         });
@@ -952,7 +953,7 @@ mod tests {
         let draft_id = record(
             &mut tx,
             Uuid::new_v4(),
-            Some(candidate),
+            Some(CandidateInput::initial(candidate)),
             Some(pid),
             &draft,
             &draft_rows,
@@ -1081,11 +1082,22 @@ mod tests {
         rows: &[DeclarationRow],
         ancestry: &[String],
     ) -> Uuid {
+        record_input_run(pool, pid, CandidateInput::initial(c), a, rows, ancestry).await
+    }
+
+    async fn record_input_run(
+        pool: &sqlx::PgPool,
+        pid: Uuid,
+        input: CandidateInput,
+        a: &Attestation,
+        rows: &[DeclarationRow],
+        ancestry: &[String],
+    ) -> Uuid {
         let mut tx = pool.begin().await.unwrap();
         let r = record(
             &mut tx,
             Uuid::new_v4(),
-            Some(c),
+            Some(input),
             Some(pid),
             a,
             rows,
@@ -1095,6 +1107,150 @@ mod tests {
         .unwrap();
         tx.commit().await.unwrap();
         r.verification_id
+    }
+
+    #[tokio::test]
+    async fn only_current_inputs_move_listings_and_failures_match_the_comparator_scope()
+    -> anyhow::Result<()> {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return Ok(());
+        };
+        let pid = setup(&pool).await;
+        let env = "v4.33.1-core";
+        let mut candidate = registry::NewCandidate {
+            source_id: "s".into(),
+            external_id: "p".into(),
+            kind: "build".into(),
+            project_id: Some(pid),
+            payload: serde_json::json!({"spec": {"kind": "project", "comparators": ["a.json"]}}),
+            provenance: serde_json::json!({}),
+        };
+        let (id, true) = registry::upsert_candidate(&pool, &candidate).await? else {
+            panic!("the first scope should need a run");
+        };
+        let a_input = CandidateInput::initial(id);
+        let attempt = |path: &str, verdict| -> anyhow::Result<Attestation> {
+            let mut a = project_run("c1", env, v433(verdict));
+            let Subject::Project(subject) = &mut a.subject else {
+                unreachable!();
+            };
+            subject.comparators.insert(path.to_owned());
+            Ok(a.seal()?)
+        };
+        let row = theorem_row("Demo.t", None, "True");
+        let rows = std::slice::from_ref(&row);
+        let first = record_input_run(
+            &pool,
+            pid,
+            a_input,
+            &attempt("a.json", StepVerdict::Ok)?,
+            rows,
+            &[],
+        )
+        .await;
+
+        candidate.payload["spec"]["comparators"] = serde_json::json!(["b.json"]);
+        assert_eq!(
+            registry::upsert_candidate(&pool, &candidate).await?,
+            (id, true)
+        );
+        let b_input = CandidateInput { id, generation: 1 };
+        assert_eq!(registry::begin_run(&pool, a_input, env).await?, None);
+        assert_eq!(registry::pass_environment(&pool, b_input).await?, None);
+        let stale_row = theorem_row("Demo.stale", None, "True");
+        let stale_pass = record_input_run(
+            &pool,
+            pid,
+            a_input,
+            &attempt("a.json", StepVerdict::Ok)?,
+            &[stale_row],
+            &[],
+        )
+        .await;
+        assert_eq!(theorem(&pool, "Demo.stale").await, None);
+        assert_eq!(candidate_state(&pool, id).await, "new");
+        let archived: (i64, bool) = sqlx::query_as(
+            "select candidate_input_generation, exists (select 1 from log_entries where verification_id = $1)
+             from verifications where id = $1",
+        )
+        .bind(stale_pass)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(archived, (0, true));
+
+        record_input_run(
+            &pool,
+            pid,
+            b_input,
+            &attempt("b.json", StepVerdict::Rejected)?,
+            &[],
+            &[],
+        )
+        .await;
+        assert_eq!(candidate_state(&pool, id).await, "failed");
+        record_input_run(
+            &pool,
+            pid,
+            a_input,
+            &attempt("a.json", StepVerdict::Rejected)?,
+            &[],
+            &[],
+        )
+        .await;
+        assert_eq!(
+            theorem(&pool, "Demo.t").await,
+            Some(("verified".into(), first))
+        );
+
+        let second = record_input_run(
+            &pool,
+            pid,
+            b_input,
+            &attempt("b.json", StepVerdict::Ok)?,
+            rows,
+            &[],
+        )
+        .await;
+        assert_eq!(
+            theorem(&pool, "Demo.t").await,
+            Some(("verified".into(), second))
+        );
+        candidate.payload =
+            serde_json::json!({"spec": {"kind": "project"}, "skip": "source withdrawal"});
+        assert_eq!(
+            registry::upsert_candidate(&pool, &candidate).await?,
+            (id, false)
+        );
+        let withdrawn = registry::candidate(&pool, id).await?;
+        assert_eq!(
+            (withdrawn.input_generation, withdrawn.state.as_str()),
+            (2, "skipped")
+        );
+        record_input_run(
+            &pool,
+            pid,
+            b_input,
+            &attempt("b.json", StepVerdict::Rejected)?,
+            &[],
+            &[],
+        )
+        .await;
+        assert_eq!(candidate_state(&pool, id).await, "skipped");
+        assert_eq!(
+            theorem(&pool, "Demo.t").await,
+            Some(("verified".into(), second))
+        );
+
+        candidate.payload =
+            serde_json::json!({"spec": {"kind": "project", "comparators": ["a.json"]}});
+        assert_eq!(
+            registry::upsert_candidate(&pool, &candidate).await?,
+            (id, true)
+        );
+        assert_eq!(registry::candidate(&pool, id).await?.input_generation, 3);
+        assert_eq!(registry::begin_run(&pool, a_input, env).await?, None);
+        Ok(())
     }
 
     /// COR2-02, COR3-03: commits c1 < c2 pass. A re-check of c1, and a submission of c1 made after
@@ -1176,14 +1332,22 @@ mod tests {
         let c = candidate(&pool, pid, "c1", 0).await;
         let rows = [theorem_row("Demo.t", None, "True")];
         use crate::db::registry::{begin_run, sample_candidates};
-        assert!(!begin_run(&pool, c, "v4.33.1-core").await.unwrap());
+        assert!(
+            !begin_run(&pool, CandidateInput::initial(c), "v4.33.1-core")
+                .await
+                .unwrap()
+                .unwrap()
+        );
         assert_eq!(candidate_state(&pool, c).await, "running");
         let pass = project_run("c1", "v4.33.1-core", v433(StepVerdict::Ok));
         let v1 = record_candidate_run(&pool, pid, c, &pass, &rows, &[]).await;
         assert_eq!(candidate_state(&pool, c).await, "verified");
         for steps in [v433(StepVerdict::Ok), v433(StepVerdict::Rejected)] {
             assert!(
-                begin_run(&pool, c, "v4.36.0-core").await.unwrap(),
+                begin_run(&pool, CandidateInput::initial(c), "v4.36.0-core")
+                    .await
+                    .unwrap()
+                    .unwrap(),
                 "elsewhere"
             );
             assert_eq!(candidate_state(&pool, c).await, "verified", "never running");
@@ -1199,7 +1363,12 @@ mod tests {
             sample_candidates(&pool, 10).await.unwrap(),
             [(c, "v4.33.1-core".to_string())]
         );
-        assert!(!begin_run(&pool, c, "v4.33.1-core").await.unwrap());
+        assert!(
+            !begin_run(&pool, CandidateInput::initial(c), "v4.33.1-core")
+                .await
+                .unwrap()
+                .unwrap()
+        );
         let fail = project_run("c1", "v4.33.1-core", v433(StepVerdict::Rejected));
         let v3 = record_candidate_run(&pool, pid, c, &fail, &rows, &[]).await;
         assert_eq!(candidate_state(&pool, c).await, "failed");

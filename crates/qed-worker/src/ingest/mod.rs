@@ -160,6 +160,11 @@ pub async fn store(
         if let Some(c) = &f.credit {
             payload["credit"] = c.clone();
         }
+        // Store the disposition with the inputs so an authoritative withdrawal cannot be
+        // observed as a runnable project with the implicit comparator fallback.
+        if let Some(why) = &f.skip {
+            payload["skip"] = Value::String(why.clone());
+        }
         let nc = registry::NewCandidate {
             source_id: info.id.clone(),
             external_id: f.external_id.clone(),
@@ -183,9 +188,7 @@ pub async fn store(
                 .execute(pool)
                 .await?;
         }
-        if let Some(why) = &f.skip {
-            registry::set_candidate_state(pool, id, "skipped", Some(why)).await?;
-        } else if needs {
+        if needs {
             todo.push(id);
         }
     }
