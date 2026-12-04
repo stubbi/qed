@@ -60,7 +60,10 @@ pub(crate) async fn uncached(request: Request, next: Next) -> Response {
 pub(crate) fn error_headers(mut response: Response, error: Option<&ApiError>) -> Response {
     if let Some(hints) = error.and_then(|e| e.hints.as_ref()) {
         for (name, value) in &hints.headers {
-            if let (Ok(name), Ok(value)) = (axum::http::HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
+            if let (Ok(name), Ok(value)) = (
+                axum::http::HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_str(value),
+            ) {
                 response.headers_mut().insert(name, value);
             }
         }
@@ -128,7 +131,10 @@ pub(crate) fn browser_error(state: &AppState, path: &str, error: ApiError) -> Re
         message: error.message.clone(),
         next: error.next.clone(),
     };
-    error_headers(private(html_status(&page, Some("noindex, follow"), error.status)), Some(&error))
+    error_headers(
+        private(html_status(&page, Some("noindex, follow"), error.status)),
+        Some(&error),
+    )
 }
 
 #[derive(Template)]
@@ -199,7 +205,10 @@ async fn workspace(
         resume,
         auth_name,
     };
-    error_headers(private(html_status(&page, Some("noindex, follow"), status)), error.as_ref())
+    error_headers(
+        private(html_status(&page, Some("noindex, follow"), status)),
+        error.as_ref(),
+    )
 }
 
 #[derive(Deserialize)]

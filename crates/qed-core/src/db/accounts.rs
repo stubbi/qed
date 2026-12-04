@@ -29,7 +29,13 @@ pub struct Credentials {
 }
 
 fn account_key(name: &str) -> String {
-    crate::sha256_hex(format!("qed-password-attempts/v1\n{}", name.trim().to_ascii_lowercase()).as_bytes())
+    crate::sha256_hex(
+        format!(
+            "qed-password-attempts/v1\n{}",
+            name.trim().to_ascii_lowercase()
+        )
+        .as_bytes(),
+    )
 }
 
 /// Reserve before hashing so concurrent requests and replicas share the same limit.
@@ -291,7 +297,12 @@ async fn lock_credentials(
     Ok(())
 }
 
-pub async fn revoke_token(pool: &PgPool, owner: Uuid, token: Uuid, expected_password_hash: &str) -> Result<(), Error> {
+pub async fn revoke_token(
+    pool: &PgPool,
+    owner: Uuid,
+    token: Uuid,
+    expected_password_hash: &str,
+) -> Result<(), Error> {
     let mut tx = pool.begin().await?;
     lock_credentials(&mut tx, owner, expected_password_hash).await?;
     sqlx::query(
@@ -346,7 +357,9 @@ pub async fn enroll(
     .bind(session_sha256)
     .fetch_optional(&mut *tx)
     .await?;
-    if proof.is_none() { return Ok(false); }
+    if proof.is_none() {
+        return Ok(false);
+    }
     let done = sqlx::query(
         "insert into native_credentials (owner_id, password_hash, recovery_sha256)
          select id, $2, $3 from identities where id = $1 and handle like 'qed:%'
@@ -357,7 +370,9 @@ pub async fn enroll(
     .bind(recovery_sha256)
     .execute(&mut *tx)
     .await?;
-    if done.rows_affected() != 1 { return Ok(false); }
+    if done.rows_affected() != 1 {
+        return Ok(false);
+    }
     tx.commit().await?;
     Ok(true)
 }
@@ -382,6 +397,8 @@ pub async fn issue_enrollment(
 
 pub async fn revoke_enrollment(pool: &PgPool, id: Uuid) -> Result<(), Error> {
     sqlx::query("update native_enrollments set consumed_at = now() where id = $1")
-        .bind(id).execute(pool).await?;
+        .bind(id)
+        .execute(pool)
+        .await?;
     Ok(())
 }

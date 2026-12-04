@@ -117,11 +117,19 @@ async fn a_new_author_can_register_issue_tokens_and_recover_access() -> anyhow::
     let created = post(&site, "/workspace/account/tokens", &token_request, &cookie).await;
     assert_eq!(created.status, StatusCode::OK, "{}", created.body);
     let token = shown_secret(&created.body).to_string();
-    let token_id: uuid::Uuid = sqlx::query_scalar("select id from native_tokens where token_sha256 = $1")
-        .bind(qed_core::sha256_hex(token.as_bytes())).fetch_one(&db.pool).await?;
+    let token_id: uuid::Uuid =
+        sqlx::query_scalar("select id from native_tokens where token_sha256 = $1")
+            .bind(qed_core::sha256_hex(token.as_bytes()))
+            .fetch_one(&db.pool)
+            .await?;
     let revoke_path = format!("/workspace/account/tokens/{token_id}/revoke");
     let denied_revoke = form(&[("password", REPLACEMENT)]);
-    assert_eq!(post(&site, &revoke_path, &denied_revoke, &cookie).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        post(&site, &revoke_path, &denied_revoke, &cookie)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
     assert!(native::authenticate(&db.pool, &token).await?.is_some());
     let duplicate_token = post(&site, "/workspace/account/tokens", &token_request, &cookie).await;
     assert_eq!(duplicate_token.status, StatusCode::BAD_REQUEST);
@@ -214,9 +222,19 @@ async fn an_existing_account_can_enroll_a_password_and_replace_recovery() -> any
         .await;
     assert!(settings.body.contains("Set your account password"));
     let proof = format!("qed_enroll_{}", "c".repeat(64));
-    qed_core::db::accounts::issue_enrollment(&db.pool, "legacy", &qed_core::sha256_hex(proof.as_bytes())).await?;
+    qed_core::db::accounts::issue_enrollment(
+        &db.pool,
+        "legacy",
+        &qed_core::sha256_hex(proof.as_bytes()),
+    )
+    .await?;
     let missing_proof = form(&[("password", PASSWORD), ("enrollment", "invalid")]);
-    assert_eq!(post(&site, "/workspace/account/password", &missing_proof, cookie).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        post(&site, "/workspace/account/password", &missing_proof, cookie)
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
     let password = form(&[("password", PASSWORD), ("enrollment", &proof)]);
     let enrolled = post(&site, "/workspace/account/password", &password, cookie).await;
     assert_eq!(enrolled.status, StatusCode::OK, "{}", enrolled.body);
@@ -257,17 +275,42 @@ async fn an_existing_account_can_enroll_a_password_and_replace_recovery() -> any
     );
 
     let revoked = format!("qed_{}", "d".repeat(64));
-    let (revoked_id, _) = native::issue_token(&db.pool, "revoked", &qed_core::sha256_hex(revoked.as_bytes())).await?;
-    let revoked_owner = native::authenticate(&db.pool, &revoked).await?.expect("owner");
+    let (revoked_id, _) = native::issue_token(
+        &db.pool,
+        "revoked",
+        &qed_core::sha256_hex(revoked.as_bytes()),
+    )
+    .await?;
+    let revoked_owner = native::authenticate(&db.pool, &revoked)
+        .await?
+        .expect("owner");
     let enrollment = format!("qed_enroll_{}", "e".repeat(64));
-    qed_core::db::accounts::issue_enrollment(&db.pool, "revoked", &qed_core::sha256_hex(enrollment.as_bytes())).await?;
+    qed_core::db::accounts::issue_enrollment(
+        &db.pool,
+        "revoked",
+        &qed_core::sha256_hex(enrollment.as_bytes()),
+    )
+    .await?;
     let session_secret = "2".repeat(64);
     let session_hash = qed_core::sha256_hex(session_secret.as_bytes());
     assert!(native::start_browser_session(&db.pool, &revoked, &session_hash, None, 300).await?);
     assert!(native::revoke_token(&db.pool, revoked_id).await?);
-    assert!(!qed_core::db::accounts::enroll(&db.pool, revoked_owner.id, "unused password hash", &"3".repeat(64),
-        &qed_core::sha256_hex(enrollment.as_bytes()), &session_hash).await?);
-    assert!(qed_core::db::accounts::credentials(&db.pool, "revoked").await?.is_none());
+    assert!(
+        !qed_core::db::accounts::enroll(
+            &db.pool,
+            revoked_owner.id,
+            "unused password hash",
+            &"3".repeat(64),
+            &qed_core::sha256_hex(enrollment.as_bytes()),
+            &session_hash
+        )
+        .await?
+    );
+    assert!(
+        qed_core::db::accounts::credentials(&db.pool, "revoked")
+            .await?
+            .is_none()
+    );
     let internal = format!("qed_{}", "f".repeat(64));
     let (id, _) = native::issue_token(
         &db.pool,
@@ -286,32 +329,78 @@ async fn an_existing_account_can_enroll_a_password_and_replace_recovery() -> any
 }
 
 #[tokio::test]
-async fn password_attempts_share_an_account_budget_and_recovery_unblocks_it() -> anyhow::Result<()> {
-    let Some(db) = fresh_db().await else { return Ok(()); };
+async fn password_attempts_share_an_account_budget_and_recovery_unblocks_it() -> anyhow::Result<()>
+{
+    let Some(db) = fresh_db().await else {
+        return Ok(());
+    };
     let site = app(&db.pool).await;
-    let registered = post(&site, "/workspace/register", &form(&[("name", "rate-author"), ("password", PASSWORD)]), "").await;
+    let registered = post(
+        &site,
+        "/workspace/register",
+        &form(&[("name", "rate-author"), ("password", PASSWORD)]),
+        "",
+    )
+    .await;
     assert_eq!(registered.status, StatusCode::OK);
     let recovery = shown_secret(&registered.body).to_string();
     let mut tasks = tokio::task::JoinSet::new();
     for i in 0..20 {
         let pool = db.pool.clone();
         tasks.spawn(async move {
-            let name = if i % 2 == 0 { "RATE-AUTHOR" } else { " rate-author " };
+            let name = if i % 2 == 0 {
+                "RATE-AUTHOR"
+            } else {
+                " rate-author "
+            };
             qed_core::db::accounts::reserve_password_attempt(&pool, name).await
         });
     }
     let mut accepted = 0;
     while let Some(result) = tasks.join_next().await {
-        if result??.is_none() { accepted += 1; }
+        if result??.is_none() {
+            accepted += 1;
+        }
     }
     assert_eq!(accepted, 10);
-    let blocked = post(&site, "/workspace/password", &form(&[("name", "rate-author"), ("password", PASSWORD)]), "").await;
+    let blocked = post(
+        &site,
+        "/workspace/password",
+        &form(&[("name", "rate-author"), ("password", PASSWORD)]),
+        "",
+    )
+    .await;
     assert_eq!(blocked.status, StatusCode::TOO_MANY_REQUESTS);
-    assert!(blocked.headers[header::RETRY_AFTER].to_str()?.parse::<i64>()? > 0);
-    assert!(qed_core::db::accounts::reserve_password_attempt(&db.pool, "other-author").await?.is_none());
-    let reset = post(&site, "/workspace/recover", &form(&[("name", "rate-author"), ("password", REPLACEMENT), ("recovery", &recovery)]), "").await;
+    assert!(
+        blocked.headers[header::RETRY_AFTER]
+            .to_str()?
+            .parse::<i64>()?
+            > 0
+    );
+    assert!(
+        qed_core::db::accounts::reserve_password_attempt(&db.pool, "other-author")
+            .await?
+            .is_none()
+    );
+    let reset = post(
+        &site,
+        "/workspace/recover",
+        &form(&[
+            ("name", "rate-author"),
+            ("password", REPLACEMENT),
+            ("recovery", &recovery),
+        ]),
+        "",
+    )
+    .await;
     assert_eq!(reset.status, StatusCode::OK);
-    let login = post(&site, "/workspace/password", &form(&[("name", "rate-author"), ("password", REPLACEMENT)]), "").await;
+    let login = post(
+        &site,
+        "/workspace/password",
+        &form(&[("name", "rate-author"), ("password", REPLACEMENT)]),
+        "",
+    )
+    .await;
     assert_eq!(login.status, StatusCode::SEE_OTHER);
     db.drop().await;
     Ok(())

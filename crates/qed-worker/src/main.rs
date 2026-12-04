@@ -597,9 +597,13 @@ async fn issue_native_token(
         .open(out)
         .with_context(|| format!("create token file {}", out.display()))?;
     let issued: anyhow::Result<_> = if enrollment {
-        qed_core::db::accounts::issue_enrollment(&pool, account, &digest).await.map_err(Into::into)
+        qed_core::db::accounts::issue_enrollment(&pool, account, &digest)
+            .await
+            .map_err(Into::into)
     } else {
-        qed_core::db::native::issue_token(&pool, account, &digest).await.map_err(Into::into)
+        qed_core::db::native::issue_token(&pool, account, &digest)
+            .await
+            .map_err(Into::into)
     };
     let (id, expires) = match issued {
         Ok(value) => value,

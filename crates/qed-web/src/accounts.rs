@@ -126,10 +126,16 @@ async fn verify(state: &AppState, name: &str, password: String) -> Result<Creden
     if password.len() > 512 {
         return Err(invalid_credentials());
     }
-    if let Some(seconds) = accounts::reserve_password_attempt(&state.db, name).await.map_err(db_error)? {
-        let mut error = ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited",
+    if let Some(seconds) = accounts::reserve_password_attempt(&state.db, name)
+        .await
+        .map_err(db_error)?
+    {
+        let mut error = ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
             "This account has reached its password attempt limit.",
-            "Wait up to ten minutes, or use your recovery code to reset account access.");
+            "Wait up to ten minutes, or use your recovery code to reset account access.",
+        );
         error.header("retry-after", seconds.to_string());
         return Err(error);
     }
@@ -347,7 +353,13 @@ struct SecretPage<'a> {
     continue_url: String,
 }
 
-fn secret_page(state: &AppState, title: &str, secret: &str, hint: &str, draft: Option<Uuid>) -> Response {
+fn secret_page(
+    state: &AppState,
+    title: &str,
+    secret: &str,
+    hint: &str,
+    draft: Option<Uuid>,
+) -> Response {
     html_status(
         &SecretPage {
             meta: Meta::new(state, SETTINGS, title, "Save your QED account credential.").noindex(),
@@ -355,7 +367,10 @@ fn secret_page(state: &AppState, title: &str, secret: &str, hint: &str, draft: O
             title,
             secret,
             hint,
-            continue_url: draft.map_or_else(|| "/workspace".into(), |id| format!("/workspace?draft={id}")),
+            continue_url: draft.map_or_else(
+                || "/workspace".into(),
+                |id| format!("/workspace?draft={id}"),
+            ),
         },
         Some("noindex, nofollow"),
         StatusCode::OK,
@@ -518,9 +533,10 @@ pub(crate) async fn enroll(
         let (hash, _) = password_hash(input.password, None).await?;
         let code = random_secret("qed_recovery_")?;
         let enrollment = input.enrollment.trim();
-        if !enrollment.strip_prefix("qed_enroll_").is_some_and(|s| {
-            s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-        }) {
+        if !enrollment
+            .strip_prefix("qed_enroll_")
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
             return Err(ApiError::bad_request(
                 "Check your account setup code.",
                 "Use the one-use code issued for this account.",
