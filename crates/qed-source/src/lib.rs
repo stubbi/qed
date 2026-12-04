@@ -24,6 +24,7 @@ pub struct Citation {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schemars", schemars(rename = "NativeLeanSource"))]
 struct Source {
     schema: String,
     toolchain: String,
