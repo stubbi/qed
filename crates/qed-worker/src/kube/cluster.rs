@@ -107,17 +107,8 @@ impl KubeCluster {
                     ..Default::default()
                 });
             }
-            if let Some((timed_out, why)) = self.job_failed(name).await {
-                return Ok(Outcome {
-                    timed_out,
-                    log_incomplete: true,
-                    log_transport_interrupted: true,
-                    sandbox_error: (!timed_out)
-                        .then_some(format!("the Job failed before its step ran: {why}")),
-                    wall_ms: started.elapsed().as_millis() as u64,
-                    ..Default::default()
-                });
-            }
+            // A short-lived step can have a failed Job and a terminated Pod on the first poll.
+            // Prefer the Pod, which still records the process exit and serves its retained log.
             match self.the_pod(name).await? {
                 None => {
                     if started.elapsed() > Duration::from_secs(30)
@@ -151,6 +142,17 @@ impl KubeCluster {
                         break p.metadata.name.unwrap_or_default();
                     }
                 }
+            }
+            if let Some((timed_out, why)) = self.job_failed(name).await {
+                return Ok(Outcome {
+                    timed_out,
+                    log_incomplete: true,
+                    log_transport_interrupted: true,
+                    sandbox_error: (!timed_out)
+                        .then_some(format!("the Job failed before its step ran: {why}")),
+                    wall_ms: started.elapsed().as_millis() as u64,
+                    ..Default::default()
+                });
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         };
@@ -375,6 +377,69 @@ impl Cluster for KubeCluster {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_finished_pod_supplies_its_exit_even_when_the_job_failed() {
+        use axum::{Json, Router, routing::get};
+
+        fn finished_pod() -> serde_json::Value {
+            json!({
+                "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "step"},
+                "status": {"phase": "Failed", "containerStatuses": [{
+                    "name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "",
+                    "state": {"terminated": {"exitCode": 1}}
+                }]}
+            })
+        }
+
+        let diagnostic = "error: Lean default exited with 1\n";
+        let api = Router::new()
+            .route(
+                "/apis/batch/v1/namespaces/test/jobs/step",
+                get(|| async {
+                    Json(json!({
+                        "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "step"},
+                        "status": {"conditions": [{
+                            "type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"
+                        }]}
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/test/pods",
+                get(|| async {
+                    Json(json!({
+                        "apiVersion": "v1", "kind": "PodList", "metadata": {},
+                        "items": [finished_pod()]
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/test/pods/step",
+                get(|| async { Json(finished_pod()) }),
+            )
+            .route(
+                "/api/v1/namespaces/test/pods/step/log",
+                get(move || async move { diagnostic }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        let client = kube::Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        let cluster = KubeCluster::new(client, "test");
+        let (log, mut messages) = tokio::sync::mpsc::channel(2);
+        let outcome = cluster
+            .wait("step", Duration::from_secs(3), &log)
+            .await
+            .unwrap();
+        server.abort();
+
+        assert_eq!(outcome.exit_code, Some(1));
+        assert!(outcome.sandbox_error.is_none());
+        assert!(outcome.log_incomplete);
+        assert!(!outcome.log_transport_interrupted);
+        assert_eq!(messages.try_recv().unwrap(), diagnostic.as_bytes());
+    }
 
     #[tokio::test]
     async fn pod_logs_deliver_bounded_chunks_without_changing_bytes() {
