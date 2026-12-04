@@ -442,18 +442,12 @@ mod tests {
                 "/api/v1/namespaces/test/pods/step/log",
                 get(move || async move { diagnostic }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
-        let client = kube::Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
-        let cluster = KubeCluster::new(client, "test");
+        let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
         let (log, mut messages) = tokio::sync::mpsc::channel(2);
         let outcome = cluster
             .wait("step", Duration::from_secs(3), &log)
             .await
             .unwrap();
-        server.abort();
-
         assert_eq!(outcome.exit_code, Some(1));
         assert!(outcome.sandbox_error.is_none());
         assert!(outcome.log_incomplete);
