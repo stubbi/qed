@@ -2,4 +2,9 @@
 # A stand-in for curl in the pipeline tests: prints the file $FAKE_CURL_BODY, or fails the way
 # `curl -f` does when FAKE_CURL_FAIL is set.
 [[ -z "${FAKE_CURL_FAIL:-}" ]] || exit 22
-cat "$FAKE_CURL_BODY"
+if [[ "${*: -1}" == */healthz ]]; then
+  [[ -z "${FAKE_CURL_HEALTH_FAIL:-}" ]] || exit 22
+  printf 'ok\n'
+else
+  cat "$FAKE_CURL_BODY"
+fi
