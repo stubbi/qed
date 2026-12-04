@@ -23,10 +23,11 @@ impl Executor for Commands {
     async fn run(
         &self,
         command: Command,
-        log: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        log: tokio::sync::mpsc::Sender<Vec<u8>>,
     ) -> Result<Outcome> {
         self.0.lock().unwrap().push(command);
-        log.send(b"Proof.lean:1:0: error: read-only file system\n".to_vec())?;
+        log.send(b"Proof.lean:1:0: error: read-only file system\n".to_vec())
+            .await?;
         Ok(Outcome {
             exit_code: Some(1),
             ..Outcome::default()
