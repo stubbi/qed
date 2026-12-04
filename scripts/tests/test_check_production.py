@@ -62,6 +62,22 @@ class ProductionCheck(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(text, result.stdout)
 
+    def test_checks_availability_before_the_first_handoff(self):
+        self.assertPasses(self.check(300), "database health check passes")
+        self.assertPasses(self.check(300), "release freshness cannot be compared")
+        self.assertFails(self.check(1, FAKE_CURL_FAIL="1"), "version does not answer")
+        self.body.write_text("<html>")
+        self.assertFails(self.check(1), "names no commit")
+
+    def test_fails_database_health_with_or_without_a_handoff(self):
+        self.assertFails(self.check(1, FAKE_CURL_HEALTH_FAIL="1"), "healthz does not answer")
+        self.record(self.released)
+        self.assertFails(self.check(1, FAKE_CURL_HEALTH_FAIL="1"), "healthz does not answer")
+
+    def test_reports_unavailability_without_a_handoff_while_held(self):
+        self.assertPasses(self.check(1, mode="held", FAKE_CURL_FAIL="1"), "held:")
+        self.assertPasses(self.check(1, mode="held", FAKE_CURL_HEALTH_FAIL="1"), "held:")
+
     def test_passes_when_production_runs_the_latest_release(self):
         self.record(self.released)
         self.assertPasses(self.check(300), "main's latest release")

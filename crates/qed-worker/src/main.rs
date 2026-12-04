@@ -8,6 +8,7 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 
 mod archive;
+mod backup;
 
 #[derive(Parser)]
 #[command(name = "qed-worker", about = "QED's worker")]
@@ -18,6 +19,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Export blob addresses covered by a pinned signed and Rekor-anchored log head.
+    BackupManifest(backup::Options),
     /// Apply the database migrations.
     Migrate,
     /// Issue a QED account access token. Save it to a new owner-only file.
@@ -175,6 +178,9 @@ async fn main() -> anyhow::Result<()> {
     init_tracing();
     metrics::init();
     let cli = Cli::parse();
+    if let Cmd::BackupManifest(options) = &cli.cmd {
+        return backup::write_manifest(options).await;
+    }
     if let Cmd::Keygen = cli.cmd {
         let s = qed_core::log::LogSigner::generate();
         let k = qed_core::log::publish_key(&s.verifying_key())?;
@@ -533,6 +539,7 @@ async fn main() -> anyhow::Result<()> {
             let n = trust::request_review(&app.pool, &reviews, &project, &name).await?;
             println!("queued {n} review requests for {project}/{name}");
         }
+        Cmd::BackupManifest(_) => unreachable!("backup manifest returns before worker startup"),
         Cmd::Migrate
         | Cmd::Keygen
         | Cmd::IssueNativeToken { .. }

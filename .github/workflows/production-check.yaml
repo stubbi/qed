@@ -7,6 +7,13 @@
 name: Production check
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/production-check.yaml
+      - scripts/check-production.sh
+      - scripts/last-deploy.sh
+      - scripts/workflow-runs.sh
   schedule:
     - cron: '7 */2 * * *'
   workflow_dispatch:
@@ -36,7 +43,6 @@ jobs:
       - name: Compare qed.so with main's latest release
         env:
           GH_TOKEN: ${{ github.token }}
-          # `live` in the pull request that follows QED's activation in stubbi/cloud.
-          QED_PRODUCTION: held
+          QED_PRODUCTION: live
           LAG_MINUTES: '60'
         run: scripts/check-production.sh
