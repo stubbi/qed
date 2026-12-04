@@ -75,6 +75,15 @@ static OLDEST_QUEUED: LazyLock<IntGauge> = LazyLock::new(|| {
         .expect("valid metric"),
     )
 });
+static SNAPSHOT_AT: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_queue_snapshot_unixtime_seconds",
+            "Unix timestamp of the last successful database snapshot",
+        )
+        .expect("valid metric"),
+    )
+});
 static HEAD: LazyLock<IntGauge> = LazyLock::new(|| {
     register(
         IntGauge::new(
@@ -93,6 +102,15 @@ static HEAD_SIGNED_AT: LazyLock<IntGauge> = LazyLock::new(|| {
         .expect("valid metric"),
     )
 });
+static OLDEST_UNSIGNED_AT: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_log_oldest_unsigned_timestamp_seconds",
+            "Unix timestamp of the oldest entry not covered by a signed head",
+        )
+        .expect("valid metric"),
+    )
+});
 
 /// Define every metric. Called once at start-up, so that a bad definition stops the worker there
 /// rather than at its first run.
@@ -102,8 +120,10 @@ pub fn init() {
     LazyLock::force(&STEP_SECONDS);
     LazyLock::force(&JOBS);
     LazyLock::force(&OLDEST_QUEUED);
+    LazyLock::force(&SNAPSHOT_AT);
     LazyLock::force(&HEAD);
     LazyLock::force(&HEAD_SIGNED_AT);
+    LazyLock::force(&OLDEST_UNSIGNED_AT);
 }
 
 pub fn run_finished(result: &str, secs: f64) {
@@ -121,20 +141,13 @@ pub fn step_finished(s: &StepRecord) {
         .observe(s.wall_ms as f64 / 1000.0);
 }
 
-fn set_head(head: Option<(i64, i64)>) {
-    let (seq, signed_at) = head.unwrap_or_default();
-    HEAD.set(seq);
-    HEAD_SIGNED_AT.set(signed_at);
+fn set_head(head: &log::HeadMetrics) {
+    HEAD.set(head.seq);
+    HEAD_SIGNED_AT.set(head.signed_timestamp_seconds);
+    OLDEST_UNSIGNED_AT.set(head.oldest_unsigned_timestamp_seconds);
 }
 
-pub async fn refresh_head(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
-    let head = log::head_metrics(pool).await?;
-    let _guard = lock_snapshot();
-    set_head(head);
-    Ok(())
-}
-
-fn set_queue(groups: &[jobs::MetricGroup]) {
+fn set_queue(groups: &[jobs::MetricGroup], snapshot_at: i64) {
     JOBS.reset();
     for group in groups {
         JOBS.with_label_values(&[&group.kind, &group.state])
@@ -147,15 +160,18 @@ fn set_queue(groups: &[jobs::MetricGroup]) {
             .max()
             .unwrap_or(0),
     );
+    SNAPSHOT_AT.set(snapshot_at);
 }
 
 pub async fn refresh(pool: &sqlx::PgPool, classes: &[String]) -> Result<(), sqlx::Error> {
+    // Use the start of the successful read so a slow query never makes old data look newer.
+    let snapshot_at = chrono::Utc::now().timestamp();
     let (groups, head) =
         tokio::try_join!(jobs::metric_groups(pool, classes), log::head_metrics(pool))?;
     // Scrapes see either the previous snapshot or the replacement, including removed labels.
     let _guard = lock_snapshot();
-    set_queue(&groups);
-    set_head(head);
+    set_queue(&groups, snapshot_at);
+    set_head(&head);
     Ok(())
 }
 
@@ -189,38 +205,59 @@ pub async fn serve_health(addr: String) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn metrics_render() {
+    #[tokio::test]
+    async fn metrics_render() {
         super::run_finished("pass", 12.0);
+        let sampled_at = 1_767_456_010;
         {
             let _guard = super::lock_snapshot();
-            super::set_head(Some((3, 1_767_456_000)));
-            super::set_queue(&[super::jobs::MetricGroup {
-                kind: "verify".into(),
-                state: "queued".into(),
-                count: 2,
-                oldest_queued_seconds: 90,
-            }]);
+            super::set_head(&super::log::HeadMetrics {
+                seq: 3,
+                signed_timestamp_seconds: 1_767_456_000,
+                oldest_unsigned_timestamp_seconds: 1_767_456_005,
+            });
+            super::set_queue(
+                &[super::jobs::MetricGroup {
+                    kind: "verify".into(),
+                    state: "queued".into(),
+                    count: 2,
+                    oldest_queued_seconds: 90,
+                }],
+                sampled_at,
+            );
         }
         let text = super::render();
         assert!(text.contains("qed_runs_total{result=\"pass\"} 1"));
         assert!(text.contains("qed_log_head_seq 3"));
         assert!(text.contains("qed_log_head_signed_timestamp_seconds 1767456000"));
+        assert!(text.contains("qed_log_oldest_unsigned_timestamp_seconds 1767456005"));
         assert!(text.contains("qed_jobs{kind=\"verify\",state=\"queued\"} 2"));
         assert!(text.contains("qed_queue_oldest_queued_seconds 90"));
+        assert!(text.contains("qed_queue_snapshot_unixtime_seconds 1767456010"));
+
+        let pool = sqlx::PgPool::connect_lazy("postgresql://localhost/qed").unwrap();
+        pool.close().await;
+        assert!(super::refresh(&pool, &["S".into()]).await.is_err());
+        let text = super::render();
+        assert!(text.contains("qed_queue_oldest_queued_seconds 90"));
+        assert!(text.contains("qed_queue_snapshot_unixtime_seconds 1767456010"));
 
         {
             let _guard = super::lock_snapshot();
-            super::set_queue(&[super::jobs::MetricGroup {
-                kind: "verify".into(),
-                state: "done".into(),
-                count: 2,
-                oldest_queued_seconds: 0,
-            }]);
+            super::set_queue(
+                &[super::jobs::MetricGroup {
+                    kind: "verify".into(),
+                    state: "done".into(),
+                    count: 2,
+                    oldest_queued_seconds: 0,
+                }],
+                sampled_at + 30,
+            );
         }
         let text = super::render();
         assert!(!text.contains("qed_jobs{kind=\"verify\",state=\"queued\"}"));
         assert!(text.contains("qed_jobs{kind=\"verify\",state=\"done\"} 2"));
         assert!(text.contains("qed_queue_oldest_queued_seconds 0"));
+        assert!(text.contains("qed_queue_snapshot_unixtime_seconds 1767456040"));
     }
 }

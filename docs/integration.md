@@ -183,9 +183,11 @@ Where cloud's manifests and the app disagree and cloud's choice is the one to ch
    setting also turns on JSON logs.
 3. **Metric names.** The worker exports `qed_jobs{kind,state}` for enabled cost classes,
    `qed_queue_oldest_queued_seconds` for the oldest job that is ready to run, and
-   `qed_log_head_signed_timestamp_seconds` for the last stored signed head. It also exports
-   `qed_runs_total{result}`, `qed_run_seconds`, `qed_step_seconds{kind,verdict}` and
-   `qed_log_head_seq`. Use these names in Cloud's `qed-rules.yaml` (docs/operations.md).
+   `qed_log_head_signed_timestamp_seconds` for the last stored signed head.
+   `qed_log_oldest_unsigned_timestamp_seconds` identifies the oldest entry still awaiting
+   signing. Check `qed_queue_snapshot_unixtime_seconds` for freshness before using these gauges.
+   The worker also exports `qed_runs_total{result}`, `qed_run_seconds`,
+   `qed_step_seconds{kind,verdict}` and `qed_log_head_seq` (docs/operations.md).
 4. **`QED_IMAGE_WEB`, `QED_IMAGE_WORKER`, `QED_IMAGE_VERIFY`** on qed-web, for
    `GET /api/v1/version` (docs/deployment.md).
 5. **Environments for the worker.** The worker reads `env-*.json` and reference files from

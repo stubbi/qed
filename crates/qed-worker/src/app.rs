@@ -195,9 +195,8 @@ async fn reap(app: &App, k: &crate::kube::KubeExecutor) -> anyhow::Result<usize>
     k.reap(&running, Duration::from_secs(600)).await
 }
 
-/// `sweeps`: also queue the re-verification sweeps that are due (`serve` does; `drain`, which
-/// stops when the queue is empty, does not).
-pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool>, sweeps: bool) {
+/// Read metrics on a fixed cadence independent of signing and anchoring the log.
+pub async fn metrics_loop(app: Arc<App>, mut stop: tokio::sync::watch::Receiver<bool>) {
     let classes: Vec<_> = app
         .config
         .classes
@@ -205,6 +204,27 @@ pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool
         .filter(|(_, slots)| **slots > 0)
         .map(|(class, _)| class.clone())
         .collect();
+    let mut poll = tokio::time::interval(Duration::from_secs(30));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    while !*stop.borrow() {
+        tokio::select! {
+            _ = poll.tick() => {
+                if let Err(error) = crate::metrics::refresh(&app.pool, &classes).await {
+                    tracing::warn!(%error, "refreshing metrics failed");
+                }
+            }
+            result = stop.changed() => {
+                if result.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// `sweeps`: also queue the re-verification sweeps that are due (`serve` does; `drain`, which
+/// stops when the queue is empty, does not).
+pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool>, sweeps: bool) {
     let mut last_sign =
         std::time::Instant::now() - Duration::from_secs(app.config.head_interval_secs);
     let mut last_reap = std::time::Instant::now() - Duration::from_secs(300);
@@ -229,9 +249,6 @@ pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %format!("{e:#}"), "queueing sweeps failed"),
             }
-        }
-        if let Err(e) = crate::metrics::refresh(&app.pool, &classes).await {
-            tracing::warn!(error = %e, "refreshing metrics failed");
         }
         if let Some(k) = &app.kube
             && last_reap.elapsed() >= Duration::from_secs(300)
