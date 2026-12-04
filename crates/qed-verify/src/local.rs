@@ -58,6 +58,8 @@ pub struct Outcome {
     pub wall_ms: u64,
     pub cpu_ms: u64,
     pub peak_memory_bytes: u64,
+    /// Output stopped before its complete stream could be recorded.
+    pub log_incomplete: bool,
     /// Set when the sandbox itself could not be started (bubblewrap's own error).
     pub sandbox_error: Option<String>,
 }
@@ -635,6 +637,7 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         }
     }
     let mut readers = Vec::new();
+    let read_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     for stream in [
         child
             .stdout
@@ -649,12 +652,18 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
     .flatten()
     {
         let tx = tx.clone();
+        let read_failed = read_failed.clone();
         readers.push(std::thread::spawn(move || {
             let mut stream = stream;
             let mut buf = vec![0u8; 64 * 1024];
             loop {
                 match stream.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        read_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
                     Ok(n) => {
                         if tx.send(buf[..n].to_vec()).is_err() {
                             break;
@@ -708,10 +717,14 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
     // The process is gone. Whatever still holds its pipes (nothing should: the pid namespace died
     // with it) gets a few seconds, then is not listened to any more.
     let give_up = Instant::now() + Duration::from_secs(5);
+    let mut streams_closed = false;
     while Instant::now() < give_up {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(chunk) => log(&chunk),
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                streams_closed = true;
+                break;
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
@@ -762,6 +775,7 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         wall_ms,
         cpu_ms,
         peak_memory_bytes,
+        log_incomplete: !streams_closed || read_failed.load(std::sync::atomic::Ordering::Relaxed),
         sandbox_error,
     })
 }
