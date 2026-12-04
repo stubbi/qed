@@ -17,12 +17,15 @@ COMMIT = "4" * 40
 
 class CliRelease(unittest.TestCase):
     def test_links_and_matrix_match_the_packaging_targets(self):
-        workflow = yaml.safe_load(
-            (ROOT / ".github" / "workflows" / "cli-release.yaml").read_text()
-        )
-        include = workflow["jobs"]["package"]["strategy"]["matrix"]["include"]
-        targets = {entry["target"] for entry in include}
-        self.assertEqual(len(include), len(targets))
+        def runners(workflow):
+            path = ROOT / ".github" / "workflows" / workflow
+            package = yaml.safe_load(path.read_text())["jobs"]["package"]
+            return package["strategy"]["matrix"]["include"]
+
+        matrix = runners("cli-archives.yaml")
+        self.assertEqual(matrix, runners("cli-release.yaml"))
+        targets = {entry["target"] for entry in matrix}
+        self.assertEqual(len(matrix), len(targets))
         self.assertEqual(targets, set(PACKAGING["TARGETS"]))
         template = (ROOT / "web" / "templates" / "cli.html").read_text()
         for target in targets:

@@ -1,19 +1,7 @@
-# Check installable archives on pull requests. A maintainer can release an exact
-# Cargo version from a tested main commit after the code review is complete.
+# Release an exact Cargo version from a tested main commit.
 name: CLI release
 
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/cli-release.yaml'
-      - 'scripts/package-cli.py'
-      - 'scripts/publish-cli.sh'
-      - 'crates/qed-cli/**'
-      - 'crates/qed-source/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-      - 'LICENSE'
   workflow_dispatch:
     inputs:
       version:
@@ -26,7 +14,7 @@ permissions: {}
 jobs:
   package:
     name: Package (${{ matrix.target }})
-    if: github.event_name == 'pull_request' || (github.ref == 'refs/heads/main' && github.repository == 'stubbi/qed')
+    if: github.ref == 'refs/heads/main' && github.repository == 'stubbi/qed'
     strategy:
       fail-fast: false
       matrix:
@@ -56,16 +44,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ inputs.version }}
-          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
-        run: |
-          rustup target add "$TARGET"
-          cargo test --release --locked -p qed-cli --target "$TARGET"
-          cargo build --release --locked -p qed-cli --bin qed --target "$TARGET"
-          if [[ -n "$VERSION" ]]; then
-            python scripts/package-cli.py package "$TARGET" packages --version="$VERSION"
-          else
-            python scripts/package-cli.py package "$TARGET" packages
-          fi
+        run: bash scripts/build-cli.sh "$TARGET" --version="$VERSION"
 
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:

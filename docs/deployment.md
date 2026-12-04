@@ -135,12 +135,17 @@ workspace version. The archives install without a Git checkout, Rust or Lean. Th
 contain a native executable and the licence for Linux (x86-64 and ARM64, glibc
 2.35 or later), macOS (Intel and Apple silicon) and Windows (x86-64).
 
-On a pull request, the CLI release workflow builds each archive, extracts it into
+On a pull request, the CLI archives workflow builds each archive, extracts it into
 a temporary directory and runs the packaged executable with an empty PATH. It
 checks the version and round-trips the exact bytes and toolchain of a standalone
 Lean proof. For a release, dispatch **CLI release** on `main` with the Cargo
 version after the merged commit's CI succeeds. The existing main gate checks the
 exact revision again before publication.
+
+The CLI release workflow uses the first-party `actions/upload-artifact` and
+`actions/download-artifact` actions to pass archives from the read-only platform
+jobs to the signing job. Add those actions to the repository Actions allowlist
+with the pinned commit SHAs in `.github/workflows/cli-release.yaml` before dispatch.
 
 The workflow publishes `cli-v<version>` with the five archives, `release.json`
 with the workspace version and full source commit, `SHA256SUMS` covering all six

@@ -131,7 +131,7 @@ class Actions(unittest.TestCase):
 
     def test_cli_publishes_only_from_a_reviewed_main_dispatch(self):
         workflow = WORKFLOWS["cli-release.yaml"]
-        self.assertEqual(set(on(workflow)), {"pull_request", "workflow_dispatch"})
+        self.assertEqual(set(on(workflow)), {"workflow_dispatch"})
         publish = workflow["jobs"]["publish"]
         self.assertTrue(only_on_main(publish["if"]))
         self.assertIn("github.event_name == 'workflow_dispatch'", publish["if"])
