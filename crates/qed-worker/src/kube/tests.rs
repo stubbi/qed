@@ -15,7 +15,7 @@ use qed_verify::collect::Http;
 use qed_verify::local::{Command, Outcome, Sandbox, Stage};
 use qed_verify::pipeline::Executor;
 use serde_json::Value;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::Sender;
 
 use super::*;
 
@@ -213,7 +213,7 @@ impl Cluster for FakeCluster {
         &self,
         job: &Job,
         _wait: Duration,
-        log: &UnboundedSender<Vec<u8>>,
+        log: &Sender<Vec<u8>>,
     ) -> anyhow::Result<Outcome> {
         self.jobs.lock().unwrap().push(job.clone());
         let j = Self::job_value(job);
@@ -239,7 +239,7 @@ impl Cluster for FakeCluster {
                 text.trim_end()
             );
         }
-        let _ = log.send(text.into_bytes());
+        let _ = log.send(text.into_bytes()).await;
         Ok(Outcome {
             exit_code: Some(code),
             ..Default::default()
@@ -311,13 +311,15 @@ fn sh(dir: &Path, script: &str) -> Command {
 }
 
 async fn run(exec: &KubeExecutor, cmd: Command) -> (Outcome, String) {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let o = exec.run(cmd, tx).await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let mut log = Vec::new();
-    while let Ok(c) = rx.try_recv() {
-        log.extend(c);
-    }
-    (o, String::from_utf8_lossy(&log).to_string())
+    let drain = async {
+        while let Some(chunk) = rx.recv().await {
+            log.extend(chunk);
+        }
+    };
+    let (outcome, ()) = tokio::join!(exec.run(cmd, tx), drain);
+    (outcome.unwrap(), String::from_utf8_lossy(&log).to_string())
 }
 
 #[tokio::test]
