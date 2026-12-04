@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use qed_source::Revision;
 use serde::{Deserialize, Serialize};
 
 pub use qed_core::attestation::Origin;
@@ -57,11 +58,19 @@ pub struct ProjectSpec {
     pub commit: String,
 }
 
+/// A standalone Lean revision, with a pinned toolchain and optional source citation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceSpec {
+    pub revision: Revision,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Spec {
     Pair(PairSpec),
     Project(ProjectSpec),
+    Source(SourceSpec),
 }
 
 /// A module name that is safe as a path: dotted parts of letters, digits, `_` and `'`.
