@@ -623,4 +623,3 @@ async fn issue_native_token(
     );
     Ok(())
 }
-

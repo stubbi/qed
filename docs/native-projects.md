@@ -150,6 +150,19 @@ A passing draft previews the theorem results before publication. The public link
 the frozen release and source download. Signing out ends the browser session. Revoking
 the original access token also ends access through sessions that used it.
 
+## Account browser checks
+
+On a held deployment, run the Chrome checker with `--account-flow` and a private
+screenshot directory. This opt-in creates one disposable QED account, checks the
+account screens at 390 and 1280 px in both themes, and revokes the token it issues.
+The test account remains on the held deployment. Passwords and recovery codes stay in
+memory and credential fields are masked in screenshots. Use `--native-only` separately
+to inspect existing native records with a test access token.
+
+```sh
+python3 -I crates/qed-web/tests/e2e/check_site.py "$QED_HELD_ORIGIN" "$PRIVATE_SCREENSHOTS" "$AXE_JS" --account-flow
+```
+
 ## Delivery order
 
 1. A portable single-file revision and local tooling. `qed snapshot` and `qed import` produce

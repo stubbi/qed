@@ -10,6 +10,10 @@ For a held native deployment, pass --native-only with the test author's token fi
 draft id, release id, theorem name and collection path. The script signs in and checks
 the already published records without creating new ones.
 
+Pass --account-flow separately to exercise account forms on a held deployment.
+It creates one disposable account and checks each screen at 390 and 1280 px in
+light and dark. Credentials stay in memory and are masked in screenshots.
+
 Exit status 1 if any page fails a check. Needs Playwright for Python and Chrome.
 """
 import argparse
@@ -17,20 +21,25 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import sys
 import urllib.parse
 import urllib.request
 import uuid
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error as BrowserError, sync_playwright
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("base_url")
 parser.add_argument("out")
 parser.add_argument("axe_js", type=Path)
 parser.add_argument("--quick", action="store_true")
-parser.add_argument("--native-only", action="store_true")
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument("--native-only", action="store_true",
+                  help="inspect existing native records with a test access token")
+mode.add_argument("--account-flow", action="store_true",
+                  help="create one disposable account and test account forms on a held deployment")
 parser.add_argument("--allow-http-loopback", action="store_true")
 parser.add_argument("--token-file", type=Path)
 parser.add_argument("--draft", type=uuid.UUID)
@@ -40,7 +49,8 @@ parser.add_argument("--collection")
 args = parser.parse_args()
 
 base, out = args.base_url.rstrip("/"), args.out
-if args.native_only:
+private_mode = args.native_only or args.account_flow
+if private_mode:
     origin = urllib.parse.urlsplit(base)
     if (
         origin.hostname is None
@@ -57,7 +67,8 @@ if args.native_only:
         and origin.hostname in {"localhost", "127.0.0.1", "::1"}
     )
     if origin.scheme != "https" and not local_http:
-        parser.error("use HTTPS for a test token, or enable loopback HTTP for local testing")
+        parser.error("use HTTPS, or enable loopback HTTP for local testing")
+if args.native_only:
     if not all((args.token_file, args.draft, args.release, args.theorem, args.collection)):
         parser.error("--native-only requires --token-file, --draft, --release, --theorem and --collection")
     if not re.fullmatch(r"/c/[a-z0-9-]+/[a-z0-9-]+/[A-Za-z0-9.-]+", args.collection):
@@ -65,7 +76,7 @@ if args.native_only:
     token = args.token_file.read_text().strip()
     if not re.fullmatch(r"qed_[a-fA-F0-9]{64}", token):
         parser.error("--token-file must contain a QED access token")
-if args.native_only:
+if private_mode:
     output = Path(out)
     output.mkdir(mode=0o700, parents=True, exist_ok=True)
     details = output.lstat()
@@ -74,7 +85,7 @@ if args.native_only:
         or details.st_uid != os.getuid()
         or details.st_mode & 0o077
     ):
-        parser.error("native screenshots need a private output directory owned by the tester")
+        parser.error("private screenshots need an output directory owned by the tester with mode 0700")
 else:
     os.makedirs(out, exist_ok=True)
 axe = args.axe_js.read_text()
@@ -84,7 +95,9 @@ def first(path, prefix):
     i = html.find('href="' + prefix)
     return html[i + 6: html.find('"', i + 6)] if i >= 0 else None
 
-if args.native_only:
+if args.account_flow:
+    pages = {}
+elif args.native_only:
     release = f"/r/{args.release}"
     theorem = urllib.parse.quote(args.theorem, safe="")
     pages = {
@@ -178,9 +191,220 @@ def check_native_keyboard(page):
         errors.append(f"reached {len(seen)} of {counts['main']} native keyboard targets")
     return errors
 
+def check_page(page, name, width, theme, *, mask=(), stretch=True):
+    label = f"{name} {width} {theme}"
+    page.screenshot(path=os.path.join(out, f"{name}_{width}_{theme}.png"),
+                    full_page=True, mask=list(mask))
+    size = page.evaluate(CHECK)
+    if size["overflow"] > 0:
+        failures.append(f"{label}: scrolls sideways by {size['overflow']} px")
+    if size["small"]:
+        failures.append(f"{label}: targets under 24 px: {', '.join(size['small'][:5])}")
+    if size["h1"] != 1:
+        failures.append(f"{label}: {size['h1']} h1 elements")
+    if width in (390, 1280):
+        if private_mode:
+            for error in check_native_keyboard(page):
+                failures.append(f"{label}: {error}")
+            page.evaluate(axe)
+        else:
+            page.keyboard.press("Tab")
+            page.keyboard.press("Tab")
+            focus = page.evaluate(FOCUS)
+            if focus != "ok":
+                failures.append(f"{label}: focus {focus}")
+            page.add_script_tag(content=axe)
+        violations = page.evaluate("""async () => {
+          const result = await axe.run(document, {runOnly: {type: 'tag',
+            values: ['wcag2a','wcag2aa','wcag21a','wcag21aa','wcag22aa']}});
+          return result.violations.map(v => v.id + ' (' + v.impact + '): ' +
+            v.nodes.slice(0,3).map(n => n.target.join(' ')).join(' | '));
+        }""")
+        for violation in violations:
+            failures.append(f"{label}: axe {violation}")
+    if stretch and width <= 390:
+        wide = page.evaluate(STRETCH, LONG)
+        if wide > 0:
+            failures.append(f"{label}: a long Lean name makes it scroll sideways by {wide} px")
+
+
+class AccountCheckError(Exception):
+    """Fixed diagnostic text that is safe to show alongside a credential test."""
+
+
+def account_expect(condition, message):
+    if not condition:
+        raise AccountCheckError(message)
+
+
+def load_account_page(page, path):
+    response = page.goto(base + path, wait_until="domcontentloaded")
+    account_expect(response and response.ok and page.url == base + path,
+                   f"could not open {path}")
+
+
+def submit_account_form(page, endpoint, button_name, fields=(), *, destination=None, status=200):
+    account_expect(urllib.parse.urlsplit(page.url).netloc == origin.netloc
+                   and urllib.parse.urlsplit(page.url).scheme == origin.scheme,
+                   "account form is outside the configured origin")
+    form = page.locator(f'form[action="{endpoint}"]')
+    button = form.get_by_role("button", name=button_name, exact=True)
+    action, method, target = button.evaluate("""button => [
+        button.hasAttribute('formaction') ? button.formAction : button.form.action,
+        button.hasAttribute('formmethod') ? button.formMethod : button.form.method,
+        button.hasAttribute('formtarget') ? button.formTarget : button.form.target,
+    ]""")
+    account_expect(action == base + endpoint and method == "post" and target in ("", "_self"),
+                   f"unexpected form target for {button_name}")
+    for label, value in fields:
+        form.get_by_label(label, exact=True).fill(value)
+    with page.expect_navigation(wait_until="domcontentloaded") as pending:
+        button.press("Enter")
+    response = pending.value
+    account_expect(response and response.status == status
+                   and page.url == base + (destination or endpoint),
+                   f"unexpected response to {button_name}")
+    return response
+
+
+def account_credential(page, response, heading, pattern):
+    account_expect("no-store" in response.headers.get("cache-control", "").lower(),
+                   "the credential response must be served with no-store")
+    account_expect(page.get_by_role("heading", name=heading, exact=True).count() == 1,
+                   f"missing credential screen {heading}")
+    value = page.get_by_label("QED credential", exact=True).input_value()
+    account_expect(re.fullmatch(pattern, value), f"invalid credential on {heading}")
+    return value
+
+
+def check_account_page(page, name):
+    for theme in themes:
+        page.emulate_media(color_scheme=theme)
+        for width in (390, 1280):
+            page.set_viewport_size({"width": width, "height": 900})
+            page.evaluate("() => { document.activeElement?.blur(); window.scrollTo(0, 0); }")
+            check_page(page, name, width, theme,
+                       mask=(page.locator("#credential, input[type=password]"),), stretch=False)
+
+
+def test_account_flow(browser):
+    context = browser.new_context(viewport={"width": 390, "height": 900},
+                                  bypass_csp=False, service_workers="block")
+    page = context.new_page()
+    token_context = None
+    account = "browser-check-" + secrets.token_hex(8)
+    password = secrets.token_urlsafe(27)
+    new_password = secrets.token_urlsafe(27)
+    recovery_pattern = r"qed_recovery_[0-9a-f]{64}"
+    token_pattern = r"qed_[0-9a-f]{64}"
+    recovery_title = "Save your recovery code"
+    replacement_title = "Save your replacement recovery code"
+    label = "Browser check token"
+    workspace = "/workspace"
+    settings = f"{workspace}/account"
+    register = f"{workspace}/register"
+    recover = f"{workspace}/recover"
+    login = f"{workspace}/password"
+    stage = "registration"
+    try:
+        load_account_page(page, register)
+        check_account_page(page, "account-register")
+        response = submit_account_form(
+            page, register, "Create account",
+            (("Account name", account), ("Password", password)),
+        )
+        initial_recovery = account_credential(page, response, recovery_title, recovery_pattern)
+        check_account_page(page, "account-initial-recovery-code")
+
+        stage = "access token creation"
+        load_account_page(page, settings)
+        check_account_page(page, "account-access")
+        response = submit_account_form(
+            page, f"{settings}/tokens", "Create token",
+            (("Token name", label), ("Confirm your password", password)),
+        )
+        access_token = account_credential(page, response, "Save your access token", token_pattern)
+        check_account_page(page, "account-token-secret")
+
+        stage = "access token sign-in"
+        token_context = browser.new_context(bypass_csp=False, service_workers="block")
+        token_page = token_context.new_page()
+        load_account_page(token_page, workspace)
+        token_page.get_by_text("Sign in with an access token", exact=True).press("Enter")
+        submit_account_form(token_page, f"{workspace}/sign-in", "Sign in",
+                            (("QED access token", access_token),), destination=workspace)
+        account_expect(token_page.get_by_text("Signed in as", exact=False).count() == 1,
+                       "the new token did not open the signed-in workspace")
+
+        stage = "access token revocation"
+        load_account_page(page, settings)
+        revoke = page.get_by_role("button", name=re.compile(r"^Revoke " + re.escape(label) + r" \("))
+        endpoint = revoke.evaluate("button => button.form.getAttribute('action')")
+        account_expect(endpoint and re.fullmatch(
+            r"/workspace/account/tokens/[0-9a-f-]{36}/revoke", endpoint),
+            "unexpected revoke form")
+        check_account_page(page, "account-active-token")
+        submit_account_form(page, endpoint, revoke.get_attribute("aria-label"),
+                            ((f"Confirm password to revoke {label}", password),), destination=settings)
+        account_expect(revoke.count() == 0, "the revoked token still appears in the list")
+        load_account_page(token_page, workspace)
+        account_expect(token_page.get_by_text("Signed in as", exact=False).count() == 0,
+                       "a session authenticated by the revoked token can still sign in")
+
+        stage = "replacing a saved recovery code"
+        response = submit_account_form(
+            page, f"{settings}/recovery", "Replace recovery code",
+            (("Confirm your password", password),),
+        )
+        saved_recovery = account_credential(page, response, replacement_title, recovery_pattern)
+        account_expect(saved_recovery != initial_recovery, "replacement recovery code did not change")
+        check_account_page(page, "account-replaced-code")
+
+        stage = "password sign-in"
+        load_account_page(page, workspace)
+        submit_account_form(page, f"{workspace}/sign-out", "Sign out", destination=workspace)
+        check_account_page(page, "account-password-sign-in")
+        submit_account_form(page, login, "Sign in",
+                            (("Account name", account), ("Password", password)),
+                            destination=workspace)
+        account_expect(page.get_by_text("Signed in as", exact=False).count() == 1,
+                       "password sign-in did not open the signed-in workspace")
+        submit_account_form(page, f"{workspace}/sign-out", "Sign out", destination=workspace)
+
+        stage = "recovering an account"
+        load_account_page(page, recover)
+        check_account_page(page, "account-recover")
+        response = submit_account_form(
+            page, recover, "Reset password",
+            (("Account name", account), ("New password", new_password),
+             ("Recovery code", saved_recovery)),
+        )
+        rotated = account_credential(page, response, replacement_title, recovery_pattern)
+        account_expect(rotated != saved_recovery, "account recovery did not rotate the saved code")
+        check_account_page(page, "account-recovered-code")
+        load_account_page(page, workspace)
+        submit_account_form(page, login, "Sign in",
+                            (("Account name", account), ("Password", new_password)),
+                            destination=workspace)
+        account_expect(page.get_by_text("Signed in as", exact=False).count() == 1,
+                       "the recovered password did not open the signed-in workspace")
+        submit_account_form(page, f"{workspace}/sign-out", "Sign out", destination=workspace)
+    except AccountCheckError as error:
+        failures.append(f"account flow, {stage}: {error}")
+    except BrowserError:
+        # Playwright call logs can contain values passed to fill(), so keep them out of output.
+        failures.append(f"account flow, {stage}: browser action failed")
+    finally:
+        if token_context is not None:
+            token_context.close()
+        context.close()
+
+
 with sync_playwright() as p:
     b = p.chromium.launch(executable_path="/usr/bin/google-chrome", args=["--no-sandbox"])
     session = None
+    if args.account_flow:
+        test_account_flow(b)
     if args.native_only:
         login_context = b.new_context()
         login = login_context.new_page()
@@ -200,57 +424,33 @@ with sync_playwright() as p:
             sys.exit("The workspace redirected after sign-in.")
         session = login_context.storage_state()
         login_context.close()
-    for theme in themes:
-        for w in widths:
-            ctx = b.new_context(
-                viewport={"width": w, "height": 900},
-                color_scheme=theme,
-                bypass_csp=not args.native_only,
-                storage_state=session,
-            )
-            page = ctx.new_page()
-            for name, path in pages.items():
-                if not path:
-                    continue
-                response = page.goto(base + path, wait_until="networkidle")
-                if args.native_only and (not response or response.status != 200 or page.url != base + path):
-                    failures.append(f"{name} {w} {theme}: expected the signed-in or public page at {path}")
-                    continue
-                page.screenshot(path=os.path.join(out, f"{name}_{w}_{theme}.png"), full_page=True)
-                r = page.evaluate(CHECK)
-                if r["overflow"] > 0:
-                    failures.append(f"{name} {w} {theme}: scrolls sideways by {r['overflow']} px")
-                if r["small"]:
-                    failures.append(f"{name} {w} {theme}: targets under 24 px: {', '.join(r['small'][:5])}")
-                if r["h1"] != 1:
-                    failures.append(f"{name} {w} {theme}: {r['h1']} h1 elements")
-                if w in (390, 1280):
-                    if args.native_only:
-                        for error in check_native_keyboard(page):
-                            failures.append(f"{name} {w} {theme}: {error}")
-                    else:
-                        page.keyboard.press("Tab")
-                        page.keyboard.press("Tab")
-                        f = page.evaluate(FOCUS)
-                        if f != "ok":
-                            failures.append(f"{name} {w} {theme}: focus {f}")
-                if w in (390, 1280):
-                    if args.native_only:
-                        page.evaluate(axe)
-                    else:
-                        page.add_script_tag(content=axe)
-                    res = page.evaluate("""async () => { const r = await axe.run(document, {runOnly: {type: 'tag', values: ['wcag2a','wcag2aa','wcag21a','wcag21aa','wcag22aa']}}); return r.violations.map(v => v.id + ' (' + v.impact + '): ' + v.nodes.slice(0,3).map(n => n.target.join(' ')).join(' | ')); }""")
-                    for v in res:
-                        failures.append(f"{name} {w} {theme}: axe {v}")
-                if w <= 390:
-                    wide = page.evaluate(STRETCH, LONG)
-                    if wide > 0:
-                        failures.append(f"{name} {w} {theme}: a long Lean name makes it scroll sideways by {wide} px")
-            ctx.close()
+    if pages:
+        for theme in themes:
+            for width in widths:
+                ctx = b.new_context(
+                    viewport={"width": width, "height": 900},
+                    color_scheme=theme,
+                    bypass_csp=not args.native_only,
+                    storage_state=session,
+                )
+                page = ctx.new_page()
+                for name, path in pages.items():
+                    if not path:
+                        continue
+                    response = page.goto(base + path, wait_until="networkidle")
+                    if args.native_only and (
+                        not response or response.status != 200 or page.url != base + path
+                    ):
+                        failures.append(f"{name} {width} {theme}: expected the signed-in or public page at {path}")
+                        continue
+                    check_page(page, name, width, theme)
+                ctx.close()
     b.close()
 
-for f in failures:
-    print("FAIL", f)
-print(f"{len(failures)} problems in {len(pages)} page types x {len(widths)} widths x {len(themes)} themes")
+for failure in failures:
+    print("FAIL", failure)
+if args.account_flow:
+    print(f"{len(failures)} problems in the account flow at 390 and 1280 px in light and dark")
+else:
+    print(f"{len(failures)} problems in {len(pages)} page types x {len(widths)} widths x {len(themes)} themes")
 sys.exit(1 if failures else 0)
-

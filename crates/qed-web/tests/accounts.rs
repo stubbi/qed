@@ -117,6 +117,12 @@ async fn a_new_author_can_register_issue_tokens_and_recover_access() -> anyhow::
     let created = post(&site, "/workspace/account/tokens", &token_request, &cookie).await;
     assert_eq!(created.status, StatusCode::OK, "{}", created.body);
     let token = shown_secret(&created.body).to_string();
+    let token_id: uuid::Uuid = sqlx::query_scalar("select id from native_tokens where token_sha256 = $1")
+        .bind(qed_core::sha256_hex(token.as_bytes())).fetch_one(&db.pool).await?;
+    let revoke_path = format!("/workspace/account/tokens/{token_id}/revoke");
+    let denied_revoke = form(&[("password", REPLACEMENT)]);
+    assert_eq!(post(&site, &revoke_path, &denied_revoke, &cookie).await.status, StatusCode::UNAUTHORIZED);
+    assert!(native::authenticate(&db.pool, &token).await?.is_some());
     let duplicate_token = post(&site, "/workspace/account/tokens", &token_request, &cookie).await;
     assert_eq!(duplicate_token.status, StatusCode::BAD_REQUEST);
     let owner = native::authenticate(&db.pool, &token)
@@ -250,6 +256,18 @@ async fn an_existing_account_can_enroll_a_password_and_replace_recovery() -> any
         StatusCode::UNAUTHORIZED
     );
 
+    let revoked = format!("qed_{}", "d".repeat(64));
+    let (revoked_id, _) = native::issue_token(&db.pool, "revoked", &qed_core::sha256_hex(revoked.as_bytes())).await?;
+    let revoked_owner = native::authenticate(&db.pool, &revoked).await?.expect("owner");
+    let enrollment = format!("qed_enroll_{}", "e".repeat(64));
+    qed_core::db::accounts::issue_enrollment(&db.pool, "revoked", &qed_core::sha256_hex(enrollment.as_bytes())).await?;
+    let session_secret = "2".repeat(64);
+    let session_hash = qed_core::sha256_hex(session_secret.as_bytes());
+    assert!(native::start_browser_session(&db.pool, &revoked, &session_hash, None, 300).await?);
+    assert!(native::revoke_token(&db.pool, revoked_id).await?);
+    assert!(!qed_core::db::accounts::enroll(&db.pool, revoked_owner.id, "unused password hash", &"3".repeat(64),
+        &qed_core::sha256_hex(enrollment.as_bytes()), &session_hash).await?);
+    assert!(qed_core::db::accounts::credentials(&db.pool, "revoked").await?.is_none());
     let internal = format!("qed_{}", "f".repeat(64));
     let (id, _) = native::issue_token(
         &db.pool,

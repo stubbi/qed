@@ -255,11 +255,11 @@ pub(crate) async fn register(
         .await
         .map_err(db_error)?;
         let response = secret_page(&state, "Save your recovery code", &recovery,
-            "Save this code in your password manager. It restores account access if you lose your password. QED shows it once.");
+            "Save this code in your password manager. It restores account access if you lose your password. QED shows it once.", input.draft);
         match signed_in(&state, &headers, owner.id, &hash, response).await {
             Ok(response) => Ok(response),
             Err(_) => Ok(secret_page(&state, "Save your recovery code", &recovery,
-                "Your account was created. Save this recovery code, then sign in with your password to continue.")),
+                "Your account was created. Save this recovery code, then sign in with your password to continue.", input.draft)),
         }
     }
     .await;
@@ -322,7 +322,7 @@ pub(crate) async fn recover(
             return Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid_recovery", "QED could not use this recovery code.", "Check the account name and use your latest saved recovery code."));
         }
         Ok(secret_page(&state, "Save your replacement recovery code", &replacement,
-            "Your password has changed. Save this replacement code, then sign in again. Account recovery ended your previous sessions and access tokens."))
+            "Your password has changed. Save this replacement code, then sign in again. Account recovery ended your previous sessions and access tokens.", input.draft))
     }
     .await;
     result.unwrap_or_else(|error| form(&state, true, name, input.draft, Some(error)))
@@ -336,9 +336,10 @@ struct SecretPage<'a> {
     title: &'a str,
     secret: &'a str,
     hint: &'a str,
+    continue_url: String,
 }
 
-fn secret_page(state: &AppState, title: &str, secret: &str, hint: &str) -> Response {
+fn secret_page(state: &AppState, title: &str, secret: &str, hint: &str, draft: Option<Uuid>) -> Response {
     html_status(
         &SecretPage {
             meta: Meta::new(state, SETTINGS, title, "Save your QED account credential.").noindex(),
@@ -346,6 +347,7 @@ fn secret_page(state: &AppState, title: &str, secret: &str, hint: &str) -> Respo
             title,
             secret,
             hint,
+            continue_url: draft.map_or_else(|| "/workspace".into(), |id| format!("/workspace?draft={id}")),
         },
         Some("noindex, nofollow"),
         StatusCode::OK,
@@ -420,7 +422,7 @@ pub(crate) async fn create_token(
         accounts::create_token(&state.db, owner.id, &credentials.password_hash,
             &qed_core::sha256_hex(token.as_bytes()), label).await.map_err(db_error)?;
         Ok(secret_page(&state, "Save your access token", &token,
-            "Save this token in a private file and pass its path to qed --token-file. It expires in 30 days. You can revoke it from Account access."))
+            "Save this token in a private file and pass its path to qed --token-file. It expires in 30 days. You can revoke it from Account access.", None))
     }.await;
     result.unwrap_or_else(|error| workspace::browser_error(&state, SETTINGS, error))
 }
@@ -478,6 +480,7 @@ pub(crate) async fn replace_recovery(
             "Save your replacement recovery code",
             &recovery,
             "Save this replacement code in your password manager. It takes effect now.",
+            None,
         ))
     }
     .await;
@@ -506,11 +509,23 @@ pub(crate) async fn enroll(
         }
         let (hash, _) = password_hash(input.password, None).await?;
         let code = random_secret("qed_recovery_")?;
+        let enrollment = input.enrollment.trim();
+        if !enrollment.strip_prefix("qed_enroll_").is_some_and(|s| {
+            s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+        }) {
+            return Err(ApiError::bad_request(
+                "Check your account setup code.",
+                "Use the one-use code issued for this account.",
+            ));
+        }
+        let session = workspace::cookie_digest(&state, &headers).ok_or_else(invalid_credentials)?;
         if !accounts::enroll(
             &state.db,
             owner.id,
             &hash,
             &qed_core::sha256_hex(code.as_bytes()),
+            &qed_core::sha256_hex(enrollment.as_bytes()),
+            &session,
         )
         .await
         .map_err(db_error)?
@@ -525,6 +540,7 @@ pub(crate) async fn enroll(
             "Save your recovery code",
             &code,
             "Your account now has a password. Save this recovery code in your password manager.",
+            None,
         ))
     }
     .await;
