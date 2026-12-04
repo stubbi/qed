@@ -12,6 +12,7 @@ pub mod log;
 pub mod project;
 pub mod rekor;
 pub mod run;
+pub mod shutdown;
 pub mod witness;
 
 pub mod read;

@@ -30,6 +30,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .with(tracing_subscriber::fmt::layer().with_filter(filter_fn(log_without_mcp_payloads)))
         .init();
+    let mut shutdown = qed_core::shutdown::Shutdown::listen()?;
     let cfg = Config::from_env()?;
     let db = sqlx::postgres::PgPoolOptions::new()
         .max_connections(16)
@@ -100,8 +101,9 @@ async fn main() -> anyhow::Result<()> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
+    .with_graceful_shutdown(async move {
+        let signal = shutdown.wait().await;
+        tracing::info!(signal, "finishing open requests");
     })
     .await?;
     Ok(())

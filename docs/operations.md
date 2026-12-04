@@ -87,6 +87,7 @@ Use the version in the receipt for restore.
 | `QED_WORK_ROOT` | `/var/tmp` | Where runs make their work directories. With the Kubernetes executor an absolute path outside `/tmp`, on a volume of its own that holds a run's files and its staged archives |
 | `QED_CLASSES` | `S=2,M=1,L=1,XL=0` | Concurrent jobs per cost class |
 | `QED_LEASE_SECS` | 120 | Job lease; renewed every third of it |
+| `QED_SHUTDOWN_GRACE_SECS` | 25 | Seconds the worker waits for running jobs after SIGTERM or SIGINT. The worker stops claiming jobs and exits when the jobs finish or the grace period ends. The usual lease expiry handles unfinished jobs. Keep this below the pod's `terminationGracePeriodSeconds` (30 by default) |
 | `QED_HEAD_INTERVAL_SECS` | 3600 | Head signing interval |
 | `QED_HTTP` | none (off) | `/healthz`, for the kubelet, for example `0.0.0.0:8080` |
 | `QED_METRICS` | none (off) | `/metrics` and `/healthz`, for example `0.0.0.0:9090` |
