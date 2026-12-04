@@ -85,9 +85,11 @@ while :; do
 done
 
 published=$("${author[@]}" publish "$draft" --verification "$verification" --json)
+release=$(jq -er '.id' <<< "$published")
 url=$(jq -er '.release_url' <<< "$published")
-"${qed[@]}" clone "$url" "$scratch/released"
+# The advertised URL uses QED's canonical origin even through a port-forward.
+"${qed[@]}" clone "$release" "$scratch/released"
 cmp -- "$source" "$scratch/released/Proof.lean"
 assert_private
 printf 'Draft %s passed verification %s.\n' "$draft" "$verification"
-printf 'Downloaded exact Lean bytes for revision %s from %s\n' "$revision" "$url"
+printf 'Downloaded exact Lean bytes for revision %s from release %s (%s)\n' "$revision" "$release" "$url"
