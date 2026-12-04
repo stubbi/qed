@@ -778,7 +778,9 @@ async fn published_collections_render_and_match_openapi() -> anyhow::Result<()> 
     let problems = violations(&doc, "post", write_path, 200, &write.body);
     assert!(problems.is_empty(), "{problems:?}");
 
-    let released = a.get(&format!("/api/v1/native/releases/{revision_id}")).await;
+    let released = a
+        .get(&format!("/api/v1/native/releases/{revision_id}"))
+        .await;
     assert_eq!(released.status, StatusCode::OK);
     let public = [
         ("content-type", "application/json"),
