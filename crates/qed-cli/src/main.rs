@@ -120,6 +120,7 @@ fn run(action: Action) -> Result<()> {
                 .args(["lean", SOURCE_FILE])
                 .env_remove("LEAN_PATH")
                 .env_remove("LEAN_SRC_PATH")
+                .env_remove("LEAN_SYSROOT")
                 .current_dir(temporary.path())
                 .status()
                 .context("run Lean through Elan")?;
