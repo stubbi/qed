@@ -598,6 +598,19 @@ class MergeTrain(unittest.TestCase):
 
 
 class ProductionCheck(unittest.TestCase):
+    def test_monitor_changes_run_on_main(self):
+        trigger = on(WORKFLOWS["production-check.yaml"])["push"]
+        self.assertEqual(trigger["branches"], ["main"])
+        self.assertEqual(
+            set(trigger["paths"]),
+            {
+                ".github/workflows/production-check.yaml",
+                "scripts/check-production.sh",
+                "scripts/last-deploy.sh",
+                "scripts/workflow-runs.sh",
+            },
+        )
+
     def test_runs_on_a_schedule_with_a_stated_limit(self):
         workflow = WORKFLOWS["production-check.yaml"]
         self.assertTrue(on(workflow)["schedule"])

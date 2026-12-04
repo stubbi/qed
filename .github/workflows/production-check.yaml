@@ -7,6 +7,13 @@
 name: Production check
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/production-check.yaml
+      - scripts/check-production.sh
+      - scripts/last-deploy.sh
+      - scripts/workflow-runs.sh
   schedule:
     - cron: '7 */2 * * *'
   workflow_dispatch:
