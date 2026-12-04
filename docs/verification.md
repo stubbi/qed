@@ -574,14 +574,30 @@ A new run never edits an earlier one. What it changes is the listing:
   queues it, the worker that starts it and the record that ends it leave the state as it was. So
   the candidate's submission stays finished, and the sweeps keep picking the candidate.
 
+## Native source revisions
+
+A standalone QED revision carries one Lean file, an exact Lean toolchain pin and an optional
+artifact citation. The verifier validates its digest and checks the pin against the selected
+environment. It generates a Lake configuration for the `Proof` library and a manifest with
+no dependencies. In a sandboxed build, the prepared input is read-only and only `.lake`
+is writable. The existing project export, kernel and axiom checks run on the result.
+The attestation names the selected environment and any libraries it provided.
+
+`qed-verify run --revision proof.qed.json --env environment.json --out attestation.json`
+takes the revision file written by the CLI. The candidate form for a private worker job is
+`{"kind":"source","revision":{...}}`. A passing native run records private verification
+evidence and declarations. Publication creates a separate public listing from sealed evidence.
+Draft candidates and runs stay private while verification is in progress.
+
 ## Attestations
 
 An attestation (`qed.attestation/v3`, `crates/qed-core/src/attestation.rs`) is canonical JSON:
 RFC 8785 rules for keys (sorted by UTF-16 code units) and strings, integers only, no floats. Its
 `attestation_sha256` is the SHA-256 of the canonical bytes with that field empty. It holds:
 
-- `subject`: the pair (challenge and solution files with their SHA-256, target, candidates, style)
-  or the project (repository, commit, manifest SHA-256), and the origin (source, external id);
+- `subject` records a pair and its file hashes, a project at a repository commit, or a native
+  revision. For a native revision it records the revision digest, toolchain, source file hash
+  and the hashes of the generated Lake configuration and manifest.
 - `environment`: id, toolchain, packages with revisions, kernel profile, image digests, the
   reference's SHA-256;
 - `tools`: every binary with its SHA-256;
