@@ -23,7 +23,8 @@ thing, breadcrumbs say where it sits, and it links back to search.
 | `/v/{id}/steps/{n}/log.txt`, `/v/{id}/attestation.json`, `/v/{id}/events` | A step's log, the attestation, server-sent events while a run is in progress | no |
 | `/log`, `/log/{seq}` | The log with its signed head and how to check it; one entry | `/log` yes, entries no |
 | `/log/key.pem` | The public keys that sign heads | |
-| `/submit`, `/submit/{id}` | Submit a repository at a commit, or a challenge and a solution; a submission's status | form yes, status no |
+| `/submit`, `/submit/{id}` | Proof upload guide and earlier repository submission status | guide yes, status no |
+| `/workspace` | Sign in, upload Lean source and follow private verification | no |
 | `/about`, `/api`, `/mcp`, `/data`, `/witness` | What QED checks and what it does not; the API; the MCP server (MCP clients get the server at the same address); the export; how to run a witness | yes |
 | `/status` | Queue, workers, PISA and the log, read live | no |
 

@@ -384,41 +384,6 @@ async fn the_site_the_api_and_mcp() {
     let r = a
         .req(
             "POST",
-            "/api/v1/submissions",
-            &[("content-type", "application/json")],
-            Some(r#"{"kind":"repository","repository":"http://example.org/x","commit":"main"}"#),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let v: serde_json::Value = serde_json::from_str(&r.body).expect("json");
-    assert_eq!(v["error"]["fields"].as_array().map(|f| f.len()), Some(2));
-    let body = r#"{"kind":"repository","repository":"https://github.com/example/proofs","commit":"0123456789abcdef0123456789abcdef01234567"}"#;
-    let r = a
-        .req(
-            "POST",
-            "/api/v1/submissions",
-            &[("content-type", "application/json")],
-            Some(body),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::ACCEPTED);
-    let v: serde_json::Value = serde_json::from_str(&r.body).expect("json");
-    let sid = v["submission_id"].as_str().expect("id").to_string();
-    let again = a
-        .req(
-            "POST",
-            "/api/v1/submissions",
-            &[("content-type", "application/json")],
-            Some(body),
-        )
-        .await;
-    let v2: serde_json::Value = serde_json::from_str(&again.body).expect("json");
-    assert_eq!(v2["already_submitted"], true);
-    let r = a.get(&format!("/submit/{sid}")).await;
-    check_head("/submit/{id}", &r, false);
-    let r = a
-        .req(
-            "POST",
             "/api/v1/check",
             &[("content-type", "application/json")],
             Some(r#"{"code":"theorem t : 1 = 1 := by sorry"}"#),
@@ -509,8 +474,6 @@ async fn the_site_the_api_and_mcp() {
         "get_verification",
         "get_log_head",
         "list_sources",
-        "submit_repository",
-        "submit_pair",
         "check_lean",
     ] {
         assert!(names.contains(n), "tool {n} missing");

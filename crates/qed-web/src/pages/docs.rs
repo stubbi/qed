@@ -116,9 +116,9 @@ pub async fn mcp_page(st: &Shared) -> Response {
         "/mcp",
         "MCP server",
         if st.pisa.configured() {
-            "Connect an agent to QED's MCP server at /mcp over streamable HTTP. Tools search verified theorems, answer whether a statement was proved, read projects, runs and the log, submit repositories and check a Lean file."
+            "Connect an agent to QED's MCP server at /mcp over streamable HTTP. Tools search verified theorems, answer whether a statement was proved, read projects, runs and the log, and check a Lean file."
         } else {
-            "Connect an agent to QED's MCP server at /mcp over streamable HTTP. Tools search verified theorems, answer whether a statement was proved, read projects, runs and the log, and submit repositories."
+            "Connect an agent to QED's MCP server at /mcp over streamable HTTP. Tools search verified theorems, answer whether a statement was proved, and read projects, runs and the log."
         },
     );
     let meta = meta.ld(serde_json::json!({"@context": "https://schema.org", "@type": "TechArticle", "name": "QED MCP server", "url": st.cfg.url("/mcp")}));
@@ -329,7 +329,7 @@ pub async fn page_markdown(
                 }
             }
             md.push_str(&format!(
-                "\nThe theorem list takes q, project, field, status, sort, first_verified_after, verified_after, limit (1 to 100) and cursor. Before proving a statement, ask GET {o}/api/v1/statements/find?statement=... whether QED has verified it.\n\nErrors: {{\"error\": {{\"code\", \"message\", \"next\"}}}}. Codes: bad_request 400, not_found 404, invalid 422 (with fields), not_supported 422, rate_limited 429, unavailable 503, internal 500. Limits per address: 600 reads a minute, 20 submissions an hour, 10 checks a minute, with RateLimit-* headers.\n"
+                "\nThe theorem list takes q, project, field, status, sort, first_verified_after, verified_after, limit (1 to 100) and cursor. Before proving a statement, ask GET {o}/api/v1/statements/find?statement=... whether QED has verified it.\n\nErrors: {{\"error\": {{\"code\", \"message\", \"next\"}}}}. Codes: bad_request 400, not_found 404, submission_retired 410, invalid 422 (with fields), not_supported 422, rate_limited 429, unavailable 503, internal 500. Per address: 600 reads and 10 checks a minute. Each account can upload 20 drafts an hour.\n"
             ));
             md
         }
@@ -346,7 +346,7 @@ pub async fn page_markdown(
             md
         }
         "submit.md" => format!(
-            "# Submit to QED\n\nA public repository at a full commit hash. QED builds it in a sandbox, replays it through the kernels that count for its Lean version and checks its axioms. Only what passes is listed.\n\n- Site: {o}/submit\n- API: POST {o}/api/v1/submissions with {{\"kind\": \"repository\", \"repository\": URL, \"commit\": HASH}}\n- MCP: submit_repository\n- Follow it: GET {o}/api/v1/submissions/{{id}} or the MCP tool get_submission\n\nQED does not check whether a statement means what anyone says it means, or whether a result is new.\n"
+            "# Submit a proof\n\nOpen {o}/workspace and sign in with your QED access token. Paste Lean source or upload a Lean file, then follow the private run. If it passes, preview and publish the release.\n\n## Terminal\n\n```sh\nqed push --project my-proof Proof.lean --token-file qed-token\nqed status <draft-id> --token-file qed-token\nqed publish <draft-id> --verification <verification-id> --token-file qed-token\nqed clone <release-id> restored-proof\n```\n\nUse the verification ID shown by status. To import a file from a local Git checkout, first run `qed import ./checkout --file Proof.lean --out proof.json`, then push `proof.json`. For the API and its authentication, see {o}/api.md. Earlier repository submissions are still available through GET {o}/api/v1/submissions/{{id}}.\n"
         ),
         "log.md" => format!(
             "# The QED log\n\nEach verification's attestation is appended to a hash-chained log. entry_sha256 is SHA-256 of {{\"attestation_sha256\",\"prev\",\"seq\"}} as JSON with sorted keys and no whitespace. Every hour QED signs the newest entry (the head) with Ed25519 over `qed-log-head/v1\\n{{seq}}\\n{{head}}` and records it in Sigstore's Rekor.\n\n- Head: {o}/api/v1/log/head\n- Entries: {o}/api/v1/log/entries?after=0\n- Public keys: {o}/log/key.pem; the head's own key is at its public_key_url, {o}/log/keys/{{key_id}}.pem\n- Page with commands: {o}/log\n"

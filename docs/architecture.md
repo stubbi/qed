@@ -80,8 +80,8 @@ image digests of every component.
 Breadth first: every theorem in Mathlib, Physlib and CSLib at each release tag, and every package in
 Reservoir with an open licence. Then public repositories with large results, such as FLT, Carleson,
 sphere packing, PFR, the Equational Theories Project and the Navier–Stokes and Euler repositories.
-docs/sources.md lists each source with its licence, size and cost class. Direct submissions: a repository URL
-and commit, or a challenge and a solution, through the site, the API or MCP.
+docs/sources.md lists each source with its licence, size and cost class. Contributors upload
+Lean source to private drafts through the browser workspace, CLI or API.
 
 ## Hosting
 

@@ -1,6 +1,6 @@
 ---
 name: qed
-description: Find, check and cite Lean 4 theorems that QED (qed.so) verified itself, through its MCP server. Use when work involves Lean or formal mathematics. Before proving a statement, ask QED whether it is already proved and search for lemmas. After proving, submit the repository for an independent check and follow the run. When citing or judging a formal result, read its QED record. Research without formal statements has no use for it.
+description: Find, check and cite Lean 4 theorems that QED (qed.so) verified itself, through its MCP server. Use when work involves Lean or formal mathematics. Before proving a statement, ask QED whether it is already proved and search for lemmas. After proving, upload Lean source to QED for an independent check and follow the run. When citing or judging a formal result, read its QED record. Research without formal statements has no use for it.
 ---
 
 # QED
@@ -54,33 +54,18 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
 3. Call `get_theorem` (`project`, `name`) before you depend on a result. Check `environment`
    (toolchain and package revisions) against your project, and `axioms`.
 
-## After proving: submit and follow
+## Verify and publish a draft
 
-1. Push the proof to a public repository and call `submit_repository` with its https URL and the
-   full 40-digit commit hash. QED checks it as a project: each theorem against its own
-   statement. A challenge and a solution sent as text (`submit_pair`) are refused with code
-   `not_supported`, and no submission compares a solution with a challenge. To list a proof, put
-   the theorem and its proof in the repository. Submitting the same repository and commit twice
-   joins the existing run. The repository must hold only source: a run with compiled files
-   (`.olean`, `.ilean`, `.ir`), Lake traces, native libraries or a `.lake` directory, with a module
-   under a root the environment provides (`Init`, `Std`, `Lean`, `Lake`, `Mathlib`, …), or with a
-   package of the environment pinned at another commit ends in a fault whose reason says what to
-   change. Other packages are built from source within the time limit.
-2. Keep the `submission_id`. Call `get_submission` with it until `finished` is true, waiting
-   `poll_after_seconds` (30 s, or until the next attempt) between calls. A run that ends in a
-   fault is tried again, up to five attempts: `state` is then `fault` while `finished` stays
-   false. `listed` holds the theorems QED verified;
-   `not_listed` holds the rest, each with its status and the reason it is not listed. While a run
-   is under way, `running.id` names it: `get_verification` with that id gives the steps so far
-   (`result: "running"`, `sealed: false`), and `get_step_log` the output of each.
-3. If a run failed, call `get_verification` with the run's id and read `steps`. Call
-   `get_step_log` for the failing step's output.
-4. `check_lean` checks one file without a listing, on a server that runs a Lean checker. qed.so
-   runs none at launch: `tools/list` does not offer the tool, and a call answers `not_available`.
-   Submit a repository instead.
+Upload a Lean file at https://qed.so/workspace or run `qed push` with a QED access token.
+Follow the private draft with `qed status`, then use `qed publish` with the exact passing
+verification ID. The draft REST API is documented at https://qed.so/api.md.
 
-Limits per client address: 300 MCP requests a minute, 20 submissions an hour, 10 Lean checks a
-minute. A refused call returns `isError` with code `rate_limited`.
+For an earlier repository submission, call `get_submission` with its id. It links to
+verification records and says when to poll again. On servers that offer it, `check_lean`
+checks one file without listing the result. Call `tools/list` to see whether it is available.
+
+Each client address can send 300 MCP requests and 10 Lean checks a minute. A refused
+call returns `isError` with code `rate_limited`.
 
 ## Reading a record
 
@@ -168,7 +153,6 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `get_log_head` | The signed head of the log |
 | `get_log_entries` | Log entries, to walk the hash chain |
 | `list_sources` | Where QED reads candidates from |
-| `submit_repository` | Queue a repository at a commit for verification |
 | `get_submission` | Follow a submission |
 | `check_lean` | Check one file without a listing. Offered only where a Lean checker runs; qed.so runs none at launch |
 

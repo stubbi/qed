@@ -1,5 +1,5 @@
-//! The MCP server at `/mcp`: streamable HTTP, stateless, no sign-in. Its tools do what the site
-//! and the REST API do, through the same code.
+//! The MCP server at `/mcp`: streamable HTTP, stateless, no sign-in. Its tools share the REST
+//! API's public read and check functions.
 
 use std::borrow::Cow;
 use std::net::SocketAddr;
@@ -22,7 +22,7 @@ use schemars::JsonSchema;
 use schemars::generate::Contract;
 use serde::{Deserialize, Serialize};
 
-use crate::api::{self, ApiError, SubmissionBody};
+use crate::api::{self, ApiError};
 use crate::net::client_ip;
 use crate::openapi;
 use crate::pisa::CheckRequest;
@@ -30,7 +30,6 @@ use crate::ratelimit;
 use crate::responses as r;
 use crate::schema_check;
 use crate::state::Shared;
-use crate::submit::Via;
 use crate::util;
 
 /// The server, one value per request.
@@ -49,14 +48,6 @@ fn read_only(title: &str) -> ToolAnnotations {
         .destructive(false)
         .idempotent(true)
         .open_world(false)
-}
-
-fn writes(title: &str) -> ToolAnnotations {
-    ToolAnnotations::with_title(title)
-        .read_only(false)
-        .destructive(false)
-        .idempotent(true)
-        .open_world(true)
 }
 
 /// A tool's input schema, from the type its arguments are read into.
@@ -213,26 +204,6 @@ pub struct EntriesArgs {
     pub limit: Option<i64>,
 }
 
-/// Arguments of `submit_repository`.
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RepositoryArgs {
-    /// An https URL on github.com, gitlab.com, codeberg.org, git.sr.ht or bitbucket.org.
-    pub repository: String,
-    /// The full commit hash: 40 hexadecimal digits.
-    pub commit: String,
-}
-
-/// Arguments of `submit_pair`, which QED refuses.
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct PairArgs {
-    /// Lean source of the challenge.
-    pub challenge: Option<String>,
-    /// Lean source of the solution.
-    pub solution: Option<String>,
-}
-
 /// Arguments of a tool that takes none.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -356,24 +327,8 @@ pub fn tools() -> Vec<Tool> {
         .with_raw_output_schema(output::<r::SourceList>())
         .with_annotations(read_only("List sources")),
         Tool::new(
-            "submit_repository",
-            "Queue a public Lean repository at a full commit hash for verification. QED builds it in a sandbox, replays it through the kernels of its Lean version and checks axioms. Returns a submission id; follow it with get_submission. The same repository and commit submitted twice joins the existing candidate.",
-            input::<RepositoryArgs>(),
-        )
-        .with_title("Submit a repository")
-        .with_raw_output_schema(output::<r::SubmissionCreated>())
-        .with_annotations(writes("Submit a repository")),
-        Tool::new(
-            "submit_pair",
-            "Not run yet: QED refuses a challenge and a solution sent as text with code not_supported. submit_repository does not replace it: it checks a repository as a project, each theorem against its own statement, and never compares a solution with a challenge.",
-            input::<PairArgs>(),
-        )
-        .with_title("Submit a challenge and a solution (refused)")
-        .with_raw_output_schema(output::<r::SubmissionCreated>())
-        .with_annotations(writes("Submit a challenge and a solution (refused)")),
-        Tool::new(
             "get_submission",
-            "Where a submission stands: its state, its place in the queue, its runs, the run under way (running, which get_verification and get_step_log read as it happens), the theorems it got listed, and the theorems a run checked but did not list, each with the reason. When finished is false, call again after poll_after_seconds.",
+            "Where an earlier repository submission stands: its state, its place in the queue, its runs, the run under way (running, which get_verification and get_step_log read as it happens), the theorems it got listed, and the theorems a run checked but did not list, each with the reason. When finished is false, call again after poll_after_seconds.",
             input::<IdArgs>(),
         )
         .with_title("Get a submission")
@@ -653,28 +608,7 @@ impl QedMcp {
                 let _: NoArgs = read_args(name, args)?;
                 done(api::sources_json(st).await?)
             }
-            "submit_repository" => {
-                let a: RepositoryArgs = read_args(name, args)?;
-                let b = SubmissionBody {
-                    kind: Some("repository".into()),
-                    repository: Some(a.repository),
-                    commit: Some(a.commit),
-                    challenge: None,
-                    solution: None,
-                };
-                done(api::create_submission(st, ip, b, Via::Mcp).await?.0)
-            }
-            "submit_pair" => {
-                let a: PairArgs = read_args(name, args)?;
-                let b = SubmissionBody {
-                    kind: Some("pair".into()),
-                    repository: None,
-                    commit: None,
-                    challenge: a.challenge,
-                    solution: a.solution,
-                };
-                done(api::create_submission(st, ip, b, Via::Mcp).await?.0)
-            }
+            "submit_repository" | "submit_pair" => Err(api::retired_submission()),
             "check_lean" => {
                 let req: CheckRequest = read_args(name, args)?;
                 done(api::check(st, ip, req).await?.0)

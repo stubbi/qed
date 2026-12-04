@@ -1,124 +1,43 @@
-//! `/submit`: send a repository at a commit, or a challenge and a solution; `/submit/{id}`: where
-//! a submission stands. Status pages are not indexed.
+//! The submission guide and status pages for earlier repository submissions.
 
 use askama::Template;
-use axum::Form;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::http::header;
+use axum::response::{Redirect, Response};
 use qed_core::read::submissions;
-use serde::Deserialize;
 use uuid::Uuid;
 
 use super::browse::result_word;
-use super::{Chrome, Meta, PageError, PageResult, html, html_status, marks, strip_html};
-use crate::net::{Peer, client_ip};
-use crate::ratelimit;
+use super::{Chrome, Meta, PageError, PageResult, html, marks, strip_html};
 use crate::state::Shared;
-use crate::submit::{self, Invalid, Via};
 use crate::util;
-
-#[derive(Deserialize, Default, Clone)]
-pub struct SubmitForm {
-    pub kind: Option<String>,
-    pub repository: Option<String>,
-    pub commit: Option<String>,
-    pub challenge: Option<String>,
-    pub solution: Option<String>,
-}
 
 #[derive(Template)]
 #[template(path = "submit.html")]
-pub struct SubmitPage {
-    pub meta: Meta,
-    pub chrome: Chrome,
-    pub form: SubmitForm,
-    pub errors: Vec<Invalid>,
-    pub kind: String,
-    pub hosts: String,
-    pub max_kb: usize,
+struct SubmitPage {
+    meta: Meta,
+    chrome: Chrome,
 }
 
-impl SubmitPage {
-    pub fn error_for(&self, field: &str) -> Option<&Invalid> {
-        self.errors.iter().find(|e| e.field == field)
-    }
-    pub fn value(&self, v: &Option<String>) -> String {
-        v.clone().unwrap_or_default()
-    }
-}
-
-fn page(st: &Shared, form: SubmitForm, errors: Vec<Invalid>) -> SubmitPage {
-    let kind = form.kind.clone().unwrap_or_else(|| "repository".into());
+pub async fn get(State(st): State<Shared>) -> Response {
     let meta = Meta::new(
-        st,
+        &st,
         "/submit",
-        "Submit to QED",
-        "Send QED a public Lean repository at a commit. QED builds it in a sandbox, replays it through the kernels that count for its Lean version and checks its axioms. Only what passes is listed.",
+        "Submit a proof",
+        "Upload a Lean file, verify it privately, and publish a verified revision with its source and evidence.",
     );
-    SubmitPage {
-        meta,
-        chrome: Chrome::new(st, "submit", vec![]),
-        form,
-        errors,
-        kind,
-        hosts: submit::GIT_HOSTS.join(", "),
-        max_kb: submit::MAX_FILE / 1024,
-    }
+    let meta = meta.ld(serde_json::json!({"@context": "https://schema.org", "@type": "WebPage", "name": "Submit a proof", "url": st.cfg.url("/submit")}));
+    html(
+        &SubmitPage {
+            meta,
+            chrome: Chrome::new(&st, "submit", vec![]),
+        },
+        None,
+    )
 }
 
-pub async fn form(State(st): State<Shared>) -> Response {
-    html(&page(&st, SubmitForm::default(), vec![]), None)
-}
-
-pub async fn post(
-    State(st): State<Shared>,
-    Peer(peer): Peer,
-    headers: HeaderMap,
-    Form(f): Form<SubmitForm>,
-) -> Response {
-    let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
-    let d = st.limiter.hit(ratelimit::SUBMIT, &ip);
-    if !d.allowed {
-        let e = Invalid {
-            field: "kind",
-            code: "rate_limited",
-            message: format!(
-                "This address has sent {} submissions in the last hour, the limit.",
-                d.limit
-            ),
-            next: format!("Try again in {} minutes.", d.reset.div_ceil(60)),
-        };
-        return html_status(&page(&st, f, vec![e]), None, StatusCode::TOO_MANY_REQUESTS);
-    }
-    let hash = submit::ip_hash(&st.cfg.ip_salt, &ip);
-    let result = if f.kind.as_deref() == Some("pair") {
-        Ok(submit::pair(
-            f.challenge.as_deref().unwrap_or(""),
-            f.solution.as_deref().unwrap_or(""),
-        ))
-    } else {
-        submit::repository(
-            &st.db,
-            st.repo_files.as_ref(),
-            f.repository.as_deref().unwrap_or(""),
-            f.commit.as_deref().unwrap_or(""),
-            Via::Web,
-            &hash,
-        )
-        .await
-    };
-    match result {
-        Ok(Ok(created)) => {
-            Redirect::to(&format!("/submit/{}", created.submission_id)).into_response()
-        }
-        Ok(Err(errors)) => html_status(
-            &page(&st, f, errors),
-            None,
-            StatusCode::UNPROCESSABLE_ENTITY,
-        ),
-        Err(e) => PageError::Db(e).render(&st, "/submit"),
-    }
+pub async fn post() -> Redirect {
+    Redirect::to("/workspace")
 }
 
 /// (link, result word, result class, finished, kernel strip, reason).

@@ -551,20 +551,6 @@ pub struct FieldList {
     pub items: Vec<Field>,
 }
 
-/// A submission QED queued, or found already queued.
-#[derive(Serialize, JsonSchema)]
-pub struct SubmissionCreated {
-    #[schemars(with = "String", extend("format" = "uuid"))]
-    pub submission_id: Uuid,
-    #[schemars(with = "String", extend("format" = "uuid"))]
-    pub candidate_id: Uuid,
-    pub state: String,
-    pub already_submitted: bool,
-    pub status_url: String,
-    pub api_url: String,
-    pub next: &'static str,
-}
-
 /// A run of a submission.
 #[derive(Serialize, JsonSchema)]
 pub struct SubmissionRun {
@@ -713,7 +699,7 @@ pub struct Status {
 }
 
 /// What went wrong with one field of a request.
-#[derive(Serialize, JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct FieldError {
     pub field: String,
     pub code: String,
@@ -724,7 +710,7 @@ pub struct FieldError {
 /// An error.
 #[derive(Serialize, JsonSchema)]
 pub struct ErrorDetail {
-    #[schemars(extend("enum" = ["bad_request", "not_found", "invalid", "not_supported", "rate_limited", "unavailable", "internal", "unknown_witness", "refused", "duplicate", "not_available"]))]
+    #[schemars(extend("enum" = ["bad_request", "not_found", "invalid", "not_supported", "rate_limited", "unavailable", "internal", "unknown_witness", "refused", "duplicate", "not_available", "submission_retired"]))]
     pub code: String,
     /// What went wrong.
     pub message: String,

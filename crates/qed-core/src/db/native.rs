@@ -116,6 +116,13 @@ pub struct Draft {
     pub release_id: Option<Uuid>,
 }
 
+/// The Lean releases registered by QED's verifier.
+pub async fn supported_toolchains(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("select distinct toolchain from environments order by toolchain")
+        .fetch_all(pool)
+        .await
+}
+
 pub async fn enqueue(
     pool: &PgPool,
     owner: &Account,

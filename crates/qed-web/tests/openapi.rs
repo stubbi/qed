@@ -106,7 +106,6 @@ async fn answers_match_the_generated_schemas() {
     .fetch_one(&db.pool)
     .await
     .expect("an unlisted theorem");
-    let commit = "0123456789abcdef0123456789abcdef01234567";
 
     let get = |p: &str| ("GET", p.to_string(), None::<String>);
     let post = |p: &str, b: Value| ("POST", p.to_string(), Some(b.to_string()));
@@ -147,18 +146,7 @@ async fn answers_match_the_generated_schemas() {
             json!({"statement": "theorem t (p : ℕ) (hp : p.Prime) : 2 ≤ p"}),
         ),
         post("/api/v1/statements/find", json!({})),
-        post(
-            "/api/v1/submissions",
-            json!({"kind": "repository", "repository": "https://github.com/example/proofs", "commit": commit}),
-        ),
-        post(
-            "/api/v1/submissions",
-            json!({"kind": "repository", "repository": "http://example.org/x", "commit": "main"}),
-        ),
-        post(
-            "/api/v1/submissions",
-            json!({"kind": "pair", "challenge": "theorem t : True := sorry", "solution": "theorem t : True := trivial"}),
-        ),
+        post("/api/v1/submissions", json!({})),
         post(
             "/api/v1/check",
             json!({"code": "theorem t : 1 + 1 = 2 := by sorry"}),
@@ -291,11 +279,6 @@ async fn answers_match_the_generated_schemas() {
         ("get_log_head", json!({})),
         ("get_log_entries", json!({"after": 0, "limit": 3})),
         ("list_sources", json!({})),
-        (
-            "submit_repository",
-            json!({"repository": "https://github.com/example/other", "commit": commit}),
-        ),
-        ("submit_pair", json!({"challenge": "x", "solution": "y"})),
         ("get_submission", json!({"id": submission})),
         ("check_lean", json!({"code": "theorem t : True := trivial"})),
     ];
@@ -320,10 +303,8 @@ async fn answers_match_the_generated_schemas() {
             found.is_empty(),
             "{tool}: the answer does not fit its outputSchema: {found:?}\n{out}"
         );
-        let refused = matches!(*tool, "submit_pair" | "get_run_file") && res["isError"] == true;
-        if *tool == "submit_pair" {
-            assert_eq!(out["error"]["code"], "not_supported", "{out}");
-        } else if !refused {
+        let missing_file = *tool == "get_run_file" && res["isError"] == true;
+        if !missing_file {
             assert_ne!(res["isError"], true, "{tool} failed: {out}");
         }
     }

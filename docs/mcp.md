@@ -50,8 +50,6 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `get_log_head` | Get the log head | true | Position, hash, signature, whether it checks out, Rekor entry |
 | `get_log_entries` | Get log entries | true | Log entries after a position, oldest first, with how to check each entry's hash and its link to the one before |
 | `list_sources` | List sources | true | Sources with verified theorems, projects and candidates by state |
-| `submit_repository` | Submit a repository | false | Queue a public repository at a full commit hash |
-| `submit_pair` | Submit a challenge and a solution (refused) | false | Refused with code `not_supported` until the worker can derive a pair's target from two files; `next` says to use `submit_repository` |
 | `get_submission` | Get a submission | true | State, queue position, runs, the run under way (`running`), listed theorems, theorems a run checked and did not list with the reason, and `poll_after_seconds` while it runs |
 | `check_lean` | Check a Lean file | true | PISA's check of one file. QED does not list or log the answer. Listed only on a server with a Lean checker; qed.so runs none at launch, and a call answers `not_available` |
 
@@ -68,8 +66,8 @@ from the Rust types the tool reads and writes (`crates/qed-web/src/mcp.rs`, `res
 `verification` with its id. A failed call sets `isError` and returns `error` with `code`,
 `message`, `next` (the tool to call next) and, where QED can tell, `did_you_mean`.
 
-Every tool has `destructiveHint: false`. The submit tools are idempotent: the same repository and
-commit joins the existing candidate.
+Every tool has `destructiveHint: false`. To upload Lean source, use the browser workspace,
+`qed push`, or the [native draft API](api.md#native-projects).
 
 The examples send two headers, the content type and the `Accept` that streamable HTTP asks for:
 
@@ -90,8 +88,6 @@ get_run_file	true	Get a run's file
 get_log_head	true	Get the log head
 get_log_entries	true	Get log entries
 list_sources	true	List sources
-submit_repository	false	Submit a repository
-submit_pair	false	Submit a challenge and a solution (refused)
 get_submission	true	Get a submission
 check_lean	true	Check a Lean file
 ```
@@ -149,8 +145,7 @@ and that a listed theorem proves its Lean statement and nothing about what it is
 
 ## Limits
 
-300 MCP requests a minute per client address, and inside them the REST API's limits: 20 submissions
-an hour and 10 Lean checks a minute. A refused call returns `isError` with code `rate_limited`;
+Each client address can send 300 MCP requests and 10 Lean checks a minute. A refused call returns `isError` with code `rate_limited`;
 a refused HTTP request is a 429 with `Retry-After`.
 
 ## The MCP Registry

@@ -22,7 +22,6 @@ use crate::pisa::CheckRequest;
 use crate::ratelimit::{self, Decision};
 use crate::responses as r;
 use crate::state::{AppState, Shared};
-use crate::submit::{self, Invalid, Via};
 use crate::util;
 
 /// An API error.
@@ -32,7 +31,7 @@ pub struct ApiError {
     pub code: &'static str,
     pub message: String,
     pub next: String,
-    pub fields: Vec<Invalid>,
+    pub fields: Vec<r::FieldError>,
     /// Hints that only some errors carry, boxed to keep the error small.
     pub hints: Option<Box<Hints>>,
 }
@@ -92,36 +91,6 @@ impl ApiError {
     }
     pub fn bad_request(message: impl Into<String>, next: impl Into<String>) -> ApiError {
         ApiError::new(StatusCode::BAD_REQUEST, "bad_request", message, next)
-    }
-    pub fn invalid(fields: Vec<Invalid>) -> ApiError {
-        let message = fields
-            .iter()
-            .map(|f| f.message.clone())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let next = fields
-            .iter()
-            .map(|f| f.next.clone())
-            .collect::<Vec<_>>()
-            .join(" ");
-        // A host that did not answer is no fault of the request: try again.
-        let unreachable = fields.iter().any(|f| f.code == "unreachable");
-        ApiError {
-            status: if unreachable {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                StatusCode::UNPROCESSABLE_ENTITY
-            },
-            code: if unreachable {
-                "unavailable"
-            } else {
-                "invalid"
-            },
-            message,
-            next,
-            fields,
-            hints: None,
-        }
     }
     pub fn limited(d: &Decision, what: &str) -> ApiError {
         let mut e = ApiError::new(
@@ -1553,109 +1522,18 @@ pub async fn list_fields(State(st): State<Shared>) -> ApiResult {
     ok(fields_json(&st).await?)
 }
 
-/// The body of `POST /api/v1/submissions`: a public repository at a full commit hash.
-#[derive(Deserialize, JsonSchema)]
-pub struct SubmissionBody {
-    #[schemars(required, extend("enum" = ["repository"]))]
-    pub kind: Option<String>,
-    /// An https URL on github.com, gitlab.com, codeberg.org, git.sr.ht or bitbucket.org.
-    #[schemars(required, extend("format" = "uri"))]
-    pub repository: Option<String>,
-    /// The full commit hash: 40 hexadecimal digits.
-    #[schemars(required)]
-    pub commit: Option<String>,
-    /// Pasted pairs are refused with code `not_supported`; these fields are read only to say so.
-    #[schemars(skip)]
-    pub challenge: Option<String>,
-    #[schemars(skip)]
-    pub solution: Option<String>,
-}
-
-/// Submit through the API or MCP, with the submission limit.
-pub async fn create_submission(
-    st: &AppState,
-    ip: &str,
-    b: SubmissionBody,
-    via: Via,
-) -> Result<(r::SubmissionCreated, Decision), ApiError> {
-    // The worker checks a pair from a spec that names the target theorem and its modules; two
-    // pasted files do not say which theorem is the target. Refused before it counts as a
-    // submission.
-    if b.kind.as_deref() == Some("pair") {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "not_supported",
-            "QED does not run a challenge and a solution sent as text.",
-            "QED does not compare a solution with a challenge you send. A submitted repository is checked as a project: each theorem against its own statement. To list a proof, put the theorem and its proof in a public repository and submit it with its commit.",
-        )
-        .mcp("QED does not compare a solution with a challenge you send. submit_repository checks a repository as a project: each theorem against its own statement. To list a proof, put the theorem and its proof in a public repository and call submit_repository with its URL and commit."));
-    }
-    let d = st.limiter.hit(ratelimit::SUBMIT, ip);
-    if !d.allowed {
-        return Err(ApiError::limited(&d, "submissions an hour"));
-    }
-    let hash = submit::ip_hash(&st.cfg.ip_salt, ip);
-    let r = match b.kind.as_deref() {
-        Some("repository") => {
-            submit::repository(
-                &st.db,
-                st.repo_files.as_ref(),
-                b.repository.as_deref().unwrap_or(""),
-                b.commit.as_deref().unwrap_or(""),
-                via,
-                &hash,
-            )
-            .await?
-        }
-        other => {
-            return Err(ApiError::bad_request(
-                format!(
-                    "kind must be repository, not {}.",
-                    other.unwrap_or("missing")
-                ),
-                "Send {\"kind\": \"repository\", \"repository\": URL, \"commit\": HASH}.",
-            ));
-        }
-    };
-    let c = r.map_err(ApiError::invalid)?;
-    Ok((
-        r::SubmissionCreated {
-            submission_id: c.submission_id,
-            candidate_id: c.candidate_id,
-            state: c.state,
-            already_submitted: c.existing,
-            status_url: st.cfg.url(&format!("/submit/{}", c.submission_id)),
-            api_url: st
-                .cfg
-                .url(&format!("/api/v1/submissions/{}", c.submission_id)),
-            next: "QED verifies submissions in queue order. Follow this one with GET api_url or the MCP tool get_submission, or open status_url.",
-        },
-        d,
-    ))
+pub(crate) fn retired_submission() -> ApiError {
+    ApiError::new(
+        StatusCode::GONE,
+        "submission_retired",
+        "Repository URL submissions have ended.",
+        "Upload a Lean file at /workspace or run `qed push` with a QED access token.",
+    )
 }
 
 /// `POST /api/v1/submissions`
-pub async fn post_submission(
-    State(st): State<Shared>,
-    Peer(peer): Peer,
-    headers: HeaderMap,
-    body: Result<Json<SubmissionBody>, axum::extract::rejection::JsonRejection>,
-) -> ApiResult {
-    let Json(b) = body.map_err(|e| {
-        ApiError::bad_request(
-            format!("The body is not the JSON QED expects: {}", e.body_text()),
-            "Send Content-Type: application/json with kind and its fields.",
-        )
-    })?;
-    let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
-    let (v, d) = create_submission(&st, &ip, b, Via::Api).await?;
-    let mut resp = (StatusCode::ACCEPTED, Json(v)).into_response();
-    for (k, val) in d.headers() {
-        if let Ok(val) = HeaderValue::from_str(&val) {
-            resp.headers_mut().insert(k, val);
-        }
-    }
-    Ok(resp)
+pub async fn post_submission() -> ApiError {
+    retired_submission()
 }
 
 /// Why a theorem a run checked is not listed, in one sentence; `None` when it is listed.
@@ -1678,14 +1556,14 @@ pub async fn submission_json(st: &AppState, id: &str) -> Result<r::Submission, A
             format!("{id} is not a submission id."),
             "Use the submission_id QED returned.",
         )
-        .mcp("Pass the submission_id that submit_repository returned.")
+        .mcp("Pass the id of an earlier repository submission.")
     })?;
     let Some(s) = submissions::get(&st.db, uuid).await? else {
         return Err(ApiError::not_found(
             format!("QED has no submission {id}."),
             "Use the submission_id QED returned when you submitted.",
         )
-        .mcp("Pass the submission_id that submit_repository returned."));
+        .mcp("Pass the id of an earlier repository submission."));
     };
     let runs = match s.candidate_id {
         Some(c) => submissions::runs(&st.db, c).await?,
@@ -1755,6 +1633,8 @@ pub async fn get_submission(State(st): State<Shared>, Path(id): Path<String>) ->
     Ok(r)
 }
 
+const MAX_CHECK_FILE: usize = 256 * 1024;
+
 /// Check one Lean file through PISA, with the check limit. Shared with MCP.
 pub async fn check(
     st: &AppState,
@@ -1771,14 +1651,14 @@ pub async fn check(
             "Send the Lean file to check in code.",
         ));
     }
-    if req.code.len() > submit::MAX_FILE {
+    if req.code.len() > MAX_CHECK_FILE {
         return Err(ApiError::bad_request(
             format!(
                 "code is {} kB; the limit is {} kB.",
                 req.code.len() / 1024,
-                submit::MAX_FILE / 1024
+                MAX_CHECK_FILE / 1024
             ),
-            "Check a smaller file, or submit a repository.",
+            "Check a smaller file.",
         ));
     }
     if req.timeout.is_some_and(|t| !(1..=300).contains(&t)) {
@@ -1808,7 +1688,7 @@ pub async fn check(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "not_available",
                     format!("{} QED did not check this file.", e.message),
-                    "To have QED verify Lean code, submit a repository and commit with POST /api/v1/submissions (MCP: submit_repository).",
+                    "To have QED verify Lean code, submit a Lean file at /workspace or run qed push.",
                 ),
                 "capacity" => ApiError::new(
                     StatusCode::TOO_MANY_REQUESTS,

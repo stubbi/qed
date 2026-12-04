@@ -7,7 +7,7 @@ use schemars::generate::{Contract, SchemaSettings};
 use schemars::{JsonSchema, SchemaGenerator};
 use serde_json::{Value, json};
 
-use crate::api::{FindBody, SubmissionBody};
+use crate::api::FindBody;
 use crate::pisa::CheckRequest;
 use crate::responses as r;
 
@@ -148,14 +148,12 @@ pub fn document(origin: &str) -> Value {
     let projects = s.out::<r::ProjectList>();
     let project = s.out::<r::Project>();
     let fields = s.out::<r::FieldList>();
-    let created = s.out::<r::SubmissionCreated>();
     let submission = s.out::<r::Submission>();
     let matches = s.out::<r::StatementMatches>();
     let checked = s.out::<r::CheckAnswer>();
     let witness = s.out::<r::WitnessPosted>();
     let status = s.out::<r::Status>();
     let version = s.out::<r::Version>();
-    let submission_body = s.inp::<SubmissionBody>();
     let find_body = s.inp::<FindBody>();
     let check_body = s.inp::<CheckRequest>();
     let hash = json!({"type": "string", "pattern": "^[0-9a-fA-F]{64}$"});
@@ -222,10 +220,10 @@ pub fn document(origin: &str) -> Value {
         "/api/v1/projects/{slug}": {"get": {"tags": ["registry"], "operationId": "getProject", "summary": "One project", "parameters": [path_param("slug", "Project slug")], "responses": with(json!({"200": ok("The project", project), "404": err("No such project")}))}},
         "/api/v1/fields": {"get": {"tags": ["registry"], "operationId": "listFields", "summary": "Fields and areas with counts", "responses": with(json!({"200": ok("Fields", fields)}))}},
         "/api/v1/submissions": {"post": {
-            "tags": ["submissions"], "operationId": "createSubmission", "summary": "Queue a public repository at a commit",
-            "description": "QED builds the repository at the commit in a sandbox, replays it through the kernels of its toolchain and checks its axioms. A challenge and a solution sent as text are refused with code not_supported.",
-            "requestBody": request(submission_body),
-            "responses": with(json!({"202": ok("Queued, or already submitted", created), "422": err("A field is invalid (code invalid; error.fields says which and how to fix it), or the kind is not supported (code not_supported)")}))
+            "tags": ["submissions"], "operationId": "createSubmission", "summary": "Retired repository submission",
+            "description": "Upload Lean source with the native draft endpoint or use the browser workspace.",
+            "deprecated": true,
+            "responses": with(json!({"410": err("Repository submissions have ended (code submission_retired)")}))
         }},
         "/api/v1/submissions/{id}": {"get": {
             "tags": ["submissions"], "operationId": "getSubmission", "summary": "Where a submission stands",
@@ -313,7 +311,7 @@ pub fn document(origin: &str) -> Value {
             "title": "QED REST API",
             "version": "1.0.0",
             "summary": "Lean theorems verified by QED: statements, kernel verdicts, runs and the signed log.",
-            "description": "Every theorem listed by QED was verified by QED: a sandboxed build, an export of the compiled environment, a replay through the kernels of its Lean version, and an axiom check. The kernels that count differ by Lean version: each theorem's kernel_verdicts says which counted and which were advisory. QED checks the Lean statement and nothing about its informal meaning. Reads need no key. Errors are {\"error\": {\"code\", \"message\", \"next\"}}. Lists page with next_cursor. Limits per client address: 600 reads a minute, 20 submissions an hour, 10 Lean checks a minute.",
+            "description": "Every theorem listed by QED was verified by QED: a sandboxed build, an export of the compiled environment, a replay through the kernels of its Lean version, and an axiom check. The kernels that count differ by Lean version: each theorem's kernel_verdicts says which counted and which were advisory. QED checks the Lean statement and nothing about its informal meaning. Reads need no key. Errors are {\"error\": {\"code\", \"message\", \"next\"}}. Lists page with next_cursor. Each client address can send 600 reads and 10 Lean checks a minute. Each account can upload 20 drafts an hour.",
             "license": {"name": "Apache-2.0", "identifier": "Apache-2.0"}
         },
         "servers": [{"url": origin}],

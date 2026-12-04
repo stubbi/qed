@@ -153,7 +153,7 @@ async fn workspace(
     resume: Option<Uuid>,
 ) -> Response {
     let toolchains = if account.is_some() {
-        match crate::submit::supported_toolchains(&state.db).await {
+        match native::supported_toolchains(&state.db).await {
             Ok(pins) => pins,
             Err(error) => return browser_error(state, PATH, error.into()),
         }

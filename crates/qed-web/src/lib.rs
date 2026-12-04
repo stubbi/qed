@@ -26,8 +26,6 @@ pub mod seed;
 pub mod seo;
 pub mod shell;
 pub mod state;
-pub mod submit;
-pub mod toolchain;
 pub mod util;
 mod workspace;
 
@@ -127,10 +125,7 @@ pub fn app(st: Shared) -> Router {
         .route("/log/key.pem", get(pages::log::key_pem))
         .route("/log/keys/{file}", get(pages::log::one_key_pem))
         .route("/log/{seq}", get(pages::log::entry))
-        .route(
-            "/submit",
-            get(pages::submit::form).post(pages::submit::post),
-        )
+        .route("/submit", get(pages::submit::get).post(pages::submit::post))
         .route("/submit/{id}", get(pages::submit::status))
         .route("/about", get(pages::docs::about))
         .route("/api", get(pages::docs::api))

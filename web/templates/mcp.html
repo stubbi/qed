@@ -3,7 +3,7 @@
 <div class="layout">
 <article class="prose" aria-labelledby="h-mcp">
   <h1 id="h-mcp">MCP server</h1>
-  <p class="mt">QED runs a Model Context Protocol server at <code>{{ origin }}/mcp</code> over streamable HTTP. It needs no sign-in. Its tools do what the site and the <a href="/api">REST API</a> do.</p>
+  <p class="mt">QED runs a Model Context Protocol server at <code>{{ origin }}/mcp</code> over streamable HTTP. It needs no sign-in. Its tools search and read the same public records as the <a href="/api">REST API</a>.</p>
 
   <h2 id="connect">Connect</h2>
   <p>Claude Code:</p>
@@ -26,7 +26,7 @@
   <p>Each verified theorem is a resource at its page address, <code>{{ origin }}/t/{project}/{name}</code>, returned as markdown. <code>resources/list</code> gives the most recently verified ones; the resource template covers the rest.</p>
 
   <h2 id="limits">Limits</h2>
-  <p>300 MCP requests a minute per client address, and within them the REST API's limits: 20 submissions an hour and 10 Lean checks a minute.</p>
+  <p>Each client address can send 300 MCP requests and 10 Lean checks a minute.</p>
 </article>
 <aside class="rail" aria-label="On this page">
   <section><h2 class="eyebrow">On this page</h2><ul class="links plain"><li><a href="#connect">Connect</a></li><li><a href="#tools">Tools</a></li><li><a href="#resources">Resources</a></li><li><a href="#limits">Limits</a></li></ul></section>

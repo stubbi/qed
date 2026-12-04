@@ -26,7 +26,7 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/sources` | Sources with candidates by state |
 | `GET /api/v1/sources/{id}` | One source |
 | `GET /api/v1/fields` | Field and area ids with counts |
-| `POST /api/v1/submissions` | Queue a public repository at a commit. A challenge and a solution sent as text are refused with `not_supported` |
+| `POST /api/v1/submissions` | Retired repository upload. Returns `410 submission_retired` with the native upload path |
 | `GET /api/v1/submissions/{id}` | Where a submission stands, its runs, what it listed, and what a run checked but did not list, with the reason |
 | `POST /api/v1/check` | One Lean file checked by PISA, on a server that runs a Lean checker. QED does not list or log the result. qed.so runs none at launch: it answers 503 `not_available` (see PISA below) |
 | `POST /api/v1/witness-runs` | A signed witness run (`qed.witness-run/v1`). `201` with the agreement; `422 unknown_witness` (the error's `next` says how to register a key) or `refused`; `409 duplicate` |
@@ -185,36 +185,16 @@ $ curl -s http://127.0.0.1:8791/api/v1/log/head | jq '{seq, key_id, signature_va
 the development data, and a loop that recomputes every entry's hash and link. An entry's hash is
 SHA-256 of `{"attestation_sha256":…,"prev":…,"seq":…}` with sorted keys and no whitespace.
 
-## Submit
+## Earlier repository submissions
 
-```console
-$ curl -s -X POST http://127.0.0.1:8791/api/v1/submissions -H 'content-type: application/json' \
-    -d '{"kind":"repository","repository":"https://github.com/example/lean-proofs","commit":"0123456789abcdef0123456789abcdef01234567"}' \
-    | jq -c '{state, already_submitted, status_url}'
-{"state":"new","already_submitted":false,"status_url":"http://127.0.0.1:8791/submit/9962d771-e07e-4b8a-ac2f-771fed5be785"}
-```
-
-The answer is `202 Accepted`. The same repository and commit sent again gives
-`"already_submitted": true` and a new submission id for the same candidate. QED does not run a
-challenge and a solution sent as text: `{"kind": "pair", …}` is refused with `422` and code
-`not_supported`. A submitted repository is checked as a project: each theorem against its own
-statement, with no challenge to compare. To list a proof, put the theorem and its proof in a public
-repository and submit that. QED sends no email: follow
-a submission with `GET /api/v1/submissions/{id}` or the MCP tool `get_submission`. Its `not_listed`
-names each theorem a run checked and did not list, with the reason. While a run is under way,
-`running` names it: `GET /api/v1/verifications/{running.id}` answers with `result: "running"`,
-`sealed: false` and the steps so far, and `.../steps/{n}/log` with each step's output, as the run
-page shows them. Once the run is sealed, the same id answers with its verification.
-
-Poll until `finished` is true, waiting `poll_after_seconds` between calls. A run that ends in a
-fault (no verdict, for example at a time limit) is tried again, up to five attempts in all, after
-30 s, 1, 2 and 4 minutes. Until the last attempt the record has `state: "fault"`, `finished: false`,
-its `queue_position`, and `poll_after_seconds` set to when the next attempt is due.
+Follow an earlier submission with `GET /api/v1/submissions/{id}` or `get_submission` over
+MCP. The response includes the runs, listed theorems and any theorem that was checked
+but could not be listed. Poll at `poll_after_seconds` while `finished` is false.
 
 ## Errors
 
 Every error is JSON with a code, a message and what to do next. The status matches the code:
-`bad_request` 400, `not_found` 404, `invalid` 422, `not_supported` 422, `rate_limited` 429,
+`bad_request` 400, `not_found` 404, `submission_retired` 410, `invalid` 422, `not_supported` 422, `rate_limited` 429,
 `unavailable` 503, `internal` 500. The first example below shows only the status line and the rate limit headers.
 
 ```console
@@ -225,14 +205,7 @@ ratelimit-remaining: 592
 ratelimit-reset: 51
 
 {"error":{"code":"not_found","message":"QED has no theorem Nat.no_such in mathlib.","next":"Search with GET /api/v1/theorems?q=Nat.no_such. Only verified theorems have records."}}
-
-$ curl -s -X POST http://127.0.0.1:8791/api/v1/submissions -H 'content-type: application/json' \
-    -d '{"kind":"repository","repository":"http://example.org/x","commit":"main"}' | jq -c '.error.fields[] | {field, message}'
-{"field":"repository","message":"The repository URL must start with https://."}
-{"field":"commit","message":"The commit must be a full hash of 40 hexadecimal digits (or 64 for SHA-256 repositories)."}
 ```
-
-`invalid` lists each field in `error.fields` with its own code, message and next step.
 
 ## Paging, limits and browsers
 
@@ -245,10 +218,10 @@ $ curl -s -X POST http://127.0.0.1:8791/api/v1/submissions -H 'content-type: app
   `next_after`.
 - Each list item carries `verification` (its `id`, `url` and `api_url`) and `nonstandard_axioms`,
   so that one search call says what is proved, under which axioms, and where the evidence is.
-- Per client address: 600 reads a minute, 20 submissions an hour, 10 Lean checks a minute, 120
-  witness runs an hour. Every response carries `RateLimit-Limit`, `RateLimit-Remaining` and
-  `RateLimit-Reset`; a 429 adds `Retry-After`. Each server process counts on its own, so with two
-  replicas a client can get up to twice a limit.
+- Each client address can send 600 reads and 10 Lean checks a minute and 120 witness runs an
+  hour. Each account can upload 20 drafts an hour. Rate-limited responses carry `RateLimit-Limit`,
+  `RateLimit-Remaining` and `RateLimit-Reset`. A 429 adds `Retry-After`. Each server process counts
+  on its own, so with two replicas a client can get up to twice a limit.
 - GET answers any origin (`Access-Control-Allow-Origin: *`). POST carries no CORS headers.
 
 ## PISA
