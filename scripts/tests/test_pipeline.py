@@ -250,6 +250,7 @@ class Publishing(unittest.TestCase):
         triggers = on(WORKFLOWS["ci.yaml"])
         self.assertEqual(set(triggers), {"pull_request", "push"})
         self.assertEqual(triggers["push"], {"branches": ["main"]})
+        self.assertEqual(set(triggers["pull_request"]["types"]), {"opened", "reopened", "synchronize"})
         for trigger in triggers.values():
             self.assertFalse({"paths", "paths-ignore", "branches-ignore"} & set(trigger or {}))
         self.assertNotIn("branches", triggers["pull_request"])

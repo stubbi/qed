@@ -10,7 +10,7 @@ A bad change is undone by a revert. Nobody builds, pushes or deploys by hand.
 | --- | --- | --- | --- |
 | 1 | stubbi/qed | A pull request into `main`. | |
 | 2 | `ci.yaml` | Jobs `rust`, `pipeline`, `image (web)` and `image (worker)` run on the pull request. | about 1 min |
-| 3 | pull request | Mark it ready and label it `ship`, or run `scripts/ship.sh <branch>`. | |
+| 3 | pull request | Mark it ready and label it `ship`, or run `scripts/ship.sh <branch>`. The train uses the CI results for the current head. Drafts already run CI when opened or updated. | |
 | 4 | `merge-train.yaml` | The merge train squashes it into `main` once every check on its head passed and every CI job succeeded. The label `merge-commit` keeps the commits. It starts when the pull request is labelled, marked ready or gets a new head, when CI finishes and when `main` moves; a run every six hours catches up after a missed event. | under 1 min after CI |
 | 5 | `ci.yaml` | CI runs again on the merge commit. | about 1 min |
 | 6 | `images.yaml`, job `gate` | `scripts/check-merged-pr.sh` lets the commit through only if it is the tip of `main`, came from a pull request whose checks all passed, and CI tested its own tree. | under 1 min |
@@ -30,6 +30,9 @@ Two rules keep the commit the same from end to end. The Images workflow publishe
 `github.sha`, the commit its OIDC token and so its signing certificate name. And the tag carries
 the first seven characters of that commit, checked by the Dockerfile, `scripts/build-image.sh` and
 `scripts/sign-image.sh`. The image, its tag and its signature therefore name one commit.
+
+If GitHub skipped CI while a draft had a merge conflict, resolve the conflict and reopen the
+pull request if its current head still has no CI run.
 
 A merge that was behind `main` is a tree no pull request tested. The gate then waits for CI on the
 merge commit. CI's completion starts the Images workflow again (`workflow_run`), and that run
