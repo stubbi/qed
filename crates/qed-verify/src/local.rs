@@ -19,6 +19,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 pub const NOBODY: u32 = 65534;
+/// Maximum chunks buffered between a step's output reader and its consumer.
+pub const LOG_QUEUE_CHUNKS: usize = 16;
 
 /// A process to run in a sandbox.
 #[derive(Debug, Clone, Default)]
@@ -534,7 +536,7 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         c.current_dir("/");
     }
     c.stdin(Stdio::null());
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(LOG_QUEUE_CHUNKS);
     let stdout_file = match &cmd.stdout_to {
         Some(p) => {
             let f = std::fs::OpenOptions::new()
@@ -669,9 +671,12 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     let mut sandbox_log = Vec::new();
     loop {
-        while let Ok(chunk) = rx.try_recv() {
+        // Check the process and deadline between batches even if it is still writing.
+        for _ in 0..LOG_QUEUE_CHUNKS {
+            let Ok(chunk) = rx.try_recv() else { break };
             if sandbox_log.len() < 4096 {
-                sandbox_log.extend_from_slice(&chunk[..chunk.len().min(4096)]);
+                let take = chunk.len().min(4096 - sandbox_log.len());
+                sandbox_log.extend_from_slice(&chunk[..take]);
             }
             log(&chunk);
         }
@@ -692,7 +697,8 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(chunk) => {
                 if sandbox_log.len() < 4096 {
-                    sandbox_log.extend_from_slice(&chunk[..chunk.len().min(4096)]);
+                    let take = chunk.len().min(4096 - sandbox_log.len());
+                    sandbox_log.extend_from_slice(&chunk[..take]);
                 }
                 log(&chunk)
             }
