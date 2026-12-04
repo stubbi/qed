@@ -449,7 +449,11 @@ class Publishing(unittest.TestCase):
 
     def test_verifier_workspace_dependencies_are_covered_by_the_rebuild_filter(self):
         # Adding another dependency can change the image without triggering a rebuild.
-        dependencies = {"qed-verify": {"qed-core", "qed-source"}, "qed-core": set(), "qed-source": set()}
+        dependencies = {
+            "qed-verify": {"qed-core", "qed-source"},
+            "qed-core": {"qed-source"},
+            "qed-source": set(),
+        }
         for crate, allowed in dependencies.items():
             manifest = tomllib.loads((ROOT / "crates" / crate / "Cargo.toml").read_text())
             sections = [manifest.get("dependencies", {}), manifest.get("build-dependencies", {})]
