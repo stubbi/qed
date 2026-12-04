@@ -279,20 +279,75 @@ pub async fn release_expired(pool: &PgPool) -> anyhow::Result<u64> {
     Ok(n as u64)
 }
 
-/// Counts by state, for metrics.
-pub async fn counts(pool: &PgPool) -> anyhow::Result<Vec<(String, String, i64)>> {
-    let rows = sqlx::query("select kind, state, count(*) as n from jobs group by kind, state")
-        .fetch_all(pool)
-        .await?;
-    rows.iter()
-        .map(|r| Ok((r.try_get("kind")?, r.try_get("state")?, r.try_get("n")?)))
-        .collect()
+#[derive(sqlx::FromRow)]
+pub struct MetricGroup {
+    pub kind: String,
+    pub state: String,
+    pub count: i64,
+    pub oldest_queued_seconds: i64,
+}
+
+/// Queue metrics for the cost classes a worker takes. Delayed jobs count as queued, and
+/// their wait starts when they are eligible to be claimed.
+pub async fn metric_groups(
+    pool: &PgPool,
+    classes: &[String],
+) -> Result<Vec<MetricGroup>, sqlx::Error> {
+    sqlx::query_as(
+        "select kind, state, count(*) as count,
+                greatest(0, floor(extract(epoch from now() -
+                    (min(greatest(created_at, run_after))
+                     filter (where state = 'queued' and run_after <= now())))))::bigint
+                    as oldest_queued_seconds
+         from jobs where cost_class = any($1) group by kind, state",
+    )
+    .bind(classes)
+    .fetch_all(pool)
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn queue_metrics_age_only_enabled_ready_jobs() -> anyhow::Result<()> {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            return Ok(());
+        };
+        sqlx::query(
+            "insert into jobs (kind, state, cost_class, created_at, run_after) values
+             ('verify', 'queued', 'S', now() - interval '30 min', now() - interval '90 s'),
+             ('verify', 'queued', 'S', now() - interval '20 min', now() + interval '20 min'),
+             ('verify', 'queued', 'XL', now() - interval '1 h', now() - interval '1 h'),
+             ('verify', 'queued', 'L', now() - interval '1 h', now() - interval '1 h'),
+             ('sweep', 'done', 'M', now() - interval '3 h', now() - interval '3 h')",
+        )
+        .execute(&pool)
+        .await?;
+
+        let classes = ["S".into(), "M".into()];
+        let groups = metric_groups(&pool, &classes).await?;
+        assert_eq!(groups.len(), 2);
+        let queued = groups.iter().find(|g| g.state == "queued").unwrap();
+        assert_eq!((queued.kind.as_str(), queued.count), ("verify", 2));
+        assert!((90..150).contains(&queued.oldest_queued_seconds));
+        let done = groups.iter().find(|g| g.state == "done").unwrap();
+        assert_eq!(
+            (done.kind.as_str(), done.count, done.oldest_queued_seconds),
+            ("sweep", 1, 0)
+        );
+        assert!(metric_groups(&pool, &[]).await?.is_empty());
+
+        sqlx::query("delete from jobs where cost_class = 'S' and run_after <= now()")
+            .execute(&pool)
+            .await?;
+        let groups = metric_groups(&pool, &classes).await?;
+        let delayed = groups.iter().find(|g| g.state == "queued").unwrap();
+        assert_eq!((delayed.count, delayed.oldest_queued_seconds), (1, 0));
+        Ok(())
+    }
 
     #[test]
     fn backoff_doubles_and_is_capped() {

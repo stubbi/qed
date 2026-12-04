@@ -191,6 +191,16 @@ async fn dois_resolve_and_reviews_stay_opinions() {
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     assert!(r.body.contains("not_found"), "{}", r.body);
+    // SEO3-8: the page's title is a name, not a sentence with its full stop.
+    let r = a.get("/doi/10.82995/qed.2612.zzzzz").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert!(
+        r.body.contains(
+            "<title>QED has no record with the DOI 10.82995/qed.2612.zzzzz · QED</title>"
+        ),
+        "{}",
+        r.body
+    );
 
     let page = a.get(&path).await;
     assert_eq!(page.status, StatusCode::OK);
@@ -237,6 +247,153 @@ async fn dois_resolve_and_reviews_stay_opinions() {
     assert!(
         v["status"].is_string(),
         "reviews are beside the status, not in it"
+    );
+    db.drop().await;
+}
+
+/// SEO3-4: the author's docstring is the author's. The page labels it so; the structured data that
+/// search engines read must not give it as QED's own headline.
+#[tokio::test]
+async fn the_authors_docstring_is_not_in_qeds_structured_data() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let pool = db.pool.clone();
+    seed(&pool).await;
+    let claim = "This solves the Collatz conjecture and proves that every number is interesting.";
+    let (project, name): (String, String) = sqlx::query_as(
+        "select p.slug, t.name from theorems t join projects p on p.id = t.project_id
+         where t.status = 'verified' and t.visibility = 'public' and t.polarity is null
+         order by t.slug limit 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update declarations d set docstring = $2 from theorems t
+         where t.name = $1 and d.id = t.latest_declaration_id",
+    )
+    .bind(&name)
+    .bind(claim)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("update theorems set title = $2 where name = $1")
+        .bind(&name)
+        .bind(claim)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let a = app_seeded(&pool, |_| {}).await;
+    let page = a
+        .get(&format!("/t/{project}/{}", qed_web::util::seg(&name)))
+        .await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.body.contains("(from the author's docstring)"),
+        "the page labels it"
+    );
+    let ld = page
+        .body
+        .split("<script type=\"application/ld+json\">")
+        .nth(1)
+        .and_then(|s| s.split("</script>").next())
+        .expect("JSON-LD");
+    let v: serde_json::Value = serde_json::from_str(ld).expect("JSON-LD parses");
+    assert!(!ld.contains("alternativeHeadline"), "{v}");
+    assert!(
+        !ld.contains("Collatz"),
+        "the docstring is in QED's metadata: {v}"
+    );
+    // SEO3-7: a list row names the text as the docstring it is, as the page does.
+    // The start of the name lists it; the whole name would open its page.
+    let rows = a
+        .get(&format!(
+            "/search?q={}",
+            qed_web::util::seg(&name[..name.len() - 2])
+        ))
+        .await;
+    assert!(rows.body.contains(claim), "the search lists it");
+    assert!(
+        rows.body.contains("(from the author's docstring)"),
+        "the row's label"
+    );
+    assert!(!rows.body.contains("the author's title"), "the row's label");
+    db.drop().await;
+}
+
+/// SEO3-8: an axiom a theorem rests on is shown under Axioms with its statement, not again under
+/// the definitions it uses.
+#[tokio::test]
+async fn an_axiom_is_not_listed_as_a_definition() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let pool = db.pool.clone();
+    seed(&pool).await;
+    let (slug, project, name, vid): (String, String, String, uuid::Uuid) = sqlx::query_as(
+        "select t.slug, p.slug, t.name, d.verification_id from theorems t
+         join projects p on p.id = t.project_id join declarations d on d.id = t.latest_declaration_id
+         where t.status = 'verified' and t.visibility = 'public' and t.polarity is null
+           and t.name ~ '^[A-Za-z0-9_.]+$'
+         order by t.slug limit 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let ax = format!("{name}._native.native_decide.ax_1_1");
+    sqlx::query(
+        "insert into declarations (verification_id, name, kind, type_text, type_sha256, value_sha256, axioms, uses)
+         values ($1, $2, 'axiom', 'Decidable.decide (2 ^ 64 % 7 = 2) = Bool.true', $3, null, '{}', '{}')",
+    )
+    .bind(vid)
+    .bind(&ax)
+    .bind("a".repeat(64))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update declarations d set uses = array_append(coalesce(d.uses, '{}'), $2),
+                axioms = array_append(coalesce(d.axioms, '{}'), $2)
+         from theorems t where t.slug = $1 and d.id = t.latest_declaration_id",
+    )
+    .bind(&slug)
+    .bind(&ax)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("update theorems set status = 'conditional' where slug = $1")
+        .bind(&slug)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let a = app_seeded(&pool, |_| {}).await;
+    let page = a
+        .get(&format!("/t/{project}/{}", qed_web::util::seg(&name)))
+        .await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.body.contains(&format!("axiom {ax}")),
+        "the axiom and its statement"
+    );
+    if let Some(defs) = page.body.split("aria-labelledby=\"h-defs\"").nth(1) {
+        let defs = defs.split("</section>").next().unwrap_or_default();
+        assert!(!defs.contains(&ax), "listed again as a definition: {defs}");
+    }
+    let more = page
+        .body
+        .split("more constants without a QED page")
+        .nth(1)
+        .unwrap_or_default();
+    assert!(
+        !more
+            .split("</details>")
+            .next()
+            .unwrap_or_default()
+            .contains(&ax),
+        "listed again as a constant without a page"
     );
     db.drop().await;
 }

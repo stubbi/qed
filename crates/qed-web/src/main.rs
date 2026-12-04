@@ -4,6 +4,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use qed_web::{config::Config, pisa, state::AppState};
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::layer::{Layer, SubscriberExt};
+use tracing_subscriber::util::SubscriberInitExt;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -20,14 +23,13 @@ async fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(
+    tracing_subscriber::registry()
+        .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info,sqlx=warn".into()),
         )
+        .with(tracing_subscriber::fmt::layer().with_filter(filter_fn(log_without_mcp_payloads)))
         .init();
-    // Before anything starts: Kubernetes stops the pod with SIGTERM, whose default action would
-    // end the process with requests half answered.
     let mut shutdown = qed_core::shutdown::Shutdown::listen()?;
     let cfg = Config::from_env()?;
     let db = sqlx::postgres::PgPoolOptions::new()
@@ -81,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(error = %e, "reading the published log keys failed");
     }
     tokio::spawn(refresh_summaries(st.clone()));
+    tokio::spawn(index_shapes(st.clone()));
     if let Some(addr) = metrics_bind {
         let internal = qed_web::internal_app(st.clone());
         let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -100,7 +103,7 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_graceful_shutdown(async move {
         let signal = shutdown.wait().await;
-        tracing::info!(signal, "stopping: finishing open requests");
+        tracing::info!(signal, "finishing open requests");
     })
     .await?;
     Ok(())
@@ -129,5 +132,59 @@ async fn refresh_summaries(st: Arc<AppState>) {
             Ok(false) => tracing::debug!("another process is refreshing the summary views"),
             Err(e) => tracing::warn!(error = %e, "refreshing the summary views failed"),
         }
+    }
+}
+
+/// Keep the statement shape index current (`qed_core::read::shapes`): queue again the rows an older
+/// shape computed, then every 10 seconds compute the queued shapes, 2,000 at a time.
+async fn index_shapes(st: Arc<AppState>) {
+    match qed_core::read::shapes::requeue_stale(&st.db).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(rows = n, "statement shapes queued again for a newer shape"),
+        Err(e) => tracing::warn!(error = %e, "queueing older statement shapes failed"),
+    }
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+    loop {
+        tick.tick().await;
+        loop {
+            match qed_core::read::shapes::index_pending(&st.db, 2000).await {
+                Ok(0) => break,
+                Ok(n) => tracing::debug!(rows = n, "statement shapes computed"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "computing statement shapes failed");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+// The SDK logs entire tool arguments and results at debug and trace. The request can
+// contain unpublished source even when an operator enables detailed diagnostics.
+fn log_without_mcp_payloads(metadata: &tracing::Metadata<'_>) -> bool {
+    let target = metadata.target();
+    !(matches!(
+        *metadata.level(),
+        tracing::Level::DEBUG | tracing::Level::TRACE,
+    ) && (target == "rmcp" || target.starts_with("rmcp::")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_skip_mcp_payloads() {
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::sink)
+                .with_filter(filter_fn(log_without_mcp_payloads)),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(!tracing::enabled!(target: "rmcp::service", tracing::Level::DEBUG));
+            assert!(!tracing::enabled!(target: "rmcp::service", tracing::Level::TRACE));
+            assert!(tracing::enabled!(target: "rmcp::service", tracing::Level::WARN));
+            assert!(tracing::enabled!(target: "qed_web::native", tracing::Level::DEBUG));
+        });
     }
 }

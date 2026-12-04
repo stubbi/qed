@@ -1,8 +1,9 @@
 /* QED: the registry of Lean-verified proofs.
    One stylesheet. Layout idea: a reference work set like a journal. One shape carries the identity:
    the end-of-proof mark (the tombstone). It follows the wordmark, ends theorem-style paragraphs,
-   and makes the six-mark kernel strip: filled when a kernel accepted, outlined when it did not run,
-   struck when it rejected, barred when it gave no verdict. */
+   and makes the kernel strip, one mark per kernel of the run: filled when a kernel accepted,
+   outlined when it did not run, struck when it rejected, barred when it gave no verdict, half
+   filled when it declined an axiom, and short when the kernel is advisory. */
 
 @font-face { font-family: "IBM Plex Sans"; font-weight: 400; font-style: normal; font-display: swap; src: url("/static/fonts/plex-400.woff2") format("woff2"); }
 @font-face { font-family: "IBM Plex Sans"; font-weight: 600; font-style: normal; font-display: swap; src: url("/static/fonts/plex-600.woff2") format("woff2"); }
@@ -83,7 +84,10 @@ small, .small { font-size: 13.5px; }
 .k.nr { border-color: var(--ink-3); border-style: solid; }
 .k.dec { border-color: var(--ink-3); background: linear-gradient(to top left, var(--ink-3) 50%, transparent 50%); }
 .k.run { border-color: var(--accent); }
-.k.adv { opacity: .4; }
+/* An advisory kernel's mark is short, at full colour: its verdict is shown and does not decide.
+   Its colours keep the 3:1 of WCAG 1.4.11 (tests/contrast.rs); opacity would not. */
+.strip .k.adv { height: 7px; align-self: flex-end; }
+.strip.lg .k.adv { height: 12px; }
 @media (prefers-reduced-motion: no-preference) {
   .k.run { animation: pulse 1.4s ease-in-out infinite; }
   @keyframes pulse { 50% { background: var(--accent-soft); } }
@@ -122,7 +126,8 @@ main { padding: 26px 0 64px; min-height: 60vh; }
 .crumbs li + li::before { content: "/" / ""; color: var(--ink-3); margin-right: 6px; }
 
 /* ---- controls ---- */
-input[type="search"], input[type="text"], input[type="url"], input[type="email"], select, textarea {
+input:not([type]), input[type="search"], input[type="text"], input[type="url"],
+input[type="email"], input[type="password"], select, textarea {
   font: 400 16px/1.4 var(--body); color: var(--ink); background: var(--surface); border: 1px solid var(--line);
   border-radius: 4px; padding: 8px 10px; max-width: 100%; min-height: 40px;
 }
@@ -191,6 +196,7 @@ th:last-child, td:last-child { padding-right: 0; }
 /* ---- theorem lists ---- */
 .tlist { list-style: none; padding: 0; margin: 0; }
 .tlist > li { border-bottom: 1px solid var(--rule); padding: 11px 0 12px; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 12px; }
+.tlist.native-results > li { grid-template-columns: minmax(0, 1fr); }
 .tlist > li:first-child { border-top: 1px solid var(--ink); }
 .tlist .strip { margin-top: 5px; grid-row: span 4; }
 .tlist .tt { font: italic 400 15.5px/1.4 var(--display); color: var(--ink-2); }
@@ -215,6 +221,7 @@ th:last-child, td:last-child { padding-right: 0; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13.5px; color: var(--ink-2); margin: 8px 0 12px; }
 .legend span { display: inline-flex; gap: 6px; align-items: center; }
 .legend .strip .k { width: 8px; height: 12px; }
+.legend .strip .k.adv { height: 7px; }
 
 /* ---- home ---- */
 .hero { padding: 6px 0 8px; }
@@ -269,6 +276,7 @@ pre.cmd { font: 400 13.5px/1.6 var(--mono); background: var(--code-bg); border: 
 .links { list-style: none; padding: 0; margin: 0; }
 .links li { padding: 6px 0; border-bottom: 1px solid var(--rule); font: 400 14px/1.45 var(--mono); overflow-wrap: anywhere; }
 .links li .ts { display: block; color: var(--ink-3); font-size: 12.5px; }
+.links li .lm { display: block; color: var(--ink-3); font: 400 12.5px/1.45 var(--body); }
 .links.plain li { font-family: var(--body); font-size: 14.5px; }
 .cols2 { columns: 2 260px; column-gap: 28px; }
 .cols2 li { break-inside: avoid; }
@@ -358,3 +366,31 @@ form.filters input, form.filters select { width: 100%; }
 .groups { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 0; margin: 0 0 8px; }
 .groups li { list-style: none; min-width: 0; overflow-wrap: anywhere; }
 .groups a { display: inline-block; padding: 3px 0; min-height: 24px; }
+
+/* Connections between the published theorems of one verification. */
+.proof-graph {
+  display: grid; gap: 16px; grid-template-areas: "focus" "inputs" "outputs";
+  grid-template-columns: minmax(0, 1fr); align-items: start;
+}
+.proof-node {
+  min-width: 0; overflow-wrap: anywhere; border: 1px solid var(--line);
+  border-radius: 4px; padding: 14px; background: var(--surface);
+}
+.proof-focus { grid-area: focus; border-color: var(--accent); background: var(--accent-soft); }
+.proof-inputs { grid-area: inputs; }
+.proof-outputs { grid-area: outputs; }
+.proof-node li { padding-block: 8px; border-top: 1px solid var(--rule); }
+.proof-node li span { display: block; }
+@media (min-width: 900px) {
+  .proof-graph {
+    grid-template-areas: "inputs focus outputs"; grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 30px; align-items: center;
+  }
+  .proof-focus { position: relative; text-align: center; }
+  .proof-focus::before, .proof-focus::after {
+    position: absolute; top: 50%; width: 30px; border-top: 1px solid var(--line); content: "";
+  }
+  .proof-focus::before, .proof-focus::after { display: none; }
+  .proof-focus.has-inputs::before { right: 100%; display: block; }
+  .proof-focus.has-outputs::after { left: 100%; display: block; }
+}

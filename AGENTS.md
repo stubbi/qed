@@ -190,7 +190,9 @@ headlines; "seamless", "robust", "leverage", "delve", "unlock", "empower", "elev
 ## Brand
 
 The mark is the word QED followed by a solid square, the end-of-proof sign (∎). The square is the one
-shape the identity is built from: the logo, the favicon, the six-square strip of kernel verdicts
-(filled when a kernel accepted, outlined when it did not run, struck through when it rejected), the
-end mark of a lead paragraph, the verified badge, preview images, and loading and empty states. Use
-it with intent and nowhere else.
+shape the identity is built from: the logo, the favicon, the strip of kernel verdicts with one
+square per kernel of the run (filled when a kernel accepted, outlined when it did not run, struck
+through when it rejected, half filled when it declined an axiom, barred when it gave no verdict),
+the end mark of a lead paragraph, the verified badge, preview images, and loading and empty states. Use
+it with intent and nowhere else. An advisory kernel's square is drawn short and at full colour,
+never faint, so that it keeps the contrast of the others.

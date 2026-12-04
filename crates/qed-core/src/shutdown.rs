@@ -1,33 +1,48 @@
-//! The signals that stop a service: SIGTERM, which Kubernetes sends before it kills a pod after
-//! its grace period, and SIGINT from a terminal.
+//! The signals that stop a service. Kubernetes sends SIGTERM, and a terminal sends Ctrl-C.
 
+#[cfg(unix)]
 use tokio::signal::unix::{Signal, SignalKind, signal};
+#[cfg(windows)]
+use tokio::signal::windows::{CtrlC, ctrl_c};
 
-/// Listens for SIGTERM and SIGINT from the moment it is made. Make it at start, before anything a
-/// signal should drain: until then the default action of SIGTERM ends the process at once.
+/// Registers the service's signal listeners before startup work can block.
 pub struct Shutdown {
+    #[cfg(unix)]
     term: Signal,
+    #[cfg(unix)]
     int: Signal,
+    #[cfg(windows)]
+    int: CtrlC,
 }
 
 impl Shutdown {
-    pub fn listen() -> std::io::Result<Shutdown> {
-        Ok(Shutdown {
+    pub fn listen() -> std::io::Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
             term: signal(SignalKind::terminate())?,
+            #[cfg(unix)]
             int: signal(SignalKind::interrupt())?,
+            #[cfg(windows)]
+            int: ctrl_c()?,
         })
     }
 
-    /// Resolves at the first SIGTERM or SIGINT and names it.
+    /// Resolves at the first shutdown signal and names it.
     pub async fn wait(&mut self) -> &'static str {
+        #[cfg(unix)]
         tokio::select! {
             _ = self.term.recv() => "SIGTERM",
             _ = self.int.recv() => "SIGINT",
         }
+        #[cfg(windows)]
+        {
+            self.int.recv().await;
+            "CTRL_C_EVENT"
+        }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::time::Duration;

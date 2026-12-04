@@ -496,6 +496,30 @@ mod tests {
     }
 
     #[test]
+    fn witness_agreement_ignores_diagnostic_log_captures() {
+        let mut q = att_for("qed", "qed");
+        q.steps[0].outputs.insert(
+            "log_capture_digest".into(),
+            serde_json::json!("aa".repeat(32)),
+        );
+        let q = q.seal().unwrap();
+        let mut w = att_for("ed25519:0011223344556677", "witness");
+        assert_eq!(
+            agreement(&q, &decls(), &w, &decls()).verdict,
+            AgreementVerdict::Agree
+        );
+        w.steps[0].outputs.insert(
+            "log_capture_digest".into(),
+            serde_json::json!("bb".repeat(32)),
+        );
+        let w = w.seal().unwrap();
+        assert_eq!(
+            agreement(&q, &decls(), &w, &decls()).verdict,
+            AgreementVerdict::Agree
+        );
+    }
+
+    #[test]
     fn agreement_per_step_and_per_hash() {
         let q = att_for("qed", "qed");
         let w = att_for("ed25519:0011223344556677", "witness");

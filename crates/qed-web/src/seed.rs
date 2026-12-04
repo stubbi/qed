@@ -89,7 +89,7 @@ pub async fn run(pool: &PgPool, opts: &Options) -> anyhow::Result<Summary> {
     if opts.reset {
         sqlx::query(
             "truncate log_heads, log_entries, submissions, jobs, theorems, declarations, verifications,
-             candidates, builds, projects, environments, sources restart identity cascade",
+             candidates, builds, projects, environments, sources, native_collections restart identity cascade",
         )
         .execute(&mut *tx)
         .await?;
@@ -371,6 +371,30 @@ impl Writer {
             .fetch_one(&mut *self.tx).await?)
     }
 
+    /// The axiom `native_decide` adds from Lean 4.36, as its run exports it.
+    async fn native_axiom(
+        &mut self,
+        verification: Uuid,
+        name: &str,
+        module: &str,
+        prop: &str,
+    ) -> anyhow::Result<()> {
+        let type_text = format!("Decidable.decide ({prop}) = Bool.true");
+        sqlx::query(
+            "insert into declarations (verification_id, name, kind, module, file, line, type_text, type_sha256)
+             values ($1, $2, 'axiom', $3, $4, 2, $5, $6)",
+        )
+        .bind(verification)
+        .bind(name)
+        .bind(module)
+        .bind(crate::util::module_file(module))
+        .bind(&type_text)
+        .bind(sha256_hex(format!("type\n{type_text}").as_bytes()))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn theorem(
         &mut self,
@@ -614,11 +638,10 @@ impl Writer {
         for (i, it) in items.iter().enumerate() {
             let name = it["name"].as_str().unwrap_or_default();
             let sig = it["signature"].as_str().unwrap_or_default();
-            let type_text = sig
-                .strip_prefix(name)
-                .map(|s| s.trim())
-                .unwrap_or(sig)
-                .to_string();
+            let type_text = match it["type"].as_str() {
+                Some(ty) => engine_form(ty),
+                None => engine_form(sig.strip_prefix(name).map(str::trim).unwrap_or(sig)),
+            };
             let module = it["module"].as_str();
             let line = it["line"].as_i64();
             let doc = it["docstring"].as_str().map(|d| d.trim());
@@ -687,37 +710,37 @@ impl Writer {
                 &[
                     (
                         "QedExamples.add_comm'",
-                        "(m n : Nat) : m + n = n + m",
+                        "∀ (m n : Nat), m + n = n + m",
                         "Addition of natural numbers is commutative.",
                     ),
                     (
                         "QedExamples.two_mul_triangle",
-                        "(n : Nat) : 2 * QedExamples.triangle n = n * (n + 1)",
+                        "∀ (n : Nat), 2 * QedExamples.triangle n = n * (n + 1)",
                         "Gauss's formula: twice the `n`-th triangular number is `n * (n + 1)`.",
                     ),
                     (
                         "QedExamples.reverse_reverse'",
-                        "{α : Type} (l : List α) : l.reverse.reverse = l",
+                        "∀ {α : Type} (l : List α), List.reverse (List.reverse l) = l",
                         "Reversing a list twice gives the list back.",
                     ),
                     (
                         "QedExamples.length_append'",
-                        "{α : Type} (l₁ l₂ : List α) : (l₁ ++ l₂).length = l₁.length + l₂.length",
+                        "∀ {α : Type} (l₁ l₂ : List α), List.length (l₁ ++ l₂) = List.length l₁ + List.length l₂",
                         "The length of an appended list is the sum of the lengths.",
                     ),
                     (
                         "QedExamples.no_largest_nat",
-                        ": ¬∃ m, ∀ (n : Nat), n ≤ m",
+                        "¬∃ (m : Nat), ∀ (n : Nat), n ≤ m",
                         "There is no largest natural number.",
                     ),
                     (
                         "QedExamples.even_or_odd",
-                        "(n : Nat) : ∃ k, n = 2 * k ∨ n = 2 * k + 1",
+                        "∀ (n : Nat), ∃ (k : Nat), n = 2 * k ∨ n = 2 * k + 1",
                         "Every natural number is even or odd.",
                     ),
                     (
                         "QedExamples.two_pow_ten",
-                        ": 2 ^ 10 = 1024",
+                        "2 ^ 10 = 1024",
                         "`2 ^ 10 = 1024`, checked by the kernel's evaluator.",
                     ),
                 ],
@@ -733,7 +756,7 @@ impl Writer {
             "QedNative.Basic",
             &[(
                 "QedNative.fib_thirty",
-                ": QedNative.fib 30 = 832040",
+                "QedNative.fib 30 = 832040",
                 "`fib 30 = 832040`, proved by running compiled code (`native_decide`).",
             )],
             t("2026-12-02T09:20:00Z"),
@@ -749,7 +772,7 @@ impl Writer {
                 "QedNative.Basic",
                 &[(
                     "QedNative.fib_thirty",
-                    ": QedNative.fib 30 = 832040",
+                    "QedNative.fib 30 = 832040",
                     "`fib 30 = 832040`, proved by running compiled code (`native_decide`).",
                 )],
                 t("2026-12-02T09:45:00Z"),
@@ -765,7 +788,7 @@ impl Writer {
                 "QedBroken.Basic",
                 &[(
                     "QedBroken.lt_double",
-                    "(n : Nat) : n < 2 * n",
+                    "∀ (n : Nat), n < 2 * n",
                     "A claimed bound that does not hold for `n = 0`.",
                 )],
                 t("2026-12-02T10:05:00Z"),
@@ -923,13 +946,24 @@ impl Writer {
         let mut n = 0;
         for (name, ty, doc) in theorems {
             let axs = axioms_by_thm.get(*name).cloned().unwrap_or_default();
+            // native_decide's axiom, as Lean 4.36 exports it: declared at the tactic, inside the
+            // theorem, which uses it.
+            let native: Vec<String> = axs
+                .iter()
+                .filter(|a| qed_core::read::native_decide_parent(a) == Some(*name))
+                .cloned()
+                .collect();
+            let line = (!native.is_empty()).then_some(1);
+            for a in &native {
+                self.native_axiom(v, a, module, ty).await?;
+            }
             let fields: Vec<String> = vec![if slug == "qed-dev-native" {
                 "computer-science".into()
             } else {
                 "mathematics/arithmetic".into()
             }];
             if !list {
-                self.declaration(v, name, Some(module), None, ty, &axs, Some(doc), &[])
+                self.declaration(v, name, Some(module), line, ty, &axs, Some(doc), &native)
                     .await?;
                 continue;
             }
@@ -941,7 +975,7 @@ impl Writer {
                     "pending"
                 };
                 let d = self
-                    .declaration(v, name, Some(module), None, ty, &axs, Some(doc), &[])
+                    .declaration(v, name, Some(module), line, ty, &axs, Some(doc), &native)
                     .await?;
                 self.theorem(
                     project,
@@ -961,7 +995,7 @@ impl Writer {
                 continue;
             }
             let d = self
-                .declaration(v, name, Some(module), None, ty, &axs, Some(doc), &[])
+                .declaration(v, name, Some(module), line, ty, &axs, Some(doc), &native)
                 .await?;
             let status = if axs.iter().any(|a| !qed_core::read::is_standard_axiom(a)) {
                 "conditional"
@@ -1012,10 +1046,19 @@ impl Writer {
                 "new"
             };
             states.push(state.to_string());
+            // The candidate's spec as the engine's catalogue ingest writes it
+            // (qed_verify::spec::PairSpec): where the files are kept, without their text.
+            let target_module = r["attestation"]["subject"]["target_module"]
+                .as_str()
+                .or_else(|| r["imports"].get(0).and_then(|i| i.as_str()))
+                .unwrap_or_default();
             payloads.push(json!({
                 "fixture": true,
-                "upstream": {"repo": PAIRS_REPO, "commit": commit, "pr": r["pr"], "merged_at": r["merged_at"],
-                             "statement_path": statement_path(r), "proof_path": format!("proofs/{}.lean", r["problem"].as_str().unwrap_or_default())},
+                "spec": {"kind": "pair", "source": "open-math-agents", "external_id": key,
+                         "origin": {"repo": PAIRS_REPO, "commit": commit},
+                         "challenge": [{"module": target_module, "path": statement_path(r), "text": ""}],
+                         "solution": {"module": "QedSolution", "path": format!("proofs/{}.lean", r["problem"].as_str().unwrap_or_default()), "text": ""},
+                         "target": r["attestation"]["subject"]["target"], "target_module": target_module},
                 "problem": r["problem"], "title": r["title"], "polarity": r["polarity"],
                 "credit": {"solver": r["solver"], "agent": r["agent"], "model": r["model"]},
                 "statement": r["statement"], "statement_sha256": r["statement_sha256"], "proof_sha256": r["proof_sha256"],
@@ -1064,9 +1107,9 @@ impl Writer {
                 .map(|s| s.trim().to_string())
                 .unwrap_or(body);
             let type_text = if polarity == "disproof" {
-                format!(": ¬({body})")
+                engine_negation(&engine_form(&body))
             } else {
-                format!(": {body}")
+                engine_form(&body)
             };
             let axioms: Vec<String> = a["claim"]["axioms"]
                 .as_array()
@@ -1192,8 +1235,15 @@ impl Writer {
                     att,
                 )
                 .await?;
+            // The engine records a disproof under the solution's theorem, which states the
+            // negation, and lists it as a pair with its polarity.
+            let declared = if polarity == "disproof" {
+                "QED.disproof"
+            } else {
+                target.as_str()
+            };
             let d = self
-                .declaration(v, &target, None, None, &type_text, &axioms, None, &[])
+                .declaration(v, declared, None, None, &type_text, &axioms, None, &[])
                 .await?;
             let fields: Vec<String> = vec![
                 match r["fields"][0].as_str().unwrap_or("") {
@@ -1219,6 +1269,11 @@ impl Writer {
                 &type_text,
             )
             .await?;
+            sqlx::query("update theorems set kind = 'pair', polarity = $2 where slug = $1")
+                .bind(format!("open-math-agents/{target}"))
+                .bind(polarity)
+                .execute(&mut *self.tx)
+                .await?;
             theorems += 1;
         }
         // One pair whose run had no verdict: con-ron ran out of memory.
@@ -1374,4 +1429,156 @@ pub fn check_target(database_url: &str, allow_remote: bool) -> anyhow::Result<()
     }
     let _ = Utc.timestamp_opt(0, 0);
     Ok(())
+}
+
+/// A statement as QED's engine stores it: Lean's printed form, as `qed_verify::pretty` writes it.
+/// Arguments before the colon become `∀` binders, an unused hypothesis an implication, `∀ x : T,`
+/// becomes `∀ (x : T),`, and `ℕ`, `ℤ`, `ℚ`, `ℝ`, `ℂ` are spelled `Nat`, `Int`, `Rat`, `Real`,
+/// `Complex`, which is how the engine prints them without library notation. The fixtures were
+/// written as people write statements; the site must be tested against what production stores.
+pub fn engine_form(statement: &str) -> String {
+    let text: String = statement.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut text = text.trim().to_string();
+    for (from, to) in [
+        ("ℕ", "Nat"),
+        ("ℤ", "Int"),
+        ("ℚ", "Rat"),
+        ("ℝ", "Real"),
+        ("ℂ", "Complex"),
+    ] {
+        text = text.replace(from, to);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    // Bracket groups before the colon.
+    let mut groups: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() && matches!(chars[i], '(' | '{' | '[' | '⦃') {
+        let mut depth = 0;
+        let start = i;
+        while i < chars.len() {
+            match chars[i] {
+                '(' | '{' | '[' | '⦃' => depth += 1,
+                ')' | '}' | ']' | '⦄' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        groups.push(chars[start..i].iter().collect());
+        while i < chars.len() && chars[i] == ' ' {
+            i += 1;
+        }
+    }
+    let rest: String = chars[i..].iter().collect();
+    let body = match rest.strip_prefix(':') {
+        Some(b) => b.trim().to_string(),
+        None if groups.is_empty() => rest.trim().to_string(),
+        None => return text,
+    };
+    let body = forall_parens(&body);
+    if groups.is_empty() {
+        return body;
+    }
+    let mut out = String::new();
+    let mut open: Vec<String> = Vec::new();
+    for (k, g) in groups.iter().enumerate() {
+        let later = format!("{} {body}", groups[k + 1..].join(" "));
+        let inner: String = g.chars().skip(1).take(g.chars().count() - 2).collect();
+        let (names, ty) = inner.split_once(" : ").unwrap_or(("", &inner));
+        let words: Vec<&str> = later
+            .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '\'' | '₀'..='₉')))
+            .collect();
+        let used = names.split_whitespace().any(|n| words.contains(&n));
+        if g.starts_with('(') && !names.is_empty() && !used {
+            if !open.is_empty() {
+                out.push_str(&format!("∀ {}, ", open.join(" ")));
+                open.clear();
+            }
+            out.push_str(&format!("{ty} → "));
+        } else if g.starts_with('[') && names.is_empty() {
+            open.push(format!("[inst : {ty}]"));
+        } else {
+            open.push(g.clone());
+        }
+    }
+    if !open.is_empty() {
+        out.push_str(&format!("∀ {}, ", open.join(" ")));
+    }
+    out.push_str(&body);
+    out
+}
+
+/// `∀ x y : T, body` as Lean prints it, `∀ (x y : T), body`, for the leading binder.
+fn forall_parens(body: &str) -> String {
+    let Some(rest) = body.strip_prefix("∀ ") else {
+        return body.to_string();
+    };
+    if rest.starts_with(['(', '{', '[', '⦃']) {
+        return body.to_string();
+    }
+    match (rest.find(" : "), rest.find(',')) {
+        (Some(c), Some(comma)) if c < comma && !rest[..c].contains(['(', ')']) => {
+            format!(
+                "∀ ({}), {}",
+                &rest[..comma],
+                forall_parens(rest[comma + 1..].trim())
+            )
+        }
+        _ => body.to_string(),
+    }
+}
+
+/// The negation of an engine-form statement as Lean prints it: `¬∀ …`, `¬a = b`, `¬(a ∧ b)`.
+pub fn engine_negation(statement: &str) -> String {
+    let bare = statement.starts_with(['∀', '∃'])
+        || !["∧", "∨", "→", "↔"].iter().any(|c| statement.contains(c));
+    if bare {
+        format!("¬{statement}")
+    } else {
+        format!("¬({statement})")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixtures_are_stored_in_the_engines_printed_form() {
+        for (written, printed) in [
+            ("(n : ℕ) : n + 0 = n", "∀ (n : Nat), n + 0 = n"),
+            (
+                "(m n : Nat) : m + n = n + m",
+                "∀ (m n : Nat), m + n = n + m",
+            ),
+            (": 2 ^ 10 = 1024", "2 ^ 10 = 1024"),
+            (
+                "∀ (n : ℕ), ∃ p, n ≤ p ∧ Nat.Prime p",
+                "∀ (n : Nat), ∃ p, n ≤ p ∧ Nat.Prime p",
+            ),
+            ("∀ n : ℕ, 5 ≤ n → a n = 0", "∀ (n : Nat), 5 ≤ n → a n = 0"),
+            (
+                "(a : ℕ) (ha : IsStrongGiuga a) : 1000 ≤ (Nat.digits 10 a).length",
+                "∀ (a : Nat), IsStrongGiuga a → 1000 ≤ (Nat.digits 10 a).length",
+            ),
+            (
+                "{p : ℕ} (hp : Nat.Prime p) : 2 ≤ p",
+                "∀ {p : Nat}, Nat.Prime p → 2 ≤ p",
+            ),
+            (
+                "{G : Type*} [Group G] (s : Subgroup G) : s ≤ s",
+                "∀ {G : Type*} [inst : Group G] (s : Subgroup G), s ≤ s",
+            ),
+        ] {
+            assert_eq!(engine_form(written), printed, "{written}");
+        }
+        assert_eq!(engine_negation("∀ (n : Nat), n = 0"), "¬∀ (n : Nat), n = 0");
+        assert_eq!(engine_negation("a ∧ b"), "¬(a ∧ b)");
+        assert_eq!(engine_negation("a = b"), "¬a = b");
+    }
 }

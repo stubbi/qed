@@ -33,8 +33,13 @@ pub struct RunRow {
 
 pub struct LinkView {
     pub href: String,
+    /// The name, as "Disproof of …" for a disproof.
     pub name_html: String,
     pub statement: String,
+    /// "Verified", "Verified, conditional" or "Disproof verified", with the date beside it.
+    pub status: &'static str,
+    pub date: String,
+    pub date_iso: String,
 }
 
 pub struct Pkg {
@@ -139,6 +144,7 @@ pub struct TheoremPage {
     pub bibtex: String,
     pub plain_cite: String,
     pub badge_url: String,
+    pub badge_alt: &'static str,
     pub badge_md: String,
     pub badge_html: String,
     pub check: String,
@@ -271,13 +277,28 @@ fn unlisted(st: &Shared, t: &TheoremDetail) -> Response {
 }
 
 fn link_view(l: &TheoremLink) -> LinkView {
+    let disproof = qed_core::read::is_disproof(l.polarity.as_deref());
+    let conditional = l.status == "conditional";
+    let at = l.first_verified_at.or(l.last_verified_at);
     LinkView {
         href: util::slug_path(&l.slug),
-        name_html: super::name_html(&l.name),
+        name_html: if disproof {
+            format!("Disproof of {}", super::name_html(&l.name))
+        } else {
+            super::name_html(&l.name)
+        },
         statement: util::clip(
             super::list_statement(l.type_text.as_deref().unwrap_or("")),
             120,
         ),
+        status: match (disproof, conditional) {
+            (true, true) => "Disproof verified, conditional",
+            (true, false) => "Disproof verified",
+            (false, true) => "Verified, conditional",
+            (false, false) => "Verified",
+        },
+        date: util::day_opt(&at),
+        date_iso: at.as_ref().map(util::rfc3339).unwrap_or_default(),
     }
 }
 
@@ -318,15 +339,11 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         .filter(|k| k.verdict == kernels::Verdict::Declined)
         .count();
     let (dependents, dependents_total) = theorems::dependents(&st.db, &t.name, 24).await?;
-    let related = theorems::related(&st.db, t.id, &t.name, t.module.as_deref(), 8).await?;
-    let runs = theorems::runs(
-        &st.db,
-        t.project_id,
-        &t.name,
-        t.verification_id,
-        t.candidate_kind.as_deref() == Some("pair") || t.polarity.is_some(),
-    )
-    .await?;
+    let pair = t.candidate_kind.as_deref() == Some("pair") || t.polarity.is_some();
+    // Every pair's solution is compiled as one module, so a pair's module relates it to nothing.
+    let module = t.module.as_deref().filter(|_| !pair);
+    let related = theorems::related(&st.db, t.id, &t.name, module, 8).await?;
+    let runs = theorems::runs(&st.db, t.project_id, &t.name, t.verification_id, pair).await?;
     let latest_hash = t.type_sha256.clone();
     let run_rows: Vec<RunRow> = runs
         .iter()
@@ -379,6 +396,8 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         .filter(|u| !linked.contains(&u.as_str()) && *u != &t.name && !is_noise(u))
         .cloned()
         .collect();
+    // An axiom it rests on has its own row under Axioms.
+    deps_other.retain(|n| !other_axioms.contains(n));
     let definitions: Vec<DefView> = match t.verification_id {
         Some(v) => theorems::definitions(&st.db, v, &deps_other, 30)
             .await?
@@ -408,15 +427,38 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         }
         _ => vec![],
     };
+    let parents: Vec<String> = other_axioms
+        .iter()
+        .filter_map(|a| qed_core::read::native_decide_parent(a).map(str::to_string))
+        .collect();
+    let parent_rows = match t.verification_id {
+        Some(v) => theorems::lines_using(&st.db, v, &parents, &other_axioms).await?,
+        None => vec![],
+    };
     let axiom_views: Vec<AxiomView> = other_axioms
         .iter()
-        .map(|a| AxiomView {
-            name: a.clone(),
-            statement: declared_axioms
+        .map(|a| {
+            let d = declared_axioms
                 .iter()
-                .find(|d| &d.name == a && d.kind == "axiom")
-                .map(|d| crate::render::lean_statement(&d.kind, &d.name, &d.type_text)),
-            meaning: qed_core::read::axiom_meaning(a),
+                .find(|d| &d.name == a && d.kind == "axiom");
+            let parent = qed_core::read::native_decide_parent(a).and_then(|p| {
+                parent_rows
+                    .iter()
+                    .find(|(n, _, _)| n == p)
+                    .map(|(_, line, uses)| (*line, *uses))
+            });
+            AxiomView {
+                name: a.clone(),
+                statement: d.map(|d| crate::render::lean_statement(&d.kind, &d.name, &d.type_text)),
+                meaning: qed_core::read::axiom_meaning(
+                    a,
+                    d.map(|d| qed_core::read::AxiomSource {
+                        statement: &d.type_text,
+                        line: d.line,
+                        parent,
+                    }),
+                ),
+            }
         })
         .collect();
     let deps_other_more = deps_other.len().saturating_sub(60);
@@ -469,15 +511,28 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
     let toolchain = t.toolchain.clone().unwrap_or_default();
     let commit = t.commit();
     let repo = t.repository();
-    let file = t
-        .file
-        .clone()
-        .or_else(|| t.module.as_deref().map(util::module_file));
+    // A pair read from a repository: its proof file there. The declaration's own file and line
+    // are those of the module QED compiled, which the repository does not have.
+    let proof_path = t
+        .candidate_upstream
+        .as_ref()
+        .and_then(|u| u.get("proof_path"))
+        .and_then(|p| p.as_str())
+        .map(String::from);
+    let (file, line) = match proof_path {
+        Some(p) => (Some(p), None),
+        None => (
+            t.file
+                .clone()
+                .or_else(|| t.module.as_deref().map(util::module_file)),
+            t.line,
+        ),
+    };
     let source_link = match (&repo, &commit, &file) {
-        (Some(r), Some(c), Some(f)) => util::source_url(r, c, f, t.line),
+        (Some(r), Some(c), Some(f)) => util::source_url(r, c, f, line),
         _ => None,
     };
-    let file_line = file.as_ref().map(|f| match t.line {
+    let file_line = file.as_ref().map(|f| match line {
         Some(l) => format!("{f}, line {l}"),
         None => f.clone(),
     });
@@ -603,7 +658,6 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
                 "@id": format!("{url}#theorem"),
                 "name": heading,
                 "headline": heading,
-                "alternativeHeadline": title_text,
                 "description": description,
                 "url": url,
                 "programmingLanguage": {"@type": "ComputerLanguage", "name": "Lean 4", "url": "https://lean-lang.org"},
@@ -690,7 +744,13 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         log_seq: t.log_seq,
         runs: run_rows,
         module: t.module.clone(),
-        namespace: t.name.rsplit_once('.').map(|(ns, _)| ns.to_string()),
+        // The namespace of the declaration Lean checked: a disproof's is its own, not the name's.
+        namespace: t
+            .declaration_name
+            .as_deref()
+            .unwrap_or(&t.name)
+            .rsplit_once('.')
+            .map(|(ns, _)| ns.to_string()),
         module_field,
         source_link,
         file_line,
@@ -715,6 +775,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         bibtex,
         plain_cite,
         badge_url,
+        badge_alt,
         badge_md,
         badge_html,
         check,
@@ -852,12 +913,18 @@ pub fn check_commands(st: &Shared, t: &TheoremDetail, toolchain: &str, pair: boo
             .and_then(|p| p.as_str())
             .map(String::from)
             .unwrap_or_else(|| "<proof file>".into());
+        let mathlib = t
+            .packages
+            .as_ref()
+            .and_then(|p| p.as_object())
+            .is_some_and(|p| p.keys().any(|k| k.eq_ignore_ascii_case("mathlib")));
         s.push_str(&format!(
-            "# Fetch the repository at the commit QED read\ngit clone --filter=blob:none {} && cd {}\ngit checkout {}\n# Check the proof file against its statement with the same toolchain ({toolchain})\nlake exe cache get\nlake env lean {}\n",
+            "# Fetch the repository at the commit QED read\ngit clone --filter=blob:none {} && cd {}\ngit checkout {}\n# Check the proof file against its statement with the same toolchain ({toolchain})\n{cache}lake env lean {}\n",
             quote(repo),
             quote(dir),
             quote(commit),
-            quote(&proof)
+            quote(&proof),
+            cache = if mathlib { "lake exe cache get\n" } else { "" }
         ));
     } else {
         s.push_str(&format!(
@@ -921,7 +988,7 @@ fn theorem_markdown(st: &Shared, t: &TheoremDetail, p: &TheoremPage) -> String {
     md.push_str(&format!(
         "Status: {}. Verified by QED on {}. Project: {} ({}{}).\n\n",
         if p.disproof {
-            "verified disproof: the statement below is the negation of this name's statement"
+            "verified disproof. The statement below is the negation of this name's statement"
         } else if p.conditional {
             "verified, conditional"
         } else {

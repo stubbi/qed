@@ -60,7 +60,8 @@ args=(
 )
 
 if [[ "$mode" == load ]]; then
-  docker "${args[@]}" --tag "$image:$tag" --load . >&2
+  # Smoke tests load the image locally. Use fast compression for this transfer.
+  docker "${args[@]}" --tag "$image:$tag" --output type=docker,compression=gzip,compression-level=1 . >&2
   exit 0
 fi
 docker "${args[@]}" --output "type=image,name=$image:$tag,push=true,rewrite-timestamp=true" . >&2

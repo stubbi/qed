@@ -1,0 +1,48 @@
+{% extends "layout.html" %}
+{% block main %}
+<article class="stack-l">
+<header class="stack">
+  <p><a href="{{ release_path }}">{{ project }}</a></p>
+  <h1><code>{{ name }}</code></h1>
+  <p><span class="result">{{ status }}</span> · Checked <time datetime="{{ verified_at }}">{{ verified_date }}</time></p>
+  {% if withdrawn %}<p class="note bad">A later verification rejected this revision.</p>{% endif %}
+  <pre class="lean" tabindex="0" aria-label="Lean statement"><code>{{ statement }}</code></pre>
+  {% if !axioms.is_empty() %}<p>Axioms {% for axiom in axioms %}<code>{{ axiom }}</code>{% if !loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
+  <p class="row"><a href="{{ source_path }}">Download revision</a><a href="{{ evidence_path }}">View verification evidence (JSON)</a></p>
+</header>
+
+<section class="section" aria-labelledby="connections">
+  <header>
+    <h2 id="connections">Theorem connections</h2>
+    <p>Direct references in the Lean statement or proof, among the published theorems of this revision. Choose a theorem to follow its connections.</p>
+  </header>
+  <div class="proof-graph">
+    <div class="proof-node proof-focus{% if !uses.is_empty() %} has-inputs{% endif %}{% if !used_by.is_empty() %} has-outputs{% endif %}"><code>{{ name }}</code></div>
+    <section class="proof-node proof-inputs" aria-labelledby="proof-uses">
+      <h3 id="proof-uses">Uses</h3>
+      {% if uses.is_empty() %}
+      <p class="dim small">No published dependencies in this revision.</p>
+      {% else %}
+      <ul class="plain">
+        {% for link in uses %}
+        <li><a href="{{ link.href }}"><code>{{ link.name }}</code></a><span class="small dim">{{ link.status }}</span></li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </section>
+    <section class="proof-node proof-outputs" aria-labelledby="proof-used-by">
+      <h3 id="proof-used-by">Used by</h3>
+      {% if used_by.is_empty() %}
+      <p class="dim small">No published dependents in this revision.</p>
+      {% else %}
+      <ul class="plain">
+        {% for link in used_by %}
+        <li><a href="{{ link.href }}"><code>{{ link.name }}</code></a><span class="small dim">{{ link.status }}</span></li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </section>
+  </div>
+</section>
+</article>
+{% endblock %}

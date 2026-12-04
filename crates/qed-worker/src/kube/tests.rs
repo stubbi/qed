@@ -15,7 +15,7 @@ use qed_verify::collect::Http;
 use qed_verify::local::{Command, Outcome, Sandbox, Stage};
 use qed_verify::pipeline::Executor;
 use serde_json::Value;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::Sender;
 
 use super::*;
 
@@ -213,7 +213,7 @@ impl Cluster for FakeCluster {
         &self,
         job: &Job,
         _wait: Duration,
-        log: &UnboundedSender<Vec<u8>>,
+        log: &Sender<Vec<u8>>,
     ) -> anyhow::Result<Outcome> {
         self.jobs.lock().unwrap().push(job.clone());
         let j = Self::job_value(job);
@@ -239,7 +239,7 @@ impl Cluster for FakeCluster {
                 text.trim_end()
             );
         }
-        let _ = log.send(text.into_bytes());
+        let _ = log.send(text.into_bytes()).await;
         Ok(Outcome {
             exit_code: Some(code),
             ..Default::default()
@@ -263,6 +263,14 @@ struct Setup {
 }
 
 fn setup(max_output_bytes: u64, read_only: Vec<PathBuf>) -> Option<Setup> {
+    setup_with(max_output_bytes, read_only, |_| {})
+}
+
+fn setup_with(
+    max_output_bytes: u64,
+    read_only: Vec<PathBuf>,
+    adjust: impl FnOnce(&mut JobSettings),
+) -> Option<Setup> {
     if !Sandbox::available() {
         eprintln!("bubblewrap does not work here; skipped");
         return None;
@@ -286,6 +294,7 @@ fn setup(max_output_bytes: u64, read_only: Vec<PathBuf>) -> Option<Setup> {
     let mut settings = spec::test_settings(&work);
     settings.max_output_bytes = max_output_bytes;
     settings.chunk_bytes = (max_output_bytes / 64).max(1 << 16);
+    adjust(&mut settings);
     let exec = KubeExecutor::with(cluster.clone(), staging.clone(), settings).unwrap();
     Some(Setup {
         _root: root,
@@ -311,13 +320,15 @@ fn sh(dir: &Path, script: &str) -> Command {
 }
 
 async fn run(exec: &KubeExecutor, cmd: Command) -> (Outcome, String) {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let o = exec.run(cmd, tx).await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let mut log = Vec::new();
-    while let Ok(c) = rx.try_recv() {
-        log.extend(c);
-    }
-    (o, String::from_utf8_lossy(&log).to_string())
+    let drain = async {
+        while let Some(chunk) = rx.recv().await {
+            log.extend(chunk);
+        }
+    };
+    let (outcome, ()) = tokio::join!(exec.run(cmd, tx), drain);
+    (outcome.unwrap(), String::from_utf8_lossy(&log).to_string())
 }
 
 #[tokio::test]
@@ -493,6 +504,59 @@ async fn the_reaper_removes_what_ended_runs_left_and_nothing_else() {
 }
 
 #[tokio::test]
+async fn with_a_pull_secret_every_job_of_a_step_names_it() {
+    let Some(s) = setup_with(1 << 20, vec![], |st| {
+        st.pull_secret = Some("ghcr-pull".into())
+    }) else {
+        return;
+    };
+    let d = &s.dir;
+    std::fs::create_dir_all(d.join("in")).unwrap();
+    std::fs::create_dir_all(d.join("out")).unwrap();
+    std::fs::write(d.join("in/a.txt"), b"x").unwrap();
+    let (o, log) = run(&s.exec, sh(d, "cp ../in/a.txt .")).await;
+    assert_eq!(o.exit_code, Some(0), "{log}");
+    let jobs = s.cluster.jobs.lock().unwrap();
+    assert_eq!(jobs.len(), 3, "in, step and out");
+    for j in jobs.iter() {
+        let v = serde_json::to_value(j).unwrap();
+        assert_eq!(
+            v["spec"]["template"]["spec"]["imagePullSecrets"],
+            serde_json::json!([{"name": "ghcr-pull"}]),
+            "{}",
+            v["metadata"]["name"]
+        );
+    }
+}
+
+#[test]
+fn a_pull_secret_that_is_not_a_kubernetes_name_stops_the_executor() {
+    let staging = Arc::new(MemoryStaging::default());
+    let cluster = Arc::new(FakeCluster {
+        volumes: PathBuf::from("/nonexistent"),
+        staging: staging.clone(),
+        jobs: Mutex::new(vec![]),
+        read_only: vec![],
+        listed: Mutex::new(vec![]),
+        deleted: Mutex::new(vec![]),
+    });
+    let mut settings = spec::test_settings(Path::new("/var/lib/qed/work"));
+    for bad in ["GHCR_pull", " ghcr-pull", "ghcr-pull-"] {
+        settings.pull_secret = Some(bad.into());
+        let Err(e) = KubeExecutor::with(cluster.clone(), staging.clone(), settings.clone()) else {
+            panic!("{bad:?} was accepted");
+        };
+        let e = e.to_string();
+        assert!(
+            e.contains("QED_VERIFY_PULL_SECRET") && e.contains(&format!("{bad:?}")),
+            "{e}"
+        );
+    }
+    settings.pull_secret = Some("ghcr-pull".into());
+    assert!(KubeExecutor::with(cluster, staging, settings).is_ok());
+}
+
+#[tokio::test]
 async fn a_collect_job_can_do_only_what_its_urls_allow() {
     let staging = Arc::new(MemoryStaging::default());
     staging.put_bytes("r/x", b"secret".to_vec()).await.unwrap();
@@ -510,7 +574,10 @@ async fn render_pods_for_the_admission_policy() {
     let Some(out) = std::env::var_os("QED_RENDER_PODS_TO").map(PathBuf::from) else {
         return;
     };
-    let Some(s) = setup(1 << 20, vec![]) else {
+    // The verifier image is private (ADR 0007), so production pods name a pull secret.
+    let Some(s) = setup_with(1 << 20, vec![], |st| {
+        st.pull_secret = Some("ghcr-pull".into())
+    }) else {
         return;
     };
     let d = &s.dir;

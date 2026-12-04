@@ -109,15 +109,16 @@ pub async fn store(
     }
     let mut todo = Vec::new();
     for f in &d.candidates {
+        let kind = match f.spec {
+            Spec::Pair(_) => "pair",
+            Spec::Project(_) => "build",
+            Spec::Source(_) => anyhow::bail!("adapters cannot enqueue private native revisions"),
+        };
         let project_id = match &f.project {
             Some(p) => {
                 Some(registry::ensure_project(&mut *pool.acquire().await?, &info.id, p).await?)
             }
             None => project_id,
-        };
-        let kind = match f.spec {
-            Spec::Pair(_) => "pair",
-            Spec::Project(_) => "build",
         };
         let mut payload = serde_json::json!({"spec": f.spec});
         if let Some(e) = &f.environment {

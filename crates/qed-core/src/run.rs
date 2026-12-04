@@ -67,13 +67,13 @@ impl StepVerdict {
 pub struct LogRef {
     /// SHA-256 of the stored log object; it is also its address in the blob store (`sha256/<hex>`).
     pub sha256: String,
-    /// Bytes the step wrote, in all.
+    /// Bytes QED captured before applying the storage cap.
     pub bytes: u64,
     /// Bytes stored. Smaller than `bytes` only when the log was cut at the cap.
     pub stored_bytes: u64,
     /// True when the stored log was cut; it then holds an explicit `[qed: … bytes dropped …]` marker.
     pub truncated: bool,
-    /// SHA-256 of everything the step wrote, before any cut.
+    /// SHA-256 of the full stream, or empty when QED cannot establish completeness.
     pub stream_sha256: String,
 }
 
@@ -113,7 +113,7 @@ pub struct StepRecord {
     pub reason: String,
     pub log: Option<LogRef>,
     /// What the step produced that later steps or witnesses compare: `export_sha256`,
-    /// `export_bytes`, `olean_sha256`, `declarations_sha256` and the like. Strings and integers only.
+    /// `export_bytes`, `olean_sha256`, `declarations_sha256` and the like. Values are strings, integers or booleans.
     pub outputs: BTreeMap<String, Value>,
 }
 

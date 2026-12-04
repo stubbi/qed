@@ -38,13 +38,16 @@ class Gate(unittest.TestCase):
                     }
                 ]
             },
-            "runs": [workflow_run(1, "CI", HEAD, "pull_request", "2026-12-02T09:00:00Z")],
-            "jobs": {"1": jobs()},
+            "runs": [
+                workflow_run(1, "CI", HEAD, "pull_request", "2026-12-02T09:00:00Z"),
+                self.push_ci(),
+            ],
+            "jobs": {"1": jobs(), "5": jobs()},
             "trees": {self.merge: "tree-b", HEAD: "tree-b"},
             "deployments": [],
             "writer_runs": {},
         }
-        self.event = "push"
+        self.event = "workflow_run"
 
     def gate(self, sha=None, **env):
         return self.s.run(
@@ -92,9 +95,9 @@ class Gate(unittest.TestCase):
             "updated_at": "2026-12-01T13:00:00Z",
         }
 
-    # A merge that was up to date with main: the pull request's checks tested its tree.
+    # A green PR head alone never proves which tree it tested.
 
-    def test_publishes_an_up_to_date_merge_whose_checks_passed(self):
+    def test_publishes_a_merge_with_green_pr_and_exact_push_checks(self):
         self.assertPublishes(self.gate(), "true")
 
     def test_refuses_a_commit_that_no_pull_request_merged(self):
@@ -164,52 +167,96 @@ class Gate(unittest.TestCase):
         self.s.state["branches"]["main"] = self.s.commit({"crates/qed-web/src/main.rs": "c"})
         self.assertRefuses(self.gate(GITHUB_RUN_ATTEMPT="2"))
 
-    # A merge that was behind main: CI on the merge commit decides.
+    # Exact main CI applies even when the PR head and published tree match.
 
-    def behind(self):
-        self.s.state["trees"][HEAD] = "tree-a"
-        self.event = "workflow_run"
+    def push_ci(self, *, branch="main", path=".github/workflows/ci.yaml", **kwargs):
+        return {
+            **workflow_run(5, "CI", self.merge, "push", "2026-12-02T10:01:00Z", **kwargs),
+            "head_branch": branch,
+            "path": path,
+        }
 
-    def test_waits_on_push_for_ci_on_a_merge_that_was_behind(self):
-        self.behind()
+    def without_push_ci(self):
+        self.s.state["runs"] = self.s.state["runs"][:1]
+
+    def test_defers_publication_from_the_push_trigger_even_when_ci_passed(self):
         self.event = "push"
         self.assertPublishes(self.gate(), "false")
-        self.assertFalse(any("event=push" in " ".join(c) for c in self.s.calls()))
+        query = f"head_sha={self.merge}&per_page=100"
+        self.assertFalse(any(query in " ".join(c) for c in self.s.calls()))
+
+    def test_explicit_rerun_from_the_push_trigger_can_publish_after_ci_passed(self):
+        self.event = "push"
+        self.assertPublishes(self.gate(GITHUB_RUN_ATTEMPT="2"), "true")
+
+    def test_waits_for_push_ci_even_when_the_pr_head_tree_matches(self):
+        self.without_push_ci()
+        self.assertPublishes(self.gate(), "false")
+        query = f"head_sha={self.merge}&per_page=100"
+        self.assertTrue(any(query in " ".join(c) for c in self.s.calls()))
+
+    def test_waits_when_same_sha_only_passed_ci_on_another_branch(self):
+        self.without_push_ci()
+        self.s.state["runs"].append(self.push_ci(branch="another-branch"))
+        self.s.state["jobs"]["5"] = jobs()
+        self.assertPublishes(self.gate(), "false")
+
+    def test_waits_when_same_sha_only_passed_a_pull_request_run(self):
+        self.without_push_ci()
+        self.s.state["runs"].append({**self.push_ci(), "event": "pull_request"})
+        self.s.state["jobs"]["5"] = jobs()
+        self.assertPublishes(self.gate(), "false")
+
+    def test_waits_when_same_sha_only_passed_a_different_workflow_file(self):
+        self.without_push_ci()
+        for path in (".github/workflows/other.yaml", ".github/workflows/ci.yaml@shadow.yaml"):
+            with self.subTest(path=path):
+                self.s.state["runs"] = self.s.state["runs"][:1] + [self.push_ci(path=path)]
+                self.assertPublishes(self.gate(), "false")
+
+    def test_accepts_the_ci_workflow_path_with_a_ref_suffix(self):
+        self.without_push_ci()
+        for ref in ("main", "refs/heads/main"):
+            with self.subTest(ref=ref):
+                self.s.state["runs"] = self.s.state["runs"][:1] + [
+                    self.push_ci(path=f".github/workflows/ci.yaml@{ref}")
+                ]
+                self.assertPublishes(self.gate(), "true")
 
     def test_waits_while_ci_on_the_merge_runs(self):
-        self.behind()
+        self.without_push_ci()
         self.s.state["runs"].append(
-            workflow_run(5, "CI", self.merge, "push", "2026-12-02T10:01:00Z", status="in_progress")
+            self.push_ci(status="in_progress")
         )
         self.assertPublishes(self.gate(), "false")
 
     def test_publishes_when_ci_on_the_merge_passed(self):
-        self.behind()
-        self.s.state["runs"].append(workflow_run(5, "CI", self.merge, "push", "2026-12-02T10:01:00Z"))
+        self.without_push_ci()
+        self.s.state["runs"].append(self.push_ci())
         self.s.state["jobs"]["5"] = jobs()
         self.assertPublishes(self.gate(), "true")
 
     def test_refuses_when_ci_on_the_merge_failed(self):
-        self.behind()
+        self.without_push_ci()
         self.s.state["runs"].append(
-            workflow_run(5, "CI", self.merge, "push", "2026-12-02T10:01:00Z", conclusion="failure")
+            self.push_ci(conclusion="failure")
         )
         self.s.state["jobs"]["5"] = jobs(conclusion="failure")
         self.assertRefuses(self.gate())
 
     def test_refuses_ci_on_the_merge_that_did_not_succeed_whatever_its_jobs_say(self):
-        self.behind()
+        self.without_push_ci()
         for conclusion in ("cancelled", "timed_out", "action_required"):
             with self.subTest(conclusion=conclusion):
                 self.s.state["runs"] = self.s.state["runs"][:1] + [
-                    workflow_run(5, "CI", self.merge, "push", "2026-12-02T10:01:00Z", conclusion=conclusion)
+                    self.push_ci(conclusion=conclusion)
                 ]
                 self.s.state["jobs"]["5"] = jobs()
                 self.assertRefuses(self.gate())
 
     def test_refuses_ci_on_the_merge_that_skipped_a_required_job(self):
-        self.behind()
-        self.s.state["runs"].append(workflow_run(5, "CI", self.merge, "push", "2026-12-02T10:01:00Z"))
+        self.without_push_ci()
+        self.s.state["runs"].append(self.push_ci())
         self.s.state["jobs"]["5"] = jobs({"image (worker)": "skipped"})
         self.assertRefuses(self.gate())
 

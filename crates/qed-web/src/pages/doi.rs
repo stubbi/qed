@@ -96,7 +96,9 @@ pub async fn resolve(
             if wants_json {
                 ApiError::not_found(message, next).into_response()
             } else {
-                PageError::not_found(message, next).render(&st, &format!("/doi/{doi}"))
+                // The heading is also the page's title, which takes no full stop.
+                PageError::not_found(message.trim_end_matches('.'), next)
+                    .render(&st, &format!("/doi/{doi}"))
             }
         }
         Err(e) => e.render(&st, &format!("/doi/{doi}")),

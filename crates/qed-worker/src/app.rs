@@ -10,6 +10,7 @@ use qed_core::rekor::{HttpRekor, MemoryLog, TransparencyLog};
 use qed_verify::local::Sandbox;
 use qed_verify::pipeline::{Executor, LocalExecutor};
 use sqlx::PgPool;
+use tokio::task::{JoinError, JoinSet};
 
 use crate::config::{Blobs, Config, Environments, LogKey};
 
@@ -28,8 +29,12 @@ pub struct App {
 
 impl App {
     pub async fn new(config: Config) -> anyhow::Result<App> {
+        let kube_executor = config.executor == "kube";
+        let mut environments = Environments::load(&config.environments_dir, kube_executor)?;
+        if kube_executor {
+            environments.bind_verify_image(&config.verify_image)?;
+        }
         let pool = qed_core::db::connect(&config.database_url, 8, 120_000).await?;
-        let environments = Environments::load(&config.environments_dir)?;
         // The site reads which toolchains QED can check from `environments`.
         for (env, _, reference_sha256) in environments.by_id.values() {
             qed_core::db::registry::upsert_environment(
@@ -53,6 +58,7 @@ impl App {
                 region,
                 endpoint,
                 prefix,
+                ..
             } => Arc::new(S3BlobStore::new(
                 bucket,
                 region,
@@ -111,32 +117,37 @@ impl App {
     }
 }
 
-/// Take and run jobs of `class` until `stop`, `slots` at a time. Returns once `stop` is set and
-/// every job it took has ended.
+/// Take and run jobs of `class` until `stop`, `slots` at a time. Wait for the jobs already
+/// claimed before returning.
 pub async fn job_loop(
     app: Arc<App>,
     class: String,
     slots: usize,
-    stop: tokio::sync::watch::Receiver<bool>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
-    let sem = Arc::new(tokio::sync::Semaphore::new(slots));
+    let mut running = JoinSet::new();
     let kinds = vec![
         "verify".to_string(),
         "ingest".to_string(),
         "sweep".to_string(),
     ];
-    loop {
+    while slots > 0 && !*stop.borrow() {
+        while let Some(result) = running.try_join_next() {
+            report_job_exit(result);
+        }
+        if running.len() == slots {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => break,
+                Some(result) = running.join_next() => report_job_exit(result),
+            }
+            continue;
+        }
         if *stop.borrow() {
             break;
         }
-        let Ok(permit) = sem.clone().acquire_owned().await else {
-            break;
-        };
-        // A slot may come free after the stop.
-        if *stop.borrow() {
-            break;
-        }
-        let job = match jobs::claim(
+        // Let a claim already sent to Postgres return its result. It may have set a lease.
+        let delay = match jobs::claim(
             &app.pool,
             &app.config.worker_id,
             &kinds,
@@ -145,46 +156,45 @@ pub async fn job_loop(
         )
         .await
         {
-            Ok(Some(j)) => j,
-            Ok(None) => {
-                drop(permit);
-                tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok(Some(job)) => {
+                running.spawn(run_job(app.clone(), job));
                 continue;
             }
-            Err(e) => {
-                drop(permit);
-                tracing::warn!(error = %e, "claiming a job failed");
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                continue;
+            Ok(None) => Duration::from_secs(2),
+            Err(error) => {
+                tracing::warn!(%error, "claiming a job failed");
+                Duration::from_secs(5)
             }
         };
-        let app2 = app.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let r = match job.kind.as_str() {
-                "verify" => crate::verify::run(&app2, &job).await,
-                "sweep" => crate::sweep::run(&app2, &job).await,
-                other => Err(anyhow::anyhow!("unknown job kind {other}")),
-            };
-            if let Err(e) = r {
-                tracing::warn!(job = %job.id, kind = %job.kind, error = %format!("{e:#}"), "job failed");
-                if let Err(e2) = jobs::fail(
-                    &app2.pool,
-                    job.id,
-                    &app2.config.worker_id,
-                    &format!("{e:#}"),
-                )
-                .await
-                {
-                    tracing::error!(error = %e2, "recording a job failure failed");
-                }
-            }
-        });
+        tokio::select! {
+            _ = stop.changed() => break,
+            _ = tokio::time::sleep(delay) => {}
+        }
     }
-    // Every running job holds a slot; all slots back means none is left.
-    let _ = sem
-        .acquire_many(u32::try_from(slots).unwrap_or(u32::MAX))
-        .await;
+    while let Some(result) = running.join_next().await {
+        report_job_exit(result);
+    }
+}
+
+fn report_job_exit(result: Result<(), JoinError>) {
+    if let Err(error) = result {
+        tracing::error!(%error, "job task stopped unexpectedly");
+    }
+}
+
+async fn run_job(app: Arc<App>, job: jobs::Job) {
+    let result = match job.kind.as_str() {
+        "verify" => crate::verify::run(&app, &job).await,
+        "sweep" => crate::sweep::run(&app, &job).await,
+        other => Err(anyhow::anyhow!("unknown job kind {other}")),
+    };
+    if let Err(error) = result {
+        let error = format!("{error:#}");
+        tracing::warn!(job = %job.id, kind = %job.kind, %error, "job failed");
+        if let Err(error) = jobs::fail(&app.pool, job.id, &app.config.worker_id, &error).await {
+            tracing::error!(%error, "recording a job failure failed");
+        }
+    }
 }
 
 /// Release expired leases and sign the log head, every `interval`.
@@ -198,6 +208,33 @@ async fn reap(app: &App, k: &crate::kube::KubeExecutor) -> anyhow::Result<usize>
             .into_iter()
             .collect();
     k.reap(&running, Duration::from_secs(600)).await
+}
+
+/// Read metrics on a fixed cadence independent of signing and anchoring the log.
+pub async fn metrics_loop(app: Arc<App>, mut stop: tokio::sync::watch::Receiver<bool>) {
+    let classes: Vec<_> = app
+        .config
+        .classes
+        .iter()
+        .filter(|(_, slots)| **slots > 0)
+        .map(|(class, _)| class.clone())
+        .collect();
+    let mut poll = tokio::time::interval(Duration::from_secs(30));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    while !*stop.borrow() {
+        tokio::select! {
+            _ = poll.tick() => {
+                if let Err(error) = crate::metrics::refresh(&app.pool, &classes).await {
+                    tracing::warn!(%error, "refreshing metrics failed");
+                }
+            }
+            result = stop.changed() => {
+                if result.is_err() {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// `sweeps`: also queue the re-verification sweeps that are due (`serve` does; `drain`, which
@@ -227,9 +264,6 @@ pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %format!("{e:#}"), "queueing sweeps failed"),
             }
-        }
-        if let Err(e) = crate::metrics::refresh(&app.pool).await {
-            tracing::warn!(error = %e, "refreshing metrics failed");
         }
         if let Some(k) = &app.kube
             && last_reap.elapsed() >= Duration::from_secs(300)

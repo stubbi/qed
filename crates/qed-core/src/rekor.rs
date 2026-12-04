@@ -146,6 +146,48 @@ pub fn check_entry(proposed: &Value, entry: &AnchoredEntry) -> anyhow::Result<()
     Ok(())
 }
 
+/// Verify an existing head's anchor with the trusted QED public key and its Merkle proof.
+/// The caller must establish trust in the Rekor response or checkpoint separately.
+pub fn check_head_entry(
+    key: &ed25519_dalek::VerifyingKey,
+    head: &SignedHead,
+    entry: &AnchoredEntry,
+) -> anyhow::Result<()> {
+    use ed25519_dalek::pkcs8::DecodePublicKey as _;
+    let stored: Value = serde_json::from_slice(&B64.decode(&entry.body)?)?;
+    anyhow::ensure!(
+        stored["apiVersion"] == "0.0.1",
+        "unexpected Rekor entry version"
+    );
+    let encoded_key = stored["spec"]["signature"]["publicKey"]["content"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("Rekor entry is missing its public key"))?;
+    let public_key = ed25519_dalek::VerifyingKey::from_public_key_pem(std::str::from_utf8(
+        &B64.decode(encoded_key)?,
+    )?)?;
+    anyhow::ensure!(public_key == *key, "Rekor entry uses a different QED key");
+    let encoded_signature = stored["spec"]["signature"]["content"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("Rekor entry is missing its signature"))?;
+    let signature = ed25519_dalek::Signature::from_slice(&B64.decode(encoded_signature)?)?;
+    let message = head_message(head.seq, &head.head);
+    key.verify_prehashed(
+        crate::log::ed25519ph_prehash(message.as_bytes()),
+        None,
+        &signature,
+    )?;
+    check_entry(
+        &json!({
+            "kind": "hashedrekord",
+            "spec": {
+                "data": {"hash": {"algorithm": "sha512", "value": hex::encode(Sha512::digest(message.as_bytes()))}},
+                "signature": {"content": encoded_signature}
+            },
+        }),
+        entry,
+    )
+}
+
 /// The Rekor HTTP API (v1).
 pub struct HttpRekor {
     pub url: String,
@@ -341,6 +383,22 @@ mod tests {
         let b = hashedrekord_for_head(&signer, &signer.sign_head(2, &"bb".repeat(32))).unwrap();
         let entry = log.submit(&a).await.unwrap();
         assert!(check_entry(&b, &entry).is_err());
+    }
+
+    #[tokio::test]
+    async fn public_key_verifies_the_head_and_rejects_another_anchor() -> anyhow::Result<()> {
+        let signer = LogSigner::generate();
+        let key = signer.verifying_key();
+        let head = signer.sign_head(1, &"ab".repeat(32));
+        let log = MemoryLog::default();
+        let mut entry = log.submit(&hashedrekord_for_head(&signer, &head)?).await?;
+        check_head_entry(&key, &head, &entry)?;
+        let other = signer.sign_head(2, &"ab".repeat(32));
+        assert!(check_head_entry(&key, &other, &entry).is_err());
+        assert!(check_head_entry(&LogSigner::generate().verifying_key(), &head, &entry).is_err());
+        entry.inclusion_proof.root_hash = "00".repeat(32);
+        assert!(check_head_entry(&key, &head, &entry).is_err());
+        Ok(())
     }
 
     #[test]

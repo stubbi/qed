@@ -11,6 +11,7 @@ pub enum Blobs {
     Local(PathBuf),
     S3 {
         bucket: String,
+        staging_bucket: String,
         region: String,
         endpoint: Option<String>,
         prefix: String,
@@ -40,11 +41,9 @@ pub struct Config {
     /// Concurrent verify jobs per cost class; a class with 0 is parked.
     pub classes: BTreeMap<String, usize>,
     pub lease_secs: i64,
-    pub head_interval_secs: u64,
-    /// Seconds running jobs get to finish after SIGTERM or SIGINT (`QED_SHUTDOWN_GRACE_SECS`, 25 by
-    /// default: within Kubernetes' default grace period of 30). A job still running then is left
-    /// to its lease, which runs out and queues it again.
+    /// Seconds for running jobs to finish after SIGTERM or SIGINT.
     pub shutdown_grace_secs: u64,
+    pub head_interval_secs: u64,
     /// `/healthz`, for the kubelet (`QED_HTTP`).
     pub http_addr: Option<String>,
     /// `/metrics` and `/healthz` (`QED_METRICS`).
@@ -85,9 +84,14 @@ pub fn parse_classes(s: &str) -> anyhow::Result<BTreeMap<String, usize>> {
 
 impl Config {
     pub fn from_env() -> anyhow::Result<Config> {
+        Self::from_env_values(var)
+    }
+
+    fn from_env_values(var: impl Fn(&str) -> Option<String>) -> anyhow::Result<Config> {
         // The artifacts bucket; credentials come from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
         let blobs = match var("QED_ARTIFACTS_BUCKET") {
             Some(bucket) => Blobs::S3 {
+                staging_bucket: var("QED_STAGING_BUCKET").unwrap_or_else(|| bucket.clone()),
                 bucket,
                 region: var("QED_ARTIFACTS_REGION").unwrap_or_else(|| "nbg1".into()),
                 endpoint: var("QED_ARTIFACTS_ENDPOINT"),
@@ -137,14 +141,14 @@ impl Config {
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(120),
-            head_interval_secs: var("QED_HEAD_INTERVAL_SECS")
-                .map(|s| s.parse())
-                .transpose()?
-                .unwrap_or(3600),
             shutdown_grace_secs: var("QED_SHUTDOWN_GRACE_SECS")
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(25),
+            head_interval_secs: var("QED_HEAD_INTERVAL_SECS")
+                .map(|s| s.parse())
+                .transpose()?
+                .unwrap_or(3600),
             http_addr: var("QED_HTTP"),
             metrics_addr: var("QED_METRICS"),
             keep_exports_up_to: var("QED_KEEP_EXPORTS_UP_TO")
@@ -165,7 +169,7 @@ pub struct Environments {
 }
 
 impl Environments {
-    pub fn load(dir: &Path) -> anyhow::Result<Environments> {
+    pub fn load(dir: &Path, mounted: bool) -> anyhow::Result<Environments> {
         let mut by_id = BTreeMap::new();
         if dir.is_dir() {
             let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
@@ -178,12 +182,48 @@ impl Environments {
                 .collect();
             files.sort();
             for f in files {
-                let env = Environment::load(&f)?;
+                let env = if mounted {
+                    Environment::load_mounted(&f)?
+                } else {
+                    Environment::load(&f)?
+                };
                 let (r, sha) = Reference::load(&env.reference)?;
                 by_id.insert(env.id.clone(), (env, r, sha));
             }
         }
         Ok(Environments { by_id })
+    }
+
+    /// Record the runtime's immutable image pin in each environment before the worker writes
+    /// environment rows or attestations. Kubernetes also uses this pin for its Jobs.
+    pub(crate) fn bind_verify_image(&mut self, image: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.by_id.is_empty(),
+            "QED_ENVIRONMENTS contains no verification environments; mount the verifier image's /opt"
+        );
+        anyhow::ensure!(
+            image.split_once("@sha256:").is_some_and(|(name, digest)| {
+                !name.is_empty()
+                    && !name.contains('@')
+                    && !name.chars().any(char::is_whitespace)
+                    && digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            }),
+            "QED_VERIFY_IMAGE must name the verify image by SHA-256 digest"
+        );
+        for (env, _, _) in self.by_id.values_mut() {
+            if let Some(declared) = env.images.get("verify") {
+                anyhow::ensure!(
+                    declared == image,
+                    "environment {} names a different verifier image than QED_VERIFY_IMAGE",
+                    env.id
+                );
+            }
+            env.images.insert("verify".into(), image.into());
+        }
+        Ok(())
     }
 
     /// The environment for a candidate: the one its payload names, else one of the toolchain its
@@ -221,5 +261,69 @@ mod tests {
         assert_eq!(m.get("XL"), Some(&0));
         assert!(parse_classes("Q=1").is_err());
         assert!(parse_classes("S").is_err());
+    }
+
+    #[test]
+    fn s3_staging_can_use_a_separate_bucket() -> anyhow::Result<()> {
+        for override_bucket in [None, Some("qed-so-staging")] {
+            let config = Config::from_env_values(|variable| {
+                match variable {
+                    "DATABASE_URL" => Some("postgresql://localhost/qed"),
+                    "QED_ARTIFACTS_BUCKET" => Some("qed-so-artifacts"),
+                    "QED_ARTIFACTS_REGION" => Some("nbg1"),
+                    "QED_ARTIFACTS_ENDPOINT" => Some("https://nbg1.your-objectstorage.com"),
+                    "QED_STAGING_BUCKET" => override_bucket,
+                    _ => None,
+                }
+                .map(str::to_owned)
+            })?;
+            let Blobs::S3 {
+                bucket,
+                staging_bucket,
+                region,
+                endpoint,
+                ..
+            } = config.blobs
+            else {
+                panic!("expected S3 storage");
+            };
+            assert_eq!(bucket, "qed-so-artifacts");
+            assert_eq!(staging_bucket, override_bucket.unwrap_or(&bucket));
+            assert_eq!(region, "nbg1");
+            assert_eq!(
+                endpoint.as_deref(),
+                Some("https://nbg1.your-objectstorage.com")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kube_environments_record_the_exact_verifier_pin() {
+        let mut environments = Environments {
+            by_id: BTreeMap::new(),
+        };
+        let image = format!("ghcr.io/stubbi/qed-verify@sha256:{}", "a".repeat(64));
+        assert!(environments.bind_verify_image(&image).is_err());
+
+        let env: Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.36.0-core.json"
+        ))
+        .unwrap();
+        let id = env.id.clone();
+        let reference = Reference {
+            toolchain: env.toolchain.clone(),
+            lean_githash: String::new(),
+            export_sha256: String::new(),
+            constants: BTreeMap::new(),
+        };
+        environments
+            .by_id
+            .insert(id.clone(), (env, reference, String::new()));
+        assert!(environments.bind_verify_image("qed-verify:latest").is_err());
+        environments.bind_verify_image(&image).unwrap();
+        assert_eq!(environments.by_id[&id].0.images["verify"], image);
+        let other = format!("ghcr.io/stubbi/qed-verify@sha256:{}", "b".repeat(64));
+        assert!(environments.bind_verify_image(&other).is_err());
     }
 }

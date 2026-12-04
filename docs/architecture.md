@@ -23,17 +23,21 @@ earlier ones, and the environment each ran in.
 ## What a verification checks
 
 1. **Sandboxed build.** The project is fetched at its commit; Lake resolves dependencies from the
-   manifest with network access limited to the git hosts and the Mathlib cache; the build runs with no
-   network, as an unprivileged user, under gVisor and bubblewrap, with CPU, memory, time and disk
+   manifest with network access limited to the git hosts, and builds every package the environment
+   does not provide from source (no build cache, no compiled file from the repository); the build
+   runs with no network, as an unprivileged user, under gVisor and bubblewrap, with CPU, memory, time and disk
    limits. Building runs the project's own code (lakefiles, macros, `initialize`), so nothing the
    build prints or writes is trusted.
-2. **Export.** `lean4export` writes the compiled environment of each module. The export is the object
-   every later step reads.
+2. **Export.** `lean4export` writes the compiled environment of each module, as Lean's import loads
+   it. The trusted side and the v4.36 kernels read the export. On v4.33.1 the counted kernels read
+   the compiled modules, after `qed-modcheck` has refused any module whose names and constants
+   disagree (ADR 0005).
 3. **Kernel replay.** From Lean v4.36 every kernel QED runs re-checks every declaration of the
    export, each in its own sandbox: Lean's kernel, Lean's kernel in paranoid mode, nanoda,
    lean4lean, con-leche and con-ron (the five external kernels Lean bundles from v4.36, per PISA's
    acceptance docs). On v4.33.1 two kernels count, Lean's checker and lean4lean, replaying every
-   module the run wrote; the v4.36 kernels run beside them and are shown as advisory. A declaration
+   module the run wrote (in the core environment, its whole import closure); the v4.36 kernels run
+   beside them and are shown as advisory. A declaration
    is verified when every counted kernel accepted it; a conditional one rests on axioms some
    kernels decline (`docs/verification.md`, "Kernels per toolchain" and "Listing"). A kernel that
    cannot run is a fault, never a pass.
@@ -76,8 +80,8 @@ image digests of every component.
 Breadth first: every theorem in Mathlib, Physlib and CSLib at each release tag, and every package in
 Reservoir with an open licence. Then public repositories with large results, such as FLT, Carleson,
 sphere packing, PFR, the Equational Theories Project and the Navier–Stokes and Euler repositories.
-docs/sources.md lists each source with its licence, size and cost class. Direct submissions: a repository URL
-and commit, or a challenge and a solution, through the site, the API or MCP.
+docs/sources.md lists each source with its licence, size and cost class. Contributors upload
+Lean source to private drafts through the browser workspace, CLI or API.
 
 ## Hosting
 

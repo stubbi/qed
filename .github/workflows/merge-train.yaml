@@ -1,8 +1,8 @@
 # Merges pull requests labelled `ship` one at a time once every check on their head is green, and
 # labels pull requests that conflict with main (scripts/merge-train.sh). It squashes; the label
 # `merge-commit` keeps the commits. It runs on every event that can change what it would do: a
-# pull request is labelled `ship`, a `ship` pull request is marked ready or gets a new head, CI
-# finishes, main moves. A schedule every six hours catches up after an event GitHub dropped. Each
+# pull request is labelled `ship`, a `ship` pull request is marked ready or gets a new head, a
+# check workflow finishes, or main moves. A schedule every six hours catches up after a missed event. Each
 # run takes every `ship` pull request, so a run started by any one event serves them all. The
 # account's Actions minutes are shared (docs/deployment.md, "Actions minutes"); a run every ten
 # minutes cost 4,320 of them in 30 days. Mark a draft ready first: the train skips drafts.
@@ -12,7 +12,7 @@ on:
   pull_request_target: # zizmor: ignore[dangerous-triggers] runs main's workflow and script and never checks out or runs the pull request's code; it reads the pull request through the API only.
     types: [labeled, ready_for_review, synchronize]
   workflow_run: # zizmor: ignore[dangerous-triggers] as above: main's script, the API only.
-    workflows: [CI]
+    workflows: [CI, CLI archives]
     types: [completed]
   push:
     branches: [main]
@@ -29,7 +29,7 @@ concurrency:
 
 env:
   # The rule of scripts/check-merged-pr.sh: every job of CI succeeded on the head.
-  REQUIRED_JOBS: '["rust", "pipeline", "image (web)", "image (worker)"]'
+  REQUIRED_JOBS: '["rust", "pipeline", "image (web)", "image (worker)", "image (verify)"]'
 
 jobs:
   train:
