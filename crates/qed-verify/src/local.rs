@@ -110,14 +110,14 @@ impl Sandbox {
 /// Covered with an empty tmpfs inside the sandbox.
 const COVERED: [&str; 5] = ["/home", "/root", "/tmp", "/run", "/var/tmp"];
 
-fn ancestors_to_create(path: &Path) -> Vec<PathBuf> {
+fn ancestors_to_create(path: &Path, covered: &[&str]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut cur = PathBuf::new();
     for comp in path.components() {
         cur.push(comp);
         if cur.as_os_str().len() > 1
             && cur != path
-            && COVERED
+            && covered
                 .iter()
                 .any(|c| cur.starts_with(c) && cur != Path::new(c))
         {
@@ -125,6 +125,86 @@ fn ancestors_to_create(path: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+fn resolver_target(destination: &Path, covered: &[&str]) -> std::io::Result<PathBuf> {
+    let mut path = destination.to_path_buf();
+    // A symlink inside a masked directory will not exist in the sandbox.
+    'links: for _ in 0..40 {
+        let mut prefix = PathBuf::new();
+        let mut rest = path.components();
+        while let Some(component) = rest.next() {
+            prefix.push(component.as_os_str());
+            if !prefix.symlink_metadata()?.is_symlink() {
+                continue;
+            }
+            let parent = prefix.parent().unwrap_or(Path::new("/")).canonicalize()?;
+            if covered.iter().any(|dir| parent.starts_with(dir)) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!(
+                        "resolver symlink {} is hidden by the sandbox",
+                        prefix.display()
+                    ),
+                ));
+            }
+            let mut next = parent.join(prefix.read_link()?);
+            next.extend(rest);
+            path = next;
+            continue 'links;
+        }
+        return path.canonicalize();
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "too many resolver symlinks",
+    ))
+}
+
+fn resolver_bind_args(
+    source: &Path,
+    destination: &Path,
+    covered: &[&str],
+) -> std::io::Result<Vec<String>> {
+    let target = resolver_target(destination, covered).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("cannot resolve {}: {error}", destination.display()),
+        )
+    })?;
+    if !target.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{} does not resolve to a regular file",
+                destination.display()
+            ),
+        ));
+    }
+
+    // /etc/resolv.conf can point into a covered tree. Recreate only its empty parents.
+    // Bind the resolved path because bubblewrap sets up mounts before entering the new root.
+    let target_name = target.to_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "resolver path is not UTF-8",
+        )
+    })?;
+    let mut args = Vec::new();
+    for parent in ancestors_to_create(&target, covered) {
+        args.extend([
+            "--perms".into(),
+            "0755".into(),
+            "--dir".into(),
+            parent.display().to_string(),
+        ]);
+    }
+    args.extend([
+        "--ro-bind".into(),
+        source.display().to_string(),
+        target_name.into(),
+    ]);
+    Ok(args)
 }
 
 /// The `qed-verify` binary that serves as the measuring shim: `QED_VERIFY_BIN`, this binary when it
@@ -204,7 +284,7 @@ pub fn bwrap_argv(cmd: &Command) -> Vec<String> {
     // Parents first, so that a writable directory inside a read-only one stays writable.
     binds.sort_by_key(|(p, _)| p.components().count());
     for (p, rw) in binds {
-        for anc in ancestors_to_create(p) {
+        for anc in ancestors_to_create(p, &COVERED) {
             if !made.contains(&anc) {
                 a.extend([
                     "--perms".into(),
@@ -428,14 +508,8 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
             if let Some(f) = &resolv
                 && let Some(i) = a.iter().position(|x| x == "--chdir")
             {
-                a.splice(
-                    i..i,
-                    [
-                        "--ro-bind".to_string(),
-                        f.display().to_string(),
-                        "/etc/resolv.conf".to_string(),
-                    ],
-                );
+                let args = resolver_bind_args(f, Path::new("/etc/resolv.conf"), &COVERED)?;
+                a.splice(i..i, args);
             }
             a
         }
@@ -862,6 +936,67 @@ mod tests {
     }
 
     #[test]
+    fn resolver_bind_recreates_parents_hidden_by_the_sandbox() {
+        use std::os::unix::fs::symlink;
+
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let source = root.join("generated-resolv.conf");
+        std::fs::write(&source, "nameserver 10.0.2.3\n").unwrap();
+        let etc = root.join("etc");
+        std::fs::create_dir(&etc).unwrap();
+        let dest = etc.join("resolv.conf");
+        let mask = root.join("run");
+        let covered = [mask.to_str().unwrap()];
+        let parent = mask.join("systemd/resolve");
+        std::fs::create_dir_all(&parent).unwrap();
+        let host = parent.join("stub-resolv.conf");
+
+        symlink("../run/systemd/resolve/stub-resolv.conf", &dest).unwrap();
+        assert!(resolver_bind_args(&source, &dest, &covered).is_err());
+        std::fs::create_dir(&host).unwrap();
+        assert!(resolver_bind_args(&source, &dest, &covered).is_err());
+        std::fs::remove_dir(&host).unwrap();
+        std::fs::write(&host, "nameserver 127.0.0.53\n").unwrap();
+
+        let args = resolver_bind_args(&source, &dest, &covered).unwrap();
+        assert_eq!(
+            args,
+            [
+                "--perms",
+                "0755",
+                "--dir",
+                mask.join("systemd").to_str().unwrap(),
+                "--perms",
+                "0755",
+                "--dir",
+                parent.to_str().unwrap(),
+                "--ro-bind",
+                source.to_str().unwrap(),
+                host.to_str().unwrap()
+            ]
+        );
+        let absolute = etc.join("absolute.conf");
+        symlink(&host, &absolute).unwrap();
+        assert_eq!(
+            resolver_bind_args(&source, &absolute, &covered).unwrap(),
+            args
+        );
+        assert_eq!(resolver_bind_args(&source, &host, &covered).unwrap(), args);
+
+        let hidden = mask.join("redirect");
+        symlink(&parent, &hidden).unwrap();
+        let through_hidden = etc.join("through-hidden.conf");
+        symlink("../run/redirect/stub-resolv.conf", &through_hidden).unwrap();
+        assert_eq!(
+            resolver_bind_args(&source, &through_hidden, &covered)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::Unsupported
+        );
+    }
+
+    #[test]
     fn the_sandbox_sees_a_read_only_world_and_no_network() {
         if !Sandbox::available() {
             eprintln!("bubblewrap sandbox not available here; skipped");
@@ -934,6 +1069,7 @@ mod tests {
         });
         let probe = format!(
             "grep -c tap0 /proc/net/dev; \
+             echo \"resolver=$(cat /etc/resolv.conf)\"; \
              (exec 3<>/dev/tcp/127.0.0.1/{port} && echo REACHED-127) 2>/dev/null; \
              (exec 3<>/dev/tcp/10.0.2.2/{port} && echo REACHED-HOST) 2>/dev/null; \
              echo \"proxy=$HTTPS_PROXY\"; echo done"
@@ -947,6 +1083,10 @@ mod tests {
         assert!(
             text.lines().next() == Some("1"),
             "an interface of its own: {text}"
+        );
+        assert!(
+            text.contains(&format!("resolver=nameserver {SLIRP_DNS}")),
+            "{text}"
         );
         assert!(!text.contains("REACHED"), "{text}");
 

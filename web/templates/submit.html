@@ -34,7 +34,8 @@
 
 <section class="stack" aria-labelledby="h-pair">
   <h2 id="h-pair">A challenge and a solution</h2>
-  <p>QED does not run a challenge and a solution pasted as text yet. Push both files to a public repository and submit the repository with its commit above.</p>
+  <p>QED does not yet compare a solution with a challenge that you send.</p>
+  <p>A repository you submit above is checked as a project. Each theorem is checked against its own statement, as the repository writes it. No challenge is compared. To list a proof, put the theorem and its proof in a public repository and submit it with its commit.</p>
 </section>
 </div>
 
@@ -43,9 +44,10 @@
     <h2>What QED checks</h2>
     <ul>
       <li>The project builds in a sandbox, with its own toolchain and the dependencies its Lake manifest names. The build has no network.</li>
+      <li>The repository holds only source. QED refuses compiled files (<code>.olean</code>, <code>.ilean</code>, <code>.ir</code>), Lake traces, native libraries and a <code>.lake</code> directory. It also refuses a module under a name the environment uses, such as <code>Lean</code> or <code>Mathlib</code>, and a package of the environment pinned at another commit. QED builds every other package from source, within the time limit.</li>
       <li>Every declaration is replayed through independent kernels. On Lean 4.36 and later, six kernels count: Lean default, Lean paranoid, nanoda, lean4lean, con-leche and con-ron. On Lean 4.33.1, Lean 4.33.1's own kernel and lean4lean count, and the Lean 4.36 kernels run as advisory kernels.</li>
       <li>Each theorem's axioms. A theorem that needs an axiom beyond <code>propext</code>, <code>Classical.choice</code> and <code>Quot.sound</code> is listed as conditional.</li>
-      <li>For a pair, that the solution proves each statement of the challenge as it was written, and that the definitions those statements use are unchanged.</li>
+      <li>For a pair that QED reads from a source it follows, that the solution proves each statement of the challenge as it was written, and that the definitions those statements use are unchanged. A repository you submit is checked as a project.</li>
     </ul>
   </div>
   <div class="stack">
@@ -53,7 +55,7 @@
     <ul>
       <li>Whether a Lean statement means what anyone says it means. A theorem about your own definitions is listed as it is written.</li>
       <li>Whether a result is new, important or correctly attributed.</li>
-      <li>Anything the build prints. Building runs your project's code, so QED trusts only the export and the kernels' exit codes.</li>
+      <li>Anything the build prints. Building runs your project's code, so QED trusts only the kernels' exit codes and Lean's own reader of compiled files. <a href="/about#checks">What a verification checks</a> says more.</li>
     </ul>
     <p class="small dim">Agents can submit through the <a href="/api#submissions">REST API</a> or the MCP tool <code>submit_repository</code>. Each address may send 20 submissions an hour.</p>
   </div>

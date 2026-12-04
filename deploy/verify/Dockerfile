@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 #
 # qed-verify: what every step pod runs (docs/verification.md, "Kubernetes"). It holds the Lean
-# toolchains, the kernels, qed-export per toolchain, and qed-verify, and no secret. Built from the
-# repository root by scripts/build-image.sh:
+# toolchains, the kernels, qed-export and qed-modcheck per toolchain, and qed-verify. Build this
+# private image from the repository root with scripts/build-image.sh:
 #
 #   scripts/build-image.sh verify <full commit> main-<UTC yyyymmddhhmmss>-<7-char commit> load
 #
@@ -98,7 +98,9 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=lean /opt/lean /opt/lean
 COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-export /opt/qed-export/v4.33.1/bin/qed-export
+COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-modcheck /opt/qed-export/v4.33.1/bin/qed-modcheck
 COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-export /opt/qed-export/v4.36.0/bin/qed-export
+COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-modcheck /opt/qed-export/v4.36.0/bin/qed-modcheck
 COPY --from=lean /opt/lean4lean/v4.33.1/bin/lean4lean /opt/lean4lean/v4.33.1/bin/lean4lean
 COPY --from=environments /opt/qed/environments /opt/qed/environments
 COPY --from=verify /out/qed-verify /usr/local/bin/qed-verify

@@ -30,10 +30,10 @@ on:
       - 'scripts/check-merged-pr.sh'
       - 'scripts/release-images.sh'
       - 'scripts/paths.sh'
+      - 'scripts/workflow-runs.sh'
       - '!**/*.md'
-  # A merge that was behind main publishes when CI on it completes: see
-  # scripts/check-merged-pr.sh. The paths above do not filter this event; the gate compares the
-  # tip with the last release instead.
+  # Publication waits for CI on the exact main commit. The gate compares the tip with the
+  # last release because the paths above apply only to the push trigger.
   workflow_run: # zizmor: ignore[dangerous-triggers] runs main's own commit, never a pull request's code; the gate job checks the triggering run was a push to main of this repository.
     workflows: [CI]
     types: [completed]
@@ -112,6 +112,7 @@ jobs:
             scripts/check-merged-pr.sh
             scripts/release-images.sh
             scripts/paths.sh
+            scripts/workflow-runs.sh
             !**/*.md
         run: scripts/check-merged-pr.sh "$SHA"
 
@@ -170,6 +171,7 @@ jobs:
             scripts/check-merged-pr.sh
             scripts/release-images.sh
             scripts/paths.sh
+            scripts/workflow-runs.sh
             !**/*.md
         run: scripts/check-merged-pr.sh "$SHA"
 
@@ -236,7 +238,7 @@ jobs:
     needs: publish
     if: github.ref == 'refs/heads/main' && needs.publish.outputs.digests != ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 55
     environment: production
     permissions: {}
     steps:
@@ -251,7 +253,7 @@ jobs:
 
       # The dispatch carries no trust: stubbi/cloud pins a digest only after cosign verified that
       # this workflow signed it on main.
-      - name: Start Cloud Image hand-off for each image
+      - name: Confirm Cloud Image hand-off for each image
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           TAG: ${{ needs.publish.outputs.tag }}
@@ -263,13 +265,32 @@ jobs:
             [[ "$name" =~ ^[a-z]+$ ]]
             digest="$(jq -er --arg name "$name" '.[$name]' <<<"$DIGESTS")"
             [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-            gh api --method POST repos/stubbi/cloud/actions/workflows/image-handoff.yaml/dispatches \
+            run_id="$(gh api --method POST repos/stubbi/cloud/actions/workflows/image-handoff.yaml/dispatches \
               -f ref=main \
+              -F return_run_details=true \
               -f 'inputs[app]=qed' \
               -f "inputs[image]=ghcr.io/stubbi/qed-$name" \
               -f "inputs[digest]=$digest" \
-              -f "inputs[tag]=$TAG"
-            echo "Handed \`ghcr.io/stubbi/qed-$name:$TAG@$digest\` to stubbi/cloud." >>"$GITHUB_STEP_SUMMARY"
+              -f "inputs[tag]=$TAG" --jq .workflow_run_id)"
+            [[ "$run_id" =~ ^[1-9][0-9]*$ ]]
+            run_url="https://github.com/stubbi/cloud/actions/runs/$run_id"
+            printf 'Cloud hand-off for %s [%s](%s).\n' "ghcr.io/stubbi/qed-$name:$TAG@$digest" "$run_id" "$run_url" >>"$GITHUB_STEP_SUMMARY"
+
+            # Cloud serializes hand-offs. Wait for this run before starting the next one.
+            deadline=$((SECONDS + 960))
+            result=timed-out
+            while (( SECONDS < deadline )); do
+              if run="$(gh api "repos/stubbi/cloud/actions/runs/$run_id")" &&
+                [[ "$(jq -r '.status' <<<"$run")" == completed ]]; then
+                result="$(jq -er '.conclusion' <<<"$run")"
+                break
+              fi
+              sleep 15
+            done
+            if [[ "$result" != success ]]; then
+              echo "::error::Cloud hand-off $run_id for $name ended with $result: $run_url"
+              exit 1
+            fi
           done
 
   # Read by the next run's gate and by the Production check (scripts/record-deploy.sh).

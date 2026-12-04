@@ -78,6 +78,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(error = %e, "reading the published log keys failed");
     }
     tokio::spawn(refresh_summaries(st.clone()));
+    tokio::spawn(index_shapes(st.clone()));
     if let Some(addr) = metrics_bind {
         let internal = qed_web::internal_app(st.clone());
         let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -124,6 +125,30 @@ async fn refresh_summaries(st: Arc<AppState>) {
             ),
             Ok(false) => tracing::debug!("another process is refreshing the summary views"),
             Err(e) => tracing::warn!(error = %e, "refreshing the summary views failed"),
+        }
+    }
+}
+
+/// Keep the statement shape index current (`qed_core::read::shapes`): queue again the rows an older
+/// shape computed, then every 10 seconds compute the queued shapes, 2,000 at a time.
+async fn index_shapes(st: Arc<AppState>) {
+    match qed_core::read::shapes::requeue_stale(&st.db).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(rows = n, "statement shapes queued again for a newer shape"),
+        Err(e) => tracing::warn!(error = %e, "queueing older statement shapes failed"),
+    }
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+    loop {
+        tick.tick().await;
+        loop {
+            match qed_core::read::shapes::index_pending(&st.db, 2000).await {
+                Ok(0) => break,
+                Ok(n) => tracing::debug!(rows = n, "statement shapes computed"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "computing statement shapes failed");
+                    break;
+                }
+            }
         }
     }
 }

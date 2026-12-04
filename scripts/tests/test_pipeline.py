@@ -5,7 +5,9 @@ behaviour of the scripts is tested in the other files of this directory.
 """
 
 import json
+import os
 import re
+import subprocess
 import tomllib
 import unittest
 from pathlib import Path
@@ -180,7 +182,6 @@ class Actions(unittest.TestCase):
         for script in (ROOT / "scripts").glob("*.sh"):
             self.assertNotIn("type=gha", script.read_text(), script.name)
 
-
     def test_cargo_cache_only_contains_downloads(self):
         rust = WORKFLOWS["ci.yaml"]["jobs"]["rust"]
         for operation in ("restore", "save"):
@@ -263,6 +264,37 @@ class HandOff(unittest.TestCase):
         for word in ("always()", "failure()", "cancelled()"):
             self.assertNotIn(word, self.job["if"])
 
+    def test_requires_success_from_the_exact_cloud_handoff_run(self):
+        fake = """\
+gh() {
+  case "$*" in
+    *'/dispatches '*'-F return_run_details=true'*) echo 817 ;;
+    'api repos/stubbi/cloud/actions/runs/817')
+      printf '{"status":"completed","conclusion":"%s"}\\n' "$CLOUD_CONCLUSION" ;;
+    *) return 1 ;;
+  esac
+}
+sleep() { exit 73; }
+"""
+        for conclusion, status in [("success", 0), ("failure", 1), ("cancelled", 1)]:
+            with self.subTest(conclusion=conclusion):
+                result = subprocess.run(
+                    ["bash", "-c", fake + steps(self.job)[1]["run"]],
+                    env={
+                        **os.environ,
+                        "CLOUD_CONCLUSION": conclusion,
+                        "DIGESTS": json.dumps({"verify": "sha256:" + "a" * 64}),
+                        "GITHUB_STEP_SUMMARY": os.devnull,
+                        "TAG": "main-20261204000000-abcdef0",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                if status:
+                    self.assertIn(f"Cloud hand-off 817 for verify ended with {conclusion}", result.stdout)
+
 
 class Publishing(unittest.TestCase):
     workflow = WORKFLOWS["images.yaml"]
@@ -301,6 +333,7 @@ class Publishing(unittest.TestCase):
         triggers = on(WORKFLOWS["ci.yaml"])
         self.assertEqual(set(triggers), {"pull_request", "push"})
         self.assertEqual(triggers["push"], {"branches": ["main"]})
+        self.assertEqual(set(triggers["pull_request"]["types"]), {"opened", "reopened", "synchronize"})
         for trigger in triggers.values():
             self.assertFalse({"paths", "paths-ignore", "branches-ignore"} & set(trigger or {}))
         self.assertNotIn("branches", triggers["pull_request"])

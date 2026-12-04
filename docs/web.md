@@ -52,8 +52,8 @@ header. Robots.txt allows everything, so that crawlers can read the `noindex`.
 
 The page a mathematician lands on from a search. In order:
 
-1. Breadcrumbs, the Lean name as the `h1`, the author's title or the first sentence of the docstring,
-   labelled as the author's.
+1. Breadcrumbs, the Lean name as the `h1`, the first paragraph of the docstring, labelled "(from
+   the author's docstring)" here and in every list row.
 2. The six squares of the kernel strip with one sentence: verified (or conditional) on a date,
    how many kernels accepted, and a link to the run.
 3. The exact Lean statement, copyable. Constants that have their own pages are links.

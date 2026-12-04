@@ -27,34 +27,57 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
 ## Before proving: has it been proved already?
 
 1. Call `find_statement` with the exact Lean statement, or with `statement_sha256` or
-   `type_sha256` when you have a hash from a QED record. Read `answer`:
+   `type_sha256` when you have a hash from a QED record. Only a hash match is exact. Read `answer`:
    - "Yes": an item in `exact` has `match: "statement_sha256"` (the same type about the same
      definitions) or `match: "type_sha256"` (the same exported type). QED verified exactly this.
      Use it.
-   - "Probably": `match: "same_statement"`. The text is the same once names, bound variable names
-     and spellings such as `Nat` for `ℕ` are set aside. Compare the type hash, imports and
-     toolchain before relying on it.
+   - "No exact match": QED found candidates from the text. QED does not elaborate the text, and
+     the text leaves out types Lean infers (a numeral's type, a binder Lean prints without one),
+     so a candidate can state something else. Never report a candidate as your statement proved
+     or refuted until Lean has checked it.
+     - `similar` lists verified theorems with a similar statement: `match: "same_shape"` (the
+       same text once names, bound variable names and spellings such as `Nat` for `ℕ` are set
+       aside, binder types included), then `match: "similar_statement"` with a `score` from 0
+       to 1. Read the candidate's `statement`. Then check in Lean, with the candidate's project
+       as a dependency, that `example : <your statement> := <its name>` is accepted.
+     - `negations` lists verified theorems whose statement reads as the negation of yours, or
+       yours as the negation of theirs (`match: "negated_shape"`). Read the candidate's
+       `statement`. If Lean accepts `example : ¬ (<your statement>) := <its name>`, your
+       statement cannot be proved as written.
    - "No match": QED compared text only. This is not evidence that the statement is unproved.
-     `similar` lists close statements with a score from 0 to 1.
-   - `parsed: false`: the input does not read as Lean. Fix it and ask again.
-2. Call `search_theorems` for lemmas: a Lean name or its start, or words. `similar_in_meaning`
-   holds matches by meaning. Filter with `project`, `field` and `status`; page with `cursor`.
+   - `parsed: false`: the input does not read as Lean, or nests more than 400 levels deep. Fix it
+     and ask again.
+2. Call `search_theorems` for lemmas: a Lean name or its start, or words. Filter with `project`,
+   `field` and `status`; page with `cursor`. A server that runs a Lean checker also returns
+   `similar_in_meaning`, matches by meaning. qed.so runs none at launch, so the field is absent
+   there. An absent or empty `similar_in_meaning` says nothing about what QED holds.
 3. Call `get_theorem` (`project`, `name`) before you depend on a result. Check `environment`
    (toolchain and package revisions) against your project, and `axioms`.
 
 ## After proving: submit and follow
 
 1. Push the proof to a public repository and call `submit_repository` with its https URL and the
-   full 40-digit commit hash. A challenge and a solution sent as text (`submit_pair`) are refused
-   with code `not_supported`; push both files to a repository and submit that. Submitting the
-   same repository and commit twice joins the existing run.
+   full 40-digit commit hash. QED checks it as a project: each theorem against its own
+   statement. A challenge and a solution sent as text (`submit_pair`) are refused with code
+   `not_supported`, and no submission compares a solution with a challenge. To list a proof, put
+   the theorem and its proof in the repository. Submitting the same repository and commit twice
+   joins the existing run. The repository must hold only source: a run with compiled files
+   (`.olean`, `.ilean`, `.ir`), Lake traces, native libraries or a `.lake` directory, with a module
+   under a root the environment provides (`Init`, `Std`, `Lean`, `Lake`, `Mathlib`, …), or with a
+   package of the environment pinned at another commit ends in a fault whose reason says what to
+   change. Other packages are built from source within the time limit.
 2. Keep the `submission_id`. Call `get_submission` with it until `finished` is true, waiting
-   `poll_after_seconds` (30 s) between calls. `listed` holds the theorems QED verified;
-   `not_listed` holds the rest, each with its status and the reason it is not listed.
+   `poll_after_seconds` (30 s, or until the next attempt) between calls. A run that ends in a
+   fault is tried again, up to five attempts: `state` is then `fault` while `finished` stays
+   false. `listed` holds the theorems QED verified;
+   `not_listed` holds the rest, each with its status and the reason it is not listed. While a run
+   is under way, `running.id` names it: `get_verification` with that id gives the steps so far
+   (`result: "running"`, `sealed: false`), and `get_step_log` the output of each.
 3. If a run failed, call `get_verification` with the run's id and read `steps`. Call
    `get_step_log` for the failing step's output.
-4. For a quick check of one file without a listing, call `check_lean`. QED does not list or log
-   its answer.
+4. `check_lean` checks one file without a listing, on a server that runs a Lean checker. qed.so
+   runs none at launch: `tools/list` does not offer the tool, and a call answers `not_available`.
+   Submit a repository instead.
 
 Limits per client address: 300 MCP requests a minute, 20 submissions an hour, 10 Lean checks a
 minute. A refused call returns `isError` with code `rate_limited`.
@@ -70,6 +93,13 @@ minute. A refused call returns `isError` with code `rate_limited`.
 | `failed` | The latest run failed; its steps say where | No |
 | `pending` | No run has finished | No |
 
+- Read `polarity` before anything else. `disproof` means QED verified that the statement `name`
+  refers to does not hold: `statement` is its negation (`theorem QED.disproof : ¬…`), and
+  `status: verified` is the status of that disproof. Report it as "a disproof of `name`". Never
+  write that `name` was verified or proved. `proof` (a pair) or null (a project's theorem) means
+  the record proves `statement`.
+- `summary` is one sentence that says what QED verified and when, with the disproof and the
+  extra axioms named. Use it, or keep everything it says.
 - Always state the status and the date of the run behind it (`verification.finished_at`). For a
   `failed` theorem, `last_verified_at` says when it last passed. For a `conditional` theorem, name
   its extra axioms. The result holds only if they do.
@@ -105,6 +135,8 @@ call a review a check or a verification.
 - Anything about entries that are not listed, or about answers of `check_lean`.
 - That credit recorded by a repository is correct.
 - That a model review is right.
+- That a statement holds when its record is a disproof (`polarity: disproof`): the record says
+  the opposite.
 
 ## Reporting to a person
 
@@ -114,12 +146,18 @@ One sentence with the facts, then the limit. For example:
 > kernel that counts for its Lean version accepted it, and it uses only the standard axioms. QED
 > checked the Lean statement, not its informal reading.
 
+For a record with `polarity: disproof`, say "a disproof of" and quote the negation:
+
+> QED verified a disproof of `Corpus.all_zero` on 3 Dec 2026: Lean checked
+> `theorem QED.disproof : ¬∀ (n : Nat), n = 0`. The statement `Corpus.all_zero` refers to does
+> not hold as written. QED checked the Lean statement, not its informal reading.
+
 ## Tools
 
 | Tool | Use |
 | --- | --- |
 | `find_statement` | Has this statement been proved already |
-| `search_theorems` | Find theorems by name, words or meaning |
+| `search_theorems` | Find theorems by name or words |
 | `get_theorem` | One theorem with statement, axioms, kernels, environment, runs, uses, used-by, `doi` and `model_reviews` |
 | `list_project_theorems` | A project's theorems by date |
 | `list_projects`, `get_project` | Projects with verified theorems |
@@ -132,7 +170,7 @@ One sentence with the facts, then the limit. For example:
 | `list_sources` | Where QED reads candidates from |
 | `submit_repository` | Queue a repository at a commit for verification |
 | `get_submission` | Follow a submission |
-| `check_lean` | Check one file without a listing |
+| `check_lean` | Check one file without a listing. Offered only where a Lean checker runs; qed.so runs none at launch |
 
 Every tool checks its arguments against its input schema. A wrong type or a value out of range is
 refused with `bad_request`, and `next` lists the arguments the tool takes.

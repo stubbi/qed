@@ -5,7 +5,8 @@
 #
 # From v4.36 the toolchain ships the exporter library (`LeanExport`); before it, the library comes
 # from leanprover/lean4export at the tag of the same release (pass its checkout as the third
-# argument; the Dockerfile clones it at a pinned commit). The result is <out dir>/bin/qed-export.
+# argument; the Dockerfile clones it at a pinned commit). The results are <out dir>/bin/qed-export
+# and <out dir>/bin/qed-modcheck, the module check and root writer of the module-replay profile.
 set -eu
 toolchain=$1
 out=$2
@@ -26,6 +27,10 @@ defaultTargets = ["qed-export"]
 name = "qed-export"
 root = "QedExport"
 supportInterpreter = true
+
+[[lean_exe]]
+name = "qed-modcheck"
+root = "QedModcheck"
 EOF
 else
   [ -n "$export_src" ] || { echo "toolchains before v4.36 need a lean4export checkout" >&2; exit 2; }
@@ -44,9 +49,15 @@ name = "Export"
 name = "qed-export"
 root = "QedExport"
 supportInterpreter = true
+
+[[lean_exe]]
+name = "qed-modcheck"
+root = "QedModcheck"
 EOF
 fi
-lake build qed-export
+cp "$here/qed-export/QedModcheck.lean" QedModcheck.lean
+lake build qed-export qed-modcheck
 mkdir -p bin
 cp .lake/build/bin/qed-export bin/qed-export
-sha256sum bin/qed-export
+cp .lake/build/bin/qed-modcheck bin/qed-modcheck
+sha256sum bin/qed-export bin/qed-modcheck

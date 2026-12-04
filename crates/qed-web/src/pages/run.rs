@@ -96,6 +96,8 @@ pub struct RunPage {
     pub verifier: String,
     pub fixture: bool,
     pub live: bool,
+    /// Whether the run is sealed. Before that it has no kernel verdicts, only kernel steps.
+    pub sealed: bool,
     pub strip: String,
     pub marks: Vec<Mark>,
     pub steps: Vec<StepView>,
@@ -449,7 +451,12 @@ pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError
         verifier: v.verifier_version.clone(),
         fixture: v.fixture,
         live: v.result == "running",
-        strip: strip_html(&mk, true),
+        sealed: !v.attestation_sha256.is_empty(),
+        strip: if v.attestation_sha256.is_empty() {
+            String::new()
+        } else {
+            strip_html(&mk, true)
+        },
         marks: mk,
         steps_passed: views.iter().filter(|s| s.class == "acc").count(),
         steps: views,

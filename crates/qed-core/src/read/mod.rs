@@ -17,6 +17,7 @@ pub mod log;
 pub mod registry;
 pub mod runs;
 pub mod search;
+pub mod shapes;
 pub mod statement;
 pub mod stats;
 pub mod submissions;
@@ -45,37 +46,120 @@ pub fn is_standard_axiom(axiom: &str) -> bool {
 mod axiom_tests {
     use super::*;
 
+    const BIG: &str = "Nd.big._native.native_decide.ax_1_1";
+    const DECIDE: &str = "Decidable.decide (2 ^ 64 % 7 = 2) = Bool.true";
+
+    fn source(statement: &str, line: i32, parent_line: i32, used: bool) -> AxiomSource<'_> {
+        AxiomSource {
+            statement,
+            line: Some(line),
+            parent: Some((Some(parent_line), used)),
+        }
+    }
+
+    /// As Lean 4.36 exports `theorem Nd.big : 2 ^ 64 % 7 = 2 := by` on line 4 with `native_decide`
+    /// on line 5.
     #[test]
     fn native_decide_axioms_are_explained_on_both_toolchains() {
-        for a in [
-            "Lean.ofReduceBool",
-            "Edge.native._native.native_decide.ax_1_1",
+        let nd = |a, d| axiom_meaning(a, d).is_some_and(|m| m.contains("native_decide"));
+        assert!(nd("Lean.ofReduceBool", None));
+        assert!(nd(BIG, Some(source(DECIDE, 5, 4, true))));
+        assert!(nd(BIG, Some(source(DECIDE, 4, 4, true))));
+        assert!(axiom_meaning("Demo.big", None).is_none());
+        assert!(axiom_meaning("propext", None).is_none());
+    }
+
+    /// UX3-3: a source can write an axiom of that name. Lean 4.36 accepts each of these.
+    #[test]
+    fn an_axiom_the_source_wrote_is_the_sources() {
+        let own = Some(DECLARED);
+        let unparented = AxiomSource {
+            statement: DECIDE,
+            line: Some(2),
+            parent: None,
+        };
+        let no_line = AxiomSource {
+            statement: DECIDE,
+            line: None,
+            parent: Some((Some(1), true)),
+        };
+        for (why, d) in [
+            ("another statement", source("2 + 2 = 5", 5, 4, true)),
+            (
+                "before the theorem that uses it",
+                source(DECIDE, 2, 3, true),
+            ),
+            (
+                "after a declaration that does not use it",
+                source(DECIDE, 2, 1, false),
+            ),
+            ("no declaration of that name", unparented),
+            ("no source line", no_line),
         ] {
-            assert!(axiom_meaning(a).unwrap().contains("native_decide"), "{a}");
+            assert_eq!(axiom_meaning(BIG, Some(d)), own, "{why}");
         }
-        assert!(axiom_meaning("Demo.big").is_none());
-        assert!(axiom_meaning("propext").is_none());
+        let demo = source("False", 3, 1, true);
+        assert_eq!(axiom_meaning("Demo.big", Some(demo)), own);
+        assert!(axiom_meaning(BIG, None).is_none());
+        assert_eq!(native_decide_parent(BIG), Some("Nd.big"));
+        assert_eq!(native_decide_parent("Nd.big"), None);
     }
 }
 
-/// What an axiom outside the standard three means, in one sentence, when QED knows: the axioms
-/// `native_decide` adds (`Lean.ofReduceBool` before Lean 4.36, one `…native_decide.ax_…` per use
-/// from 4.36) and `Lean.trustCompiler`.
-pub fn axiom_meaning(axiom: &str) -> Option<&'static str> {
-    let native = axiom == "Lean.ofReduceBool"
-        || axiom.contains("._native.native_decide.ax_")
-        || axiom.contains(".native_decide.ax_");
-    if native {
-        Some(
-            "The proof uses native_decide: Lean's compiler compiled a decision procedure and ran \
-             it, and this axiom states the result. It trusts the compiler and the code it ran, \
-             which no kernel checked.",
-        )
-    } else if axiom == "Lean.trustCompiler" {
-        Some("This axiom states that Lean's compiler is correct. No kernel checks that.")
-    } else {
-        None
+const NATIVE_DECIDE: &str = "The proof uses native_decide: Lean's compiler compiled a decision \
+     procedure and ran it, and this axiom states the result. It trusts the compiler and the code \
+     it ran, which no kernel checked.";
+
+const DECLARED: &str = "The run's source declares this axiom.";
+
+/// What the run exported about an axiom it declares, for `axiom_meaning`.
+#[derive(Debug, Clone, Copy)]
+pub struct AxiomSource<'a> {
+    pub statement: &'a str,
+    pub line: Option<i32>,
+    /// The declaration the name places it in (`T` for `T._native.native_decide.ax_1_1`), when the
+    /// run exported one: its source line, and whether it uses the axiom.
+    pub parent: Option<(Option<i32>, bool)>,
+}
+
+/// `T` for an axiom named as `native_decide` names its axioms from Lean 4.36,
+/// `T._native.native_decide.ax_1_1`.
+pub fn native_decide_parent(axiom: &str) -> Option<&str> {
+    let (head, _) = axiom.split_once(".native_decide.ax_")?;
+    Some(head.strip_suffix("._native").unwrap_or(head))
+}
+
+/// What an axiom outside the standard three means, in one sentence, when QED knows. `declared` is
+/// what the run exported about it, when the run declares it.
+///
+/// `Lean.ofReduceBool` (what `native_decide` adds before Lean 4.36) and `Lean.trustCompiler` are
+/// known by name: a run's constant of that name must equal `Init`'s (the core check). From 4.36
+/// `native_decide` adds one axiom per use, `T._native.native_decide.ax_1_1`, while it elaborates
+/// `T`. A source can write that name too. The compiler's axiom states
+/// `Decidable.decide p = Bool.true`, `T` uses it, and its line is the tactic's, inside `T`. A
+/// source's own axiom that `T` uses comes before `T`, and an earlier `T` cannot use a later axiom.
+/// What is left is a tactic of the source's own that adds such an axiom while `T` elaborates; that
+/// axiom still states that a decision procedure returns `true`.
+pub fn axiom_meaning(axiom: &str, declared: Option<AxiomSource<'_>>) -> Option<&'static str> {
+    match axiom {
+        "Lean.ofReduceBool" => return Some(NATIVE_DECIDE),
+        "Lean.trustCompiler" => {
+            return Some(
+                "This axiom states that Lean's compiler is correct. No kernel checks that.",
+            );
+        }
+        _ => {}
     }
+    let d = declared?;
+    let inside = match (d.parent, d.line) {
+        (Some((Some(start), true)), Some(line)) => line >= start,
+        _ => false,
+    };
+    let generated = inside
+        && native_decide_parent(axiom).is_some()
+        && d.statement.starts_with("Decidable.decide ")
+        && d.statement.ends_with(" = Bool.true");
+    Some(if generated { NATIVE_DECIDE } else { DECLARED })
 }
 
 /// Escape `%`, `_` and `\` for a `LIKE` pattern.

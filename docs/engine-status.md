@@ -128,7 +128,7 @@ attacks (n01 to n09), and 4 plain fixtures. The corpus was not run on the v4.36 
 4. **Not wired:** the Kubernetes manifests in `stubbi/cloud`, the public log mirror, a QED-operated
    second witness (supported by `--qed-operated`, not run), Rekor against the public instance.
 
-## Measurement plan for the qed-lean node (cpx52: 12 vCPU, 24 GB)
+## Measurement plan for the qed-lean node (cpx52: 16 vCPU, 32 GB)
 
 Each item records wall time, CPU time, peak memory and disk, from the step records.
 
@@ -140,7 +140,7 @@ Each item records wall time, CPU time, peak memory and disk, from the step recor
    Here `leanchecker` used 0.9 s CPU per module on `Mathlib.Logic` and peaked at 2.6 GB. Linear
    scaling would give about 2 CPU hours for Mathlib, but deeper modules import far more, so expect
    several times that. lean4lean needed more than 5.5 GB on 57 modules. If one root does not fit in
-   24 GB, the replay runs per subtree with fewer Lean threads (`LEAN_NUM_THREADS`).
+   32 GB, the replay runs per subtree with fewer Lean threads (`LEAN_NUM_THREADS`).
 3. **Mathlib as a project** at the tag: `export:project` of every Mathlib module (expected tens of
    GB of NDJSON; the export is streamed to disk and must fit in the pod's `ephemeral-storage`), then
    each export kernel. If one export does not fit, export and check per subtree; the listing then

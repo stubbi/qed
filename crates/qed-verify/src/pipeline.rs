@@ -104,6 +104,9 @@ pub trait Observer: Send + Sync {
     async fn step_started(&self, _idx: u32, _name: &str, _kind: StepKind, _command: &[String]) {}
     async fn step_log(&self, _idx: u32, _chunk: &[u8]) {}
     async fn step_finished(&self, _step: &StepRecord) {}
+    /// A finished step again, after the trusted side changed its verdict, reason or outputs (a
+    /// compiled file found after `fetch:source`, say). The record replaces the earlier one.
+    async fn step_amended(&self, _step: &StepRecord) {}
 }
 
 pub struct NoObserver;
@@ -163,7 +166,14 @@ pub struct RunOutput {
     pub attestation: Attestation,
     pub declarations: Vec<Listed>,
     pub pair: Option<PairVerdict>,
+    /// For a project: the commit and up to [`MAX_ANCESTRY`] of its ancestors, newest first, as git
+    /// listed them in the fetch step. Recording moves a theorem from one commit's run to another's
+    /// only when the first commit is among the second's ancestors (COR3-03). Empty when unknown.
+    pub ancestry: Vec<String>,
 }
+
+/// Ancestors of a project's commit the fetch step lists: far more than a library's history.
+pub const MAX_ANCESTRY: usize = 200_000;
 
 impl RunOutput {
     pub fn declaration_hashes(&self) -> Vec<DeclarationHashes> {
@@ -214,6 +224,8 @@ fn tool_sha256(path: &Path) -> String {
 struct Recorder<'a> {
     ctx: &'a Context<'a>,
     steps: Vec<StepRecord>,
+    /// Each step's verdict, reason and outputs as the observer last saw them.
+    sent: Vec<(StepVerdict, String, BTreeMap<String, Value>)>,
     /// The first bytes of the last step's log, for the reason line.
     last_head: Vec<u8>,
 }
@@ -247,6 +259,7 @@ impl<'a> Recorder<'a> {
         Recorder {
             ctx,
             steps: Vec::new(),
+            sent: Vec::new(),
             last_head: Vec::new(),
         }
     }
@@ -257,7 +270,21 @@ impl<'a> Recorder<'a> {
 
     async fn finish(&mut self, rec: StepRecord) {
         self.ctx.observer.step_finished(&rec).await;
+        self.sent
+            .push((rec.verdict, rec.reason.clone(), rec.outputs.clone()));
         self.steps.push(rec);
+    }
+
+    /// Send again every step the trusted side changed after it finished, so that the live record
+    /// says what the attestation says.
+    async fn send_amended(&mut self) {
+        for (s, sent) in self.steps.iter().zip(self.sent.iter_mut()) {
+            let now = (s.verdict, s.reason.clone(), s.outputs.clone());
+            if now != *sent {
+                self.ctx.observer.step_amended(s).await;
+                *sent = now;
+            }
+        }
     }
 
     /// Run a sandboxed command as one step.
@@ -618,6 +645,14 @@ impl<'a> Context<'a> {
                 from: self.env.toolchain.clone(),
             },
         ];
+        if let Some(m) = &self.env.module_check {
+            tools.push(Tool {
+                name: "qed-modcheck".into(),
+                version: VERSION.into(),
+                sha256: tool_sha256(m),
+                from: self.env.toolchain.clone(),
+            });
+        }
         for k in &self.env.kernels {
             if let Some(b) = k.argv.first() {
                 tools.push(Tool {
@@ -766,6 +801,7 @@ pub async fn run_env_replay(ctx: &Context<'_>, roots: &[String]) -> anyhow::Resu
         ctx,
         needs_export.then_some(export.as_path()),
         roots,
+        None,
         &lp,
         &w.join("scratch"),
         &axioms,
@@ -822,11 +858,13 @@ fn restrict(
 /// given: for a pair the three standard ones, for a project every axiom it declares, because which
 /// axioms a declaration rests on is the analysis's finding, and a kernel that refuses an axiom
 /// cannot check what uses it.
+#[allow(clippy::too_many_arguments)]
 async fn kernels(
     rec: &mut Recorder<'_>,
     ctx: &Context<'_>,
     export: Option<&Path>,
     modules: &[String],
+    root: Option<&Path>,
     lean_path: &str,
     scratch: &Path,
     axioms: &[String],
@@ -850,6 +888,7 @@ async fn kernels(
             json!(match k.input {
                 KernelInput::Export => "export",
                 KernelInput::Module => "module",
+                KernelInput::Fresh => "fresh",
             }),
         );
         outputs.insert("from".into(), json!(k.from));
@@ -961,6 +1000,31 @@ async fn kernels(
                 }
                 c
             }
+            KernelInput::Fresh => {
+                let Some(root) = root else {
+                    rec.skip(
+                        &name,
+                        StepKind::Kernel,
+                        k.counts,
+                        "not applicable: a fresh kernel replays a run's whole import closure, the \
+                         environment's modules included, in the run itself",
+                    )
+                    .await;
+                    continue;
+                };
+                let argv: Vec<String> = k
+                    .argv
+                    .iter()
+                    .map(|a| a.replace("{root}", crate::env::ROOT_MODULE))
+                    .collect();
+                let lp = format!("{lean_path}:{}", root.display());
+                let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
+                c.env = ctx.lean_env(&lp);
+                for p in lp.split(':') {
+                    c.ro.push(PathBuf::from(p));
+                }
+                c
+            }
         };
         let counts = k.counts;
         rec.exec(
@@ -973,6 +1037,107 @@ async fn kernels(
         )
         .await;
     }
+}
+
+/// Whether counted kernels read the run's compiled modules (module or fresh replay).
+fn reads_modules(env: &Environment) -> bool {
+    env.kernels
+        .iter()
+        .any(|k| k.counts && matches!(k.input, KernelInput::Module | KernelInput::Fresh))
+}
+
+/// `check:modules`, where counted kernels read the run's compiled modules: `qed-modcheck` refuses a
+/// module whose name list and constant list are not one to one (SEC3-01, SEC3-02; ADR 0005), and,
+/// where a counted kernel is fresh, writes the root module it replays. Returns that root's
+/// directory. An environment whose counted kernels read modules and that names no check faults
+/// the run.
+async fn check_modules(
+    rec: &mut Recorder<'_>,
+    ctx: &Context<'_>,
+    modules: &[String],
+    lean_path: &str,
+) -> anyhow::Result<Option<PathBuf>> {
+    const NAME: &str = "check:modules";
+    if !reads_modules(ctx.env) || modules.is_empty() {
+        return Ok(None);
+    }
+    if rec.decided() {
+        rec.skip(
+            NAME,
+            StepKind::Analyze,
+            true,
+            "an earlier step decided the run",
+        )
+        .await;
+        return Ok(None);
+    }
+    let Some(tool) = &ctx.env.module_check else {
+        rec.trusted(NAME, StepKind::Analyze, vec![], |_| {
+            (
+                StepVerdict::Fault,
+                "the environment names no module check (`module_check`); its counted kernels read \
+                 compiled modules, which QED does not let them do unchecked"
+                    .into(),
+                BTreeMap::new(),
+            )
+        })
+        .await;
+        return Ok(None);
+    };
+    let fresh = ctx
+        .env
+        .kernels
+        .iter()
+        .any(|k| k.counts && k.input == KernelInput::Fresh);
+    let dir = ctx.work.join("root");
+    mkdir(&dir)?;
+    let mut argv = vec![tool.display().to_string()];
+    if fresh {
+        argv.extend([
+            "--root".into(),
+            dir.join(format!("{}.olean", crate::env::ROOT_MODULE))
+                .display()
+                .to_string(),
+        ]);
+    }
+    argv.extend(modules.iter().cloned());
+    let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
+    c.env = ctx.lean_env(lean_path);
+    for p in lean_path.split(':') {
+        c.ro.push(PathBuf::from(p));
+    }
+    c.rw.push(dir.clone());
+    let (o, _) = rec
+        .exec(
+            NAME,
+            StepKind::Analyze,
+            c,
+            true,
+            |o, head, work| match o.exit_code {
+                Some(0) => (StepVerdict::Ok, String::new()),
+                Some(1) => (
+                    StepVerdict::Rejected,
+                    String::from_utf8_lossy(head)
+                        .lines()
+                        .find(|l| l.starts_with("a module's names"))
+                        .unwrap_or("a module's names and constants disagree")
+                        .replace(&work.display().to_string(), "/work")
+                        .chars()
+                        .take(300)
+                        .collect(),
+                ),
+                _ => (
+                    StepVerdict::Fault,
+                    format!(
+                        "the module check did not complete: {}",
+                        first_error(head, work)
+                    ),
+                ),
+            },
+            BTreeMap::new(),
+        )
+        .await;
+    Ok((o.ok() && fresh).then_some(dir))
 }
 
 fn kernel_verdicts(steps: &[StepRecord]) -> BTreeMap<String, StepVerdict> {
@@ -1360,11 +1525,14 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
             }
         }
     }
-    // 5. Export the solution.
+    // 5. The module check, then export the solution.
     let sol_export = w.join("exports/solution.ndjson");
     let sol_lp = ctx
         .env
         .lean_path(&[], &[sealed_s.clone(), sealed_c.clone()]);
+    let mut modules: Vec<String> = spec.challenge.iter().map(|f| f.module.clone()).collect();
+    modules.push(SUBMISSION.into());
+    let root = check_modules(&mut rec, ctx, &modules, &sol_lp).await?;
     if rec.decided() {
         rec.skip(
             "export:solution",
@@ -1498,14 +1666,13 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         exports = ex;
     }
     // 7. The kernels.
-    let mut modules: Vec<String> = spec.challenge.iter().map(|f| f.module.clone()).collect();
-    modules.push(SUBMISSION.into());
     let standard: Vec<String> = STANDARD_AXIOMS.iter().map(|a| a.to_string()).collect();
     kernels(
         &mut rec,
         ctx,
         Some(&sol_export),
         &modules,
+        root.as_deref(),
         &sol_lp,
         &w.join("scratch"),
         &standard,
@@ -1644,6 +1811,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
     let hashes: Vec<DeclarationHashes> = declarations.iter().map(|d| d.hashes.clone()).collect();
     let dsha = declarations_sha256(&hashes)?;
     let dcount = hashes.len() as u64;
+    rec.send_amended().await;
     rec.trusted(
         "seal",
         StepKind::Seal,
@@ -1703,6 +1871,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         attestation,
         declarations,
         pair,
+        ancestry: vec![],
     })
 }
 
@@ -1853,7 +2022,8 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             "set -e; if [ -d \"$1\" ]; then printf '[safe]\\n\\tdirectory = %s\\n\\tdirectory = %s/.git\\n' \"$1\" \"$1\" > gitconfig; \
              export GIT_CONFIG_GLOBAL=\"$PWD/gitconfig\"; fi; \
              git -c core.hooksPath=/dev/null -c protocol.file.allow=always clone --no-checkout --quiet \"$1\" src; \
-             cd src; git -c core.hooksPath=/dev/null checkout --quiet --detach \"$2\"; git rev-parse HEAD"
+             cd src; git -c core.hooksPath=/dev/null checkout --quiet --detach \"$2\"; \
+             git rev-list --max-count=200000 HEAD > ../ancestry; git rev-parse HEAD"
                 .into(),
             "fetch".into(),
             spec.repo.clone(),
@@ -1899,6 +2069,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         )
         .await;
     let fetched = wtmp.join("src");
+    let mut ancestry = Vec::new();
     let mut toolchain_file = String::new();
     let mut manifest_sha256 = String::new();
     if o.ok() {
@@ -1908,6 +2079,17 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             .find(|l| l.len() == 40)
             .unwrap_or_default()
             .to_string();
+        // The commit's ancestors, as git lists them from objects named by their hashes: the
+        // repository cannot make a commit descend from another it does not contain.
+        ancestry = local::read_capped(&wtmp.join("ancestry"), (MAX_ANCESTRY as u64) * 41)
+            .map(|b| {
+                String::from_utf8_lossy(&b)
+                    .lines()
+                    .filter(|l| l.len() == 40 && l.bytes().all(|c| c.is_ascii_hexdigit()))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
         toolchain_file = local::read_capped(&fetched.join("lean-toolchain"), 4096)
             .map(|b| String::from_utf8_lossy(&b).trim().to_string())
             .unwrap_or_default();
@@ -2112,7 +2294,8 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     let env_libs: Vec<PathBuf> = env_libs.into_iter().filter(|p| p.is_dir()).collect();
     let env_roots = ctx.env.module_roots(&env_libs);
     let rules = Rules {
-        module_kernels: ctx
+        module_kernels: reads_modules(ctx.env),
+        single_part: ctx
             .env
             .kernels
             .iter()
@@ -2141,13 +2324,15 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         }
     }
     let export = w.join("exports/project.ndjson");
+    let lp = ctx.env.lean_path(&env_libs, &libs);
+    // 2b. The module check, before anything reads a module the build wrote.
+    let root = check_modules(&mut rec, ctx, &replay, &lp).await?;
     // The export step also names the project's own declarations, with their positions,
     // docstrings and binders (`--describe-out`); it runs no code the modules registered. The
     // fetched packages' modules are exported and described too: their constants are the run's,
     // and the statement text never hides one of their instances (`pretty::Printer::run_meaning`).
     let described_dir = w.join("exports/describe");
     let describe = described_dir.join("project.jsonl");
-    let lp = ctx.env.lean_path(&env_libs, &libs);
     if rec.decided() {
         rec.skip(
             "export:project",
@@ -2248,12 +2433,14 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         declared_axioms = ax;
     }
     // 5. Kernels. A module kernel replays every module the run wrote, the project's and its
-    // fetched packages', so that nothing a listed theorem rests on is taken from the run unchecked.
+    // fetched packages', so that nothing a listed theorem rests on is taken from the run unchecked;
+    // a fresh kernel replays all they import.
     kernels(
         &mut rec,
         ctx,
         Some(&export),
         &replay,
+        root.as_deref(),
         &lp,
         &w.join("scratch"),
         &declared_axioms,
@@ -2263,6 +2450,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     let hashes: Vec<DeclarationHashes> = listed.iter().map(|d| d.hashes.clone()).collect();
     let dsha = declarations_sha256(&hashes)?;
     let dcount = hashes.len() as u64;
+    rec.send_amended().await;
     rec.trusted(
         "seal",
         StepKind::Seal,
@@ -2330,6 +2518,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
         attestation,
         declarations: listed,
         pair: None,
+        ancestry,
     })
 }
 

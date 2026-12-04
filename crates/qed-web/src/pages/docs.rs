@@ -97,9 +97,9 @@ pub struct McpPage {
     pub tools: Vec<(String, String)>,
 }
 
-/// Every MCP tool with its description, in the order `tools/list` gives them.
-pub fn mcp_tools() -> Vec<(String, String)> {
-    crate::mcp::tools()
+/// Every MCP tool this server offers with its description, in the order `tools/list` gives them.
+pub fn mcp_tools(st: &crate::state::AppState) -> Vec<(String, String)> {
+    crate::mcp::offered_tools(st)
         .into_iter()
         .map(|t| {
             (
@@ -115,7 +115,11 @@ pub async fn mcp_page(st: &Shared) -> Response {
         &st.clone(),
         "/mcp",
         "MCP server",
-        "Connect an agent to QED's MCP server at /mcp over streamable HTTP. Tools search verified theorems, answer whether a statement was proved, read projects, runs and the log, submit repositories and check Lean through PISA.",
+        if st.pisa.configured() {
+            "Connect an agent to QED's MCP server at /mcp over streamable HTTP. Tools search verified theorems, answer whether a statement was proved, read projects, runs and the log, submit repositories and check a Lean file."
+        } else {
+            "Connect an agent to QED's MCP server at /mcp over streamable HTTP. Tools search verified theorems, answer whether a statement was proved, read projects, runs and the log, and submit repositories."
+        },
     );
     let meta = meta.ld(serde_json::json!({"@context": "https://schema.org", "@type": "TechArticle", "name": "QED MCP server", "url": st.cfg.url("/mcp")}));
     html(
@@ -123,7 +127,7 @@ pub async fn mcp_page(st: &Shared) -> Response {
             meta,
             chrome: Chrome::new(st, "api", vec![]),
             origin: st.cfg.origin.clone(),
-            tools: mcp_tools(),
+            tools: mcp_tools(st),
         },
         None,
     )
@@ -318,7 +322,11 @@ pub async fn page_markdown(
                 "# QED REST API\n\nBase: {o}/api/v1. OpenAPI 3.1: {o}/api/openapi.json, with the schema of every answer. Reads need no key.\n\n## Endpoints\n\n"
             );
             for (method, path, summary) in crate::openapi::summaries(o) {
-                md.push_str(&format!("- {method} {path}: {summary}\n"));
+                if path.ends_with("/api/v1/check") && !st.pisa.configured() {
+                    md.push_str(&format!("- {method} {path}: not available. This server has no Lean checker configured, so it answers 503 not_available. GET {o}/api/v1/status says so in pisa.status.\n"));
+                } else {
+                    md.push_str(&format!("- {method} {path}: {summary}\n"));
+                }
             }
             md.push_str(&format!(
                 "\nThe theorem list takes q, project, field, status, sort, first_verified_after, verified_after, limit (1 to 100) and cursor. Before proving a statement, ask GET {o}/api/v1/statements/find?statement=... whether QED has verified it.\n\nErrors: {{\"error\": {{\"code\", \"message\", \"next\"}}}}. Codes: bad_request 400, not_found 404, invalid 422 (with fields), not_supported 422, rate_limited 429, unavailable 503, internal 500. Limits per address: 600 reads a minute, 20 submissions an hour, 10 checks a minute, with RateLimit-* headers.\n"
@@ -329,7 +337,7 @@ pub async fn page_markdown(
             let mut md = format!(
                 "# QED MCP server\n\nEndpoint: {o}/mcp (streamable HTTP, no sign-in).\n\nClaude Code: `claude mcp add --transport http qed {o}/mcp`\n\n## Tools\n\n"
             );
-            for (name, description) in mcp_tools() {
+            for (name, description) in mcp_tools(&st) {
                 md.push_str(&format!("- {name}: {description}\n"));
             }
             md.push_str(&format!(

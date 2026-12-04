@@ -63,7 +63,6 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 | `QED_KEEP_EXPORTS_UP_TO` | 256 MiB | Store exports up to this many bytes in the blob store |
 | `QED_PISA_URL` | none | PISA client, off when unset; never a verdict source |
 | `QED_VERIFY_NAMESPACE`, `QED_VERIFY_IMAGE`, `QED_VERIFY_RUNTIME_CLASS` | `qed-verify`, none, `gvisor-qed` | Kubernetes executor: where Jobs run, the verifier image by digest, the RuntimeClass |
-| `QED_VERIFY_PULL_SECRET` | none | Kubernetes executor: the Secret in `QED_VERIFY_NAMESPACE` that every step and `collect` pod names in `imagePullSecrets`, to pull the private verifier image (ADR 0007). Unset, pods name none. The worker does not start when the value is not a Kubernetes Secret name |
 | `QED_VERIFY_POOL`, `QED_VERIFY_PRIORITY_CLASS` | `sciencehub.sh/pool=qed-lean`, `qed` | The node selector and toleration of the QED Lean pool; the Jobs' priority class |
 | `QED_VERIFY_VOLUME_SIZE`, `QED_VERIFY_STORAGE_CLASS` | `20Gi`, the cluster's default | Each run's PersistentVolumeClaim |
 | `QED_STEP_MEMORY`, `QED_STEP_CPU` | `14Gi`, `1` | A step's memory (requested at the limit) and CPU request |
@@ -74,29 +73,21 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 ## What the Kubernetes manifests need
 
 - **Namespaces.** `qed` for the worker and the site; `qed-verify` for step pods.
-- **RBAC.** A Role in `qed-verify` for the worker's service account: Jobs and PersistentVolumeClaims
-  create, get, list, watch, delete; pods get, list, watch; `pods/log` and events get. Nothing else,
-  and no ClusterRole.
-- **Step pods.** One Job per step (docs/verification.md, "Kubernetes"): no service account token, no
-  Secret in a volume or the environment, the private verify image pulled with the Secret
-  `QED_VERIFY_PULL_SECRET` names (ADR 0007), RuntimeClass `gvisor-qed` on the tainted
-  node pool, label `qed.so/step` (`fetch`, `build`, `replay` or `collect`). Requests and limits for
-  CPU, memory and `ephemeral-storage` (1 GiB request, 8 GiB limit); every `emptyDir` has a
-  `sizeLimit`.
-- **Volumes.** One PersistentVolumeClaim per run, which the worker makes and deletes; a step mounts
-  the paths it reads and writes by `subPath`.
-- **The worker's environments.** The worker mounts the verify image's `/opt` read-only at `/opt`
-  (an image volume, the same digest as `QED_VERIFY_IMAGE`), and `QED_ENVIRONMENTS` is
-  `/opt/qed/environments`. The trusted side reads the toolchains, the core environments and the
-  reference tables there (ADR 0008); without them the worker does not start.
+- **RBAC.** A Role in `qed-verify` for the worker's service account: `pods` create, get, list, delete;
+  `pods/log` get. Nothing else, and no ClusterRole.
+- **Step pods.** No service account token, no secrets, public verify image (no pull secret),
+  RuntimeClass `gvisor-qed` on the tainted node pool, label `qed.so/step` (`fetch`, `build` or
+  `replay`). Requests and limits for CPU, memory and
+  `ephemeral-storage` (1 GiB request, 8 GiB limit); every `emptyDir` has a `sizeLimit`.
+- **Work volume.** One per run, mounted at `/work` by the orchestrator and the step pods; step pods
+  are pinned to the orchestrator's node.
 - **NetworkPolicies.** Default deny in `qed-verify`. Pods labelled `qed.so/step: fetch` may reach
-  the git hosts by FQDN; `collect` pods reach the artifacts bucket; `build` and `replay` pods reach
-  nothing.
+  the git hosts by FQDN, and nothing else: no run fetches a build cache (ADR 0005); `build` and
+  `replay` pods reach nothing.
 - **Secrets** (1Password items, as stubbi/cloud names them): the database URL from CloudNativePG
   (`qed-db-app`), `qed-log-signing` (worker only), `qed-object-storage` (the S3 keys of the
   artifacts bucket), `qed-app` (`QED_SECRET`); with DOIs or reviews on, `qed-datacite`,
-  `qed-anthropic` and `qed-openai` (worker only). In `qed-verify`, one pull secret for the verify
-  image and nothing else (ADR 0007).
+  `qed-anthropic` and `qed-openai` (worker only).
 - **Buckets.** One for blobs (logs, attestations, exports), versioned; one public bucket for the log
   mirror.
 

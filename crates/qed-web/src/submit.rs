@@ -379,8 +379,7 @@ pub fn pair(challenge: &str, solution: &str) -> Result<Created, Vec<Invalid>> {
         field: "challenge",
         code: "not_supported",
         message: "QED does not run a challenge and a solution pasted as text yet.".into(),
-        next: "Push both files to a public repository and submit the repository with its commit."
-            .into(),
+        next: "QED does not compare a solution with a challenge you send. A submitted repository is checked as a project: each theorem against its own statement. To list a proof, put the theorem and its proof in a public repository and submit it with its commit.".into(),
     }])
 }
 

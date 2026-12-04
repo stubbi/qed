@@ -178,6 +178,38 @@ impl Environments {
         Ok(Environments { by_id })
     }
 
+    /// Record the runtime's immutable image pin in each environment before the worker writes
+    /// environment rows or attestations. Kubernetes also uses this pin for its Jobs.
+    pub(crate) fn bind_verify_image(&mut self, image: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.by_id.is_empty(),
+            "QED_ENVIRONMENTS contains no verification environments; mount the verifier image's /opt"
+        );
+        anyhow::ensure!(
+            image.split_once("@sha256:").is_some_and(|(name, digest)| {
+                !name.is_empty()
+                    && !name.contains('@')
+                    && !name.chars().any(char::is_whitespace)
+                    && digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            }),
+            "QED_VERIFY_IMAGE must name the verify image by SHA-256 digest"
+        );
+        for (env, _, _) in self.by_id.values_mut() {
+            if let Some(declared) = env.images.get("verify") {
+                anyhow::ensure!(
+                    declared == image,
+                    "environment {} names a different verifier image than QED_VERIFY_IMAGE",
+                    env.id
+                );
+            }
+            env.images.insert("verify".into(), image.into());
+        }
+        Ok(())
+    }
+
     /// The environment for a candidate: the one its payload names, else one of the toolchain its
     /// provenance or its repository's `lean-toolchain` names (one without packages first), else the
     /// default.
@@ -213,5 +245,34 @@ mod tests {
         assert_eq!(m.get("XL"), Some(&0));
         assert!(parse_classes("Q=1").is_err());
         assert!(parse_classes("S").is_err());
+    }
+
+    #[test]
+    fn kube_environments_record_the_exact_verifier_pin() {
+        let mut environments = Environments {
+            by_id: BTreeMap::new(),
+        };
+        let image = format!("ghcr.io/stubbi/qed-verify@sha256:{}", "a".repeat(64));
+        assert!(environments.bind_verify_image(&image).is_err());
+
+        let env: Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.36.0-core.json"
+        ))
+        .unwrap();
+        let id = env.id.clone();
+        let reference = Reference {
+            toolchain: env.toolchain.clone(),
+            lean_githash: String::new(),
+            export_sha256: String::new(),
+            constants: BTreeMap::new(),
+        };
+        environments
+            .by_id
+            .insert(id.clone(), (env, reference, String::new()));
+        assert!(environments.bind_verify_image("qed-verify:latest").is_err());
+        environments.bind_verify_image(&image).unwrap();
+        assert_eq!(environments.by_id[&id].0.images["verify"], image);
+        let other = format!("ghcr.io/stubbi/qed-verify@sha256:{}", "b".repeat(64));
+        assert!(environments.bind_verify_image(&other).is_err());
     }
 }

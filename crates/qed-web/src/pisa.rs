@@ -83,6 +83,11 @@ pub trait Pisa: Send + Sync {
     fn is_fake(&self) -> bool {
         false
     }
+    /// False when no checker is configured: the site, `/api.md`, `/llms.txt` and MCP then offer
+    /// neither `check_lean` nor search by meaning.
+    fn configured(&self) -> bool {
+        true
+    }
 }
 
 /// The HTTP client for a real PISA server.
@@ -214,6 +219,10 @@ impl Pisa for NoPisa {
 
     async fn search(&self, _text: &str, _limit: u32) -> Result<Vec<SearchHit>, PisaError> {
         Ok(vec![])
+    }
+
+    fn configured(&self) -> bool {
+        false
     }
 
     async fn health(&self) -> PisaHealth {

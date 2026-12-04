@@ -236,7 +236,7 @@ pub fn document(origin: &str) -> Value {
         },
         "/api/v1/check": {"post": {
             "tags": ["checks"], "operationId": "checkLean", "summary": "Check one Lean file through PISA",
-            "description": "A quick check by PISA. QED does not list or log the result. The result is PISA's check result with a note added.",
+            "description": "A quick check by PISA. QED does not list or log the result. The result is PISA's check result with a note added. A server with no Lean checker configured answers 503 not_available; GET /api/v1/status says so in pisa.status.",
             "requestBody": request(check_body),
             "responses": with(json!({"200": json_body("PISA's check result", checked)}))
         }},

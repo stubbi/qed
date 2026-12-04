@@ -1,4 +1,5 @@
-//! `/search`: registry search, with PISA's declaration search mapped onto listed theorems.
+//! `/search`: registry search, with PISA's declaration search mapped onto listed theorems when a
+//! checker is configured.
 
 use askama::Template;
 use axum::extract::{Query, State};
@@ -28,11 +29,14 @@ pub struct SearchQuery {
     pub statement: Option<String>,
 }
 
-/// The answer to "has this been proved already?".
+/// The answer to "has this been proved already?". Every theorem in it is a candidate found from
+/// the text, shown with its whole statement.
 pub struct Found {
     pub answer: String,
-    pub exact: Vec<(Row, &'static str)>,
+    /// Theorems with a similar statement: the same shape first, then by score.
     pub similar: Vec<Row>,
+    /// Theorems whose statement reads as the negation of the statement given, or the other way.
+    pub negations: Vec<Row>,
 }
 
 /// Does a search look like a Lean statement rather than words?
@@ -45,27 +49,30 @@ fn looks_like_statement(q: &str) -> bool {
                 .any(|c| matches!(c, '=' | '≤' | '<' | '→' | '↔' | '∀' | '∃' | '¬')))
 }
 
-async fn find(st: &Shared, text: &str) -> Result<Found, sqlx::Error> {
+/// "Has this been proved already?" for `text`. Close statements by score are listed only when the
+/// person asked by statement, not when a search for words looked like one.
+async fn find(st: &Shared, text: &str, close: bool) -> Result<Found, sqlx::Error> {
     let m = search::find_statement(&st.db, Some(text), None, None, 10).await?;
-    let mut exact: Vec<(Row, &'static str)> = m
-        .by_hash
+    let mut similar: Vec<Row> = m
+        .by_shape
         .iter()
-        .map(|r| (Row::from(r), "same type"))
-        .collect();
-    exact.extend(m.by_shape.iter().map(|r| (Row::from(r), "same statement")));
-    let similar: Vec<Row> = m
-        .similar
-        .iter()
-        .map(|(r, score)| {
-            let mut row = Row::from(r);
-            row.extra = Some(format!("score {score:.2}"));
+        .map(|r| {
+            let mut row = Row::with_whole_statement(r);
+            row.extra = Some("the same text apart from names".into());
             row
         })
         .collect();
+    if close {
+        similar.extend(m.similar.iter().map(|(r, score)| {
+            let mut row = Row::with_whole_statement(r);
+            row.extra = Some(format!("text similarity {score:.2}"));
+            row
+        }));
+    }
     Ok(Found {
-        answer: crate::api::answer_text(&m),
-        exact,
+        answer: crate::api::answer_text(&m, true, crate::api::Surface::Site),
         similar,
+        negations: m.negations.iter().map(Row::with_whole_statement).collect(),
     })
 }
 
@@ -84,6 +91,8 @@ pub struct SearchPage {
     pub statement_mode: bool,
     pub statement: String,
     pub found: Option<Found>,
+    /// Whether search by meaning runs: only with a Lean checker configured.
+    pub by_meaning: bool,
 }
 
 #[derive(Template)]
@@ -104,9 +113,9 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         let statement = q.statement.clone().unwrap_or_default().chars().take(20_000).collect::<String>();
         let text = q.q.clone().unwrap_or_default().chars().take(300).collect::<String>();
         let found = if statement_mode && !statement.trim().is_empty() {
-            Some(find(&st, &statement).await?)
+            Some(find(&st, &statement, true).await?)
         } else if !statement_mode && looks_like_statement(&text) {
-            Some(find(&st, &text).await?).filter(|f| !f.exact.is_empty())
+            Some(find(&st, &text, false).await?).filter(|f| !f.similar.is_empty() || !f.negations.is_empty())
         } else {
             None
         };
@@ -168,7 +177,7 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         // PISA's semantic hits that QED lists and the registry search did not already return.
         let mut semantic = Vec::new();
         let mut semantic_note = None;
-        if first_page && text.trim().len() >= 3 {
+        if first_page && text.trim().len() >= 3 && st.pisa.configured() {
             match st.pisa.search(&text, 10).await {
                 Ok(hits) => {
                     let names: Vec<String> = hits.into_iter().map(|h| h.name).filter(|n| !rows.iter().any(|r| &r.name == n)).collect();
@@ -220,7 +229,11 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         } else {
             format!("Search: {}", util::clip(&text, 60))
         };
-        let mut meta = Meta::new(&st, "/search", &title, "Search the theorems QED has verified by Lean name, by words in the statement or docstring, or by meaning. Paste a Lean statement to see whether QED has verified it already.");
+        let mut meta = Meta::new(&st, "/search", &title, if st.pisa.configured() {
+            "Search the theorems QED has verified by Lean name, by words in the statement or docstring, or by meaning. Paste a Lean statement to see whether QED has verified it already."
+        } else {
+            "Search the theorems QED has verified by Lean name or by words in the statement or docstring. Paste a Lean statement to see whether QED has verified it already."
+        });
         if statement_mode {
             meta.canonical = st.cfg.url("/search?mode=statement");
         }
@@ -242,6 +255,7 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
             statement_mode,
             statement,
             found,
+            by_meaning: st.pisa.configured(),
         };
         Ok(html(&page_view, robots))
     }

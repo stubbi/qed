@@ -11,35 +11,38 @@
   "Lake"
  ],
  "exporter": "/opt/qed-export/v4.33.1/bin/qed-export",
+ "module_check": "/opt/qed-export/v4.33.1/bin/qed-modcheck",
  "reference": "/opt/qed/environments/reference-v4.33.1.json",
- "kernel_profile": "v4.33-module-replay+v4.36-advisory",
+ "kernel_profile": "v4.33-fresh+v4.36-advisory",
  "kernels": [
   {
    "name": "lean-4.33.1",
-   "input": "module",
+   "input": "fresh",
    "argv": [
     "/opt/lean/v4.33.1/bin/leanchecker",
-    "{module}"
+    "--fresh",
+    "{root}"
    ],
    "from": "leanprover/lean4:v4.33.1",
    "version": "4.33.1",
    "counts": true,
-   "note": "the toolchain's own kernel replays the challenge's and the submission's own declarations on top of their imports' compiled modules",
+   "note": "the toolchain's own kernel replays the run's whole import closure into an empty environment",
    "toolchain_dir": "/opt/lean/v4.33.1",
    "family": "lean",
    "own": true
   },
   {
    "name": "lean4lean-4.33.1",
-   "input": "module",
+   "input": "fresh",
    "argv": [
     "/opt/lean4lean/v4.33.1/bin/lean4lean",
-    "{module}"
+    "--fresh",
+    "{root}"
    ],
    "from": "digama0/lean4lean@61ff34d, built with v4.33.1",
    "version": "61ff34d",
    "counts": true,
-   "note": "lean4lean, built for v4.33.1 from the last commit on that toolchain, replays the challenge's and the submission's own declarations",
+   "note": "lean4lean, built for v4.33.1, replays the run's whole import closure into an empty environment",
    "toolchain_dir": "/opt/lean/v4.33.1",
    "family": "lean4lean",
    "own": false

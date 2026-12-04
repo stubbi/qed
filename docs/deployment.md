@@ -9,13 +9,13 @@ A bad change is undone by a revert. Nobody builds, pushes or deploys by hand.
 | Step | Where | What happens | Time |
 | --- | --- | --- | --- |
 | 1 | stubbi/qed | A pull request into `main`. | |
-| 2 | `ci.yaml` | Jobs `rust`, `pipeline`, `image (web)`, `image (worker)` and `image (verify)` run on the pull request. | about 1 min; `image (verify)` longer |
-| 3 | pull request | Mark it ready and label it `ship`, or run `scripts/ship.sh <branch>`. | |
+| 2 | `ci.yaml` | Jobs `rust`, `pipeline`, `image (web)` and `image (worker)` run on the pull request. | Depends on the slowest job |
+| 3 | pull request | Mark it ready and label it `ship`, or run `scripts/ship.sh <branch>`. The train uses the CI results for the current head. Drafts already run CI when opened or updated. | |
 | 4 | `merge-train.yaml` | The merge train squashes it into `main` once every check on its head passed and every CI job succeeded. The label `merge-commit` keeps the commits. It starts when the pull request is labelled, marked ready or gets a new head, when CI finishes and when `main` moves; a run every six hours catches up after a missed event. | under 1 min after CI |
-| 5 | `ci.yaml` | CI runs again on the merge commit. | about 1 min |
+| 5 | `ci.yaml` | CI runs again on the merge commit. | Depends on the slowest job |
 | 6 | `images.yaml`, job `gate` | `scripts/check-merged-pr.sh` lets the commit through only if it is the tip of `main`, came from a pull request whose checks all passed, and CI tested its own tree. | under 1 min |
-| 7 | `images.yaml`, job `publish` | The gate runs again inside a concurrency group that is never cancelled. `scripts/release-images.sh` chooses the images: `web` and `worker` always, `verify` only when one of its own inputs changed since the last successful release. For each of them, `scripts/build-image.sh` builds and pushes `ghcr.io/stubbi/qed-<name>:main-<UTC yyyymmddhhmmss>-<7-char commit>`, `scripts/smoke-image.sh` checks the pushed digest, and `scripts/sign-image.sh` signs it, attests its SPDX SBOM, and verifies that the certificate names `images.yaml` on `refs/heads/main` and the image's commit. | about 10 min |
-| 8 | `images.yaml`, job `hand-off` | In environment `production`, a token of the dispatch App starts `stubbi/cloud`'s `image-handoff.yaml` on `main` once per published image, with `app`, `image`, `digest` and `tag`. | under 1 min |
+| 7 | `images.yaml`, job `publish` | The gate runs again inside a concurrency group that is never cancelled. For each image, `scripts/build-image.sh` builds and pushes `ghcr.io/stubbi/qed-<name>:main-<UTC yyyymmddhhmmss>-<7-char commit>`, `scripts/smoke-image.sh` checks the pushed digest, and `scripts/sign-image.sh` signs it, attests its SPDX SBOM, and verifies that the certificate names `images.yaml` on `refs/heads/main` and the image's commit. | about 10 min |
+| 8 | `images.yaml`, job `hand-off` | In environment `production`, a token of the dispatch App sends `image-published` to `stubbi/cloud` once per image, with `app`, `image`, `digest` and `tag`. | under 1 min |
 | 9 | `images.yaml`, job `record` | The release is recorded as a deployment in environment `image-handoff`. | |
 | 10 | stubbi/cloud, Image hand-off | `cosign verify` against the identity in `scripts/image-handoff.json`, a check that the tag names the digest and is newer than the pinned one, then a pull request that pins `name:tag@digest`, labelled `ship`. | 1 to 2 min |
 | 11 | stubbi/cloud, CI and merge train | CI verifies every pin's signature again; the train merges the pin. | 10 to 20 min |
@@ -31,18 +31,16 @@ Two rules keep the commit the same from end to end. The Images workflow publishe
 the first seven characters of that commit, checked by the Dockerfile, `scripts/build-image.sh` and
 `scripts/sign-image.sh`. The image, its tag and its signature therefore name one commit.
 
-A merge that was behind `main` is a tree no pull request tested. The gate then waits for CI on the
-merge commit. CI's completion starts the Images workflow again (`workflow_run`), and that run
-publishes the tip.
+Pull request CI checks out GitHub's synthetic merge ref. The release gate requires a successful
+push CI run for the exact `main` commit. Its completion starts Images (`workflow_run`) and that
+run publishes the tip.
+
+If GitHub skipped CI while a draft had a merge conflict, resolve the conflict and reopen the
+pull request if its current head still has no CI run.
 
 A run publishes nothing when nothing that goes into an image changed since the last release. The
 paths are the `push.paths` of `images.yaml`. A run started by hand from the Actions tab publishes
 the tip in any case, and fails if it cannot.
-
-The verify image has inputs of its own, `VERIFY_PATHS` in `images.yaml`, because every attestation
-names the image its steps ran in. A release publishes it only when one of them changed since the
-last successful release, also when the run was started by hand
-([ADR 0007](decisions/0007-verify-image-runtime.md)).
 
 ## Rolling back
 
@@ -64,8 +62,7 @@ no longer the tip fails on purpose.
 | --- | --- | --- |
 | fmt, clippy, tests against Postgres 18.6, `cargo deny` | every pull request and push to `main` | `ci.yaml`, job `rust` |
 | actionlint, zizmor, shellcheck, hadolint, the pipeline tests, the mutation check | every pull request and push to `main` | `ci.yaml`, job `pipeline` |
-| each image builds from the merge, runs as its user read-only without capabilities or network, reports its commit and tag; `web` and `worker` run as uid 65532 and have no shell; `verify` runs as uid 65534 with `/bin/sh`, git and both Lean toolchains (ADR 0007) | every pull request and push to `main` | `ci.yaml`, job `image`; `scripts/smoke-image.sh` |
-| the verify image is published only when one of its own inputs changed since the last successful release | each release | `scripts/release-images.sh`, `scripts/tests/test_release_images.py` |
+| each image builds from the merge, runs as uid 65532 read-only without capabilities or network, reports its commit and tag, has no shell | every pull request and push to `main` | `ci.yaml`, job `image`; `scripts/smoke-image.sh` |
 | merged only with every check green and every CI job successful | merge | `scripts/merge-train.sh` |
 | tip of `main`, merged through a pull request, tree tested by CI | before any image is built | `scripts/check-merged-pr.sh` |
 | the pushed digest passes the smoke test | before it is signed | `images.yaml`, `scripts/smoke-image.sh` |
@@ -78,20 +75,21 @@ no longer the tip fails on purpose.
 | each protection above has a test that fails when it is removed | every pull request | `scripts/tests/test_pipeline.py`, `scripts/tests/mutate.py` |
 
 The dispatch credential lives in environment `production`, which admits `main` only. The job that
-uses it checks out nothing and runs no script from the repository. Its token has Actions write on
-`stubbi/cloud` only. Cloud checks the image with cosign against this workflow's signing identity
-before opening the pin pull request.
+uses it checks out nothing and runs no script from the repository. Its token can write contents of
+`stubbi/cloud` and nothing else. It cannot open or label a pull request, so it cannot get a change
+through stubbi/cloud's merge train. A dispatch carries no trust of its own: stubbi/cloud pins a
+digest only after cosign verified this workflow's signature.
 
 ## The image contract
 
 | Item | Value |
 | --- | --- |
-| Images | `ghcr.io/stubbi/qed-web`, `ghcr.io/stubbi/qed-worker` (with `qed-verify` beside it), `ghcr.io/stubbi/qed-verify` (what every step pod runs); all three private |
+| Images | `ghcr.io/stubbi/qed-web`, `ghcr.io/stubbi/qed-worker` (with `qed-verify` beside it) |
 | Definition | `deploy/<name>/Dockerfile`, built from the repository root; `.dockerignore` lists the context |
 | Tag | `main-<UTC yyyymmddhhmmss>-<first 7 characters of the commit>`; there is no `latest` |
 | Signature | keyless, identity `https://github.com/stubbi/qed/.github/workflows/images.yaml@refs/heads/main`, issuer `https://token.actions.githubusercontent.com` |
 | SBOM | SPDX JSON from syft, attested with cosign (`--type spdxjson`) |
-| User | 65532:65532; the verify image 65534:65534 ([ADR 0007](decisions/0007-verify-image-runtime.md)); the root filesystem can be read-only; `/tmp` is the only writable path |
+| User | 65532:65532; the root filesystem can be read-only; `/tmp` is the only writable path |
 | Labels | `org.opencontainers.image.source`, `revision`, `version` (the tag), `created`, `title`, `licenses` |
 | `--version` | `<binary> <crate version> <full commit> <tag>`, or `development build` outside the image workflow |
 
@@ -133,50 +131,35 @@ it can fill them from a ConfigMap that kustomize's image transformer rewrites, t
 `QED_VERIFY_IMAGE` on the worker (`deploy/apps/qed/verify.yaml`). Until then `images` is empty and
 the production check reads `commit`, which is all it needs.
 
-## The verify image
+## qed-verify, the second step
 
-`deploy/verify/Dockerfile` builds what every step pod runs: Lean v4.33.1 and v4.36.0 from their
-release tarballs by SHA-256, `qed-export` for each, lean4lean for v4.33.1, and `qed-verify`. Its
-`/opt/qed/environments` holds the core environments (`deploy/verify/environments`) and each
-toolchain's reference table, built with the image; the worker reads them, with the toolchains, from
-the same image mounted read-only at `/opt` (ADR 0008). It runs
-on Debian bookworm-slim with `/bin/sh` and git as uid 65534, because the steps run shell scripts and
-git and step pods run as 65534 ([ADR 0007](decisions/0007-verify-image-runtime.md)). It needs no
-root: the step pod is the sandbox, and no step runs bubblewrap
-([ADR 0006](decisions/0006-step-pod-is-the-sandbox.md)). It is built, smoke tested, signed and
-handed off like the other two, and published only when one of its own inputs changed.
+The verifier image is not published yet. The `engine` branch defines it in
+`deploy/verify/Dockerfile` (Lean toolchains v4.33.1 and v4.36.0 by SHA-256, `qed-export` per
+toolchain, lean4lean, uid 65534, public) and plans one image per environment,
+`qed-verify-env-<id>`, built `FROM` it with a library's compiled modules. When the engine merges,
+`scripts/tests/test_pipeline.py` fails until the verifier joins the pipeline, because every
+`deploy/*/Dockerfile` must be built by CI and published. Joining takes:
 
-The package is private, like the other two (ADR 0007). Step and `collect` pods pull it with the
-Secret that the worker's `QED_VERIFY_PULL_SECRET` names. Anyone else reproduces a verdict without
-it:
+1. In `deploy/verify/Dockerfile`: a `# syntax=` line pinned by digest, `ARG QED_COMMIT` and
+   `ARG QED_TAG` in the stage that runs `cargo build --locked`, and a final stage that runs as
+   65532:65532 on a base without a shell, or a recorded decision for uid 65534 and Debian.
+2. `verify` in `IMAGES` (`images.yaml`), in CI's image matrix, in `REQUIRED_JOBS` of `images.yaml`
+   and `merge-train.yaml`, and its binaries in `scripts/smoke-image.sh`.
 
-- from the attestation (`/v/<id>/attestation.json`), which records the subject's file hashes or
-  its repository and commit, the SHA-256 of every tool that ran, each step's command, image digest
-  and verdict, and each export's SHA-256;
-- from Lean's release tarballs, which hold every tool of the core environments except `qed-export`
-  and the v4.33.1 build of lean4lean, so each file's SHA-256 can be compared with the attestation;
-- from source, at the commit the image's tag names: `scripts/build-image.sh verify <commit> <tag>
-  load`, then `qed-verify witness run`, which QED compares with its own run step by step and hash by
-  hash.
+Open before it can ship:
 
-The source route needs access to stubbi/qed until the repository is public. ADR 0007 says what else
-a private image costs.
-
-Open before it can serve runs:
-
-- **The pull secret.** stubbi/cloud adds a `kubernetes.io/dockerconfigjson` Secret to `qed-verify`
-  from a 1Password item, allows one Secret in the namespace's quota (`secrets: '0'` today), and sets
-  `QED_VERIFY_PULL_SECRET` on the worker to its name. Without it, every step waits for the image
-  until its Job's deadline and faults.
+- **When to publish it.** Each attestation records the verifier's digest. A new digest on every
+  merge, even a web-only one, would make every release look like a new verifier. It should be
+  published only when its own inputs change (`crates/qed-verify`, `crates/qed-core`,
+  `deploy/verify`, `deploy/lean`, `Cargo.lock`).
 - **Environment images.** stubbi/cloud's admission policy in `qed-verify` admits exactly one image,
-  the pinned verifier. [ADR 0008](decisions/0008-environment-images.md) is the design; until then
-  QED verifies in the core environments only.
-- **The worker's mount.** stubbi/cloud mounts the verify image's `/opt` into the worker (ADR 0008).
-  Without it the worker refuses to start, since it cannot load an environment whose files it does
-  not have.
-- **Size.** The image is about 7 GB unpacked. CI and the Images workflow make room on the runner
-  first (`scripts/free-runner-disk.sh`); the build, push and pull times are not measured on GitHub
-  yet.
+  the pinned verifier. Per-environment images need their own build, signature, hand-off and
+  admission rule.
+- **Who is root.** `qed-verify --sandbox bwrap` needs root; Pod Security `restricted` in
+  `qed-verify` forbids it. The sandbox under gVisor without root is unsettled
+  (stubbi/cloud `deploy/apps/qed/README.md`, "PISA under gVisor").
+- **Package visibility.** The engine wants `ghcr.io/stubbi/qed-verify` public so step pods pull it
+  without a secret. That is an owner setting and a decision.
 
 ## Actions minutes
 
@@ -217,21 +200,18 @@ nothing else (step 3). The rest, in this order:
    Check: `gh api repos/stubbi/qed/environments/production/deployment-branch-policies --jq '.branch_policies[].name'`
    prints `main` only. If the plan has no environments for this repository, stop. Do not put a
    key on the repository, where every branch's workflow could read it.
-2. **The dispatch App.** Open github.com → Settings → Developer settings → GitHub Apps. Use
-   `qed-image-dispatch`, or create it with the webhook inactive. Grant Actions: Read and write
-   and keep Metadata: Read-only. Install the App on `stubbi/cloud` alone. If it has Contents
-   write, remove that permission and accept the updated permissions on the installation.
-   Keep the App ID and key for an existing installation. For a new App, generate a key, then:
+2. **The dispatch App.** github.com → Settings → Developer settings → GitHub Apps → New GitHub
+   App. Name it, for example, `stubbi image dispatch`. Untick Webhook → Active. Repository
+   permissions: Contents: Read and write; nothing else (Metadata: Read is implied). Where can it
+   be installed: Only on this account. Create it, then Install App → Only select repositories →
+   `stubbi/cloud` alone. Generate a private key, then:
    ```sh
    gh variable set DISPATCH_APP_ID --repo stubbi/qed --env production --body <App ID from the App's page>
    gh secret set DISPATCH_APP_PRIVATE_KEY --repo stubbi/qed --env production < ~/Downloads/<app>.private-key.pem
    rm ~/Downloads/<app>.private-key.pem
    ```
-   Verify that the dispatch App lists `stubbi/cloud` alone, with Actions read and write and
-   Metadata read. Before the first automatic hand-off, Cloud's `main` must carry the Image
-   hand-off workflow with its separate source reader App. Follow step 20 of Cloud's
-   `docs/migration-from-sciencehub.md` to give that reader access to `stubbi/qed` before removing
-   QED from the shared merge train App in step 3.
+   stubbi/sciencehub can use the same App with a key of its own in its own `production`
+   environment, in place of the merge train App it uses for its dispatch today.
 3. **A merge train App for `stubbi/qed` only, in environment `merge-train`.** Create environment
    `merge-train` with the branch rule `main`, as in step 1 (replace `production` with
    `merge-train`). Then github.com → Settings → Developer settings → GitHub Apps → New GitHub App.
@@ -266,12 +246,8 @@ nothing else (step 3). The rest, in this order:
 5. **Packages**, after the first Images run has pushed them. github.com → your profile →
    Packages → `qed-web` → Package settings: check it is private and linked to `stubbi/qed`
    (through the source label); Manage Actions access → Add repository → `stubbi/cloud`, role Read.
-   The same for `qed-worker` and `qed-verify`. Flux pulls with the token in
-   `ScienceHub/ghcr-pull`, which reads every package of the account. Keep `qed-verify` private
-   (ADR 0007). Its step pods pull it with a Secret of their own in namespace `qed-verify`: create
-   the 1Password item that stubbi/cloud's pull request for that Secret names, with a token that can
-   read the package, before that pull request merges. That token is within reach of code that
-   escapes gVisor on a QED Lean node, so give it no more than ghcr.io requires.
+   The same for `qed-worker`. Flux pulls with the token in `ScienceHub/ghcr-pull`, which reads
+   every package of the account.
 6. **Environment `image-handoff`** appears with the first record. It needs no secret and no rule.
 7. **After QED's activation in stubbi/cloud:** a pull request here that sets `QED_PRODUCTION:
    live` in `production-check.yaml`.
@@ -292,8 +268,6 @@ These run only on GitHub, on `main`, with the owner's settings in place:
 - That environment `merge-train` admits `pull_request_target` and `workflow_run` runs, whose ref is
   `main`. If it does not, the train still runs on its schedule and on pushes to `main`.
 - stubbi/cloud's Image hand-off with these images, its CI's `image pins`, Deploy and Flux.
-- A step pod pulling the private verify image with `QED_VERIFY_PULL_SECRET`. The tests check the
-  pod specs the executor makes (`crates/qed-worker/src/kube`), not a pull from ghcr.io.
 - The production check against a live `qed.so`.
 - The times in the table above, apart from CI.
 

@@ -566,7 +566,9 @@ pub struct TheoremItem {
     /// The declaration as Lean checked it: `theorem Name binders : type`. For a disproof, the
     /// solution's theorem, which states the negation of `name`'s statement.
     pub statement: String,
-    /// For a pair: `proof`, or `disproof` when the record refutes the statement `name` refers to.
+    /// `disproof`: QED verified that the statement `name` refers to does not hold, and
+    /// `statement` is its negation. Report it as "a disproof of {name}", never as {name} verified.
+    /// `proof` (a pair) or null (a project's theorem): the record proves `statement`.
     #[schemars(extend("enum" = ["proof", "disproof", null]))]
     pub polarity: Option<String>,
     pub module: Option<String>,
@@ -584,6 +586,9 @@ pub struct TheoremItem {
     pub nonstandard_axioms: Vec<String>,
     /// The run behind the status.
     pub verification: Option<VerificationRef>,
+    /// One sentence to report: what QED verified and when. For a disproof it says "a disproof of
+    /// {name}", never that {name} was verified; for a conditional theorem it names the axioms.
+    pub summary: String,
 }
 
 /// A run another record points to.
@@ -632,6 +637,13 @@ pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
     let ks = kernels::from_json(r.kernels.as_ref().unwrap_or(&Value::Null));
     let tally = kernels::tally(&ks);
     let at = theorem_ref(st, &r.project_slug, &r.name);
+    let nonstandard: Vec<String> = r
+        .axioms
+        .iter()
+        .flatten()
+        .filter(|a| !read::is_standard_axiom(a))
+        .cloned()
+        .collect();
     TheoremItem {
         project: at.project,
         name: at.name,
@@ -653,14 +665,15 @@ pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
         kernels_accepted: tally.accepted,
         kernels: tally.counted,
         kernels_advisory: tally.advisory,
-        nonstandard_axioms: r
-            .axioms
-            .iter()
-            .flatten()
-            .filter(|a| !read::is_standard_axiom(a))
-            .cloned()
-            .collect(),
+        nonstandard_axioms: nonstandard.clone(),
         verification: r.verification_id.map(|v| verification_ref(st, v)),
+        summary: crate::render::record_summary(
+            &r.name,
+            &r.status,
+            r.polarity.as_deref(),
+            &util::day_opt(&r.last_verified_at),
+            &nonstandard,
+        ),
     }
 }
 
@@ -672,7 +685,7 @@ pub async fn list_theorems(
     let page = theorem_page(&st, &q, 20).await?;
     let mut out = page_json(&st, &page);
     let text = q.q.clone().unwrap_or_default();
-    if q.cursor.is_none() && text.trim().len() >= 3 {
+    if q.cursor.is_none() && text.trim().len() >= 3 && st.pisa.configured() {
         out.similar_in_meaning = Some(similar_in_meaning(&st, &text, &q, &page.rows).await?);
     }
     ok(out)
@@ -836,6 +849,17 @@ pub async fn theorem_json(
             fixture: t.fixture.unwrap_or(false),
         }),
         listed,
+        summary: crate::render::record_summary(
+            &t.name,
+            &t.status,
+            t.polarity.as_deref(),
+            &util::day_opt(&t.last_verified_at),
+            &axioms
+                .iter()
+                .filter(|a| !read::is_standard_axiom(a))
+                .cloned()
+                .collect::<Vec<_>>(),
+        ),
         note,
         doi_url: doi.as_ref().map(|d| format!("https://doi.org/{d}")),
         doi,
@@ -985,16 +1009,22 @@ pub async fn get_theorem(
     ok(theorem_json(&st, &project, &name).await?)
 }
 
-/// The full JSON of a verification, shared with MCP.
+/// The full JSON of a verification, or of a run QED has not sealed yet, shared with MCP.
 pub async fn verification_json(st: &AppState, id: &str) -> Result<r::VerificationRecord, ApiError> {
-    let v = sealed_verification(st, id).await?;
+    let v = verification_or_run(st, id).await?;
+    let sealed = !v.attestation_sha256.is_empty();
     let steps = runs::steps(&st.db, v.id, &v.attestation).await?;
     let head = match v.log_seq {
         Some(s) => qlog::head_covering(&st.db, s).await?,
         None => None,
     };
     let witnesses = runs::witnesses(&st.db, v.id).await?;
-    let ks = kernels::from_json(&v.kernels);
+    // An unsealed run has no verdicts yet: its kernel steps say how far each kernel has got.
+    let ks = if sealed {
+        kernels::from_json(&v.kernels)
+    } else {
+        vec![]
+    };
     Ok(r::VerificationRecord {
         id: v.id,
         url: st.cfg.url(&format!("/v/{}", v.id)),
@@ -1066,8 +1096,32 @@ pub async fn verification_json(st: &AppState, id: &str) -> Result<r::Verificatio
                 agreement: w.agreement.clone(),
             })
             .collect(),
-        files: run_files(st, &v),
+        files: if sealed { run_files(st, &v) } else { vec![] },
+        sealed,
+        poll_after_seconds: (v.result == "running").then_some(15),
     })
+}
+
+/// A public verification by id, a run that has been sealed since its id was handed out (as its
+/// verification), or a run QED has not sealed yet: running, or left by a worker that stopped.
+async fn verification_or_run(
+    st: &AppState,
+    id: &str,
+) -> Result<verifications::Verification, ApiError> {
+    match sealed_verification(st, id).await {
+        Err(e) if e.code == "not_found" => {
+            let Ok(uuid) = Uuid::parse_str(id) else {
+                return Err(e);
+            };
+            if let Some(sealed) = verifications::of_run(&st.db, uuid).await?
+                && let Some(v) = verifications::get(&st.db, sealed).await?
+            {
+                return Ok(v);
+            }
+            verifications::unsealed_run(&st.db, uuid).await?.ok_or(e)
+        }
+        other => other,
+    }
 }
 
 /// A public, sealed verification by id, with errors for people and agents.
@@ -1110,7 +1164,7 @@ pub fn run_files(st: &AppState, v: &verifications::Verification) -> Vec<r::RunFi
         out.push(r::RunFile {
             name: "environment.json".into(),
             url: url("environment.json"),
-            about: "The environment the run used: toolchain, packages, images, tools and kernels with their versions. Your env.json names where these are on your machine.",
+            about: "The environment the run used, as its attestation records it: toolchain, packages, images, tools, and each kernel's command, version and binary hash. Your env.json names where these are on your machine.",
         });
     }
     if let Some(files) = v
@@ -1139,18 +1193,49 @@ fn spec_of(v: &verifications::Verification) -> Option<Value> {
         .cloned()
 }
 
-/// The environment a run used: what its attestation records, with the kernels QED configured.
+/// The environment a run used, as its attestation records it: the environment record, and each
+/// kernel and comparator step as it ran (command, version, binary hash, whether it counted). The
+/// `environments` row is not read: an environment id keeps its name when its kernels change.
 fn environment_of(v: &verifications::Verification) -> Option<Value> {
     let env = v.attestation.get("environment").filter(|e| e.is_object())?;
     let mut env = env.clone();
+    let steps: Vec<&Value> = v
+        .attestation
+        .get("steps")
+        .and_then(|s| s.as_array())
+        .map(|s| s.iter().collect())
+        .unwrap_or_default();
+    let ran = |prefix: &str| -> Vec<Value> {
+        steps
+            .iter()
+            .filter_map(|s| {
+                let step = s.get("name")?.as_str()?;
+                let name = step.strip_prefix(prefix)?;
+                let out = s.get("outputs").cloned().unwrap_or(Value::Null);
+                Some(json!({
+                    "name": name,
+                    "step": step,
+                    "command": s.get("command"),
+                    "image": s.get("image"),
+                    "counts": s.get("counts").and_then(|c| c.as_bool()).unwrap_or(true),
+                    "version": out.get("version"),
+                    "from": out.get("from"),
+                    "binary_sha256": out.get("binary_sha256"),
+                    "input": out.get("input"),
+                    "family": out.get("family"),
+                }))
+            })
+            .collect()
+    };
     if let Some(o) = env.as_object_mut() {
-        o.insert(
-            "kernels".into(),
-            v.env_kernels.clone().unwrap_or(Value::Array(vec![])),
-        );
+        o.insert("kernels".into(), Value::Array(ran("kernel:")));
+        let comparator = ran("compare:");
+        if !comparator.is_empty() {
+            o.insert("comparators".into(), Value::Array(comparator));
+        }
         o.insert(
             "note".into(),
-            json!("The environment of a QED run, for a witness. qed-verify reads an env.json that names where the toolchain, packages, exporter and kernels are on the machine that runs it. Use the same versions as these, or run inside the verify image in images."),
+            json!("The environment of this QED run, as its sealed attestation records it: the environment record, and each kernel as it ran, with its command, version and the SHA-256 of its binary. qed-verify reads an env.json that names where the toolchain, packages, exporter and kernels are on the machine that runs it. Use these versions, or run inside the verify image in images."),
         );
     }
     Some(env)
@@ -1192,20 +1277,7 @@ pub async fn get_verification(State(st): State<Shared>, Path(id): Path<String>) 
 
 /// One step's log as text, and whether it was cut. Shared with MCP.
 pub async fn step_log_text(st: &AppState, id: &str, n: usize) -> Result<(String, bool), ApiError> {
-    let uuid = Uuid::parse_str(id).map_err(|_| {
-        ApiError::bad_request(
-            format!("{id} is not a verification id."),
-            "Verification ids are UUIDs.",
-        )
-        .mcp("Pass the verification.id that get_theorem or search_theorems returned.")
-    })?;
-    let Some(v) = verifications::get(&st.db, uuid).await? else {
-        return Err(ApiError::not_found(
-            format!("QED has no verification {id}."),
-            "GET /api/v1/log/entries lists every sealed verification.",
-        )
-        .mcp("Call get_theorem; its verification.id names the run behind the theorem."));
-    };
+    let v = verification_or_run(st, id).await?;
     let steps = runs::steps(&st.db, v.id, &v.attestation).await?;
     let Some(s) = steps.iter().find(|s| s.index == n) else {
         return Err(ApiError::not_found(
@@ -1514,9 +1586,9 @@ pub async fn create_submission(
             StatusCode::UNPROCESSABLE_ENTITY,
             "not_supported",
             "QED does not run a challenge and a solution sent as text.",
-            "Push both files to a public repository and submit the repository with its commit.",
+            "QED does not compare a solution with a challenge you send. A submitted repository is checked as a project: each theorem against its own statement. To list a proof, put the theorem and its proof in a public repository and submit it with its commit.",
         )
-        .mcp("Push both files to a public repository, then call submit_repository with its URL and commit."));
+        .mcp("QED does not compare a solution with a challenge you send. submit_repository checks a repository as a project: each theorem against its own statement. To list a proof, put the theorem and its proof in a public repository and call submit_repository with its URL and commit."));
     }
     let d = st.limiter.hit(ratelimit::SUBMIT, ip);
     if !d.allowed {
@@ -1624,10 +1696,19 @@ pub async fn submission_json(st: &AppState, id: &str) -> Result<r::Submission, A
         None => vec![],
     };
     let position = submissions::queue_position(&st.db, s.candidate_id.unwrap_or_default()).await?;
-    let finished = matches!(
-        s.state.as_deref(),
-        Some("verified" | "failed" | "fault" | "skipped")
-    );
+    let running = match s.candidate_id {
+        Some(c) => runs::running_for_candidate(&st.db, c).await?,
+        None => None,
+    };
+    let retry_in = match (s.state.as_deref(), s.candidate_id) {
+        (Some("fault"), Some(c)) => submissions::next_attempt_in(&st.db, c).await?,
+        _ => None,
+    };
+    let finished = retry_in.is_none()
+        && matches!(
+            s.state.as_deref(),
+            Some("verified" | "failed" | "fault" | "skipped")
+        );
     let checked = |(slug, name, status): &(String, String, String)| {
         let project = slug.split_once('/').map(|(p, _)| p).unwrap_or("");
         r::CheckedTheorem {
@@ -1648,8 +1729,8 @@ pub async fn submission_json(st: &AppState, id: &str) -> Result<r::Submission, A
         state: s.state.clone(),
         reason: s.reason.clone(),
         finished,
-        queue_position: position,
-        poll_after_seconds: (!finished).then_some(30),
+        queue_position: position.filter(|_| !finished),
+        poll_after_seconds: (!finished).then(|| retry_in.unwrap_or(0).clamp(30, 3600)),
         runs: runs
             .iter()
             .map(|x| r::SubmissionRun {
@@ -1659,6 +1740,7 @@ pub async fn submission_json(st: &AppState, id: &str) -> Result<r::Submission, A
                 finished_at: util::rfc3339(&x.finished_at),
             })
             .collect(),
+        running: running.map(|id| verification_ref(st, id)),
         listed,
         not_listed,
         status_url: st.cfg.url(&format!("/submit/{}", s.id)),
@@ -1984,53 +2066,112 @@ pub async fn find_statement_json(
         }
     };
     let m = search::find_statement(&st.db, statement, hash, statement_hash, limit).await?;
-    Ok(statement_answer(st, &m))
+    Ok(statement_answer(st, &m, statement.is_some()))
 }
 
-/// What "has this been proved already?" answers, the same on the site, over REST and over MCP.
-pub fn answer_text(m: &search::StatementMatches) -> String {
+/// Where an answer to "has this been proved already?" is read: over REST and MCP, where it names
+/// the response's lists, or on the search page, which shows them below it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    Api,
+    Site,
+}
+
+/// What "has this been proved already?" answers. Only a hash match is exact. Anything found from
+/// the text is a candidate and is named as one: the text leaves out types Lean infers.
+pub fn answer_text(m: &search::StatementMatches, text_given: bool, surface: Surface) -> String {
     if let Some(p) = &m.problem {
         return format!("This does not read as a Lean statement: {p} QED compared nothing.");
     }
+    let site = surface == Surface::Site;
+    let similar = !m.by_shape.is_empty() || !m.similar.is_empty();
+    let negations = !m.negations.is_empty();
+    let mut out: Vec<&str> = Vec::new();
     if !m.by_statement.is_empty() {
-        "Yes. QED has verified a theorem with exactly this statement: the same type about the same definitions.".into()
+        out.push("Yes. QED has verified a theorem with exactly this statement: the same type about the same definitions.");
     } else if !m.by_hash.is_empty() {
-        "Yes. QED has verified a theorem with exactly this type.".into()
-    } else if !m.by_shape.is_empty() {
-        "Probably. QED has verified a theorem whose statement is the same once the theorem name, the names of bound variables and spellings such as Nat for ℕ are set aside. QED compared the statements as text, so compare the type hash to be sure.".into()
+        out.push("Yes. QED has verified a theorem with exactly this type.");
+    } else if similar || negations {
+        out.push("No exact match.");
+    } else if text_given {
+        return "No match. QED compared the statement as text, so this does not mean it is unproved.".into();
     } else {
-        "No match. QED compared the statement as text, so this does not mean it is unproved.".into()
+        return "No match. QED lists no verified theorem with this hash.".into();
     }
+    if similar {
+        out.push(if site {
+            "QED found verified theorems with a similar statement. They are listed below."
+        } else {
+            "QED found verified theorems with a similar statement: see similar."
+        });
+    }
+    if negations {
+        out.push(if site {
+            "QED found verified theorems whose statement reads as the negation of yours, or yours as the negation of theirs. They are listed below."
+        } else {
+            "QED found verified theorems whose statement reads as the negation of yours, or yours as the negation of theirs: see negations."
+        });
+    }
+    if similar || negations {
+        out.push(if site {
+            "QED compared the text, not the types, so each one may state something else. Read its Lean statement, and check it in Lean before you rely on it."
+        } else {
+            "QED compared the text, not the types, so each may state something else. Read each statement and check it in Lean before you rely on it."
+        });
+        let conditional = m
+            .by_shape
+            .iter()
+            .chain(m.similar.iter().map(|(r, _)| r))
+            .chain(&m.negations)
+            .any(|r| r.status == "conditional");
+        if conditional {
+            out.push(if site {
+                "A theorem marked conditional rests on an axiom beyond the standard three, and its page names it."
+            } else {
+                "One with status conditional rests on an axiom beyond the standard three, named in nonstandard_axioms."
+            });
+        }
+    }
+    out.join(" ")
 }
 
-fn statement_answer(st: &AppState, m: &search::StatementMatches) -> r::StatementMatches {
-    let exact = m
-        .by_statement
-        .iter()
-        .map(|x| (x, "statement_sha256"))
-        .chain(m.by_hash.iter().map(|x| (x, "type_sha256")))
-        .chain(m.by_shape.iter().map(|x| (x, "same_statement")))
-        .map(|(x, how)| r::MatchedItem {
-            item: item(st, x),
-            how,
-            score: None,
-        })
-        .collect();
-    let similar = m
-        .similar
-        .iter()
-        .map(|(x, score)| r::MatchedItem {
-            item: item(st, x),
-            how: "similar_statement",
-            score: Some((score * 100.0).round() / 100.0),
-        })
-        .collect();
+fn statement_answer(
+    st: &AppState,
+    m: &search::StatementMatches,
+    text_given: bool,
+) -> r::StatementMatches {
+    let matched = |x, how, score| r::MatchedItem {
+        item: item(st, x),
+        how,
+        score,
+    };
     r::StatementMatches {
-        answer: answer_text(m),
+        answer: answer_text(m, text_given, Surface::Api),
         parsed: m.problem.is_none(),
-        exact,
-        similar,
-        note: "QED matches by the statement's SHA-256 (the type and every definition it uses), then by the exported type's SHA-256, then by the statement's text once the theorem name, the names of bound variables and notation such as Nat for ℕ are set aside, then by text similarity with a score from 0 to 1. QED does not elaborate the statement. Only theorems QED verified are searched.",
+        exact: m
+            .by_statement
+            .iter()
+            .map(|x| matched(x, "statement_sha256", None))
+            .chain(m.by_hash.iter().map(|x| matched(x, "type_sha256", None)))
+            .collect(),
+        similar: m
+            .by_shape
+            .iter()
+            .map(|x| matched(x, "same_shape", None))
+            .chain(m.similar.iter().map(|(x, score)| {
+                matched(
+                    x,
+                    "similar_statement",
+                    Some((score * 100.0).round() / 100.0),
+                )
+            }))
+            .collect(),
+        negations: m
+            .negations
+            .iter()
+            .map(|x| matched(x, "negated_shape", None))
+            .collect(),
+        note: "exact holds only hash matches: the same statement_sha256 (the type and every definition it uses) or the same type_sha256 (the exported type). similar and negations hold candidates QED found from the text, which it does not elaborate. same_shape: the same text once the theorem name, the names of bound variables and notation such as Nat for ℕ are set aside, binder types included. similar_statement: text similarity, with score from 0 to 1; a statement that differs only where one side leaves a binder type out is among them. negated_shape: the statement reads as the negation of yours (¬ before your statement's shape), or yours as the negation of it. A candidate can state something else, for example about another type or with a numeral of another type: read its statement and check it in Lean before you rely on it. Only theorems QED verified are searched.",
     }
 }
 

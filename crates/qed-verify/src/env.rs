@@ -13,6 +13,10 @@ use serde::{Deserialize, Serialize};
 /// The module roots of every toolchain's own library.
 pub const CORE_ROOTS: [&str; 4] = ["Init", "Std", "Lean", "Lake"];
 
+/// The module a fresh kernel replays: `qed-modcheck --root` writes it, importing the run's modules.
+/// No module of a run may take its name.
+pub const ROOT_MODULE: &str = "QedRoot";
+
 /// What a kernel reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,6 +26,10 @@ pub enum KernelInput {
     /// A compiled module, replayed on top of its imports' compiled modules (`leanchecker M`): checks
     /// the module's own declarations. Used for toolchains whose own kernels read no export.
     Module,
+    /// Every constant Lean's import loads for the run's modules, replayed into an empty environment
+    /// (`leanchecker --fresh QedRoot`, where `QedRoot` imports the run's modules and declares
+    /// nothing): the environment's library included, so nothing compiled is taken as given.
+    Fresh,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,8 +37,8 @@ pub struct KernelSpec {
     /// The step is named `kernel:<name>`.
     pub name: String,
     pub input: KernelInput,
-    /// The command. `{export}` is the export file, `{module}` the module name, `{config}` a nanoda
-    /// configuration QED writes for the export.
+    /// The command. `{export}` is the export file, `{module}` the module names, `{root}` the root
+    /// module of a fresh kernel, `{config}` a nanoda configuration QED writes for the export.
     pub argv: Vec<String>,
     /// The toolchain the binary comes from.
     pub from: String,
@@ -92,6 +100,11 @@ pub struct Environment {
     #[serde(default)]
     pub roots: Vec<String>,
     pub exporter: PathBuf,
+    /// `qed-modcheck` of the same toolchain (deploy/lean): the check every run module passes
+    /// before a kernel reads it, and the writer of a fresh kernel's root module. A profile whose
+    /// counted kernels read modules needs it.
+    #[serde(default)]
+    pub module_check: Option<PathBuf>,
     /// The reference table of the toolchain's own constants (`qed-verify reference`).
     pub reference: PathBuf,
     pub kernel_profile: String,
@@ -136,6 +149,19 @@ impl Environment {
             }
         }
         let mut files = vec![env.lean(), env.exporter.clone()];
+        if env
+            .kernels
+            .iter()
+            .any(|kernel| kernel.counts && kernel.input != KernelInput::Export)
+        {
+            anyhow::ensure!(
+                env.module_check.is_some(),
+                "environment {} ({}): counted module kernels require module_check",
+                env.id,
+                path.display()
+            );
+        }
+        files.extend(env.module_check.iter().cloned());
         files.extend(
             env.kernels
                 .iter()
@@ -222,6 +248,9 @@ impl Environment {
         if let Some(p) = self.exporter.parent() {
             v.push(p.to_path_buf());
         }
+        if let Some(p) = self.module_check.as_ref().and_then(|m| m.parent()) {
+            v.push(p.to_path_buf());
+        }
         v.sort();
         v.dedup();
         v
@@ -272,6 +301,7 @@ mod tests {
             packages_dir: None,
             roots: vec!["Mathlib".into()],
             exporter: PathBuf::from("/x/qed-export"),
+            module_check: None,
             reference: PathBuf::from("/x/reference.json"),
             kernel_profile: "p".into(),
             kernels: vec![],
@@ -329,6 +359,25 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let (file, e) = complete_env(t.path());
         assert_eq!(Environment::load(&file).unwrap(), e);
+    }
+
+    #[test]
+    fn fresh_replay_requires_an_installed_module_checker() {
+        let t = tempfile::tempdir().unwrap();
+        let (file, mut env) = complete_env(t.path());
+        env.kernels[0].input = KernelInput::Fresh;
+        std::fs::write(&file, serde_json::to_vec(&env).unwrap()).unwrap();
+        let error = Environment::load(&file).unwrap_err();
+        assert!(error.to_string().contains("require module_check"));
+
+        let checker = t.path().join("qed-modcheck");
+        env.module_check = Some(checker.clone());
+        std::fs::write(&file, serde_json::to_vec(&env).unwrap()).unwrap();
+        let error = Environment::load(&file).unwrap_err();
+        assert!(error.to_string().contains("qed-modcheck"));
+
+        std::fs::write(checker, b"").unwrap();
+        assert_eq!(Environment::load(&file).unwrap(), env);
     }
 
     /// The trusted side lists the libraries for the module roots a run may not use, and the worker

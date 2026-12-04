@@ -3,10 +3,9 @@
 # Checks what the cluster relies on and a unit test cannot see (stubbi/cloud deploy/apps/qed):
 # the image runs as its user on a read-only root filesystem with no capabilities and no network,
 # each binary reports the commit and tag it was built from, and qed-web and qed-worker have no
-# shell. qed-verify runs the steps' scripts and git as uid 65534
-# (docs/decisions/0007-verify-image-runtime.md), so its image must have both, each Lean toolchain,
-# kernel and exporter the environments name must start, and a pair must pass in each core
-# environment. Run it from the repository's root.
+# shell. The qed-verify image needs a shell and git for steps running as uid 65534
+# (docs/decisions/0007-verify-image-runtime.md). The smoke test checks the toolchains and their
+# binaries and verifies a pair in each core environment. Run it from the repository's root.
 #
 #   scripts/smoke-image.sh <name> <image reference> <commit> <tag>
 #
@@ -58,7 +57,7 @@ if [[ "$shell" == no ]]; then
 fi
 
 # The steps of the verify image: a shell, git, lean and lake of each toolchain, started as the step
-# user with HOME on the only writable path, and the exporters and kernels the environments name.
+# user with HOME on the only writable path, and the binaries the environments name.
 # shellcheck disable=SC2016 # the image's shell expands these
 checks='set -e
 git --version
@@ -66,6 +65,7 @@ for v in 4.33.1 4.36.0; do
   /opt/lean/v$v/bin/lean --version | grep -q "version $v"
   /opt/lean/v$v/bin/lake --version >/dev/null
   test -x /opt/qed-export/v$v/bin/qed-export
+  test -x /opt/qed-export/v$v/bin/qed-modcheck
 done
 for k in leanchecker leanchecker-paranoid lean4lean nanoda_bin con-leche con-ron; do
   test -x /opt/lean/v4.36.0/bin/$k
@@ -76,7 +76,7 @@ echo toolchains'
 out="$(confined --tmpfs /tmp --env HOME=/tmp --entrypoint /bin/sh "$ref" -c "$checks")" ||
   fail "the shell, git or a toolchain does not start in $ref: $out"
 [[ "$out" == *toolchains ]] || fail "the toolchain check in $ref ended early: $out"
-echo "ok: $ref has /bin/sh, git and both Lean toolchains with their kernels and exporters"
+echo "ok: $ref has /bin/sh, git and both Lean toolchains with their kernels, exporters and module checkers"
 
 # One verification in each core environment the image carries, as a step pod's user with a
 # read-only root: the corpus's good pair must pass. This also reads the environment files and
