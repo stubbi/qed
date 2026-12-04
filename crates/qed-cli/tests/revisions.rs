@@ -1,8 +1,9 @@
 use std::fs;
+use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use qed_source::Revision;
 
 const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
@@ -38,7 +39,7 @@ fn commit(directory: &Path) -> Result<()> {
         )
     };
     git(&["init", "--quiet"])?;
-    git(&["add", "--", "Proof.lean", "lean-toolchain"])?;
+    git(&["add", "--", "."])?;
     git(&[
         "-c",
         "user.name=QED test",
@@ -113,20 +114,95 @@ fn imports_the_selected_repository_and_its_committed_source() -> Result<()> {
     for dir in [&wanted, &other] {
         fs::create_dir(dir)?;
     }
-    project(&wanted, PROOF)?;
+    project(&wanted, "theorem rootProof : True := by trivial\n")?;
     project(&other, "theorem otherProof : True := by trivial\n")?;
+    let nested = wanted.join("research");
+    fs::create_dir(&nested)?;
+    const NESTED_TOOLCHAIN: &str = "leanprover/lean4:v4.33.1";
+    fs::write(
+        nested.join("lean-toolchain"),
+        format!("{NESTED_TOOLCHAIN}\n"),
+    )?;
+    fs::write(nested.join("Proof.lean"), PROOF)?;
     commit(&wanted)?;
     commit(&other)?;
-    fs::write(wanted.join("Proof.lean"), "working tree change")?;
+    fs::write(nested.join("Proof.lean"), "working tree change")?;
     let imported = checked(
         qed()
             .arg("import")
             .arg(&wanted)
-            .args(["--file", "Proof.lean"])
+            .args(["--file", "research/Proof.lean"])
             .env("GIT_DIR", other.join(".git"))
             .env("GIT_WORK_TREE", &other)
             .output()?,
     )?;
-    assert_eq!(Revision::read(&*imported)?.lean(), PROOF);
+    let revision = Revision::read(&*imported)?;
+    assert_eq!(revision.lean(), PROOF);
+    assert_eq!(revision.toolchain(), NESTED_TOOLCHAIN);
+    Ok(())
+}
+
+#[test]
+fn saves_a_nested_file_and_preserves_an_existing_output() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path();
+    project(root, PROOF)?;
+    let nested = root.join("nested");
+    fs::create_dir(&nested)?;
+    let proof = nested.join("Original.lean");
+    fs::write(&proof, PROOF)?;
+    let revision_path = root.join("my proof.qed.json");
+    let snapshot = || {
+        qed()
+            .arg("snapshot")
+            .arg(&proof)
+            .arg("-o")
+            .arg(&revision_path)
+            .output()
+    };
+    let saved = snapshot()?;
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    assert!(saved.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&saved.stderr).contains("Saved revision"));
+    let bytes = fs::read(&revision_path)?;
+    let revision = Revision::read(&*bytes)?;
+    assert_eq!(revision.toolchain(), TOOLCHAIN);
+    assert_eq!(revision.lean(), PROOF);
+
+    fs::write(&proof, "theorem otherProof : True := by trivial\n")?;
+    let duplicate = snapshot()?;
+    assert!(!duplicate.status.success());
+    assert!(duplicate.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("choose a new output file"));
+    assert_eq!(fs::read(&revision_path)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn restores_a_revision_from_standard_input() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let destination = temporary.path().join("restored");
+    let revision = Revision::new(TOOLCHAIN.into(), PROOF.into(), None)?;
+    let mut command = qed()
+        .arg("restore")
+        .arg("-")
+        .arg(&destination)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    {
+        let mut input = command.stdin.take().context("open stdin")?;
+        serde_json::to_writer(&mut input, &revision)?;
+        input.flush()?;
+    }
+    let output = command.wait_with_output()?;
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Restored Proof.lean"));
+    assert!(checked(output)?.is_empty());
+    assert_eq!(fs::read_to_string(destination.join("Proof.lean"))?, PROOF);
     Ok(())
 }
