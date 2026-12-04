@@ -46,7 +46,7 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: bash scripts/build-cli.sh "$TARGET" --version="$VERSION"
 
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cli-${{ matrix.target }}
           path: packages/*
@@ -84,7 +84,7 @@ jobs:
           DEPLOY_PATHS: 'crates/qed-cli/**'
         run: scripts/check-merged-pr.sh "$SHA"
 
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: cli-*
           merge-multiple: true
