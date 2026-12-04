@@ -60,9 +60,9 @@ fn fixtures() -> PathBuf {
 }
 
 fn setup() -> Option<(Environment, Reference, String, Sandbox)> {
-    let path = std::env::var("QED_TEST_ENV").ok()?;
-    let env = Environment::load(Path::new(&path)).ok()?;
-    let (r, sha) = Reference::load(&env.reference).ok()?;
+    let path = std::env::var_os("QED_TEST_ENV")?;
+    let env = Environment::load(Path::new(&path)).expect("load QED_TEST_ENV");
+    let (r, sha) = Reference::load(&env.reference).expect("load the QED_TEST_ENV reference table");
     let sandbox = if Sandbox::available() {
         Sandbox::Bwrap
     } else {

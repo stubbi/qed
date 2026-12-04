@@ -29,7 +29,7 @@ concurrency:
 
 env:
   # The rule of scripts/check-merged-pr.sh: every job of CI succeeded on the head.
-  REQUIRED_JOBS: '["rust", "pipeline", "image (web)", "image (worker)"]'
+  REQUIRED_JOBS: '["rust", "pipeline", "image (web)", "image (worker)", "image (verify)"]'
 
 jobs:
   train:

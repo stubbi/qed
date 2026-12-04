@@ -7,7 +7,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -39,7 +40,7 @@ pub trait Executor: Send + Sync {
     async fn run(
         &self,
         cmd: Command,
-        log: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        log: tokio::sync::mpsc::Sender<Vec<u8>>,
     ) -> anyhow::Result<Outcome>;
     /// Release what the executor holds for the run in `work` (its volume, its staged files). Called
     /// once the run ended, whatever its result.
@@ -73,12 +74,12 @@ impl Executor for LocalExecutor {
     async fn run(
         &self,
         cmd: Command,
-        log: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        log: tokio::sync::mpsc::Sender<Vec<u8>>,
     ) -> anyhow::Result<Outcome> {
         let sandbox = self.sandbox;
         tokio::task::spawn_blocking(move || {
             local::run(sandbox, &cmd, &mut |b| {
-                let _ = log.send(b.to_vec());
+                let _ = log.blocking_send(b.to_vec());
             })
         })
         .await?
@@ -104,6 +105,7 @@ impl Executor for LocalExecutor {
 pub trait Observer: Send + Sync {
     async fn step_started(&self, _idx: u32, _name: &str, _kind: StepKind, _command: &[String]) {}
     async fn step_log(&self, _idx: u32, _chunk: &[u8]) {}
+    async fn step_log_truncated(&self, _idx: u32) {}
     async fn step_finished(&self, _step: &StepRecord) {}
     /// A finished step again, after the trusted side changed its verdict, reason or outputs (a
     /// compiled file found after `fetch:source`, say). The record replaces the earlier one.
@@ -318,41 +320,49 @@ impl<'a> Recorder<'a> {
             .step_started(idx, name, kind, &command)
             .await;
         let started = now();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-        let header = format!("$ {}\n", command.join(" "));
-        let capture = Arc::new(Mutex::new(LogCapture::default()));
-        capture
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(header.as_bytes());
-        self.ctx.observer.step_log(idx, header.as_bytes()).await;
-        let mut head = Vec::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(local::LOG_QUEUE_CHUNKS);
+        let (live_tx, mut live_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(local::LOG_QUEUE_CHUNKS);
+        let live_truncated = AtomicBool::new(false);
+        let truncated = &live_truncated;
+        let header = format!("$ {}\n", command.join(" ")).into_bytes();
+        let observer = self.ctx.observer;
         let run = self.ctx.executor.run(cmd, tx);
-        tokio::pin!(run);
-        let outcome = loop {
-            tokio::select! {
-                chunk = rx.recv() => {
-                    if let Some(chunk) = chunk {
-                        if head.len() < 256 * 1024 {
-                            head.extend_from_slice(&chunk[..chunk.len().min(256 * 1024 - head.len())]);
-                        }
-                        capture.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk);
-                        self.ctx.observer.step_log(idx, &chunk).await;
-                    }
+        let drain = async move {
+            let mut capture = LogCapture::default();
+            capture.push(&header);
+            let mut head = Vec::new();
+            // The live queue has room for the header before source output begins.
+            let mut live = live_tx.try_send(header).ok().map(|()| live_tx);
+            while let Some(chunk) = rx.recv().await {
+                if head.len() < 256 * 1024 {
+                    head.extend_from_slice(&chunk[..chunk.len().min(256 * 1024 - head.len())]);
                 }
-                r = &mut run => break r,
+                capture.push(&chunk);
+                if let Some(sender) = &live
+                    && sender.try_send(chunk).is_err()
+                {
+                    // Preserve a contiguous prefix. The authoritative capture continues.
+                    truncated.store(true, Ordering::Relaxed);
+                    live = None;
+                }
+            }
+            (head, capture)
+        };
+        let persist = async {
+            while let Some(chunk) = live_rx.recv().await {
+                observer.step_log(idx, &chunk).await;
+            }
+            if live_truncated.load(Ordering::Relaxed) {
+                observer.step_log_truncated(idx).await;
             }
         };
-        while let Ok(chunk) = rx.try_recv() {
-            if head.len() < 256 * 1024 {
-                head.extend_from_slice(&chunk[..chunk.len().min(256 * 1024 - head.len())]);
-            }
-            capture
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(&chunk);
-            self.ctx.observer.step_log(idx, &chunk).await;
-        }
+        let capture_run = async { tokio::join!(run, drain) };
+        tokio::pin!(capture_run);
+        // Ending a run never waits for the optional live writer. Its final capture is independent.
+        let (outcome, (head, capture)) = tokio::select! {
+            result = &mut capture_run => result,
+            () = persist => capture_run.await,
+        };
         let (outcome, verdict, reason) = match outcome {
             Ok(o) => {
                 let (v, r) = if let Some(e) = &o.sandbox_error {
@@ -369,20 +379,46 @@ impl<'a> Recorder<'a> {
                         ),
                     )
                 } else {
-                    classify(&o, &head, &self.ctx.work)
+                    let recent;
+                    let diagnostic = if kind == StepKind::Compare {
+                        recent = capture.recent(256 * 1024);
+                        if capture.total() > recent.len() as u64 {
+                            // The cut can fall in the middle of a diagnostic line.
+                            recent
+                                .iter()
+                                .position(|&byte| byte == b'\n')
+                                .map_or(&[][..], |newline| &recent[newline + 1..])
+                        } else {
+                            recent.as_slice()
+                        }
+                    } else {
+                        head.as_slice()
+                    };
+                    classify(&o, diagnostic, &self.ctx.work)
                 };
                 (o, v, r)
             }
             Err(e) => (
-                Outcome::default(),
+                Outcome {
+                    log_incomplete: true,
+                    log_transport_interrupted: true,
+                    ..Outcome::default()
+                },
                 StepVerdict::Fault,
                 format!("the step could not be run: {e}"),
             ),
         };
-        let cap = Arc::try_unwrap(capture)
-            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
-            .unwrap_or_default();
-        let log = cap.store(self.ctx.blobs).await.ok();
+        let mut log = capture.store(self.ctx.blobs).await.ok();
+        if outcome.log_incomplete {
+            outputs.insert("log_incomplete".into(), json!(true));
+            if let Some(log) = &mut log {
+                let observed_sha256 = std::mem::take(&mut log.stream_sha256);
+                outputs.insert("log_capture_digest".into(), json!(observed_sha256));
+            }
+        }
+        if log.is_none() {
+            observer.step_log_truncated(idx).await;
+        }
         if let Some(sig) = outcome.signal {
             outputs.insert("signal_name".into(), json!(signal_name(sig)));
         }
@@ -556,8 +592,8 @@ fn classify_kernel(o: &Outcome, head: &[u8], _work: &Path) -> (StepVerdict, Stri
 
 /// `lake comparator` exits 1 for a rejection and for its own failures alike; its last `error:` line
 /// says which.
-fn classify_comparator(o: &Outcome, head: &[u8], _work: &Path) -> (StepVerdict, String) {
-    let text = String::from_utf8_lossy(head);
+fn classify_comparator(o: &Outcome, tail: &[u8], _work: &Path) -> (StepVerdict, String) {
+    let text = String::from_utf8_lossy(tail);
     let last_error = text
         .lines()
         .rev()
@@ -568,6 +604,10 @@ fn classify_comparator(o: &Outcome, head: &[u8], _work: &Path) -> (StepVerdict, 
         .collect::<String>();
     match o.exit_code {
         Some(0) => (StepVerdict::Ok, String::new()),
+        Some(1) if o.log_transport_interrupted => (
+            StepVerdict::Fault,
+            "the comparator's incomplete log could not distinguish a rejection from a fault".into(),
+        ),
         Some(1) if last_error.contains("Error while interacting with") => {
             (StepVerdict::Fault, last_error)
         }
@@ -576,6 +616,10 @@ fn classify_comparator(o: &Outcome, head: &[u8], _work: &Path) -> (StepVerdict, 
             format!(
                 "QED's export of the statement lacks a constant the comparator needs: {last_error}"
             ),
+        ),
+        Some(1) if o.log_incomplete && !comparator_rejected(&last_error) => (
+            StepVerdict::Fault,
+            "the comparator did not report a recognized rejection in its retained log".into(),
         ),
         Some(1) if last_error.is_empty() => (
             StepVerdict::Rejected,
@@ -587,6 +631,25 @@ fn classify_comparator(o: &Outcome, head: &[u8], _work: &Path) -> (StepVerdict, 
             format!("comparator could not run (exit {other:?}): {last_error}"),
         ),
     }
+}
+
+fn comparator_rejected(line: &str) -> bool {
+    let Some(detail) = line.strip_prefix("error: ") else {
+        return false;
+    };
+    detail == "Lean default exited with 1"
+        || [
+            "Challenge and solution constant kind don't match:",
+            "Challenge and solution theorem statement do not match:",
+            "Const does not match between challenge and target ",
+            "Const not found in solution",
+            "Constant not found in solution ",
+            "Illegal axiom detected:",
+            "Solution constant is not a definition:",
+            "Solution constant is not a theorem:",
+        ]
+        .iter()
+        .any(|prefix| detail.starts_with(*prefix))
 }
 
 fn classify_export(o: &Outcome, head: &[u8], work: &Path) -> (StepVerdict, String) {
@@ -1275,7 +1338,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
     // 1. Stage the inputs.
     let mut inputs: Vec<InputFile> = Vec::new();
     let mut problems = Vec::new();
-    let env_roots = ctx.env.module_roots(&[]);
+    let env_roots = ctx.env.module_roots(&[])?;
     for f in &spec.challenge {
         if let Err(e) = check_challenge_module(&f.module, &env_roots) {
             problems.push(e.to_string());
@@ -2431,7 +2494,7 @@ async fn run_project_input(
     // 3. Export every module the build produced, and describe them for display.
     let build_lib = fetched.join(".lake/build/lib/lean");
     let env_libs: Vec<PathBuf> = env_libs.into_iter().filter(|p| p.is_dir()).collect();
-    let env_roots = ctx.env.module_roots(&env_libs);
+    let env_roots = ctx.env.module_roots(&env_libs)?;
     let rules = Rules {
         module_kernels: reads_modules(ctx.env),
         single_part: ctx
@@ -2887,6 +2950,37 @@ mod tests {
             )
             .0,
             StepVerdict::Rejected
+        );
+        let incomplete = Outcome {
+            exit_code: Some(1),
+            log_incomplete: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_comparator(&incomplete, b"", Path::new("/")).0,
+            StepVerdict::Fault
+        );
+        let rejection = b"error: Lean default exited with 1\n";
+        assert_eq!(
+            classify_comparator(&incomplete, rejection, Path::new("/")).0,
+            StepVerdict::Rejected
+        );
+        assert_eq!(
+            classify_comparator(
+                &incomplete,
+                b"error: failed to load export\n",
+                Path::new("/")
+            )
+            .0,
+            StepVerdict::Fault
+        );
+        let interrupted = Outcome {
+            log_transport_interrupted: true,
+            ..incomplete
+        };
+        assert_eq!(
+            classify_comparator(&interrupted, rejection, Path::new("/")).0,
+            StepVerdict::Fault
         );
         assert_eq!(run(Some(2), None, "").0, StepVerdict::Fault);
         assert_eq!(run(None, Some(9), "").0, StepVerdict::Fault);

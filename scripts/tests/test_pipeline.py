@@ -5,7 +5,9 @@ behaviour of the scripts is tested in the other files of this directory.
 """
 
 import json
+import os
 import re
+import subprocess
 import tomllib
 import unittest
 from pathlib import Path
@@ -19,10 +21,27 @@ WORKFLOWS = {p.name: yaml.safe_load(p.read_text()) for p in sorted(WORKFLOW_DIR.
 IDENTITY = "https://github.com/stubbi/qed/.github/workflows/images.yaml@refs/heads/main"
 # stubbi/cloud scripts/image-handoff.json, the identity of each qed image.
 CLOUD_IDENTITY = r"^https://github\.com/stubbi/qed/\.github/workflows/images\.yaml@refs/heads/main$"
-# Images whose Dockerfile is in deploy/ but which nothing publishes yet, each with the section of
-# docs/deployment.md that says what joining the pipeline takes. Every check below that applies to
-# published images applies to them once they leave this list.
-NOT_PUBLISHED = {"verify": "## qed-verify, the second step"}
+# Images whose final stage departs from distroless as uid 65532, each with the user it runs as and
+# the decision that says why.
+RUNTIMES = {"verify": ("65534:65534", "docs/decisions/0007-verify-image-runtime.md")}
+# Images published only when one of their own inputs changed, with the variable of images.yaml
+# that lists those inputs and what each must cover.
+OWN_INPUTS = {
+    "verify": (
+        "VERIFY_PATHS",
+        {
+            "Cargo.toml",
+            "Cargo.lock",
+            "crates/qed-core/**",
+            "crates/qed-verify/**",
+            "migrations/**",
+            "deploy/verify/**",
+            "deploy/lean/**",
+            ".dockerignore",
+            "scripts/build-image.sh",
+        },
+    )
+}
 PIN = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}$")
 SECRET = re.compile(r"secrets\s*(?:\.\s*([A-Za-z0-9_]+)|\[\s*['\"]([A-Za-z0-9_]+)['\"]\s*\])|toJSON\(\s*secrets\s*\)|secrets:\s*inherit")
@@ -71,6 +90,29 @@ def only_on_main(condition):
     text = expression(condition or "")
     first = "github.ref == 'refs/heads/main'"
     return text.startswith(first) and (text == first or text[len(first) :].lstrip().startswith("&&")) and not top_level_or(text)
+
+
+def glob_regex(glob):
+    """A path filter of a workflow trigger as a regular expression, as scripts/paths.sh reads it."""
+    out, i = "", 0
+    while i < len(glob):
+        if glob.startswith("**/", i):
+            out, i = out + "(.*/)?", i + 3
+        elif glob.startswith("**", i):
+            out, i = out + ".*", i + 2
+        else:
+            out += {"*": "[^/]*", "?": "[^/]"}.get(glob[i], re.escape(glob[i]))
+            i += 1
+    return re.compile(f"^{out}$")
+
+
+def filtered_in(filters, path):
+    """Whether a workflow's paths filter takes `path`: the last filter that matches decides."""
+    taken = False
+    for f in filters:
+        if glob_regex(f.removeprefix("!")).match(path):
+            taken = not f.startswith("!")
+    return taken
 
 
 def commands(path):
@@ -177,7 +219,6 @@ class Actions(unittest.TestCase):
                 operation,
             )
 
-
 class Secrets(unittest.TestCase):
     def test_secrets_reach_only_jobs_on_main_in_their_environment(self):
         for file, name, job in jobs():
@@ -215,25 +256,67 @@ class HandOff(unittest.TestCase):
             self.assertNotIn("scripts/", step.get("run", ""))
         self.assertEqual(self.job["permissions"], {})
 
-    def test_its_token_can_only_write_contents_of_stubbi_cloud(self):
+    def test_its_token_has_only_actions_write_on_stubbi_cloud(self):
         token = steps(self.job)[0]["with"]
         self.assertEqual(token["owner"], "stubbi")
         self.assertEqual(token["repositories"], "cloud")
-        self.assertEqual({k: v for k, v in token.items() if k.startswith("permission-")}, {"permission-contents": "write"})
+        self.assertEqual({k: v for k, v in token.items() if k.startswith("permission-")}, {"permission-actions": "write"})
         self.assertEqual(token["private-key"], "${{ secrets.DISPATCH_APP_PRIVATE_KEY }}")
 
-    def test_sends_exactly_the_payload_the_cloud_hand_off_reads(self):
+    def test_hands_off_exactly_the_images_the_release_published(self):
         run = steps(self.job)[1]["run"]
-        self.assertIn("repos/stubbi/cloud/dispatches", run)
-        self.assertIn("event_type=image-published", run)
-        self.assertEqual(set(re.findall(r"client_payload\[(\w+)\]", run)), {"app", "image", "digest", "tag"})
-        self.assertIn("client_payload[app]=qed", run)
+        self.assertIn("jq -r 'keys[]' <<<\"$DIGESTS\"", run)
+        self.assertNotIn("$IMAGES", run)
+
+    def test_dispatches_the_cloud_workflow_on_main_with_its_required_inputs(self):
+        run = steps(self.job)[1]["run"]
+        self.assertIn("gh api --method POST repos/stubbi/cloud/actions/workflows/image-handoff.yaml/dispatches", run)
+        self.assertIn("-f ref=main ", run)
+        self.assertEqual(set(re.findall(r"inputs\[(\w+)\]", run)), {"app", "image", "digest", "tag"})
+        for field, value in {
+            "app": "qed",
+            "image": "ghcr.io/stubbi/qed-$name",
+            "digest": "$digest",
+            "tag": "$TAG",
+        }.items():
+            self.assertIn(f"inputs[{field}]={value}", run)
 
     def test_waits_for_the_publish_job_to_succeed(self):
         self.assertEqual(self.job["needs"], "publish")
         self.assertTrue(only_on_main(self.job["if"]))
         for word in ("always()", "failure()", "cancelled()"):
             self.assertNotIn(word, self.job["if"])
+
+    def test_requires_success_from_the_exact_cloud_handoff_run(self):
+        fake = """\
+gh() {
+  case "$*" in
+    *'/dispatches '*'-F return_run_details=true'*) echo 817 ;;
+    'api repos/stubbi/cloud/actions/runs/817')
+      printf '{"status":"completed","conclusion":"%s"}\\n' "$CLOUD_CONCLUSION" ;;
+    *) return 1 ;;
+  esac
+}
+sleep() { exit 73; }
+"""
+        for conclusion, status in [("success", 0), ("failure", 1), ("cancelled", 1)]:
+            with self.subTest(conclusion=conclusion):
+                result = subprocess.run(
+                    ["bash", "-c", fake + steps(self.job)[1]["run"]],
+                    env={
+                        **os.environ,
+                        "CLOUD_CONCLUSION": conclusion,
+                        "DIGESTS": json.dumps({"verify": "sha256:" + "a" * 64}),
+                        "GITHUB_STEP_SUMMARY": os.devnull,
+                        "TAG": "main-20261204000000-abcdef0",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                if status:
+                    self.assertIn(f"Cloud hand-off 817 for verify ended with {conclusion}", result.stdout)
 
 
 class Publishing(unittest.TestCase):
@@ -273,6 +356,7 @@ class Publishing(unittest.TestCase):
         triggers = on(WORKFLOWS["ci.yaml"])
         self.assertEqual(set(triggers), {"pull_request", "push"})
         self.assertEqual(triggers["push"], {"branches": ["main"]})
+        self.assertEqual(set(triggers["pull_request"]["types"]), {"opened", "reopened", "synchronize"})
         for trigger in triggers.values():
             self.assertFalse({"paths", "paths-ignore", "branches-ignore"} & set(trigger or {}))
         self.assertNotIn("branches", triggers["pull_request"])
@@ -315,28 +399,66 @@ class Publishing(unittest.TestCase):
             self.assertIn('"${expected[@]}"', verify)
 
     def test_every_image_is_built_by_ci_and_published(self):
-        dockerfiles = {p.parent.name for p in (ROOT / "deploy").glob("*/Dockerfile")} - set(NOT_PUBLISHED)
+        dockerfiles = {p.parent.name for p in (ROOT / "deploy").glob("*/Dockerfile")}
         self.assertEqual(set(self.workflow["env"]["IMAGES"].split()), dockerfiles)
         self.assertEqual(set(WORKFLOWS["ci.yaml"]["jobs"]["image"]["strategy"]["matrix"]["image"]), dockerfiles)
         smoke = (ROOT / "scripts" / "smoke-image.sh").read_text()
         for name in dockerfiles:
             self.assertRegex(smoke, rf"\n{name}\) binaries=", name)
 
+    def test_fast_image_compression_only_applies_to_local_loads(self):
+        script = (ROOT / "scripts" / "build-image.sh").read_text()
+        load, push = script.split('if [[ "$mode" == load ]]; then\n', 1)[1].split("\nfi\n", 1)
+        self.assertIn("type=docker,compression=gzip,compression-level=1", load)
+        self.assertIn('type=image,name=$image:$tag,push=true,rewrite-timestamp=true', push)
+        self.assertNotIn("compression", push)
 
-    def test_an_image_held_back_ships_nowhere_and_says_why(self):
-        smoke = (ROOT / "scripts" / "smoke-image.sh").read_text()
-        deployment = (ROOT / "docs" / "deployment.md").read_text()
-        matrix = set(WORKFLOWS["ci.yaml"]["jobs"]["image"]["strategy"]["matrix"]["image"])
-        for name, section in NOT_PUBLISHED.items():
-            self.assertTrue((ROOT / "deploy" / name / "Dockerfile").is_file(), name)
-            self.assertNotIn(name, self.workflow["env"]["IMAGES"].split(), name)
-            self.assertNotIn(name, matrix, name)
-            self.assertNotRegex(smoke, rf"\n{name}\) binaries=", name)
-            self.assertIn(f"\n{section}\n", deployment, name)
+    def test_the_publish_job_builds_the_images_the_release_chose(self):
+        publish = steps(self.workflow["jobs"]["publish"])
+        chooser = [i for i, s in enumerate(publish) if "scripts/release-images.sh" in s.get("run", "")]
+        builder = [i for i, s in enumerate(publish) if s.get("id") == "publish"]
+        self.assertEqual(len(chooser), 1)
+        self.assertLess(chooser[0], builder[0])
+        choose, build = publish[chooser[0]], publish[builder[0]]
+        self.assertEqual(choose.get("id"), "images")
+        self.assertEqual(choose.get("if"), "steps.gate.outputs.publish == 'true'")
+        self.assertEqual(choose["env"]["SHA"], "${{ github.sha }}")
+        self.assertEqual(choose["env"]["DEPLOY_WORKFLOW"], "images.yaml")
+        self.assertEqual(choose["env"]["DEPLOY_ENVIRONMENT"], "image-handoff")
+        self.assertEqual(build["env"]["RELEASE_IMAGES"], "${{ steps.images.outputs.images }}")
+        self.assertIn("for name in $RELEASE_IMAGES; do", build["run"])
+        self.assertNotIn("$IMAGES", build["run"])
+
+    def test_an_image_with_inputs_of_its_own_is_published_only_when_they_change(self):
+        push = on(self.workflow)["push"]["paths"]
+        images = self.workflow["env"]["IMAGES"].split()
+        for name, (variable, required) in OWN_INPUTS.items():
+            self.assertIn(name, images)
+            self.assertEqual(variable, f"{name.upper()}_PATHS")
+            paths = self.workflow["env"][variable].split()
+            self.assertLessEqual(required, set(paths), name)
+            self.assertEqual(paths[-1], "!**/*.md", name)
+            # A change to one of its inputs must start the workflow at all.
+            for path in paths:
+                if not path.startswith("!"):
+                    example = path.replace("**", "a/b").replace("*", "a")
+                    self.assertTrue(filtered_in(push, example), f"{name}: {path} does not start the workflow")
+            for other in ("crates/**", "crates/qed-web/**", "crates/qed-worker/**", "web/**", "deploy/**"):
+                self.assertNotIn(other, paths, f"{name}: {other} is not an input of the image alone")
+
+    def test_the_verifier_is_built_from_qed_core_and_itself_alone(self):
+        # VERIFY_PATHS names these two crates; a further workspace crate behind qed-verify would
+        # change the binary without publishing it.
+        for crate, allowed in (("qed-verify", {"qed-core"}), ("qed-core", set())):
+            manifest = tomllib.loads((ROOT / "crates" / crate / "Cargo.toml").read_text())
+            sections = [manifest.get("dependencies", {}), manifest.get("build-dependencies", {})]
+            local = {d for s in sections for d in s if d.startswith("qed-")}
+            self.assertLessEqual(local, allowed, crate)
+            self.assertFalse((ROOT / "crates" / crate / "build.rs").exists(), crate)
 
 
 class Dockerfiles(unittest.TestCase):
-    files = sorted(p for p in (ROOT / "deploy").glob("*/Dockerfile") if p.parent.name not in NOT_PUBLISHED)
+    files = sorted((ROOT / "deploy").glob("*/Dockerfile"))
 
     def test_bases_are_pinned_by_digest(self):
         for path in self.files:
@@ -355,9 +477,23 @@ class Dockerfiles(unittest.TestCase):
         for path in self.files:
             text = path.read_text()
             final = text[text.rindex("\nFROM ") :]
-            self.assertIn("FROM gcr.io/distroless/", final, path)
             users = re.findall(r"^USER\s+(\S+)", final, re.M)
+            if path.parent.name in RUNTIMES:
+                continue
+            self.assertIn("FROM gcr.io/distroless/", final, path)
             self.assertEqual(users[-1:], ["65532:65532"], path)
+
+    def test_a_departure_from_the_runtime_rule_is_recorded_and_runs_as_its_user(self):
+        smoke = (ROOT / "scripts" / "smoke-image.sh").read_text()
+        for name, (user, decision) in RUNTIMES.items():
+            text = (ROOT / "deploy" / name / "Dockerfile").read_text()
+            final = text[text.rindex("\nFROM ") :]
+            self.assertEqual(re.findall(r"^USER\s+(\S+)", final, re.M)[-1:], [user], name)
+            self.assertNotIn(user.split(":")[0], ("0", "root"), name)
+            record = (ROOT / decision).read_text()
+            self.assertIn(f"`{user}`", record, decision)
+            self.assertIn(f"deploy/{name}/Dockerfile", record, decision)
+            self.assertRegex(smoke, rf"\n{name}\) binaries=\([^)]*\); user={user};", name)
 
     def test_the_build_uses_the_lock_file_and_names_its_commit(self):
         for path in self.files:

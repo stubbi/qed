@@ -5,12 +5,12 @@
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use futures::{AsyncBufReadExt, TryStreamExt};
+use futures::io::{AsyncRead, AsyncReadExt};
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{Event, PersistentVolumeClaim, Pod};
 use kube::api::{Api, DeleteParams, ListParams, LogParams, PostParams, PropagationPolicy};
 use qed_verify::local::Outcome;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::Sender;
 
 /// A Job or a volume labelled `qed.so/run`, for reaping.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +33,7 @@ pub trait Cluster: Send + Sync {
         &self,
         job: &Job,
         wait: Duration,
-        log: &UnboundedSender<Vec<u8>>,
+        log: &Sender<Vec<u8>>,
     ) -> anyhow::Result<Outcome>;
     async fn delete_job(&self, name: &str) -> anyhow::Result<()>;
     /// Every Job and volume labelled with a run.
@@ -92,7 +92,7 @@ impl KubeCluster {
         &self,
         name: &str,
         wait: Duration,
-        log: &UnboundedSender<Vec<u8>>,
+        log: &Sender<Vec<u8>>,
     ) -> anyhow::Result<Outcome> {
         let started = Instant::now();
         let deadline = started + wait;
@@ -101,19 +101,15 @@ impl KubeCluster {
             if Instant::now() > deadline {
                 return Ok(Outcome {
                     timed_out: true,
+                    log_incomplete: true,
+                    log_transport_interrupted: true,
                     wall_ms: started.elapsed().as_millis() as u64,
                     ..Default::default()
                 });
             }
-            if let Some((timed_out, why)) = self.job_failed(name).await {
-                return Ok(Outcome {
-                    timed_out,
-                    sandbox_error: (!timed_out)
-                        .then_some(format!("the Job failed before its step ran: {why}")),
-                    wall_ms: started.elapsed().as_millis() as u64,
-                    ..Default::default()
-                });
-            }
+            // Read the Job first so a failure cannot take precedence over a stale Pod listing.
+            // The newer Pod status can still supply the process exit and retained log.
+            let job_failure = self.job_failed(name).await;
             match self.the_pod(name).await? {
                 None => {
                     if started.elapsed() > Duration::from_secs(30)
@@ -148,23 +144,34 @@ impl KubeCluster {
                     }
                 }
             }
+            if let Some((timed_out, why)) = job_failure {
+                return Ok(Outcome {
+                    timed_out,
+                    log_incomplete: true,
+                    log_transport_interrupted: true,
+                    sandbox_error: (!timed_out)
+                        .then_some(format!("the Job failed before its step ran: {why}")),
+                    wall_ms: started.elapsed().as_millis() as u64,
+                    ..Default::default()
+                });
+            }
             tokio::time::sleep(Duration::from_secs(2)).await;
         };
         let lp = LogParams {
             follow: true,
             ..Default::default()
         };
-        if let Ok(stream) = self.pods.log_stream(&pod_name, &lp).await {
-            let mut lines = stream.lines();
-            let follow = async {
-                while let Ok(Some(line)) = lines.try_next().await {
-                    let _ = log.send(format!("{line}\n").into_bytes());
+        // The API starts at the latest retained log file. Even a clean EOF cannot certify stdout
+        // from before rotation. Keep the bytes it returns and get the verdict from pod status.
+        let log_eof =
+            tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), async {
+                match self.pods.log_stream(&pod_name, &lp).await {
+                    Ok(stream) => follow_pod_logs(stream, log).await,
+                    Err(_) => false,
                 }
-            };
-            let _ =
-                tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), follow)
-                    .await;
-        }
+            })
+            .await
+            .unwrap_or(false);
         loop {
             let p = self.pods.get(&pod_name).await?;
             let phase = p
@@ -173,16 +180,42 @@ impl KubeCluster {
                 .and_then(|s| s.phase.clone())
                 .unwrap_or_default();
             if phase == "Succeeded" || phase == "Failed" {
-                return Ok(outcome_of(&p, started.elapsed().as_millis() as u64));
+                return Ok(outcome_of(
+                    &p,
+                    started.elapsed().as_millis() as u64,
+                    log_eof,
+                ));
             }
             if Instant::now() > deadline {
                 return Ok(Outcome {
                     timed_out: true,
+                    log_incomplete: true,
+                    log_transport_interrupted: !log_eof,
                     wall_ms: started.elapsed().as_millis() as u64,
                     ..Default::default()
                 });
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+}
+
+const POD_LOG_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Keep the raw log stream for hashing and leave framing and display to the receiver.
+async fn follow_pod_logs(stream: impl AsyncRead, log: &Sender<Vec<u8>>) -> bool {
+    futures::pin_mut!(stream);
+    let mut buffer = [0; POD_LOG_CHUNK_BYTES];
+    loop {
+        match stream.read(&mut buffer).await {
+            Ok(0) => return true,
+            Ok(n) => {
+                if log.send(buffer[..n].to_vec()).await.is_err() {
+                    return false;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
         }
     }
 }
@@ -211,8 +244,8 @@ fn start_failure(p: &Pod) -> Option<String> {
 }
 
 /// How a finished pod's container ended, from its status: exit code, or signal (`OOMKilled` is
-/// signal 9), or the pod's deadline.
-pub fn outcome_of(pod: &Pod, wall_ms: u64) -> Outcome {
+/// signal 9), or the pod's deadline. API log completeness remains unverified.
+pub fn outcome_of(pod: &Pod, wall_ms: u64, log_eof: bool) -> Outcome {
     let term = pod
         .status
         .as_ref()
@@ -235,12 +268,16 @@ pub fn outcome_of(pod: &Pod, wall_ms: u64) -> Outcome {
                 signal,
                 timed_out: deadline,
                 wall_ms,
+                log_incomplete: true,
+                log_transport_interrupted: !log_eof,
                 ..Default::default()
             }
         }
         None => Outcome {
             timed_out: deadline,
             wall_ms,
+            log_incomplete: true,
+            log_transport_interrupted: !log_eof,
             sandbox_error: if deadline {
                 None
             } else {
@@ -277,7 +314,7 @@ impl Cluster for KubeCluster {
         &self,
         job: &Job,
         wait: Duration,
-        log: &UnboundedSender<Vec<u8>>,
+        log: &Sender<Vec<u8>>,
     ) -> anyhow::Result<Outcome> {
         let name = job
             .metadata
@@ -346,22 +383,135 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn a_finished_pod_supplies_its_exit_even_when_the_job_failed() {
+        use axum::{Json, Router, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        fn finished_pod() -> serde_json::Value {
+            json!({
+                "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "step"},
+                "status": {"phase": "Failed", "containerStatuses": [{
+                    "name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "",
+                    "state": {"terminated": {"exitCode": 1}}
+                }]}
+            })
+        }
+
+        let diagnostic = "error: Lean default exited with 1\n";
+        let failed_pod = Arc::new(AtomicBool::new(false));
+        let failed_job = Arc::clone(&failed_pod);
+        let api = Router::new()
+            .route(
+                "/apis/batch/v1/namespaces/test/jobs/step",
+                get(move || {
+                    failed_job.store(true, Ordering::SeqCst);
+                    async {
+                        Json(json!({
+                            "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "step"},
+                            "status": {"conditions": [{
+                                "type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"
+                            }]}
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/test/pods",
+                get(move || {
+                    let mut pod = finished_pod();
+                    if !failed_pod.load(Ordering::SeqCst) {
+                        pod["status"] = json!({"phase": "Pending"});
+                    }
+                    async move {
+                        Json(json!({
+                            "apiVersion": "v1", "kind": "PodList", "metadata": {},
+                            "items": [pod]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/test/pods/step",
+                get(|| async { Json(finished_pod()) }),
+            )
+            .route(
+                "/api/v1/namespaces/test/pods/step/log",
+                get(move || async move { diagnostic }),
+            );
+        let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
+        let (log, mut messages) = tokio::sync::mpsc::channel(2);
+        let outcome = cluster
+            .wait("step", Duration::from_secs(3), &log)
+            .await
+            .unwrap();
+        assert_eq!(outcome.exit_code, Some(1));
+        assert!(outcome.sandbox_error.is_none());
+        assert!(outcome.log_incomplete);
+        assert!(!outcome.log_transport_interrupted);
+        assert_eq!(messages.try_recv().unwrap(), diagnostic.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn pod_logs_deliver_bounded_chunks_without_changing_bytes() {
+        let mut input = "Lean · ready\r\n".as_bytes().to_vec();
+        input.extend(vec![b'a'; 2 * POD_LOG_CHUNK_BYTES]);
+        input.extend_from_slice(b"\xff\nlast diagnostic");
+        let (log, mut messages) = tokio::sync::mpsc::channel(2);
+        let bytes = input.as_slice();
+        let send = async move { follow_pod_logs(futures::io::Cursor::new(bytes), &log).await };
+        let receive = async {
+            let mut reconstructed = Vec::new();
+            while let Some(chunk) = messages.recv().await {
+                assert!(!chunk.is_empty());
+                assert!(chunk.len() <= POD_LOG_CHUNK_BYTES);
+                reconstructed.extend(chunk);
+            }
+            reconstructed
+        };
+
+        let (eof, reconstructed) = tokio::join!(send, receive);
+        assert!(eof);
+        assert_eq!(reconstructed, input);
+    }
+
+    #[tokio::test]
+    async fn a_broken_pod_log_stream_keeps_the_captured_bytes() {
+        use futures::TryStreamExt;
+
+        let stream = futures::stream::iter([
+            Ok(&b"first chunk"[..]),
+            Err(std::io::Error::other("a dropped connection")),
+        ])
+        .into_async_read();
+        let (log, mut messages) = tokio::sync::mpsc::channel(2);
+        assert!(!follow_pod_logs(stream, &log).await);
+        assert_eq!(messages.recv().await.as_deref(), Some(&b"first chunk"[..]));
+    }
+
     #[test]
     fn exit_codes_signals_and_deadlines_come_from_the_status() {
         let pod: Pod = serde_json::from_value(json!({"status": {"phase": "Failed", "containerStatuses": [
             {"name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "", "state": {"terminated": {"exitCode": 1}}}]}}))
         .unwrap();
-        assert_eq!(outcome_of(&pod, 5).exit_code, Some(1));
+        let outcome = outcome_of(&pod, 5, true);
+        assert_eq!(outcome.exit_code, Some(1));
+        assert!(outcome.log_incomplete);
+        assert!(!outcome.log_transport_interrupted);
+        assert!(outcome_of(&pod, 5, false).log_transport_interrupted);
         let oom: Pod = serde_json::from_value(json!({"status": {"phase": "Failed", "containerStatuses": [
             {"name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "", "state": {"terminated": {"exitCode": 137, "reason": "OOMKilled"}}}]}}))
         .unwrap();
-        let o = outcome_of(&oom, 5);
+        let o = outcome_of(&oom, 5, true);
         assert_eq!((o.exit_code, o.signal), (None, Some(9)));
         let late: Pod = serde_json::from_value(
             json!({"status": {"phase": "Failed", "reason": "DeadlineExceeded"}}),
         )
         .unwrap();
-        assert!(outcome_of(&late, 5).timed_out);
+        assert!(outcome_of(&late, 5, false).timed_out);
         let bad: Pod = serde_json::from_value(json!({"status": {"phase": "Pending", "containerStatuses": [
             {"name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "", "state": {"waiting": {"reason": "CreateContainerConfigError", "message": "no such path"}}}]}}))
         .unwrap();

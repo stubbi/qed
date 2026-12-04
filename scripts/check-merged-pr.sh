@@ -82,59 +82,15 @@ fail() {
   exit 1
 }
 
-# A path filter of a workflow trigger as a regular expression: ** crosses directories, * and ?
-# do not.
-filter_regex() {
-  local glob="$1" regex="" i=0 c
-  while ((i < ${#glob})); do
-    c="${glob:i:1}"
-    if [[ "${glob:i:3}" == '**/' ]]; then
-      regex+='(.*/)?'
-      i=$((i + 3))
-      continue
-    fi
-    if [[ "${glob:i:2}" == '**' ]]; then
-      regex+='.*'
-      i=$((i + 2))
-      continue
-    fi
-    case "$c" in
-    '*') regex+='[^/]*' ;;
-    '?') regex+='[^/]' ;;
-    '.' | '+' | '(' | ')' | '{' | '}' | '[' | ']' | '|' | '^' | '$' | \\) regex+="\\$c" ;;
-    *) regex+="$c" ;;
-    esac
-    i=$((i + 1))
-  done
-  printf '^%s$' "$regex"
-}
+# shellcheck source=scripts/paths.sh
+source "$(dirname "${BASH_SOURCE[0]}")/paths.sh"
 
-regexes=()
-negated=()
-while IFS= read -r pattern; do
-  [[ -n "$pattern" ]] || continue
-  regexes+=("$(filter_regex "${pattern#!}")")
-  if [[ "$pattern" == '!'* ]]; then negated+=(1); else negated+=(0); fi
-done <<<"$DEPLOY_PATHS"
-
-# Whether a file that differs between two commits matches DEPLOY_PATHS. As in a workflow's paths
-# filter, the last pattern that matches a file decides.
+# Whether a file that differs between two commits matches DEPLOY_PATHS.
 changes_deploy_paths() {
-  local files file i matched
-  # Without rename detection a file moved out of the paths counts as changed.
-  files="$(git diff --no-renames --name-only "$1" "$2")" ||
-    fail "unable to compare ${1:0:7} with ${2:0:7} in this checkout"
-  while IFS= read -r file; do
-    [[ -n "$file" ]] || continue
-    matched=0
-    for i in "${!regexes[@]}"; do
-      if [[ "$file" =~ ${regexes[i]} ]]; then
-        if ((negated[i])); then matched=0; else matched=1; fi
-      fi
-    done
-    if ((matched)); then return 0; fi
-  done <<<"$files"
-  return 1
+  local status=0
+  paths_changed "$DEPLOY_PATHS" "$1" "$2" || status=$?
+  ((status != 2)) || fail "unable to compare ${1:0:7} with ${2:0:7} in this checkout"
+  return "$status"
 }
 
 # Whether a deploy path differs between a recorded commit and SHA. A commit that is not an

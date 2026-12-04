@@ -12,7 +12,7 @@ pub mod cluster;
 pub mod spec;
 pub mod staging;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -21,11 +21,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use object_store::signer::Method;
 use qed_verify::collect::{Index, Plan, PlanLimits};
-use qed_verify::local::{Command, Outcome};
+use qed_verify::local::{Command, LOG_QUEUE_CHUNKS, Outcome};
 use qed_verify::pipeline::Executor;
 use qed_verify::transfer::{self, Item, Limits};
 use sha2::{Digest, Sha256};
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::mpsc::{Sender, channel};
 
 pub use cluster::{Cluster, KubeCluster, Labelled};
 pub use spec::JobSettings;
@@ -95,6 +95,7 @@ impl KubeExecutor {
                 .transpose()?
                 .unwrap_or(4 << 30),
             chunk_bytes: 64 << 20,
+            pull_secret: var("QED_VERIFY_PULL_SECRET"),
         };
         let client = kube::Client::try_default().await?;
         let cluster = Arc::new(KubeCluster::new(client, &settings.namespace));
@@ -122,6 +123,17 @@ impl KubeExecutor {
             "QED_VERIFY_MAX_OUTPUT_BYTES needs fewer than 1,024 chunks of {} bytes",
             settings.chunk_bytes
         );
+        // Refused at start-up, where the error names the setting; later a bad name would show only
+        // as faulted steps.
+        if let Some(name) = &settings.pull_secret {
+            anyhow::ensure!(
+                spec::is_secret_name(name),
+                "QED_VERIFY_PULL_SECRET is {name:?}, which is not a Kubernetes Secret name. Use \
+                 at most 253 lowercase letters, digits, '-' and '.', with a letter or digit at \
+                 each end and on each side of every '.', or leave it unset when the verifier \
+                 image is public"
+            );
+        }
         Ok(KubeExecutor {
             cluster,
             staging,
@@ -178,24 +190,44 @@ impl KubeExecutor {
             .url(Method::GET, &key, self.settings.url_ttl)
             .await?;
         let job = spec::collect_job(&self.settings, name, &vol.run, &vol.claim, &url, &sha)?;
-        let (tx, mut rx) = unbounded_channel();
-        let o = self
-            .cluster
-            .run_job(
-                &job,
-                self.settings.collect_timeout + Duration::from_secs(600),
-                &tx,
-            )
-            .await?;
-        drop(tx);
+        let (tx, mut rx) = channel(LOG_QUEUE_CHUNKS);
+        let run = async move {
+            self.cluster
+                .run_job(
+                    &job,
+                    self.settings.collect_timeout + Duration::from_secs(600),
+                    &tx,
+                )
+                .await
+        };
+        const COLLECT_LOG_CAP: usize = 64 << 10;
+        let mut tail = VecDeque::new();
+        let mut clipped = false;
+        let drain = async {
+            while let Some(chunk) = rx.recv().await {
+                let keep = chunk.len().min(COLLECT_LOG_CAP);
+                let remove = (tail.len() + keep).saturating_sub(COLLECT_LOG_CAP);
+                clipped |= keep < chunk.len() || remove > 0;
+                tail.drain(..remove);
+                tail.extend(&chunk[chunk.len() - keep..]);
+            }
+        };
+        let (outcome, ()) = tokio::join!(run, drain);
+        let o = outcome?;
         if o.exit_code == Some(0) && !o.timed_out {
             return Ok(Ok(()));
         }
-        let mut log = Vec::new();
-        while let Ok(c) = rx.try_recv() {
-            log.extend(c);
-        }
-        let tail: String = String::from_utf8_lossy(&log)
+        let bytes = tail.make_contiguous();
+        // An incomplete leading line could start inside a signed URL. Redact only full lines.
+        let bytes = if clipped {
+            bytes
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(&[][..], |newline| &bytes[newline + 1..])
+        } else {
+            &*bytes
+        };
+        let tail: String = String::from_utf8_lossy(bytes)
             .lines()
             .rev()
             .take(3)
@@ -206,7 +238,7 @@ impl KubeExecutor {
             .join(" / ");
         Ok(Err(match (o.timed_out, &o.sandbox_error, o.exit_code) {
             (true, ..) => "it did not finish in time".to_string(),
-            (_, Some(e), _) => e.clone(),
+            (_, Some(e), _) => without_query_strings(e),
             (_, _, c) => format!("exit {c:?}: {}", without_query_strings(&tail)),
         }))
     }
@@ -437,11 +469,7 @@ fn fault(why: String) -> Outcome {
 
 #[async_trait]
 impl Executor for KubeExecutor {
-    async fn run(
-        &self,
-        cmd: Command,
-        log: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-    ) -> anyhow::Result<Outcome> {
+    async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
         let dir = spec::run_dir(&self.settings.work_root, &cmd).ok_or_else(|| {
             anyhow::anyhow!(
                 "the step names no path under {}",

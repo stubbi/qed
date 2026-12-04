@@ -19,6 +19,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 pub const NOBODY: u32 = 65534;
+/// Maximum chunks buffered between a step's output reader and its consumer.
+pub const LOG_QUEUE_CHUNKS: usize = 16;
 
 /// A process to run in a sandbox.
 #[derive(Debug, Clone, Default)]
@@ -56,6 +58,10 @@ pub struct Outcome {
     pub wall_ms: u64,
     pub cpu_ms: u64,
     pub peak_memory_bytes: u64,
+    /// The log may omit bytes from the original output stream.
+    pub log_incomplete: bool,
+    /// Transport failed before EOF, so the final diagnostics may also be missing.
+    pub log_transport_interrupted: bool,
     /// Set when the sandbox itself could not be started (bubblewrap's own error).
     pub sandbox_error: Option<String>,
 }
@@ -226,11 +232,10 @@ pub fn measuring_shim() -> Option<PathBuf> {
 
 /// Read at most `cap` bytes of a regular file written by untrusted code, without following a link.
 pub fn read_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)?;
     if !f.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
@@ -238,6 +243,30 @@ pub fn read_capped(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     f.take(cap).read_to_end(&mut out)?;
     Ok(out)
+}
+
+const MAX_MEASUREMENT_BYTES: usize = 64 * 1024;
+
+fn read_measurement(path: &Path) -> Option<(u64, u64)> {
+    let bytes = read_capped(path, (MAX_MEASUREMENT_BYTES + 1) as u64).ok()?;
+    if bytes.len() > MAX_MEASUREMENT_BYTES {
+        return None;
+    }
+    let value = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+    Some((
+        value["cpu_ms"].as_u64().unwrap_or(0),
+        value["peak_memory_bytes"].as_u64().unwrap_or(0),
+    ))
+}
+
+fn write_measurement(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    // The preceding command could have left a file at this path, including a symlink or FIFO.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?
+        .write_all(bytes)
 }
 
 /// The bubblewrap command line for `cmd`.
@@ -534,7 +563,7 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         c.current_dir("/");
     }
     c.stdin(Stdio::null());
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(LOG_QUEUE_CHUNKS);
     let stdout_file = match &cmd.stdout_to {
         Some(p) => {
             let f = std::fs::OpenOptions::new()
@@ -633,6 +662,7 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         }
     }
     let mut readers = Vec::new();
+    let read_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     for stream in [
         child
             .stdout
@@ -647,12 +677,18 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
     .flatten()
     {
         let tx = tx.clone();
+        let read_failed = read_failed.clone();
         readers.push(std::thread::spawn(move || {
             let mut stream = stream;
             let mut buf = vec![0u8; 64 * 1024];
             loop {
                 match stream.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        read_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
                     Ok(n) => {
                         if tx.send(buf[..n].to_vec()).is_err() {
                             break;
@@ -669,9 +705,12 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     let mut sandbox_log = Vec::new();
     loop {
-        while let Ok(chunk) = rx.try_recv() {
+        // Check the process and deadline between batches even if it is still writing.
+        for _ in 0..LOG_QUEUE_CHUNKS {
+            let Ok(chunk) = rx.try_recv() else { break };
             if sandbox_log.len() < 4096 {
-                sandbox_log.extend_from_slice(&chunk[..chunk.len().min(4096)]);
+                let take = chunk.len().min(4096 - sandbox_log.len());
+                sandbox_log.extend_from_slice(&chunk[..take]);
             }
             log(&chunk);
         }
@@ -692,7 +731,8 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(chunk) => {
                 if sandbox_log.len() < 4096 {
-                    sandbox_log.extend_from_slice(&chunk[..chunk.len().min(4096)]);
+                    let take = chunk.len().min(4096 - sandbox_log.len());
+                    sandbox_log.extend_from_slice(&chunk[..take]);
                 }
                 log(&chunk)
             }
@@ -702,10 +742,14 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
     // The process is gone. Whatever still holds its pipes (nothing should: the pid namespace died
     // with it) gets a few seconds, then is not listened to any more.
     let give_up = Instant::now() + Duration::from_secs(5);
+    let mut streams_closed = false;
     while Instant::now() < give_up {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(chunk) => log(&chunk),
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                streams_closed = true;
+                break;
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
@@ -742,13 +786,13 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
     let mut peak_memory_bytes = ru.ru_maxrss as u64 * 1024;
     let mut cpu_ms = cpu_ms;
     if let Some(f) = stats_file
-        && let Ok(bytes) = std::fs::read(&f)
-        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some((measured_cpu, measured_memory)) = read_measurement(&f)
     {
-        cpu_ms = cpu_ms.max(v["cpu_ms"].as_u64().unwrap_or(0));
-        peak_memory_bytes = peak_memory_bytes.max(v["peak_memory_bytes"].as_u64().unwrap_or(0));
+        cpu_ms = cpu_ms.max(measured_cpu);
+        peak_memory_bytes = peak_memory_bytes.max(measured_memory);
     }
     drop(stats_dir);
+    let log_incomplete = !streams_closed || read_failed.load(std::sync::atomic::Ordering::Relaxed);
     Ok(Outcome {
         exit_code,
         signal,
@@ -756,6 +800,8 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         wall_ms,
         cpu_ms,
         peak_memory_bytes,
+        log_incomplete,
+        log_transport_interrupted: log_incomplete,
         sandbox_error,
     })
 }
@@ -780,7 +826,7 @@ pub fn measure_main(stats: &Path, argv: &[String]) -> ! {
         ru.ru_maxrss as u64 * 1024,
         started.elapsed().as_millis()
     );
-    let _ = std::fs::write(stats, line);
+    let _ = write_measurement(stats, line.as_bytes());
     match status {
         Ok(s) => {
             if let Some(code) = s.code() {
@@ -901,6 +947,45 @@ mod tests {
         .unwrap();
         assert!(o.ok());
         assert_eq!(total, 30_000_000);
+    }
+
+    #[test]
+    fn optional_measurement_requires_a_bounded_regular_file() {
+        let d = tempfile::tempdir().unwrap();
+        let stats = d.path().join("stats.json");
+        let json = br#"{"cpu_ms":7,"peak_memory_bytes":1024}"#;
+        write_measurement(&stats, json).unwrap();
+        assert_eq!(read_measurement(&stats), Some((7, 1024)));
+
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&stats, &link).unwrap();
+        assert_eq!(read_measurement(&link), None);
+        assert_eq!(
+            write_measurement(&link, b"other").unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(read_measurement(&stats), Some((7, 1024)));
+
+        let mut oversized = json.to_vec();
+        oversized.resize(MAX_MEASUREMENT_BYTES + 1, b' ');
+        std::fs::write(&stats, oversized).unwrap();
+        assert_eq!(read_measurement(&stats), None);
+
+        let fifo = d.path().join("fifo");
+        let raw_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // The owned C string is NUL-terminated and lives through mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(raw_path.as_ptr(), 0o600) }, 0);
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let read = read_measurement(&fifo);
+            let write = write_measurement(&fifo, json).unwrap_err().kind();
+            send.send((read, write)).unwrap();
+        });
+        assert_eq!(
+            receive.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (None, std::io::ErrorKind::AlreadyExists)
+        );
+        worker.join().unwrap();
     }
 
     #[test]

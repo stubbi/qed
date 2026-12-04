@@ -8,4 +8,5 @@
 !web
 !.sqlx
 !deploy/lean
+!deploy/verify/environments
 **/target

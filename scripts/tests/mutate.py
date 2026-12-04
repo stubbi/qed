@@ -20,8 +20,9 @@ TRAIN = ".github/workflows/merge-train.yaml"
 GATE = "scripts/check-merged-pr.sh"
 SIGN = "scripts/sign-image.sh"
 PRODUCTION = "scripts/check-production.sh"
-REQUIRED = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
-FEWER = '\'["rust", "pipeline", "image (web)"]\''
+RELEASE = "scripts/release-images.sh"
+REQUIRED = '\'["rust", "pipeline", "image (web)", "image (worker)", "image (verify)"]\''
+FEWER = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
 
 # (what it weakens, file, text, replacement, test module that must fail)
 MUTATIONS = [
@@ -36,8 +37,19 @@ MUTATIONS = [
      " ||\n       (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'ship'))",
      "", "test_pipeline"),
     # Images
-    ("the verifier image is published before it passes the image checks", IMAGES,
-     "  IMAGES: web worker\n", "  IMAGES: web worker verify\n", "test_pipeline"),
+    ("CI no longer builds the verifier image", CI,
+     "        image: [web, worker, verify]\n", "        image: [web, worker]\n", "test_pipeline"),
+    ("the verifier image runs as root", "deploy/verify/Dockerfile", "USER 65534:65534", "USER 0", "test_pipeline"),
+    ("the verifier is published on every release", IMAGES,
+     "          for name in $RELEASE_IMAGES; do\n", "          for name in $IMAGES; do\n", "test_pipeline"),
+    ("the verifier's inputs leave out its own crate", IMAGES, "    crates/qed-verify/**\n", "", "test_pipeline"),
+    ("the choice of images ignores the verifier's inputs", RELEASE,
+     'if [[ -n "$since" && -n "${!inputs:-}" ]]; then', "if false; then", "test_release_images"),
+    ("the choice of images compares with a failed release", RELEASE,
+     '"$DEPLOY_WORKFLOW" success)', '"$DEPLOY_WORKFLOW")', "test_release_images"),
+    ("the hand-off sends images the release did not publish", IMAGES,
+     "          for name in $(jq -r 'keys[]' <<<\"$DIGESTS\"); do\n", "          for name in $IMAGES; do\n",
+     "test_pipeline"),
     # Production secrets
     ("the hand-off reads the dispatch key outside environment production", IMAGES,
      "    environment: production\n", "", "test_pipeline"),
@@ -48,9 +60,11 @@ MUTATIONS = [
     ("the hand-off also runs off main", IMAGES,
      "if: github.ref == 'refs/heads/main' && needs.publish.outputs.digests != ''",
      "if: github.ref == 'refs/heads/main' || needs.publish.outputs.digests != ''", "test_pipeline"),
-    ("the dispatch token can open pull requests", IMAGES,
-     "          permission-contents: write\n",
-     "          permission-contents: write\n          permission-pull-requests: write\n", "test_pipeline"),
+    ("the dispatch token can write Cloud repository contents", IMAGES,
+     "          permission-actions: write\n",
+     "          permission-actions: write\n          permission-contents: write\n", "test_pipeline"),
+    ("the hand-off dispatches a workflow off main", IMAGES,
+     "-f ref=main", "-f ref=unreviewed", "test_pipeline"),
     ("the hand-off runs code from the repository", IMAGES,
      "    environment: production\n    permissions: {}\n    steps:\n",
      "    environment: production\n    permissions: {}\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n",
@@ -90,8 +104,11 @@ MUTATIONS = [
     ("the merge train forgets a CI job", TRAIN, f"REQUIRED_JOBS: {REQUIRED}", f"REQUIRED_JOBS: {FEWER}",
      "test_pipeline"),
     ("CI skips some pull requests", CI,
-     "    types: [opened, reopened, synchronize, ready_for_review]\n",
-     "    types: [opened, reopened, synchronize, ready_for_review]\n    paths: ['crates/**']\n", "test_pipeline"),
+     "    types: [opened, reopened, synchronize]\n",
+     "    types: [opened, reopened, synchronize]\n    paths: ['crates/**']\n", "test_pipeline"),
+    ("CI reruns when an unchanged draft is marked ready", CI,
+     "    types: [opened, reopened, synchronize]\n",
+     "    types: [opened, reopened, synchronize, ready_for_review]\n", "test_pipeline"),
     ("the gate judges the commit CI ran on instead of the certificate's", IMAGES,
      "          SHA: ${{ github.sha }}\n          DEPLOY_WORKFLOW",
      "          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}\n          DEPLOY_WORKFLOW", "test_pipeline"),
@@ -132,8 +149,10 @@ def copy():
     for part in (".github", "scripts", "deploy"):
         shutil.copytree(ROOT / part, scratch / part, ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copy(ROOT / "rust-toolchain.toml", scratch / "rust-toolchain.toml")
-    (scratch / "docs").mkdir()
-    shutil.copy(ROOT / "docs" / "deployment.md", scratch / "docs" / "deployment.md")
+    shutil.copytree(ROOT / "docs" / "decisions", scratch / "docs" / "decisions")
+    for crate in ("qed-core", "qed-verify"):
+        (scratch / "crates" / crate).mkdir(parents=True)
+        shutil.copy(ROOT / "crates" / crate / "Cargo.toml", scratch / "crates" / crate / "Cargo.toml")
     return scratch
 
 

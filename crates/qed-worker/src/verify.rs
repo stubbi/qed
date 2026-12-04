@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use qed_core::db::{jobs, record, registry, runs};
@@ -18,7 +19,7 @@ use crate::app::App;
 pub struct DbObserver {
     pool: PgPool,
     run: Uuid,
-    seq: tokio::sync::Mutex<std::collections::HashMap<u32, i32>>,
+    seq: tokio::sync::Mutex<std::collections::HashMap<u32, Option<i32>>>,
 }
 
 #[async_trait]
@@ -31,14 +32,31 @@ impl Observer for DbObserver {
 
     async fn step_log(&self, idx: u32, chunk: &[u8]) {
         let seq = {
-            let mut m = self.seq.lock().await;
-            let s = m.entry(idx).or_insert(0);
-            *s += 1;
-            *s
+            let mut steps = self.seq.lock().await;
+            let Some(seq) = steps.entry(idx).or_insert(Some(0)).as_mut() else {
+                return;
+            };
+            *seq += 1;
+            *seq
         };
-        if let Err(e) = runs::append_log(&self.pool, self.run, idx, seq, chunk).await {
-            tracing::warn!(run = %self.run, error = %e, "could not record live log text");
+        let store = runs::append_log(&self.pool, self.run, idx, seq, chunk);
+        match tokio::time::timeout(Duration::from_secs(2), store).await {
+            Ok(Ok(true)) => return,
+            Ok(Ok(false)) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(run = %self.run, step = idx, %error, "could not record live log text");
+            }
+            Err(_) => {
+                tracing::warn!(run = %self.run, step = idx, "live log write timed out");
+            }
         }
+        // Keep hashing and capturing the final log even when live storage fills or faults.
+        self.seq.lock().await.insert(idx, None);
+    }
+
+    async fn step_log_truncated(&self, idx: u32) {
+        let mark = runs::mark_live_log_truncated(&self.pool, self.run, idx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), mark).await;
     }
 
     async fn step_finished(&self, step: &StepRecord) {

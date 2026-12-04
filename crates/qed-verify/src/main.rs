@@ -1,6 +1,6 @@
 //! `qed-verify`: run a verification here, or as a witness, or build a toolchain's reference table.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 
@@ -301,12 +301,15 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             });
         }
         Cmd::Reference { env, out, sandbox } => {
-            let env = Environment::load(&env)?;
+            let env = Environment::read(&env)?;
             let sandbox = sandbox_of(&sandbox)?;
             let dir = PathBuf::from("/var/tmp").join(format!("qed-ref-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir)?;
             std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
             let file = dir.join("reference.ndjson");
+            let mut mounts = vec![env.toolchain_dir.clone()];
+            mounts.extend(env.read_only.iter().cloned());
+            mounts.extend(env.exporter.parent().map(Path::to_path_buf));
             let cmd = qed_verify::local::Command {
                 argv: vec![
                     env.exporter.display().to_string(),
@@ -325,7 +328,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     ("LEAN_ABORT_ON_PANIC".into(), "1".into()),
                 ],
                 cwd: PathBuf::from("/tmp"),
-                ro: env.mounts(),
+                ro: mounts,
                 rw: vec![],
                 stdout_to: Some(file.clone()),
                 network: false,

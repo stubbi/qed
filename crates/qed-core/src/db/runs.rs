@@ -67,18 +67,75 @@ pub async fn step_started(
     Ok(())
 }
 
+// Keep the live prefix in PostgreSQL only until the final capped blob is available. The
+// chunk limit also bounds row and query overhead when the process emits many small writes.
+const LIVE_LOG_BYTE_CAP: i64 = crate::blob::LOG_HEAD_CAP as i64;
+pub(crate) const LIVE_LOG_CHUNK_CAP: i32 = 1024;
+
+/// Return whether the chunk was recorded. When the prefix fills, the caller can stop sending it
+/// to PostgreSQL. The verifier still drains the whole stream for the final log and its hash.
 pub async fn append_log(
     pool: &PgPool,
     run: Uuid,
     idx: u32,
     seq: i32,
     data: &[u8],
-) -> anyhow::Result<()> {
-    sqlx::query("insert into run_log_chunks (run_id, step_idx, seq, data) values ($1, $2, $3, $4) on conflict do nothing")
+) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
+    // Serialize the budget and duplicate check for this step. A retried sequence is
+    // resolved against committed chunks after the row lock is acquired.
+    let budget: Option<(i64, bool)> = sqlx::query_as(
+        "select coalesce(log_stored_bytes, 0), coalesce(log_truncated, false)
+         from run_steps where run_id = $1 and idx = $2 and state = 'running' for update",
+    )
+    .bind(run)
+    .bind(idx as i32)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((stored, truncated)) = budget else {
+        return Ok(false);
+    };
+    let exists: bool = sqlx::query_scalar(
+        "select exists(select 1 from run_log_chunks where run_id = $1 and step_idx = $2 and seq = $3)",
+    )
+    .bind(run)
+    .bind(idx as i32)
+    .bind(seq)
+    .fetch_one(&mut *tx)
+    .await?;
+    if exists || truncated {
+        tx.commit().await?;
+        return Ok(exists);
+    }
+
+    let total = stored.saturating_add(data.len() as i64);
+    let fits = total <= LIVE_LOG_BYTE_CAP && (1..=LIVE_LOG_CHUNK_CAP).contains(&seq);
+    if fits {
+        sqlx::query(
+            "insert into run_log_chunks (run_id, step_idx, seq, data) values ($1, $2, $3, $4)",
+        )
         .bind(run)
         .bind(idx as i32)
         .bind(seq)
         .bind(data)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query("update run_steps set log_stored_bytes = $3, log_truncated = $4 where run_id = $1 and idx = $2")
+        .bind(run)
+        .bind(idx as i32)
+        .bind(if fits { total } else { stored })
+        .bind(!fits)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(fits)
+}
+
+pub async fn mark_live_log_truncated(pool: &PgPool, run: Uuid, idx: u32) -> anyhow::Result<()> {
+    sqlx::query("update run_steps set log_truncated = true where run_id = $1 and idx = $2 and state = 'running'")
+        .bind(run)
+        .bind(idx as i32)
         .execute(pool)
         .await?;
     Ok(())
@@ -87,6 +144,14 @@ pub async fn append_log(
 /// Record a finished step. Once its log is in the blob store, its live chunks go.
 pub async fn step_finished(pool: &PgPool, run: Uuid, s: &StepRecord) -> anyhow::Result<()> {
     let log = s.log.as_ref();
+    let incomplete = s.outputs.get("log_incomplete").and_then(|v| v.as_bool()) == Some(true);
+    let truncated = incomplete
+        .then_some(true)
+        .or_else(|| log.map(|l| l.truncated));
+    let stream_sha256 = log
+        .filter(|_| !incomplete)
+        .map(|l| l.stream_sha256.as_str())
+        .filter(|s| !s.is_empty());
     sqlx::query(
         "insert into run_steps (run_id, idx, name, kind, state, command, image, sandbox, started_at, finished_at, wall_ms, cpu_ms,
                                 peak_memory_bytes, exit_code, signal, verdict, counts, reason, log_sha256, log_bytes,
@@ -97,7 +162,8 @@ pub async fn step_finished(pool: &PgPool, run: Uuid, s: &StepRecord) -> anyhow::
              wall_ms = excluded.wall_ms, cpu_ms = excluded.cpu_ms, peak_memory_bytes = excluded.peak_memory_bytes,
              exit_code = excluded.exit_code, signal = excluded.signal, verdict = excluded.verdict, counts = excluded.counts,
              reason = excluded.reason, log_sha256 = excluded.log_sha256, log_bytes = excluded.log_bytes,
-             log_stored_bytes = excluded.log_stored_bytes, log_truncated = excluded.log_truncated,
+             log_stored_bytes = coalesce(excluded.log_stored_bytes, run_steps.log_stored_bytes),
+             log_truncated = coalesce(excluded.log_truncated, run_steps.log_truncated),
              log_stream_sha256 = excluded.log_stream_sha256, outputs = excluded.outputs",
     )
     .bind(run)
@@ -120,8 +186,8 @@ pub async fn step_finished(pool: &PgPool, run: Uuid, s: &StepRecord) -> anyhow::
     .bind(log.map(|l| l.sha256.clone()))
     .bind(log.map(|l| l.bytes as i64))
     .bind(log.map(|l| l.stored_bytes as i64))
-    .bind(log.map(|l| l.truncated))
-    .bind(log.map(|l| l.stream_sha256.clone()))
+    .bind(truncated)
+    .bind(stream_sha256)
     .bind(serde_json::to_value(&s.outputs)?)
     .execute(pool)
     .await?;
@@ -166,4 +232,59 @@ pub async fn live_log(
     rows.iter()
         .map(|r| Ok((r.try_get("seq")?, r.try_get("data")?)))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn live_log_has_atomic_byte_and_chunk_limits() -> anyhow::Result<()> {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return Ok(());
+        };
+        let run = Uuid::new_v4();
+        sqlx::query("insert into environments (id, toolchain) values ('log-test', 'test')")
+            .execute(&pool)
+            .await?;
+        create_run(&pool, run, None, None, "project", "qed", "log-test").await?;
+        step_started(&pool, run, 0, "build:test", StepKind::Build, &[]).await?;
+
+        let prefix = vec![b'x'; LIVE_LOG_BYTE_CAP as usize - 1];
+        assert!(append_log(&pool, run, 0, 1, &prefix).await?);
+        assert!(append_log(&pool, run, 0, 1, &prefix).await?);
+        let (second, third) = tokio::join!(
+            append_log(&pool, run, 0, 2, b"y"),
+            append_log(&pool, run, 0, 3, b"z"),
+        );
+        assert_ne!(second?, third?);
+        assert!(!append_log(&pool, run, 0, 4, b"more").await?);
+        let (bytes, truncated): (i64, bool) = sqlx::query_as(
+            "select log_stored_bytes, log_truncated from run_steps where run_id = $1 and idx = 0",
+        )
+        .bind(run)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(bytes, LIVE_LOG_BYTE_CAP);
+        assert!(truncated);
+        let chunks = live_log(&pool, run, 0, 0).await?;
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|(_, data)| data.len() as i64)
+                .sum::<i64>(),
+            LIVE_LOG_BYTE_CAP
+        );
+
+        step_started(&pool, run, 1, "build:test", StepKind::Build, &[]).await?;
+        assert!(append_log(&pool, run, 1, LIVE_LOG_CHUNK_CAP, b"last").await?);
+        assert!(!append_log(&pool, run, 1, LIVE_LOG_CHUNK_CAP + 1, b"extra").await?);
+        assert_eq!(
+            live_log(&pool, run, 1, 0).await?,
+            [(LIVE_LOG_CHUNK_CAP, b"last".to_vec())]
+        );
+        Ok(())
+    }
 }
