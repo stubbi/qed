@@ -70,48 +70,178 @@ jobs:
           cargo fmt --all --check
           scripts/install-ci-tools.sh cargo-deny
 
-      - name: Prepare Lean and run the Rust checks
+      - name: Check Linux prerequisites and sandbox
+        run: |
+          base="$(realpath "$RUNNER_TEMP")/qed"
+          mkdir -p "$base"/{lean,envs,tools}
+          mkdir "$base/cargo-target"
+          printf 'CARGO_TARGET_DIR=%s\n' "$base/cargo-target" >>"$GITHUB_ENV"
+          df -h "$PWD" "$RUNNER_TEMP"
+          free -m
+          sudo -n apt-get update
+          sudo -n apt-get install -y --no-install-recommends bubblewrap slirp4netns
+          command -v bwrap slirp4netns setpriv zstd sha256sum
+          test -x /usr/bin/google-chrome
+          sudo -n bwrap --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try \
+            --unshare-net --die-with-parent --new-session --ro-bind / / --dev /dev --proc /proc \
+            --chdir / --clearenv -- /usr/bin/setpriv --reuid=65534 --regid=65534 \
+            --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all -- /bin/true
+
+      - name: Lint the Rust workspace
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          du -sh "$CARGO_TARGET_DIR"
+          df -h "$PWD" "$RUNNER_TEMP"
+          free -m
+
+      - name: Test the Rust workspace
+        run: |
+          cargo test --workspace --locked
+          du -sh "$CARGO_TARGET_DIR"
+          df -h "$PWD" "$RUNNER_TEMP"
+          free -m
+
+      - name: Check licences and advisories
+        run: cargo deny --locked check
+
+      - name: Build the site and verifier test targets
         run: |
           base="$RUNNER_TEMP/qed"
-          mkdir -p "$base"/{lean,envs,tools}
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap slirp4netns
-          test -x /usr/bin/google-chrome
+          cargo build --locked -p qed-verify -p qed-web --bins
+          cargo test --locked -p qed-verify --test attacks --test statements --no-run --message-format=json \
+            >"$base/lean-test-targets.jsonl"
+          du -sh "$CARGO_TARGET_DIR"
+          df -h "$PWD" "$RUNNER_TEMP"
+          free -m
 
-          prepare_lean() {
-            for pin in \
-              4.33.1:890afd185370f85666025b883914ab4f4b339136f8c96167b69cfb62aecaf235 \
-              4.36.0:2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
-            do
-              version="${pin%%:*}"
-              checksum="${pin#*:}"
-              archive="$base/lean-$version.tar.zst"
-              curl -fsSL --retry 3 --max-time 180 -o "$archive" \
-                "https://github.com/leanprover/lean4/releases/download/v$version/lean-$version-linux.tar.zst"
-              echo "$checksum  $archive" | sha256sum -c -
-              mkdir -p "$base/lean/v$version"
-              tar --zstd -xf "$archive" -C "$base/lean/v$version" --strip-components=1
-              rm -f "$archive"
-            done
+      - name: Check the fixture site at 390 and 1280 pixels
+        env:
+          QED_BASE_URL: http://127.0.0.1:8791
+          QED_HTTP: 127.0.0.1:8791
+        run: |
+          base="$RUNNER_TEMP/qed"
+          python3 -m venv "$base/browser"
+          "$base/browser/bin/python" -I -m pip install --disable-pip-version-check "playwright==1.51.0"
+          npm install --prefix "$base/browser" --ignore-scripts --no-audit --no-fund --save-exact axe-core@4.10.3
+          "$CARGO_TARGET_DIR/debug/qed-seed" --reset
+          "$CARGO_TARGET_DIR/debug/qed-web" >"$base/site.log" 2>&1 &
+          site_pid=$!
+          trap 'kill "$site_pid" 2>/dev/null || true' EXIT
+          if ! curl -fsS --retry 30 --retry-connrefused --retry-delay 1 --max-time 2 "$QED_BASE_URL/api/v1/status" >/dev/null; then
+            cat "$base/site.log"
+            exit 1
+          fi
+          "$base/browser/bin/python" -I crates/qed-web/tests/e2e/check_site.py \
+            "$QED_BASE_URL" "$base/screenshots" "$base/browser/node_modules/axe-core/axe.min.js" --quick
+          screenshot_count="$(find "$base/screenshots" -type f -name '*.png' | wc -l)"
+          if [ "$screenshot_count" -ne 128 ]; then
+            echo "Expected 128 screenshots, got $screenshot_count" >&2
+            exit 1
+          fi
 
-            clone_at() {
-              git init -q "$3"
-              git -C "$3" fetch --depth 1 "$1" "$2"
-              git -C "$3" checkout --detach -q FETCH_HEAD
-              test "$(git -C "$3" rev-parse HEAD)" = "$2"
-            }
+      - name: Retain Lean check binaries and free the Cargo target
+        run: |
+          du -sh "$CARGO_TARGET_DIR"
+          df -h "$PWD" "$RUNNER_TEMP"
+          python3 -I - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import shutil
 
-            clone_at https://github.com/leanprover/lean4export \
-              15f6055e299ad5b89345e533cc2192f4cc00f659 "$base/lean4export"
-            clone_at https://github.com/digama0/lean4lean \
-              61ff34ddcc852e9cec61a73f3e688b6b2011b78e "$base/lean4lean"
-            PATH="$base/lean/v4.33.1/bin:$PATH" sh deploy/lean/build.sh \
-              leanprover/lean4:v4.33.1 "$base/tools/v4.33.1" "$base/lean4export"
-            PATH="$base/lean/v4.36.0/bin:$PATH" sh deploy/lean/build.sh \
-              leanprover/lean4:v4.36.0 "$base/tools/v4.36.0"
-            (cd "$base/lean4lean" && PATH="$base/lean/v4.33.1/bin:$PATH" lake build lean4lean)
+          base = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True) / "qed"
+          target = Path(os.environ["CARGO_TARGET_DIR"])
+          if target != base / "cargo-target" or target.resolve(strict=True) != target or not target.is_dir():
+              raise SystemExit(f"Refusing to remove unexpected Cargo target: {target}")
+          suite_names = {"attacks", "statements"}
+          suite_paths = {}
+          test_sources = Path.cwd() / "crates/qed-verify/tests"
+          for line in (base / "lean-test-targets.jsonl").read_text().splitlines():
+              entry = json.loads(line)
+              if entry["reason"] != "compiler-artifact" or entry["target"]["kind"] != ["test"]:
+                  continue
+              name = entry["target"]["name"]
+              if name not in suite_names:
+                  continue
+              if (name in suite_paths or not entry["profile"]["test"]
+                      or Path(entry["target"]["src_path"]).resolve(strict=True) != test_sources / f"{name}.rs"):
+                  raise SystemExit(f"Unexpected Cargo test artifact: {name}")
+              suite_paths[name] = Path(entry["executable"])
+          if set(suite_paths) != suite_names:
+              raise SystemExit("Cargo did not report both required test executables")
 
-            python3 -I - "$base" ../review-records/test-envs <<'PY'
+          binaries = {"qed-verify": target / "debug/qed-verify", **suite_paths}
+          for name, source in binaries.items():
+              parent = target / ("debug" if name == "qed-verify" else "debug/deps")
+              if (source.parent != parent or source.resolve(strict=True) != source
+                      or not source.is_file() or not os.access(source, os.X_OK)):
+                  raise SystemExit(f"Unexpected executable path for {name}: {source}")
+
+          def sha256(path):
+              with path.open("rb") as fd:
+                  return hashlib.file_digest(fd, "sha256").hexdigest()
+
+          retained = base / "lean-bins"
+          retained.mkdir(mode=0o755)
+          checksums = []
+          for name, source in sorted(binaries.items()):
+              destination = retained / name
+              checksum = sha256(source)
+              shutil.copyfile(source, destination)
+              destination.chmod(0o755)
+              if sha256(destination) != checksum:
+                  raise SystemExit(f"Checksum mismatch after retaining {name}")
+              checksums.append(f"{checksum}  {name}\n")
+          (retained / "SHA256SUMS").write_text("".join(checksums))
+          shutil.rmtree(target)
+          PY
+          (cd "$RUNNER_TEMP/qed/lean-bins" && sha256sum --check SHA256SUMS)
+          df -h "$PWD" "$RUNNER_TEMP"
+          free -m
+
+      - name: Prepare pinned Lean tools and core environments
+        run: |
+          base="$RUNNER_TEMP/qed"
+          df -h "$base"
+          free -m
+          for pin in \
+            4.33.1:890afd185370f85666025b883914ab4f4b339136f8c96167b69cfb62aecaf235 \
+            4.36.0:2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+          do
+            version="${pin%%:*}"
+            checksum="${pin#*:}"
+            archive="$base/lean-$version.tar.zst"
+            printf "Preparing Lean %s\n" "$version"
+            curl -fsSL --retry 3 --max-time 180 -o "$archive" \
+              "https://github.com/leanprover/lean4/releases/download/v$version/lean-$version-linux.tar.zst"
+            echo "$checksum  $archive" | sha256sum -c -
+            mkdir -p "$base/lean/v$version"
+            tar --zstd -xf "$archive" -C "$base/lean/v$version" --strip-components=1
+            rm -f "$archive"
+            "$base/lean/v$version/bin/lean" --version
+            du -sh "$base/lean/v$version"
+            df -h "$base"
+          done
+
+          clone_at() {
+            git init -q "$3"
+            git -C "$3" fetch --depth 1 "$1" "$2"
+            git -C "$3" checkout --detach -q FETCH_HEAD
+            test "$(git -C "$3" rev-parse HEAD)" = "$2"
+          }
+
+          clone_at https://github.com/leanprover/lean4export \
+            15f6055e299ad5b89345e533cc2192f4cc00f659 "$base/lean4export"
+          clone_at https://github.com/digama0/lean4lean \
+            61ff34ddcc852e9cec61a73f3e688b6b2011b78e "$base/lean4lean"
+          PATH="$base/lean/v4.33.1/bin:$PATH" sh deploy/lean/build.sh \
+            leanprover/lean4:v4.33.1 "$base/tools/v4.33.1" "$base/lean4export"
+          PATH="$base/lean/v4.36.0/bin:$PATH" sh deploy/lean/build.sh \
+            leanprover/lean4:v4.36.0 "$base/tools/v4.36.0"
+          (cd "$base/lean4lean" && PATH="$base/lean/v4.33.1/bin:$PATH" lake build lean4lean)
+
+          python3 -I - "$base" ../review-records/test-envs <<'PY'
           import json
           from pathlib import Path
           import sys
@@ -144,89 +274,47 @@ jobs:
                   assert sum(kernel["counts"] for kernel in env["kernels"]) == 6
               (base / "envs" / name).write_text(json.dumps(env))
           PY
-          }
+          du -sh "$base"/lean "$base"/tools
+          df -h "$base"
+          free -m
 
-          prepare_lean >"$base/lean-setup.log" 2>&1 &
-          lean_pid=$!
-          trap 'kill "$lean_pid" 2>/dev/null || true' EXIT
-
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo test --workspace --locked
-          cargo deny --locked check
-          cargo build --locked -p qed-verify -p qed-web --bins
-          cargo test --locked -p qed-verify --test attacks --test statements --no-run --message-format=json \
-            >"$base/lean-test-targets.jsonl"
-          lean_status=0
-          wait "$lean_pid" || lean_status=$?
-          trap - EXIT
-          cat "$base/lean-setup.log"
-          test "$lean_status" -eq 0
-
-      - name: Check the fixture site at 390 and 1280 pixels
-        env:
-          QED_BASE_URL: http://127.0.0.1:8791
-          QED_HTTP: 127.0.0.1:8791
+      - name: Prepare the Lean suite launcher
         run: |
           base="$RUNNER_TEMP/qed"
-          python3 -m venv "$base/browser"
-          "$base/browser/bin/python" -I -m pip install --disable-pip-version-check "playwright==1.51.0"
-          npm install --prefix "$base/browser" --ignore-scripts --no-audit --no-fund --save-exact axe-core@4.10.3
-          target/debug/qed-seed --reset
-          target/debug/qed-web >"$base/site.log" 2>&1 &
-          site_pid=$!
-          trap 'kill "$site_pid" 2>/dev/null || true' EXIT
-          if ! curl -fsS --retry 30 --retry-connrefused --retry-delay 1 --max-time 2 "$QED_BASE_URL/api/v1/status" >/dev/null; then
-            cat "$base/site.log"
-            exit 1
-          fi
-          "$base/browser/bin/python" -I crates/qed-web/tests/e2e/check_site.py \
-            "$QED_BASE_URL" "$base/screenshots" "$base/browser/node_modules/axe-core/axe.min.js" --quick
-          screenshot_count="$(find "$base/screenshots" -type f -name '*.png' | wc -l)"
-          if [ "$screenshot_count" -ne 128 ]; then
-            echo "Expected 128 screenshots, got $screenshot_count" >&2
-            exit 1
-          fi
-
-      - name: Run the corpus and statement tests in bubblewrap
-        run: |
+          cat >"$base/run-lean-suites" <<'QED_BASH'
+          set -euo pipefail
           base="$RUNNER_TEMP/qed"
-          python3 -I - "$base" <<'PY'
-          import json
-          from pathlib import Path
-          import sys
+          version="$1"
+          bin="$base/lean-bins"
+          (cd "$bin" && sha256sum --check SHA256SUMS)
+          df -h "$PWD" "$base"
+          free -m
+          env_file="$base/envs/env-test-v$version-core.json"
+          reference="$base/envs/reference-v$version.json"
+          sudo -n "$bin/qed-verify" reference --sandbox bwrap --env "$env_file" --out "$reference"
+          test -s "$reference"
 
-          base = Path(sys.argv[1])
-          suites = {}
-          for line in (base / "lean-test-targets.jsonl").read_text().splitlines():
-              entry = json.loads(line)
-              if entry["reason"] == "compiler-artifact" and entry["target"]["kind"] == ["test"]:
-                  name = entry["target"]["name"]
-                  if name in ("attacks", "statements"):
-                      suites[name] = entry["executable"]
-          assert sorted(suites) == ["attacks", "statements"]
-          for name, executable in suites.items():
-              assert Path(executable).is_file()
-              (base / f"{name}.bin").write_text(executable)
-          PY
-          for version in 4.33.1 4.36.0; do
-            env_file="$base/envs/env-test-v$version-core.json"
-            reference="$base/envs/reference-v$version.json"
-            sudo -n "$PWD/target/debug/qed-verify" reference --sandbox bwrap --env "$env_file" --out "$reference"
-            test -s "$reference"
-
-            for suite in attacks statements; do
-              log="$base/$version-$suite.log"
-              sudo -n env "QED_TEST_ENV=$env_file" "$(cat "$base/$suite.bin")" \
-                --nocapture --test-threads=1 2>&1 | tee "$log"
-              if grep -E 'QED_TEST_ENV not set; skipped| has no comparator; skipped' "$log"; then
-                echo "Missing Lean coverage in $version $suite" >&2
-                exit 1
-              fi
-              if [ "$suite" = attacks ]; then
-                grep -F '61 passed; 0 failed; 0 ignored' "$log"
-              else
-                grep -F '1 passed; 0 failed; 0 ignored' "$log"
-                grep -F '57 statements read back as the same term' "$log"
-              fi
-            done
+          for suite in attacks statements; do
+            log="$base/$version-$suite.log"
+            sudo -n env "QED_TEST_ENV=$env_file" "QED_VERIFY_BIN=$bin/qed-verify" "$bin/$suite" \
+              --nocapture --test-threads=1 2>&1 | tee "$log"
+            if grep -E 'QED_TEST_ENV not set; skipped| has no comparator; skipped' "$log"; then
+              echo "Missing Lean coverage in $version $suite" >&2
+              exit 1
+            fi
+            if [ "$suite" = attacks ]; then
+              grep -F '61 passed; 0 failed; 0 ignored' "$log"
+            else
+              grep -F '1 passed; 0 failed; 0 ignored' "$log"
+              grep -F '57 statements read back as the same term' "$log"
+            fi
           done
+          df -h "$PWD" "$base"
+          free -m
+          QED_BASH
+
+      - name: Run the Lean 4.33.1 corpus and statement tests in bubblewrap
+        run: bash "$RUNNER_TEMP/qed/run-lean-suites" 4.33.1
+
+      - name: Run the Lean 4.36.0 corpus and statement tests in bubblewrap
+        run: bash "$RUNNER_TEMP/qed/run-lean-suites" 4.36.0
