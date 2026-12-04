@@ -81,32 +81,62 @@ pub async fn append_log(
     seq: i32,
     data: &[u8],
 ) -> anyhow::Result<bool> {
-    let written = sqlx::query(
-        "with reserved as (
-             update run_steps set
-                 log_stored_bytes = case
-                     when $3 <= $6 and coalesce(log_stored_bytes, 0) + octet_length($4::bytea) <= $5
-                     then coalesce(log_stored_bytes, 0) + octet_length($4::bytea)
-                     else coalesce(log_stored_bytes, 0)
-                 end,
-                 log_truncated = $3 > $6 or coalesce(log_stored_bytes, 0) + octet_length($4::bytea) > $5
-             where run_id = $1 and idx = $2 and state = 'running'
-                 and not coalesce(log_truncated, false)
-             returning log_truncated
-         )
-         insert into run_log_chunks (run_id, step_idx, seq, data)
-         select $1, $2, $3, $4 from reserved where not log_truncated
-         on conflict do nothing",
+    let mut tx = pool.begin().await?;
+    // Serialize the budget and duplicate check for this step. A retried sequence is
+    // resolved against committed chunks after the row lock is acquired.
+    let budget: Option<(i64, bool)> = sqlx::query_as(
+        "select coalesce(log_stored_bytes, 0), coalesce(log_truncated, false)
+         from run_steps where run_id = $1 and idx = $2 and state = 'running' for update",
+    )
+    .bind(run)
+    .bind(idx as i32)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((stored, truncated)) = budget else {
+        return Ok(false);
+    };
+    let exists: bool = sqlx::query_scalar(
+        "select exists(select 1 from run_log_chunks where run_id = $1 and step_idx = $2 and seq = $3)",
     )
     .bind(run)
     .bind(idx as i32)
     .bind(seq)
-    .bind(data)
-    .bind(LIVE_LOG_BYTE_CAP)
-    .bind(LIVE_LOG_CHUNK_CAP)
-    .execute(pool)
+    .fetch_one(&mut *tx)
     .await?;
-    Ok(written.rows_affected() != 0)
+    if exists || truncated {
+        tx.commit().await?;
+        return Ok(exists);
+    }
+
+    let total = stored.saturating_add(data.len() as i64);
+    let fits = total <= LIVE_LOG_BYTE_CAP && seq <= LIVE_LOG_CHUNK_CAP;
+    if fits {
+        sqlx::query("insert into run_log_chunks (run_id, step_idx, seq, data) values ($1, $2, $3, $4)")
+            .bind(run)
+            .bind(idx as i32)
+            .bind(seq)
+            .bind(data)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("update run_steps set log_stored_bytes = $3, log_truncated = $4 where run_id = $1 and idx = $2")
+        .bind(run)
+        .bind(idx as i32)
+        .bind(if fits { total } else { stored })
+        .bind(!fits)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(fits)
+}
+
+pub async fn mark_live_log_truncated(pool: &PgPool, run: Uuid, idx: u32) -> anyhow::Result<()> {
+    sqlx::query("update run_steps set log_truncated = true where run_id = $1 and idx = $2 and state = 'running'")
+        .bind(run)
+        .bind(idx as i32)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 /// Record a finished step. Once its log is in the blob store, its live chunks go.
@@ -212,6 +242,7 @@ mod tests {
         step_started(&pool, run, 0, "build:test", StepKind::Build, &[]).await?;
 
         let prefix = vec![b'x'; LIVE_LOG_BYTE_CAP as usize - 1];
+        assert!(append_log(&pool, run, 0, 1, &prefix).await?);
         assert!(append_log(&pool, run, 0, 1, &prefix).await?);
         let (second, third) = tokio::join!(
             append_log(&pool, run, 0, 2, b"y"),
