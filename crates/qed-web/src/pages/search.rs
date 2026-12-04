@@ -176,18 +176,15 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
             (vec![], String::new(), None)
         } else if !text.trim().is_empty() {
             let r = search::search(&st.db, &text, &filters, after.as_deref().and_then(search::SearchKey::decode), PAGE).await?;
+            let kind = if has_native { "imported theorem" } else { "verified theorem" };
             let count = if r.capped {
-                format!("More than {} verified theorems match. Add a word, or choose a project or a field, to narrow them.", util::n(search::MATCH_CAP))
+                format!("More than {} {kind}s match. Add a word, or choose a project or a field, to narrow them.", util::n(search::MATCH_CAP))
             } else if r.partial && r.total > 0 {
-                format!("No verified theorem matches every word. {} match some of them.", util::n(r.total))
+                format!("No {kind} matches every word. {} match some of them.", util::n(r.total))
             } else if r.total == 0 && first_page {
-                if has_native {
-                    "No imported theorem matches.".to_string()
-                } else {
-                    "No verified theorem matches.".to_string()
-                }
+                format!("No {kind} matches.")
             } else {
-                format!("{} verified theorem{} match{}.", util::n(r.total), if r.total == 1 { "" } else { "s" }, if r.total == 1 { "es" } else { "" })
+                format!("{} {kind}{} match{}.", util::n(r.total), if r.total == 1 { "" } else { "s" }, if r.total == 1 { "es" } else { "" })
             };
             (r.rows, count, r.next.map(|k| k.encode()))
         } else if searched {
@@ -255,6 +252,17 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         }
         let native_next = native.as_ref().and_then(|page| page.next)
             .map(|key| format!("{base}&native_after={}", util::q(&key.encode())));
+        let count = if has_native {
+            let shown = native.as_ref().map_or(0, |page| page.proofs.len()) as i64;
+            let shown = util::plural(shown, "published QED proof", "published QED proofs");
+            if count.is_empty() {
+                format!("{shown} on this page.")
+            } else {
+                format!("{count} {shown} on this page.")
+            }
+        } else {
+            count
+        };
         let results = Results {
             searched,
             count,

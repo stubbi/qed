@@ -31,26 +31,36 @@ pub async fn search(
     after: Option<SearchKey>,
     limit: i64,
 ) -> Result<Page, sqlx::Error> {
-    let terms = query_terms(&query.replace('-', " "));
-    if terms.is_empty() {
+    let query = query.trim();
+    if query.is_empty() {
         return Ok(Page {
             proofs: Vec::new(),
             next: None,
         });
     }
-    // Exclude withdrawn results before finding the bounded set to rank. Read the displayed
-    // statement from the exact frozen release, and fetch details only for the requested page.
+    let terms = query_terms(&query.replace('-', " "));
+    // Use the same eligibility query for both lanes. The name index finds exact matches even
+    // for symbolic names or when the word search reaches its cap. Read details from the
+    // frozen release only after selecting the page.
     let mut proofs: Vec<Proof> = sqlx::query_as(
-        "with terms as (select to_tsquery('simple', $1) as query),
-         matches as materialized (
-           select i.id, i.release_id, i.ordinal, i.name, i.status,
-                  ts_rank(i.document, t.query)::double precision +
-                  case when i.name = $2 then 1.0 else 0.0 end as score
+        "with terms as (select to_tsquery('simple', nullif($1, '')) as query),
+         eligible as not materialized (
+           select i.id, i.release_id, i.ordinal, i.name, i.status, i.document
            from native_proof_search i
-           join native_public_releases r on r.id = i.release_id cross join terms t
-           where i.document @@ t.query and not r.withdrawn
-             and ($3::text is null or i.status = $3)
-           limit $4
+           join native_public_releases r on r.id = i.release_id
+           where not r.withdrawn and ($3::text is null or i.status = $3)
+         ), exact as materialized (
+           select id, release_id, ordinal, name, status, 1::double precision as score
+           from eligible where md5(name) = md5($2) and name = $2 order by id limit $4
+         ), by_words as materialized (
+           select e.id from eligible e cross join terms t
+           where e.document @@ t.query and e.name <> $2 order by e.id limit $4
+         ), matches as (
+           select * from exact
+           union all
+           select w.id, w.release_id, w.ordinal, w.name, w.status,
+                  ts_rank(w.document, t.query, 32)::double precision
+           from by_words b join native_proof_search w on w.id = b.id cross join terms t
          ), page as (
            select * from matches
            where $5::double precision is null or score < $5 or (score = $5 and id > $6)
@@ -62,7 +72,7 @@ pub async fn search(
          order by p.score desc, p.id",
     )
     .bind(all_words(&terms))
-    .bind(query.trim())
+    .bind(query)
     .bind(status)
     .bind(MATCH_CAP)
     .bind(after.map(|key| key.score))

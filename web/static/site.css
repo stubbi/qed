@@ -195,6 +195,7 @@ th:last-child, td:last-child { padding-right: 0; }
 /* ---- theorem lists ---- */
 .tlist { list-style: none; padding: 0; margin: 0; }
 .tlist > li { border-bottom: 1px solid var(--rule); padding: 11px 0 12px; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 12px; }
+.tlist.native-results > li { grid-template-columns: minmax(0, 1fr); }
 .tlist > li:first-child { border-top: 1px solid var(--ink); }
 .tlist .strip { margin-top: 5px; grid-row: span 4; }
 .tlist .tt { font: italic 400 15.5px/1.4 var(--display); color: var(--ink-2); }

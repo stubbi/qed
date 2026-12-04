@@ -10,6 +10,8 @@ create table native_proof_search (
 );
 
 create index native_proof_search_document on native_proof_search using gin (document);
+-- Index the digest so even long Lean names fit. Search also compares the full name.
+create index native_proof_search_exact on native_proof_search (md5(name), id);
 
 create function native_proof_search_entries(account_text text, project_text text, results jsonb)
 returns table (ordinal bigint, name text, status text, document tsvector)
