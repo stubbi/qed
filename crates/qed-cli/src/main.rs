@@ -8,12 +8,21 @@ use clap::{Args, Parser, Subcommand};
 use qed_source::{
     Citation, MAX_SOURCE_BYTES, Revision, SOURCE_FILE, https_url, read_limited, validate_toolchain,
 };
-use tempfile::TempDir;
+use tempfile::{NamedTempFile, TempDir};
 
 const MAX_TOOLCHAIN_BYTES: usize = 128;
+const TOOLCHAIN_FILE: &str = "lean-toolchain";
+const TOOLCHAIN_HINT: &str =
+    "Pass --toolchain with a pinned release such as leanprover/lean4:v4.36.0.";
+const EXAMPLES: &str = "\
+Examples
+  qed init --toolchain leanprover/lean4:v4.36.0
+  qed snapshot Proof.lean -o proof.qed.json
+  qed check proof.qed.json
+  qed restore proof.qed.json restored-proof";
 
 #[derive(Parser)]
-#[command(version, about = "Work with Lean source and QED revisions")]
+#[command(version, about = "Prepare and check Lean source for QED", after_help = EXAMPLES)]
 struct Cli {
     #[command(subcommand)]
     command: Action,
@@ -23,8 +32,10 @@ struct Cli {
 enum Action {
     /// Pin the Lean toolchain in a directory.
     Init {
+        /// Directory in which to write lean-toolchain.
         #[arg(default_value = ".")]
         directory: PathBuf,
+        /// Exact Lean release, for example leanprover/lean4:v4.36.0.
         #[arg(long)]
         toolchain: String,
     },
@@ -33,33 +44,49 @@ enum Action {
     /// This runs code on your computer. A successful local check is separate
     /// from QED verification.
     Check {
+        /// Lean file, QED revision, or - to read a revision from standard input.
         input: PathBuf,
+        /// Override the local file's nearest lean-toolchain pin.
         #[arg(long)]
         toolchain: Option<String>,
     },
-    /// Write a QED revision to standard output.
+    /// Save a standalone Lean file as a QED revision.
     Snapshot {
+        /// Standalone .lean file.
         file: PathBuf,
+        /// Override the file's nearest lean-toolchain pin.
         #[arg(long)]
         toolchain: Option<String>,
+        /// Write to a new file. Defaults to standard output.
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<PathBuf>,
         #[command(flatten)]
         citation: Cite,
     },
     /// Import one file at a Git revision. Git runs on this computer.
     Import {
+        /// Local Git checkout or HTTPS repository URL.
         repository: String,
+        /// Lean file path from the repository root, using forward slashes.
         #[arg(long)]
         file: String,
+        /// Git ref or commit to read.
         #[arg(long, default_value = "HEAD")]
         at: String,
+        /// Override the file's nearest lean-toolchain pin in Git.
         #[arg(long)]
         toolchain: Option<String>,
+        /// Write to a new file. Defaults to standard output.
+        #[arg(short, long, value_name = "PATH")]
+        output: Option<PathBuf>,
         #[command(flatten)]
         citation: Cite,
     },
     /// Restore a QED revision to a new local directory.
     Restore {
+        /// QED revision or - to read from standard input.
         revision: PathBuf,
+        /// New directory for the recovered source and toolchain pin.
         directory: PathBuf,
     },
 }
@@ -98,11 +125,17 @@ fn run(action: Action) -> Result<()> {
         } => {
             validate_toolchain(&toolchain)?;
             fs::create_dir_all(&directory)?;
-            let path = directory.join("lean-toolchain");
+            let path = directory.join(TOOLCHAIN_FILE);
             writeln!(
-                File::create_new(&path).with_context(|| format!("create {}", path.display()))?,
+                File::create_new(&path).with_context(|| {
+                    format!(
+                        "create {}; use a new directory or edit the existing toolchain pin",
+                        path.display()
+                    )
+                })?,
                 "{toolchain}"
             )?;
+            eprintln!("Pinned {toolchain} in {}", path.display());
             Ok(())
         }
         Action::Check { input, toolchain } => {
@@ -110,10 +143,19 @@ fn run(action: Action) -> Result<()> {
                 snapshot(&input, toolchain, None)?
             } else {
                 ensure!(toolchain.is_none(), "the revision already pins Lean");
-                Revision::read(File::open(&input)?)?
+                read_revision(&input)?
             };
             let temporary = TempDir::new()?;
             write_source(&revision, temporary.path())?;
+            eprintln!(
+                "Checking {} with {}. Lean diagnostics refer to {SOURCE_FILE}.",
+                if is_stdio(&input) {
+                    "the revision from standard input".into()
+                } else {
+                    input.display().to_string()
+                },
+                revision.toolchain()
+            );
             let status = Command::new("elan")
                 .arg("run")
                 .arg(revision.toolchain())
@@ -123,44 +165,91 @@ fn run(action: Action) -> Result<()> {
                 .env_remove("LEAN_SYSROOT")
                 .current_dir(temporary.path())
                 .status()
-                .context("run Lean through Elan")?;
-            ensure!(status.success(), "Lean exited with {status}");
+                .context("start Elan. Install the Lean toolchain manager and put elan on PATH")?;
+            ensure!(
+                status.success(),
+                "Lean exited with {status}. Review the diagnostics above."
+            );
+            eprintln!("Local Lean check completed.");
             Ok(())
         }
         Action::Snapshot {
             file,
             toolchain,
+            output,
             citation,
-        } => print(&snapshot(&file, toolchain, citation.into())?),
+        } => save_revision(
+            &snapshot(&file, toolchain, citation.into())?,
+            output.as_deref(),
+        ),
         Action::Import {
             repository,
             file,
             at,
             toolchain,
+            output,
             citation,
-        } => print(&import(
-            &repository,
-            &file,
-            &at,
-            toolchain,
-            citation.into(),
-        )?),
+        } => save_revision(
+            &import(&repository, &file, &at, toolchain, citation.into())?,
+            output.as_deref(),
+        ),
         Action::Restore {
             revision,
             directory,
         } => {
-            let revision = Revision::read(File::open(&revision)?)?;
-            fs::create_dir(&directory)
-                .with_context(|| format!("create {}", directory.display()))?;
-            write_source(&revision, &directory)
+            let revision = read_revision(&revision)?;
+            fs::create_dir(&directory).with_context(|| {
+                format!(
+                    "create {}; choose a new destination directory",
+                    directory.display()
+                )
+            })?;
+            write_source(&revision, &directory)?;
+            eprintln!(
+                "Restored {SOURCE_FILE} and {TOOLCHAIN_FILE} in {}",
+                directory.display()
+            );
+            Ok(())
         }
     }
 }
 
-fn print(revision: &Revision) -> Result<()> {
-    let mut output = io::stdout().lock();
+fn is_stdio(path: &Path) -> bool {
+    path == Path::new("-")
+}
+
+fn read_revision(path: &Path) -> Result<Revision> {
+    if is_stdio(path) {
+        return Revision::read(io::stdin().lock()).context("read revision from standard input");
+    }
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    Revision::read(file).with_context(|| format!("read revision {}", path.display()))
+}
+
+fn write_revision(revision: &Revision, mut output: impl Write) -> Result<()> {
     serde_json::to_writer(&mut output, revision)?;
     writeln!(output)?;
+    Ok(())
+}
+
+fn save_revision(revision: &Revision, path: Option<&Path>) -> Result<()> {
+    let Some(path) = path.filter(|path| !is_stdio(path)) else {
+        return write_revision(revision, io::stdout().lock());
+    };
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temporary = NamedTempFile::new_in(parent)
+        .with_context(|| format!("prepare revision file in {}", parent.display()))?;
+    write_revision(revision, &mut temporary)?;
+    temporary.persist_noclobber(path).with_context(|| {
+        format!(
+            "save revision at {}; choose a new output file",
+            path.display()
+        )
+    })?;
+    eprintln!("Saved revision {} to {}", revision.id(), path.display());
     Ok(())
 }
 
@@ -175,24 +264,43 @@ fn snapshot(
     citation: Option<Citation>,
 ) -> Result<Revision> {
     ensure!(is_lean(file), "choose a .lean file");
+    let input = File::open(file).with_context(|| format!("open Lean file {}", file.display()))?;
+    let lean = read_limited(input, MAX_SOURCE_BYTES)
+        .and_then(|bytes| Ok(String::from_utf8(bytes)?))
+        .with_context(|| format!("read Lean source from {}", file.display()))?;
     let toolchain = match toolchain {
         Some(toolchain) => toolchain,
-        None => {
-            let path = file.with_file_name("lean-toolchain");
-            let bytes = read_limited(
-                File::open(&path)
-                    .with_context(|| format!("read {} or give --toolchain", path.display()))?,
-                MAX_TOOLCHAIN_BYTES,
-            )?;
-            String::from_utf8(bytes)?.trim().into()
-        }
+        None => local_toolchain(file)?,
     };
-    let lean = read_limited(File::open(file)?, MAX_SOURCE_BYTES)?;
-    Revision::new(toolchain, String::from_utf8(lean)?, citation)
+    Revision::new(toolchain, lean, citation)
+}
+
+fn local_toolchain(file: &Path) -> Result<String> {
+    let parent = file
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let directory = fs::canonicalize(parent)
+        .with_context(|| format!("locate the directory for {}", file.display()))?;
+    for directory in directory.ancestors() {
+        let pin = directory.join(TOOLCHAIN_FILE);
+        let file = match File::open(&pin) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).with_context(|| format!("open {}", pin.display())),
+        };
+        let bytes = read_limited(file, MAX_TOOLCHAIN_BYTES)
+            .with_context(|| format!("read {}", pin.display()))?;
+        return Ok(String::from_utf8(bytes)?.trim().into());
+    }
+    Err(anyhow!(
+        "No {TOOLCHAIN_FILE} found above {}. {TOOLCHAIN_HINT}",
+        file.display()
+    ))
 }
 
 fn write_source(revision: &Revision, directory: &Path) -> Result<()> {
-    let toolchain = directory.join("lean-toolchain");
+    let toolchain = directory.join(TOOLCHAIN_FILE);
     writeln!(File::create_new(toolchain)?, "{}", revision.toolchain())?;
     File::create_new(directory.join(SOURCE_FILE))?.write_all(revision.lean().as_bytes())?;
     Ok(())
@@ -211,7 +319,7 @@ fn import(
             .split('/')
             .any(|part| part.is_empty() || matches!(part, "." | ".."))
             && !file.chars().any(char::is_control),
-        "give a path relative to the Git repository root"
+        "give a path from the Git repository root using forward slashes"
     );
     let checkout;
     let directory = if repository.starts_with("https://") {
@@ -246,22 +354,43 @@ fn import(
         80,
     )?;
     let commit = std::str::from_utf8(&commit)?.trim();
-    let lean = git_file(directory, commit, file, MAX_SOURCE_BYTES)?;
+    let lean = git_file(directory, commit, file, MAX_SOURCE_BYTES)?.with_context(|| {
+        format!("No Lean file at {file} in revision {at}. Give --file from the repository root.")
+    })?;
     let toolchain = match toolchain {
         Some(toolchain) => toolchain,
-        None => git_file(directory, commit, "lean-toolchain", MAX_TOOLCHAIN_BYTES)?
-            .trim()
-            .into(),
+        None => imported_toolchain(directory, commit, file)?,
     };
     Revision::new(toolchain, lean, citation)
 }
 
-fn git_file(directory: &Path, commit: &str, path: &str, limit: usize) -> Result<String> {
+fn imported_toolchain(directory: &Path, commit: &str, file: &str) -> Result<String> {
+    let parents = std::iter::successors(Some(file), |path| {
+        path.rsplit_once('/').map(|(parent, _)| parent)
+    })
+    .skip(1);
+    let pins = parents
+        .map(|parent| format!("{parent}/{TOOLCHAIN_FILE}"))
+        .chain(std::iter::once(TOOLCHAIN_FILE.to_string()));
+    for pin in pins {
+        if let Some(toolchain) = git_file(directory, commit, &pin, MAX_TOOLCHAIN_BYTES)? {
+            return Ok(toolchain.trim().into());
+        }
+    }
+    Err(anyhow!(
+        "No {TOOLCHAIN_FILE} found above {file} in the Git revision. {TOOLCHAIN_HINT}"
+    ))
+}
+
+fn git_file(directory: &Path, commit: &str, path: &str, limit: usize) -> Result<Option<String>> {
     let tree = git_output(
         directory,
         &["ls-tree", "--full-tree", "-z", commit, "--", path],
         4096,
     )?;
+    if tree.is_empty() {
+        return Ok(None);
+    }
     let entry = std::str::from_utf8(&tree)?
         .strip_suffix('\0')
         .and_then(|entry| entry.split_once('\t'))
@@ -272,11 +401,11 @@ fn git_file(directory: &Path, commit: &str, path: &str, limit: usize) -> Result<
         .strip_prefix("100644 blob ")
         .or_else(|| entry.strip_prefix("100755 blob "))
         .ok_or_else(|| anyhow!("{path} must be a regular file at that Git revision"))?;
-    Ok(String::from_utf8(git_output(
+    Ok(Some(String::from_utf8(git_output(
         directory,
         &["cat-file", "blob", object],
         limit,
-    )?)?)
+    )?)?))
 }
 
 fn git_output(directory: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>> {
