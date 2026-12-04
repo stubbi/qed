@@ -260,11 +260,11 @@ the difference (`qed-archive/v1`, `crates/qed-verify/src/transfer.rs`), stores i
 bucket under `tmp/runs/<id>/` with its own key, and starts a `collect` Job. After a step that may
 write, a second `collect` Job packs exactly the paths the step could write and uploads them. A
 `collect` Job runs only `qed-verify collect`, with one argument that matters: a pre-signed GET URL
-of a plan the worker wrote, and the plan's SHA-256. The plan holds further pre-signed URLs, each
-for one object and one method, valid for 15 minutes: the archive to fetch (with its SHA-256 and
-size), or one PUT URL per 64 MiB chunk of the outputs and one for their index. A Job therefore
-holds nothing that outlasts its run or reaches another object. The worker downloads the chunks
-with its own key, checks the archive against the index, and unpacks it only into the paths the
+of a plan the worker wrote, and the plan's SHA-256. The plan holds a URL for the input archive
+(with its SHA-256 and size), or one PUT URL per 64 MiB chunk of the outputs and one for their index.
+Each URL allows one method on one object. The worker signs it for the Job deadline plus one minute
+to prepare and submit the Job (26 minutes with the production settings). The worker downloads the
+chunks with its own key, checks the archive against the index, and unpacks it only into the paths the
 step could write. Unpacking never follows a link, refuses `..`, absolute paths and paths outside
 those, checks every file's SHA-256, and makes no FIFO, socket or device. Outputs are capped at
 `QED_VERIFY_MAX_OUTPUT_BYTES` (4 GiB) and each file at the step's own limit.

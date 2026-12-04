@@ -88,7 +88,6 @@ impl KubeExecutor {
             step_memory: var("QED_STEP_MEMORY").unwrap_or_else(|| "14Gi".into()),
             step_cpu: var("QED_STEP_CPU").unwrap_or_else(|| "1".into()),
             ttl_after_finished: Duration::from_secs(600),
-            url_ttl: Duration::from_secs(900),
             collect_timeout: Duration::from_secs(900),
             max_output_bytes: var("QED_VERIFY_MAX_OUTPUT_BYTES")
                 .map(|v| v.parse())
@@ -187,17 +186,13 @@ impl KubeExecutor {
         self.staging.put_bytes(&key, bytes).await?;
         let url = self
             .staging
-            .url(Method::GET, &key, self.settings.url_ttl)
+            .url(Method::GET, &key, self.settings.collect_url_ttl())
             .await?;
         let job = spec::collect_job(&self.settings, name, &vol.run, &vol.claim, &url, &sha)?;
         let (tx, mut rx) = channel(LOG_QUEUE_CHUNKS);
         let run = async move {
             self.cluster
-                .run_job(
-                    &job,
-                    self.settings.collect_timeout + Duration::from_secs(600),
-                    &tx,
-                )
+                .run_job(&job, spec::job_deadline(self.settings.collect_timeout), &tx)
                 .await
         };
         const COLLECT_LOG_CAP: usize = 64 << 10;
@@ -291,7 +286,7 @@ impl KubeExecutor {
         let plan = Plan::In {
             archive_url: self
                 .staging
-                .url(Method::GET, &key, self.settings.url_ttl)
+                .url(Method::GET, &key, self.settings.collect_url_ttl())
                 .await?,
             archive_sha256: sha,
             archive_size: size,
@@ -337,7 +332,7 @@ impl KubeExecutor {
                     .url(
                         Method::PUT,
                         &format!("{}/{name}/{i:06}", vol.run),
-                        self.settings.url_ttl,
+                        self.settings.collect_url_ttl(),
                     )
                     .await?,
             );
@@ -351,7 +346,7 @@ impl KubeExecutor {
             chunk_urls,
             index_url: self
                 .staging
-                .url(Method::PUT, &index_key, self.settings.url_ttl)
+                .url(Method::PUT, &index_key, self.settings.collect_url_ttl())
                 .await?,
         };
         // Until the copy back succeeds, the worker does not know what the volume holds there.
