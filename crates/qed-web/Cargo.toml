@@ -25,6 +25,7 @@ base64.workspace = true
 chrono.workspace = true
 ed25519-dalek.workspace = true
 futures.workspace = true
+getrandom.workspace = true
 hex.workspace = true
 httpdate.workspace = true
 mime_guess.workspace = true

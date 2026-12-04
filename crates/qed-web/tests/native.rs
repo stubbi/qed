@@ -1,6 +1,7 @@
 mod common;
 
 use axum::http::{StatusCode, header};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use qed_core::db::native;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -91,6 +92,104 @@ async fn native_uploads_are_private_and_idempotent() -> anyhow::Result<()> {
     assert_eq!(
         site.req("GET", &status_path, &headers, None).await.status,
         StatusCode::UNAUTHORIZED
+    );
+    db.drop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn browser_sign_in_and_draft_submission_stay_on_the_qed_origin() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for the browser workspace test");
+        return Ok(());
+    };
+    let site = app(&db.pool).await;
+    let token = format!("qed_{}", "d".repeat(64));
+    let (token_id, _) =
+        native::issue_token(&db.pool, "alice", &qed_core::sha256_hex(token.as_bytes())).await?;
+    let login = format!("token={token}");
+    let wrong = site
+        .req(
+            "POST",
+            "/workspace/sign-in",
+            &[
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("origin", "https://example.test"),
+            ],
+            Some(&login),
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN);
+    assert!(!wrong.headers.contains_key(header::SET_COOKIE));
+
+    let same = [
+        ("content-type", "application/x-www-form-urlencoded"),
+        ("origin", "https://qed.so"),
+    ];
+    let signed = site
+        .req("POST", "/workspace/sign-in", &same, Some(&login))
+        .await;
+    assert_eq!(signed.status, StatusCode::SEE_OTHER, "{}", signed.body);
+    let set_cookie = signed.headers[header::SET_COOKIE].to_str()?;
+    assert!(
+        set_cookie.starts_with("__Host-qed-workspace="),
+        "{set_cookie}"
+    );
+    assert!(
+        set_cookie.contains("HttpOnly")
+            && set_cookie.contains("Secure")
+            && set_cookie.contains("SameSite=Strict")
+    );
+    assert!(!set_cookie.contains(&token));
+    let cookie = set_cookie.split(';').next().unwrap();
+    let workspace = site
+        .req("GET", "/workspace", &[("cookie", cookie)], None)
+        .await;
+    assert_eq!(workspace.status, StatusCode::OK);
+    assert!(workspace.body.contains("Add Lean source"));
+    assert_eq!(
+        workspace.headers[header::CACHE_CONTROL],
+        "private, no-store"
+    );
+
+    let original = "theorem proof : True := trivial\r\n";
+    let revision = qed_source::Revision::new(TOOLCHAIN.into(), original.into(), None)?;
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("project", "research")
+        .append_pair("toolchain", TOOLCHAIN)
+        .append_pair("lean", "theorem proof : True := trivial\n")
+        .append_pair("exact", &STANDARD.encode(original))
+        .append_pair("paper", "")
+        .append_pair("locator", "")
+        .finish();
+    let headers = [same[0], same[1], ("cookie", cookie)];
+    let pushed = site
+        .req("POST", "/workspace/drafts", &headers, Some(&body))
+        .await;
+    assert_eq!(pushed.status, StatusCode::SEE_OTHER, "{}", pushed.body);
+    let draft = pushed.headers[header::LOCATION].to_str()?;
+    assert!(draft.starts_with("/workspace/drafts/"));
+    let signed_out = site.get(draft).await;
+    assert_eq!(signed_out.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        signed_out.headers[header::LOCATION].to_str()?,
+        format!(
+            "/workspace?draft={}",
+            draft.trim_start_matches("/workspace/drafts/")
+        )
+    );
+    let private = site.req("GET", draft, &[("cookie", cookie)], None).await;
+    assert_eq!(private.status, StatusCode::OK);
+    assert!(private.body.contains("Private draft"));
+    assert!(private.body.contains(revision.id()));
+    assert!(!private.body.contains("Publish this revision"));
+
+    assert!(native::revoke_token(&db.pool, token_id).await?);
+    assert_eq!(
+        site.req("GET", draft, &[("cookie", cookie)], None)
+            .await
+            .status,
+        StatusCode::SEE_OTHER
     );
     db.drop().await;
     Ok(())

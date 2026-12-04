@@ -62,7 +62,7 @@ fn unauthenticated() -> ApiError {
     error
 }
 
-fn api_error(error: native::Error) -> ApiError {
+pub(crate) fn api_error(error: native::Error) -> ApiError {
     use native::Error::*;
     match error {
         InvalidName => ApiError::bad_request(

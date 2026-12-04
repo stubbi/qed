@@ -29,6 +29,7 @@ pub mod state;
 pub mod submit;
 pub mod toolchain;
 pub mod util;
+mod workspace;
 
 use std::time::Duration;
 
@@ -90,6 +91,15 @@ pub fn app(st: Shared) -> Router {
                 ])
                 .max_age(Duration::from_secs(86400)),
         );
+
+    let workspace_router = Router::new()
+        .route("/workspace", get(workspace::get))
+        .route("/workspace/sign-in", post(workspace::sign_in))
+        .route("/workspace/sign-out", post(workspace::sign_out))
+        .route("/workspace/drafts", post(workspace::push))
+        .route("/workspace/drafts/{id}", get(workspace::draft))
+        .route("/workspace/drafts/{id}/publish", post(workspace::publish))
+        .layer(middleware::from_fn(workspace::uncached));
 
     Router::new()
         .route("/", get(pages::home::get))
@@ -155,6 +165,7 @@ pub fn app(st: Shared) -> Router {
         .route("/api/v1/version", get(version))
         .route("/doi/{*doi}", get(pages::doi::resolve))
         .nest("/api/v1", api)
+        .merge(workspace_router)
         .merge(if st.cfg.metrics_bind.is_none() {
             internal_routes()
         } else {

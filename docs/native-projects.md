@@ -118,6 +118,17 @@ shows the exact revision, the listed theorem statements and axioms, and the atte
 A public release is a separate record. Draft status and run steps remain owner-only.
 The source download can be restored and checked using the same revision digest.
 
+## Browser workspace
+
+Open `/workspace` and sign in with a QED access token. QED exchanges the token for a
+short-lived browser session. Paste Lean source or load a local file, choose the toolchain,
+and optionally enter a paper URL and result locator. The draft page preserves a private
+link across reloads and shows each verification step and its diagnostic.
+
+A passing draft previews the theorem results before publication. The public link opens
+the frozen release and source download. Signing out ends the browser session. Revoking
+the original access token also ends access through sessions that used it.
+
 ## Delivery order
 
 1. A portable single-file revision and local tooling. `qed snapshot` and `qed import` produce

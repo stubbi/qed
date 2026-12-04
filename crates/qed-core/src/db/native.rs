@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use qed_source::Revision;
 use serde_json::{Value, json};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::attestation::{Attestation, Subject};
@@ -298,33 +298,7 @@ pub async fn publish(
     {
         return Err(Error::InvalidEvidence);
     }
-    let declarations: Vec<DeclarationRow> = sqlx::query_as(
-        "select name, kind, type_sha256, coalesce(statement_sha256, '') as statement_sha256,
-                type_text, axioms from declarations where verification_id = $1 order by name",
-    )
-    .bind(verification_id)
-    .fetch_all(&mut *tx)
-    .await?;
-    let hashes: Vec<_> = declarations.iter().map(DeclarationRow::hashes).collect();
-    let sealed = &attestation.evidence.declarations;
-    let digest = declarations_sha256(&hashes).map_err(|_| Error::InvalidEvidence)?;
-    if sealed.count != hashes.len() as u64 || sealed.sha256 != digest {
-        return Err(Error::InvalidEvidence);
-    }
-    let kernels = crate::listing::counted_kernels(&attestation);
-    let results: Vec<ReleasedTheorem> = declarations
-        .into_iter()
-        .filter(|declaration| declaration.kind == "theorem")
-        .filter_map(|declaration| {
-            let judgement = crate::listing::judge(&declaration.axioms, &kernels);
-            judgement.listed().then_some(ReleasedTheorem {
-                name: declaration.name,
-                statement: declaration.type_text,
-                axioms: declaration.axioms,
-                status: judgement.status.into(),
-            })
-        })
-        .collect();
+    let results = released_theorems(&mut tx, verification_id, &attestation).await?;
     if results.is_empty() {
         return Err(Error::NoListableTheorems);
     }
@@ -343,6 +317,69 @@ pub async fn publish(
     .await?;
     tx.commit().await?;
     Ok(id)
+}
+
+pub async fn preview(
+    pool: &PgPool,
+    owner: Uuid,
+    draft_id: Uuid,
+    verification_id: Uuid,
+) -> Result<Vec<ReleasedTheorem>, Error> {
+    let mut connection = pool.acquire().await?;
+    let attestation: Value = sqlx::query_scalar(
+        "select v.attestation from verifications v join candidates c on c.id = v.candidate_id
+         join projects p on p.id = c.project_id
+         where c.id = $1 and c.owner_id = $2 and p.owner_id = $2 and v.id = $3
+           and c.source_id = 'native' and c.visibility = 'private'
+           and v.visibility = 'private' and v.result = 'pass' and v.runner = 'qed'",
+    )
+    .bind(draft_id)
+    .bind(owner)
+    .bind(verification_id)
+    .fetch_optional(&mut *connection)
+    .await?
+    .ok_or(Error::DraftMissing)?;
+    let attestation: Attestation =
+        serde_json::from_value(attestation).map_err(|_| Error::InvalidEvidence)?;
+    if !attestation.check_seal() {
+        return Err(Error::InvalidEvidence);
+    }
+    released_theorems(&mut connection, verification_id, &attestation).await
+}
+
+async fn released_theorems(
+    connection: &mut PgConnection,
+    verification_id: Uuid,
+    attestation: &Attestation,
+) -> Result<Vec<ReleasedTheorem>, Error> {
+    let declarations: Vec<DeclarationRow> = sqlx::query_as(
+        "select name, kind, type_sha256, coalesce(statement_sha256, '') as statement_sha256,
+                type_text, axioms from declarations where verification_id = $1 order by name",
+    )
+    .bind(verification_id)
+    .fetch_all(connection)
+    .await?;
+    let hashes: Vec<_> = declarations.iter().map(DeclarationRow::hashes).collect();
+    let sealed = &attestation.evidence.declarations;
+    let digest = declarations_sha256(&hashes).map_err(|_| Error::InvalidEvidence)?;
+    if sealed.count != hashes.len() as u64 || sealed.sha256 != digest {
+        return Err(Error::InvalidEvidence);
+    }
+    let kernels = crate::listing::counted_kernels(attestation);
+    let results: Vec<ReleasedTheorem> = declarations
+        .into_iter()
+        .filter(|declaration| declaration.kind == "theorem")
+        .filter_map(|declaration| {
+            let judgement = crate::listing::judge(&declaration.axioms, &kernels);
+            judgement.listed().then_some(ReleasedTheorem {
+                name: declaration.name,
+                statement: declaration.type_text,
+                axioms: declaration.axioms,
+                status: judgement.status.into(),
+            })
+        })
+        .collect();
+    Ok(results)
 }
 
 #[derive(sqlx::FromRow)]
@@ -560,4 +597,73 @@ mod tests {
         );
         Ok(())
     }
+}
+
+pub async fn start_browser_session(
+    pool: &PgPool,
+    token: &str,
+    session_sha256: &str,
+    previous: Option<&str>,
+    ttl_secs: i64,
+) -> Result<bool, Error> {
+    if !token.strip_prefix("qed_").is_some_and(|secret| {
+        secret.len() == 64 && secret.bytes().all(|digit| digit.is_ascii_hexdigit())
+    }) {
+        return Ok(false);
+    }
+    let mut tx = pool.begin().await?;
+    let done = sqlx::query(
+        "insert into native_sessions (session_sha256, token_id, expires_at)
+         select $2, id, least(expires_at, now() + make_interval(secs => $3::double precision))
+         from native_tokens where token_sha256 = $1 and revoked_at is null and expires_at > now()",
+    )
+    .bind(crate::sha256_hex(token.as_bytes()))
+    .bind(session_sha256)
+    .bind(ttl_secs as f64)
+    .execute(&mut *tx)
+    .await?;
+    if done.rows_affected() != 1 {
+        return Ok(false);
+    }
+    if let Some(previous) = previous {
+        sqlx::query("delete from native_sessions where session_sha256 = $1")
+            .bind(previous)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query(
+        "delete from native_sessions where session_sha256 in (
+            select session_sha256 from native_sessions where expires_at <= now()
+            order by expires_at limit 100 for update skip locked
+         )",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+pub async fn browser_account(
+    pool: &PgPool,
+    session_sha256: &str,
+) -> Result<Option<Account>, Error> {
+    sqlx::query_as(
+        "select i.id, substr(i.handle, 5) as name from native_sessions s
+         join native_tokens t on t.id = s.token_id
+         join identities i on i.id = t.owner_id
+         where s.session_sha256 = $1 and s.expires_at > now() and t.expires_at > now()
+           and t.revoked_at is null and i.handle like 'qed:%'",
+    )
+    .bind(session_sha256)
+    .fetch_optional(pool)
+    .await
+    .map_err(Error::from)
+}
+
+pub async fn end_browser_session(pool: &PgPool, session_sha256: &str) -> Result<(), Error> {
+    sqlx::query("delete from native_sessions where session_sha256 = $1")
+        .bind(session_sha256)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
