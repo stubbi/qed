@@ -154,17 +154,15 @@ impl KubeCluster {
             follow: true,
             ..Default::default()
         };
-        let log_complete = tokio::time::timeout(
-            deadline.saturating_duration_since(Instant::now()),
-            async {
+        let log_complete =
+            tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), async {
                 match self.pods.log_stream(&pod_name, &lp).await {
                     Ok(stream) => follow_pod_logs(stream, log).await,
                     Err(_) => false,
                 }
-            },
-        )
-        .await
-        .unwrap_or(false);
+            })
+            .await
+            .unwrap_or(false);
         loop {
             let p = self.pods.get(&pod_name).await?;
             let phase = p

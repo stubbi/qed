@@ -10,7 +10,9 @@ use qed_core::run::{RunResult, StepVerdict};
 use qed_source::{Revision, SOURCE_FILE};
 use qed_verify::env::{Environment, Reference};
 use qed_verify::local::{Command, LOG_QUEUE_CHUNKS, Outcome, Sandbox, Stage};
-use qed_verify::pipeline::{self, Context, Executor, LocalExecutor, NoObserver, Observer, RunOutput};
+use qed_verify::pipeline::{
+    self, Context, Executor, LocalExecutor, NoObserver, Observer, RunOutput,
+};
 use qed_verify::spec::{SourceSpec, Spec};
 
 const PROOF: &str = "theorem nativeProof : True := True.intro\n";

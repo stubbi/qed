@@ -111,13 +111,15 @@ pub async fn append_log(
     let total = stored.saturating_add(data.len() as i64);
     let fits = total <= LIVE_LOG_BYTE_CAP && (1..=LIVE_LOG_CHUNK_CAP).contains(&seq);
     if fits {
-        sqlx::query("insert into run_log_chunks (run_id, step_idx, seq, data) values ($1, $2, $3, $4)")
-            .bind(run)
-            .bind(idx as i32)
-            .bind(seq)
-            .bind(data)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "insert into run_log_chunks (run_id, step_idx, seq, data) values ($1, $2, $3, $4)",
+        )
+        .bind(run)
+        .bind(idx as i32)
+        .bind(seq)
+        .bind(data)
+        .execute(&mut *tx)
+        .await?;
     }
     sqlx::query("update run_steps set log_stored_bytes = $3, log_truncated = $4 where run_id = $1 and idx = $2")
         .bind(run)
