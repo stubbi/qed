@@ -340,22 +340,62 @@ pub struct PublicReleaseEvidence {
     pub bytes: Vec<u8>,
 }
 
-/// The oldest committed public releases that have no archive receipt yet.
+/// Resume the oldest-first archive cycle after the previous selected batch, wrapping once.
+/// Advance before external work so a failed release or stopped process cannot block later ones.
 pub async fn pending_archive_releases(
     pool: &PgPool,
     limit: i64,
 ) -> Result<Vec<(Uuid, DateTime<Utc>)>, Error> {
-    sqlx::query_as(
+    let mut tx = pool.begin().await?;
+    let (published_at, release_id): (Option<DateTime<Utc>>, Option<Uuid>) = sqlx::query_as(
+        "select published_at, release_id from native_evidence_archive_cursor
+         where singleton = true for update",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let mut selected: Vec<(Uuid, DateTime<Utc>)> = sqlx::query_as(
         "select e.release_id, e.published_at from native_public_release_evidence e
-         where not exists (
+         where (e.published_at, e.release_id) >
+               (coalesce($1, '-infinity'::timestamptz), coalesce($2, '00000000-0000-0000-0000-000000000000'::uuid))
+         and not exists (
              select 1 from native_evidence_archive_receipts r where r.release_id = e.release_id
          )
-         order by e.published_at, e.release_id limit $1",
+         order by e.published_at, e.release_id limit $3",
     )
+    .bind(published_at)
+    .bind(release_id)
     .bind(limit)
-    .fetch_all(pool)
-    .await
-    .map_err(Error::from)
+    .fetch_all(&mut *tx)
+    .await?;
+    let remaining = limit - selected.len() as i64;
+    if published_at.is_some() && remaining > 0 {
+        let wrapped: Vec<(Uuid, DateTime<Utc>)> = sqlx::query_as(
+            "select e.release_id, e.published_at from native_public_release_evidence e
+             where (e.published_at, e.release_id) <= ($1, $2)
+             and not exists (
+                 select 1 from native_evidence_archive_receipts r where r.release_id = e.release_id
+             )
+             order by e.published_at, e.release_id limit $3",
+        )
+        .bind(published_at)
+        .bind(release_id)
+        .bind(remaining)
+        .fetch_all(&mut *tx)
+        .await?;
+        selected.extend(wrapped);
+    }
+    if let Some((id, date)) = selected.last() {
+        sqlx::query(
+            "update native_evidence_archive_cursor set published_at = $1, release_id = $2
+             where singleton = true",
+        )
+        .bind(date)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(selected)
 }
 
 pub async fn public_release_evidence(
@@ -603,7 +643,7 @@ mod tests {
     use crate::run::StepVerdict;
 
     #[tokio::test]
-    async fn pending_archives_skip_drafts_and_receipts_and_take_the_oldest_batch()
+    async fn pending_archives_skip_drafts_and_receipts_and_resume_after_unfinished_batches()
     -> anyhow::Result<()> {
         let Some(pool) = crate::db::testdb::pool().await else {
             eprintln!("DATABASE_URL is required for native archive selection tests");
@@ -673,15 +713,30 @@ mod tests {
         .execute(&pool)
         .await?;
         assert_eq!(
+            pending_archive_releases(&pool, 1).await?,
+            vec![(Uuid::from_u128(1), oldest)],
+        );
+        // No receipt is written: the first archive may have failed, or its process stopped.
+        // The next invocation still reaches later releases, even with a batch of one.
+        assert_eq!(
+            pending_archive_releases(&pool, 1).await?,
+            vec![(Uuid::from_u128(2), oldest)],
+        );
+        assert_eq!(
+            pending_archive_releases(&pool, 1).await?,
+            vec![(Uuid::from_u128(3), newer)],
+        );
+        assert_eq!(
             pending_archive_releases(&pool, 2).await?,
             vec![(Uuid::from_u128(1), oldest), (Uuid::from_u128(2), oldest)],
         );
+        // Wrap once, without selecting the same release twice in a large batch.
         assert_eq!(
             pending_archive_releases(&pool, 10).await?,
             vec![
+                (Uuid::from_u128(3), newer),
                 (Uuid::from_u128(1), oldest),
-                (Uuid::from_u128(2), oldest),
-                (Uuid::from_u128(3), newer)
+                (Uuid::from_u128(2), oldest)
             ],
         );
         Ok(())

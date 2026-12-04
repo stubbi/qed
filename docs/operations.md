@@ -60,9 +60,16 @@ Use the version in the receipt for restore.
 
 A dedicated publisher job can run `qed-worker archive-pending-native-releases --limit 10`
 with the same archive credentials and the approved positive `QED_ARCHIVE_RETENTION_DAYS`.
-The batch accepts 1 to 100 releases. It selects the oldest published releases without receipts
-and continues through the batch if an individual release fails. Retries use the same per-release
-lock and exact-version verification as the single-release command.
+The batch accepts 1 to 100 releases. It walks published releases without receipts in publication
+order, resumes after the previous selected batch, and wraps once to retry earlier releases.
+The selection cursor advances in a transaction before external work. A failed release or stopped
+process therefore cannot block later batches. The command continues through individual failures
+and exits unsuccessfully if any selected release fails. Retries use the same per-release lock and
+exact-version verification as the single-release command.
+
+The dedicated archive database role needs `SELECT` and `UPDATE (published_at, release_id)` on
+`native_evidence_archive_cursor`, in addition to its existing evidence-view and receipt grants.
+Grant those cursor permissions through the deployment repository before enabling batch jobs.
 
 The version must retain COMPLIANCE through the approved number of UTC days after the later of
 its publication date and its stored version date. This gives late uploads a full retention term

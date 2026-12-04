@@ -7,3 +7,13 @@ join verifications v on v.id = l.verification_id and v.candidate_id = l.candidat
 where v.result = 'pass' and v.runner = 'qed';
 
 create index native_releases_archive_order on native_releases (published_at, id);
+
+-- Selection metadata is separate from immutable archive receipts and verification evidence.
+-- One locked row coordinates batches; it advances even when external archive work fails.
+create table native_evidence_archive_cursor (
+    singleton boolean primary key default true check (singleton),
+    published_at timestamptz,
+    release_id uuid,
+    check ((published_at is null) = (release_id is null))
+);
+insert into native_evidence_archive_cursor (singleton) values (true);
