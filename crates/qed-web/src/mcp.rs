@@ -285,6 +285,14 @@ pub fn tools() -> Vec<Tool> {
         .with_raw_output_schema(output::<r::TheoremList>())
         .with_annotations(read_only("Search verified theorems")),
         Tool::new(
+            "search_native_proofs",
+            "Search theorems in published QED releases by Lean name or words in the statement, account or project. Each result links to the exact release and includes the theorem's verification status and date.",
+            input::<crate::native_discovery::Request>(),
+        )
+        .with_title("Search published QED proofs")
+        .with_raw_output_schema(output::<crate::native_discovery::Page>())
+        .with_annotations(read_only("Search published QED proofs")),
+        Tool::new(
             "find_statement",
             "Has this been proved already? Give a Lean statement, or the SHA-256 of a statement or of its exported type. exact holds only theorems with that hash. For text, QED offers candidates and says nothing about your statement itself: similar lists verified theorems with a similar statement (match same_shape when the text is the same once the theorem name, the names of bound variables and notation such as Nat for ℕ are set aside, binder types included; similar_statement with a score), and negations lists verified theorems whose statement reads as the negation of yours (match negated_shape). QED does not elaborate the text, so a candidate can state something else: read its statement and check it in Lean before you report it. An item with polarity: disproof is a verified disproof of the statement its name refers to. No match does not mean unproved. Call this before spending compute on a statement.",
             input::<FindArgs>(),
@@ -639,6 +647,10 @@ impl QedMcp {
                     limit: a.limit,
                 };
                 done(api::find_statement_json(st, &b).await?)
+            }
+            "search_native_proofs" => {
+                let query = read_args(name, args)?;
+                done(crate::native_discovery::find(st, query).await?)
             }
             "get_theorem" => {
                 let a: TheoremArgs = read_args(name, args)?;

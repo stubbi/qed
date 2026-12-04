@@ -38,6 +38,7 @@ pub const PATHS: &[(&str, &str)] = &[
     ("get", "/api/v1/native/drafts/{id}"),
     ("get", "/api/v1/native/drafts/{id}/runs/{run}"),
     ("post", "/api/v1/native/drafts/{id}/publish"),
+    ("get", "/api/v1/native/search"),
     ("get", "/api/v1/native/releases/{id}"),
     ("get", "/api/v1/native/releases/{id}/theorems/{name}"),
     ("post", "/api/v1/native/collections"),
@@ -169,6 +170,7 @@ pub fn document(origin: &str) -> Value {
     let publish_request = s.inp::<crate::native::PublishRequest>();
     let native_publication = s.out::<crate::native::PublishReply>();
     let native_release = s.out::<qed_core::db::native::Release>();
+    let native_search = s.out::<crate::native_discovery::Page>();
     let native_proof_graph = s.out::<qed_core::db::native_graph::Graph>();
     let collection_manifest = s.inp::<qed_core::db::collections::Manifest>();
     let collection_publication = s.out::<crate::collections::Publication>();
@@ -305,6 +307,18 @@ pub fn document(origin: &str) -> Value {
                                       "404": err("Draft not found"),
                                       "409": err("The passing verification changed or this revision was already published"),
                                       "422": err("This verification had no theorem QED can list")}))
+        }},
+        "/api/v1/native/search": {"get": {
+            "tags": ["native projects"], "operationId": "searchNativeProofs",
+            "summary": "Search theorems in published QED releases",
+            "parameters": [
+                {"name": "q", "in": "query", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 300}},
+                query("status", "Verification status", json!({"type": "string", "enum": ["verified", "conditional"]})),
+                query("limit", "Results per page", json!({"type": "integer", "minimum": 1, "maximum": 100, "default": 10})),
+                query("cursor", "Cursor returned by the previous page", json!({"type": "string"}))
+            ],
+            "responses": with(json!({"200": ok("Theorems and their exact releases", native_search),
+                                      "400": err("Invalid search parameters")}))
         }},
         "/api/v1/native/releases/{id}": {"get": {
             "tags": ["native projects"], "operationId": "getNativeRelease",

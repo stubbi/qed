@@ -196,6 +196,7 @@ const PARAMS: &[(&str, &[&str])] = &[
         &["statement", "type_sha256", "statement_sha256", "limit"],
     ),
     ("/log/entries", &["after", "limit"]),
+    ("/native/search", &["q", "status", "limit", "cursor"]),
 ];
 
 /// Refuse query parameters an endpoint does not take, naming the ones it does.
@@ -260,13 +261,13 @@ pub async fn not_found() -> ApiError {
     )
 }
 
-fn cursor_encode(kind: char, key: &str) -> String {
+pub(crate) fn cursor_encode(kind: char, key: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("{kind}:{key}"))
 }
 
 /// The key inside a cursor of `kind`: `s` for ranked search results, `n` for lists by first
 /// verification, `r` for lists by last run.
-fn cursor_decode(c: Option<&str>, kind: char) -> Result<Option<String>, ApiError> {
+pub(crate) fn cursor_decode(c: Option<&str>, kind: char) -> Result<Option<String>, ApiError> {
     let Some(c) = c.filter(|c| !c.is_empty()) else {
         return Ok(None);
     };
@@ -482,7 +483,7 @@ pub async fn theorem_page(
     })
 }
 
-fn bad_cursor() -> ApiError {
+pub(crate) fn bad_cursor() -> ApiError {
     ApiError::bad_request(
         "The cursor is not one QED gave out.",
         "Pass back next_cursor exactly, or leave cursor out to start again.",
@@ -510,7 +511,7 @@ pub fn page_json(st: &AppState, page: &TheoremPage) -> r::TheoremList {
     }
 }
 
-fn limit_of(l: Option<i64>, default: i64) -> Result<i64, ApiError> {
+pub(crate) fn limit_of(l: Option<i64>, default: i64) -> Result<i64, ApiError> {
     match l {
         None => Ok(default),
         Some(n) if (1..=100).contains(&n) => Ok(n),

@@ -15,6 +15,7 @@ pub mod config;
 pub mod mcp;
 pub mod metrics;
 mod native;
+mod native_discovery;
 pub mod net;
 pub mod og;
 pub mod openapi;
@@ -77,6 +78,7 @@ pub fn app(st: Shared) -> Router {
         .route("/native/drafts/{id}", get(native::status))
         .route("/native/drafts/{id}/runs/{run}", get(native::run))
         .route("/native/drafts/{id}/publish", post(native::publish))
+        .route("/native/search", get(native_discovery::get))
         .route("/native/releases/{id}", get(native::release))
         .route(
             "/native/releases/{id}/theorems/{*name}",

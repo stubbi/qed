@@ -14,6 +14,7 @@
 pub mod fields;
 pub mod kernels;
 pub mod log;
+pub mod native_search;
 pub mod registry;
 pub mod runs;
 pub mod search;
