@@ -369,12 +369,9 @@ async fn what_the_first_review_found() {
     }
 
     // UX-12: no email is asked for until QED sends email.
-    assert!(!a.get("/submit").await.body.contains("type=\"email\""));
-    let sr = tools
-        .iter()
-        .find(|t| t["name"] == "submit_repository")
-        .expect("submit_repository");
-    assert!(sr["inputSchema"]["properties"].get("contact").is_none());
+    for path in ["/submit", "/workspace"] {
+        assert!(!a.get(path).await.body.contains("type=\"email\""));
+    }
 
     // AX-1: the same theorem written another way is found; nonsense is named; no match is honest.
     for text in [
