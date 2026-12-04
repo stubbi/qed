@@ -218,11 +218,11 @@ class HandOff(unittest.TestCase):
             self.assertNotIn("scripts/", step.get("run", ""))
         self.assertEqual(self.job["permissions"], {})
 
-    def test_its_token_can_only_write_contents_of_stubbi_cloud(self):
+    def test_its_token_has_only_actions_write_on_stubbi_cloud(self):
         token = steps(self.job)[0]["with"]
         self.assertEqual(token["owner"], "stubbi")
         self.assertEqual(token["repositories"], "cloud")
-        self.assertEqual({k: v for k, v in token.items() if k.startswith("permission-")}, {"permission-contents": "write"})
+        self.assertEqual({k: v for k, v in token.items() if k.startswith("permission-")}, {"permission-actions": "write"})
         self.assertEqual(token["private-key"], "${{ secrets.DISPATCH_APP_PRIVATE_KEY }}")
 
     def test_hands_off_exactly_the_images_the_release_published(self):
@@ -230,12 +230,12 @@ class HandOff(unittest.TestCase):
         self.assertIn("jq -r 'keys[]' <<<\"$DIGESTS\"", run)
         self.assertNotIn("$IMAGES", run)
 
-    def test_sends_exactly_the_payload_the_cloud_hand_off_reads(self):
+    def test_dispatches_the_cloud_workflow_on_main_with_its_required_inputs(self):
         run = steps(self.job)[1]["run"]
-        self.assertIn("repos/stubbi/cloud/dispatches", run)
-        self.assertIn("event_type=image-published", run)
-        self.assertEqual(set(re.findall(r"client_payload\[(\w+)\]", run)), {"app", "image", "digest", "tag"})
-        self.assertIn("client_payload[app]=qed", run)
+        self.assertIn("gh api --method POST repos/stubbi/cloud/actions/workflows/image-handoff.yaml/dispatches", run)
+        self.assertIn("-f ref=main ", run)
+        self.assertEqual(set(re.findall(r"inputs\[(\w+)\]", run)), {"app", "image", "digest", "tag"})
+        self.assertIn("inputs[app]=qed", run)
 
     def test_waits_for_the_publish_job_to_succeed(self):
         self.assertEqual(self.job["needs"], "publish")

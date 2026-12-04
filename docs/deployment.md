@@ -15,7 +15,7 @@ A bad change is undone by a revert. Nobody builds, pushes or deploys by hand.
 | 5 | `ci.yaml` | CI runs again on the merge commit. | about 1 min |
 | 6 | `images.yaml`, job `gate` | `scripts/check-merged-pr.sh` lets the commit through only if it is the tip of `main`, came from a pull request whose checks all passed, and CI tested its own tree. | under 1 min |
 | 7 | `images.yaml`, job `publish` | The gate runs again inside a concurrency group that is never cancelled. `scripts/release-images.sh` chooses the images: `web` and `worker` always, `verify` only when one of its own inputs changed since the last successful release. For each of them, `scripts/build-image.sh` builds and pushes `ghcr.io/stubbi/qed-<name>:main-<UTC yyyymmddhhmmss>-<7-char commit>`, `scripts/smoke-image.sh` checks the pushed digest, and `scripts/sign-image.sh` signs it, attests its SPDX SBOM, and verifies that the certificate names `images.yaml` on `refs/heads/main` and the image's commit. | about 10 min |
-| 8 | `images.yaml`, job `hand-off` | In environment `production`, a token of the dispatch App sends `image-published` to `stubbi/cloud` once per image the release published, with `app`, `image`, `digest` and `tag`. | under 1 min |
+| 8 | `images.yaml`, job `hand-off` | In environment `production`, a token of the dispatch App starts `stubbi/cloud`'s `image-handoff.yaml` on `main` once per published image, with `app`, `image`, `digest` and `tag`. | under 1 min |
 | 9 | `images.yaml`, job `record` | The release is recorded as a deployment in environment `image-handoff`. | |
 | 10 | stubbi/cloud, Image hand-off | `cosign verify` against the identity in `scripts/image-handoff.json`, a check that the tag names the digest and is newer than the pinned one, then a pull request that pins `name:tag@digest`, labelled `ship`. | 1 to 2 min |
 | 11 | stubbi/cloud, CI and merge train | CI verifies every pin's signature again; the train merges the pin. | 10 to 20 min |
@@ -78,10 +78,9 @@ no longer the tip fails on purpose.
 | each protection above has a test that fails when it is removed | every pull request | `scripts/tests/test_pipeline.py`, `scripts/tests/mutate.py` |
 
 The dispatch credential lives in environment `production`, which admits `main` only. The job that
-uses it checks out nothing and runs no script from the repository. Its token can write contents of
-`stubbi/cloud` and nothing else. It cannot open or label a pull request, so it cannot get a change
-through stubbi/cloud's merge train. A dispatch carries no trust of its own: stubbi/cloud pins a
-digest only after cosign verified this workflow's signature.
+uses it checks out nothing and runs no script from the repository. Its token has Actions write on
+`stubbi/cloud` only. Cloud checks the image with cosign against this workflow's signing identity
+before opening the pin pull request.
 
 ## The image contract
 
@@ -219,17 +218,19 @@ nothing else (step 3). The rest, in this order:
    prints `main` only. If the plan has no environments for this repository, stop. Do not put a
    key on the repository, where every branch's workflow could read it.
 2. **The dispatch App.** github.com → Settings → Developer settings → GitHub Apps → New GitHub
-   App. Name it, for example, `stubbi image dispatch`. Untick Webhook → Active. Repository
-   permissions: Contents: Read and write; nothing else (Metadata: Read is implied). Where can it
-   be installed: Only on this account. Create it, then Install App → Only select repositories →
-   `stubbi/cloud` alone. Generate a private key, then:
+   App. Use `qed-image-dispatch` if it already exists. Untick Webhook → Active. Grant Actions:
+   Read and write and keep Metadata: Read-only. Install the App on `stubbi/cloud` alone. If the
+   existing installation has Contents write, remove that permission and accept the updated
+   permissions on the installation. Keep the App ID and private key for an existing installation.
+   For a new App, generate a private key, then:
    ```sh
    gh variable set DISPATCH_APP_ID --repo stubbi/qed --env production --body <App ID from the App's page>
    gh secret set DISPATCH_APP_PRIVATE_KEY --repo stubbi/qed --env production < ~/Downloads/<app>.private-key.pem
    rm ~/Downloads/<app>.private-key.pem
    ```
-   stubbi/sciencehub can use the same App with a key of its own in its own `production`
-   environment, in place of the merge train App it uses for its dispatch today.
+   Verify that the Cloud installation lists `stubbi/cloud` alone, with Actions read and write
+   and Metadata read. The Image hand-off workflow must be on Cloud's `main` before the first
+   automatic hand-off.
 3. **A merge train App for `stubbi/qed` only, in environment `merge-train`.** Create environment
    `merge-train` with the branch rule `main`, as in step 1 (replace `production` with
    `merge-train`). Then github.com → Settings → Developer settings → GitHub Apps → New GitHub App.

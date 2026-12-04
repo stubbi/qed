@@ -229,8 +229,8 @@ jobs:
           echo "digests=$digests" >>"$GITHUB_OUTPUT"
 
   # The only job that can reach stubbi/cloud. The environment `production` admits main only and
-  # holds the key of the dispatch App, which is installed on stubbi/cloud alone with Contents
-  # write (docs/deployment.md, "Owner steps"). Nothing from the repository runs here.
+  # holds the key of the dispatch App, installed on stubbi/cloud alone with Actions write
+  # (docs/deployment.md, "Owner steps"). Nothing from the repository runs here.
   hand-off:
     name: Hand the images to stubbi/cloud
     needs: publish
@@ -247,11 +247,11 @@ jobs:
           private-key: ${{ secrets.DISPATCH_APP_PRIVATE_KEY }}
           owner: stubbi
           repositories: cloud
-          permission-contents: write
+          permission-actions: write
 
       # The dispatch carries no trust: stubbi/cloud pins a digest only after cosign verified that
       # this workflow signed it on main.
-      - name: Send image-published for each image
+      - name: Start Cloud Image hand-off for each image
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           TAG: ${{ needs.publish.outputs.tag }}
@@ -263,12 +263,12 @@ jobs:
             [[ "$name" =~ ^[a-z]+$ ]]
             digest="$(jq -er --arg name "$name" '.[$name]' <<<"$DIGESTS")"
             [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-            gh api --method POST repos/stubbi/cloud/dispatches \
-              -f event_type=image-published \
-              -f 'client_payload[app]=qed' \
-              -f "client_payload[image]=ghcr.io/stubbi/qed-$name" \
-              -f "client_payload[digest]=$digest" \
-              -f "client_payload[tag]=$TAG"
+            gh api --method POST repos/stubbi/cloud/actions/workflows/image-handoff.yaml/dispatches \
+              -f ref=main \
+              -f 'inputs[app]=qed' \
+              -f "inputs[image]=ghcr.io/stubbi/qed-$name" \
+              -f "inputs[digest]=$digest" \
+              -f "inputs[tag]=$TAG"
             echo "Handed \`ghcr.io/stubbi/qed-$name:$TAG@$digest\` to stubbi/cloud." >>"$GITHUB_STEP_SUMMARY"
           done
 
