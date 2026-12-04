@@ -82,6 +82,9 @@ impl Verdict {
 #[derive(Debug, Clone, Serialize)]
 pub struct KernelResult {
     pub name: String,
+    /// The step the record names, such as `kernel:lean-default-4.36`; empty when it did not run.
+    #[serde(skip)]
+    pub step: String,
     pub version: Option<String>,
     pub verdict: Verdict,
     /// The word as recorded, e.g. `out_of_memory`.
@@ -93,8 +96,11 @@ pub struct KernelResult {
     pub counts: bool,
 }
 
-/// The six kernels of a verification, in [`KERNELS`] order. Kernels the record does not name are
-/// `NotRun`; kernels the record names that QED does not know are appended.
+/// Every kernel of a verification: the six of [`KERNELS`] in that order, then every other kernel
+/// the record names. Kernels the record does not name are `NotRun`. When a run has two kernels of
+/// one kind (the v4.33.1 profile runs Lean's kernel twice: v4.33.1's, counted, and v4.36's,
+/// advisory), the counted one takes the slot and the other follows the six under a name with its
+/// toolchain, so that no verdict is dropped.
 pub fn from_json(v: &serde_json::Value) -> Vec<KernelResult> {
     let (run, declaration) = match v.get("run") {
         Some(run) => (run, v.get("declaration")),
@@ -113,50 +119,72 @@ pub fn from_json(v: &serde_json::Value) -> Vec<KernelResult> {
         })
         .unwrap_or_default();
     let counts = |k: &serde_json::Value| k.get("counts").and_then(|c| c.as_bool()) != Some(false);
-    // A counted kernel wins over an advisory one of the same kind (the v4.33.1 profile runs
-    // Lean's kernel twice: v4.33.1's, counted, and v4.36's, advisory).
-    let find = |name: &str| {
-        let mut found = items.iter().filter(|k| {
-            k.get("name")
-                .and_then(|n| n.as_str())
-                .map(|n| normalise(n) == normalise(name))
-                .unwrap_or(false)
-        });
-        let first = found.next();
-        match first {
-            Some(f) if !counts(f) => found.find(|k| counts(k)).or(Some(f)),
-            other => other,
-        }
+    let step = |k: &serde_json::Value| {
+        k.get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("")
+            .to_string()
     };
+    let mut taken = vec![false; items.len()];
     let mut out: Vec<KernelResult> = KERNELS
         .iter()
-        .map(|(name, about)| match find(name) {
-            Some(k) => result(name, about, k),
-            None => KernelResult {
-                name: name.to_string(),
-                version: None,
-                verdict: Verdict::NotRun,
-                recorded: String::new(),
-                seconds: None,
-                reason: None,
-                about,
-                counts: true,
-            },
+        .map(|(name, about)| {
+            let mine: Vec<usize> = (0..items.len())
+                .filter(|&i| normalise(&step(items[i])) == normalise(name))
+                .collect();
+            let pick = mine
+                .iter()
+                .copied()
+                .find(|&i| counts(items[i]))
+                .or(mine.first().copied());
+            match pick {
+                Some(i) => {
+                    taken[i] = true;
+                    result(name, about, items[i])
+                }
+                None => KernelResult {
+                    name: name.to_string(),
+                    step: String::new(),
+                    version: None,
+                    verdict: Verdict::NotRun,
+                    recorded: String::new(),
+                    seconds: None,
+                    reason: None,
+                    about,
+                    counts: true,
+                },
+            }
         })
         .collect();
-    for k in &items {
-        let name = k.get("name").and_then(|n| n.as_str()).unwrap_or("");
-        if !KERNELS.iter().any(|(n, _)| normalise(n) == normalise(name)) && !name.is_empty() {
-            out.push(result(name, "", k));
+    for (i, k) in items.iter().enumerate() {
+        let name = step(k);
+        if taken[i] || name.is_empty() {
+            continue;
+        }
+        match KERNELS
+            .iter()
+            .find(|(n, _)| normalise(n) == normalise(&name))
+        {
+            Some((kind, about)) => {
+                let label = match toolchain_of(&name).or_else(|| super::jstr(k, "version")) {
+                    Some(t) => format!("{kind} {t}"),
+                    None => format!("{kind} ({})", name.trim_start_matches("kernel:")),
+                };
+                out.push(result(&label, about, k));
+            }
+            None => out.push(result(&name, "", k)),
         }
     }
     if let Some(d) = declaration.and_then(|d| d.as_object()) {
         for (step, word) in d {
             let Some(word) = word.as_str() else { continue };
-            if let Some(k) = out
-                .iter_mut()
-                .find(|k| normalise(&k.name) == normalise(step))
-            {
+            let target = match out.iter().position(|k| k.step == *step) {
+                Some(i) => Some(i),
+                None => out
+                    .iter()
+                    .position(|k| normalise(&k.name) == normalise(step)),
+            };
+            if let Some(k) = target.map(|i| &mut out[i]) {
                 k.verdict = Verdict::parse(word);
                 k.recorded = word.to_string();
                 k.counts = true;
@@ -166,10 +194,20 @@ pub fn from_json(v: &serde_json::Value) -> Vec<KernelResult> {
     out
 }
 
+/// The toolchain a kernel step names: `kernel:lean-default-4.36` gives `4.36`.
+fn toolchain_of(step: &str) -> Option<String> {
+    let name = step.strip_prefix("kernel:").unwrap_or(step);
+    let i = name
+        .split('-')
+        .position(|part| part.starts_with(|c: char| c.is_ascii_digit()))?;
+    Some(name.split('-').skip(i).collect::<Vec<_>>().join("-"))
+}
+
 fn result(name: &str, about: &'static str, k: &serde_json::Value) -> KernelResult {
     let recorded = super::jstr(k, "verdict").unwrap_or_default();
     KernelResult {
         name: name.to_string(),
+        step: super::jstr(k, "name").unwrap_or_default(),
         version: super::jstr(k, "version"),
         verdict: Verdict::parse(&recorded),
         recorded,
@@ -243,23 +281,6 @@ pub fn tally(results: &[KernelResult]) -> Tally {
     }
 }
 
-/// How many of the kernels accepted, and whether all six did.
-pub fn summary(results: &[KernelResult]) -> (usize, usize, bool) {
-    let accepted = results
-        .iter()
-        .filter(|k| k.verdict == Verdict::Accepted)
-        .count();
-    let ran = results
-        .iter()
-        .filter(|k| k.verdict != Verdict::NotRun)
-        .count();
-    (
-        accepted,
-        ran,
-        accepted == KERNELS.len() && results.len() == KERNELS.len(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,19 +298,40 @@ mod tests {
             {"name": "kernel:con-leche-4.36", "verdict": "ok", "counts": false},
             {"name": "kernel:con-ron-4.36", "verdict": "ok", "counts": false}
         ]);
-        let t = tally(&from_json(&v));
+        let ks = from_json(&v);
+        let t = tally(&ks);
         assert_eq!(
             t,
             Tally {
                 accepted: 2,
                 counted: 2,
-                advisory: 4
+                advisory: 5
             }
         );
         assert_eq!(
             t.sentence(),
-            "2 of 2 counted kernels accepted; 4 advisory kernels also ran"
+            "2 of 2 counted kernels accepted; 5 advisory kernels also ran"
         );
+        // Each of the seven kernels has its own verdict: v4.36's Lean kernel is not merged into
+        // v4.33.1's.
+        assert_eq!(ks.len(), 7);
+        assert_eq!((ks[0].name.as_str(), ks[0].counts), ("Lean default", true));
+        assert_eq!(ks[0].step, "kernel:lean-4.33.1");
+        assert_eq!(
+            (ks[6].name.as_str(), ks[6].counts, ks[6].verdict),
+            ("Lean default 4.36", false, Verdict::Accepted)
+        );
+        let rejected = serde_json::json!([
+            {"name": "kernel:lean-4.33.1", "verdict": "ok", "counts": true},
+            {"name": "kernel:lean-default-4.36", "verdict": "rejected", "counts": false}
+        ]);
+        let ks = from_json(&rejected);
+        assert_eq!(
+            ks[6].verdict,
+            Verdict::Rejected,
+            "an advisory rejection is shown"
+        );
+        assert_eq!(tally(&ks).advisory, 1);
         // A conditional theorem's own verdicts: the con kernels declined it.
         let d = serde_json::json!({"run": [
             {"name": "kernel:lean-default", "verdict": "ok"}, {"name": "kernel:lean-paranoid", "verdict": "ok"},
@@ -318,7 +360,6 @@ mod tests {
         assert_eq!(ks[2].seconds, Some(1.5));
         assert_eq!(ks[3].verdict, Verdict::Rejected);
         assert_eq!(ks[5].verdict, Verdict::NoVerdict);
-        assert_eq!(summary(&ks), (2, 4, false));
     }
 
     #[test]
@@ -332,7 +373,15 @@ mod tests {
             {"name": "compare:comparator", "verdict": "not_applicable", "counts": false},
         ]);
         let ks = from_json(&run);
-        assert_eq!(ks.len(), 6, "the comparator is not a kernel");
+        assert_eq!(
+            ks.len(),
+            7,
+            "the comparator is not a kernel; v4.36's Lean kernel has its own entry"
+        );
+        assert_eq!(
+            (ks[6].name.as_str(), ks[6].verdict, ks[6].counts),
+            ("Lean default 4.36", Verdict::NoVerdict, false)
+        );
         assert_eq!((ks[0].verdict, ks[0].counts), (Verdict::Accepted, true));
         assert_eq!(ks[0].version.as_deref(), Some("4.33.1"));
         assert_eq!(ks[1].verdict, Verdict::NotRun);

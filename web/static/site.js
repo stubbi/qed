@@ -161,6 +161,9 @@
           var row = $(".runhead .row", next);
           if (said && row) row.parentNode.insertBefore(said, row.nextSibling);
           runEl.replaceWith(next);
+          // The recorded run has an id of its own: the breadcrumb names it too.
+          var crumbs = $("nav.crumbs"), nextCrumbs = doc.querySelector("nav.crumbs");
+          if (crumbs && nextCrumbs) crumbs.replaceWith(nextCrumbs);
           document.title = doc.title;
           history.replaceState(null, "", new URL(res[0]).pathname + location.hash);
           initCopy(next);

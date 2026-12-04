@@ -37,6 +37,57 @@ pub fn record_title(name: &str, polarity: Option<&str>) -> String {
     }
 }
 
+/// A record's status in words, as the rail and the badge say it: "Verified", "Verified,
+/// conditional", "Disproof verified", or the status of a record QED does not list.
+pub fn status_words(status: &str, polarity: Option<&str>) -> String {
+    let disproof = qed_core::read::is_disproof(polarity);
+    match status {
+        "verified" if disproof => "Disproof verified".into(),
+        "conditional" if disproof => "Disproof verified, conditional".into(),
+        "verified" => "Verified".into(),
+        "conditional" => "Verified, conditional".into(),
+        other => format!("Not listed: {}", other.replace('_', " ")),
+    }
+}
+
+/// One sentence that says what QED verified about a record and when, for a reader or an agent to
+/// repeat. A disproof is never reported as a proof of the statement it refutes.
+pub fn record_summary(
+    name: &str,
+    status: &str,
+    polarity: Option<&str>,
+    day: &str,
+    nonstandard_axioms: &[String],
+) -> String {
+    let what = if qed_core::read::is_disproof(polarity) {
+        format!("a disproof of {name}")
+    } else {
+        name.to_string()
+    };
+    match status {
+        "verified" | "conditional" => {
+            let mut s = format!("QED verified {what} on {day}");
+            if !nonstandard_axioms.is_empty() {
+                s.push_str(&format!(
+                    ", conditional on {}",
+                    nonstandard_axioms.join(", ")
+                ));
+            }
+            if qed_core::read::is_disproof(polarity) {
+                s.push_str(&format!(
+                    ". Its statement is the negation of {name}'s statement"
+                ));
+            }
+            s.push('.');
+            s
+        }
+        other => format!(
+            "QED does not list {what}: its status is {}.",
+            other.replace('_', " ")
+        ),
+    }
+}
+
 /// The Lean statement of a theorem record. For a disproof it is the solution's theorem, under its
 /// own name, stating the negation (`theorem QED.disproof : ¬…`): what Lean checked.
 pub fn record_statement(

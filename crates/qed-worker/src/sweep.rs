@@ -12,7 +12,8 @@ use crate::app::App;
 /// Enqueue verify jobs for `candidates` (ids), in `environment` when it is given. The idempotency
 /// key holds the sweep and the candidate's payload digest, so a sweep that runs twice queues each
 /// candidate once, and a candidate whose payload changed is queued again. Returns how many jobs
-/// are new; only their candidates become `queued`.
+/// are new; only their candidates become `queued`, and only those whose run will not be elsewhere
+/// (`registry::begin_run`).
 pub async fn enqueue_verify(
     pool: &sqlx::PgPool,
     candidates: &[uuid::Uuid],
@@ -46,11 +47,18 @@ pub async fn enqueue_verify(
         if !new {
             continue;
         }
+        n += 1;
+        if let Some(e) = environment
+            && qed_core::db::registry::pass_environment(pool, *c)
+                .await?
+                .is_some_and(|p| p != e)
+        {
+            continue;
+        }
         sqlx::query("update candidates set state = 'queued', updated_at = now() where id = $1 and state in ('new', 'verified', 'failed', 'fault', 'skipped')")
             .bind(c)
             .execute(pool)
             .await?;
-        n += 1;
     }
     Ok(n)
 }
@@ -84,21 +92,20 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
             .collect::<Result<_, _>>()?
         }
         _ => {
+            // Candidates a listed theorem rests on, each in the environment of that listing.
             let size = job.payload["size"].as_i64().unwrap_or(20);
-            sqlx::query(
-                "select id from candidates where state = 'verified' order by random() limit $1",
-            )
-            .bind(size)
-            .fetch_all(&app.pool)
-            .await?
-            .iter()
-            .map(|r| r.try_get("id"))
-            .collect::<Result<_, _>>()?
+            let tag = format!("sweep-{}", job.id);
+            let mut n = 0;
+            for (c, env) in qed_core::db::registry::sample_candidates(&app.pool, size).await? {
+                n += enqueue_verify(&app.pool, &[c], &tag, 200, Some(&env)).await?;
+            }
+            tracing::info!(reason, enqueued = n, "sweep");
+            jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+            return Ok(());
         }
     };
     let tag = format!("sweep-{}", job.id);
-    let target = if reason == "environment" { env } else { None };
-    let n = enqueue_verify(&app.pool, &ids, &tag, 200, target).await?;
+    let n = enqueue_verify(&app.pool, &ids, &tag, 200, env).await?;
     tracing::info!(reason, enqueued = n, "sweep");
     jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
     Ok(())

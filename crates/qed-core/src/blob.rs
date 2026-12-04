@@ -225,6 +225,23 @@ impl LogCapture {
         self.total
     }
 
+    /// Recent captured bytes from the end of the stream, contiguous even when the middle was cut.
+    pub fn recent(&self, max_bytes: usize) -> Vec<u8> {
+        let kept = self.head.len() + self.tail.len();
+        let skip = kept.saturating_sub(max_bytes);
+        let start = if self.total > kept as u64 {
+            skip.max(self.head.len())
+        } else {
+            skip
+        };
+        self.head
+            .iter()
+            .chain(&self.tail)
+            .skip(start)
+            .copied()
+            .collect()
+    }
+
     /// The bytes to store, with an explicit marker where bytes were dropped, and whether any were.
     pub fn finish(self) -> (Vec<u8>, bool, String) {
         let stream_sha256 = hex::encode(self.hasher.finalize());
@@ -235,8 +252,8 @@ impl LogCapture {
         if truncated {
             out.extend_from_slice(
                 format!(
-                    "\n[qed: log truncated: {dropped} bytes dropped here; {} bytes written in all; \
-                     sha256 of everything written {stream_sha256}]\n",
+                    "\n[qed: log truncated: {dropped} bytes dropped here; {} bytes captured in all; \
+                     sha256 of all captured bytes {stream_sha256}]\n",
                     self.total
                 )
                 .as_bytes(),
@@ -287,6 +304,7 @@ mod tests {
         c.push(b"0123456789");
         c.push(b"abcdefghij");
         c.push(b"KLMNO");
+        assert_eq!(c.recent(10), b"KLMNO");
         let (out, truncated, sha) = c.finish();
         let text = String::from_utf8(out).unwrap();
         assert!(truncated);
@@ -305,6 +323,7 @@ mod tests {
         let mut c = LogCapture::new(10, 5);
         c.push(b"abc");
         c.push(b"def");
+        assert_eq!(c.recent(4), b"cdef");
         let (out, truncated, _) = c.finish();
         assert_eq!((out.as_slice(), truncated), (&b"abcdef"[..], false));
     }

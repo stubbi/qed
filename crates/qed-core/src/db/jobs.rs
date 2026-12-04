@@ -257,17 +257,19 @@ pub async fn release_expired(pool: &PgPool) -> anyhow::Result<u64> {
                    finished_at = case when attempts >= max_attempts then now() else null end,
                    run_after = now(), updated_at = now()
             where state = 'running' and lease_expires_at < now()
-            returning id
+            returning id, state, payload
          ), left_behind as (
             update runs set state = 'abandoned', finished_at = now(), updated_at = now()
             where state = 'running' and job_id in (select id from released)
             returning id
          ), candidates_left as (
+            -- Every part of one statement reads the same snapshot, so the job's new state comes
+            -- from `released`, never from `jobs` (COR2-04).
             update candidates c set
-               state = case when j.state = 'failed' then 'fault' else 'queued' end,
+               state = case when r.state = 'failed' then 'fault' else 'queued' end,
                reason = 'the worker stopped renewing its lease', updated_at = now()
-            from released r join jobs j on j.id = r.id
-            where c.id::text = j.payload->>'candidate' and c.state in ('queued', 'running')
+            from released r
+            where c.id::text = r.payload->>'candidate' and c.state in ('queued', 'running')
             returning c.id
          )
          select count(*) from released",
@@ -277,20 +279,75 @@ pub async fn release_expired(pool: &PgPool) -> anyhow::Result<u64> {
     Ok(n as u64)
 }
 
-/// Counts by state, for metrics.
-pub async fn counts(pool: &PgPool) -> anyhow::Result<Vec<(String, String, i64)>> {
-    let rows = sqlx::query("select kind, state, count(*) as n from jobs group by kind, state")
-        .fetch_all(pool)
-        .await?;
-    rows.iter()
-        .map(|r| Ok((r.try_get("kind")?, r.try_get("state")?, r.try_get("n")?)))
-        .collect()
+#[derive(sqlx::FromRow)]
+pub struct MetricGroup {
+    pub kind: String,
+    pub state: String,
+    pub count: i64,
+    pub oldest_queued_seconds: i64,
+}
+
+/// Queue metrics for the cost classes a worker takes. Delayed jobs count as queued, and
+/// their wait starts when they are eligible to be claimed.
+pub async fn metric_groups(
+    pool: &PgPool,
+    classes: &[String],
+) -> Result<Vec<MetricGroup>, sqlx::Error> {
+    sqlx::query_as(
+        "select kind, state, count(*) as count,
+                greatest(0, floor(extract(epoch from now() -
+                    (min(greatest(created_at, run_after))
+                     filter (where state = 'queued' and run_after <= now())))))::bigint
+                    as oldest_queued_seconds
+         from jobs where cost_class = any($1) group by kind, state",
+    )
+    .bind(classes)
+    .fetch_all(pool)
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn queue_metrics_age_only_enabled_ready_jobs() -> anyhow::Result<()> {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            return Ok(());
+        };
+        sqlx::query(
+            "insert into jobs (kind, state, cost_class, created_at, run_after) values
+             ('verify', 'queued', 'S', now() - interval '30 min', now() - interval '90 s'),
+             ('verify', 'queued', 'S', now() - interval '20 min', now() + interval '20 min'),
+             ('verify', 'queued', 'XL', now() - interval '1 h', now() - interval '1 h'),
+             ('verify', 'queued', 'L', now() - interval '1 h', now() - interval '1 h'),
+             ('sweep', 'done', 'M', now() - interval '3 h', now() - interval '3 h')",
+        )
+        .execute(&pool)
+        .await?;
+
+        let classes = ["S".into(), "M".into()];
+        let groups = metric_groups(&pool, &classes).await?;
+        assert_eq!(groups.len(), 2);
+        let queued = groups.iter().find(|g| g.state == "queued").unwrap();
+        assert_eq!((queued.kind.as_str(), queued.count), ("verify", 2));
+        assert!((90..150).contains(&queued.oldest_queued_seconds));
+        let done = groups.iter().find(|g| g.state == "done").unwrap();
+        assert_eq!(
+            (done.kind.as_str(), done.count, done.oldest_queued_seconds),
+            ("sweep", 1, 0)
+        );
+        assert!(metric_groups(&pool, &[]).await?.is_empty());
+
+        sqlx::query("delete from jobs where cost_class = 'S' and run_after <= now()")
+            .execute(&pool)
+            .await?;
+        let groups = metric_groups(&pool, &classes).await?;
+        let delayed = groups.iter().find(|g| g.state == "queued").unwrap();
+        assert_eq!((delayed.count, delayed.oldest_queued_seconds), (1, 0));
+        Ok(())
+    }
 
     #[test]
     fn backoff_doubles_and_is_capped() {
@@ -477,6 +534,56 @@ mod tests {
             } else {
                 assert_eq!(cand, "queued", "another attempt follows");
             }
+        }
+        // A lease that runs out does the same: on the last attempt the candidate is a fault, never
+        // left queued with nothing to run it (COR2-04).
+        for max_attempts in [1, 2] {
+            let c: Uuid = sqlx::query_scalar(
+                "insert into candidates (source_id, external_id, kind, payload, state)
+                 values ('s', $1, 'pair', '{}', 'running') returning id",
+            )
+            .bind(format!("lease{max_attempts}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let mut j = NewJob::new("verify", json!({"candidate": c.to_string()}));
+            j.max_attempts = max_attempts;
+            let id = enqueue(&pool, j).await.unwrap();
+            claim(&pool, "w", &kinds, &classes, 60)
+                .await
+                .unwrap()
+                .unwrap();
+            let run = Uuid::new_v4();
+            crate::db::runs::create_run(&pool, run, Some(c), Some(id), "pair", "qed", "e")
+                .await
+                .unwrap();
+            sqlx::query(
+                "update jobs set lease_expires_at = now() - interval '1 minute' where id = $1",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert_eq!(release_expired(&pool).await.unwrap(), 1);
+            let (job, cand): (String, String) = sqlx::query_as(
+                "select j.state, c.state from jobs j, candidates c where j.id = $1 and c.id = $2",
+            )
+            .bind(id)
+            .bind(c)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if max_attempts == 1 {
+                assert_eq!((job.as_str(), cand.as_str()), ("failed", "fault"));
+            } else {
+                assert_eq!((job.as_str(), cand.as_str()), ("queued", "queued"));
+            }
+            let run_state: String = sqlx::query_scalar("select state from runs where id = $1")
+                .bind(run)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(run_state, "abandoned");
         }
     }
 

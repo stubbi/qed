@@ -118,7 +118,7 @@ fn name_like(q: &str) -> bool {
 }
 
 /// The words of a query as `to_tsquery` terms: lower case, letters and digits only.
-fn query_terms(q: &str) -> Vec<String> {
+pub(super) fn query_terms(q: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for w in words(q).split_whitespace() {
         let t: String = w
@@ -134,7 +134,7 @@ fn query_terms(q: &str) -> Vec<String> {
 }
 
 /// Every word, each as the start of a word: `'two':* & 'le':*`.
-fn all_words(terms: &[String]) -> String {
+pub(super) fn all_words(terms: &[String]) -> String {
     terms
         .iter()
         .map(|t| format!("'{t}':*"))
@@ -430,31 +430,58 @@ pub struct StatementMatches {
     pub by_statement: Vec<TheoremRow>,
     /// Listed theorems whose exported type has exactly this SHA-256.
     pub by_hash: Vec<TheoremRow>,
-    /// Listed theorems whose statement has the same shape (`statement::shape`): the same text
-    /// once the name, bound variable names and notation are set aside.
+    /// Candidates: listed theorems whose statement has the same shape, binder types included
+    /// (`statement::shape`): the same text once the name, bound variable names and notation are
+    /// set aside. The text can leave out types Lean infers, so this is never the same statement.
     pub by_shape: Vec<TheoremRow>,
-    /// Close listed statements with their similarity from 0 to 1, best first.
+    /// Candidates: close listed statements with their similarity from 0 to 1, best first. They
+    /// include statements whose shape agrees once a binder type one side leaves out is set aside.
     pub similar: Vec<(TheoremRow, f64)>,
+    /// Candidates: listed theorems whose statement reads as the negation of this one, or whose
+    /// statement this one reads as negating, by shape (`statement::Relation::Negation`).
+    pub negations: Vec<TheoremRow>,
 }
 
 /// The least similarity a close statement needs to be shown.
 pub const SIMILAR_AT_LEAST: f64 = 0.5;
 
-/// The statement part of a Lean declaration, without `theorem Name` and with whitespace collapsed:
-/// `theorem foo (n : ℕ) : n = n := by simp` gives `(n : ℕ) : n = n`.
+/// The statement part of a Lean declaration, without its doc comment, attributes, modifiers,
+/// `theorem Name` and proof, and with whitespace collapsed: `@[simp] theorem foo (n : ℕ) : n = n :=
+/// by simp` gives `(n : ℕ) : n = n`.
 pub fn statement_key(text: &str) -> String {
     let mut t = text.trim();
-    for kw in ["theorem ", "lemma ", "example "] {
-        if let Some(rest) = t.strip_prefix(kw) {
-            t = rest.trim_start();
-            if kw != "example " {
-                // Drop the name, up to the first space or binder.
-                let end = t
-                    .find(|c: char| {
-                        c.is_whitespace() || c == '(' || c == '{' || c == '[' || c == ':'
-                    })
-                    .unwrap_or(t.len());
-                t = t[end..].trim_start();
+    loop {
+        if let Some(rest) = t.strip_prefix("/--").or_else(|| t.strip_prefix("/-!")) {
+            match rest.find("-/") {
+                Some(e) => t = rest[e + 2..].trim_start(),
+                None => break,
+            }
+        } else if let Some(rest) = t.strip_prefix("@[") {
+            match rest.find(']') {
+                Some(e) => t = rest[e + 1..].trim_start(),
+                None => break,
+            }
+        } else if let Some(rest) = [
+            "private",
+            "protected",
+            "noncomputable",
+            "nonrec",
+            "unsafe",
+            "partial",
+        ]
+        .iter()
+        .find_map(|m| keyword(t, m))
+        {
+            t = rest;
+        } else {
+            break;
+        }
+    }
+    for kw in ["theorem", "lemma", "example"] {
+        if let Some(rest) = keyword(t, kw) {
+            t = rest;
+            if kw != "example" {
+                t = t[name_end(t)..].trim_start();
             }
             break;
         }
@@ -467,17 +494,43 @@ pub fn statement_key(text: &str) -> String {
     collapsed.trim_start_matches(": ").to_string()
 }
 
+/// `t` after the word `kw` and the whitespace that must follow it.
+fn keyword<'a>(t: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = t.strip_prefix(kw)?;
+    rest.starts_with(char::is_whitespace)
+        .then(|| rest.trim_start())
+}
+
+/// Where a declaration name at the start of `t` ends: at whitespace, a binder or a colon outside
+/// `«»`, so that `«my theorem» (n : ℕ)` loses all of its name.
+fn name_end(t: &str) -> usize {
+    let mut quoted = false;
+    for (i, c) in t.char_indices() {
+        match c {
+            '«' => quoted = true,
+            '»' => quoted = false,
+            c if !quoted && (c.is_whitespace() || matches!(c, '(' | '{' | '[' | ':' | '⦃')) => {
+                return i;
+            }
+            _ => {}
+        }
+    }
+    t.len()
+}
+
 /// Is this a SHA-256 in hex?
 pub fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// "Has this been proved already?": exact matches by type hash, then theorems whose statement
-/// has the same shape, then close statements with a score. At most `limit` of each.
+/// "Has this been proved already?": exact matches by hash, then candidates from the text:
+/// theorems whose statement has the same shape, close statements with a score, and statements
+/// that read as its negation. At most `limit` of each.
 ///
-/// Candidates come from two indexes: `web_declarations_statement_key` for the same text, and the
-/// GIN index on `theorems.search` for theorems that share the statement's words (at most
-/// `MATCH_CAP`). Shapes are computed for those candidates only.
+/// Candidates come from three indexes: `web_declarations_statement_key` for the same text,
+/// `statement_shapes` for the same shape and for negations, with binder types and without them,
+/// and the GIN index on `theorems.search` for close statements that share the statement's words
+/// (at most `MATCH_CAP`; shapes are computed for those candidates only).
 pub async fn find_statement(
     pool: &PgPool,
     statement: Option<&str>,
@@ -485,6 +538,7 @@ pub async fn find_statement(
     statement_sha256: Option<&str>,
     limit: i64,
 ) -> Result<StatementMatches, sqlx::Error> {
+    use super::statement::{Relation, compare, shapes, similarity};
     let mut m = StatementMatches::default();
     if let Some(h) = statement_sha256.filter(|h| is_sha256(h)) {
         let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
@@ -524,8 +578,18 @@ pub async fn find_statement(
     }
     let text = statement_key(raw);
     let bare = text.trim_start_matches(':').trim().to_string();
-    let wanted = super::statement::shape(raw);
-    let mut exact: Vec<Uuid> = sqlx::query_scalar(&format!(
+    let wanted = shapes(raw);
+    let known: Vec<Uuid> = m
+        .by_statement
+        .iter()
+        .chain(&m.by_hash)
+        .map(|r| r.id)
+        .collect();
+    let mut found = Found {
+        known,
+        ..Found::default()
+    };
+    let same_text: Vec<Uuid> = sqlx::query_scalar(&format!(
         "select t.id from declarations d join theorems t on t.latest_declaration_id = d.id
          where md5(regexp_replace(trim(leading ': ' from trim(d.type_text)), '\\s+', ' ', 'g')) = md5($1)
            and t.status in {LISTED_SQL} and t.visibility = 'public'
@@ -535,20 +599,43 @@ pub async fn find_statement(
     .bind(limit)
     .fetch_all(pool)
     .await?;
-    let known: Vec<Uuid> = m
-        .by_statement
-        .iter()
-        .chain(&m.by_hash)
-        .map(|r| r.id)
-        .collect();
-    exact.retain(|i| !known.contains(i));
-    let mut close: Vec<(Uuid, f64)> = Vec::new();
+    for id in same_text {
+        found.file(id, Some(Relation::Same), 1.0);
+    }
+    if let Some(w) = &wanted {
+        super::shapes::index_pending(pool, PENDING_PER_LOOKUP).await?;
+        // The same shape, then shapes without binder types, compared with them in Rust.
+        let wide = (limit * 5).min(250);
+        let inner = w.negated();
+        let mut lookups = vec![
+            ("shape_md5", w.strict.clone(), limit),
+            ("negates_md5", w.strict.clone(), limit),
+            ("loose_md5", w.loose.clone(), wide),
+            ("negates_loose_md5", w.loose.clone(), wide),
+        ];
+        if let Some(inner) = &inner {
+            lookups.push(("shape_md5", inner.strict.clone(), limit));
+            lookups.push(("loose_md5", inner.loose.clone(), wide));
+        }
+        for (column, shape, n) in lookups {
+            for (id, ty) in by_shape(pool, column, &shape, n).await? {
+                if let Some(theirs) = shapes(&ty) {
+                    found.file(
+                        id,
+                        compare(w, &theirs),
+                        similarity(&w.strict, &theirs.strict),
+                    );
+                }
+            }
+        }
+    }
     let words = match &wanted {
-        Some(w) => super::statement::words(w),
+        Some(w) => super::statement::words(&w.strict),
         None => statement_tokens(&bare),
     };
     for joiner in [" & ", " | "] {
-        if words.is_empty() || exact.len() as i64 >= limit && close.len() as i64 >= limit {
+        if words.is_empty() || found.same.len() as i64 >= limit && found.close.len() as i64 >= limit
+        {
             break;
         }
         let tsq = words
@@ -556,7 +643,7 @@ pub async fn find_statement(
             .map(|t| format!("'{t}'"))
             .collect::<Vec<_>>()
             .join(joiner);
-        let found: Vec<(Uuid, String)> = sqlx::query_as(&format!(
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(&format!(
             "select t.id, coalesce(d.type_text, '') from theorems t
              join declarations d on d.id = t.latest_declaration_id
              where t.status in {LISTED_SQL} and t.visibility = 'public' and t.search @@ to_tsquery('simple', $1)
@@ -565,25 +652,26 @@ pub async fn find_statement(
         .bind(&tsq)
         .fetch_all(pool)
         .await?;
-        for (id, ty) in found {
-            if known.contains(&id) || exact.contains(&id) || close.iter().any(|(c, _)| *c == id) {
-                continue;
-            }
-            let theirs = super::statement::shape(&ty);
-            match (&wanted, &theirs) {
-                (Some(a), Some(b)) if a == b => exact.push(id),
-                (Some(a), Some(b)) => {
-                    let s = super::statement::similarity(a, b);
-                    if s >= SIMILAR_AT_LEAST {
-                        close.push((id, s));
-                    }
+        for (id, ty) in rows {
+            if let (Some(a), Some(b)) = (&wanted, shapes(&ty)) {
+                let s = similarity(&a.strict, &b.strict);
+                match compare(a, &b) {
+                    None if s >= SIMILAR_AT_LEAST => found.file(id, Some(Relation::Agrees), s),
+                    r => found.file(id, r, s),
                 }
-                _ => {}
             }
         }
     }
-    exact.truncate(limit as usize);
-    m.by_shape = rows_in_order(pool, &exact).await?;
+    let Found {
+        mut same,
+        mut close,
+        mut negations,
+        ..
+    } = found;
+    same.truncate(limit as usize);
+    negations.truncate(limit as usize);
+    m.by_shape = rows_in_order(pool, &same).await?;
+    m.negations = rows_in_order(pool, &negations).await?;
     close.sort_by(|a, b| b.1.total_cmp(&a.1));
     close.truncate(limit as usize);
     let ids: Vec<Uuid> = close.iter().map(|(i, _)| *i).collect();
@@ -596,6 +684,67 @@ pub async fn find_statement(
         })
         .collect();
     Ok(m)
+}
+
+/// The candidates a statement lookup has found so far, each in one list only.
+#[derive(Default)]
+struct Found {
+    /// Hash matches, which no list repeats.
+    known: Vec<Uuid>,
+    same: Vec<Uuid>,
+    close: Vec<(Uuid, f64)>,
+    negations: Vec<Uuid>,
+}
+
+impl Found {
+    /// File `id` by how its shape relates to the statement asked about, `Agrees` standing for any
+    /// close statement; `score` is its similarity.
+    fn file(&mut self, id: Uuid, relation: Option<super::statement::Relation>, score: f64) {
+        use super::statement::Relation;
+        if self.known.contains(&id)
+            || self.same.contains(&id)
+            || self.negations.contains(&id)
+            || self.close.iter().any(|(c, _)| *c == id)
+        {
+            return;
+        }
+        match relation {
+            Some(Relation::Same) => self.same.push(id),
+            Some(Relation::Negation) => self.negations.push(id),
+            Some(Relation::Agrees) => self.close.push((id, score)),
+            None => {}
+        }
+    }
+}
+
+/// Queued shapes a lookup computes first, so that a theorem recorded a moment ago is found.
+const PENDING_PER_LOOKUP: i64 = 500;
+
+/// Listed theorems whose stored shape (`column` of `statement_shapes`) is `shape`, newest first,
+/// with their statement text.
+async fn by_shape(
+    pool: &PgPool,
+    column: &str,
+    shape: &str,
+    limit: i64,
+) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    let column = match column {
+        "negates_md5" => "negates_md5",
+        "loose_md5" => "loose_md5",
+        "negates_loose_md5" => "negates_loose_md5",
+        _ => "shape_md5",
+    };
+    sqlx::query_as(&format!(
+        "select t.id, coalesce(d.type_text, '') from statement_shapes s
+         join theorems t on t.latest_declaration_id = s.declaration_id
+         join declarations d on d.id = s.declaration_id
+         where s.{column} = md5($1) and t.status in {LISTED_SQL} and t.visibility = 'public'
+         order by t.first_verified_at desc nulls last, t.id limit $2"
+    ))
+    .bind(shape)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
 }
 
 /// The words of a statement that say what it is about: names and words of three or more letters

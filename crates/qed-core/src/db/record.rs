@@ -166,6 +166,7 @@ pub async fn record(
     project_id: Option<Uuid>,
     attestation: &Attestation,
     declarations: &[DeclarationRow],
+    ancestry: &[String],
 ) -> anyhow::Result<Recorded> {
     anyhow::ensure!(
         attestation.check_seal(),
@@ -181,6 +182,10 @@ pub async fn record(
         }
         None => "public".into(),
     };
+    anyhow::ensure!(
+        !matches!(&a.subject, Subject::Source(_)) || visibility == "private",
+        "native source evidence belongs to a private candidate"
+    );
     let build_id: Option<Uuid> = match (&a.subject, project_id) {
         (Subject::Project(p), Some(pid)) => {
             let r = sqlx::query(
@@ -218,7 +223,7 @@ pub async fn record(
     });
     let kind = match a.subject {
         Subject::Pair(_) => "pair",
-        Subject::Project(_) => "project",
+        Subject::Project(_) | Subject::Source(_) => "project",
     };
     let vid: Uuid = sqlx::query_scalar(
         "insert into verifications (candidate_id, build_id, environment_id, verifier_version, started_at, finished_at, result,
@@ -257,13 +262,25 @@ pub async fn record(
         .map(|d| (a.claim.result == RunResult::Pass).then(|| listing::judge(&d.axioms, &counted)))
         .collect();
     let ids = insert_declarations(tx, vid, declarations, &judgements).await?;
+    // A run in another environment than the one the candidate last passed in is another check:
+    // it is recorded and logged, and changes neither the listing nor the candidate (COR2-06,
+    // COR3-01). The worker leaves the candidate's state alone for it too
+    // (`registry::begin_run`).
+    let elsewhere = match candidate_id {
+        Some(c) => super::registry::pass_environment(&mut **tx, c)
+            .await?
+            .is_some_and(|env| env != a.environment.id),
+        None => false,
+    };
     let mut decl_ids: Vec<(&DeclarationRow, Uuid, &'static str)> = Vec::new();
     for ((d, id), j) in declarations.iter().zip(ids).zip(&judgements) {
         let status = j.as_ref().map(|j| j.status).unwrap_or("pending");
         decl_ids.push((d, id, status));
     }
-    // Theorems: a passing run lists what it proved; a run that did not pass changes no listing.
+    // Theorems: a passing run lists what it proved; a run that did not pass, or ran elsewhere,
+    // changes no listing.
     if a.claim.result == RunResult::Pass
+        && !elsewhere
         && let Some(pid) = project_id
     {
         let slug_project: String = sqlx::query_scalar("select slug from projects where id = $1")
@@ -286,6 +303,7 @@ pub async fn record(
                             declaration_id: *did,
                             verification_id: vid,
                             visibility: &visibility,
+                            ancestry,
                         },
                     )
                     .await?;
@@ -307,12 +325,15 @@ pub async fn record(
                                 declaration_id: *did,
                                 verification_id: vid,
                                 visibility: &visibility,
+                                ancestry,
                             },
                         )
                         .await?;
                     }
                 }
             }
+            // Native revisions are drafts until an owner publishes the passing run.
+            Subject::Source(_) => {}
         }
     }
     // A run that a counted kernel or check rejected, of the same subject in the same environment as
@@ -341,7 +362,7 @@ pub async fn record(
         .bind(a.subject.digest()?)
         .execute(&mut **tx)
         .await?;
-    if let Some(c) = candidate_id {
+    if let Some(c) = candidate_id.filter(|_| !elsewhere) {
         let state = match a.claim.result {
             RunResult::Pass => "verified",
             RunResult::Fail => "failed",
@@ -377,12 +398,20 @@ struct Listing<'a> {
     declaration_id: Uuid,
     verification_id: Uuid,
     visibility: &'a str,
+    /// The run's commit's ancestors (`RunOutput::ancestry`).
+    ancestry: &'a [String],
 }
 
 async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> anyhow::Result<()> {
     // first_verified_at is the first run that listed the theorem: verified or conditional. An
     // incomplete or unchecked run never sets it, and no later run moves it.
-    sqlx::query(
+    // A theorem moves only to a run of the commit it rests on now or of a descendant of that
+    // commit, as git listed the run's ancestry (COR3-03): a run of an older or unrelated commit,
+    // whoever submitted it and whenever, adds a run to the history and never takes the theorem
+    // back to that commit's statement (COR2-02). Commit dates are not used: a repository can
+    // write any date. A pair, which has no commit, moves to a run of the same candidate or of one
+    // created later.
+    let moved: Option<Uuid> = sqlx::query_scalar(
         "insert into theorems (project_id, name, slug, status, kind, polarity, latest_declaration_id, latest_verification_id,
                                statement_sha256, first_verified_at, last_verified_at, visibility)
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9,
@@ -390,7 +419,23 @@ async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> 
          on conflict (project_id, name) do update set status = excluded.status, kind = excluded.kind, polarity = excluded.polarity,
              latest_declaration_id = excluded.latest_declaration_id, latest_verification_id = excluded.latest_verification_id,
              statement_sha256 = excluded.statement_sha256, last_verified_at = now(),
-             first_verified_at = coalesce(theorems.first_verified_at, excluded.first_verified_at)",
+             first_verified_at = coalesce(theorems.first_verified_at, excluded.first_verified_at)
+         where not exists (
+             select 1 from verifications cur
+             join builds cb on cb.id = cur.build_id
+             join verifications nv on nv.id = excluded.latest_verification_id
+             join builds nb on nb.id = nv.build_id
+             where cur.id = theorems.latest_verification_id and cb.commit <> nb.commit
+               and not (cb.commit = any($11::text[])))
+           and not exists (
+             select 1 from verifications cur
+             join candidates cc on cc.id = cur.candidate_id
+             join verifications nv on nv.id = excluded.latest_verification_id
+             join candidates nc on nc.id = nv.candidate_id
+             where cur.id = theorems.latest_verification_id and cc.id <> nc.id
+               and (cur.build_id is null or nv.build_id is null)
+               and cc.created_at > nc.created_at)
+         returning id",
     )
     .bind(l.project_id)
     .bind(l.name)
@@ -402,8 +447,12 @@ async fn upsert_theorem(tx: &mut Transaction<'_, Postgres>, l: &Listing<'_>) -> 
     .bind(l.verification_id)
     .bind(&l.declaration.statement_sha256)
     .bind(l.visibility)
-    .execute(&mut **tx)
+    .bind(l.ancestry)
+    .fetch_optional(&mut **tx)
     .await?;
+    if moved.is_none() {
+        return Ok(());
+    }
     // The title is the docstring's first paragraph, shown as the author's words. Search covers the
     // name, the title, the docstring and the statement, as the site's queries read them.
     let doc = l.declaration.docstring.as_deref().map(str::trim);
@@ -630,6 +679,7 @@ mod tests {
                         declaration_id: did,
                         verification_id: vid,
                         visibility: "public",
+                        ancestry: &[],
                     },
                 )
                 .await
@@ -692,7 +742,9 @@ mod tests {
             docstring: None,
             uses: vec![],
         }];
-        let r = record(&mut tx, run, None, None, &a, &rows).await.unwrap();
+        let r = record(&mut tx, run, None, None, &a, &rows, &[])
+            .await
+            .unwrap();
         tx.commit().await.unwrap();
         assert_eq!(r.log_entry.seq, 1);
         let c = check_log(&pool).await.unwrap();
@@ -826,7 +878,7 @@ mod tests {
         rows: &[DeclarationRow],
     ) -> Uuid {
         let mut tx = pool.begin().await.unwrap();
-        let r = record(&mut tx, Uuid::new_v4(), None, Some(pid), a, rows)
+        let r = record(&mut tx, Uuid::new_v4(), None, Some(pid), a, rows, &[])
             .await
             .unwrap();
         tx.commit().await.unwrap();
@@ -856,6 +908,80 @@ mod tests {
             2,
             "advisory kernels are never in a verdict"
         );
+    }
+
+    #[tokio::test]
+    async fn a_passing_native_run_records_evidence_without_listing_a_theorem() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let pid = setup(&pool).await;
+        let prior = project_run("c1", "v4.33.1-core", v433(StepVerdict::Ok));
+        let public_rows = [theorem_row("Demo.t", None, "True")];
+        let prior_id = record_run(&pool, pid, &prior, &public_rows).await;
+        let mut draft = project_run("c2", "v4.33.1-core", v433(StepVerdict::Ok));
+        draft.subject = Subject::Source(crate::attestation::SourceSubject {
+            revision_sha256: "ab".repeat(32),
+            toolchain: "leanprover/lean4:v4.33.1".into(),
+            input: crate::attestation::InputFile {
+                role: "source".into(),
+                module: "Proof".into(),
+                path: "Proof.lean".into(),
+                sha256: "ef".repeat(32),
+                bytes: 42,
+            },
+            lakefile_sha256: "bc".repeat(32),
+            manifest_sha256: "cd".repeat(32),
+        });
+        let draft = draft.seal().unwrap();
+        let draft_rows = [
+            theorem_row("Demo.t", None, "False"),
+            theorem_row("Draft.new", None, "True"),
+        ];
+        let candidate: Uuid = sqlx::query_scalar(
+            "insert into candidates (source_id, external_id, kind, project_id, visibility)
+             values ('s', 'native-test-revision', 'build', $1, 'private') returning id",
+        )
+        .bind(pid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let draft_id = record(
+            &mut tx,
+            Uuid::new_v4(),
+            Some(candidate),
+            Some(pid),
+            &draft,
+            &draft_rows,
+            &[],
+        )
+        .await
+        .unwrap()
+        .verification_id;
+        tx.commit().await.unwrap();
+
+        let visibility: String =
+            sqlx::query_scalar("select visibility from verifications where id = $1")
+                .bind(draft_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(visibility, "private");
+        assert_ne!(prior_id, draft_id);
+        assert_eq!(
+            theorem(&pool, "Demo.t").await,
+            Some(("verified".into(), prior_id))
+        );
+        assert_eq!(theorem(&pool, "Draft.new").await, None);
+        let count: i64 =
+            sqlx::query_scalar("select count(*) from declarations where verification_id = $1")
+                .bind(draft_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 2);
     }
 
     /// A pass lists its theorems; a later run of the same subject in the same environment that a
@@ -923,6 +1049,160 @@ mod tests {
             theorem(&pool, "Demo.t").await,
             Some(("verified".into(), v3))
         );
+    }
+
+    async fn candidate(pool: &sqlx::PgPool, pid: Uuid, commit: &str, age_days: i32) -> Uuid {
+        sqlx::query_scalar(
+            "insert into candidates (source_id, external_id, kind, project_id, state, created_at)
+             values ('s', $1, 'build', $2, 'queued', now() - make_interval(days => $3)) returning id",
+        )
+        .bind(commit)
+        .bind(pid)
+        .bind(age_days)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn candidate_state(pool: &sqlx::PgPool, c: Uuid) -> String {
+        sqlx::query_scalar("select state from candidates where id = $1")
+            .bind(c)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn record_candidate_run(
+        pool: &sqlx::PgPool,
+        pid: Uuid,
+        c: Uuid,
+        a: &Attestation,
+        rows: &[DeclarationRow],
+        ancestry: &[String],
+    ) -> Uuid {
+        let mut tx = pool.begin().await.unwrap();
+        let r = record(
+            &mut tx,
+            Uuid::new_v4(),
+            Some(c),
+            Some(pid),
+            a,
+            rows,
+            ancestry,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        r.verification_id
+    }
+
+    /// COR2-02, COR3-03: commits c1 < c2 pass. A re-check of c1, and a submission of c1 made after
+    /// c2's (a candidate created later), both pass again. The theorem stays on c2's run and
+    /// statement, because c2 is not among c1's ancestors; c1's runs are in its history. A run of
+    /// c3, which descends from c2, moves it.
+    #[tokio::test]
+    async fn a_run_of_an_older_commit_never_moves_the_theorem_back() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let pid = setup(&pool).await;
+        let c1 = candidate(&pool, pid, "c1", 2).await;
+        let c2 = candidate(&pool, pid, "c2", 1).await;
+        let mut old = theorem_row("Demo.t", Some("Old."), "a + b = b + a");
+        old.statement_sha256 = "11".repeat(32);
+        let mut new = theorem_row("Demo.t", Some("New."), "b + a = a + b");
+        new.statement_sha256 = "22".repeat(32);
+        let pass = |commit: &str| project_run(commit, "v4.33.1-core", v433(StepVerdict::Ok));
+        let ancestry =
+            |commits: &[&str]| -> Vec<String> { commits.iter().map(|c| c.to_string()).collect() };
+        let one = std::slice::from_ref(&old);
+        record_candidate_run(&pool, pid, c1, &pass("c1"), one, &ancestry(&["c1"])).await;
+        let v2 = record_candidate_run(
+            &pool,
+            pid,
+            c2,
+            &pass("c2"),
+            std::slice::from_ref(&new),
+            &ancestry(&["c2", "c1"]),
+        )
+        .await;
+        assert_eq!(
+            theorem(&pool, "Demo.t").await,
+            Some(("verified".into(), v2))
+        );
+        record_candidate_run(&pool, pid, c1, &pass("c1"), one, &ancestry(&["c1"])).await;
+        let later = candidate(&pool, pid, "c1-again", 0).await;
+        record_candidate_run(&pool, pid, later, &pass("c1"), one, &ancestry(&["c1"])).await;
+        let (latest, statement, title): (Uuid, String, Option<String>) = sqlx::query_as(
+            "select latest_verification_id, statement_sha256, title from theorems where name = 'Demo.t'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(latest, v2, "still c2's run");
+        assert_eq!(statement, "22".repeat(32));
+        assert_eq!(title.as_deref(), Some("New."));
+        let c3 = candidate(&pool, pid, "c3", 3).await;
+        let v4 = record_candidate_run(
+            &pool,
+            pid,
+            c3,
+            &pass("c3"),
+            one,
+            &ancestry(&["c3", "c2", "c1"]),
+        )
+        .await;
+        assert_eq!(
+            theorem(&pool, "Demo.t").await,
+            Some(("verified".into(), v4)),
+            "a descendant moves it, whenever its candidate was made"
+        );
+    }
+
+    /// COR2-06, COR3-01: the worker's path for a candidate that passed in one environment and is
+    /// run in another, as an environment sweep does. The run elsewhere leaves the candidate's
+    /// state as it was (never `running`), moves no listing, pass or fail, and the daily sample
+    /// still picks the candidate, in the environment of its listing. A failure in its own
+    /// environment takes the listing back.
+    #[tokio::test]
+    async fn a_run_in_another_environment_leaves_the_candidate_alone() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let pid = setup(&pool).await;
+        let c = candidate(&pool, pid, "c1", 0).await;
+        let rows = [theorem_row("Demo.t", None, "True")];
+        use crate::db::registry::{begin_run, sample_candidates};
+        assert!(!begin_run(&pool, c, "v4.33.1-core").await.unwrap());
+        assert_eq!(candidate_state(&pool, c).await, "running");
+        let pass = project_run("c1", "v4.33.1-core", v433(StepVerdict::Ok));
+        let v1 = record_candidate_run(&pool, pid, c, &pass, &rows, &[]).await;
+        assert_eq!(candidate_state(&pool, c).await, "verified");
+        for steps in [v433(StepVerdict::Ok), v433(StepVerdict::Rejected)] {
+            assert!(
+                begin_run(&pool, c, "v4.36.0-core").await.unwrap(),
+                "elsewhere"
+            );
+            assert_eq!(candidate_state(&pool, c).await, "verified", "never running");
+            let other = project_run("c1", "v4.36.0-core", steps);
+            record_candidate_run(&pool, pid, c, &other, &rows, &[]).await;
+            assert_eq!(candidate_state(&pool, c).await, "verified");
+            assert_eq!(
+                theorem(&pool, "Demo.t").await,
+                Some(("verified".into(), v1))
+            );
+        }
+        assert_eq!(
+            sample_candidates(&pool, 10).await.unwrap(),
+            [(c, "v4.33.1-core".to_string())]
+        );
+        assert!(!begin_run(&pool, c, "v4.33.1-core").await.unwrap());
+        let fail = project_run("c1", "v4.33.1-core", v433(StepVerdict::Rejected));
+        let v3 = record_candidate_run(&pool, pid, c, &fail, &rows, &[]).await;
+        assert_eq!(candidate_state(&pool, c).await, "failed");
+        assert_eq!(theorem(&pool, "Demo.t").await, Some(("failed".into(), v3)));
     }
 
     /// A pair is listed under its target, with its polarity, the solution's statement hash and the

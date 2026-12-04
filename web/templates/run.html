@@ -27,7 +27,7 @@
 </header>
 
 <section class="section" aria-labelledby="h-steps">
-  <header><h2 id="h-steps">Steps</h2><span class="aside">Open a step to read its full log.</span></header>
+  <header><h2 id="h-steps">Steps</h2><span class="aside">Open a step to read its log.</span></header>
   {%- if steps.is_empty() %}
   {%- if live %}
   <p class="empty" id="steps-empty"><span class="sq" aria-hidden="true"></span>No step has started yet.</p>
@@ -64,7 +64,7 @@
             </div>
             <pre class="log" id="log-{{ s.index }}" tabindex="0" aria-label="Log of step {{ s.index }}">{{ log|safe }}</pre>
             {%- if s.page_cut %}<p class="truncated">This page shows the first 4,000 lines. The download has every line QED kept.</p>{% endif %}
-            {%- if s.truncated %}<p class="truncated">Truncated: QED kept only part of this log when it sealed the run{% if let Some(b) = s.full_bytes %}. The full log was {{ b }}{% endif %}.</p>{% endif %}
+            {%- if s.truncated %}<p class="truncated">QED kept only part of this log.{% if let Some(b) = s.full_bytes %} The full log was {{ b }}.{% endif %}</p>{% endif %}
           </div>
           {%- else %}
           <p class="small muted">This step kept no log.</p>
@@ -78,11 +78,15 @@
 
 <section class="section" aria-labelledby="h-kernels">
   <header><h2 id="h-kernels">Kernel verdicts</h2></header>
+  {%- if sealed %}
   <ul class="kernels">
   {%- for m in marks %}
     <li><i class="k {{ m.class }}" aria-hidden="true"></i><b>{{ m.name }}</b><span>{{ m.verdict }}</span>{% if !m.detail.is_empty() %}<span>{{ m.detail }}</span>{% endif %}</li>
   {%- endfor %}
   </ul>
+  {%- else %}
+  <p class="dim">QED records each kernel's verdict when it seals the run. Until then, the kernel steps above show how far each kernel has got.</p>
+  {%- endif %}
 </section>
 
 <section class="section stack" aria-labelledby="h-art">

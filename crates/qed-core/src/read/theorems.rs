@@ -41,7 +41,7 @@ pub(crate) const ROW_SELECT: &str = "
     select t.id, t.slug, t.name, t.title, t.status, t.fields, t.first_verified_at, t.last_verified_at,
            p.slug as project_slug, p.name as project_name,
            d.type_text, d.kind, d.module, d.axioms, t.polarity, d.name as declaration_name,
-           case when d.kernels is not null and d.kernels <> '{}'::jsonb
+           case when d.kernels is not null and d.kernels <> '{}'::jsonb and d.verification_id = v.id
                 then jsonb_build_object('run', v.kernels, 'declaration', d.kernels) else v.kernels end as kernels,
            v.id as verification_id
     from theorems t
@@ -339,7 +339,8 @@ pub struct TheoremDetail {
     pub log_seq: Option<i64>,
     pub candidate_id: Option<Uuid>,
     pub candidate_kind: Option<String>,
-    /// For a pair read from a repository: where it is kept (`{"repo", "commit"}`).
+    /// For a pair read from a repository: where it is kept, as [`PAIR_ORIGIN_SQL`] reads it
+    /// (`{"repo", "commit", "statement_path", "proof_path"}`).
     pub candidate_upstream: Option<serde_json::Value>,
     /// True when the pair's files were submitted to QED and are served by the API.
     pub candidate_has_files: Option<bool>,
@@ -375,10 +376,37 @@ impl TheoremDetail {
     }
 }
 
+/// Where a pair's files are kept, as the engine records them: the attestation's `subject.origin`
+/// and its `challenge` and `solution` inputs (what QED read), else the candidate's `spec`
+/// (`qed_verify::spec::PairSpec`, written at ingest). `{"repo", "commit", "statement_path",
+/// "proof_path"}`, or null for a pair with no origin.
+pub const PAIR_ORIGIN_SQL: &str = "(select case when o.origin ? 'repo' then jsonb_build_object(
+        'repo', o.origin->>'repo', 'commit', o.origin->>'commit',
+        'statement_path', o.statement_path, 'proof_path', o.proof_path) end
+     from (
+        select 0 as ord, v.attestation->'subject'->'origin' as origin,
+               (select i->>'path' from jsonb_array_elements(case when jsonb_typeof(v.attestation->'subject'->'inputs') = 'array' then v.attestation->'subject'->'inputs' else '[]'::jsonb end) i
+                where i->>'role' = 'challenge' and i->>'module' = v.attestation->'subject'->>'target_module' limit 1) as statement_path,
+               (select i->>'path' from jsonb_array_elements(case when jsonb_typeof(v.attestation->'subject'->'inputs') = 'array' then v.attestation->'subject'->'inputs' else '[]'::jsonb end) i
+                where i->>'role' = 'solution' limit 1) as proof_path
+        where v.attestation->'subject'->>'kind' = 'pair' and v.attestation->'subject'->'origin' ? 'repo'
+        union all
+        select 1, c.payload->'spec'->'origin',
+               (select x->>'path' from jsonb_array_elements(case when jsonb_typeof(c.payload->'spec'->'challenge') = 'array' then c.payload->'spec'->'challenge' else '[]'::jsonb end) x
+                where x->>'module' = c.payload->'spec'->>'target_module' limit 1),
+               c.payload->'spec'->'solution'->>'path'
+        where c.payload->'spec'->>'kind' = 'pair'
+     ) o where o.origin ? 'repo' order by o.ord limit 1)";
+
 /// Load a theorem by its slug (`project/Lean.Name`), whatever its status.
 pub async fn detail(pool: &PgPool, slug: &str) -> Result<Option<TheoremDetail>, sqlx::Error> {
-    sqlx::query_as(
-        "select t.id, t.slug, t.name, t.title, t.status, t.fields, t.first_verified_at, t.last_verified_at,
+    sqlx::query_as(&DETAIL_SQL.replace("$PAIR_ORIGIN", PAIR_ORIGIN_SQL))
+        .bind(slug)
+        .fetch_optional(pool)
+        .await
+}
+
+const DETAIL_SQL: &str = "select t.id, t.slug, t.name, t.title, t.status, t.fields, t.first_verified_at, t.last_verified_at,
                 p.id as project_id, p.slug as project_slug, p.name as project_name, p.repo_url as project_repo_url,
                 p.homepage as project_homepage, p.licence as project_licence, p.description as project_description,
                 s.id as source_id, s.name as source_name, s.url as source_url, s.licence as source_licence,
@@ -387,7 +415,7 @@ pub async fn detail(pool: &PgPool, slug: &str) -> Result<Option<TheoremDetail>, 
                 d.axioms, d.docstring, d.uses,
                 v.id as verification_id, v.result as verification_result, v.reason as verification_reason,
                 v.verifier_version, v.started_at, v.finished_at,
-                case when d.kernels is not null and d.kernels <> '{}'::jsonb
+                case when d.kernels is not null and d.kernels <> '{}'::jsonb and d.verification_id = v.id
                 then jsonb_build_object('run', v.kernels, 'declaration', d.kernels) else v.kernels end as kernels,
                 v.stats, v.attestation_sha256,
                 (coalesce(v.attestation->>'fixture', 'false') = 'true') as fixture,
@@ -395,7 +423,7 @@ pub async fn detail(pool: &PgPool, slug: &str) -> Result<Option<TheoremDetail>, 
                 coalesce(v.environment_id, b.environment_id) as environment_id,
                 coalesce(e.toolchain, b.toolchain) as toolchain, e.packages, e.image_digest,
                 le.seq as log_seq,
-                c.id as candidate_id, c.kind as candidate_kind, c.payload->'upstream' as candidate_upstream,
+                c.id as candidate_id, c.kind as candidate_kind, $PAIR_ORIGIN as candidate_upstream,
                 (c.payload ? 'files') as candidate_has_files,
                 c.payload->'credit' as candidate_credit, t.polarity, d.name as declaration_name
          from theorems t
@@ -407,12 +435,7 @@ pub async fn detail(pool: &PgPool, slug: &str) -> Result<Option<TheoremDetail>, 
          left join environments e on e.id = coalesce(v.environment_id, b.environment_id)
          left join log_entries le on le.verification_id = v.id
          left join candidates c on c.id = v.candidate_id
-         where t.slug = $1 and t.visibility = 'public'",
-    )
-    .bind(slug)
-    .fetch_optional(pool)
-    .await
-}
+         where t.slug = $1 and t.visibility = 'public'";
 
 /// One verification run that produced (or tried to produce) this theorem.
 #[derive(Debug, Clone, FromRow, Serialize)]
@@ -490,9 +513,14 @@ pub struct TheoremLink {
     pub project_slug: String,
     pub status: String,
     pub type_text: Option<String>,
+    /// `disproof` when the record is a disproof of `name` (`super::is_disproof`).
+    pub polarity: Option<String>,
+    pub first_verified_at: Option<DateTime<Utc>>,
+    pub last_verified_at: Option<DateTime<Utc>>,
 }
 
-const LINK_SELECT: &str = "select t.slug, t.name, p.slug as project_slug, t.status, d.type_text
+const LINK_SELECT: &str = "select t.slug, t.name, p.slug as project_slug, t.status, d.type_text,
+        t.polarity, t.first_verified_at, t.last_verified_at
     from theorems t join projects p on p.id = t.project_id and p.visibility = 'public'
     left join declarations d on d.id = t.latest_declaration_id";
 
@@ -506,7 +534,8 @@ pub async fn by_names(
         return Ok(vec![]);
     }
     let sql =
-        "select distinct on (t.name) t.slug, t.name, p.slug as project_slug, t.status, d.type_text
+        "select distinct on (t.name) t.slug, t.name, p.slug as project_slug, t.status, d.type_text,
+                t.polarity, t.first_verified_at, t.last_verified_at
          from theorems t join projects p on p.id = t.project_id and p.visibility = 'public'
          left join declarations d on d.id = t.latest_declaration_id
          where t.name = any($1) and t.status = any($2) and t.visibility = 'public'
@@ -550,6 +579,28 @@ pub async fn definitions(
     .bind(verification_id)
     .bind(names)
     .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// The source line of each of `names` that the run `verification_id` exported, and whether it uses
+/// any of `used`.
+pub async fn lines_using(
+    pool: &PgPool,
+    verification_id: Uuid,
+    names: &[String],
+    used: &[String],
+) -> Result<Vec<(String, Option<i32>, bool)>, sqlx::Error> {
+    if names.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "select name, line, uses && $3 from declarations
+         where verification_id = $1 and name = any($2)",
+    )
+    .bind(verification_id)
+    .bind(names)
+    .bind(used)
     .fetch_all(pool)
     .await
 }
