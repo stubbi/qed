@@ -294,19 +294,7 @@ pub async fn publish(
     if verification_id != expected || result != "pass" {
         return Err(Error::VerificationChanged);
     }
-    let attestation: Attestation =
-        serde_json::from_value(attestation).map_err(|_| Error::InvalidEvidence)?;
-    let revision: Revision =
-        serde_json::from_value(source.clone()).map_err(|_| Error::InvalidEvidence)?;
-    if !attestation.check_seal()
-        || !matches!(&attestation.subject, Subject::Source(bound)
-            if bound.revision_sha256 == revision.id()
-                && bound.toolchain == revision.toolchain()
-                && bound.input.sha256 == crate::sha256_hex(revision.lean().as_bytes()))
-        || attestation.claim.result != crate::run::RunResult::Pass
-    {
-        return Err(Error::InvalidEvidence);
-    }
+    let attestation = release_attestation(source.clone(), attestation)?;
     let results = released_theorems(&mut tx, verification_id, &attestation).await?;
     if results.is_empty() {
         return Err(Error::NoListableTheorems);
@@ -326,6 +314,57 @@ pub async fn publish(
     .await?;
     tx.commit().await?;
     Ok(id)
+}
+
+fn release_attestation(revision: Value, attestation: Value) -> Result<Attestation, Error> {
+    let attestation: Attestation =
+        serde_json::from_value(attestation).map_err(|_| Error::InvalidEvidence)?;
+    let revision: Revision =
+        serde_json::from_value(revision).map_err(|_| Error::InvalidEvidence)?;
+    if !attestation.check_seal()
+        || !matches!(&attestation.subject, Subject::Source(bound)
+            if bound.revision_sha256 == revision.id()
+                && bound.toolchain == revision.toolchain()
+                && bound.input.sha256 == crate::sha256_hex(revision.lean().as_bytes()))
+        || attestation.claim.result != crate::run::RunResult::Pass
+    {
+        return Err(Error::InvalidEvidence);
+    }
+    Ok(attestation)
+}
+
+/// The canonical sealed attestation of a committed public native release.
+pub struct PublicReleaseEvidence {
+    pub verification_id: Uuid,
+    pub attestation_sha256: String,
+    pub bytes: Vec<u8>,
+}
+
+pub async fn public_release_evidence(
+    conn: &mut PgConnection,
+    release_id: Uuid,
+) -> Result<Option<PublicReleaseEvidence>, Error> {
+    let row: Option<(Uuid, Value, Value, String)> = sqlx::query_as(
+        "select verification_id, revision, attestation, attestation_sha256
+         from native_public_release_evidence where release_id = $1",
+    )
+    .bind(release_id)
+    .fetch_optional(conn)
+    .await?;
+    let Some((verification_id, revision, raw, attestation_sha256)) = row else {
+        return Ok(None);
+    };
+    let attestation = release_attestation(revision, raw)?;
+    if attestation.attestation_sha256 != attestation_sha256 {
+        return Err(Error::InvalidEvidence);
+    }
+    Ok(Some(PublicReleaseEvidence {
+        verification_id,
+        attestation_sha256,
+        bytes: attestation
+            .canonical_bytes()
+            .map_err(|_| Error::InvalidEvidence)?,
+    }))
 }
 
 pub async fn preview(
@@ -664,6 +703,17 @@ mod tests {
         let status = draft(&pool, alice.id, candidate).await?;
         assert_eq!(status.state, "verified");
         assert_eq!(status.verification_id, Some(verification));
+        let mut evidence_reader = pool.acquire().await?;
+        assert!(
+            public_release_evidence(&mut evidence_reader, candidate)
+                .await?
+                .is_none()
+        );
+        assert!(
+            public_release_evidence(&mut evidence_reader, verification)
+                .await?
+                .is_none()
+        );
         use crate::read::native_search::search;
         assert!(
             search(&pool, "logic", None, None, 10)
@@ -702,6 +752,13 @@ mod tests {
             attestation.attestation_sha256
         );
         assert_eq!(published.results[0].status, "verified");
+        let archived = public_release_evidence(&mut evidence_reader, id)
+            .await?
+            .expect("published release evidence");
+        assert_eq!(archived.verification_id, verification);
+        assert_eq!(archived.attestation_sha256, attestation.attestation_sha256);
+        assert_eq!(archived.bytes, attestation.canonical_bytes()?);
+        drop(evidence_reader);
 
         sqlx::query("update declarations set uses = '{}' where verification_id = $1")
             .bind(verification)

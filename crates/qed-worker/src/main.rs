@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
+mod archive;
+
 #[derive(Parser)]
 #[command(name = "qed-worker", about = "QED's worker")]
 struct Cli {
@@ -115,6 +117,13 @@ enum Cmd {
     SignHead,
     /// Re-check every link of the log and the latest signed head.
     VerifyLog,
+    /// Archive the sealed attestation of one published native release and print its receipt.
+    ArchiveNativeRelease {
+        id: uuid::Uuid,
+        /// The minimum acceptable expiry of the exact archived version (RFC 3339).
+        #[arg(long)]
+        retain_until: chrono::DateTime<chrono::Utc>,
+    },
     /// Register a witness's public key.
     RegisterWitness {
         #[arg(long)]
@@ -167,6 +176,11 @@ async fn main() -> anyhow::Result<()> {
         println!("QED_LOG_KEY={}", s.seed_base64());
         println!("key_id {}", k.key_id);
         println!("public_key {}", k.public_key);
+        return Ok(());
+    }
+    if let Cmd::ArchiveNativeRelease { id, retain_until } = cli.cmd {
+        let receipt = archive::promote(id, retain_until).await?;
+        println!("{}", serde_json::to_string(&receipt)?);
         return Ok(());
     }
     let config = config::Config::from_env()?;
@@ -515,7 +529,8 @@ async fn main() -> anyhow::Result<()> {
         | Cmd::Keygen
         | Cmd::IssueNativeToken { .. }
         | Cmd::RevokeNativeToken { .. }
-        | Cmd::IssueNativeEnrollment { .. } => {}
+        | Cmd::IssueNativeEnrollment { .. }
+        | Cmd::ArchiveNativeRelease { .. } => {}
     }
     Ok(())
 }
