@@ -173,8 +173,8 @@ async fn answers_match_the_generated_schemas() {
             status,
             &r.body,
         ));
-        if r.status.is_success()
-            && let Some((_, t)) = operation(&doc, &method.to_lowercase(), path)
+        if let Some((op, t)) = operation(&doc, &method.to_lowercase(), path)
+            && (r.status.is_success() || (r.status == StatusCode::GONE && op["deprecated"] == true))
         {
             answered.insert((method.to_lowercase(), t));
         }
@@ -185,8 +185,8 @@ async fn answers_match_the_generated_schemas() {
         problems.join("\n")
     );
 
-    // Every documented operation was answered successfully at least once above, except those
-    // that need data the fixtures do not have.
+    // Each operation has a successful answer or its documented retirement response, except
+    // those that need data the fixtures do not have.
     let needs_data: BTreeSet<(String, String)> = [
         ("get", "/api/v1/verifications/{id}/steps/{n}/log"),
         ("get", "/api/v1/verifications/{id}/files/{name}"),
