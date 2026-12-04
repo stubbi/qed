@@ -225,3 +225,23 @@ need a running server:
 ```sh
 python3 -I crates/qed-web/tests/e2e/check_site.py http://127.0.0.1:8791 /tmp/shots node_modules/axe-core/axe.min.js
 ```
+
+### Native workspace and published revisions
+
+Run the native release smoke against the held verifier before browser qualification.
+Use its author account and the verified draft and release IDs, plus one theorem and
+a published collection containing that revision. The browser check reads existing
+records after sign-in.
+
+```sh
+python3 -I crates/qed-web/tests/e2e/check_site.py "$QED_BASE_URL" /tmp/qed-shots \
+  node_modules/axe-core/axe.min.js --quick --native-only \
+  --token-file "$QED_AUTHOR_TOKEN_FILE" --draft "$QED_DRAFT_ID" \
+  --release "$QED_RELEASE_ID" --theorem "$QED_THEOREM_NAME" \
+  --collection "$QED_COLLECTION_PATH"
+```
+
+`QED_COLLECTION_PATH` is the path from the public collection link, for example
+`/c/researcher/proofs/v1.0`. The check visits the workspace, private draft, public
+revision, theorem connections, collection form and collection release at 390 and
+1280 px in both themes.
