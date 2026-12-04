@@ -777,6 +777,67 @@ async fn published_collections_render_and_match_openapi() -> anyhow::Result<()> 
     assert_eq!(write.status, StatusCode::OK, "{}", write.body);
     let problems = violations(&doc, "post", write_path, 200, &write.body);
     assert!(problems.is_empty(), "{problems:?}");
+
+    let released = a.get(&format!("/api/v1/native/releases/{revision_id}")).await;
+    assert_eq!(released.status, StatusCode::OK);
+    let public = [
+        ("content-type", "application/json"),
+        ("accept", "application/json, text/event-stream"),
+    ];
+    let auth = format!("Bearer {token}");
+    let authorized = [public[0], public[1], ("authorization", auth.as_str())];
+    let tool_list = a
+        .req(
+            "POST",
+            "/mcp",
+            &public,
+            Some(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#),
+        )
+        .await;
+    let tool_list: Value = serde_json::from_str(&tool_list.body)?;
+    let tools = tool_list["result"]["tools"].as_array().expect("tools");
+    for (name, args, expected, headers) in [
+        (
+            "get_native_release",
+            json!({"id": revision_id}),
+            released.body.as_str(),
+            public.as_slice(),
+        ),
+        (
+            "get_native_proof_graph",
+            json!({"release_id": revision_id, "name": name}),
+            read_graph.body.as_str(),
+            public.as_slice(),
+        ),
+        (
+            "get_collection_release",
+            json!({"account": "collector", "slug": "research", "version": "v1.0"}),
+            read.body.as_str(),
+            public.as_slice(),
+        ),
+        (
+            "publish_collection",
+            manifest,
+            write.body.as_str(),
+            authorized.as_slice(),
+        ),
+    ] {
+        let body = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": name, "arguments": args},
+        })
+        .to_string();
+        let reply = a.req("POST", "/mcp", headers, Some(&body)).await;
+        let reply: Value = serde_json::from_str(&reply.body)?;
+        let result = &reply["result"];
+        assert_ne!(result["isError"], true, "{name}: {result}");
+        let value = &result["structuredContent"];
+        assert_eq!(value, &serde_json::from_str::<Value>(expected)?);
+        let tool = tools.iter().find(|tool| tool["name"] == name).expect(name);
+        let schema = &tool["outputSchema"];
+        let problems = check(value, schema, schema, Mode::Strict);
+        assert!(problems.is_empty(), "{name}: {problems:?}");
+    }
     db.drop().await;
     Ok(())
 }

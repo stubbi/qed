@@ -303,7 +303,8 @@ pub fn document(origin: &str) -> Value {
             "responses": with(json!({"200": json_body("Published revision and link", native_publication),
                                       "401": err("A current QED access token is required"),
                                       "404": err("Draft not found"),
-                                      "409": err("The passing verification changed or this revision was already published")}))
+                                      "409": err("The passing verification changed or this revision was already published"),
+                                      "422": err("This verification had no theorem QED can list")}))
         }},
         "/api/v1/native/releases/{id}": {"get": {
             "tags": ["native projects"], "operationId": "getNativeRelease",

@@ -264,6 +264,37 @@ async fn mcp_uses_the_same_account_and_draft_as_the_native_api() -> anyhow::Resu
     assert_eq!(api.status, StatusCode::OK);
     assert_eq!(serde_json::from_str::<Value>(&api.body)?, draft);
 
+    let candidate: Uuid = serde_json::from_value(draft["id"].clone())?;
+    let environment: String =
+        sqlx::query_scalar("select id from environments where toolchain = $1 limit 1")
+            .bind(TOOLCHAIN)
+            .fetch_one(&db.pool)
+            .await?;
+    let run_id = Uuid::new_v4();
+    qed_core::db::runs::create_run(
+        &db.pool,
+        run_id,
+        Some(candidate),
+        None,
+        "project",
+        "qed",
+        &environment,
+    )
+    .await?;
+    let run_args = json!({"draft_id": candidate, "run_id": run_id});
+    let run = mcp_call(&site, &owner, "get_native_run", run_args.clone()).await?;
+    let api_run = site
+        .req(
+            "GET",
+            &format!("/api/v1/native/drafts/{candidate}/runs/{run_id}"),
+            &[("authorization", &format!("Bearer {owner}"))],
+            None,
+        )
+        .await;
+    assert_eq!(api_run.status, StatusCode::OK);
+    assert_eq!(serde_json::from_str::<Value>(&api_run.body)?, run);
+    let denied_run = mcp_call(&site, &other, "get_native_run", run_args).await?;
+    assert_eq!(denied_run["error"]["code"], "not_found");
     let denied = mcp_call(&site, &other, "get_native_draft", id.clone()).await?;
     assert_eq!(denied["error"]["code"], "not_found", "{denied}");
     let denied = mcp_call(
