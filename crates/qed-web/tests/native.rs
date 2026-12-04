@@ -98,6 +98,91 @@ async fn native_uploads_are_private_and_idempotent() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is required for native proof discovery");
+        return Ok(());
+    };
+    let site = app(&db.pool).await;
+    let token = format!("qed_{}", "c".repeat(64));
+    native::issue_token(&db.pool, "alice", &qed_core::sha256_hex(token.as_bytes())).await?;
+    let account = native::authenticate(&db.pool, &token)
+        .await?
+        .expect("a token for a test account");
+    let revision = qed_source::Revision::new(
+        TOOLCHAIN.into(),
+        "theorem Discovery.fixtureProof : True := trivial".into(),
+        None,
+    )?;
+    let (draft, _) = native::enqueue(&db.pool, &account, "source-project", &revision).await?;
+    let verification: Uuid = sqlx::query_scalar(
+        "insert into verifications
+            (candidate_id, verifier_version, started_at, finished_at, result,
+             attestation, attestation_sha256, visibility, kind, subject_sha256)
+         values ($1, 'development fixture', now(), now(), 'pass',
+                 '{\"fixture\": true}', $2, 'private', 'project', $2)
+         returning id",
+    )
+    .bind(draft)
+    .bind(revision.id())
+    .fetch_one(&db.pool)
+    .await?;
+    let query = "q=Discovery.fixtureProof";
+    let api = format!("/api/v1/native/search?{query}");
+    let private: Value = serde_json::from_str(&site.get(&api).await.body)?;
+    assert_eq!(private["items"], json!([]));
+
+    let theorem = |name: String| json!({"name": name, "statement": "True", "axioms": [], "status": "verified", "uses": []});
+    let mut results: Vec<_> = (0..=qed_core::read::search::MATCH_CAP)
+        .map(|i| theorem(format!("Discovery.fixtureProof.Other{i}")))
+        .collect();
+    results.push(theorem("Discovery.fixtureProof".into()));
+    results.push(theorem("⊕".into()));
+    let release: Uuid = sqlx::query_scalar(
+        "insert into native_releases (candidate_id, verification_id, account, project, revision, results)
+         values ($1, $2, 'alice', 'source-project', $3, $4) returning id",
+    )
+    .bind(draft)
+    .bind(verification)
+    .bind(serde_json::to_value(&revision)?)
+    .bind(json!(results))
+    .fetch_one(&db.pool)
+    .await?;
+    let proof_path = format!("/r/{release}/theorems/Discovery.fixtureProof");
+
+    let result = site.get(&format!("/search?{query}&partial=1")).await;
+    assert_eq!(result.status, StatusCode::OK);
+    assert!(result.body.contains("Published QED proofs"));
+    assert!(result.body.contains(&proof_path));
+    assert!(result.body.contains("published QED proofs on this page."));
+    assert!(result.body.contains("Add a word to narrow the results."));
+    let end = site
+        .get(&format!("/search?{query}&native_after=-1_{}", Uuid::nil()))
+        .await;
+    assert_eq!(end.status, StatusCode::OK);
+    assert!(end.body.contains("No more ranked proofs on this page."));
+    assert!(end.body.contains("Add a word to narrow the results."));
+
+    let response = site.get(&api).await;
+    assert_eq!(response.status, StatusCode::OK);
+    let result: Value = serde_json::from_str(&response.body)?;
+    assert_eq!(result["capped"], true);
+    assert_eq!(
+        result["items"][0]["url"],
+        format!("https://qed.so{proof_path}")
+    );
+    let symbolic = site.get("/api/v1/native/search?q=%E2%8A%95").await;
+    assert_eq!(symbolic.status, StatusCode::OK);
+    let symbolic: Value = serde_json::from_str(&symbolic.body)?;
+    assert_eq!(symbolic["items"][0]["name"], "⊕");
+    assert_eq!(symbolic["capped"], false);
+    assert_eq!(site.get(&proof_path).await.status, StatusCode::OK);
+
+    db.drop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn browser_sign_in_and_draft_submission_stay_on_the_qed_origin() -> anyhow::Result<()> {
     let Some(db) = fresh_db().await else {
         eprintln!("DATABASE_URL is required for the browser workspace test");

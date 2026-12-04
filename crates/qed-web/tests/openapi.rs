@@ -112,6 +112,7 @@ async fn answers_match_the_generated_schemas() {
     let mut calls = vec![
         get("/api/v1/theorems"),
         get("/api/v1/theorems?q=prime"),
+        get("/api/v1/native/search?q=proof"),
         get("/api/v1/theorems?q=Nat.Prime&limit=3"),
         get("/api/v1/theorems?project=mathlib&sort=last_verified"),
         get("/api/v1/theorems?limit=500"),
@@ -264,6 +265,7 @@ async fn answers_match_the_generated_schemas() {
     let (project, name) = theorem.split_once('/').expect("slug");
     let calls: Vec<(&str, Value)> = vec![
         ("search_theorems", json!({"query": "prime", "limit": 3})),
+        ("search_native_proofs", json!({"q": "proof", "limit": 3})),
         (
             "find_statement",
             json!({"statement": "theorem t (p : ℕ) (hp : p.Prime) : 2 ≤ p"}),

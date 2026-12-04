@@ -56,6 +56,7 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `get_native_run` | Read a private verification | true | Get the steps of one run on a draft you own |
 | `publish_native_draft` | Publish a verified revision | false | Release the exact passing verification of a draft you own |
 | `get_native_release` | Read a public QED release | true | Get the source, results and attestation |
+| `search_native_proofs` | Search published QED proofs | true | Search by Lean name or words in the statement, account or project. Use `q`, optional `status`, `limit` and `cursor`. Narrow the query if `capped` is true |
 | `publish_collection` | Publish a collection release | false | Save a versioned collection of exact revisions |
 | `get_collection_release` | Read a collection release | true | Get its members and verification status |
 | `get_native_proof_graph` | Read a theorem's proof connections | true | Follow direct references among released theorems |

@@ -47,6 +47,7 @@ header. Published revisions have a public source download and evidence link.
 | `GET /api/v1/native/drafts/{id}` | Read your draft status and its current verification. |
 | `GET /api/v1/native/drafts/{id}/runs/{run}` | Read the steps of an exact run. |
 | `POST /api/v1/native/drafts/{id}/publish` | Publish the passing verification selected by `verification_id`. |
+| `GET /api/v1/native/search?q=proof` | Search published theorems by Lean name or words in the statement, account or project. Each result links to its exact release. If `capped` is true, narrow the query to find other matches. |
 | `GET /api/v1/native/releases/{id}` | Read the published source, theorem results and attestation. |
 | `GET /api/v1/native/releases/{id}/theorems/{name}` | Explore the exact Lean statement and the other published theorems in that revision that it uses or is used by. |
 | `POST /api/v1/native/collections` | Publish an ordered list of public revision IDs as a named collection version. A matching retry returns the earlier release |

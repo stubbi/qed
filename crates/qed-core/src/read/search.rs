@@ -118,7 +118,7 @@ fn name_like(q: &str) -> bool {
 }
 
 /// The words of a query as `to_tsquery` terms: lower case, letters and digits only.
-fn query_terms(q: &str) -> Vec<String> {
+pub(super) fn query_terms(q: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for w in words(q).split_whitespace() {
         let t: String = w
@@ -134,7 +134,7 @@ fn query_terms(q: &str) -> Vec<String> {
 }
 
 /// Every word, each as the start of a word: `'two':* & 'le':*`.
-fn all_words(terms: &[String]) -> String {
+pub(super) fn all_words(terms: &[String]) -> String {
     terms
         .iter()
         .map(|t| format!("'{t}':*"))

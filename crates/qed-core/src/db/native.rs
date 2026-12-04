@@ -664,8 +664,32 @@ mod tests {
         let status = draft(&pool, alice.id, candidate).await?;
         assert_eq!(status.state, "verified");
         assert_eq!(status.verification_id, Some(verification));
+        use crate::read::native_search::search;
+        assert!(
+            search(&pool, "logic", None, None, 10)
+                .await?
+                .proofs
+                .is_empty()
+        );
+
         let id = publish(&pool, alice.id, candidate, verification).await?;
         assert_eq!(publish(&pool, alice.id, candidate, verification).await?, id);
+        let exact = search(&pool, "logic.proof", None, None, 10).await?;
+        assert_eq!(exact.proofs.len(), 1);
+        assert_eq!(exact.proofs[0].release_id, id);
+        assert_eq!(exact.proofs[0].name, "logic.proof");
+        assert_eq!(exact.proofs[0].statement, "True");
+        let first = search(&pool, "logic", None, None, 1).await?;
+        let second = search(&pool, "logic", None, first.next, 1).await?;
+        assert!(first.next.is_some());
+        assert!(second.next.is_none());
+        assert_ne!(first.proofs[0].name, second.proofs[0].name);
+        assert!(
+            search(&pool, "logic", Some("conditional"), None, 10)
+                .await?
+                .proofs
+                .is_empty()
+        );
         sqlx::query("update candidates set payload = '{}' where id = $1")
             .bind(candidate)
             .execute(&pool)
@@ -791,6 +815,13 @@ mod tests {
                 .await?
                 .expect("original graph");
             assert_eq!(graph.withdrawn, withdrawn);
+            assert_eq!(
+                search(&pool, "logic", None, None, 10)
+                    .await?
+                    .proofs
+                    .is_empty(),
+                withdrawn,
+            );
             assert_eq!(graph.uses[0].name, "logic.proof");
             assert_eq!(
                 collections::members(&pool, collection).await?[0].withdrawn,

@@ -160,6 +160,7 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `get_native_draft`, `get_native_run` | Read a draft and its verification |
 | `publish_native_draft` | Release an exact passing run |
 | `get_native_release` | Read a public revision and its evidence |
+| `search_native_proofs` | Find theorems in published QED revisions and open the exact release |
 | `publish_collection`, `get_collection_release` | Publish and read versioned collections |
 | `get_native_proof_graph` | Read connections among released theorems |
 | `check_lean` | Check one file without a listing. Offered only where a Lean checker runs; qed.so runs none at launch |
