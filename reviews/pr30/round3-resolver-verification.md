@@ -10,6 +10,6 @@ The candidate fix is `601db410cd69669892be5ac2ea99ef2d59981744` (tree `287044897
 - Pinned Rust 1.100.1. `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (416 passed), and `cargo deny --locked check` passed.
 - `python -I crates/qed-web/tests/e2e/check_site.py` with the seeded fixture found zero problems in 32 page types at five widths and two themes. The workflow counted 320 screenshots.
 - Both Lean jobs passed the root-run isolated-network test, which checks the generated resolver and isolation.
-- Lean 4.36.0 passed all 61 corpus cases and confirmed 57 statement round-trips. Lean 4.33.1 is running at this checkpoint.
+- Lean 4.36.0 passed all 61 corpus cases and confirmed 57 statement round-trips. Lean 4.33.1 also passed all 61 corpus cases and confirmed 57 statement round-trips.
 
-`integration` remains at `b1165bc3e76454726594177a93d5fc582ac812ce`. Wait for both full Lean suites and the complete exact run before fast-forwarding, then wait for regular CI before starting round 4.
+After all three exact jobs passed, `integration` fast-forwarded to `601db410cd69669892be5ac2ea99ef2d59981744`. [Regular PR CI](https://github.com/stubbi/qed/actions/runs/47271806988) follows. Wait for it to pass before round 4.
