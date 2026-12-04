@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import urllib.parse
 import urllib.request
@@ -64,7 +65,18 @@ if args.native_only:
     token = args.token_file.read_text().strip()
     if not re.fullmatch(r"qed_[a-fA-F0-9]{64}", token):
         parser.error("--token-file must contain a QED access token")
-os.makedirs(out, exist_ok=True)
+if args.native_only:
+    output = Path(out)
+    output.mkdir(mode=0o700, parents=True, exist_ok=True)
+    details = output.lstat()
+    if (
+        not stat.S_ISDIR(details.st_mode)
+        or details.st_uid != os.getuid()
+        or details.st_mode & 0o077
+    ):
+        parser.error("native screenshots need a private output directory owned by the tester")
+else:
+    os.makedirs(out, exist_ok=True)
 axe = args.axe_js.read_text()
 
 def first(path, prefix):
@@ -167,24 +179,34 @@ def check_native_keyboard(page):
 
 with sync_playwright() as p:
     b = p.chromium.launch(executable_path="/usr/bin/google-chrome", args=["--no-sandbox"])
+    session = None
+    if args.native_only:
+        login_context = b.new_context()
+        login = login_context.new_page()
+        login.goto(base + "/workspace", wait_until="networkidle")
+        if login.url != base + "/workspace":
+            sys.exit("The workspace redirected before sign-in.")
+        token_input = login.get_by_label("QED access token", exact=True)
+        action = token_input.evaluate("input => input.form?.action")
+        method = token_input.evaluate("input => input.form?.method")
+        if action != base + "/workspace/sign-in" or method != "post":
+            sys.exit("The sign-in form did not point to the expected workspace endpoint.")
+        token_input.fill(token)
+        token_input.press("Enter")
+        login.get_by_text("Signed in as", exact=False).wait_for()
+        if login.url != base + "/workspace":
+            sys.exit("The workspace redirected after sign-in.")
+        session = login_context.storage_state()
+        login_context.close()
     for theme in themes:
         for w in widths:
-            ctx = b.new_context(viewport={"width": w, "height": 900}, color_scheme=theme, bypass_csp=True)
+            ctx = b.new_context(
+                viewport={"width": w, "height": 900},
+                color_scheme=theme,
+                bypass_csp=not args.native_only,
+                storage_state=session,
+            )
             page = ctx.new_page()
-            if args.native_only:
-                page.goto(base + "/workspace", wait_until="networkidle")
-                if page.url != base + "/workspace":
-                    sys.exit("The workspace redirected before sign-in.")
-                token_input = page.get_by_label("QED access token", exact=True)
-                action = token_input.evaluate("input => input.form?.action")
-                method = token_input.evaluate("input => input.form?.method")
-                if action != base + "/workspace/sign-in" or method != "post":
-                    sys.exit("The sign-in form did not point to the expected workspace endpoint.")
-                token_input.fill(token)
-                token_input.press("Enter")
-                page.get_by_text("Signed in as", exact=False).wait_for()
-                if page.url != base + "/workspace":
-                    sys.exit("The workspace redirected after sign-in.")
             for name, path in pages.items():
                 if not path:
                     continue
@@ -211,7 +233,10 @@ with sync_playwright() as p:
                         if f != "ok":
                             failures.append(f"{name} {w} {theme}: focus {f}")
                 if w in (390, 1280):
-                    page.add_script_tag(content=axe)
+                    if args.native_only:
+                        page.evaluate(axe)
+                    else:
+                        page.add_script_tag(content=axe)
                     res = page.evaluate("""async () => { const r = await axe.run(document, {runOnly: {type: 'tag', values: ['wcag2a','wcag2aa','wcag21a','wcag21aa','wcag22aa']}}); return r.violations.map(v => v.id + ' (' + v.impact + '): ' + v.nodes.slice(0,3).map(n => n.target.join(' ')).join(' | ')); }""")
                     for v in res:
                         failures.append(f"{name} {w} {theme}: axe {v}")

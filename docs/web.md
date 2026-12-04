@@ -231,11 +231,13 @@ python3 -I crates/qed-web/tests/e2e/check_site.py http://127.0.0.1:8791 /tmp/sho
 Run the native release smoke against the held verifier before browser qualification.
 Use its author account and the verified draft and release IDs, plus one theorem and
 a published collection containing that revision. The browser check reads existing
-records after sign-in. Use an HTTPS origin. For a local loopback server, pass
-`--allow-http-loopback` to test over HTTP.
+records after sign-in. Use the QED web application's configured browser origin.
+For a local loopback server configured for HTTP, pass `--allow-http-loopback`.
+The output directory must be private to the tester.
 
 ```sh
-python3 -I crates/qed-web/tests/e2e/check_site.py "$QED_BASE_URL" /tmp/qed-shots \
+QED_SHOTS=$(mktemp -d)
+python3 -I crates/qed-web/tests/e2e/check_site.py "$QED_BASE_URL" "$QED_SHOTS" \
   node_modules/axe-core/axe.min.js --quick --native-only \
   --token-file "$QED_AUTHOR_TOKEN_FILE" --draft "$QED_DRAFT_ID" \
   --release "$QED_RELEASE_ID" --theorem "$QED_THEOREM_NAME" \
