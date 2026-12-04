@@ -217,20 +217,21 @@ nothing else (step 3). The rest, in this order:
    Check: `gh api repos/stubbi/qed/environments/production/deployment-branch-policies --jq '.branch_policies[].name'`
    prints `main` only. If the plan has no environments for this repository, stop. Do not put a
    key on the repository, where every branch's workflow could read it.
-2. **The dispatch App.** github.com → Settings → Developer settings → GitHub Apps → New GitHub
-   App. Use `qed-image-dispatch` if it already exists. Untick Webhook → Active. Grant Actions:
-   Read and write and keep Metadata: Read-only. Install the App on `stubbi/cloud` alone. If the
-   existing installation has Contents write, remove that permission and accept the updated
-   permissions on the installation. Keep the App ID and private key for an existing installation.
-   For a new App, generate a private key, then:
+2. **The dispatch App.** Open github.com → Settings → Developer settings → GitHub Apps. Use
+   `qed-image-dispatch`, or create it with the webhook inactive. Grant Actions: Read and write
+   and keep Metadata: Read-only. Install the App on `stubbi/cloud` alone. If it has Contents
+   write, remove that permission and accept the updated permissions on the installation.
+   Keep the App ID and key for an existing installation. For a new App, generate a key, then:
    ```sh
    gh variable set DISPATCH_APP_ID --repo stubbi/qed --env production --body <App ID from the App's page>
    gh secret set DISPATCH_APP_PRIVATE_KEY --repo stubbi/qed --env production < ~/Downloads/<app>.private-key.pem
    rm ~/Downloads/<app>.private-key.pem
    ```
-   Verify that the Cloud installation lists `stubbi/cloud` alone, with Actions read and write
-   and Metadata read. The Image hand-off workflow must be on Cloud's `main` before the first
-   automatic hand-off.
+   Verify that the dispatch App lists `stubbi/cloud` alone, with Actions read and write and
+   Metadata read. Before the first automatic hand-off, Cloud's `main` must carry the Image
+   hand-off workflow with its separate source reader App. Follow step 20 of Cloud's
+   `docs/migration-from-sciencehub.md` to give that reader access to `stubbi/qed` before removing
+   QED from the shared merge train App in step 3.
 3. **A merge train App for `stubbi/qed` only, in environment `merge-train`.** Create environment
    `merge-train` with the branch rule `main`, as in step 1 (replace `production` with
    `merge-train`). Then github.com → Settings → Developer settings → GitHub Apps → New GitHub App.
