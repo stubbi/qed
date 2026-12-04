@@ -340,6 +340,64 @@ pub struct PublicReleaseEvidence {
     pub bytes: Vec<u8>,
 }
 
+/// Resume the oldest-first archive cycle after the previous selected batch, wrapping once.
+/// Advance before external work so a failed release or stopped process cannot block later ones.
+pub async fn pending_archive_releases(
+    pool: &PgPool,
+    limit: i64,
+) -> Result<Vec<(Uuid, DateTime<Utc>)>, Error> {
+    let mut tx = pool.begin().await?;
+    let (published_at, release_id): (Option<DateTime<Utc>>, Option<Uuid>) = sqlx::query_as(
+        "select published_at, release_id from native_evidence_archive_cursor
+         where singleton = true for update",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let mut selected: Vec<(Uuid, DateTime<Utc>)> = sqlx::query_as(
+        "select e.release_id, e.published_at from native_public_release_evidence e
+         where (e.published_at, e.release_id) >
+               (coalesce($1, '-infinity'::timestamptz), coalesce($2, '00000000-0000-0000-0000-000000000000'::uuid))
+         and not exists (
+             select 1 from native_evidence_archive_receipts r where r.release_id = e.release_id
+         )
+         order by e.published_at, e.release_id limit $3",
+    )
+    .bind(published_at)
+    .bind(release_id)
+    .bind(limit)
+    .fetch_all(&mut *tx)
+    .await?;
+    let remaining = limit - selected.len() as i64;
+    if published_at.is_some() && remaining > 0 {
+        let wrapped: Vec<(Uuid, DateTime<Utc>)> = sqlx::query_as(
+            "select e.release_id, e.published_at from native_public_release_evidence e
+             where (e.published_at, e.release_id) <= ($1, $2)
+             and not exists (
+                 select 1 from native_evidence_archive_receipts r where r.release_id = e.release_id
+             )
+             order by e.published_at, e.release_id limit $3",
+        )
+        .bind(published_at)
+        .bind(release_id)
+        .bind(remaining)
+        .fetch_all(&mut *tx)
+        .await?;
+        selected.extend(wrapped);
+    }
+    if let Some((id, date)) = selected.last() {
+        sqlx::query(
+            "update native_evidence_archive_cursor set published_at = $1, release_id = $2
+             where singleton = true",
+        )
+        .bind(date)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(selected)
+}
+
 pub async fn public_release_evidence(
     conn: &mut PgConnection,
     release_id: Uuid,
@@ -583,6 +641,106 @@ mod tests {
     use crate::db::record::{self, DeclarationRow};
     use crate::db::{collections, native_graph};
     use crate::run::StepVerdict;
+
+    #[tokio::test]
+    async fn pending_archives_skip_drafts_and_receipts_and_resume_after_unfinished_batches()
+    -> anyhow::Result<()> {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL is required for native archive selection tests");
+            return Ok(());
+        };
+        sqlx::query(
+            "insert into sources (id, name, kind) values ('native','Native','submissions')
+                     on conflict (id) do nothing",
+        )
+        .execute(&pool)
+        .await?;
+        let oldest = "2026-12-01T00:00:00Z".parse::<DateTime<Utc>>()?;
+        let newer = "2026-12-02T00:00:00Z".parse::<DateTime<Utc>>()?;
+        let receipted = "2026-11-30T00:00:00Z".parse::<DateTime<Utc>>()?;
+        for (number, published_at) in [
+            (3, newer),
+            (2, oldest),
+            (1, oldest),
+            (4, receipted),
+            (5, oldest),
+        ] {
+            let candidate = Uuid::from_u128(200 + number);
+            let verification = Uuid::from_u128(100 + number);
+            let release = Uuid::from_u128(number);
+            sqlx::query(
+                "insert into candidates (id, source_id, external_id, kind, visibility)
+                         values ($1, 'native', $2, 'build', 'private')",
+            )
+            .bind(candidate)
+            .bind(number.to_string())
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "insert into verifications (id, candidate_id, verifier_version, started_at,
+                            finished_at, result, attestation, attestation_sha256, visibility)
+                         values ($1, $2, 'test', now(), now(), 'pass', '{}', $3, 'private')",
+            )
+            .bind(verification)
+            .bind(candidate)
+            .bind(format!("{number:064x}"))
+            .execute(&pool)
+            .await?;
+            if number != 5 {
+                sqlx::query(
+                    "insert into native_releases (id, candidate_id, verification_id,
+                                account, project, revision, results, published_at)
+                             values ($1, $2, $3, 'alice', 'test', '{}', '[]', $4)",
+                )
+                .bind(release)
+                .bind(candidate)
+                .bind(verification)
+                .bind(published_at)
+                .execute(&pool)
+                .await?;
+            }
+        }
+        sqlx::query(
+            "insert into native_evidence_archive_receipts (release_id, verification_id,
+                            attestation_sha256, stored_sha256, bucket, bucket_key, version_id,
+                            retention_mode, retain_until)
+                     values ($1, $2, $3, $3, 'test', 'test', 'v1', 'COMPLIANCE',
+                             now() + interval '1 day')",
+        )
+        .bind(Uuid::from_u128(4))
+        .bind(Uuid::from_u128(104))
+        .bind(format!("{:064x}", 4))
+        .execute(&pool)
+        .await?;
+        assert_eq!(
+            pending_archive_releases(&pool, 1).await?,
+            vec![(Uuid::from_u128(1), oldest)],
+        );
+        // No receipt is written: the first archive may have failed, or its process stopped.
+        // The next invocation still reaches later releases, even with a batch of one.
+        assert_eq!(
+            pending_archive_releases(&pool, 1).await?,
+            vec![(Uuid::from_u128(2), oldest)],
+        );
+        assert_eq!(
+            pending_archive_releases(&pool, 1).await?,
+            vec![(Uuid::from_u128(3), newer)],
+        );
+        assert_eq!(
+            pending_archive_releases(&pool, 2).await?,
+            vec![(Uuid::from_u128(1), oldest), (Uuid::from_u128(2), oldest)],
+        );
+        // Wrap once, without selecting the same release twice in a large batch.
+        assert_eq!(
+            pending_archive_releases(&pool, 10).await?,
+            vec![
+                (Uuid::from_u128(3), newer),
+                (Uuid::from_u128(1), oldest),
+                (Uuid::from_u128(2), oldest)
+            ],
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn a_release_selects_sealed_passing_evidence_and_keeps_the_draft_private()

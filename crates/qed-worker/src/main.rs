@@ -128,6 +128,11 @@ enum Cmd {
         #[arg(long)]
         retain_until: chrono::DateTime<chrono::Utc>,
     },
+    /// Archive a bounded batch of published native releases without receipts.
+    ArchivePendingNativeReleases {
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(i64).range(1..=100))]
+        limit: i64,
+    },
     /// Register a witness's public key.
     RegisterWitness {
         #[arg(long)]
@@ -189,6 +194,9 @@ async fn main() -> anyhow::Result<()> {
         let receipt = archive::promote(id, retain_until).await?;
         println!("{}", serde_json::to_string(&receipt)?);
         return Ok(());
+    }
+    if let Cmd::ArchivePendingNativeReleases { limit } = cli.cmd {
+        return archive::promote_pending(limit).await;
     }
     let config = config::Config::from_env()?;
     match &cli.cmd {
@@ -459,7 +467,8 @@ async fn main() -> anyhow::Result<()> {
         | Cmd::IssueNativeToken { .. }
         | Cmd::RevokeNativeToken { .. }
         | Cmd::IssueNativeEnrollment { .. }
-        | Cmd::ArchiveNativeRelease { .. } => {}
+        | Cmd::ArchiveNativeRelease { .. }
+        | Cmd::ArchivePendingNativeReleases { .. } => {}
     }
     Ok(())
 }
