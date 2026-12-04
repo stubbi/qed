@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
 /// The module roots of every toolchain's own library.
@@ -124,14 +125,20 @@ fn default_timeout() -> u64 {
 }
 
 impl Environment {
+    /// Read the profile without requiring tools used by unrelated operations. Reference
+    /// generation needs only the primary toolchain and exporter.
+    pub fn read(path: &Path) -> anyhow::Result<Environment> {
+        let text = std::fs::read_to_string(path)?;
+        serde_json::from_str(&text).with_context(|| format!("read environment {}", path.display()))
+    }
+
     /// Read an environment file and check that every file it names is here. The trusted side
     /// lists the libraries for the module roots a run may not use ([`Environment::module_roots`])
     /// and hashes the tools for the attestation, so an environment with a library or a tool
     /// missing is refused instead of checking less. In a cluster the worker reads them from the
     /// verify image, mounted at the paths the image has (docs/decisions/0008-environment-images.md).
     pub fn load(path: &Path) -> anyhow::Result<Environment> {
-        let text = std::fs::read_to_string(path)?;
-        let env: Environment = serde_json::from_str(&text)?;
+        let env = Self::read(path)?;
         let missing = |what: &str, p: &Path| {
             anyhow::anyhow!(
                 "environment {} ({}): {what} {} is not there; mount what the environment names at \
@@ -144,9 +151,14 @@ impl Environment {
         let mut dirs = env.library_dirs();
         dirs.extend(env.packages_dir.iter().cloned());
         for d in &dirs {
-            if !d.is_dir() {
-                return Err(missing("the directory", d));
-            }
+            drop(std::fs::read_dir(d).with_context(|| {
+                format!(
+                    "environment {} ({}): list {}",
+                    env.id,
+                    path.display(),
+                    d.display()
+                )
+            })?);
         }
         let mut files = vec![env.lean(), env.exporter.clone()];
         if env
@@ -205,16 +217,19 @@ impl Environment {
     /// Every module root the environment provides: the toolchain's four, the declared `roots`, and
     /// the name of each module file or directory at the top of its libraries and of `env_libs`. A
     /// module of a run under one of these would resolve to the environment's copy, or replace it.
-    pub fn module_roots(&self, env_libs: &[PathBuf]) -> BTreeSet<String> {
+    pub fn module_roots(&self, env_libs: &[PathBuf]) -> anyhow::Result<BTreeSet<String>> {
         let mut out: BTreeSet<String> = CORE_ROOTS.iter().map(|r| r.to_string()).collect();
         out.extend(self.roots.iter().cloned());
         for dir in self.library_dirs().iter().chain(env_libs) {
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                continue;
-            };
-            for e in entries.flatten() {
+            let entries = std::fs::read_dir(dir)
+                .with_context(|| format!("list module roots in {}", dir.display()))?;
+            for e in entries {
+                let e = e.with_context(|| format!("read module root in {}", dir.display()))?;
                 let name = e.file_name().to_string_lossy().to_string();
-                let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+                let is_dir = e
+                    .file_type()
+                    .with_context(|| format!("inspect module root {}", e.path().display()))?
+                    .is_dir();
                 if let Some((root, ext)) = name.split_once('.') {
                     if !is_dir && ext.starts_with("olean") && !root.is_empty() {
                         out.insert(root.to_string());
@@ -224,7 +239,7 @@ impl Environment {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// Every directory a Lean process of this environment must read.
@@ -490,7 +505,7 @@ mod tests {
         std::fs::create_dir_all(pkg.join("Base")).unwrap();
         std::fs::write(pkg.join("Top.olean"), b"").unwrap();
         let e = env_at(&tc, vec![]);
-        let roots = e.module_roots(&[pkg]);
+        let roots = e.module_roots(&[pkg]).unwrap();
         for r in [
             "Init", "Std", "Lean", "Lake", "Mathlib", "LakeMain", "Base", "Top",
         ] {
@@ -499,5 +514,7 @@ mod tests {
         for r in ["libInit", "Leanc", "lib"] {
             assert!(!roots.contains(r), "{r} in {roots:?}");
         }
+        let absent = t.path().join("missing-library");
+        assert!(e.module_roots(&[absent]).is_err());
     }
 }

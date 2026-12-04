@@ -31,6 +31,7 @@ on:
       - 'scripts/release-images.sh'
       - 'scripts/paths.sh'
       - 'scripts/workflow-runs.sh'
+      - 'scripts/free-runner-disk.sh'
       - '!**/*.md'
   # Publication waits for CI on the exact main commit. The gate compares the tip with the
   # last release because the paths above apply only to the push trigger.
@@ -113,6 +114,7 @@ jobs:
             scripts/release-images.sh
             scripts/paths.sh
             scripts/workflow-runs.sh
+            scripts/free-runner-disk.sh
             !**/*.md
         run: scripts/check-merged-pr.sh "$SHA"
 
@@ -172,6 +174,7 @@ jobs:
             scripts/release-images.sh
             scripts/paths.sh
             scripts/workflow-runs.sh
+            scripts/free-runner-disk.sh
             !**/*.md
         run: scripts/check-merged-pr.sh "$SHA"
 

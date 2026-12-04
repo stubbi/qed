@@ -1274,7 +1274,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
     // 1. Stage the inputs.
     let mut inputs: Vec<InputFile> = Vec::new();
     let mut problems = Vec::new();
-    let env_roots = ctx.env.module_roots(&[]);
+    let env_roots = ctx.env.module_roots(&[])?;
     for f in &spec.challenge {
         if let Err(e) = check_challenge_module(&f.module, &env_roots) {
             problems.push(e.to_string());
@@ -2292,7 +2292,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     // 3. Export every module the build produced, and describe them for display.
     let build_lib = fetched.join(".lake/build/lib/lean");
     let env_libs: Vec<PathBuf> = env_libs.into_iter().filter(|p| p.is_dir()).collect();
-    let env_roots = ctx.env.module_roots(&env_libs);
+    let env_roots = ctx.env.module_roots(&env_libs)?;
     let rules = Rules {
         module_kernels: reads_modules(ctx.env),
         single_part: ctx

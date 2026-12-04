@@ -54,13 +54,11 @@ fn exported(env: &Environment, module: &str, source: &Path) -> (Export, Vec<Desc
 
 #[test]
 fn statements_read_as_lean_prints_them() {
-    let Some(env) = std::env::var("QED_TEST_ENV")
-        .ok()
-        .and_then(|p| Environment::load(Path::new(&p)).ok())
-    else {
+    let Some(path) = std::env::var_os("QED_TEST_ENV") else {
         eprintln!("QED_TEST_ENV not set; skipped");
         return;
     };
+    let env = Environment::read(Path::new(&path)).expect("read QED_TEST_ENV");
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/statements/Stmt.lean");
     let (x, described) = exported(&env, "Stmt", &src);
     let listed = list(&x, &described, &["Stmt".to_string()], &[]).unwrap();
