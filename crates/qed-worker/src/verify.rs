@@ -98,21 +98,35 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         return Ok(());
     }
     let spec: Spec = serde_json::from_value(payload["spec"].clone())?;
+    if matches!(&spec, Spec::Source(_)) {
+        let visibility: String =
+            sqlx::query_scalar("select visibility from candidates where id = $1")
+                .bind(candidate_id)
+                .fetch_one(&app.pool)
+                .await?;
+        anyhow::ensure!(
+            visibility == "private",
+            "native source runs use private candidates"
+        );
+    }
     let prov: Option<Value> =
         sqlx::query_scalar("select claim from provenance where candidate_id = $1 limit 1")
             .bind(candidate_id)
             .fetch_optional(&app.pool)
             .await?;
-    let toolchain = prov
-        .as_ref()
-        .and_then(|p| p["toolchain"].as_str().map(String::from))
-        .or_else(|| payload["toolchain"].as_str().map(String::from));
+    let toolchain = match &spec {
+        Spec::Source(s) => Some(s.revision.toolchain()),
+        _ => prov
+            .as_ref()
+            .and_then(|p| p["toolchain"].as_str())
+            .or_else(|| payload["toolchain"].as_str()),
+    };
     // A sweep names the environment to check in; otherwise the candidate's own choice.
     let chosen = match job.payload["environment"].as_str() {
         Some(id) => app.environments.by_id.get(id),
         None => app.environments.choose(
             &payload,
-            toolchain.as_deref(),
+            toolchain,
             app.config.default_environment.as_deref(),
         ),
     };
@@ -123,7 +137,7 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
             .values()
             .map(|(e, _, _)| e.toolchain.as_str())
             .collect();
-        let why = match toolchain.as_deref() {
+        let why = match toolchain {
             Some(t) => format!(
                 "QED has no environment for {}; it checks {}",
                 t.trim(),
@@ -155,7 +169,7 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     let run_id = Uuid::new_v4();
     let kind = match spec {
         Spec::Pair(_) => "pair",
-        Spec::Project(_) => "project",
+        Spec::Project(_) | Spec::Source(_) => "project",
     };
     runs::create_run(
         &app.pool,
@@ -249,6 +263,7 @@ async fn run_created(
     let out = match spec {
         Spec::Pair(p) => pipeline::run_pair(&ctx, p).await,
         Spec::Project(p) => pipeline::run_project(&ctx, p).await,
+        Spec::Source(s) => pipeline::run_source(&ctx, s).await,
     };
     hb.abort();
     app.executor.finish(&work).await;
