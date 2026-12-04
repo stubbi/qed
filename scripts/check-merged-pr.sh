@@ -11,9 +11,8 @@
 # 3. The commit is the merge of a pull request into main, and every workflow run on the pull
 #    request's head before the merge passed, with each job in REQUIRED_JOBS successful in
 #    REQUIRED_WORKFLOW. A CI run whose jobs were skipped tested nothing.
-# 4. CI tested the commit's own tree: the pull request's head has the same tree (it was up to date
-#    with main when it merged), or REQUIRED_WORKFLOW passed on the commit after the merge. On push,
-#    a merge that was behind main waits; the completion of CI on it starts the workflow again.
+# 4. REQUIRED_WORKFLOW passed on the exact main commit after the merge. Pull request CI
+#    checks out GitHub's synthetic merge ref. The completed push CI run starts Images.
 #
 # Otherwise it writes publish=false with the reason in the step summary, or fails when the commit
 # must not reach production at all. It judges only the commit it is given. The Images workflow
@@ -226,24 +225,17 @@ done < <(jq -r '.[] | [.name, .status, (.conclusion // "-")] | @tsv' <<<"$runs")
 )."
 echo "ok: #$number merged with every check green."
 
-# 4. The commit's own tree. Equal trees mean the pull request was up to date with main when it
-# merged, so its checks tested this commit.
-tree="$(gh api "repos/$REPO/git/commits/$SHA" --jq .tree.sha)"
-tested_tree="$(gh api "repos/$REPO/git/commits/$head" --jq .tree.sha)"
-if [[ "$tree" == "$tested_tree" ]]; then
-  echo "ok: ${SHA:0:7} has the tree that #$number tested."
-  publish true
-fi
+# 4. Check CI on the release SHA. The push event leaves publication to the run
+# triggered when CI finishes, so both events do not race to build the same release.
+[[ "$EVENT" != push ]] || ((manual)) ||
+  skip "Waiting for $REQUIRED_WORKFLOW on ${SHA:0:7}; its completion starts this workflow again."
 
-# Otherwise main moved after the pull request's checks ran, and the merge is a tree nobody tested
-# yet. CI runs on every push to main; its completion starts the Images workflow again.
-[[ "$EVENT" != push ]] ||
-  skip "#$number was behind $BASE when it merged. Waiting for $REQUIRED_WORKFLOW on ${SHA:0:7}; its completion starts this workflow again."
-
-run="$(gh api "repos/$REPO/actions/runs?head_sha=$SHA&event=push&per_page=100" --jq \
-  "[.workflow_runs[] | select(.name == \"$REQUIRED_WORKFLOW\")] | max_by(.created_at) // empty")"
+push_runs="$(bash "$(dirname "${BASH_SOURCE[0]}")/workflow-runs.sh" \
+  "$REPO" "$SHA" push "" "$BASE" ".github/workflows/ci.yaml")" ||
+  fail "unable to read complete push CI history for ${SHA:0:7} on $BASE"
+run="$(jq -rc --arg w "$REQUIRED_WORKFLOW" '.[] | select(.name == $w)' <<<"$push_runs")"
 [[ -n "$run" && "$(jq -r .status <<<"$run")" == completed ]] ||
-  skip "#$number was behind $BASE when it merged, and $REQUIRED_WORKFLOW on ${SHA:0:7} has not finished."
+  skip "$REQUIRED_WORKFLOW on ${SHA:0:7} has not finished."
 
 conclusion="$(jq -r .conclusion <<<"$run")"
 url="$(jq -r .html_url <<<"$run")"

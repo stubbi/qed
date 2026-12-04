@@ -29,9 +29,8 @@ on:
       - 'scripts/install-ci-tools.sh'
       - 'scripts/check-merged-pr.sh'
       - '!**/*.md'
-  # A merge that was behind main publishes when CI on it completes: see
-  # scripts/check-merged-pr.sh. The paths above do not filter this event; the gate compares the
-  # tip with the last release instead.
+  # Publication waits for CI on the exact main commit. The gate compares the tip with the
+  # last release because the paths above apply only to the push trigger.
   workflow_run: # zizmor: ignore[dangerous-triggers] runs main's own commit, never a pull request's code; the gate job checks the triggering run was a push to main of this repository.
     workflows: [CI]
     types: [completed]
