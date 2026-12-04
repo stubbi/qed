@@ -1,8 +1,8 @@
 # MCP server
 
 QED serves the Model Context Protocol at `https://qed.so/mcp` over streamable HTTP, built on the
-official Rust SDK (`rmcp` 3.12). It needs no sign-in. A browser that asks `/mcp` for HTML gets the
-docs page; MCP clients get the server.
+official Rust SDK (`rmcp` 3.12). Public reads need no key. Draft and publish tools require a QED
+access token. A browser that asks `/mcp` for HTML gets the docs page.
 
 ## Connect
 
