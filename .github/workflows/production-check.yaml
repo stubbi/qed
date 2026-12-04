@@ -1,0 +1,42 @@
+# Checks every two hours that https://qed.so runs main's latest release
+# (scripts/check-production.sh). A failed run is the alert: GitHub notifies the repository's
+# watchers. It fails once production has lagged LAG_MINUTES behind a hand-off, so a release stuck
+# anywhere between the hand-off and the cluster shows within LAG_MINUTES plus two hours. Every
+# scheduled job costs Actions minutes of the shared account (docs/deployment.md, "Actions
+# minutes").
+name: Production check
+
+on:
+  schedule:
+    - cron: '7 */2 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check qed.so
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      deployments: read # the releases recorded in image-handoff
+      actions: read # the run that wrote each record
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Compare qed.so with main's latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # `live` in the pull request that follows QED's activation in stubbi/cloud.
+          QED_PRODUCTION: held
+          LAG_MINUTES: '60'
+        run: scripts/check-production.sh

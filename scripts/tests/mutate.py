@@ -1,0 +1,206 @@
+"""Weakens the pipeline one way at a time, each in a scratch copy, and checks that a test fails.
+
+    python-ci scripts/tests/mutate.py
+
+A test that passes whatever the code does protects nothing. Each mutation below is a change that
+would let something unsafe reach production; the run fails when the tests do not catch one. It
+first checks that the unchanged copy passes. Add a mutation with every new protection.
+"""
+
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+IMAGES = ".github/workflows/images.yaml"
+CI = ".github/workflows/ci.yaml"
+TRAIN = ".github/workflows/merge-train.yaml"
+GATE = "scripts/check-merged-pr.sh"
+SIGN = "scripts/sign-image.sh"
+PRODUCTION = "scripts/check-production.sh"
+RELEASE = "scripts/release-images.sh"
+REQUIRED = '\'["rust", "pipeline", "image (web)", "image (worker)", "image (verify)"]\''
+FEWER = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
+
+# (what it weakens, file, text, replacement, test module that must fail)
+MUTATIONS = [
+    # Actions minutes
+    ("the merge train polls every ten minutes again", TRAIN,
+     "    - cron: '41 */6 * * *'\n", "    - cron: '*/10 * * * *'\n", "test_actions_budget"),
+    ("the production check runs twice an hour again", ".github/workflows/production-check.yaml",
+     "    - cron: '7 */2 * * *'\n", "    - cron: '7,37 * * * *'\n", "test_actions_budget"),
+    ("the train no longer starts when a draft is marked ready", TRAIN,
+     "types: [labeled, ready_for_review, synchronize]", "types: [labeled, synchronize]", "test_pipeline"),
+    ("the train skips a ship pull request that gets a new head", TRAIN,
+     " ||\n       (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'ship'))",
+     "", "test_pipeline"),
+    # Images
+    ("CI no longer builds the verifier image", CI,
+     "        image: [web, worker, verify]\n", "        image: [web, worker]\n", "test_pipeline"),
+    ("the verifier image runs as root", "deploy/verify/Dockerfile", "USER 65534:65534", "USER 0", "test_pipeline"),
+    ("the verifier is published on every release", IMAGES,
+     "          for name in $RELEASE_IMAGES; do\n", "          for name in $IMAGES; do\n", "test_pipeline"),
+    ("the verifier's inputs leave out its own crate", IMAGES, "    crates/qed-verify/**\n", "", "test_pipeline"),
+    ("the verifier's inputs leave out the source crate", IMAGES, "    crates/qed-source/**\n", "", "test_pipeline"),
+    ("the choice of images ignores the verifier's inputs", RELEASE,
+     'if [[ -n "$since" && -n "${!inputs:-}" ]]; then', "if false; then", "test_release_images"),
+    ("the choice of images compares with a failed release", RELEASE,
+     '"$DEPLOY_WORKFLOW" success)', '"$DEPLOY_WORKFLOW")', "test_release_images"),
+    ("the hand-off sends images the release did not publish", IMAGES,
+     "          for name in $(jq -r 'keys[]' <<<\"$DIGESTS\"); do\n", "          for name in $IMAGES; do\n",
+     "test_pipeline"),
+    # Production secrets
+    ("the hand-off reads the dispatch key outside environment production", IMAGES,
+     "    environment: production\n", "", "test_pipeline"),
+    ("a job on any branch reads the dispatch key", ".github/workflows/production-check.yaml",
+     "        run: scripts/check-production.sh\n",
+     "        run: scripts/check-production.sh\n      - env:\n          KEY: ${{ secrets['DISPATCH_APP_PRIVATE_KEY'] }}\n        run: true\n",
+     "test_pipeline"),
+    ("the hand-off also runs off main", IMAGES,
+     "if: github.ref == 'refs/heads/main' && needs.publish.outputs.digests != ''",
+     "if: github.ref == 'refs/heads/main' || needs.publish.outputs.digests != ''", "test_pipeline"),
+    ("the dispatch token can write Cloud repository contents", IMAGES,
+     "          permission-actions: write\n",
+     "          permission-actions: write\n          permission-contents: write\n", "test_pipeline"),
+    ("the hand-off dispatches a workflow off main", IMAGES,
+     "-f ref=main", "-f ref=unreviewed", "test_pipeline"),
+    ("the hand-off runs code from the repository", IMAGES,
+     "    environment: production\n    permissions: {}\n    steps:\n",
+     "    environment: production\n    permissions: {}\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n",
+     "test_pipeline"),
+    ("the merge train runs the pull request's script", TRAIN,
+     "ref: main", "ref: ${{ github.event.pull_request.head.sha }}", "test_pipeline"),
+    # Pins
+    ("an action is pinned by tag", CI,
+     "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "actions/checkout@v7.0.1", "test_pipeline"),
+    ("a base image is pinned by tag", "deploy/web/Dockerfile",
+     "rust:1.100.1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578",
+     "rust:1.100.1-slim-trixie", "test_pipeline"),
+    ("a tool is installed without its checksum", "scripts/install-ci-tools.sh",
+     '  echo "$3  $work/$1" | sha256sum --check --quiet - || {', "  true || {", "test_pipeline"),
+    ("a pull request writes the cache", CI,
+     "if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'",
+     "if: steps.cache.outputs.cache-hit != 'true'", "test_pipeline"),
+    ("the Cargo cache contains build outputs", CI,
+     "            ~/.cargo/git/db\n          key: cargo-downloads",
+     "            ~/.cargo/git/db\n            target\n          key: cargo-downloads", "test_pipeline"),
+    ("the image runs as root", "deploy/worker/Dockerfile", "USER 65532:65532", "USER 0", "test_pipeline"),
+    ("local builds use another compiler than CI", "rust-toolchain.toml",
+     'channel = "1.100.1"', 'channel = "1.97.0"', "test_pipeline"),
+    # Signatures
+    ("the image is not signed", SIGN, 'cosign sign --yes "$ref"\n', "", "test_pipeline"),
+    ("the signature is not checked against the image's commit", SIGN,
+     '  --certificate-github-workflow-sha "$commit"\n', "", "test_pipeline"),
+    ("the SBOM is not attested", SIGN, 'cosign attest --yes --type spdxjson --predicate "$sbom" "$ref"\n', "",
+     "test_pipeline"),
+    ("images are handed off unsigned", IMAGES, '            scripts/sign-image.sh "$image@$digest" "$SHA"\n', "",
+     "test_pipeline"),
+    ("the hand-off runs after a failed publish", IMAGES,
+     "if: github.ref == 'refs/heads/main' && needs.publish.outputs.digests != ''",
+     "if: github.ref == 'refs/heads/main' && always()", "test_pipeline"),
+    # What CI tested
+    ("the gate forgets a CI job", IMAGES, f"REQUIRED_JOBS: {REQUIRED}", f"REQUIRED_JOBS: {FEWER}", "test_pipeline"),
+    ("the merge train forgets a CI job", TRAIN, f"REQUIRED_JOBS: {REQUIRED}", f"REQUIRED_JOBS: {FEWER}",
+     "test_pipeline"),
+    ("CI skips some pull requests", CI,
+     "    types: [opened, reopened, synchronize]\n",
+     "    types: [opened, reopened, synchronize]\n    paths: ['crates/**']\n", "test_pipeline"),
+    ("CI reruns when an unchanged draft is marked ready", CI,
+     "    types: [opened, reopened, synchronize]\n",
+     "    types: [opened, reopened, synchronize, ready_for_review]\n", "test_pipeline"),
+    ("the gate judges the commit CI ran on instead of the certificate's", IMAGES,
+     "          SHA: ${{ github.sha }}\n          DEPLOY_WORKFLOW",
+     "          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}\n          DEPLOY_WORKFLOW", "test_pipeline"),
+    ("the publish job skips the second gate", IMAGES,
+     "      - name: Check again inside the concurrency group\n        id: gate\n",
+     "      - name: Check again inside the concurrency group\n        id: gate\n        if: false\n", "test_pipeline"),
+    ("the publish job builds on the first gate's word alone", IMAGES,
+     "      - name: Build, push, smoke test, sign and attest each image\n        id: publish\n        if: steps.gate.outputs.publish == 'true'",
+     "      - name: Build, push, smoke test, sign and attest each image\n        id: publish\n        if: needs.gate.outputs.publish == 'true'",
+     "test_pipeline"),
+    ("the gate publishes a commit no pull request merged", GATE,
+     '[[ -n "$pr" ]] || fail', '[[ -n "$pr" ]] || publish true', "test_check_merged_pr"),
+    ("the gate ignores the required jobs", GATE,
+     'required_jobs_passed "$required_id" ||', 'true ||', "test_check_merged_pr"),
+    ("the gate publishes before CI on the release SHA finishes", GATE,
+     'skip "$REQUIRED_WORKFLOW on ${SHA:0:7} has not finished."',
+     "publish true", "test_check_merged_pr"),
+    ("the gate publishes a commit that is not the tip", GATE,
+     'if [[ "$SHA" != "$tip" ]]; then', "if false; then", "test_check_merged_pr"),
+    ("the gate accepts a failed check", GATE,
+     '((${#bad[@]} == 0)) || fail', "true || fail", "test_check_merged_pr"),
+    ("the gate accepts red CI on the merge", GATE,
+     '[[ "$conclusion" == success ]] ||', "true ||", "test_check_merged_pr"),
+    ("the merge train merges with a skipped job", "scripts/merge-train.sh",
+     "    echo green\n  else\n    echo pending", "    echo green\n  else\n    echo green", "test_merge_train"),
+    ("the merge train merges with a failed check", "scripts/merge-train.sh",
+     '    completed/*) bad+=("$name") ;;\n', "", "test_merge_train"),
+    # Production check
+    ("the production check never fails", PRODUCTION, '  say "FAIL: $*"\n  exit 1', '  say "FAIL: $*"\n  exit 0',
+     "test_check_production"),
+    ("the production check waits forever", PRODUCTION, "if ((age < LAG_MINUTES)); then", "if true; then",
+     "test_check_production"),
+]
+
+
+def copy():
+    scratch = Path(tempfile.mkdtemp(prefix="qed-mutate-"))
+    for part in (".github", "scripts", "deploy"):
+        shutil.copytree(ROOT / part, scratch / part, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copy(ROOT / "rust-toolchain.toml", scratch / "rust-toolchain.toml")
+    shutil.copytree(ROOT / "docs" / "decisions", scratch / "docs" / "decisions")
+    for crate in ("qed-core", "qed-source", "qed-verify"):
+        (scratch / "crates" / crate).mkdir(parents=True)
+        shutil.copy(ROOT / "crates" / crate / "Cargo.toml", scratch / "crates" / crate / "Cargo.toml")
+    return scratch
+
+
+def fails(scratch, module, *, show_failure=False):
+    result = subprocess.run(
+        [sys.executable, "-m", "unittest", "--failfast", module],
+        cwd=scratch / "scripts" / "tests",
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0 and show_failure:
+        print(result.stdout, end="")
+        print(result.stderr, end="", file=sys.stderr)
+    return result.returncode != 0
+
+
+def main():
+    scratch = copy()
+    try:
+        modules = sorted({m[-1] for m in MUTATIONS})
+        broken = [m for m in modules if fails(scratch, m, show_failure=True)]
+        if broken:
+            print(f"FAIL: the unchanged copy fails {', '.join(broken)}")
+            return 1
+    finally:
+        shutil.rmtree(scratch)
+    missed = 0
+    for what, file, text, replacement, module in MUTATIONS:
+        scratch = copy()
+        try:
+            path = scratch / file
+            content = path.read_text()
+            if text not in content:
+                print(f"FAIL: {what}: '{text.strip()[:60]}' is not in {file}; update the mutation")
+                missed += 1
+                continue
+            path.write_text(content.replace(text, replacement, 1))
+            if fails(scratch, module):
+                print(f"caught: {what} ({module})")
+            else:
+                print(f"MISSED: {what}: {module} still passes")
+                missed += 1
+        finally:
+            shutil.rmtree(scratch)
+    print(f"{len(MUTATIONS) - missed} of {len(MUTATIONS)} mutations caught")
+    return 1 if missed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,43 @@
+# cargo deny check: licences, security advisories, bans and sources of every dependency.
+
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    # 2 Dec 2026: chrono is unmaintained and no version is patched. The workspace and sqlx use it
+    # for every timestamp; issue #29 evaluates moving to jiff or time. Only this advisory is ignored.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no patched version; replacement tracked in stubbi/qed#29 (2 Dec 2026)" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+    "CC0-1.0",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+    "OpenSSL",
+    "BSL-1.0",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

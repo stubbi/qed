@@ -1,4 +1,22 @@
 //! Domain types, database access, hashing and the attestation log shared by every QED service.
+//!
+//! The write side (attestations, the log, the job queue, runs and steps, witness runs) belongs to
+//! the engine; `read` holds the web's read-only queries.
+
+pub mod attestation;
+pub mod blob;
+pub mod canonical;
+pub mod db;
+pub mod listing;
+pub mod log;
+pub mod project;
+pub mod rekor;
+pub mod run;
+pub mod witness;
+
+pub mod read;
+
+pub mod build;
 
 use sha2::{Digest, Sha256};
 

@@ -1,0 +1,376 @@
+//! The sealed record of one verification run: schema `qed.attestation/v3`.
+//!
+//! `attestation_sha256` is the SHA-256 of the canonical JSON (see [`crate::canonical`]) of the
+//! record without that field. The log chains these digests; nothing else about a verification is
+//! ever signed. The format is documented field by field in `docs/verification.md`.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::canonical::{self, CanonicalError};
+use crate::run::{RunResult, StepRecord, StepVerdict};
+
+pub const SCHEMA: &str = "qed.attestation/v3";
+
+/// One input file of a run, read by QED before anything ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputFile {
+    /// `challenge` or `solution` for a pair; `source` for a project file QED read itself.
+    pub role: String,
+    /// The Lean module the file becomes, e.g. `Statements.S_x`.
+    pub module: String,
+    /// The path in the source repository, e.g. `statements/x.lean`.
+    pub path: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+/// A challenge and a solution checked against it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairSubject {
+    pub source: String,
+    pub external_id: String,
+    /// The repository and commit the files came from. Provenance only.
+    pub origin: Option<Origin>,
+    /// Challenge modules in build order, then the solution.
+    pub inputs: Vec<InputFile>,
+    /// The registered statement: its full name and the module that must declare it.
+    pub target: String,
+    pub target_module: String,
+    /// The names the solution may declare its theorem under, in order of preference.
+    pub candidates: Vec<String>,
+}
+
+/// A Lean project at a commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSubject {
+    pub source: String,
+    pub external_id: String,
+    pub repo: String,
+    pub commit: String,
+    /// The lean-toolchain file's content and the lake-manifest.json's SHA-256, as fetched.
+    pub toolchain_file: String,
+    pub manifest_sha256: String,
+}
+
+/// A QED-native source revision, from which QED generated the Lake project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSubject {
+    /// The source revision's identity, including its toolchain and optional citation.
+    pub revision_sha256: String,
+    pub toolchain: String,
+    pub input: InputFile,
+    pub lakefile_sha256: String,
+    pub manifest_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    pub repo: String,
+    pub commit: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Subject {
+    Pair(PairSubject),
+    Project(ProjectSubject),
+    Source(SourceSubject),
+}
+
+impl Subject {
+    pub fn source(&self) -> &str {
+        match self {
+            Subject::Pair(p) => &p.source,
+            Subject::Project(p) => &p.source,
+            Subject::Source(_) => "native",
+        }
+    }
+
+    pub fn external_id(&self) -> &str {
+        match self {
+            Subject::Pair(p) => &p.external_id,
+            Subject::Project(p) => &p.external_id,
+            Subject::Source(s) => &s.revision_sha256,
+        }
+    }
+
+    /// SHA-256 of the canonical subject: two runs on the same inputs have the same subject digest.
+    /// Witness runs are matched to QED's run by it.
+    pub fn digest(&self) -> Result<String, CanonicalError> {
+        canonical::sha256_of_serializable(self)
+    }
+}
+
+/// A component of the run's environment, with what identifies it exactly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tool {
+    /// `lean`, `lean4export`, `nanoda`, `con-leche`, …
+    pub name: String,
+    pub version: String,
+    /// SHA-256 of the executable that ran.
+    pub sha256: String,
+    /// The toolchain it comes from, e.g. `leanprover/lean4:v4.36.0`.
+    pub from: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentRecord {
+    /// `<toolchain>-<8 hex of the package set>`, as `environments.id`.
+    pub id: String,
+    pub toolchain: String,
+    pub lean_githash: String,
+    /// Package name to git revision, e.g. `mathlib` to a commit.
+    pub packages: BTreeMap<String, String>,
+    /// Image role to image reference with digest.
+    pub images: BTreeMap<String, String>,
+    pub tools: Vec<Tool>,
+    /// `qed-verify <version>`, and the SHA-256 of its binary.
+    pub verifier: String,
+    pub verifier_sha256: String,
+    /// The kernel configuration this toolchain gets, by name (see `docs/verification.md`).
+    pub kernel_profile: String,
+}
+
+/// An export file the run produced and checked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportRef {
+    /// `challenge`, `solution` or `project`.
+    pub role: String,
+    pub sha256: String,
+    pub bytes: u64,
+    pub format_version: String,
+    /// Declarations in the file (kernel records: inductive blocks count each type, constructor and recursor).
+    pub declarations: u64,
+    /// Where the file is kept, when it is kept (`sha256/<hex>` in the blob store).
+    pub stored: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclarationsDigest {
+    /// Declarations QED lists from this run.
+    pub count: u64,
+    /// SHA-256 of the canonical JSON array of `[name, kind, type_sha256, statement_sha256, axioms]`
+    /// for every listed declaration, sorted by name. Equal digests mean equal listings.
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Evidence {
+    pub exports: Vec<ExportRef>,
+    pub declarations: DeclarationsDigest,
+    /// The toolchain's own constants (kernel primitives and Init) found identical to a reference
+    /// export of the toolchain made by QED: how many were compared, and the reference's SHA-256.
+    pub reference_constants: u64,
+    pub reference_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claim {
+    pub result: RunResult,
+    /// Empty on a pass.
+    pub reason: String,
+    /// For a pair: `proof` or `disproof` (the theorem states the negation of the target).
+    pub polarity: Option<String>,
+    /// For a pair: the solution's theorem that was checked.
+    pub theorem: Option<String>,
+    /// For a pair: the registered statement.
+    pub target: Option<String>,
+    /// For a pair: the axioms the theorem depends on. For a project: the union over its theorems.
+    pub axioms: Vec<String>,
+    /// True when an axiom outside `propext`, `Classical.choice`, `Quot.sound` is used: the theorem
+    /// is proved from those assumptions, not outright.
+    pub conditional: bool,
+    /// Each kernel's verdict, by step name.
+    pub kernels: BTreeMap<String, StepVerdict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunInfo {
+    /// Who ran it: `qed` for QED's own run, `qed-second` for QED's second, separately placed run,
+    /// or a witness key id. Only `qed` runs decide a verdict.
+    pub runner: String,
+    /// `qed` or `witness`.
+    pub operated_by: String,
+    pub run_id: String,
+    pub started_at: String,
+    pub finished_at: String,
+    /// Where it ran: node name or host, for the reader. Not verified.
+    pub host: String,
+    pub limits: BTreeMap<String, u64>,
+}
+
+/// A sealed attestation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Attestation {
+    pub schema: String,
+    pub subject: Subject,
+    pub environment: EnvironmentRecord,
+    pub steps: Vec<StepRecord>,
+    pub evidence: Evidence,
+    pub claim: Claim,
+    pub run: RunInfo,
+    #[serde(default)]
+    pub attestation_sha256: String,
+}
+
+impl Attestation {
+    /// The digest of the record without its `attestation_sha256` field.
+    pub fn compute_digest(&self) -> Result<String, CanonicalError> {
+        let mut v =
+            serde_json::to_value(self).map_err(|e| CanonicalError::Serialize(e.to_string()))?;
+        if let Value::Object(map) = &mut v {
+            map.remove("attestation_sha256");
+        }
+        canonical::sha256_of(&v)
+    }
+
+    /// Fill in `attestation_sha256`. The claim's result must be what the steps imply.
+    pub fn seal(mut self) -> Result<Attestation, SealError> {
+        let implied = RunResult::of_steps(&self.steps);
+        if implied != self.claim.result {
+            return Err(SealError::ResultMismatch {
+                claimed: self.claim.result,
+                implied,
+            });
+        }
+        if self.schema != SCHEMA {
+            return Err(SealError::Schema(self.schema));
+        }
+        self.attestation_sha256 = self.compute_digest()?;
+        Ok(self)
+    }
+
+    /// True when the record's digest is the one it carries.
+    pub fn check_seal(&self) -> bool {
+        matches!(self.compute_digest(), Ok(d) if d == self.attestation_sha256)
+    }
+
+    /// The canonical bytes of the sealed record, as stored and published.
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, CanonicalError> {
+        canonical::to_vec_of(self)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SealError {
+    #[error("the claim says {claimed:?} but the steps imply {implied:?}")]
+    ResultMismatch {
+        claimed: RunResult,
+        implied: RunResult,
+    },
+    #[error("unknown schema {0}")]
+    Schema(String),
+    #[error(transparent)]
+    Canonical(#[from] CanonicalError),
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::run::{StepKind, StepRecord};
+
+    pub fn sample() -> Attestation {
+        let step = StepRecord {
+            idx: 0,
+            name: "kernel:nanoda".into(),
+            kind: StepKind::Kernel,
+            command: vec!["nanoda_bin".into(), "config.json".into()],
+            image: "local:abc".into(),
+            sandbox: "bwrap".into(),
+            started_at: "2026-12-02T10:00:00Z".into(),
+            finished_at: "2026-12-02T10:00:01Z".into(),
+            wall_ms: 1000,
+            cpu_ms: 900,
+            peak_memory_bytes: 1 << 20,
+            exit_code: Some(0),
+            signal: None,
+            verdict: StepVerdict::Ok,
+            counts: true,
+            reason: String::new(),
+            log: None,
+            outputs: BTreeMap::new(),
+        };
+        Attestation {
+            schema: SCHEMA.into(),
+            subject: Subject::Pair(PairSubject {
+                source: "catalogue".into(),
+                external_id: "x-1".into(),
+                origin: None,
+                inputs: vec![],
+                target: "Cat.S_x.main".into(),
+                target_module: "CatStatements.S_x".into(),
+                candidates: vec!["Cat.solution".into()],
+            }),
+            environment: EnvironmentRecord {
+                id: "v4.36.0-00000000".into(),
+                toolchain: "leanprover/lean4:v4.36.0".into(),
+                lean_githash: "611c117".into(),
+                packages: BTreeMap::new(),
+                images: BTreeMap::new(),
+                tools: vec![],
+                verifier: "qed-verify 0.1.0".into(),
+                verifier_sha256: "00".into(),
+                kernel_profile: "lean-4.36-six".into(),
+            },
+            steps: vec![step],
+            evidence: Evidence {
+                exports: vec![],
+                declarations: DeclarationsDigest {
+                    count: 0,
+                    sha256: String::new(),
+                },
+                reference_constants: 0,
+                reference_sha256: String::new(),
+            },
+            claim: Claim {
+                result: RunResult::Pass,
+                reason: String::new(),
+                polarity: Some("proof".into()),
+                theorem: Some("Cat.solution".into()),
+                target: Some("Cat.S_x.main".into()),
+                axioms: vec![],
+                conditional: false,
+                kernels: BTreeMap::new(),
+            },
+            run: RunInfo {
+                runner: "qed".into(),
+                operated_by: "qed".into(),
+                run_id: "r".into(),
+                started_at: "2026-12-02T10:00:00Z".into(),
+                finished_at: "2026-12-02T10:00:02Z".into(),
+                host: "local".into(),
+                limits: BTreeMap::new(),
+            },
+            attestation_sha256: String::new(),
+        }
+    }
+
+    #[test]
+    fn seal_and_check() {
+        let a = sample().seal().unwrap();
+        assert_eq!(a.attestation_sha256.len(), 64);
+        assert!(a.check_seal());
+        let mut b = a.clone();
+        b.claim.axioms.push("sorryAx".into());
+        assert!(!b.check_seal());
+    }
+
+    #[test]
+    fn a_claim_that_contradicts_its_steps_cannot_be_sealed() {
+        let mut a = sample();
+        a.steps[0].verdict = StepVerdict::Rejected;
+        assert!(matches!(a.seal(), Err(SealError::ResultMismatch { .. })));
+    }
+
+    #[test]
+    fn the_digest_survives_a_round_trip_through_json() {
+        let a = sample().seal().unwrap();
+        let text = serde_json::to_string_pretty(&a).unwrap();
+        let back: Attestation = serde_json::from_str(&text).unwrap();
+        assert!(back.check_seal());
+        assert_eq!(back.attestation_sha256, a.attestation_sha256);
+    }
+}

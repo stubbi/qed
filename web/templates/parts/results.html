@@ -1,0 +1,43 @@
+{%- if searched %}
+<h2 class="sr-only">Results</h2>
+{%- if !count.is_empty() %}<p class="count">{{ count }}</p>{%- endif %}
+{%- if !rows.is_empty() %}
+{% include "parts/legend.html" %}
+<ul class="tlist">{% for row in rows %}{% include "parts/row.html" %}{% endfor %}</ul>
+<nav class="pager" aria-label="Result pages">{% if let Some(p) = prev %}<a href="{{ p }}" rel="first">First results</a>{% else %}<span></span>{% endif %}{% if let Some(n) = next %}<a href="{{ n }}" rel="next">More results</a>{% endif %}</nav>
+{%- endif %}
+{%- if native_page || !native.is_empty() %}
+<section class="section mt" aria-labelledby="h-native">
+  <header><h2 id="h-native">Published QED proofs</h2></header>
+  {% if native.is_empty() %}<p>No more ranked proofs on this page.</p>{% else %}
+  <ul class="tlist native-results">{% for proof in native %}
+    <li>
+      <div class="tn"><a href="{{ proof.href }}">{{ proof.name_html|safe }}</a></div>
+      <div class="ts">{{ proof.statement }}</div>
+      <div class="tm">
+        <a href="{{ proof.release }}">{{ proof.project }}</a>
+        <span>Verified <time datetime="{{ proof.date_iso }}">{{ proof.date }}</time></span>
+        {% if proof.conditional %}<span class="tag cond">conditional</span>{% endif %}
+      </div>
+    </li>
+  {% endfor %}</ul>
+  {% endif %}
+  {% if native_prev.is_some() || native_next.is_some() %}
+  <nav class="pager" aria-label="Published proof result pages">
+    {% if let Some(p) = native_prev %}<a href="{{ p }}" rel="first">First results</a>{% else %}<span></span>{% endif %}
+    {% if let Some(n) = native_next %}<a href="{{ n }}" rel="next">More published proofs</a>{% endif %}
+  </nav>
+  {% endif %}
+</section>
+{%- endif %}
+{%- if !semantic.is_empty() %}
+<section class="section mt" aria-labelledby="h-sem">
+  <header><h2 id="h-sem">Similar in meaning</h2><span class="aside">from PISA's declaration search</span></header>
+  <ul class="tlist">{% for row in semantic %}{% include "parts/row.html" %}{% endfor %}</ul>
+</section>
+{%- endif %}
+{%- if let Some(n) = semantic_note %}<p class="small muted mt">{{ n }}</p>{% endif %}
+{%- if rows.is_empty() && semantic.is_empty() && native.is_empty() && !native_page %}
+<p class="empty"><span class="sq" aria-hidden="true"></span>Try a shorter name, fewer words, or another field. Theorems that QED has not verified are not listed.</p>
+{%- endif %}
+{%- endif %}

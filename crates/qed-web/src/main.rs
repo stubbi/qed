@@ -1,3 +1,188 @@
-fn main() {
-    println!("qed-web");
+//! `qed-web`: serve the site. `qed-web server-json` prints the MCP Registry record instead.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use qed_web::{config::Config, pisa, state::AppState};
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::layer::{Layer, SubscriberExt};
+use tracing_subscriber::util::SubscriberInitExt;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    if let Some("--version" | "-V") = std::env::args().nth(1).as_deref() {
+        println!("{}", qed_core::build::BuildInfo::current().line("qed-web"));
+        return Ok(());
+    }
+    // The MCP Registry record needs only the origin: no database, and no secret.
+    if std::env::args().nth(1).as_deref() == Some("server-json") {
+        let origin = Config::origin_from_env();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&qed_web::mcp::server_json(&origin))?
+        );
+        return Ok(());
+    }
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,sqlx=warn".into()),
+        )
+        .with(tracing_subscriber::fmt::layer().with_filter(filter_fn(log_without_mcp_payloads)))
+        .init();
+    let cfg = Config::from_env()?;
+    let db = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(16)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect(&cfg.database_url)
+        .await?;
+    let fixtures: bool = sqlx::query_scalar(
+        "select exists (select 1 from verifications where attestation->>'fixture' = 'true')",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap_or(false);
+    if cfg.production && fixtures {
+        anyhow::bail!(
+            "refusing to start: QED_ENV is production and the database holds development fixtures written by qed-seed"
+        );
+    }
+    if cfg.pisa_url.is_none() {
+        tracing::warn!(
+            "QED_PISA_URL is not set: /api/v1/check and check_lean answer not_available"
+        );
+    }
+    let pisa = pisa::from_config(cfg.pisa_url.as_deref());
+    let bind = cfg.bind;
+    let metrics_bind = cfg.metrics_bind;
+    let blobs: Option<Arc<dyn qed_core::blob::BlobStore>> = match &cfg.blobs {
+        Some(qed_web::config::Blobs::S3 {
+            bucket,
+            region,
+            endpoint,
+            prefix,
+        }) => Some(Arc::new(qed_core::blob::S3BlobStore::new(
+            bucket,
+            region,
+            endpoint.as_deref(),
+            prefix,
+        )?)),
+        Some(qed_web::config::Blobs::Local(dir)) => {
+            Some(Arc::new(qed_core::blob::LocalBlobStore::new(dir)))
+        }
+        None => None,
+    };
+    let mut state = AppState::new(db, cfg, pisa);
+    if let Some(b) = blobs {
+        state = state.with_blobs(b);
+    }
+    let st = Arc::new(state);
+    st.set_fixtures(fixtures);
+    if let Err(e) = st.refresh_log_keys().await {
+        tracing::warn!(error = %e, "reading the published log keys failed");
+    }
+    tokio::spawn(refresh_summaries(st.clone()));
+    tokio::spawn(index_shapes(st.clone()));
+    if let Some(addr) = metrics_bind {
+        let internal = qed_web::internal_app(st.clone());
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        tracing::info!(%addr, "qed-web metrics and internal hooks listening");
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, internal).await {
+                tracing::error!(error = %e, "the metrics listener stopped");
+            }
+        });
+    }
+    let app = qed_web::app(st);
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    tracing::info!(%bind, fixtures, "qed-web listening");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await?;
+    Ok(())
+}
+
+/// Recompute the summary views behind every count on the site, now and then every
+/// `QED_STATS_REFRESH_SECS` (300 by default). One replica does it at a time.
+async fn refresh_summaries(st: Arc<AppState>) {
+    let every = std::env::var("QED_STATS_REFRESH_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v >= 10)
+        .unwrap_or(300);
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(every));
+    loop {
+        tick.tick().await;
+        let started = std::time::Instant::now();
+        if let Err(e) = st.refresh_log_keys().await {
+            tracing::warn!(error = %e, "reading the published log keys failed");
+        }
+        match qed_core::read::stats::refresh(&st.db).await {
+            Ok(true) => tracing::info!(
+                seconds = started.elapsed().as_secs_f64(),
+                "summary views refreshed"
+            ),
+            Ok(false) => tracing::debug!("another process is refreshing the summary views"),
+            Err(e) => tracing::warn!(error = %e, "refreshing the summary views failed"),
+        }
+    }
+}
+
+/// Keep the statement shape index current (`qed_core::read::shapes`): queue again the rows an older
+/// shape computed, then every 10 seconds compute the queued shapes, 2,000 at a time.
+async fn index_shapes(st: Arc<AppState>) {
+    match qed_core::read::shapes::requeue_stale(&st.db).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(rows = n, "statement shapes queued again for a newer shape"),
+        Err(e) => tracing::warn!(error = %e, "queueing older statement shapes failed"),
+    }
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+    loop {
+        tick.tick().await;
+        loop {
+            match qed_core::read::shapes::index_pending(&st.db, 2000).await {
+                Ok(0) => break,
+                Ok(n) => tracing::debug!(rows = n, "statement shapes computed"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "computing statement shapes failed");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+// The SDK logs entire tool arguments and results at debug and trace. The request can
+// contain unpublished source even when an operator enables detailed diagnostics.
+fn log_without_mcp_payloads(metadata: &tracing::Metadata<'_>) -> bool {
+    let target = metadata.target();
+    !(matches!(
+        *metadata.level(),
+        tracing::Level::DEBUG | tracing::Level::TRACE,
+    ) && (target == "rmcp" || target.starts_with("rmcp::")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_skip_mcp_payloads() {
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::sink)
+                .with_filter(filter_fn(log_without_mcp_payloads)),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(!tracing::enabled!(target: "rmcp::service", tracing::Level::DEBUG));
+            assert!(!tracing::enabled!(target: "rmcp::service", tracing::Level::TRACE));
+            assert!(tracing::enabled!(target: "rmcp::service", tracing::Level::WARN));
+            assert!(tracing::enabled!(target: "qed_web::native", tracing::Level::DEBUG));
+        });
+    }
 }

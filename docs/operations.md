@@ -1,0 +1,186 @@
+# Operations
+
+How to run the worker and the verifier. The design is in [verification.md](verification.md). The
+Kubernetes manifests live in `stubbi/cloud` (`deploy/apps/qed`); this page lists what they need from
+the engine.
+
+## Binaries
+
+| Binary | Where it runs | What it does |
+| --- | --- | --- |
+| `qed-worker` | Deployment in namespace `qed` | Ingest, the job queue, run orchestration, head signing, Rekor anchoring, sweeps, metrics |
+| `qed-verify` | Step pods, and on a witness's own machine | The pipeline steps, the measuring shim, references, witness runs |
+| `qed-export` | Step pods (verify image) | Writes NDJSON exports; one build per toolchain |
+
+## Commands
+
+```
+qed-worker migrate                       apply migrations
+qed-worker serve                         apply migrations, then job loops, housekeeping, DOIs and
+                                         reviews when enabled, /healthz and /metrics
+qed-worker drain                         run jobs until the queue is empty, then stop
+qed-worker keygen                        new log signing key (prints the seed once)
+qed-worker sign-head                     sign the head now and anchor it
+qed-worker verify-log                    re-check every link, every stored attestation, the latest head
+qed-worker archive-native-release <release-id> --retain-until <RFC 3339 timestamp>
+qed-worker ingest-catalogue --repo … --feed … --source-id … --environment … --layout …
+qed-worker ingest-releases …             a library's release tags as projects
+qed-worker ingest-reservoir --index …    every buildable, OSI-licensed package version
+qed-worker submit-project --repo … --commit … --environment …
+qed-worker register-witness --key-id … --public-key … --name … [--url …] [--qed-operated]
+qed-worker submit-witness-run <file>
+qed-worker request-review --project … --name …   queue model reviews of one theorem
+
+qed-verify run --env <env.json> --spec <spec.json> --out <attestation.json> [--blobs <dir>]
+qed-verify reference --env <env.json> --out <reference.json>
+qed-verify inspect --export <file> <name>…
+qed-verify witness keygen --out <key>
+qed-verify witness run --env … --spec … --key … --out <signed.json>
+```
+
+`qed-verify run` exits 0 on pass, 1 on fail and 3 on fault.
+
+## Archive a published native release
+
+Run `archive-native-release` in a dedicated archive job after publication commits. The job reads
+the canonical sealed attestation for the release's exact verification and frozen source revision.
+The receipt names the release, verification, attestation seal, stored-byte digest, bucket, key,
+version and originally recorded expiry (`retain_until`). The job reads back the bytes and
+requires COMPLIANCE retention through the supplied date before it records the receipt. The
+command output also reports the exact version's current expiry (`observed_retain_until`).
+A retry reads the version from the receipt. A later expiry remains valid and leaves the original
+receipt intact. Native publication continues independently of this command.
+
+Each release has one database receipt. The archive normally reuses an existing version at the
+content-addressed key. Hetzner does not support conditional PUT on versioned buckets. An upload
+can finish after an ambiguous timeout and after a retry has found the key absent. Both attempts
+can then create identical locked versions. Check the key's versions after a timeout before
+retrying. Extra versions incur storage charges and remain locked through their own expiry.
+Use the version in the receipt for restore.
+
+- `QED_ARCHIVE_DATABASE_URL` uses a role with SELECT on `native_public_release_evidence` and SELECT
+  and INSERT on `native_evidence_archive_receipts`. Grant the role access to these relations and
+  their schema. It needs no access to candidates, private runs, logs, exports or account data.
+- `QED_ARCHIVE_BUCKET`, `QED_ARCHIVE_ENDPOINT` (an HTTPS origin) and `QED_ARCHIVE_REGION` identify
+  the dedicated final evidence bucket. The bucket needs versioning and default COMPLIANCE
+  retention. The command copies only the committed release attestation to its SHA-256 key.
+- `QED_ARCHIVE_ACCESS_KEY_ID` and `QED_ARCHIVE_SECRET_ACCESS_KEY` identify a dedicated archive
+  writer. It needs exact-key listing under `sha256/`, object creation, object and version reads,
+  and retention reads. Keep policy changes, retention writes and deletion outside this role.
+
+## Configuration of `qed-worker`
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DATABASE_URL` | required | Postgres |
+| `QED_WORKER_ID` | `worker-<random>` | Lease owner name; unique per replica |
+| `QED_ENVIRONMENTS` | `/opt/qed/environments` | Directory of `env-*.json` files (toolchain, packages, kernels, profile, image digests) |
+| `QED_DEFAULT_ENVIRONMENT` | none | Environment for candidates that name none |
+| `QED_BLOB_DIR` | `/var/lib/qed/blobs` | Local blob store directory |
+| `QED_ARTIFACTS_BUCKET`, `QED_ARTIFACTS_REGION` (`nbg1`), `QED_ARTIFACTS_ENDPOINT`, `QED_ARTIFACTS_PREFIX` | none | S3-compatible blob store; used when the bucket is set. Credentials from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` |
+| `QED_STAGING_BUCKET` | `QED_ARTIFACTS_BUCKET` | Bucket for Kubernetes transfers under `tmp/runs/`. Uses the artifacts endpoint, region and AWS credentials. Configure expiry for temporary objects |
+| `QED_LOG_SIGNING_KEY_FILE` | none | The log signing key as a PKCS#8 PEM file, as stubbi/cloud mounts it from the 1Password item `qed-log-signing` |
+| `QED_LOG_KEY` | none | The same key as the base64 of its 32-byte seed (`qed-worker keygen`), for local runs. Without either no head is signed |
+| `QED_REKOR_URL` | none | `https://rekor.sigstore.dev`, or `memory` for tests; unset means no anchoring |
+| `QED_EXECUTOR` | `kube` inside a cluster, else `local` | `local` (bubblewrap) or `kube` |
+| `QED_SANDBOX` | `bwrap` | Local sandbox; `none` only for tests on machines without bubblewrap |
+| `QED_WORK_ROOT` | `/var/tmp` | Where runs make their work directories. With the Kubernetes executor an absolute path outside `/tmp`, on a volume of its own that holds a run's files and its staged archives |
+| `QED_CLASSES` | `S=2,M=1,L=1,XL=0` | Concurrent jobs per cost class |
+| `QED_LEASE_SECS` | 120 | Job lease; renewed every third of it |
+| `QED_HEAD_INTERVAL_SECS` | 3600 | Head signing interval |
+| `QED_HTTP` | none (off) | `/healthz`, for the kubelet, for example `0.0.0.0:8080` |
+| `QED_METRICS` | none (off) | `/metrics` and `/healthz`, for example `0.0.0.0:9090` |
+| `QED_KEEP_EXPORTS_UP_TO` | 256 MiB | Store exports up to this many bytes in the blob store |
+| `QED_PISA_URL` | none | PISA client, off when unset; never a verdict source |
+| `QED_VERIFY_NAMESPACE`, `QED_VERIFY_IMAGE`, `QED_VERIFY_RUNTIME_CLASS` | `qed-verify`, none, `gvisor-qed` | Kubernetes executor: where Jobs run, the verifier image by digest, the RuntimeClass |
+| `QED_VERIFY_POOL`, `QED_VERIFY_PRIORITY_CLASS` | `sciencehub.sh/pool=qed-lean`, `qed` | The node selector and toleration of the QED Lean pool; the Jobs' priority class |
+| `QED_VERIFY_VOLUME_SIZE`, `QED_VERIFY_STORAGE_CLASS` | `20Gi`, the cluster's default | Each run's PersistentVolumeClaim |
+| `QED_STEP_MEMORY`, `QED_STEP_CPU` | `14Gi`, `1` | A step's memory (requested at the limit) and CPU request |
+| `QED_VERIFY_MAX_OUTPUT_BYTES` | 4 GiB | The most a step's outputs may weigh when they are copied back to the worker; fewer than 1,024 chunks of 64 MiB |
+| `QED_DOI_ENABLED` and the DataCite settings | off | [dois.md](dois.md) |
+| `QED_REVIEWS_ENABLED` and the provider settings | off | [reviews.md](reviews.md) |
+
+## What the Kubernetes manifests need
+
+- **Namespaces.** `qed` for the worker and the site; `qed-verify` for step pods.
+- **RBAC.** A Role in `qed-verify` for the worker's service account: `pods` create, get, list, delete;
+  `pods/log` get. Nothing else, and no ClusterRole.
+- **Step pods.** No service account token, no secrets, public verify image (no pull secret),
+  RuntimeClass `gvisor-qed` on the tainted node pool, label `qed.so/step` (`fetch`, `build` or
+  `replay`). Requests and limits for CPU, memory and
+  `ephemeral-storage` (1 GiB request, 8 GiB limit); every `emptyDir` has a `sizeLimit`.
+- **Work volume.** One per run, mounted at `/work` by the orchestrator and the step pods; step pods
+  are pinned to the orchestrator's node.
+- **NetworkPolicies.** Default deny in `qed-verify`. Pods labelled `qed.so/step: fetch` may reach
+  the git hosts by FQDN, and nothing else: no run fetches a build cache (ADR 0005); `build` and
+  `replay` pods reach nothing.
+- **Secrets** (1Password items, as stubbi/cloud names them): the database URL from CloudNativePG
+  (`qed-db-app`), `qed-log-signing` (worker only), `qed-object-storage` (the S3 keys of the
+  artifacts bucket), `qed-app` (`QED_SECRET`); with DOIs or reviews on, `qed-datacite`,
+  `qed-anthropic` and `qed-openai` (worker only).
+- **Buckets.** One for blobs (logs, attestations, exports), versioned; one public bucket for the log
+  mirror.
+
+## Metrics
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `qed_runs_total` | counter | `result` |
+| `qed_run_seconds` | histogram | |
+| `qed_step_seconds` | histogram | `kind`, `verdict` |
+| `qed_jobs` | gauge | `kind`, `state` |
+| `qed_queue_oldest_queued_seconds` | gauge | |
+| `qed_queue_snapshot_unixtime_seconds` | gauge | |
+| `qed_log_head_seq` | gauge | |
+| `qed_log_head_signed_timestamp_seconds` | gauge | |
+| `qed_log_oldest_unsigned_timestamp_seconds` | gauge | |
+
+Queue metrics cover cost classes with a positive `QED_CLASSES` slot count. The oldest queued
+job's age starts when it becomes eligible to run. The age is zero when no jobs are ready.
+The worker refreshes queue and log metrics every 30 seconds. The snapshot timestamp is the
+start of the last successful refresh. A failed refresh leaves that timestamp in place.
+The signed head timestamp is zero before the first head is signed. The oldest unsigned entry
+timestamp is zero when the latest signed head covers the entire log or the log is empty.
+
+Alerts to add in `stubbi/cloud`: no head signed for two intervals; `qed_jobs{state="queued"}`
+growing for an hour with no `qed_runs_total` increase; a run share of `fault` above 20 % over an
+hour; `verify-log` failing (run it as a CronJob).
+
+Logs are JSON lines from `tracing`. OpenTelemetry traces are not wired yet.
+
+## Runbook
+
+- **The log does not verify.** `qed-worker verify-log` names the first broken entry or the stored
+  attestation that no longer matches. Stop the worker, keep the database as it is, and compare with
+  the public mirror and the heads in Rekor. Do not repair rows by hand.
+- **Jobs stuck in `running`.** Housekeeping releases expired leases every 15 seconds and marks the runs
+  they left behind abandoned. A job stuck longer than its lease means no worker is running
+  housekeeping.
+- **Many faults.** Look at the reason of the first faulted step. Exit 137 is the out-of-memory
+  killer: lower the class concurrency or raise the pod limit. A time limit means the class is wrong
+  for the job.
+- **Rotating the log key.** `qed-worker keygen`, store the seed in 1Password, deploy. The worker
+  publishes the new key when it first signs; old heads keep their key id and stay verifiable.
+
+## Local development
+
+```
+scripts/dev-db.sh                                   # or any Postgres; tests use DATABASE_URL
+export DATABASE_URL=postgres://qed@127.0.0.1:5433/qed
+qed-worker migrate
+qed-worker ingest-catalogue … --limit 30
+QED_CLASSES=S=0,M=1 qed-worker drain
+qed-worker sign-head && qed-worker verify-log
+```
+
+The attack corpus needs a toolchain and an environment file. Run it once per toolchain profile;
+on v4.36.0 the comparator counts, and only there does it decide a pair:
+
+```
+QED_TEST_ENV=/path/env-test-v4.33.1-core.json cargo test -p qed-verify --test attacks -- --test-threads=1
+QED_TEST_ENV=/path/env-test-v4.36.0-core.json cargo test -p qed-verify --test attacks -- --test-threads=1
+```
+
+The same run checks that `COMPARATOR_PRIMITIVES` covers the list in the comparator's own source
+(`Lake/CLI/Check.lean` of the environment's comparator toolchain), so a new toolchain that adds a
+primitive fails there first.

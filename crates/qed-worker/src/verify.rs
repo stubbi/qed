@@ -1,0 +1,325 @@
+//! Running one verify job: candidate → run → steps → sealed attestation → recorded verdict.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use qed_core::db::{jobs, record, registry, runs};
+use qed_core::run::{StepKind, StepRecord};
+use qed_verify::pipeline::{self, Context, Observer, RunOutput};
+use qed_verify::spec::Spec;
+use serde_json::Value;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::app::App;
+
+/// Writes a run's progress to `run_steps` and `run_log_chunks` as it happens.
+pub struct DbObserver {
+    pool: PgPool,
+    run: Uuid,
+    seq: tokio::sync::Mutex<std::collections::HashMap<u32, Option<i32>>>,
+}
+
+#[async_trait]
+impl Observer for DbObserver {
+    async fn step_started(&self, idx: u32, name: &str, kind: StepKind, command: &[String]) {
+        if let Err(e) = runs::step_started(&self.pool, self.run, idx, name, kind, command).await {
+            tracing::warn!(run = %self.run, step = name, error = %e, "could not record a step start");
+        }
+    }
+
+    async fn step_log(&self, idx: u32, chunk: &[u8]) {
+        let seq = {
+            let mut steps = self.seq.lock().await;
+            let Some(seq) = steps.entry(idx).or_insert(Some(0)).as_mut() else {
+                return;
+            };
+            *seq += 1;
+            *seq
+        };
+        let store = runs::append_log(&self.pool, self.run, idx, seq, chunk);
+        match tokio::time::timeout(Duration::from_secs(2), store).await {
+            Ok(Ok(true)) => return,
+            Ok(Ok(false)) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(run = %self.run, step = idx, %error, "could not record live log text");
+            }
+            Err(_) => {
+                tracing::warn!(run = %self.run, step = idx, "live log write timed out");
+            }
+        }
+        // Keep hashing and capturing the final log even when live storage fills or faults.
+        self.seq.lock().await.insert(idx, None);
+    }
+
+    async fn step_log_truncated(&self, idx: u32) {
+        let mark = runs::mark_live_log_truncated(&self.pool, self.run, idx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), mark).await;
+    }
+
+    async fn step_finished(&self, step: &StepRecord) {
+        crate::metrics::step_finished(step);
+        if let Err(e) = runs::step_finished(&self.pool, self.run, step).await {
+            tracing::warn!(run = %self.run, step = %step.name, error = %e, "could not record a step");
+        }
+    }
+
+    async fn step_amended(&self, step: &StepRecord) {
+        if let Err(e) = runs::step_finished(&self.pool, self.run, step).await {
+            tracing::warn!(run = %self.run, step = %step.name, error = %e, "could not record a step");
+        }
+    }
+}
+
+/// Convert listed declarations for the database.
+pub fn declaration_rows(out: &RunOutput) -> Vec<record::DeclarationRow> {
+    out.declarations
+        .iter()
+        .map(|d| record::DeclarationRow {
+            name: d.hashes.name.clone(),
+            kind: d.hashes.kind.clone(),
+            module: if d.module.is_empty() {
+                None
+            } else {
+                Some(d.module.clone())
+            },
+            line: if d.line == 0 {
+                None
+            } else {
+                i32::try_from(d.line).ok()
+            },
+            type_text: d.type_text.clone(),
+            type_sha256: d.hashes.type_sha256.clone(),
+            statement_sha256: d.hashes.statement_sha256.clone(),
+            value_sha256: d.value_sha256.clone(),
+            axioms: d.hashes.axioms.clone(),
+            docstring: d.doc.clone(),
+            uses: d.uses.clone(),
+        })
+        .collect()
+}
+
+/// Run a verify job. Errors are infrastructure failures: the job is retried with backoff. Every run
+/// that finished is recorded. A pass or fail completes the job; a fault is recorded too, and the job
+/// is tried again after a backoff until its attempts run out.
+pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
+    let candidate_id: Uuid = job.payload["candidate"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("a verify job names its candidate"))?
+        .parse()?;
+    let (_source, external_id, _kind, project_id, payload, state) =
+        registry::candidate(&app.pool, candidate_id).await?;
+    if state == "skipped" || state == "parked" {
+        jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+        return Ok(());
+    }
+    let spec: Spec = serde_json::from_value(payload["spec"].clone())?;
+    if matches!(&spec, Spec::Source(_)) {
+        let visibility: String =
+            sqlx::query_scalar("select visibility from candidates where id = $1")
+                .bind(candidate_id)
+                .fetch_one(&app.pool)
+                .await?;
+        anyhow::ensure!(
+            visibility == "private",
+            "native source runs use private candidates"
+        );
+    }
+    let prov: Option<Value> =
+        sqlx::query_scalar("select claim from provenance where candidate_id = $1 limit 1")
+            .bind(candidate_id)
+            .fetch_optional(&app.pool)
+            .await?;
+    let toolchain = match &spec {
+        Spec::Source(s) => Some(s.revision.toolchain()),
+        _ => prov
+            .as_ref()
+            .and_then(|p| p["toolchain"].as_str())
+            .or_else(|| payload["toolchain"].as_str()),
+    };
+    // A sweep names the environment to check in; otherwise the candidate's own choice.
+    let chosen = match job.payload["environment"].as_str() {
+        Some(id) => app.environments.by_id.get(id),
+        None => app.environments.choose(
+            &payload,
+            toolchain,
+            app.config.default_environment.as_deref(),
+        ),
+    };
+    let Some((env, reference, reference_sha256)) = chosen else {
+        let have: Vec<&str> = app
+            .environments
+            .by_id
+            .values()
+            .map(|(e, _, _)| e.toolchain.as_str())
+            .collect();
+        let why = match toolchain {
+            Some(t) => format!(
+                "QED has no environment for {}; it checks {}",
+                t.trim(),
+                have.join(", ")
+            ),
+            None => format!(
+                "QED could not tell which Lean toolchain this needs; it checks {}",
+                have.join(", ")
+            ),
+        };
+        registry::set_candidate_state(&app.pool, candidate_id, "skipped", Some(&why)).await?;
+        jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+        return Ok(());
+    };
+    registry::upsert_environment(
+        &app.pool,
+        &registry::EnvironmentRow {
+            id: &env.id,
+            toolchain: &env.toolchain,
+            packages: &serde_json::to_value(&env.packages)?,
+            image_digest: env.images.get("verify").map(|s| s.as_str()),
+            kernels: &serde_json::to_value(&env.kernels)?,
+            kernel_profile: &env.kernel_profile,
+            reference_sha256,
+        },
+    )
+    .await?;
+    registry::begin_run(&app.pool, candidate_id, &env.id).await?;
+    let run_id = Uuid::new_v4();
+    let kind = match spec {
+        Spec::Pair(_) => "pair",
+        Spec::Project(_) | Spec::Source(_) => "project",
+    };
+    runs::create_run(
+        &app.pool,
+        run_id,
+        Some(candidate_id),
+        Some(job.id),
+        kind,
+        "qed",
+        &env.id,
+    )
+    .await?;
+    // From here every error leaves the run abandoned; the job's failure records the candidate's
+    // state (`jobs::fail`).
+    let r = run_created(
+        app,
+        job,
+        candidate_id,
+        project_id,
+        &external_id,
+        &spec,
+        env,
+        reference,
+        reference_sha256,
+        run_id,
+    )
+    .await;
+    if r.is_err() {
+        runs::abandon(&app.pool, run_id).await?;
+    }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_created(
+    app: &App,
+    job: &jobs::Job,
+    candidate_id: Uuid,
+    project_id: Option<Uuid>,
+    external_id: &str,
+    spec: &Spec,
+    env: &qed_verify::env::Environment,
+    reference: &qed_verify::env::Reference,
+    reference_sha256: &str,
+    run_id: Uuid,
+) -> anyhow::Result<()> {
+    let work = app.config.work_root.join(format!("qed-run-{run_id}"));
+    std::fs::create_dir_all(&work)?;
+    std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    // Renew the lease while the run goes on; if it is lost, nothing is written.
+    let lost = Arc::new(AtomicBool::new(false));
+    let hb = {
+        let pool = app.pool.clone();
+        let worker = app.config.worker_id.clone();
+        let lease = app.config.lease_secs;
+        let lost = lost.clone();
+        let id = job.id;
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs((lease / 3).max(1) as u64)).await;
+                match jobs::heartbeat(&pool, id, &worker, lease).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        lost.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    Err(e) => tracing::warn!(error = %e, "lease renewal failed; retrying"),
+                }
+            }
+        })
+    };
+    let observer = DbObserver {
+        pool: app.pool.clone(),
+        run: run_id,
+        seq: Default::default(),
+    };
+    let ctx = Context {
+        env,
+        reference,
+        reference_sha256: reference_sha256.to_string(),
+        executor: app.executor.as_ref(),
+        blobs: app.blobs.as_ref(),
+        observer: &observer,
+        work: work.clone(),
+        run_id: run_id.to_string(),
+        runner: "qed".into(),
+        operated_by: "qed".into(),
+        keep_exports_up_to: app.config.keep_exports_up_to,
+        limits: Default::default(),
+    };
+    let started = std::time::Instant::now();
+    let out = match spec {
+        Spec::Pair(p) => pipeline::run_pair(&ctx, p).await,
+        Spec::Project(p) => pipeline::run_project(&ctx, p).await,
+        Spec::Source(s) => pipeline::run_source(&ctx, s).await,
+    };
+    hb.abort();
+    app.executor.finish(&work).await;
+    let _ = std::fs::remove_dir_all(&work);
+    let out = out?;
+    if lost.load(Ordering::SeqCst) {
+        anyhow::bail!("the job's lease was lost during the run; another worker has it");
+    }
+    let att = &out.attestation;
+    let bytes = att.canonical_bytes()?;
+    app.blobs.put(bytes).await?;
+    let mut tx = app.pool.begin().await?;
+    let rows = declaration_rows(&out);
+    let recorded = record::record(
+        &mut tx,
+        run_id,
+        Some(candidate_id),
+        project_id,
+        att,
+        &rows,
+        &out.ancestry,
+    )
+    .await?;
+    let finished = if att.claim.result == qed_core::run::RunResult::Fault {
+        jobs::retry_fault(&mut *tx, job.id, &app.config.worker_id, &att.claim.reason).await?
+    } else {
+        jobs::complete(&mut *tx, job.id, &app.config.worker_id).await?
+    };
+    if !finished {
+        tx.rollback().await?;
+        runs::abandon(&app.pool, run_id).await?;
+        anyhow::bail!(
+            "the job's lease was lost before the result was recorded; nothing was written"
+        );
+    }
+    tx.commit().await?;
+    crate::metrics::run_finished(att.claim.result.as_str(), started.elapsed().as_secs_f64());
+    tracing::info!(candidate = %external_id, run = %run_id, result = att.claim.result.as_str(), seq = recorded.log_entry.seq,
+        attestation = %att.attestation_sha256, "recorded");
+    Ok(())
+}

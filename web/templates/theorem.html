@@ -1,0 +1,244 @@
+{% extends "layout.html" %}
+{% block main %}
+<article class="stack-l" aria-labelledby="h-name">
+<header class="thead">
+  <p class="eyebrow">Theorem in <a href="{{ project_href }}">{{ project }}</a>{% if let Some(f) = module_field %} · <a href="{{ f.1 }}">{{ f.0 }}</a>{% endif %}</p>
+  <h1 id="h-name">{{ name_html|safe }}</h1>
+  {%- if let Some(t) = title %}
+  <p class="title">{{ t }} <span class="small muted">(from the author's docstring)</span></p>
+  {%- endif %}
+  <div class="verdict">
+    {{ strip_lg|safe }}
+    <p class="says">
+      {%- if disproof %}
+      <b>Disproof verified by QED</b> on <time datetime="{{ verified_iso }}">{{ verified_on }}</time>. The Lean statement below is the negation of {{ name }}'s statement.
+      {%- elif conditional %}
+      <b>Verified by QED, conditional</b> on <time datetime="{{ verified_iso }}">{{ verified_on }}</time>. It rests on {{ other_axioms.len() }} axiom{% if other_axioms.len() != 1 %}s{% endif %} beyond the standard three.
+      {%- else %}
+      <b>Verified by QED</b> on <time datetime="{{ verified_iso }}">{{ verified_on }}</time>.
+      {%- endif %}
+      {{ kernels_sentence }}{% if declined > 0 %} and {{ declined }} declined an axiom {% if declined == 1 %}it does{% else %}they do{% endif %} not support{% endif %}.
+      {%- if let Some(r) = run_href %} <a href="{{ r }}">See the run</a>{% endif %}
+    </p>
+    {%- if fixture %}<span class="tag fix">Development fixture</span>{% endif %}
+  </div>
+</header>
+
+<div class="layout">
+<div class="stack-l">
+
+<section aria-labelledby="h-statement" class="stack">
+  <div class="copyrow"><h2 id="h-statement">Lean statement</h2><button class="small copy" type="button" data-copy="stmt" aria-label="Copy the Lean statement" hidden>Copy</button></div>
+  <pre class="lean" id="stmt" tabindex="0">{{ statement_html|safe }}</pre>
+  <p class="claim">QED checked this Lean statement. It did not check whether the statement means what its authors, a paper or any other informal text say it means.</p>
+</section>
+
+{%- if let Some(d) = doc_html %}
+<section aria-labelledby="h-doc" class="doc">
+  <h2 id="h-doc" class="who">The author's docstring</h2>
+  {{ d|safe }}
+</section>
+{%- endif %}
+
+<section class="section" aria-labelledby="h-kernels">
+  <header><h2 id="h-kernels">Kernel verdicts</h2>{% if let Some(r) = run_href %}<a class="aside" href="{{ r }}">Steps and logs</a>{% endif %}</header>
+  <ul class="kernels">
+  {%- for m in marks %}
+    <li><i class="k {{ m.class }}" aria-hidden="true"></i><b>{{ m.name }}</b><span>{{ m.verdict }}</span>{% if !m.detail.is_empty() %}<span>{{ m.detail }}</span>{% endif %}</li>
+  {%- endfor %}
+  </ul>
+  {%- if conditional %}
+  <p class="small muted mt">QED lists a conditional theorem when every kernel that counts for its Lean version accepted it, at least two independent kernels among them, except kernels that declined an axiom they do not support. Those are shown as declined, never as accepted. An advisory kernel is run and shown but does not decide.</p>
+  {%- else %}
+  <p class="small muted mt">QED lists a theorem when every kernel that counts for its Lean version accepted it, at least two independent kernels among them. An advisory kernel is run and shown but does not decide.</p>
+  {%- endif %}
+</section>
+
+{%- if !reviews.is_empty() %}
+<section class="section" aria-labelledby="h-reviews">
+  <header><h2 id="h-reviews">Model reviews</h2></header>
+  <p class="small muted">Language models were asked whether the Lean statement matches its authors' description. These are opinions. They are not checks, and the status of this theorem does not depend on them.{% if let Some(a) = reviews_agree %}{% if a %} The models agree.{% else %} The models disagree.{% endif %}{% endif %}</p>
+  <ul class="stack">
+  {%- for r in reviews %}
+    <li><b>{{ r.who }}</b> says {{ r.says }}. <span class="small dim">Prompt {{ r.prompt }}, {{ r.date }}.</span>{% if !r.summary.is_empty() %}<br><span class="small">{{ r.summary }}</span>{% endif %}</li>
+  {%- endfor %}
+  </ul>
+</section>
+{%- endif %}
+
+<section class="section" aria-labelledby="h-axioms">
+  <header><h2 id="h-axioms">Axioms</h2></header>
+  {%- if axioms.is_empty() %}
+  <p>This theorem uses no axioms.</p>
+  {%- else %}
+  <ul class="axioms">
+  {%- for a in axioms %}
+    <li{% if other_axioms.contains(a) %} class="other"{% endif %}>{{ a }}</li>
+  {%- endfor %}
+  </ul>
+  {%- if other_axioms.is_empty() %}
+  <p class="small dim mt">All of these are among Lean's three standard axioms: <code>propext</code>, <code>Classical.choice</code> and <code>Quot.sound</code>.</p>
+  {%- else %}
+  <p class="note warn mt">This theorem rests on {% for a in other_axioms %}<code>{{ a }}</code>{% if !loop.last %}, {% endif %}{% endfor %}, beyond the three standard axioms. The kernels checked the proof from these axioms. Whether they are true is not something a kernel can check.</p>
+  <ul class="links mt">
+  {%- for a in axiom_views %}
+    <li><code>{{ a.name }}</code>{% if let Some(m) = a.meaning %}<br><span class="small">{{ m }}</span>{% endif %}{% if let Some(st) = a.statement %}<pre class="wrapcode small" tabindex="0">{{ st }}</pre>{% endif %}</li>
+  {%- endfor %}
+  </ul>
+  {%- endif %}
+  {%- endif %}
+</section>
+
+<section class="section" aria-labelledby="h-runs">
+  <header><h2 id="h-runs">Verification runs</h2><span class="aside">{{ runs.len() }} recorded</span></header>
+  <div class="tablewrap">
+  <table class="stackable">
+    <thead><tr><th>Result</th><th>Kernels</th><th>Finished</th><th>Environment</th><th>Log</th><th><span class="sr-only">Notes</span></th></tr></thead>
+    <tbody>
+    {%- for r in runs %}
+      <tr>
+        <td><a href="{{ r.href }}" class="result {{ r.result_class }} small">{{ r.result }}</a>{% if r.is_latest %} <span class="small muted">latest</span>{% endif %}</td>
+        <td data-l="Kernels">{{ r.strip|safe }}</td>
+        <td data-l="Finished"><time datetime="{{ r.date_iso }}">{{ r.date }}</time></td>
+        <td data-l="Environment">{{ r.env }}</td>
+        <td data-l="Log">{% if let Some(s) = r.seq %}<a href="/log/{{ s }}">entry {{ s }}</a>{% else %}<span class="muted">not logged</span>{% endif %}</td>
+        <td class="small muted">{{ r.note }}</td>
+      </tr>
+    {%- endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section class="section" aria-labelledby="h-source">
+  <header><h2 id="h-source">Proof source</h2></header>
+  {%- if !pair_files.is_empty() %}
+  <p>The repository keeps this pair as two files{% if let Some(c) = commit %} at commit <code>{{ commit_short }}</code>{% endif %}. The statement file holds the definitions the statement uses.</p>
+  <ul class="links">{% for f in pair_files %}<li>{{ f.0 }}: {% if let Some(h) = f.2 %}<a href="{{ h }}"><code>{{ f.1 }}</code></a>{% else %}<code>{{ f.1 }}</code>{% endif %}</li>{% endfor %}</ul>
+  {%- else if let Some(fl) = file_line %}
+  <p>{% if let Some(l) = source_link %}<a href="{{ l }}">{{ fl }}</a>{% else %}{{ fl }}{% endif %}{% if let Some(c) = commit %} at commit <code>{{ c }}</code>{% endif %}.</p>
+  {%- else %}
+  <p class="dim">QED has no file position for this declaration.</p>
+  {%- endif %}
+  {%- if let Some(m) = module %}<p class="small dim">Module <a href="{{ project_href }}?module={{ m|urlencode }}"><code>{{ m }}</code></a>{% if let Some(n) = namespace %}, namespace <a href="{{ project_href }}?ns={{ n|urlencode }}"><code>{{ n }}</code></a>{% endif %}. Both list the other theorems there.</p>
+  {%- else if let Some(n) = namespace %}<p class="small dim">Namespace <a href="{{ project_href }}?ns={{ n|urlencode }}"><code>{{ n }}</code></a>, with the other theorems in it.</p>{% endif %}
+</section>
+
+{%- if !definitions.is_empty() %}
+<section class="section" aria-labelledby="h-defs">
+  <header><h2 id="h-defs">Definitions it uses</h2><span class="aside">as the same run exported them</span></header>
+  <ul class="links">
+  {%- for d in definitions %}<li><span class="tag">{{ d.kind }}</span> {% if let Some(h) = d.href %}<a href="{{ h }}"><code>{{ d.name }}</code></a>{% else %}<code>{{ d.name }}</code>{% endif %}<pre class="wrapcode small" tabindex="0">{{ d.statement }}</pre></li>{% endfor %}
+  </ul>
+</section>
+{%- endif %}
+
+<section class="section" aria-labelledby="h-deps">
+  <header><h2 id="h-deps">Uses</h2><span class="aside">constants in the statement and the proof</span></header>
+  {%- if deps.is_empty() %}
+  <p class="dim">None of the constants this theorem uses has its own page in QED yet.</p>
+  {%- else %}
+  <ul class="links cols2">
+  {%- for d in deps %}{% include "parts/link.html" %}{% endfor %}
+  </ul>
+  {%- endif %}
+  {%- if !deps_other.is_empty() %}
+  <details class="more"><summary>{{ deps_other.len() }} more constants without a QED page (open to list them){% if deps_other_more > 0 %}, and {{ deps_other_more }} not shown{% endif %}</summary>
+    <p class="mono small mt">{% for d in deps_other %}{{ d }}{% if !loop.last %}, {% endif %}{% endfor %}</p>
+  </details>
+  {%- endif %}
+</section>
+
+<section class="section" aria-labelledby="h-dependents">
+  <header><h2 id="h-dependents">Used by</h2><span class="aside">{{ dependents_total }} listed theorem{% if dependents_total != 1 %}s{% endif %}</span></header>
+  {%- if dependents.is_empty() %}
+  <p class="dim">No listed theorem uses this one yet.</p>
+  {%- else %}
+  <ul class="links cols2">
+  {%- for d in dependents %}{% include "parts/link.html" %}{% endfor %}
+  </ul>
+  {%- endif %}
+</section>
+
+{%- if !related.is_empty() %}
+<section class="section" aria-labelledby="h-related">
+  <header><h2 id="h-related">Related statements</h2><span class="aside">same module, then similar names</span></header>
+  <ul class="links cols2">
+  {%- for d in related %}{% include "parts/link.html" %}{% endfor %}
+  </ul>
+</section>
+{%- endif %}
+
+<section class="section stack" aria-labelledby="h-check">
+  <header><h2 id="h-check">Check it yourself</h2></header>
+  <p>These commands use Lean's own tools and need nothing from QED except the record at the end.</p>
+  <div><div class="copyrow"><h3>Commands</h3><button class="small copy" type="button" data-copy="check" aria-label="Copy the commands that check this theorem" hidden>Copy</button></div>
+  <pre class="cmd" tabindex="0" id="check">{{ check }}</pre></div>
+</section>
+
+<section class="section stack" aria-labelledby="h-cite">
+  <header><h2 id="h-cite">Cite</h2></header>
+  <div><div class="copyrow"><h3>BibTeX</h3><button class="small copy" type="button" data-copy="bib" aria-label="Copy the BibTeX citation" hidden>Copy</button></div>
+  <pre class="cmd" tabindex="0" id="bib">{{ bibtex }}</pre></div>
+  <div><div class="copyrow"><h3>Plain text</h3><button class="small copy" type="button" data-copy="plain" aria-label="Copy the plain-text citation" hidden>Copy</button></div>
+  <pre class="cmd wrapcode" tabindex="0" id="plain">{{ plain_cite }}</pre></div>
+</section>
+
+<section class="section stack" aria-labelledby="h-badge">
+  <header><h2 id="h-badge">Badge</h2></header>
+  <p class="badge-preview"><img src="{{ badge_url }}" alt="{{ badge_alt }}" height="20"></p>
+  <div><div class="copyrow"><h3>Markdown</h3><button class="small copy" type="button" data-copy="bmd" aria-label="Copy the badge as Markdown" hidden>Copy</button></div>
+  <pre class="cmd wrapcode" tabindex="0" id="bmd">{{ badge_md }}</pre></div>
+  <div><div class="copyrow"><h3>HTML</h3><button class="small copy" type="button" data-copy="bhtml" aria-label="Copy the badge as HTML" hidden>Copy</button></div>
+  <pre class="cmd wrapcode" tabindex="0" id="bhtml">{{ badge_html }}</pre></div>
+  <p class="small dim">The badge shows the theorem's current status and changes if a later run stops passing.</p>
+</section>
+
+</div>
+
+<aside class="rail" aria-label="Facts about this theorem">
+<section>
+  <h2 class="eyebrow">Record</h2>
+  <dl class="kv">
+    <dt>Status</dt><dd>{% if disproof %}Disproof verified{% if conditional %}, conditional{% endif %}{% else if conditional %}Verified, conditional{% else %}Verified{% endif %}</dd>
+    <dt>Last run</dt><dd>{% if let Some(r) = run_href %}<a href="{{ r }}">{{ verified_on }}</a>{% else %}{{ verified_on }}{% endif %}</dd>
+    <dt>First verified</dt><dd>{{ first_verified }}</dd>
+    {%- if let Some(d) = doi %}<dt>DOI</dt><dd><a href="https://doi.org/{{ d }}">{{ d }}</a></dd>{% endif %}
+    {%- if let Some(s) = log_seq %}<dt>Log entry</dt><dd><a href="/log/{{ s }}">{{ s }}</a></dd>{% endif %}
+  </dl>
+</section>
+<section>
+  <h2 class="eyebrow">Project and credit</h2>
+  <dl class="kv">
+    <dt>Project</dt><dd><a href="{{ project_href }}">{{ project }}</a></dd>
+    <dt>Source</dt><dd><a href="{{ source_href }}">{{ source }}</a></dd>
+    <dt>Licence</dt><dd>{{ project_licence }}</dd>
+    {%- if let Some(r) = repo_url %}<dt>Repository</dt><dd><a href="{{ r }}">{{ r }}</a></dd>{% endif %}
+    {%- if let Some(c) = credit %}<dt>Credit</dt><dd>{{ c }}<br><span class="small dim">The repository's own record. QED did not check it.</span></dd>{% endif %}
+    {%- if let Some(c) = commit %}<dt>Commit</dt><dd>{% if let Some(h) = commit_href %}<a href="{{ h }}" title="{{ c }}"><code>{{ commit_short }}</code></a>{% else %}<code title="{{ c }}">{{ commit_short }}</code>{% endif %}</dd>{% endif %}
+  </dl>
+  <p class="small dim mt">The proof is the work of the project's authors. QED only checked it.</p>
+</section>
+<section>
+  <h2 class="eyebrow">Environment</h2>
+  <dl class="kv">
+    <dt>Toolchain</dt><dd><code>{{ toolchain }}</code></dd>
+    {%- for p in packages %}
+    <dt>{{ p.name }}</dt><dd>{% if let Some(h) = p.href %}<a href="{{ h }}" title="{{ p.rev }}"><code>{{ p.short }}</code></a>{% else %}<code title="{{ p.rev }}">{{ p.short }}</code>{% endif %}</dd>
+    {%- endfor %}
+    {%- if !environment_id.is_empty() %}<dt>Environment</dt><dd><code>{{ environment_id }}</code></dd>{% endif %}
+    {%- if let Some(d) = image_digest %}<dt>Image</dt><dd><code>{{ d }}</code></dd>{% endif %}
+    {%- if !verifier_version.is_empty() %}<dt>Verifier</dt><dd>{{ verifier_version }}</dd>{% endif %}
+  </dl>
+</section>
+<section>
+  <h2 class="eyebrow">For programs</h2>
+  <ul class="links plain">
+    <li><a href="{{ api_href }}">JSON from the REST API</a></li>
+    <li><a href="{{ md_href }}">This page as markdown</a></li>
+  </ul>
+</section>
+</aside>
+</div>
+</article>
+{% endblock %}

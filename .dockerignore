@@ -1,0 +1,12 @@
+# The build context of deploy/*/Dockerfile: the workspace and the files its crates read at compile
+# time. Everything else stays out, so an image changes only when these do.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!migrations
+!web
+!.sqlx
+!deploy/lean
+!deploy/verify/environments
+**/target

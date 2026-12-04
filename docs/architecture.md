@@ -6,35 +6,46 @@ Status: draft of 2 Dec 2026. Decisions in `docs/decisions/`.
 
 | Thing | What it is | URL |
 | --- | --- | --- |
-| Source | Where candidates come from: a library (Mathlib), a catalogue (Left to Solve), a feed (Palomar), direct submissions | `/s/{source}` |
+| Source | Where candidates come from: a library (Mathlib), a package index (Reservoir), a public repository, direct submissions | `/s/{source}` |
 | Project | A Lean project: a git repository with a `lean-toolchain` and a Lake manifest | `/p/{project}` |
 | Build | A project at one commit, built in one environment | `/p/{project}/b/{commit}` |
 | Declaration | One theorem, lemma or definition in a build, with its exact type, axioms and source position | |
 | Theorem | The stable page for a named result in a project, across builds | `/t/{project}/{Lean.Name}` |
-| Pair | A challenge (a statement file) and a solution (a proof file) checked against it, as Left to Solve, Palomar and bounties use them | `/t/{project}/{Lean.Name}` too |
+| Pair | A challenge (a statement file) and a solution (a proof file) checked against it | `/t/{project}/{Lean.Name}` too |
 | Verification | One run of the verifier on a build or a pair, with every kernel's verdict | `/v/{id}` |
 | Log entry | The sealed attestation of a verification, chained to the one before | `/log/{seq}` |
 
-A theorem is listed when its latest verification passed. Its page shows that verification, the
+A theorem is listed when its latest verification passed. A failed QED re-check of the same commit
+or pair in the same environment takes the listing back; a fault, or a run in another environment,
+changes nothing (`docs/verification.md`, "Re-verification"). Its page shows that verification, the
 earlier ones, and the environment each ran in.
 
 ## What a verification checks
 
 1. **Sandboxed build.** The project is fetched at its commit; Lake resolves dependencies from the
-   manifest with network access limited to the git hosts and the Mathlib cache; the build runs with no
-   network, as an unprivileged user, under gVisor and bubblewrap, with CPU, memory, time and disk
+   manifest with network access limited to the git hosts, and builds every package the environment
+   does not provide from source (no build cache, no compiled file from the repository); the build
+   runs with no network, as an unprivileged user, under gVisor and bubblewrap, with CPU, memory, time and disk
    limits. Building runs the project's own code (lakefiles, macros, `initialize`), so nothing the
    build prints or writes is trusted.
-2. **Export.** `lean4export` writes the compiled environment of each module. The export is the object
-   every later step reads.
-3. **Kernel replay.** Every kernel QED runs re-checks every declaration of the export, each in its own
-   sandbox: Lean's kernel, Lean's kernel in paranoid mode, nanoda, lean4lean, con-leche and con-ron
-   (the five external kernels Lean bundles from v4.36, per PISA's acceptance docs). A declaration
-   passes only if all of them accept. A kernel that cannot run is a fault, never a pass.
+2. **Export.** `lean4export` writes the compiled environment of each module, as Lean's import loads
+   it. The trusted side and the v4.36 kernels read the export. On v4.33.1 the counted kernels read
+   the compiled modules, after `qed-modcheck` has refused any module whose names and constants
+   disagree (ADR 0005).
+3. **Kernel replay.** From Lean v4.36 every kernel QED runs re-checks every declaration of the
+   export, each in its own sandbox: Lean's kernel, Lean's kernel in paranoid mode, nanoda,
+   lean4lean, con-leche and con-ron (the five external kernels Lean bundles from v4.36, per PISA's
+   acceptance docs). On v4.33.1 two kernels count, Lean's checker and lean4lean, replaying every
+   module the run wrote (in the core environment, its whole import closure); the v4.36 kernels run
+   beside them and are shown as advisory. A declaration
+   is verified when every counted kernel accepted it; a conditional one rests on axioms some
+   kernels decline (`docs/verification.md`, "Kernels per toolchain" and "Listing"). A kernel that
+   cannot run is a fault, never a pass.
 4. **Axioms.** For each theorem, the transitive set of axioms. Only `propext`, `Classical.choice` and
    `Quot.sound` count as proved; anything else is listed and the theorem is marked conditional.
-5. **Pairs.** For a challenge and a solution, `lake comparator` with the six kernels: the solution
-   proves each challenge theorem with the same statement, and the definitions those statements use are
+5. **Pairs.** For a challenge and a solution, QED's own statement check, and `lake comparator`
+   where the toolchain's profile counts it: the solution proves each challenge theorem with the
+   same statement (or its negation, a disproof), and the definitions those statements use are
    unchanged.
 
 The worker trusts only what it reads from the export and the kernels' exit codes, and records the
@@ -44,27 +55,33 @@ image digests of every component.
 
 ```
             qed.so ──▶ Traefik ──▶ qed-web (2+) ──▶ Postgres (CloudNativePG)
-                                       │                  ▲
-                                       ▼                  │
-                                  PISA server ◀── qed-worker ──▶ Kubernetes Jobs (qed-verify, gVisor)
-                                       │
-                                  PISA workers (per environment, KEDA)      Object storage: exports, logs
+                                                          ▲
+                                                          │
+                                                     qed-worker ──▶ Kubernetes Jobs (qed-verify, gVisor)
+                                                          │
+                                                          ▼
+                                                     Object storage: exports, logs
 ```
 
 - `qed-web`: SSR pages, `/api/v1`, `/mcp`, sitemaps, Atom feeds, SVG badges, Open Graph images.
 - `qed-worker`: ingest adapters on schedules, the job queue in Postgres (`FOR UPDATE SKIP LOCKED`),
-  verification orchestration, sweeps on new Lean releases, signing the log head every hour.
-- PISA (`aqora-io/pisa`, Apache-2.0/MIT): checks of single files and pairs, proof search and
-  declaration search over Mathlib, Physlib and CSLib, comparator acceptance.
-- `qed-verify` jobs: whole-project builds and replays that are too large for a PISA check.
+  verification orchestration, re-verification sweeps (once per new environment, and a daily
+  sample), signing the log head every hour.
+- `qed-verify` jobs: every check, from a single pair to a whole project. One pod per check on the
+  `qed-lean` nodes under gVisor, with no service-account token and no secrets. Every verdict comes
+  from one of these jobs.
+- PISA (`aqora-io/pisa`) is not part of the launch. Its workers run submitted code in a long-lived
+  container that also holds their database credentials, so a hostile submission could change other
+  checks. It can return for fast checks and search once a per-check sandbox is qualified under
+  gVisor, behind the PISA port in qed-worker, and never as the only check behind a verdict.
 
 ## Sources, first wave
 
-Mathlib, Physlib, CSLib (each release tag), Left to Solve (22,417 proofs), formal-conjectures (solved
-statements), Erdős problems with Lean proofs, Palomar entries (their public repositories, verified
-again by QED), OpenAI's Navier–Stokes and Euler repositories, the Equational Theories Project, FLT,
-Carleson, sphere packing, PFR, Lean Pool, and Reservoir packages. Direct submissions: a repository URL
-and commit, or a challenge and a solution, through the site, the API or MCP.
+Breadth first: every theorem in Mathlib, Physlib and CSLib at each release tag, and every package in
+Reservoir with an open licence. Then public repositories with large results, such as FLT, Carleson,
+sphere packing, PFR, the Equational Theories Project and the Navier–Stokes and Euler repositories.
+docs/sources.md lists each source with its licence, size and cost class. Contributors upload
+Lean source to private drafts through the browser workspace, CLI or API.
 
 ## Hosting
 

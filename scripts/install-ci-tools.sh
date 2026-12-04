@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+#
+# Installs the tools CI uses, each at a pinned version and checked against its SHA-256, into
+# $TOOLS_DIR (default $RUNNER_TEMP/tools), and adds its bin/ to $GITHUB_PATH when set.
+#
+#   scripts/install-ci-tools.sh <tool>...
+#
+# Tools: actionlint, buildx, cargo-deny, cosign, hadolint, shellcheck, syft, and python: a virtual
+# environment with the hash-pinned packages of scripts/ci/requirements.txt (PyYAML for the pipeline
+# tests, zizmor). buildx also creates the builder `qed`, which runs the pinned BuildKit image. The SHA-256 of each archive is the one its release publishes, except shellcheck's,
+# whose release publishes none; that one was taken from the download on 2 December 2026. Move a
+# pin in a commit of its own that says what changed upstream.
+
+set -euo pipefail
+
+ACTIONLINT=1.7.12
+ACTIONLINT_SHA256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+BUILDX=0.39.1
+BUILDX_SHA256=903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4
+BUILDKIT_IMAGE=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+CARGO_DENY=0.22.2
+CARGO_DENY_SHA256=9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+COSIGN=3.1.5
+COSIGN_SHA256=912502def4baf810eaf36b210a4f51e1da214f9f6d664e2a9a2154cfc67ee0d6
+HADOLINT=2.14.0
+HADOLINT_SHA256=6bf226944684f56c84dd014e8b979d27425c0148f61b3bd99bcc6f39e9dc5a47
+SHELLCHECK=0.11.0
+SHELLCHECK_SHA256=8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+SYFT=1.57.2
+SYFT_SHA256=ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+tools="${TOOLS_DIR:-${RUNNER_TEMP:?set TOOLS_DIR or RUNNER_TEMP}/tools}"
+mkdir -p "$tools/bin"
+# Absolute, so the links to the virtual environment resolve when TOOLS_DIR is relative.
+tools="$(cd "$tools" && pwd)"
+bin="$tools/bin"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+fetch() {
+  curl -fsSL --retry 3 -o "$work/$1" "$2"
+  echo "$3  $work/$1" | sha256sum --check --quiet - || {
+    echo "FAIL: $2 does not have the pinned SHA-256 $3" >&2
+    exit 1
+  }
+}
+
+for tool in "$@"; do
+  case "$tool" in
+  actionlint)
+    fetch actionlint.tar.gz \
+      "https://github.com/rhysd/actionlint/releases/download/v$ACTIONLINT/actionlint_${ACTIONLINT}_linux_amd64.tar.gz" \
+      "$ACTIONLINT_SHA256"
+    tar -xzf "$work/actionlint.tar.gz" -C "$bin" actionlint
+    ;;
+  buildx)
+    fetch docker-buildx "https://github.com/docker/buildx/releases/download/v$BUILDX/buildx-v$BUILDX.linux-amd64" \
+      "$BUILDX_SHA256"
+    # The Docker CLI looks for plugins in ~/.docker/cli-plugins before the system's directories.
+    install -D -m 0755 "$work/docker-buildx" "${DOCKER_CONFIG:-$HOME/.docker}/cli-plugins/docker-buildx"
+    docker buildx create --name qed --driver docker-container --driver-opt "image=$BUILDKIT_IMAGE" \
+      --use --bootstrap >/dev/null
+    ;;
+  cargo-deny)
+    fetch cargo-deny.tar.gz \
+      "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY/cargo-deny-$CARGO_DENY-x86_64-unknown-linux-musl.tar.gz" \
+      "$CARGO_DENY_SHA256"
+    tar -xzf "$work/cargo-deny.tar.gz" -C "$bin" --strip-components=1 \
+      "cargo-deny-$CARGO_DENY-x86_64-unknown-linux-musl/cargo-deny"
+    ;;
+  cosign)
+    fetch cosign "https://github.com/sigstore/cosign/releases/download/v$COSIGN/cosign-linux-amd64" "$COSIGN_SHA256"
+    install -m 0755 "$work/cosign" "$bin/cosign"
+    ;;
+  hadolint)
+    fetch hadolint "https://github.com/hadolint/hadolint/releases/download/v$HADOLINT/hadolint-linux-x86_64" \
+      "$HADOLINT_SHA256"
+    install -m 0755 "$work/hadolint" "$bin/hadolint"
+    ;;
+  shellcheck)
+    fetch shellcheck.tar.xz \
+      "https://github.com/koalaman/shellcheck/releases/download/v$SHELLCHECK/shellcheck-v$SHELLCHECK.linux.x86_64.tar.xz" \
+      "$SHELLCHECK_SHA256"
+    tar -xJf "$work/shellcheck.tar.xz" -C "$bin" --strip-components=1 "shellcheck-v$SHELLCHECK/shellcheck"
+    ;;
+  syft)
+    fetch syft.tar.gz "https://github.com/anchore/syft/releases/download/v$SYFT/syft_${SYFT}_linux_amd64.tar.gz" \
+      "$SYFT_SHA256"
+    tar -xzf "$work/syft.tar.gz" -C "$bin" syft
+    ;;
+  python)
+    python3 -m venv "$tools/venv"
+    "$tools/venv/bin/pip" install --quiet --disable-pip-version-check --require-hashes --only-binary :all: \
+      -r "$root/scripts/ci/requirements.txt"
+    ln -sf "$tools/venv/bin/python" "$bin/python-ci"
+    ln -sf "$tools/venv/bin/zizmor" "$bin/zizmor"
+    ;;
+  *)
+    echo "FAIL: unknown tool '$tool'" >&2
+    exit 2
+    ;;
+  esac
+  echo "installed $tool"
+done
+
+[[ -z "${GITHUB_PATH:-}" ]] || echo "$bin" >>"$GITHUB_PATH"

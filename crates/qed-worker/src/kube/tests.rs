@@ -1,0 +1,721 @@
+//! The executor against a fake cluster that runs each Job the way its pod spec says: a step in
+//! bubblewrap with the volume's sub-paths bound where the spec mounts them, read-only where it
+//! says so, and a `collect` Job by `qed-verify collect`'s own code. Staging is memory; each
+//! pre-signed URL allows one method on one key.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use k8s_openapi::api::batch::v1::Job;
+use k8s_openapi::api::core::v1::PersistentVolumeClaim;
+use qed_verify::collect::Http;
+use qed_verify::local::{Command, Outcome, Sandbox, Stage};
+use qed_verify::pipeline::Executor;
+use serde_json::Value;
+use tokio::sync::mpsc::Sender;
+
+use super::*;
+
+#[derive(Default)]
+struct MemoryStaging(Mutex<BTreeMap<String, Vec<u8>>>);
+
+#[async_trait]
+impl Staging for MemoryStaging {
+    async fn put_file(&self, key: &str, file: &Path) -> anyhow::Result<()> {
+        self.put_bytes(key, std::fs::read(file)?).await
+    }
+    async fn put_bytes(&self, key: &str, bytes: Vec<u8>) -> anyhow::Result<()> {
+        self.0.lock().unwrap().insert(key.into(), bytes);
+        Ok(())
+    }
+    async fn get_to_file(&self, key: &str, to: &Path, max: u64) -> anyhow::Result<u64> {
+        let b = self.get_bytes(key, max).await?;
+        std::fs::write(to, &b)?;
+        Ok(b.len() as u64)
+    }
+    async fn get_bytes(&self, key: &str, max: u64) -> anyhow::Result<Vec<u8>> {
+        let b = self
+            .0
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no {key}"))?;
+        anyhow::ensure!(b.len() as u64 <= max, "{key} is too large");
+        Ok(b)
+    }
+    async fn url(&self, method: Method, key: &str, _ttl: Duration) -> anyhow::Result<String> {
+        Ok(format!("mem://{method}/{key}"))
+    }
+    async fn delete_prefix(&self, prefix: &str) -> anyhow::Result<()> {
+        self.0.lock().unwrap().retain(|k, _| !k.starts_with(prefix));
+        Ok(())
+    }
+}
+
+/// What a `collect` Job reaches with its URLs: one method on one key each.
+struct UrlHttp(Arc<MemoryStaging>);
+
+#[async_trait]
+impl Http for UrlHttp {
+    async fn get(&self, url: &str, to: &mut std::fs::File, max: u64) -> anyhow::Result<u64> {
+        let key = url
+            .strip_prefix("mem://GET/")
+            .ok_or_else(|| anyhow::anyhow!("403: {url} is not a GET URL"))?;
+        let b = self.0.get_bytes(key, max).await?;
+        std::io::Write::write_all(to, &b)?;
+        Ok(b.len() as u64)
+    }
+    async fn put(&self, url: &str, body: Vec<u8>) -> anyhow::Result<()> {
+        let key = url
+            .strip_prefix("mem://PUT/")
+            .ok_or_else(|| anyhow::anyhow!("403: {url} is not a PUT URL"))?;
+        self.0.put_bytes(key, body).await
+    }
+}
+
+struct FakeCluster {
+    volumes: PathBuf,
+    staging: Arc<MemoryStaging>,
+    jobs: Mutex<Vec<Job>>,
+    /// Host paths the steps may read (toolchains), besides the system's own directories.
+    read_only: Vec<PathBuf>,
+    listed: Mutex<Vec<Labelled>>,
+    deleted: Mutex<Vec<String>>,
+}
+
+impl FakeCluster {
+    fn job_value(job: &Job) -> Value {
+        serde_json::to_value(job).unwrap()
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|j| j.metadata.name.clone().unwrap())
+            .collect()
+    }
+
+    async fn run_collect(&self, vol: &Path, c: &Value) -> (i32, String) {
+        let args: Vec<String> = c["command"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_string())
+            .collect();
+        let arg = |k: &str| args[args.iter().position(|a| a == k).unwrap() + 1].clone();
+        let scratch = tempfile::tempdir().unwrap();
+        let http = UrlHttp(self.staging.clone());
+        match qed_verify::collect::run(
+            &http,
+            &arg("--plan"),
+            &arg("--plan-sha256"),
+            vol,
+            scratch.path(),
+        )
+        .await
+        {
+            Ok(m) => (0, m),
+            Err(e) => (2, format!("qed-verify collect: {e}")),
+        }
+    }
+
+    fn run_step(&self, vol: &Path, pod: &Value) -> (i32, String) {
+        let c = &pod["containers"][0];
+        let mut a: Vec<String> = [
+            "--unshare-net",
+            "--unshare-pid",
+            "--die-with-parent",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut ro: Vec<PathBuf> = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        ro.extend(self.read_only.iter().cloned());
+        for p in ro.iter().filter(|p| p.exists()) {
+            a.extend([
+                "--ro-bind".into(),
+                p.display().to_string(),
+                p.display().to_string(),
+            ]);
+        }
+        for m in c["volumeMounts"].as_array().unwrap() {
+            let dest = m["mountPath"].as_str().unwrap();
+            if m["name"] == "tmp" {
+                continue;
+            }
+            let src = vol.join(m["subPath"].as_str().unwrap_or(""));
+            // The kubelet makes a sub-path that is missing.
+            std::fs::create_dir_all(&src).unwrap();
+            let flag = if m["readOnly"] == true {
+                "--ro-bind"
+            } else {
+                "--bind"
+            };
+            a.extend([flag.into(), src.display().to_string(), dest.into()]);
+        }
+        a.extend([
+            "--chdir".into(),
+            c["workingDir"].as_str().unwrap().into(),
+            "--clearenv".into(),
+        ]);
+        for e in c["env"].as_array().unwrap() {
+            a.extend([
+                "--setenv".into(),
+                e["name"].as_str().unwrap().into(),
+                e["value"].as_str().unwrap().into(),
+            ]);
+        }
+        a.push("--".into());
+        a.extend(
+            c["command"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_str().unwrap().to_string()),
+        );
+        let out = std::process::Command::new("bwrap")
+            .args(&a)
+            .output()
+            .unwrap();
+        let mut log = String::from_utf8_lossy(&out.stdout).to_string();
+        log.push_str(&String::from_utf8_lossy(&out.stderr));
+        (out.status.code().unwrap_or(-1), log)
+    }
+}
+
+#[async_trait]
+impl Cluster for FakeCluster {
+    async fn create_volume(&self, pvc: &PersistentVolumeClaim) -> anyhow::Result<()> {
+        std::fs::create_dir_all(self.volumes.join(pvc.metadata.name.as_ref().unwrap()))?;
+        Ok(())
+    }
+    async fn delete_volume(&self, name: &str) -> anyhow::Result<()> {
+        let _ = std::fs::remove_dir_all(self.volumes.join(name));
+        self.deleted.lock().unwrap().push(name.into());
+        Ok(())
+    }
+    async fn run_job(
+        &self,
+        job: &Job,
+        _wait: Duration,
+        log: &Sender<Vec<u8>>,
+    ) -> anyhow::Result<Outcome> {
+        self.jobs.lock().unwrap().push(job.clone());
+        let j = Self::job_value(job);
+        let pod = &j["spec"]["template"]["spec"];
+        let claim = pod["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|v| v["persistentVolumeClaim"]["claimName"].as_str())
+            .unwrap();
+        let vol = self.volumes.join(claim);
+        anyhow::ensure!(vol.is_dir(), "no volume {claim}");
+        let (code, text) =
+            if j["spec"]["template"]["metadata"]["labels"]["qed.so/step"] == "collect" {
+                self.run_collect(&vol, &pod["containers"][0]).await
+            } else {
+                self.run_step(&vol, pod)
+            };
+        if std::env::var_os("QED_FAKE_CLUSTER_LOG").is_some() {
+            eprintln!(
+                "[{}] exit {code}: {}",
+                job.metadata.name.as_deref().unwrap_or(""),
+                text.trim_end()
+            );
+        }
+        let _ = log.send(text.into_bytes()).await;
+        Ok(Outcome {
+            exit_code: Some(code),
+            ..Default::default()
+        })
+    }
+    async fn delete_job(&self, name: &str) -> anyhow::Result<()> {
+        self.deleted.lock().unwrap().push(name.into());
+        Ok(())
+    }
+    async fn labelled(&self) -> anyhow::Result<Vec<Labelled>> {
+        Ok(self.listed.lock().unwrap().clone())
+    }
+}
+
+struct Setup {
+    _root: tempfile::TempDir,
+    exec: KubeExecutor,
+    cluster: Arc<FakeCluster>,
+    staging: Arc<MemoryStaging>,
+    dir: PathBuf,
+}
+
+fn setup(max_output_bytes: u64, read_only: Vec<PathBuf>) -> Option<Setup> {
+    setup_with(max_output_bytes, read_only, |_| {})
+}
+
+fn setup_with(
+    max_output_bytes: u64,
+    read_only: Vec<PathBuf>,
+    adjust: impl FnOnce(&mut JobSettings),
+) -> Option<Setup> {
+    if !Sandbox::available() {
+        eprintln!("bubblewrap does not work here; skipped");
+        return None;
+    }
+    let root = tempfile::Builder::new()
+        .prefix("qed-kube-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let work = root.path().join("work");
+    let dir = work.join("qed-run-0f6b1d2e-6c7a-4e0c-9a51-2b3c4d5e6f70");
+    std::fs::create_dir_all(&dir).unwrap();
+    let staging = Arc::new(MemoryStaging::default());
+    let cluster = Arc::new(FakeCluster {
+        volumes: root.path().join("volumes"),
+        staging: staging.clone(),
+        jobs: Mutex::new(vec![]),
+        read_only,
+        listed: Mutex::new(vec![]),
+        deleted: Mutex::new(vec![]),
+    });
+    let mut settings = spec::test_settings(&work);
+    settings.max_output_bytes = max_output_bytes;
+    settings.chunk_bytes = (max_output_bytes / 64).max(1 << 16);
+    adjust(&mut settings);
+    let exec = KubeExecutor::with(cluster.clone(), staging.clone(), settings).unwrap();
+    Some(Setup {
+        _root: root,
+        exec,
+        cluster,
+        staging,
+        dir,
+    })
+}
+
+fn sh(dir: &Path, script: &str) -> Command {
+    Command {
+        argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+        env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        cwd: dir.join("out"),
+        ro: vec![dir.join("in")],
+        rw: vec![dir.join("out")],
+        timeout: Duration::from_secs(60),
+        max_file_bytes: 8 << 30,
+        stage: Stage::Build,
+        ..Default::default()
+    }
+}
+
+async fn run(exec: &KubeExecutor, cmd: Command) -> (Outcome, String) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut log = Vec::new();
+    let drain = async {
+        while let Some(chunk) = rx.recv().await {
+            log.extend(chunk);
+        }
+    };
+    let (outcome, ()) = tokio::join!(exec.run(cmd, tx), drain);
+    (outcome.unwrap(), String::from_utf8_lossy(&log).to_string())
+}
+
+#[tokio::test]
+async fn a_step_reads_its_inputs_and_its_outputs_come_back() {
+    let Some(s) = setup(1 << 20, vec![]) else {
+        return;
+    };
+    let d = &s.dir;
+    std::fs::create_dir_all(d.join("in")).unwrap();
+    std::fs::create_dir_all(d.join("out")).unwrap();
+    std::fs::write(d.join("in/a.txt"), b"statement\n").unwrap();
+    let script = "cat ../in/a.txt > b.txt; mkdir -p sub; echo built > sub/c.olean; \
+                  (echo tamper > ../in/a.txt) 2>/dev/null || echo read-only; echo done";
+    let (o, log) = run(&s.exec, sh(d, script)).await;
+    assert_eq!(o.exit_code, Some(0), "{log}");
+    assert!(log.contains("read-only") && log.contains("done"), "{log}");
+    assert_eq!(std::fs::read(d.join("out/b.txt")).unwrap(), b"statement\n");
+    assert_eq!(
+        std::fs::read(d.join("out/sub/c.olean")).unwrap(),
+        b"built\n"
+    );
+    assert_eq!(std::fs::read(d.join("in/a.txt")).unwrap(), b"statement\n");
+    let names = s.cluster.names();
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert!(
+        names[0].ends_with("-0001-in")
+            && names[1].ends_with("-0001-step")
+            && names[2].ends_with("-0001-out")
+    );
+
+    // A step that reads what is on the volume already needs nothing copied in, and writes nothing.
+    let mut c = sh(d, "cat b.txt");
+    c.ro = vec![d.join("out")];
+    c.rw = vec![];
+    let (o, log) = run(&s.exec, c).await;
+    assert_eq!((o.exit_code, log.trim()), (Some(0), "statement"));
+    assert_eq!(s.cluster.names().len(), 4, "only the step ran");
+
+    // A change in the worker's copy reaches the volume, and a removed file leaves it.
+    std::fs::write(d.join("in/a.txt"), b"changed\n").unwrap();
+    std::fs::write(d.join("in/new.txt"), b"new\n").unwrap();
+    std::fs::remove_file(d.join("out/sub/c.olean")).unwrap();
+    let mut c = sh(d, "cat ../in/a.txt ../in/new.txt; ls sub");
+    c.rw = vec![];
+    c.ro = vec![d.join("in"), d.join("out")];
+    let (o, log) = run(&s.exec, c).await;
+    assert_eq!(o.exit_code, Some(0), "{log}");
+    assert_eq!(log, "changed\nnew\n", "the volume follows the worker");
+}
+
+#[tokio::test]
+async fn standard_output_lands_at_its_path_and_nowhere_else_is_writable() {
+    let Some(s) = setup(1 << 20, vec![]) else {
+        return;
+    };
+    let d = &s.dir;
+    std::fs::create_dir_all(d.join("exports")).unwrap();
+    std::fs::write(d.join("exports/other.ndjson"), b"kept\n").unwrap();
+    std::fs::create_dir_all(d.join("in")).unwrap();
+    let cmd = Command {
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo '{\"export\":1}'; (echo x > /qed-step/../x) 2>/dev/null; exit 0".into(),
+        ],
+        env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        cwd: d.join("in"),
+        ro: vec![d.join("in")],
+        stdout_to: Some(d.join("exports/solution.ndjson")),
+        timeout: Duration::from_secs(60),
+        max_file_bytes: 8 << 30,
+        ..Default::default()
+    };
+    let (o, log) = run(&s.exec, cmd).await;
+    assert_eq!(o.exit_code, Some(0), "{log}");
+    assert_eq!(
+        std::fs::read(d.join("exports/solution.ndjson")).unwrap(),
+        b"{\"export\":1}\n"
+    );
+    assert_eq!(
+        std::fs::read(d.join("exports/other.ndjson")).unwrap(),
+        b"kept\n"
+    );
+    let j = serde_json::to_value(
+        s.cluster
+            .jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|j| j.metadata.name.as_ref().unwrap().ends_with("-step"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        j["spec"]["template"]["metadata"]["labels"]["qed.so/step"],
+        "replay"
+    );
+}
+
+#[tokio::test]
+async fn outputs_over_the_limit_fault_the_step_and_a_failed_step_keeps_its_exit_code() {
+    let Some(s) = setup(64 << 10, vec![]) else {
+        return;
+    };
+    let d = &s.dir;
+    std::fs::create_dir_all(d.join("in")).unwrap();
+    std::fs::create_dir_all(d.join("out")).unwrap();
+    let (o, _) = run(&s.exec, sh(d, "head -c 200000 /dev/zero > big")).await;
+    assert_eq!(o.exit_code, Some(0));
+    assert!(
+        o.sandbox_error
+            .as_deref()
+            .is_some_and(|e| e.contains("could not be collected")),
+        "{o:?}"
+    );
+    let (o, _) = run(&s.exec, sh(d, "echo no; exit 1")).await;
+    assert_eq!((o.exit_code, o.sandbox_error), (Some(1), None));
+}
+
+#[tokio::test]
+async fn finishing_a_run_deletes_its_volume_and_staged_files() {
+    let Some(s) = setup(1 << 20, vec![]) else {
+        return;
+    };
+    let d = &s.dir;
+    std::fs::create_dir_all(d.join("in")).unwrap();
+    std::fs::create_dir_all(d.join("out")).unwrap();
+    std::fs::write(d.join("in/a.txt"), b"x").unwrap();
+    let (o, _) = run(&s.exec, sh(d, "cp ../in/a.txt .")).await;
+    assert_eq!(o.exit_code, Some(0));
+    assert!(!s.staging.0.lock().unwrap().is_empty());
+    let claim = d.file_name().unwrap().to_str().unwrap().to_string();
+    assert!(s.cluster.volumes.join(&claim).exists());
+    s.exec.finish(d).await;
+    assert!(!s.cluster.volumes.join(&claim).exists());
+    assert!(s.staging.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_reaper_removes_what_ended_runs_left_and_nothing_else() {
+    let Some(s) = setup(1 << 20, vec![]) else {
+        return;
+    };
+    let old = Duration::from_secs(3600);
+    let l = |job: bool, name: &str, run: &str, age: Duration| Labelled {
+        job,
+        name: name.into(),
+        run: run.into(),
+        age,
+    };
+    *s.cluster.listed.lock().unwrap() = vec![
+        l(true, "qed-dead-0001-step", "dead", old),
+        l(false, "qed-run-dead", "dead", old),
+        l(true, "qed-live-0001-step", "live", old),
+        l(false, "qed-run-new", "new", Duration::from_secs(5)),
+    ];
+    s.staging.put_bytes("dead/x.plan", vec![1]).await.unwrap();
+    s.staging.put_bytes("live/x.plan", vec![1]).await.unwrap();
+    let running = ["live".to_string()].into_iter().collect();
+    assert_eq!(
+        s.exec
+            .reap(&running, Duration::from_secs(600))
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        *s.cluster.deleted.lock().unwrap(),
+        vec!["qed-dead-0001-step", "qed-run-dead"]
+    );
+    let left: Vec<String> = s.staging.0.lock().unwrap().keys().cloned().collect();
+    assert_eq!(left, vec!["live/x.plan"]);
+}
+
+#[tokio::test]
+async fn with_a_pull_secret_every_job_of_a_step_names_it() {
+    let Some(s) = setup_with(1 << 20, vec![], |st| {
+        st.pull_secret = Some("ghcr-pull".into())
+    }) else {
+        return;
+    };
+    let d = &s.dir;
+    std::fs::create_dir_all(d.join("in")).unwrap();
+    std::fs::create_dir_all(d.join("out")).unwrap();
+    std::fs::write(d.join("in/a.txt"), b"x").unwrap();
+    let (o, log) = run(&s.exec, sh(d, "cp ../in/a.txt .")).await;
+    assert_eq!(o.exit_code, Some(0), "{log}");
+    let jobs = s.cluster.jobs.lock().unwrap();
+    assert_eq!(jobs.len(), 3, "in, step and out");
+    for j in jobs.iter() {
+        let v = serde_json::to_value(j).unwrap();
+        assert_eq!(
+            v["spec"]["template"]["spec"]["imagePullSecrets"],
+            serde_json::json!([{"name": "ghcr-pull"}]),
+            "{}",
+            v["metadata"]["name"]
+        );
+    }
+}
+
+#[test]
+fn a_pull_secret_that_is_not_a_kubernetes_name_stops_the_executor() {
+    let staging = Arc::new(MemoryStaging::default());
+    let cluster = Arc::new(FakeCluster {
+        volumes: PathBuf::from("/nonexistent"),
+        staging: staging.clone(),
+        jobs: Mutex::new(vec![]),
+        read_only: vec![],
+        listed: Mutex::new(vec![]),
+        deleted: Mutex::new(vec![]),
+    });
+    let mut settings = spec::test_settings(Path::new("/var/lib/qed/work"));
+    for bad in ["GHCR_pull", " ghcr-pull", "ghcr-pull-"] {
+        settings.pull_secret = Some(bad.into());
+        let Err(e) = KubeExecutor::with(cluster.clone(), staging.clone(), settings.clone()) else {
+            panic!("{bad:?} was accepted");
+        };
+        let e = e.to_string();
+        assert!(
+            e.contains("QED_VERIFY_PULL_SECRET") && e.contains(&format!("{bad:?}")),
+            "{e}"
+        );
+    }
+    settings.pull_secret = Some("ghcr-pull".into());
+    assert!(KubeExecutor::with(cluster, staging, settings).is_ok());
+}
+
+#[tokio::test]
+async fn a_collect_job_can_do_only_what_its_urls_allow() {
+    let staging = Arc::new(MemoryStaging::default());
+    staging.put_bytes("r/x", b"secret".to_vec()).await.unwrap();
+    let http = UrlHttp(staging.clone());
+    let mut f = tempfile::tempfile().unwrap();
+    assert!(http.get("mem://PUT/r/x", &mut f, 100).await.is_err());
+    assert!(http.put("mem://GET/r/x", b"over".to_vec()).await.is_err());
+    assert_eq!(staging.get_bytes("r/x", 100).await.unwrap(), b"secret");
+}
+
+/// Writes every pod the executor makes, as JSON, for stubbi/cloud's admission policy test
+/// (`docs/integration.md`, "Changes for stubbi/cloud"). Runs when QED_RENDER_PODS_TO is set.
+#[tokio::test]
+async fn render_pods_for_the_admission_policy() {
+    let Some(out) = std::env::var_os("QED_RENDER_PODS_TO").map(PathBuf::from) else {
+        return;
+    };
+    // The verifier image is private (ADR 0007), so production pods name a pull secret.
+    let Some(s) = setup_with(1 << 20, vec![], |st| {
+        st.pull_secret = Some("ghcr-pull".into())
+    }) else {
+        return;
+    };
+    let d = &s.dir;
+    std::fs::create_dir_all(d.join("in")).unwrap();
+    std::fs::create_dir_all(d.join("out")).unwrap();
+    std::fs::write(d.join("in/a.txt"), b"x").unwrap();
+    let mut fetch = sh(d, "cp ../in/a.txt .");
+    fetch.network = true;
+    fetch.stage = Stage::Fetch;
+    let mut replay = sh(d, "cat a.txt");
+    replay.stage = Stage::Replay;
+    replay.rw = vec![];
+    replay.ro = vec![d.join("out")];
+    replay.stdout_to = Some(d.join("exports/x.ndjson"));
+    for c in [sh(d, "cp ../in/a.txt ."), fetch, replay] {
+        run(&s.exec, c).await;
+    }
+    std::fs::create_dir_all(&out).unwrap();
+    for j in s.cluster.jobs.lock().unwrap().iter() {
+        let v = serde_json::to_value(j).unwrap();
+        let pod = serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": format!("{}-x", v["metadata"]["name"].as_str().unwrap()), "namespace": "qed-verify",
+                "labels": v["spec"]["template"]["metadata"]["labels"]},
+            "spec": v["spec"]["template"]["spec"],
+        });
+        std::fs::write(
+            out.join(format!("{}.json", v["metadata"]["name"].as_str().unwrap())),
+            serde_json::to_vec_pretty(&pod).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            out.join(format!(
+                "{}.job.json",
+                v["metadata"]["name"].as_str().unwrap()
+            )),
+            serde_json::to_vec_pretty(&v).unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+/// The corpus's good pair through the whole pipeline with this executor: every step a Job on the
+/// run's volume. Needs QED_TEST_ENV, like the attack corpus.
+#[tokio::test]
+async fn the_good_pair_passes_when_every_step_is_a_job() {
+    use qed_verify::env::{Environment, Reference};
+    use qed_verify::pipeline::{self, Context, NoObserver};
+    use qed_verify::spec::{PairSpec, PairStyle, SUBMISSION, SourceFile};
+    let Some(path) = std::env::var_os("QED_TEST_ENV") else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    let env = Environment::load(Path::new(&path)).unwrap();
+    let (reference, reference_sha256) = Reference::load(&env.reference).unwrap();
+    let mut ro: Vec<PathBuf> = env.mounts();
+    ro.push(env.exporter.clone());
+    ro.push(PathBuf::from("/home"));
+    let Some(s) = setup(1 << 30, ro) else { return };
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../qed-verify/tests/fixtures/good");
+    let read = |f: &str| std::fs::read_to_string(fixtures.join(f)).unwrap();
+    let spec = PairSpec {
+        source: "kube-test".into(),
+        external_id: "good".into(),
+        origin: None,
+        challenge: vec![SourceFile {
+            module: "QedStatement".into(),
+            path: "Statement.lean".into(),
+            text: read("Statement.lean"),
+        }],
+        solution: SourceFile {
+            module: SUBMISSION.into(),
+            path: "Proof.lean".into(),
+            text: read("Proof.lean"),
+        },
+        target: "QED.Statement.main".into(),
+        target_module: "QedStatement".into(),
+        candidates: vec!["QED.solution".into()],
+        style: PairStyle::Statement,
+        theorem_names: vec![],
+    };
+    let blobs_dir = tempfile::tempdir().unwrap();
+    let blobs = qed_core::blob::LocalBlobStore::new(blobs_dir.path());
+    let ctx = Context {
+        env: &env,
+        reference: &reference,
+        reference_sha256,
+        executor: &s.exec,
+        blobs: &blobs,
+        observer: &NoObserver,
+        work: s.dir.clone(),
+        run_id: "kube-test".into(),
+        runner: "qed".into(),
+        operated_by: "qed".into(),
+        keep_exports_up_to: 0,
+        limits: Default::default(),
+    };
+    let a = pipeline::run_pair(&ctx, &spec).await.unwrap().attestation;
+    for st in &a.steps {
+        eprintln!("{}: {} {}", st.name, st.verdict.as_str(), st.reason);
+    }
+    assert_eq!(
+        a.claim.result,
+        qed_core::run::RunResult::Pass,
+        "{}",
+        a.claim.reason
+    );
+    // Every step that runs a command is a Job; the trusted ones run in the worker.
+    let executed: Vec<_> = a
+        .steps
+        .iter()
+        .filter(|st| st.sandbox != "trusted")
+        .collect();
+    assert!(executed.iter().all(|st| st.sandbox == "job:gvisor-qed"));
+    let jobs = s.cluster.names();
+    let executed = executed.len();
+    assert_eq!(
+        jobs.iter().filter(|n| n.ends_with("-step")).count(),
+        executed,
+        "{jobs:?}"
+    );
+    eprintln!(
+        "{} Jobs for {executed} executed steps of {}",
+        jobs.len(),
+        a.steps.len()
+    );
+    s.exec.finish(&s.dir).await;
+}
+
+/// The tail of a failed collect becomes a step's public reason: the query strings of the
+/// pre-signed URLs in it are left out.
+#[test]
+fn a_reason_never_carries_a_signed_url() {
+    let tail = "error: GET failed for url (https://s3.example/b/plan.json?X-Amz-Credential=KEY&X-Amz-Signature=SECRET) / \
+                retry \"http://h/x?sig=SECRET\" / plain https://h/a and ?not-a-url";
+    let r = without_query_strings(tail);
+    assert!(!r.contains("SECRET") && !r.contains("KEY"), "{r}");
+    assert!(r.contains("(https://s3.example/b/plan.json?…)"), "{r}");
+    assert!(r.contains("\"http://h/x?…\""), "{r}");
+    assert!(r.contains("plain https://h/a and ?not-a-url"), "{r}");
+}

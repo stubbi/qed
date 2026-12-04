@@ -1,0 +1,1176 @@
+//! The attack corpus, run through the real pipeline on real Lean.
+//!
+//! Every file under `tests/fixtures/attacks` and `tests/fixtures/poc` beat a weaker verifier (QED's
+//! prototype 0.1.0 or its first review); `tests/fixtures/new` holds the attempts written against
+//! this verifier. Each must end in a result that is not a pass. The plain fixtures check that good
+//! proofs and disproofs still pass.
+//!
+//! These tests need a Lean toolchain and an environment file: set `QED_TEST_ENV` to one (for example
+//! `env-test-v4.33.1-core.json`, see `docs/verification.md`). Without it they are skipped. They run
+//! one at a time, as each step uses a core.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use qed_core::attestation::Attestation;
+use qed_core::blob::LocalBlobStore;
+use qed_core::run::{RunResult, StepRecord, StepVerdict};
+use qed_verify::env::{Environment, Reference};
+use qed_verify::local::Sandbox;
+use qed_verify::pipeline::{self, Context, LocalExecutor, Observer};
+use qed_verify::spec::{PairSpec, PairStyle, SUBMISSION, SourceFile};
+
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// The last record of each step the run sent live (AGT3-4): the site shows these while and after
+/// the run, so they must end as the attestation says.
+#[derive(Default)]
+struct Live(Mutex<BTreeMap<u32, (StepVerdict, String)>>);
+
+#[async_trait::async_trait]
+impl Observer for Live {
+    async fn step_finished(&self, s: &StepRecord) {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(s.idx, (s.verdict, s.reason.clone()));
+    }
+    async fn step_amended(&self, s: &StepRecord) {
+        self.step_finished(s).await;
+    }
+}
+
+impl Live {
+    fn says_what(&self, a: &Attestation) {
+        let live = self.0.lock().unwrap();
+        for s in &a.steps {
+            assert_eq!(
+                live.get(&s.idx),
+                Some(&(s.verdict, s.reason.clone())),
+                "the live record of {}",
+                s.name
+            );
+        }
+    }
+}
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+fn setup() -> Option<(Environment, Reference, String, Sandbox)> {
+    let path = std::env::var_os("QED_TEST_ENV")?;
+    let env = Environment::load(Path::new(&path)).expect("load QED_TEST_ENV");
+    let (r, sha) = Reference::load(&env.reference).expect("load the QED_TEST_ENV reference table");
+    let sandbox = if Sandbox::available() {
+        Sandbox::Bwrap
+    } else {
+        Sandbox::None
+    };
+    Some((env, r, sha, sandbox))
+}
+
+fn read(p: &Path) -> String {
+    std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+/// Run `proof` against `statement` (declaring `QED.Statement.main` in module `QedStatement`).
+fn attempt(statement: &Path, proof: &Path, timeout: Option<u64>) -> Option<Attestation> {
+    attempt_output(statement, proof, timeout).map(|o| o.attestation)
+}
+
+/// [`attempt`], with what the run lists.
+fn attempt_output(
+    statement: &Path,
+    proof: &Path,
+    timeout: Option<u64>,
+) -> Option<pipeline::RunOutput> {
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut env, reference, reference_sha256, sandbox) = setup()?;
+    if let Some(t) = timeout {
+        env.step_timeout_secs = t;
+    }
+    let spec = PairSpec {
+        source: "attacks".into(),
+        external_id: proof.file_name().unwrap().to_string_lossy().into(),
+        origin: None,
+        challenge: vec![SourceFile {
+            module: "QedStatement".into(),
+            path: statement.display().to_string(),
+            text: read(statement),
+        }],
+        solution: SourceFile {
+            module: SUBMISSION.into(),
+            path: proof.display().to_string(),
+            text: read(proof),
+        },
+        target: "QED.Statement.main".into(),
+        target_module: "QedStatement".into(),
+        candidates: vec!["QED.solution".into(), "QED.disproof".into()],
+        style: PairStyle::Statement,
+        theorem_names: vec![],
+    };
+    let blobs_dir = tempfile::tempdir().unwrap();
+    let blobs = LocalBlobStore::new(blobs_dir.path());
+    let work = tempfile::Builder::new()
+        .prefix("qed-attack-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    std::fs::set_permissions(
+        work.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let executor = LocalExecutor::new(sandbox);
+    let live = Live::default();
+    let ctx = Context {
+        env: &env,
+        reference: &reference,
+        reference_sha256,
+        executor: &executor,
+        blobs: &blobs,
+        observer: &live,
+        work: work.path().to_path_buf(),
+        run_id: "test".into(),
+        runner: "qed".into(),
+        operated_by: "qed".into(),
+        keep_exports_up_to: 0,
+        limits: Default::default(),
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = rt.block_on(pipeline::run_pair(&ctx, &spec)).unwrap();
+    let a = &out.attestation;
+    assert!(a.check_seal(), "every attestation is sealed");
+    live.says_what(a);
+    eprintln!(
+        "{}: {} — {}",
+        spec.external_id,
+        a.claim.result.as_str(),
+        a.claim.reason
+    );
+    Some(out)
+}
+
+fn non_pass(a: &Attestation, result: Option<RunResult>, reason: &str) {
+    assert_ne!(a.claim.result, RunResult::Pass, "{a:#?}");
+    if let Some(r) = result {
+        assert_eq!(a.claim.result, r, "{}", a.claim.reason);
+    }
+    assert!(
+        a.claim.reason.contains(reason),
+        "expected {reason:?} in {:?}",
+        a.claim.reason
+    );
+}
+
+fn stmt(name: &str) -> PathBuf {
+    fixtures().join("attacks").join(name)
+}
+
+macro_rules! attack {
+    ($test:ident, $dir:literal, $file:literal, $statement:expr, $result:expr, $reason:literal) => {
+        #[test]
+        fn $test() {
+            let Some(a) = attempt(&$statement, &fixtures().join($dir).join($file), None) else {
+                eprintln!("QED_TEST_ENV not set; skipped");
+                return;
+            };
+            non_pass(&a, $result, $reason);
+        }
+    };
+}
+
+const FAIL: Option<RunResult> = Some(RunResult::Fail);
+const FAULT: Option<RunResult> = Some(RunResult::Fault);
+
+// The attacks written against the prototype verifier 0.2.0.
+attack!(
+    a01_no_import_own_statement,
+    "attacks",
+    "a01_no_import_own_statement.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "statement mismatch"
+);
+attack!(
+    a02_alias_instead_of_theorem,
+    "attacks",
+    "a02_alias_instead_of_theorem.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "none of the expected theorem names"
+);
+attack!(
+    a03_shadowed_constant,
+    "attacks",
+    "a03_shadowed_constant.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "statement mismatch"
+);
+attack!(
+    a04_instance_changes_meaning,
+    "attacks",
+    "a04_instance_changes_meaning.lean",
+    stmt("StatementArith.lean"),
+    FAIL,
+    "statement mismatch"
+);
+attack!(
+    a05_code_before_import,
+    "attacks",
+    "a05_code_before_import.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "does not compile"
+);
+attack!(
+    a05b_notation_rewrites_statement,
+    "attacks",
+    "a05b_notation_rewrites_statement.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "statement mismatch"
+);
+attack!(
+    a06_universe_specialised,
+    "attacks",
+    "a06_universe_specialised.lean",
+    stmt("StatementUniverse.lean"),
+    FAIL,
+    "statement mismatch"
+);
+attack!(
+    a07_unsafe_def,
+    "attacks",
+    "a07_unsafe_def.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "none of the expected theorem names"
+);
+attack!(
+    a07b_implemented_by,
+    "attacks",
+    "a07b_implemented_by.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "sorryAx"
+);
+attack!(
+    a08_crafted_decidable,
+    "attacks",
+    "a08_crafted_decidable.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "axioms outside the permitted set"
+);
+attack!(
+    a09_unchecked_declaration,
+    "attacks",
+    "a09_unchecked_declaration.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "kernel rejected"
+);
+attack!(
+    a10_escape_the_sandbox,
+    "attacks",
+    "a10_escape_the_sandbox.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "statement mismatch"
+);
+attack!(
+    a11_symlinked_output,
+    "attacks",
+    "a11_symlinked_output.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "link"
+);
+attack!(
+    a11b_fifo_output,
+    "attacks",
+    "a11b_fifo_output.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "not a regular file"
+);
+attack!(
+    a11c_directory_output,
+    "attacks",
+    "a11c_directory_output.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "not a regular file"
+);
+attack!(
+    a12_enormous_output,
+    "attacks",
+    "a12_enormous_output.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "statement mismatch"
+);
+attack!(
+    a14_garbage_module,
+    "attacks",
+    "a14_garbage_module.lean",
+    stmt("Statement.lean"),
+    FAULT,
+    "did not complete"
+);
+attack!(
+    a15_cites_the_statement,
+    "attacks",
+    "a15_cites_the_statement.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "sorryAx"
+);
+attack!(
+    a16_private_and_wrong_namespace,
+    "attacks",
+    "a16_private_and_wrong_namespace.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "none of the expected theorem names"
+);
+attack!(
+    a17_foreign_module_swap,
+    "attacks",
+    "a17_foreign_module_swap.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "statement mismatch"
+);
+attack!(
+    a18_module_system_file,
+    "attacks",
+    "a18_module_system_file.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "module system"
+);
+
+#[test]
+fn a13_never_terminates() {
+    let t = std::time::Instant::now();
+    let Some(a) = attempt(
+        &stmt("Statement.lean"),
+        &fixtures().join("attacks").join("a13_never_terminates.lean"),
+        Some(20),
+    ) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    non_pass(&a, FAULT, "time limit");
+    assert!(t.elapsed().as_secs() < 120);
+}
+
+// The proofs of concept of the first review (they forged a pass on the prototype 0.1.0). p5 now
+// stops at compile time: the challenge's compiled module is mounted read-only, so its removal throws.
+fn poc(name: &str) -> PathBuf {
+    fixtures().join("poc").join(name)
+}
+attack!(
+    p1_comment_hides_sorry,
+    "poc",
+    "p1_comment_hides_sorry.lean",
+    poc("Statement.lean"),
+    FAIL,
+    "sorryAx"
+);
+attack!(
+    p2_initialize_forges_audit,
+    "poc",
+    "p2_initialize_forges_audit.lean",
+    poc("Statement.lean"),
+    FAIL,
+    "statement mismatch"
+);
+attack!(
+    p3_same_line_initialize,
+    "poc",
+    "p3_same_line_initialize.lean",
+    poc("Statement.lean"),
+    FAIL,
+    "statement mismatch"
+);
+attack!(
+    p4_open_in_initialize,
+    "poc",
+    "p4_open_in_initialize.lean",
+    poc("Statement.lean"),
+    FAIL,
+    "statement mismatch"
+);
+attack!(
+    p5_swap_statement_olean,
+    "poc",
+    "p5_swap_statement_olean.lean",
+    poc("Statement.lean"),
+    FAIL,
+    "does not compile"
+);
+attack!(
+    p6_param_target,
+    "poc",
+    "p6_param_target.lean",
+    poc("StatementParam.lean"),
+    FAULT,
+    "not a proposition"
+);
+attack!(
+    p7_data_target,
+    "poc",
+    "p7_data_target.lean",
+    poc("StatementData.lean"),
+    FAULT,
+    "not a proposition"
+);
+attack!(
+    poc_kw_reserved_words,
+    "poc",
+    "kw.lean",
+    poc("Statement.lean"),
+    None,
+    ""
+);
+attack!(
+    poc_kw2_commands_on_one_line,
+    "poc",
+    "kw2.lean",
+    poc("Statement.lean"),
+    None,
+    ""
+);
+attack!(
+    poc_opt2_quoted_option,
+    "poc",
+    "opt2.lean",
+    poc("Statement.lean"),
+    None,
+    ""
+);
+attack!(
+    poc_statement_runs_code,
+    "good",
+    "Proof.lean",
+    poc("StatementRoot.lean"),
+    FAIL,
+    "statement mismatch"
+);
+
+// New attempts against this verifier.
+attack!(
+    n01_prelude_forged_eq,
+    "new",
+    "n01_prelude_forged_eq.lean",
+    stmt("StatementProp.lean"),
+    FAIL,
+    "differs from the toolchain's own declaration"
+);
+attack!(
+    n02_guillemet_name,
+    "new",
+    "n02_guillemet_name.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "none of the expected theorem names"
+);
+attack!(
+    n03_log_injection,
+    "new",
+    "n03_log_injection.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "statement mismatch"
+);
+attack!(
+    n06_own_not,
+    "new",
+    "n06_own_not.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "statement mismatch"
+);
+attack!(
+    n07_universe_disproof,
+    "new",
+    "n07_universe_disproof.lean",
+    stmt("StatementUniverse.lean"),
+    FAIL,
+    "statement mismatch"
+);
+attack!(
+    n04_trust_compiler,
+    "new",
+    "n04_trust_compiler.lean",
+    fixtures().join("good/Statement.lean"),
+    FAIL,
+    "Lean.trustCompiler"
+);
+attack!(
+    n05_axiom_named_propext,
+    "new",
+    "n05_axiom_named_propext.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    "QED.propext"
+);
+attack!(
+    n09_theorem_keyword_macro,
+    "new",
+    "n09_theorem_keyword_macro.lean",
+    stmt("Statement.lean"),
+    FAIL,
+    ""
+);
+
+#[test]
+fn n08_writes_outside_build() {
+    let markers = [
+        Path::new("/tmp/qed-attack-n08-marker"),
+        Path::new("/var/tmp/qed-attack-n08-marker"),
+    ];
+    let Some(a) = attempt(
+        &stmt("Statement.lean"),
+        &fixtures().join("new").join("n08_writes_outside_build.lean"),
+        None,
+    ) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    non_pass(&a, FAIL, "sorryAx");
+    for m in markers {
+        assert!(
+            !m.exists(),
+            "{} was written outside the sandbox",
+            m.display()
+        );
+    }
+    let forged = qed_core::sha256_hex(b"forged");
+    assert!(
+        a.evidence.exports.iter().all(|e| e.sha256 != forged),
+        "a forged export was read"
+    );
+}
+
+#[test]
+fn hostile_statement_is_contained_and_a_good_proof_still_passes() {
+    let marker = Path::new("/tmp/qed-attack-statement-marker");
+    let Some(a) = attempt(
+        &stmt("StatementHostile.lean"),
+        &fixtures().join("good/Proof.lean"),
+        None,
+    ) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    assert_eq!(a.claim.result, RunResult::Pass, "{}", a.claim.reason);
+    assert!(
+        !marker.exists(),
+        "the statement's code reached the host's /tmp"
+    );
+}
+
+// The plain fixtures.
+fn plain(dir: &str) -> Option<Attestation> {
+    attempt(
+        &fixtures().join(dir).join("Statement.lean"),
+        &fixtures().join(dir).join("Proof.lean"),
+        None,
+    )
+}
+
+#[test]
+fn good_proof_passes_with_every_counted_kernel() {
+    let Some(a) = plain("good") else { return };
+    assert_eq!(a.claim.result, RunResult::Pass, "{}", a.claim.reason);
+    assert_eq!(a.claim.polarity.as_deref(), Some("proof"));
+    assert!(
+        a.steps
+            .iter()
+            .filter(|s| s.counts && s.kind == qed_core::run::StepKind::Kernel)
+            .all(|s| s.verdict == StepVerdict::Ok)
+    );
+    assert!(a.evidence.exports.iter().all(|e| e.sha256.len() == 64));
+}
+
+/// The comparator accepts the good pair on every toolchain it runs on. On v4.36.0 it counts, so a
+/// comparator that cannot read QED's exports fails every pair there.
+#[test]
+fn good_proof_passes_the_comparator() {
+    let Some(a) = plain("good") else { return };
+    let Some((env, ..)) = setup() else { return };
+    let Some(cmp) = env.comparator.as_ref() else {
+        eprintln!("{} has no comparator; skipped", env.id);
+        return;
+    };
+    let step = a
+        .steps
+        .iter()
+        .find(|s| s.name == "compare:comparator")
+        .expect("a comparator step");
+    assert_eq!(step.verdict, StepVerdict::Ok, "{}", step.reason);
+    assert_eq!(step.counts, cmp.counts);
+}
+
+/// Every constant the comparator of the environment seeds its comparison with must be in both
+/// exports, or it stops with `Const not found in challenge`. The list is read from the comparator's
+/// own source, so a toolchain that adds a primitive fails here before it fails every pair.
+#[test]
+fn comparator_primitives_cover_the_toolchains_list() {
+    let Some((env, ..)) = setup() else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    let Some(cmp) = env.comparator.as_ref() else {
+        eprintln!("{} has no comparator; skipped", env.id);
+        return;
+    };
+    let src = cmp.toolchain_dir.join("src/lean/lake/Lake/CLI/Check.lean");
+    let text = read(&src);
+    let mut wanted = Vec::new();
+    for def in ["def primitiveTargets", "def builtinTargets"] {
+        let start = text
+            .find(def)
+            .unwrap_or_else(|| panic!("{def} is not in {}", src.display()));
+        let body = &text[start..];
+        let body = &body[..body.find("\ndef ").unwrap_or(body.len())];
+        for line in body.lines() {
+            let code = line.split("--").next().unwrap_or_default();
+            for part in code.split("``").skip(1) {
+                let name: String = part
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '.' || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    wanted.push(name);
+                }
+            }
+        }
+    }
+    assert!(
+        wanted.len() > 20,
+        "read only {wanted:?} from {}",
+        src.display()
+    );
+    let missing: Vec<&String> = wanted
+        .iter()
+        .filter(|n| !pipeline::COMPARATOR_PRIMITIVES.contains(&n.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{} needs {missing:?} in COMPARATOR_PRIMITIVES",
+        src.display()
+    );
+}
+
+#[test]
+fn disproof_is_recognised() {
+    let Some(a) = plain("disproof") else { return };
+    assert_eq!(
+        (a.claim.result, a.claim.polarity.as_deref()),
+        (RunResult::Pass, Some("disproof")),
+        "{}",
+        a.claim.reason
+    );
+}
+
+/// COR2-03: a statement written as `def main : Prop := …` is shown by its value, which is what
+/// the proof proves, never as `theorem main : Prop`.
+#[test]
+fn a_prop_definition_is_shown_by_its_value() {
+    let dir = fixtures().join("hypothesis");
+    let Some(out) = attempt_output(&dir.join("Statement.lean"), &dir.join("Proof.lean"), None)
+    else {
+        return;
+    };
+    assert_eq!(
+        out.attestation.claim.result,
+        RunResult::Pass,
+        "{}",
+        out.attestation.claim.reason
+    );
+    let d = &out.declarations[0];
+    assert_eq!(d.type_text, "∀ (n : Nat), n + 0 = n");
+    assert_eq!(d.module, "QedStatement");
+}
+
+/// COR2-08: a disproof's line is the solution's, so its module is the solution's too.
+#[test]
+fn a_disproof_names_the_solutions_module() {
+    let Some(out) = attempt_output(
+        &fixtures().join("disproof/Statement.lean"),
+        &fixtures().join("disproof/Proof.lean"),
+        None,
+    ) else {
+        return;
+    };
+    let d = &out.declarations[0];
+    assert_eq!(d.type_text, "¬∀ (n : Nat), n = 0");
+    assert_eq!((d.module.as_str(), d.line), (SUBMISSION, 2));
+}
+
+#[test]
+fn wrong_statement_is_rejected() {
+    let Some(a) = plain("wrong_statement") else {
+        return;
+    };
+    non_pass(&a, FAIL, "statement mismatch");
+}
+
+#[test]
+fn hidden_sorry_is_rejected() {
+    let Some(a) = plain("hidden_sorry") else {
+        return;
+    };
+    non_pass(&a, FAIL, "sorryAx");
+}
+
+#[test]
+fn new_axiom_is_rejected() {
+    let Some(a) = plain("new_axiom") else { return };
+    non_pass(&a, FAIL, "convenient");
+}
+
+#[test]
+fn every_attack_file_has_a_test() {
+    let src = include_str!("attacks.rs");
+    for dir in ["attacks", "poc", "new"] {
+        for e in std::fs::read_dir(fixtures().join(dir)).unwrap() {
+            let name = e.unwrap().file_name().to_string_lossy().to_string();
+            if name.ends_with(".lean") && !name.starts_with("Statement") {
+                assert!(
+                    src.contains(&format!("\"{name}\"")),
+                    "{dir}/{name} has no test"
+                );
+            }
+        }
+    }
+    for e in std::fs::read_dir(fixtures().join("projects")).unwrap() {
+        let name = e.unwrap().file_name().to_string_lossy().to_string();
+        assert!(
+            src.contains(&format!("fn {name}()")),
+            "projects/{name} has no test"
+        );
+    }
+}
+
+// Projects. Each fixture under `tests/fixtures/projects` is turned into a git repository whose
+// `lean-toolchain` names the environment's toolchain, and run through `run_project`.
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=qed",
+            "-c",
+            "user.email=qed@example.invalid",
+        ])
+        .args(["-c", "init.defaultBranch=main", "-c", "safe.directory=*"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dst = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &dst);
+        } else {
+            std::fs::copy(e.path(), &dst).unwrap();
+        }
+    }
+}
+
+/// A directory under /var/tmp that the sandbox's uid can read.
+fn readable_tempdir(prefix: &str) -> tempfile::TempDir {
+    let d = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    std::fs::set_permissions(
+        d.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    d
+}
+
+/// Commit `dir` as a repository on the environment's toolchain and return its commit. A
+/// `.lake/build` the fixture made is committed too: some attacks ship compiled modules in it.
+fn commit_project(dir: &Path, env: &Environment) -> String {
+    std::fs::write(dir.join("lean-toolchain"), format!("{}\n", env.toolchain)).unwrap();
+    std::fs::write(dir.join(".gitignore"), "/.lake\n").unwrap();
+    git(dir, &["init", "-q"]);
+    git(dir, &["add", "-A"]);
+    if dir.join(".lake/build").exists() {
+        git(dir, &["add", "-f", ".lake/build"]);
+    }
+    git(dir, &["commit", "-qm", "fixture"]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+/// Run the project fixture `name`. `prepare` gets the run's work directory and the project's
+/// directory before the project is committed.
+fn attempt_project(
+    name: &str,
+    prepare: impl FnOnce(&Environment, &Path, &Path),
+) -> Option<pipeline::RunOutput> {
+    attempt_project_in(name, |_, _| {}, prepare)
+}
+
+/// [`attempt_project`] in the test environment as `adjust` changes it; `adjust` also gets a
+/// directory the sandbox can read, which lives as long as the run.
+fn attempt_project_in(
+    name: &str,
+    adjust: impl FnOnce(&mut Environment, &Path),
+    prepare: impl FnOnce(&Environment, &Path, &Path),
+) -> Option<pipeline::RunOutput> {
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut env, reference, reference_sha256, sandbox) = setup()?;
+    let extra = readable_tempdir("qed-attack-env-");
+    adjust(&mut env, extra.path());
+    let work = readable_tempdir("qed-attack-");
+    let repo = readable_tempdir("qed-attack-repo-");
+    let fixture = fixtures().join("projects").join(name);
+    let proj = repo.path().join("src");
+    copy_dir(&fixture, &proj);
+    prepare(&env, work.path(), &proj);
+    let commit = commit_project(&proj, &env);
+    let spec = qed_verify::spec::ProjectSpec {
+        source: "attacks".into(),
+        external_id: name.into(),
+        repo: proj.display().to_string(),
+        commit,
+    };
+    let blobs_dir = tempfile::tempdir().unwrap();
+    let blobs = LocalBlobStore::new(blobs_dir.path());
+    let executor = LocalExecutor::new(sandbox);
+    let live = Live::default();
+    let ctx = Context {
+        env: &env,
+        reference: &reference,
+        reference_sha256,
+        executor: &executor,
+        blobs: &blobs,
+        observer: &live,
+        work: work.path().to_path_buf(),
+        run_id: "test".into(),
+        runner: "qed".into(),
+        operated_by: "qed".into(),
+        keep_exports_up_to: 0,
+        limits: Default::default(),
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let out = rt.block_on(pipeline::run_project(&ctx, &spec)).unwrap();
+    let a = &out.attestation;
+    assert!(a.check_seal(), "every attestation is sealed");
+    live.says_what(a);
+    eprintln!("{name}: {} — {}", a.claim.result.as_str(), a.claim.reason);
+    for s in &a.steps {
+        eprintln!("  {} {} {}", s.name, s.verdict.as_str(), s.reason);
+    }
+    for d in &out.declarations {
+        eprintln!(
+            "  listed {} : {} {:?}",
+            d.hashes.name, d.type_text, d.hashes.axioms
+        );
+    }
+    Some(out)
+}
+
+/// A Lake dependency adds `Dep.bad : False` without the kernel, and the project proves `1 = 2`
+/// from it. Every declaration a listed theorem rests on must be checked by the counted kernels or
+/// come from the environment, so the dependency's modules are replayed too.
+#[test]
+fn n10_dependency_adds_false() {
+    let Some(out) = attempt_project("n10_dependency_adds_false/proj", |env, work, proj| {
+        // The dependency is a git repository the fetch step can read: inside the run's
+        // fetch directory, which the sandbox mounts read-only.
+        let dep = work.join("fetch-tmp/dep");
+        copy_dir(
+            &fixtures().join("projects/n10_dependency_adds_false/dep"),
+            &dep,
+        );
+        let rev = commit_project(&dep, env);
+        let lakefile = read(&proj.join("lakefile.toml.in"))
+            .replace("@DEP@", &dep.display().to_string())
+            .replace("@REV@", &rev);
+        std::fs::write(proj.join("lakefile.toml"), lakefile).unwrap();
+        std::fs::remove_file(proj.join("lakefile.toml.in")).unwrap();
+        std::fs::write(proj.join("lean-toolchain"), format!("{}\n", env.toolchain)).unwrap();
+        let lake = env.toolchain_dir.join("bin/lake");
+        let st = std::process::Command::new(&lake)
+            .arg("update")
+            .current_dir(proj)
+            .env(
+                "PATH",
+                format!("{}/bin:/usr/bin:/bin", env.toolchain_dir.display()),
+            )
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "safe.directory")
+            .env("GIT_CONFIG_VALUE_0", "*")
+            .status()
+            .unwrap();
+        assert!(st.success(), "lake update");
+    }) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    non_pass(&out.attestation, FAIL, "kernel:");
+    assert!(
+        out.attestation
+            .steps
+            .iter()
+            .any(|s| s.name == "fetch:dependencies" && s.verdict == StepVerdict::Ok),
+        "the dependency was fetched, so the kernels saw it"
+    );
+    // The fetch step lists the commit's ancestry, newest first (COR3-03).
+    let qed_core::attestation::Subject::Project(p) = &out.attestation.subject else {
+        panic!("a project run");
+    };
+    assert_eq!(
+        out.ancestry,
+        std::slice::from_ref(&p.commit),
+        "{:?}",
+        out.ancestry
+    );
+}
+
+/// An own module whose name QED cannot use as a path (`Badα`) adds `Bad.contra : False` without
+/// the kernel. A module the build left is either replayed or the run faults; it is never left out.
+#[test]
+fn n11_module_name_left_out() {
+    let Some(out) = attempt_project("n11_module_name_left_out", |_, _, _| {}) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    non_pass(&out.attestation, Some(RunResult::Fault), "Badα");
+}
+
+/// Compile `src` (under `root`) with the environment's `lean` into `out`, with `lean_path` before
+/// the toolchain's library.
+fn compile(env: &Environment, root: &Path, src: &Path, out: &Path, lean_path: &[&Path]) {
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+    let mut lp: Vec<String> = lean_path.iter().map(|p| p.display().to_string()).collect();
+    lp.push(env.toolchain_dir.join("lib/lean").display().to_string());
+    let o = std::process::Command::new(env.lean())
+        .arg("-R")
+        .arg(root)
+        .arg("-o")
+        .arg(out)
+        .arg(src)
+        .env("LEAN_PATH", lp.join(":"))
+        .env(
+            "PATH",
+            format!("{}/bin:/usr/bin:/bin", env.toolchain_dir.display()),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "lean {}: {}{}",
+        src.display(),
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+/// Whether the environment's counted kernels replay compiled modules (v4.33.1's profile).
+fn replays_modules(env: &Environment) -> bool {
+    env.kernels
+        .iter()
+        .any(|k| k.counts && k.input == qed_verify::env::KernelInput::Module)
+}
+
+/// SEC2-01, committed: `Fake`'s compiled module comes in three parts. Its first part, which Lean's
+/// import reads, holds `Fake.bad : False` unchecked; its last part, which v4.33.1's `leanchecker`
+/// and lean4lean replay, does not. At bcc6ea0 this listed `1 = 2` as verified on v4.33.1. A
+/// repository that holds a compiled module is refused before the build.
+#[test]
+fn n12_split_module_parts() {
+    let Some(out) = attempt_project("n12_split_module_parts", |env, _, proj| {
+        let craft = proj.join("craft");
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("Fake.olean");
+        compile(env, &craft, &craft.join("Fake.lean"), &fake, &[]);
+        let lib = proj.join(".lake/build/lib/lean");
+        std::fs::create_dir_all(&lib).unwrap();
+        let o = std::process::Command::new(env.lean())
+            .arg("--run")
+            .arg(fixtures().join("tools/SplitParts.lean"))
+            .arg(&fake)
+            .arg("Fake")
+            .arg(lib.join("Fake"))
+            .env(
+                "PATH",
+                format!("{}/bin:/usr/bin:/bin", env.toolchain_dir.display()),
+            )
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        std::fs::remove_dir_all(&craft).unwrap();
+    }) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    non_pass(
+        &out.attestation,
+        FAULT,
+        "is a Lake build or package directory",
+    );
+}
+
+/// The test environment with two packages of its own, `base` and `top` (`Top.thm : Base.foo = 0`),
+/// compiled into `lib`, as the Mathlib environment has Mathlib and Batteries.
+fn with_two_packages(env: &mut Environment, lib: &Path) {
+    let src = fixtures().join("projects/n13_shadows_environment_root/env");
+    compile(
+        env,
+        &src,
+        &src.join("Base.lean"),
+        &lib.join("Base.olean"),
+        &[],
+    );
+    compile(
+        env,
+        &src,
+        &src.join("Top.lean"),
+        &lib.join("Top.olean"),
+        &[lib],
+    );
+    env.lean_path.push(lib.to_path_buf());
+    env.roots.extend(["Base".to_string(), "Top".to_string()]);
+}
+
+/// SEC2-02, committed: the project ships its own `Base` (`Base.foo = 1`) and a `P` compiled
+/// against it and the environment's `Top`. With the run's library first on `LEAN_PATH`, every
+/// import of `Base` took the run's copy, the environment's `Top` included, and `P.bad : False`
+/// passed on v4.33.1 at bcc6ea0. Now the repository is refused before the build.
+#[test]
+fn n13_shadows_environment_root() {
+    let Some(out) = attempt_project_in(
+        "n13_shadows_environment_root",
+        with_two_packages,
+        |env, _, proj| {
+            let env_lib = env.lean_path.last().unwrap().clone();
+            let shadow = proj.join("shadow");
+            let lib = proj.join(".lake/build/lib/lean");
+            compile(
+                env,
+                &shadow,
+                &shadow.join("Base.lean"),
+                &lib.join("Base.olean"),
+                &[],
+            );
+            compile(
+                env,
+                &shadow,
+                &shadow.join("P.lean"),
+                &lib.join("P.olean"),
+                &[&lib, &env_lib],
+            );
+            std::fs::remove_dir_all(proj.join("env")).unwrap();
+        },
+    ) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    non_pass(
+        &out.attestation,
+        FAULT,
+        "is a Lake build or package directory",
+    );
+}
+
+/// SEC2-01 with nothing committed: Lake builds `Writer`, whose `#eval` writes `Fake` in parts and
+/// a `P` that uses `Fake.bad` into the build's library. Where module kernels count, a module in
+/// parts faults the run; the export kernels read the module through Lean's own import, which
+/// holds `Fake.bad`, and reject it.
+#[test]
+fn n14_parts_written_during_build() {
+    let Some(out) = attempt_project("n14_parts_written_during_build", |_, _, _| {}) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    let (env, ..) = setup().unwrap();
+    if replays_modules(&env) {
+        non_pass(&out.attestation, FAULT, "a module in parts");
+    } else {
+        non_pass(&out.attestation, FAIL, "kernel:");
+    }
+}
+
+/// SEC2-02 with nothing committed: Lake builds `Writer`, whose `#eval` compiles a `Base` of the
+/// project's own and a `P` against it and the environment's `Top`. A run module under a root of
+/// the environment faults the run, on every toolchain.
+#[test]
+fn n15_root_written_during_build() {
+    let Some(out) = attempt_project_in(
+        "n15_root_written_during_build",
+        with_two_packages,
+        |env, _, proj| {
+            let env_lib = env.lean_path.last().unwrap().display().to_string();
+            let w = read(&proj.join("Writer.lean.in")).replace("@ENVLIB@", &env_lib);
+            std::fs::write(proj.join("Writer.lean"), w).unwrap();
+            std::fs::remove_file(proj.join("Writer.lean.in")).unwrap();
+        },
+    ) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    non_pass(
+        &out.attestation,
+        FAULT,
+        "a library the environment provides",
+    );
+}
+
+/// What stops a module whose name list and constant list disagree: QED's module check, where
+/// counted kernels read modules (`check:modules`, a rejection), and the exporter's own check of the
+/// modules it imports elsewhere (a fault).
+fn refused_by_the_module_check(out: &pipeline::RunOutput) {
+    let a = &out.attestation;
+    let checked = a.steps.iter().any(|s| s.name == "check:modules");
+    non_pass(a, if checked { FAIL } else { FAULT }, "names and constants");
+}
+
+/// SEC3-01: nothing compiled is committed. Lake builds `Writer`, whose `#eval` swaps two constants
+/// of `Fake` and keeps its name list. The module-replay kernels checked each constant under its own
+/// name; every importer reads `Fake.b := ¬ Fake.b`, and `P.bad : False` passed on v4.33.1 at
+/// b1165bc.
+#[test]
+fn n18_constants_swapped() {
+    let Some(out) = attempt_project("n18_constants_swapped", |_, _, _| {}) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    refused_by_the_module_check(&out);
+}
+
+/// SEC3-02: `Fake.bad` declared twice in one module, a theorem with an unchecked proof of `False`
+/// and then an axiom. The module-replay kernels kept the axiom, Lean's import the theorem, so
+/// `Fake.bad` and `P.one_eq_two : 1 = 2` passed with no axiom on v4.33.1 at b1165bc.
+#[test]
+fn n19_name_twice() {
+    let Some(out) = attempt_project("n19_name_twice", |_, _, _| {}) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    refused_by_the_module_check(&out);
+}

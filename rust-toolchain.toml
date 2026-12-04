@@ -1,0 +1,6 @@
+# The compiler for local builds and CI. The images build with the same version from their base
+# image (deploy/*/Dockerfile); scripts/tests/test_pipeline.py fails when the three disagree.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

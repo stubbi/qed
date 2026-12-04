@@ -1,0 +1,62 @@
+{% extends "layout.html" %}
+{% block main %}
+<div class="stack-l">
+<header class="stack">
+  <h1>{% if statement_mode %}Has this been proved already?{% else %}Search{% endif %}</h1>
+  <nav class="modes" aria-label="Kind of search">
+    <a href="/search"{% if !statement_mode %} aria-current="page"{% endif %}>By name or words</a>
+    <a href="/search?mode=statement"{% if statement_mode %} aria-current="page"{% endif %}>By Lean statement</a>
+  </nav>
+  {%- if statement_mode %}
+  <form class="stack" action="/search" method="get">
+    <input type="hidden" name="mode" value="statement">
+    <div>
+      <label for="stmt-in">Lean statement</label>
+      <textarea id="stmt-in" name="statement" rows="4" spellcheck="false" aria-describedby="stmt-hint" placeholder="theorem t (n : ℕ) (h : 0 &lt; n) : 1 ≤ n">{{ statement }}</textarea>
+      <p class="hint" id="stmt-hint">With or without <code>theorem name</code>, without the proof. QED compares it as text with the statements it has verified. The theorem name, the names of bound variables and spellings such as <code>Nat</code> for <code>ℕ</code> do not count. QED does not run Lean on it. So a match is a candidate to read, and no match does not mean the statement is unproved.</p>
+    </div>
+    <p><button class="primary" type="submit">Check</button></p>
+  </form>
+  {%- else %}
+  <form class="sform" role="search" action="/search" method="get">
+    <div class="q">
+      <label class="sr-only" for="sq">Search verified theorems</label>
+      <input id="sq" type="search" name="q" value="{{ q }}" placeholder="A Lean name, part of a statement, or words" autocomplete="off" data-live="results">
+      <button class="primary" type="submit">Search</button>
+    </div>
+    <div class="filters">
+      <div><label for="sp" class="small">Project</label><select id="sp" name="project"><option value="">Any project</option>{% for p in projects %}<option value="{{ p.0 }}"{% if p.0 == project %} selected{% endif %}>{{ p.1 }}</option>{% endfor %}</select></div>
+      <div><label for="sf" class="small">Field</label><select id="sf" name="field"><option value="">Any field</option>{% for f in fields %}<option value="{{ f.0 }}"{% if f.0 == field %} selected{% endif %}>{{ f.1 }}</option>{% endfor %}</select></div>
+      <div><label for="ss" class="small">Status</label><select id="ss" name="status"><option value="">Verified or conditional</option><option value="verified"{% if status == "verified" %} selected{% endif %}>Verified</option><option value="conditional"{% if status == "conditional" %} selected{% endif %}>Conditional</option></select></div>
+    </div>
+  </form>
+  {%- endif %}
+  {%- if !statement_mode %}
+  <p class="small dim">Search matches Lean names in whole or in part (<code>two_le</code>, <code>Nat.Prime</code>), words in statements and docstrings{% if by_meaning %}, and, through PISA's declaration search, statements with a similar meaning{% endif %}. Only theorems QED verified are listed.</p>
+  {%- endif %}
+</header>
+{%- if let Some(f) = found %}
+<section class="section stack" aria-labelledby="h-found">
+  <header><h2 id="h-found">{% if statement_mode %}Answer{% else %}Compared as a Lean statement{% endif %}</h2></header>
+  <p class="answer">{{ f.answer }}</p>
+  {%- if !f.similar.is_empty() %}
+  <h3 class="mt" id="h-similar">Verified theorems with a similar statement</h3>
+  <p class="small dim">Candidates only. QED compared the text, not the types, so one may be about another type or state something else. Read its Lean statement before you rely on it.</p>
+  <ul class="tlist" aria-labelledby="h-similar">{% for row in f.similar %}{% include "parts/row.html" %}{% endfor %}</ul>
+  {%- endif %}
+  {%- if !f.negations.is_empty() %}
+  <h3 class="mt" id="h-negations">Verified theorems that read as the negation of your statement</h3>
+  <p class="small dim">Or your statement reads as the negation of theirs. Candidates only. QED compared the text, not the types, so read each Lean statement before you rely on it.</p>
+  <ul class="tlist" aria-labelledby="h-negations">{% for row in f.negations %}{% include "parts/row.html" %}{% endfor %}</ul>
+  {%- endif %}
+  <p class="small dim">Agents can ask the same with the MCP tool <code>find_statement</code> or <code>POST /api/v1/statements/find</code>.</p>
+</section>
+{%- endif %}
+{%- if !statement_mode %}
+<p class="sr-only" id="results-status" role="status"></p>
+<div id="results">
+{{ results|safe }}
+</div>
+{%- endif %}
+</div>
+{% endblock %}

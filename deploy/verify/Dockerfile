@@ -1,0 +1,110 @@
+# syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+#
+# qed-verify: what every step pod runs (docs/verification.md, "Kubernetes"). It holds the Lean
+# toolchains, the kernels, qed-export and qed-modcheck per toolchain, and qed-verify. Build this
+# private image from the repository root with scripts/build-image.sh:
+#
+#   scripts/build-image.sh verify <full commit> main-<UTC yyyymmddhhmmss>-<7-char commit> load
+#
+# qed-verify reports QED_COMMIT and QED_TAG (`qed-verify --version`); the build stops without them.
+# Unlike qed-web and qed-worker, the image runs on Debian with a shell and git, as uid 65534: the
+# steps run `/bin/sh` and `git`, and step pods run as 65534
+# (docs/decisions/0007-verify-image-runtime.md). The Images workflow publishes it only when one of
+# its own inputs changed (VERIFY_PATHS in .github/workflows/images.yaml). Base images are pinned by
+# the digest of their multi-platform index; move a pin in a commit of its own.
+
+# Bookworm, as the runtime below, so the binary needs no newer glibc than the image has.
+FROM public.ecr.aws/docker/library/rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS verify
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY migrations ./migrations
+ARG QED_COMMIT
+ARG QED_TAG
+# Paths in panic messages do not depend on where the build ran.
+ENV RUSTFLAGS="--remap-path-prefix=/src=/qed --remap-path-prefix=/usr/local/cargo=/cargo" \
+    CARGO_PROFILE_RELEASE_STRIP=debuginfo
+RUN [[ "${QED_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || { echo "set QED_COMMIT to the full commit" >&2; exit 1; }; \
+    [[ "${QED_TAG}" =~ ^main-[0-9]{14}-([0-9a-f]{7})$ && "${QED_COMMIT}" == "${BASH_REMATCH[1]}"* ]] \
+      || { echo "QED_TAG must be main-<UTC yyyymmddhhmmss>-<first 7 characters of QED_COMMIT>" >&2; exit 1; }; \
+    cargo build --locked --release -p qed-verify; \
+    install -D -m 0555 target/release/qed-verify /out/qed-verify
+
+FROM public.ecr.aws/docker/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS debian
+# The snapshot.debian.org time the Debian base was built from, as its
+# /etc/apt/sources.list.d/debian.sources names it. Packages come from that snapshot, so their
+# pinned versions stay available; the build stops when the two disagree. Move the base, the
+# snapshot and the package versions in one commit.
+ARG DEBIAN_SNAPSHOT=20261123T000000Z
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+RUN sources=/etc/apt/sources.list.d/debian.sources; \
+    grep -qx "# http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}" "$sources" \
+      || { echo "DEBIAN_SNAPSHOT is not the snapshot of the base image" >&2; exit 1; }; \
+    sed -i -e "s|^URIs: http://deb.debian.org/\(debian\(-security\)\?\)\$|URIs: http://snapshot.debian.org/archive/\1/${DEBIAN_SNAPSHOT}\nCheck-Valid-Until: no|" "$sources"; \
+    [[ "$(grep -c "^URIs: http://snapshot.debian.org/archive/" "$sources")" == 2 ]] \
+      || { echo "apt does not read the snapshot" >&2; exit 1; }
+
+FROM debian AS lean
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates=20250419~deb12u2 curl=7.88.1-10+deb12u15 git=1:2.39.5-0+deb12u3 \
+      zstd=1.5.4+dfsg2-5 \
+ && rm -rf /var/lib/apt/lists/*
+# Release tarballs, checked against the SHA-256 measured when the pin moved.
+ARG LEAN_4_33_1_SHA256=890afd185370f85666025b883914ab4f4b339136f8c96167b69cfb62aecaf235
+ARG LEAN_4_36_0_SHA256=2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+RUN for v in "4.33.1:${LEAN_4_33_1_SHA256}" "4.36.0:${LEAN_4_36_0_SHA256}"; do \
+      ver="${v%%:*}"; sum="${v##*:}"; \
+      curl -fsSL -o /tmp/lean.tar.zst "https://github.com/leanprover/lean4/releases/download/v${ver}/lean-${ver}-linux.tar.zst"; \
+      echo "${sum}  /tmp/lean.tar.zst" | sha256sum -c -; \
+      mkdir -p "/opt/lean/v${ver}"; tar --zstd -xf /tmp/lean.tar.zst -C "/opt/lean/v${ver}" --strip-components=1; \
+      rm /tmp/lean.tar.zst; \
+    done
+COPY deploy/lean /src/deploy/lean
+# lean4export at v4.33.0 for toolchains before v4.36; lean4lean at the last commit on v4.33.1.
+ARG LEAN4EXPORT_COMMIT=15f6055e299ad5b89345e533cc2192f4cc00f659
+ARG LEAN4LEAN_COMMIT=61ff34ddcc852e9cec61a73f3e688b6b2011b78e
+RUN git clone --quiet https://github.com/leanprover/lean4export /src/lean4export; \
+    git -C /src/lean4export checkout --quiet "${LEAN4EXPORT_COMMIT}"; \
+    PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/build.sh leanprover/lean4:v4.33.1 /opt/qed-export/v4.33.1 /src/lean4export; \
+    PATH="/opt/lean/v4.36.0/bin:$PATH" sh /src/deploy/lean/build.sh leanprover/lean4:v4.36.0 /opt/qed-export/v4.36.0; \
+    rm -rf /src/lean4export
+WORKDIR /opt/lean4lean/v4.33.1
+RUN git clone --quiet https://github.com/digama0/lean4lean .; \
+    git checkout --quiet "${LEAN4LEAN_COMMIT}"; \
+    PATH="/opt/lean/v4.33.1/bin:$PATH" lake build lean4lean; \
+    install -D -m 0755 .lake/build/bin/lean4lean bin/lean4lean; \
+    rm -rf .git
+
+# The core environments (the toolchains alone) and each toolchain's reference table: the local hash
+# of every public constant of its Init, from an export that only the toolchain and qed-export
+# produce. The worker reads them, with the toolchains, from this image's /opt
+# (docs/decisions/0008-environment-images.md).
+FROM lean AS environments
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+COPY --from=verify /out/qed-verify /usr/local/bin/qed-verify
+COPY deploy/verify/environments /opt/qed/environments
+RUN for env in /opt/qed/environments/env-v*-core.json; do \
+      version="${env##*/env-v}"; version="${version%%-*}"; \
+      qed-verify reference --sandbox none --env "$env" --out "/opt/qed/environments/reference-v${version}.json"; \
+    done
+
+FROM debian
+# git and CA certificates for the fetch steps; Debian's /bin/sh runs the steps' scripts.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates=20250419~deb12u2 git=1:2.39.5-0+deb12u3 \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=lean /opt/lean /opt/lean
+COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-export /opt/qed-export/v4.33.1/bin/qed-export
+COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-modcheck /opt/qed-export/v4.33.1/bin/qed-modcheck
+COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-export /opt/qed-export/v4.36.0/bin/qed-export
+COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-modcheck /opt/qed-export/v4.36.0/bin/qed-modcheck
+COPY --from=lean /opt/lean4lean/v4.33.1/bin/lean4lean /opt/lean4lean/v4.33.1/bin/lean4lean
+COPY --from=environments /opt/qed/environments /opt/qed/environments
+COPY --from=verify /out/qed-verify /usr/local/bin/qed-verify
+ENV QED_VERIFY_BIN=/usr/local/bin/qed-verify
+USER 65534:65534
+WORKDIR /work
+ENTRYPOINT ["/usr/local/bin/qed-verify"]

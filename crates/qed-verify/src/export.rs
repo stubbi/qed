@@ -1,0 +1,1450 @@
+//! QED's own reading of a Lean 4 NDJSON export (format 3.x), the trusted half of every verdict.
+//!
+//! An export is written by a process that loaded untrusted compiled modules, so every byte of it is
+//! untrusted. This parser is plain Rust: it checks that every reference points to an entry defined
+//! earlier, that no name is declared twice, and it bounds line length and file size. It then gives
+//! each expression, constant and statement a structural SHA-256:
+//!
+//! * `type_sha256`: the hash of a declaration's type, with binder names and binder kinds left out
+//!   (they do not change what is stated, and the exporter does not keep binder kinds faithfully),
+//!   and universe parameter names, constant names and literals kept;
+//! * `closure_sha256`: a Merkle hash of a constant and everything it refers to, transitively. For a
+//!   theorem only its statement counts (its proof is irrelevant to what it states); for a definition
+//!   its value counts too; an inductive type counts with its constructors and recursors;
+//! * `statement_sha256`: what a theorem states, in its environment: its universe parameters, its type
+//!   and the closure hashes of the constants its type mentions. Two declarations with the same
+//!   statement hash state the same proposition about the same definitions.
+//!
+//! The axioms of a declaration are the `axiom` declarations reachable from it through types and
+//! values, as Lean's `collectAxioms` computes them.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{BufRead, BufReader, Read, Write};
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub type Hash = [u8; 32];
+
+pub const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
+
+/// Bounds on what a parse accepts.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_bytes: u64,
+    pub max_line_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_bytes: 16 << 30,
+            max_line_bytes: 64 << 20,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExportError {
+    #[error("line {line}: {msg}")]
+    Malformed { line: u64, msg: String },
+    #[error("the export is larger than {0} bytes")]
+    TooLarge(u64),
+    #[error("line {0} is longer than the limit")]
+    LineTooLong(u64),
+    #[error("reading the export: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Meta {
+    pub exporter: String,
+    pub exporter_version: String,
+    pub format_version: String,
+    pub lean_version: String,
+    pub lean_githash: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Kind {
+    Axiom,
+    Def,
+    Thm,
+    Opaque,
+    Quot,
+    Inductive,
+    Ctor,
+    Rec,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Axiom => "axiom",
+            Kind::Def => "def",
+            Kind::Thm => "theorem",
+            Kind::Opaque => "opaque",
+            Kind::Quot => "quot",
+            Kind::Inductive => "inductive",
+            Kind::Ctor => "constructor",
+            Kind::Rec => "recursor",
+        }
+    }
+}
+
+/// An expression of the export, by the indices of its parts: what the reference walk and
+/// [`crate::pretty`] read. Binder kinds and names are kept for display only; hashes leave them out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Expr {
+    BVar(u32),
+    /// A level index.
+    Sort(u32),
+    /// A name index. Universe arguments are in the hash only.
+    Const(u32),
+    App(u32, u32),
+    /// `lam` or `forallE`: binder kind (0 default, 1 implicit, 2 strict implicit, 3 instance), name,
+    /// type and body.
+    Binder {
+        lam: bool,
+        bi: u8,
+        name: u32,
+        ty: u32,
+        body: u32,
+    },
+    /// Type, value and body; the name is in [`Export::let_names`], to keep this enum small.
+    Let(u32, u32, u32),
+    /// The structure's name, the field index (from 0), the structure value.
+    Proj(u32, u32, u32),
+    /// An index into [`Export::literals`].
+    NatLit(u32),
+    StrLit(u32),
+    MData(u32),
+}
+
+/// A universe level of the export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Level {
+    Zero,
+    Succ(u32),
+    Max(u32, u32),
+    IMax(u32, u32),
+    /// A name index.
+    Param(u32),
+}
+
+/// One constant of the export.
+#[derive(Debug, Clone)]
+pub struct Const {
+    pub name: String,
+    pub kind: Kind,
+    pub level_params: Vec<String>,
+    ty: u32,
+    value: Option<u32>,
+    /// Recursor rule right-hand sides, with their constructor names and field counts.
+    rules: Vec<(String, u64, u32)>,
+    /// Index of the inductive block this constant belongs to, if any.
+    pub block: Option<usize>,
+    /// Numbers that identify inductive types, constructors and recursors (params, indices, …).
+    shape: Vec<u64>,
+    /// For a definition: its safety (`safe`, `partial`, `unsafe`); for others empty.
+    pub safety: String,
+    pub is_unsafe: bool,
+    /// The line of the export the constant is declared on.
+    pub line: u64,
+}
+
+/// A parsed, hashed export.
+pub struct Export {
+    pub meta: Meta,
+    names: Vec<String>,
+    levels: Vec<Level>,
+    exprs: Vec<Expr>,
+    literals: Vec<String>,
+    let_names: HashMap<u32, u32>,
+    expr_hash: Vec<Hash>,
+    pub consts: Vec<Const>,
+    by_name: HashMap<String, usize>,
+    blocks: Vec<Vec<usize>>,
+    /// SHA-256 of the file and its size.
+    pub sha256: String,
+    pub bytes: u64,
+    analysis: Analysis,
+}
+
+#[derive(Default)]
+struct Analysis {
+    type_refs: Vec<Vec<usize>>,
+    value_refs: Vec<Vec<usize>>,
+    closure: Vec<Hash>,
+    axioms: Vec<Vec<usize>>,
+}
+
+fn h(parts: &[&[u8]]) -> Hash {
+    let mut s = Sha256::new();
+    for p in parts {
+        s.update(p);
+    }
+    s.finalize().into()
+}
+
+fn lp(bytes: &[u8]) -> Vec<u8> {
+    let mut v = (bytes.len() as u64).to_be_bytes().to_vec();
+    v.extend_from_slice(bytes);
+    v
+}
+
+fn bi_byte(s: &str) -> Option<u8> {
+    Some(match s {
+        "default" => 0,
+        "implicit" => 1,
+        "strictImplicit" => 2,
+        "instImplicit" => 3,
+        _ => return None,
+    })
+}
+
+struct Parser {
+    line: u64,
+}
+
+impl Parser {
+    fn err<T>(&self, msg: impl Into<String>) -> Result<T, ExportError> {
+        Err(ExportError::Malformed {
+            line: self.line,
+            msg: msg.into(),
+        })
+    }
+
+    fn u(&self, v: &Value, what: &str) -> Result<u64, ExportError> {
+        match v.as_u64() {
+            Some(x) => Ok(x),
+            None => self.err(format!("{what} is not a non-negative integer")),
+        }
+    }
+
+    fn idx(&self, v: &Value, len: usize, what: &str) -> Result<u32, ExportError> {
+        let x = self.u(v, what)?;
+        if (x as usize) < len && x <= u32::MAX as u64 {
+            Ok(x as u32)
+        } else {
+            self.err(format!(
+                "{what} {x} refers to an entry not defined before it"
+            ))
+        }
+    }
+
+    fn b(&self, v: &Value, what: &str) -> Result<bool, ExportError> {
+        match v.as_bool() {
+            Some(x) => Ok(x),
+            None => self.err(format!("{what} is not a boolean")),
+        }
+    }
+}
+
+impl Export {
+    /// Parse and hash an export read from `r`.
+    pub fn parse<R: Read>(r: R, limits: Limits) -> Result<Export, ExportError> {
+        let mut reader = BufReader::with_capacity(1 << 20, r);
+        let mut file_hash = Sha256::new();
+        let mut total: u64 = 0;
+        let mut p = Parser { line: 0 };
+        let mut names: Vec<String> = vec![String::new()];
+        let mut level_hash: Vec<Hash> = vec![h(&[&[0x10]])];
+        let mut levels: Vec<Level> = vec![Level::Zero];
+        let mut exprs: Vec<Expr> = Vec::new();
+        let mut literals: Vec<String> = Vec::new();
+        let mut let_names: HashMap<u32, u32> = HashMap::new();
+        let mut expr_hash: Vec<Hash> = Vec::new();
+        let mut consts: Vec<Const> = Vec::new();
+        let mut by_name: HashMap<String, usize> = HashMap::new();
+        let mut blocks: Vec<Vec<usize>> = Vec::new();
+        let mut meta: Option<Meta> = None;
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            buf.clear();
+            let n = read_line_bounded(&mut reader, &mut buf, limits.max_line_bytes).map_err(
+                |e| match e {
+                    LineError::TooLong => ExportError::LineTooLong(p.line + 1),
+                    LineError::Io(e) => ExportError::Io(e),
+                },
+            )?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > limits.max_bytes {
+                return Err(ExportError::TooLarge(limits.max_bytes));
+            }
+            file_hash.update(&buf);
+            p.line += 1;
+            let text = match std::str::from_utf8(&buf) {
+                Ok(t) => t.trim_end_matches(['\n', '\r']),
+                Err(_) => return p.err("not UTF-8"),
+            };
+            if text.is_empty() {
+                return p.err("empty line");
+            }
+            let v: Value = match serde_json::from_str(text) {
+                Ok(v) => v,
+                Err(e) => return p.err(format!("not JSON: {e}")),
+            };
+            let Value::Object(obj) = &v else {
+                return p.err("not a JSON object");
+            };
+            if p.line == 1 {
+                let m = &v["meta"];
+                if !m.is_object() {
+                    return p.err("the first line is not the meta object");
+                }
+                meta = Some(Meta {
+                    exporter: m["exporter"]["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    exporter_version: m["exporter"]["version"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    format_version: m["format"]["version"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    lean_version: m["lean"]["version"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    lean_githash: m["lean"]["githash"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                });
+                let fv = meta
+                    .as_ref()
+                    .map(|m| m.format_version.clone())
+                    .unwrap_or_default();
+                if !fv.starts_with("3.") {
+                    return p.err(format!("export format {fv:?} is not 3.x"));
+                }
+                continue;
+            }
+            if let Some(i) = obj.get("in") {
+                let i = p.u(i, "name index")?;
+                if i as usize != names.len() {
+                    return p.err(format!(
+                        "name index {i} is not the next one ({})",
+                        names.len()
+                    ));
+                }
+                let full = if let Some(s) = obj.get("str") {
+                    let pre = p.idx(&s["pre"], names.len(), "name prefix")?;
+                    let Some(part) = s["str"].as_str() else {
+                        return p.err("name part is not a string");
+                    };
+                    join_name(&names[pre as usize], &escape_part(part))
+                } else if let Some(s) = obj.get("num") {
+                    let pre = p.idx(&s["pre"], names.len(), "name prefix")?;
+                    let k = p.u(&s["i"], "name number")?;
+                    join_name(&names[pre as usize], &k.to_string())
+                } else {
+                    return p.err("a name entry is neither str nor num");
+                };
+                names.push(full);
+                continue;
+            }
+            if let Some(i) = obj.get("il") {
+                let i = p.u(i, "level index")?;
+                if i as usize != level_hash.len() {
+                    return p.err(format!(
+                        "level index {i} is not the next one ({})",
+                        level_hash.len()
+                    ));
+                }
+                let n = level_hash.len();
+                let (hash, level) = if let Some(x) = obj.get("succ") {
+                    let a = p.idx(x, n, "level")?;
+                    (h(&[&[0x11], &level_hash[a as usize]]), Level::Succ(a))
+                } else if let Some(x) = obj.get("max").or_else(|| obj.get("imax")) {
+                    let is_max = obj.contains_key("max");
+                    let (Some(a), Some(b)) = (x.get(0), x.get(1)) else {
+                        return p.err("max/imax needs two levels");
+                    };
+                    let (a, b) = (p.idx(a, n, "level")?, p.idx(b, n, "level")?);
+                    let tag: u8 = if is_max { 0x12 } else { 0x13 };
+                    let level = if is_max {
+                        Level::Max(a, b)
+                    } else {
+                        Level::IMax(a, b)
+                    };
+                    (
+                        h(&[&[tag], &level_hash[a as usize], &level_hash[b as usize]]),
+                        level,
+                    )
+                } else if let Some(x) = obj.get("param") {
+                    let nm = p.idx(x, names.len(), "level parameter name")?;
+                    (
+                        h(&[&[0x14], &lp(names[nm as usize].as_bytes())]),
+                        Level::Param(nm),
+                    )
+                } else {
+                    return p.err("unknown level entry");
+                };
+                level_hash.push(hash);
+                levels.push(level);
+                continue;
+            }
+            if let Some(i) = obj.get("ie") {
+                let i = p.u(i, "expression index")?;
+                if i as usize != exprs.len() {
+                    return p.err(format!(
+                        "expression index {i} is not the next one ({})",
+                        exprs.len()
+                    ));
+                }
+                let n = exprs.len();
+                let (e, hash) =
+                    parse_expr(&p, obj, n, &names, &level_hash, &expr_hash, &mut literals)?;
+                if matches!(e, Expr::Let(..))
+                    && let Some(nm) = obj.get("letE").map(|x| &x["name"])
+                {
+                    let_names.insert(n as u32, p.idx(nm, names.len(), "let name")?);
+                }
+                exprs.push(e);
+                expr_hash.push(hash);
+                continue;
+            }
+            // A declaration.
+            let line = p.line;
+            let mut new_consts: Vec<Const> = Vec::new();
+            let mk = |p: &Parser, d: &Value, kind: Kind| -> Result<Const, ExportError> {
+                let name = p.idx(&d["name"], names.len(), "declaration name")?;
+                let Some(lps) = d["levelParams"].as_array() else {
+                    return p.err("levelParams is not an array");
+                };
+                let mut level_params = Vec::new();
+                for l in lps {
+                    level_params
+                        .push(names[p.idx(l, names.len(), "level parameter")? as usize].clone());
+                }
+                let ty = p.idx(&d["type"], exprs.len(), "type")?;
+                Ok(Const {
+                    name: names[name as usize].clone(),
+                    kind,
+                    level_params,
+                    ty,
+                    value: None,
+                    rules: vec![],
+                    block: None,
+                    shape: vec![],
+                    safety: String::new(),
+                    is_unsafe: false,
+                    line,
+                })
+            };
+            if let Some(d) = obj.get("axiom") {
+                let mut c = mk(&p, d, Kind::Axiom)?;
+                c.is_unsafe = p.b(&d["isUnsafe"], "isUnsafe")?;
+                new_consts.push(c);
+            } else if let Some(d) = obj.get("def") {
+                let mut c = mk(&p, d, Kind::Def)?;
+                c.value = Some(p.idx(&d["value"], exprs.len(), "value")?);
+                c.safety = d["safety"].as_str().unwrap_or_default().to_string();
+                if !matches!(c.safety.as_str(), "safe" | "partial" | "unsafe") {
+                    return p.err("unknown definition safety");
+                }
+                c.is_unsafe = c.safety == "unsafe";
+                new_consts.push(c);
+            } else if let Some(d) = obj.get("thm") {
+                let mut c = mk(&p, d, Kind::Thm)?;
+                c.value = Some(p.idx(&d["value"], exprs.len(), "value")?);
+                new_consts.push(c);
+            } else if let Some(d) = obj.get("opaque") {
+                let mut c = mk(&p, d, Kind::Opaque)?;
+                c.value = Some(p.idx(&d["value"], exprs.len(), "value")?);
+                c.is_unsafe = p.b(&d["isUnsafe"], "isUnsafe")?;
+                new_consts.push(c);
+            } else if let Some(d) = obj.get("quot") {
+                let mut c = mk(&p, d, Kind::Quot)?;
+                c.shape = vec![match d["kind"].as_str() {
+                    Some("type") => 0,
+                    Some("ctor") => 1,
+                    Some("lift") => 2,
+                    Some("ind") => 3,
+                    _ => return p.err("unknown quot kind"),
+                }];
+                new_consts.push(c);
+            } else if let Some(d) = obj.get("inductive") {
+                let block = blocks.len();
+                let empty = vec![];
+                for t in d["types"].as_array().unwrap_or(&empty) {
+                    let mut c = mk(&p, t, Kind::Inductive)?;
+                    c.shape = vec![
+                        p.u(&t["numParams"], "numParams")?,
+                        p.u(&t["numIndices"], "numIndices")?,
+                        p.u(&t["numNested"], "numNested")?,
+                        p.b(&t["isRec"], "isRec")? as u64,
+                        p.b(&t["isReflexive"], "isReflexive")? as u64,
+                    ];
+                    c.is_unsafe = p.b(&t["isUnsafe"], "isUnsafe")?;
+                    for ctor in t["ctors"].as_array().unwrap_or(&empty) {
+                        let n = p.idx(ctor, names.len(), "constructor name")?;
+                        c.rules.push((names[n as usize].clone(), 0, 0));
+                    }
+                    c.block = Some(block);
+                    new_consts.push(c);
+                }
+                for t in d["ctors"].as_array().unwrap_or(&empty) {
+                    let mut c = mk(&p, t, Kind::Ctor)?;
+                    c.shape = vec![
+                        p.u(&t["cidx"], "cidx")?,
+                        p.u(&t["numParams"], "numParams")?,
+                        p.u(&t["numFields"], "numFields")?,
+                    ];
+                    c.is_unsafe = p.b(&t["isUnsafe"], "isUnsafe")?;
+                    let induct = p.idx(&t["induct"], names.len(), "constructor's type")?;
+                    c.rules.push((names[induct as usize].clone(), 0, 0));
+                    c.block = Some(block);
+                    new_consts.push(c);
+                }
+                for t in d["recs"].as_array().unwrap_or(&empty) {
+                    let mut c = mk(&p, t, Kind::Rec)?;
+                    c.shape = vec![
+                        p.u(&t["numParams"], "numParams")?,
+                        p.u(&t["numIndices"], "numIndices")?,
+                        p.u(&t["numMotives"], "numMotives")?,
+                        p.u(&t["numMinors"], "numMinors")?,
+                        p.b(&t["k"], "k")? as u64,
+                    ];
+                    c.is_unsafe = p.b(&t["isUnsafe"], "isUnsafe")?;
+                    for r in t["rules"].as_array().unwrap_or(&empty) {
+                        let ctor = p.idx(&r["ctor"], names.len(), "rule constructor")?;
+                        let nf = p.u(&r["nfields"], "nfields")?;
+                        let rhs = p.idx(&r["rhs"], exprs.len(), "rule rhs")?;
+                        c.rules.push((names[ctor as usize].clone(), nf, rhs));
+                    }
+                    c.block = Some(block);
+                    new_consts.push(c);
+                }
+                if new_consts.is_empty() {
+                    return p.err("an inductive declaration with no types");
+                }
+                blocks.push(vec![]);
+            } else {
+                return p.err("unknown entry");
+            }
+            for c in new_consts {
+                if by_name.contains_key(&c.name) {
+                    return p.err(format!("{} is declared twice", c.name));
+                }
+                let i = consts.len();
+                if let Some(b) = c.block {
+                    blocks[b].push(i);
+                }
+                by_name.insert(c.name.clone(), i);
+                consts.push(c);
+            }
+        }
+        let Some(meta) = meta else {
+            return Err(ExportError::Malformed {
+                line: 0,
+                msg: "empty export".into(),
+            });
+        };
+        let mut e = Export {
+            meta,
+            names,
+            levels,
+            exprs,
+            literals,
+            let_names,
+            expr_hash,
+            consts,
+            by_name,
+            blocks,
+            sha256: hex::encode(file_hash.finalize()),
+            bytes: total,
+            analysis: Analysis::default(),
+        };
+        e.analyze()
+            .map_err(|msg| ExportError::Malformed { line: 0, msg })?;
+        Ok(e)
+    }
+
+    pub(crate) fn expr(&self, e: u32) -> &Expr {
+        &self.exprs[e as usize]
+    }
+
+    pub(crate) fn level(&self, l: u32) -> &Level {
+        &self.levels[l as usize]
+    }
+
+    pub(crate) fn name_str(&self, n: u32) -> &str {
+        &self.names[n as usize]
+    }
+
+    pub(crate) fn let_name(&self, e: u32) -> Option<u32> {
+        self.let_names.get(&e).copied()
+    }
+
+    pub(crate) fn literal(&self, k: u32) -> &str {
+        &self.literals[k as usize]
+    }
+
+    /// The root expression of constant `i`'s type.
+    pub(crate) fn type_root(&self, i: usize) -> u32 {
+        self.consts[i].ty
+    }
+
+    /// The root expression of constant `i`'s value, for a definition, theorem or opaque.
+    pub(crate) fn value_root(&self, i: usize) -> Option<u32> {
+        self.consts[i].value
+    }
+
+    /// The type of the constant called `name`, when the export declares it.
+    pub(crate) fn const_type_by_name(&self, name: &str) -> Option<u32> {
+        self.by_name.get(name).map(|&i| self.consts[i].ty)
+    }
+
+    pub fn find(&self, name: &str) -> Option<&Const> {
+        self.by_name.get(name).map(|&i| &self.consts[i])
+    }
+
+    pub fn index_of(&self, name: &str) -> Option<usize> {
+        self.by_name.get(name).copied()
+    }
+
+    pub fn type_hash(&self, c: &Const) -> Hash {
+        self.expr_hash[c.ty as usize]
+    }
+
+    pub fn value_hash(&self, c: &Const) -> Option<Hash> {
+        c.value.map(|v| self.expr_hash[v as usize])
+    }
+
+    fn a(&self) -> &Analysis {
+        &self.analysis
+    }
+
+    pub fn closure_hash(&self, i: usize) -> Hash {
+        self.a().closure[i]
+    }
+
+    /// What declaration `i` states (see the module documentation).
+    pub fn statement_hash(&self, i: usize) -> Hash {
+        let c = &self.consts[i];
+        self.statement_hash_of(&c.level_params, self.type_hash(c), &self.a().type_refs[i])
+    }
+
+    fn statement_hash_of(&self, lps: &[String], ty: Hash, refs: &[usize]) -> Hash {
+        let mut s = Sha256::new();
+        s.update(b"qed-statement/v1");
+        s.update((lps.len() as u64).to_be_bytes());
+        for l in lps {
+            s.update(lp(l.as_bytes()));
+        }
+        s.update(ty);
+        let mut sorted: Vec<&usize> = refs.iter().collect();
+        sorted.sort_by(|a, b| self.consts[**a].name.cmp(&self.consts[**b].name));
+        for r in sorted {
+            s.update(lp(self.consts[*r].name.as_bytes()));
+            s.update(self.a().closure[*r]);
+        }
+        s.finalize().into()
+    }
+
+    /// The lines of the declarations that rest on an axiom outside `permitted`, and how many
+    /// declarations that is. Such a declaration's dependents rest on it too, and an inductive block
+    /// shares its axioms, so leaving out these lines ([`copy_without_lines`]) leaves a closed
+    /// export. Name, level and expression lines all stay.
+    pub fn resting_outside(&self, permitted: &[&str]) -> (BTreeSet<u64>, usize) {
+        let a = self.a();
+        let mut lines: BTreeSet<u64> = BTreeSet::new();
+        let mut declarations = 0;
+        for (i, c) in self.consts.iter().enumerate() {
+            if a.axioms[i]
+                .iter()
+                .any(|&j| !permitted.contains(&self.consts[j].name.as_str()))
+            {
+                lines.insert(c.line);
+                declarations += 1;
+            }
+        }
+        (lines, declarations)
+    }
+
+    /// The axioms declaration `i` depends on, sorted by name.
+    pub fn axioms(&self, i: usize) -> Vec<String> {
+        let mut v: Vec<String> = self.a().axioms[i]
+            .iter()
+            .map(|&j| self.consts[j].name.clone())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Constants the type and value of `i` mention directly, sorted by name.
+    pub fn uses(&self, i: usize) -> Vec<String> {
+        let a = self.a();
+        let set: BTreeSet<String> = a.type_refs[i]
+            .iter()
+            .chain(a.value_refs[i].iter())
+            .map(|&j| self.consts[j].name.clone())
+            .collect();
+        set.into_iter().collect()
+    }
+
+    /// Constants the type of `i` mentions directly.
+    pub fn uses_in_type(&self, i: usize) -> Vec<usize> {
+        self.a().type_refs[i].clone()
+    }
+
+    /// Hash of `Not t` as the export would write it, for disproofs.
+    pub fn not_of(&self, ty: Hash) -> Hash {
+        let not_const = h(&[&[0x22], &lp(b"Not"), &0u64.to_be_bytes()]);
+        h(&[&[0x23], &not_const, &ty])
+    }
+
+    /// Hash of the constant `name` applied to its own universe parameters, as a statement `Hj` names it.
+    pub fn const_expr_hash(&self, name: &str, lps: &[String]) -> Hash {
+        let mut s = Sha256::new();
+        s.update([0x22]);
+        s.update(lp(name.as_bytes()));
+        s.update((lps.len() as u64).to_be_bytes());
+        for l in lps {
+            s.update(h(&[&[0x14], &lp(l.as_bytes())]));
+        }
+        s.finalize().into()
+    }
+
+    fn collect_refs(
+        &self,
+        roots: &[u32],
+        self_block: Option<usize>,
+        me: usize,
+    ) -> Result<Vec<usize>, String> {
+        let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut stack: Vec<u32> = roots.to_vec();
+        let mut out: BTreeSet<usize> = BTreeSet::new();
+        while let Some(e) = stack.pop() {
+            if !seen.insert(e) {
+                continue;
+            }
+            match &self.exprs[e as usize] {
+                Expr::BVar(_) | Expr::Sort(_) | Expr::NatLit(_) | Expr::StrLit(_) => {}
+                Expr::Const(n) => {
+                    let name = &self.names[*n as usize];
+                    let Some(&j) = self.by_name.get(name) else {
+                        return Err(format!(
+                            "{} refers to {name}, which the export does not declare",
+                            self.consts[me].name
+                        ));
+                    };
+                    if j != me && (self_block.is_none() || self.consts[j].block != self_block) {
+                        out.insert(j);
+                    }
+                }
+                Expr::App(a, b) | Expr::Binder { ty: a, body: b, .. } => {
+                    stack.push(*a);
+                    stack.push(*b);
+                }
+                Expr::Let(a, b, c) => {
+                    stack.push(*a);
+                    stack.push(*b);
+                    stack.push(*c);
+                }
+                Expr::Proj(t, _, s) => {
+                    let name = &self.names[*t as usize];
+                    let Some(&j) = self.by_name.get(name) else {
+                        return Err(format!(
+                            "{} projects from {name}, which the export does not declare",
+                            self.consts[me].name
+                        ));
+                    };
+                    if j != me && (self_block.is_none() || self.consts[j].block != self_block) {
+                        out.insert(j);
+                    }
+                    stack.push(*s);
+                }
+                Expr::MData(x) => stack.push(*x),
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    fn analyze(&mut self) -> Result<(), String> {
+        let n = self.consts.len();
+        let mut type_refs = Vec::with_capacity(n);
+        let mut value_refs = Vec::with_capacity(n);
+        for i in 0..n {
+            let c = &self.consts[i];
+            type_refs.push(self.collect_refs(&[c.ty], c.block, i)?);
+            let mut vroots: Vec<u32> = c.value.into_iter().collect();
+            if c.kind == Kind::Rec {
+                vroots.extend(c.rules.iter().map(|r| r.2));
+            }
+            value_refs.push(self.collect_refs(&vroots, c.block, i)?);
+            // Constructor-of and type-of links inside a block are by name; check they exist.
+            for (nm, _, _) in &c.rules {
+                if !self.by_name.contains_key(nm) {
+                    return Err(format!(
+                        "{} names {nm}, which the export does not declare",
+                        c.name
+                    ));
+                }
+            }
+        }
+        // Nodes: an inductive block is one node; every other constant is its own node.
+        let nnodes = n + self.blocks.len();
+        let node_of = |i: usize| self.consts[i].block.map(|b| n + b).unwrap_or(i);
+        let mut members: Vec<Vec<usize>> = vec![vec![]; nnodes];
+        for i in 0..n {
+            members[node_of(i)].push(i);
+        }
+        let mut adj: Vec<Vec<usize>> = vec![vec![]; nnodes];
+        for (node, ms) in members.iter().enumerate() {
+            let mut out: BTreeSet<usize> = BTreeSet::new();
+            for &i in ms {
+                for &r in type_refs[i].iter().chain(value_refs[i].iter()) {
+                    out.insert(node_of(r));
+                }
+            }
+            adj[node] = out.into_iter().collect();
+        }
+        // Strongly connected components (Tarjan, iterative), emitted dependencies first. Only
+        // `partial` and `unsafe` definitions refer to each other in a cycle; the kernels judge them.
+        let sccs = tarjan(&adj, &members);
+        let mut closure: Vec<Hash> = vec![[0; 32]; n];
+        let mut node_axioms: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nnodes];
+        let mut axioms: Vec<Vec<usize>> = vec![vec![]; n];
+        let mut comp_of: Vec<usize> = vec![usize::MAX; nnodes];
+        for (k, scc) in sccs.iter().enumerate() {
+            for &node in scc {
+                comp_of[node] = k;
+            }
+        }
+        for (k, scc) in sccs.iter().enumerate() {
+            let inside: BTreeSet<usize> = scc
+                .iter()
+                .flat_map(|&nd| members[nd].iter().copied())
+                .collect();
+            let mut ax: BTreeSet<usize> = BTreeSet::new();
+            for &node in scc {
+                for &i in &members[node] {
+                    if self.consts[i].kind == Kind::Axiom {
+                        ax.insert(i);
+                    }
+                }
+                for &r in &adj[node] {
+                    if comp_of[r] != k {
+                        ax.extend(node_axioms[r].iter().copied());
+                    }
+                }
+            }
+            let mut sorted: Vec<usize> = scc.clone();
+            sorted.sort_by(|a, b| {
+                self.consts[members[*a][0]]
+                    .name
+                    .cmp(&self.consts[members[*b][0]].name)
+            });
+            let hashes: Vec<Hash> = sorted
+                .iter()
+                .map(|&node| {
+                    self.node_hash(
+                        node,
+                        n,
+                        &members[node],
+                        &type_refs,
+                        &value_refs,
+                        &closure,
+                        &inside,
+                    )
+                })
+                .collect();
+            let cyclic = scc.len() > 1 || adj[scc[0]].contains(&scc[0]);
+            let scc_hash = if cyclic {
+                let mut s = Sha256::new();
+                s.update(b"c-scc");
+                for hsh in &hashes {
+                    s.update(hsh);
+                }
+                Some(<Hash>::from(s.finalize()))
+            } else {
+                None
+            };
+            for (node, hsh) in sorted.iter().zip(hashes.iter()) {
+                for &i in &members[*node] {
+                    let base = match scc_hash {
+                        Some(sh) => h(&[b"c-scc-member", &lp(self.consts[i].name.as_bytes()), &sh]),
+                        None => *hsh,
+                    };
+                    closure[i] = if self.consts[i].block.is_some() {
+                        h(&[b"c-ind-member", &lp(self.consts[i].name.as_bytes()), &base])
+                    } else {
+                        base
+                    };
+                    axioms[i] = ax.iter().copied().collect();
+                }
+            }
+            for &node in scc {
+                node_axioms[node] = ax.clone();
+            }
+        }
+        self.analysis = Analysis {
+            type_refs,
+            value_refs,
+            closure,
+            axioms,
+        };
+        Ok(())
+    }
+
+    /// A declaration's own content: kind, name, universe parameters, type, value (not a theorem's
+    /// proof), and an inductive block's shape, constructors and recursor rules, with the constants
+    /// it mentions by name only. Unlike [`Export::closure_hash`] it does not follow references.
+    pub fn local_hash(&self, i: usize) -> Hash {
+        let n = self.consts.len();
+        let members: Vec<usize> = match self.consts[i].block {
+            Some(b) => self.blocks[b].clone(),
+            None => vec![i],
+        };
+        let node = self.consts[i].block.map(|b| n + b).unwrap_or(i);
+        let empty: Vec<Vec<usize>> = vec![vec![]; n];
+        let none = BTreeSet::new();
+        let base = self.node_hash(node, n, &members, &empty, &empty, &[], &none);
+        h(&[b"local", &lp(self.consts[i].name.as_bytes()), &base])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn node_hash(
+        &self,
+        node: usize,
+        n: usize,
+        members: &[usize],
+        type_refs: &[Vec<usize>],
+        value_refs: &[Vec<usize>],
+        closure: &[Hash],
+        inside: &BTreeSet<usize>,
+    ) -> Hash {
+        let mut s = Sha256::new();
+        let mut ext: BTreeMap<String, Hash> = BTreeMap::new();
+        let block = node >= n;
+        s.update(if block {
+            b"c-ind".as_slice()
+        } else {
+            b"c-decl".as_slice()
+        });
+        for &i in members {
+            let c = &self.consts[i];
+            s.update([c.kind as u8]);
+            s.update(lp(c.name.as_bytes()));
+            s.update((c.level_params.len() as u64).to_be_bytes());
+            for l in &c.level_params {
+                s.update(lp(l.as_bytes()));
+            }
+            s.update(self.expr_hash[c.ty as usize]);
+            s.update([c.is_unsafe as u8]);
+            s.update(lp(c.safety.as_bytes()));
+            for x in &c.shape {
+                s.update(x.to_be_bytes());
+            }
+            for (nm, nf, rhs) in &c.rules {
+                s.update(lp(nm.as_bytes()));
+                s.update(nf.to_be_bytes());
+                if c.kind == Kind::Rec {
+                    s.update(self.expr_hash[*rhs as usize]);
+                }
+            }
+            // A theorem's proof does not change what it states; everything else's value does.
+            let count_value = c.kind != Kind::Thm;
+            if count_value && let Some(v) = c.value {
+                s.update(self.expr_hash[v as usize]);
+            }
+            let refh = |r: usize| {
+                if inside.contains(&r) {
+                    h(&[b"c-scc-internal"])
+                } else {
+                    closure[r]
+                }
+            };
+            for &r in &type_refs[i] {
+                ext.insert(self.consts[r].name.clone(), refh(r));
+            }
+            if count_value {
+                for &r in &value_refs[i] {
+                    ext.insert(self.consts[r].name.clone(), refh(r));
+                }
+            }
+        }
+        for (name, hash) in ext {
+            s.update(lp(name.as_bytes()));
+            s.update(hash);
+        }
+        s.finalize().into()
+    }
+
+    pub fn names_count(&self) -> usize {
+        self.names.len()
+    }
+
+    pub fn exprs_count(&self) -> usize {
+        self.exprs.len()
+    }
+
+    pub fn levels_count(&self) -> usize {
+        self.levels.len()
+    }
+
+    /// The local hash of every constant, by name, for a reference file.
+    pub fn local_table(&self) -> BTreeMap<String, String> {
+        (0..self.consts.len())
+            .map(|i| (self.consts[i].name.clone(), hex::encode(self.local_hash(i))))
+            .collect()
+    }
+}
+
+/// Strongly connected components of the nodes that have members, dependencies first.
+fn tarjan(adj: &[Vec<usize>], members: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let n = adj.len();
+    let mut index = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut next = 0usize;
+    for root in 0..n {
+        if index[root] != usize::MAX || members[root].is_empty() {
+            continue;
+        }
+        let mut call: Vec<(usize, usize)> = vec![(root, 0)];
+        index[root] = next;
+        low[root] = next;
+        next += 1;
+        stack.push(root);
+        on_stack[root] = true;
+        while let Some(&mut (v, ref mut pos)) = call.last_mut() {
+            if *pos < adj[v].len() {
+                let w = adj[v][*pos];
+                *pos += 1;
+                if index[w] == usize::MAX {
+                    index[w] = next;
+                    low[w] = next;
+                    next += 1;
+                    stack.push(w);
+                    on_stack[w] = true;
+                    call.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+            } else {
+                call.pop();
+                if let Some(&(u, _)) = call.last() {
+                    low[u] = low[u].min(low[v]);
+                }
+                if low[v] == index[v] {
+                    let mut comp = Vec::new();
+                    while let Some(w) = stack.pop() {
+                        on_stack[w] = false;
+                        comp.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    out.push(comp);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_expr(
+    p: &Parser,
+    obj: &serde_json::Map<String, Value>,
+    n: usize,
+    names: &[String],
+    level_hash: &[Hash],
+    expr_hash: &[Hash],
+    literals: &mut Vec<String>,
+) -> Result<(Expr, Hash), ExportError> {
+    let name_at =
+        |v: &Value, what: &str| -> Result<u32, ExportError> { p.idx(v, names.len(), what) };
+    if let Some(x) = obj.get("bvar") {
+        let k = p.u(x, "bvar")?;
+        let Ok(i) = u32::try_from(k) else {
+            return p.err("bvar index too large");
+        };
+        return Ok((Expr::BVar(i), h(&[&[0x20], &k.to_be_bytes()])));
+    }
+    if let Some(x) = obj.get("sort") {
+        let l = p.idx(x, level_hash.len(), "sort level")?;
+        return Ok((Expr::Sort(l), h(&[&[0x21], &level_hash[l as usize]])));
+    }
+    if let Some(x) = obj.get("const") {
+        let nm = name_at(&x["name"], "constant name")?;
+        let Some(us) = x["us"].as_array() else {
+            return p.err("const us is not an array");
+        };
+        let mut s = Sha256::new();
+        s.update([0x22]);
+        s.update(lp(names[nm as usize].as_bytes()));
+        s.update((us.len() as u64).to_be_bytes());
+        for u in us {
+            let l = p.idx(u, level_hash.len(), "universe")?;
+            s.update(level_hash[l as usize]);
+        }
+        return Ok((Expr::Const(nm), s.finalize().into()));
+    }
+    if let Some(x) = obj.get("app") {
+        let f = p.idx(&x["fn"], n, "app fn")?;
+        let a = p.idx(&x["arg"], n, "app arg")?;
+        return Ok((
+            Expr::App(f, a),
+            h(&[&[0x23], &expr_hash[f as usize], &expr_hash[a as usize]]),
+        ));
+    }
+    for (key, tag) in [("lam", 0x24u8), ("forallE", 0x25u8)] {
+        if let Some(x) = obj.get(key) {
+            let name = name_at(&x["name"], "binder name")?;
+            let ty = p.idx(&x["type"], n, "binder type")?;
+            let body = p.idx(&x["body"], n, "binder body")?;
+            // The binder kind is checked but not hashed: the exporter shares expressions up to
+            // `Expr.eqv`, which ignores binder kinds, so the kind an export shows for a binder
+            // depends on the order declarations were written in (measured). The kernel ignores it too.
+            let Some(bi) = x["binderInfo"].as_str().and_then(bi_byte) else {
+                return p.err("unknown binderInfo");
+            };
+            let hash = h(&[&[tag], &expr_hash[ty as usize], &expr_hash[body as usize]]);
+            let e = Expr::Binder {
+                lam: key == "lam",
+                bi,
+                name,
+                ty,
+                body,
+            };
+            return Ok((e, hash));
+        }
+    }
+    if let Some(x) = obj.get("letE") {
+        name_at(&x["name"], "let name")?;
+        let ty = p.idx(&x["type"], n, "let type")?;
+        let v = p.idx(&x["value"], n, "let value")?;
+        let b = p.idx(&x["body"], n, "let body")?;
+        let hash = h(&[
+            &[0x26],
+            &expr_hash[ty as usize],
+            &expr_hash[v as usize],
+            &expr_hash[b as usize],
+        ]);
+        return Ok((Expr::Let(ty, v, b), hash));
+    }
+    if let Some(x) = obj.get("proj") {
+        let t = name_at(&x["typeName"], "projection type")?;
+        let i = p.u(&x["idx"], "projection index")?;
+        let Ok(field) = u32::try_from(i) else {
+            return p.err("projection index too large");
+        };
+        let s = p.idx(&x["struct"], n, "projection struct")?;
+        let hash = h(&[
+            &[0x27],
+            &lp(names[t as usize].as_bytes()),
+            &i.to_be_bytes(),
+            &expr_hash[s as usize],
+        ]);
+        return Ok((Expr::Proj(t, field, s), hash));
+    }
+    if let Some(x) = obj.get("natVal") {
+        let Some(s) = x.as_str() else {
+            return p.err("natVal is not a string");
+        };
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return p.err("natVal is not a decimal numeral");
+        }
+        let norm = s.trim_start_matches('0');
+        let norm = if norm.is_empty() { "0" } else { norm };
+        literals.push(norm.to_string());
+        let k = (literals.len() - 1) as u32;
+        return Ok((Expr::NatLit(k), h(&[&[0x28], &lp(norm.as_bytes())])));
+    }
+    if let Some(x) = obj.get("strVal") {
+        let Some(s) = x.as_str() else {
+            return p.err("strVal is not a string");
+        };
+        literals.push(s.to_string());
+        let k = (literals.len() - 1) as u32;
+        return Ok((Expr::StrLit(k), h(&[&[0x29], &lp(s.as_bytes())])));
+    }
+    if let Some(x) = obj.get("mdata") {
+        let e = p.idx(&x["expr"], n, "mdata expr")?;
+        return Ok((Expr::MData(e), expr_hash[e as usize]));
+    }
+    p.err("unknown expression entry")
+}
+
+/// A name from its parts (strings and numbers, as the exporter writes them), spelled as this
+/// parser spells the export's names.
+pub(crate) fn name_from_parts(parts: &[Value]) -> Option<String> {
+    if parts.is_empty() {
+        return None;
+    }
+    let mut name = String::new();
+    for p in parts {
+        let part = match p {
+            Value::String(s) => escape_part(s),
+            Value::Number(n) => n.as_u64()?.to_string(),
+            _ => return None,
+        };
+        name = join_name(&name, &part);
+    }
+    Some(name)
+}
+
+/// Lean's printing of a name part: parts that are not plain identifiers are quoted with « ».
+fn escape_part(part: &str) -> String {
+    let plain = !part.is_empty()
+        && part
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_')
+        && part
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '\'' || c == '!' || c == '?')
+        && !part.contains('.');
+    if plain {
+        part.to_string()
+    } else {
+        format!("«{part}»")
+    }
+}
+
+fn join_name(pre: &str, part: &str) -> String {
+    if pre.is_empty() {
+        part.to_string()
+    } else {
+        format!("{pre}.{part}")
+    }
+}
+
+/// Copy an export from `raw` to `out` without the lines numbered in `drop`, one bounded line at a
+/// time, so an export of any size the limits admit is never held whole. Returns the SHA-256 of
+/// what was read and of what was written.
+pub fn copy_without_lines<R: Read, W: Write>(
+    raw: R,
+    mut out: W,
+    drop: &BTreeSet<u64>,
+    limits: Limits,
+) -> Result<(String, String), ExportError> {
+    let mut reader = BufReader::with_capacity(1 << 20, raw);
+    let mut read = Sha256::new();
+    let mut written = Sha256::new();
+    let mut buf = Vec::new();
+    let mut line = 0u64;
+    let mut total = 0u64;
+    loop {
+        buf.clear();
+        let n = read_line_bounded(&mut reader, &mut buf, limits.max_line_bytes).map_err(
+            |e| match e {
+                LineError::TooLong => ExportError::LineTooLong(line + 1),
+                LineError::Io(e) => ExportError::Io(e),
+            },
+        )?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > limits.max_bytes {
+            return Err(ExportError::TooLarge(limits.max_bytes));
+        }
+        line += 1;
+        read.update(&buf);
+        if !drop.contains(&line) {
+            written.update(&buf);
+            out.write_all(&buf)?;
+        }
+    }
+    out.flush()?;
+    Ok((
+        hex::encode(read.finalize()),
+        hex::encode(written.finalize()),
+    ))
+}
+
+enum LineError {
+    TooLong,
+    Io(std::io::Error),
+}
+
+fn read_line_bounded<R: BufRead>(
+    r: &mut R,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> Result<usize, LineError> {
+    let mut read = 0;
+    loop {
+        let available = r.fill_buf().map_err(LineError::Io)?;
+        if available.is_empty() {
+            return Ok(read);
+        }
+        let (done, used) = match memchr(b'\n', available) {
+            Some(i) => {
+                buf.extend_from_slice(&available[..=i]);
+                (true, i + 1)
+            }
+            None => {
+                buf.extend_from_slice(available);
+                (false, available.len())
+            }
+        };
+        r.consume(used);
+        read += used;
+        if buf.len() > max {
+            return Err(LineError::TooLong);
+        }
+        if done {
+            return Ok(read);
+        }
+    }
+}
+
+fn memchr(b: u8, hay: &[u8]) -> Option<usize> {
+    hay.iter().position(|&x| x == b)
+}
+
+/// Hex of a hash.
+pub fn hx(h: &Hash) -> String {
+    hex::encode(h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SMALL: &str = r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.33.1"}}}
+{"in":1,"str":{"pre":0,"str":"P"}}
+{"in":2,"str":{"pre":0,"str":"p"}}
+{"in":3,"str":{"pre":0,"str":"cheat"}}
+{"in":4,"str":{"pre":0,"str":"t"}}
+{"il":1,"succ":0}
+{"ie":0,"sort":0}
+{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}
+{"ie":1,"const":{"name":1,"us":[]}}
+{"axiom":{"name":2,"levelParams":[],"type":1,"isUnsafe":false}}
+{"ie":2,"const":{"name":2,"us":[]}}
+{"thm":{"name":4,"levelParams":[],"type":1,"value":2,"all":[4]}}
+"#;
+
+    #[test]
+    fn parses_hashes_and_finds_axioms() {
+        let e = Export::parse(SMALL.as_bytes(), Limits::default()).unwrap();
+        assert_eq!(e.consts.len(), 3);
+        let t = e.index_of("t").unwrap();
+        assert_eq!(e.axioms(t), vec!["P".to_string(), "p".to_string()]);
+        assert_eq!(e.uses(t), vec!["P".to_string(), "p".to_string()]);
+        assert_eq!(e.meta.lean_version, "4.33.1");
+        assert_eq!(e.sha256, hex::encode(Sha256::digest(SMALL.as_bytes())));
+    }
+
+    #[test]
+    fn a_restricted_export_leaves_out_what_rests_on_other_axioms() {
+        let e = Export::parse(SMALL.as_bytes(), Limits::default()).unwrap();
+        let (lines, n) = e.resting_outside(&["P", "p"]);
+        assert!(lines.is_empty());
+        assert_eq!(n, 0);
+        // Without `p`: the axiom and the theorem that uses it go; `P` and every other line stay.
+        let (lines, n) = e.resting_outside(&["P"]);
+        assert_eq!(n, 2);
+        // The copy streams from a reader, and reports what it read, so a caller can tell that the
+        // file it copied is the one it parsed.
+        let mut bytes = Vec::new();
+        let (read, written) =
+            copy_without_lines(SMALL.as_bytes(), &mut bytes, &lines, Limits::default()).unwrap();
+        assert_eq!(read, e.sha256);
+        assert_eq!(written, hex::encode(Sha256::digest(&bytes)));
+        let r = Export::parse(bytes.as_slice(), Limits::default()).unwrap();
+        let names: Vec<&str> = r.consts.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["P"]);
+        assert_eq!(
+            bytes.len(),
+            SMALL.len()
+                - 2
+                - r#"{"axiom":{"name":2,"levelParams":[],"type":1,"isUnsafe":false}}"#.len()
+                - r#"{"thm":{"name":4,"levelParams":[],"type":1,"value":2,"all":[4]}}"#.len()
+        );
+    }
+
+    #[test]
+    fn a_theorems_closure_ignores_its_proof() {
+        let other = SMALL.replace(
+            r#"{"ie":2,"const":{"name":2,"us":[]}}"#,
+            r#"{"ie":2,"const":{"name":2,"us":[]}}
+{"ie":3,"app":{"fn":2,"arg":2}}"#,
+        );
+        // Same statement, different (ill-typed, but that is the kernels' business) proof term.
+        let a = Export::parse(SMALL.as_bytes(), Limits::default()).unwrap();
+        let b = Export::parse(
+            other.replace(r#""value":2,"#, r#""value":3,"#).as_bytes(),
+            Limits::default(),
+        )
+        .unwrap();
+        let (ta, tb) = (a.index_of("t").unwrap(), b.index_of("t").unwrap());
+        assert_eq!(a.closure_hash(ta), b.closure_hash(tb));
+        assert_eq!(a.statement_hash(ta), b.statement_hash(tb));
+        assert_ne!(a.sha256, b.sha256);
+    }
+
+    #[test]
+    fn forward_references_duplicates_and_garbage_are_refused() {
+        let fwd = SMALL.replace(
+            r#"{"ie":1,"const":{"name":1,"us":[]}}"#,
+            r#"{"ie":1,"app":{"fn":0,"arg":5}}"#,
+        );
+        assert!(Export::parse(fwd.as_bytes(), Limits::default()).is_err());
+        let dup = format!(
+            "{SMALL}{}\n",
+            r#"{"axiom":{"name":3,"levelParams":[],"type":0,"isUnsafe":false}}"#
+        )
+        .replace(r#""name":3,"levelParams""#, r#""name":1,"levelParams""#);
+        assert!(
+            matches!(Export::parse(dup.as_bytes(), Limits::default()), Err(ExportError::Malformed { msg, .. }) if msg.contains("twice"))
+        );
+        assert!(Export::parse(&b"QED_AUDIT garbage\n"[..], Limits::default()).is_err());
+        assert!(Export::parse(&b""[..], Limits::default()).is_err());
+        let skip = SMALL.replace(r#"{"in":2,"#, r#"{"in":7,"#);
+        assert!(Export::parse(skip.as_bytes(), Limits::default()).is_err());
+        let small = Limits {
+            max_bytes: 100,
+            max_line_bytes: 1 << 20,
+        };
+        assert!(matches!(
+            Export::parse(SMALL.as_bytes(), small),
+            Err(ExportError::TooLarge(_))
+        ));
+        let short_lines = Limits {
+            max_bytes: 1 << 20,
+            max_line_bytes: 20,
+        };
+        assert!(matches!(
+            Export::parse(SMALL.as_bytes(), short_lines),
+            Err(ExportError::LineTooLong(_))
+        ));
+    }
+
+    #[test]
+    fn an_undeclared_reference_is_refused() {
+        let missing = SMALL
+            .replace(
+                r#"{"axiom":{"name":2,"levelParams":[],"type":1,"isUnsafe":false}}"#,
+                "",
+            )
+            .replace("\n\n", "\n");
+        assert!(
+            matches!(Export::parse(missing.as_bytes(), Limits::default()), Err(ExportError::Malformed { msg, .. }) if msg.contains("does not declare"))
+        );
+    }
+
+    #[test]
+    fn names_print_like_lean() {
+        assert_eq!(escape_part("main"), "main");
+        assert_eq!(escape_part("x'"), "x'");
+        assert_eq!(escape_part("a.b"), "«a.b»");
+        assert_eq!(escape_part("1x"), "«1x»");
+    }
+}

@@ -1,0 +1,17 @@
+<li>
+  {{ row.strip|safe }}
+  <div class="tn"><a href="{{ row.href }}">{{ row.name_html|safe }}</a></div>
+  {%- if let Some(t) = row.title %}
+  <div class="tt">{{ t }} <span class="who">(from the author's docstring)</span></div>
+  {%- endif %}
+  {%- if !row.statement.is_empty() %}
+  <div class="ts">{{ row.statement }}</div>
+  {%- endif %}
+  <div class="tm">
+    <a href="{{ row.project_href }}">{{ row.project }}</a>
+    <span>Verified <time datetime="{{ row.date_iso }}">{{ row.date }}</time></span>
+    {%- if let Some(r) = row.rerun %}<span>last run <time datetime="{{ r.1 }}">{{ r.0 }}</time></span>{% endif %}
+    {%- if row.conditional %}<span class="tag cond">conditional</span>{% endif %}
+    {%- if let Some(e) = row.extra %}<span>{{ e }}</span>{% endif %}
+  </div>
+</li>

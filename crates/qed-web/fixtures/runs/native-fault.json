@@ -1,0 +1,125 @@
+{
+ "commit": "52de24d479674645350e04bc63d894f8c5ec1d20",
+ "steps": [
+  {
+   "key": "fetch",
+   "name": "Fetch source",
+   "command": "git clone --no-hardlinks file:///home/claude/qed-web-work/runs/src/qed-dev-native /tmp/qedrun-qed-dev-native",
+   "started_at": "2026-12-02T13:07:38Z",
+   "finished_at": "2026-12-02T13:07:38Z",
+   "seconds": 0.052,
+   "exit_code": 0,
+   "log": "$ git clone --no-hardlinks file:///home/claude/qed-web-work/runs/src/qed-dev-native /tmp/qedrun-qed-dev-native\nCloning into '/tmp/qedrun-qed-dev-native'...\n[exit 0 after 0.05 s]\n$ git -C qedrun-qed-dev-native rev-parse HEAD\n52de24d479674645350e04bc63d894f8c5ec1d20\n",
+   "outputs": {
+    "commit": "52de24d479674645350e04bc63d894f8c5ec1d20"
+   }
+  },
+  {
+   "key": "resolve",
+   "name": "Resolve dependencies",
+   "command": "lake update -v",
+   "started_at": "2026-12-02T13:07:38Z",
+   "finished_at": "2026-12-02T13:07:38Z",
+   "seconds": 0.07,
+   "exit_code": 0,
+   "log": "$ lake update -v\ninfo: QedNative: no previous manifest, creating one from scratch\ninfo: toolchain not updated; already up-to-date\n[exit 0 after 0.07 s]\n",
+   "outputs": {
+    "manifest_sha256": "795732956c801bb7ac82c0aa72e8ab7c1fd2b8b7ddbabd42689ae7e5f1b34631"
+   }
+  },
+  {
+   "key": "build",
+   "name": "Build",
+   "command": "lake build -v",
+   "started_at": "2026-12-02T13:07:38Z",
+   "finished_at": "2026-12-02T13:07:40Z",
+   "seconds": 1.782,
+   "exit_code": 0,
+   "log": "$ lake build -v\n\u2714 [0/6] Ran job computation\n\u2714 [1/6] Ran QedNative:extraDep\n\u2139 [2/6] Built QedNative.Basic (1.3s)\ntrace: .> LEAN_PATH=/tmp/qedrun-qed-dev-native/.lake/build/lib/lean /home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0/bin/lean /tmp/qedrun-qed-dev-native/QedNative/Basic.lean -o /tmp/qedrun-qed-dev-native/.lake/build/lib/lean/QedNative/Basic.olean -i /tmp/qedrun-qed-dev-native/.lake/build/lib/lean/QedNative/Basic.ilean -c /tmp/qedrun-qed-dev-native/.lake/build/ir/QedNative/Basic.c --setup /tmp/qedrun-qed-dev-native/.lake/build/ir/QedNative/Basic.setup.json --json\n\u2714 [3/6] Ran QedNative.Basic:irArts\n\u2139 [4/6] Built QedNative (353ms)\ntrace: .> LEAN_PATH=/tmp/qedrun-qed-dev-native/.lake/build/lib/lean /home/claude/lean/elan/toolchains/leanprover--lean4---v4.36.0/bin/lean /tmp/qedrun-qed-dev-native/QedNative.lean -o /tmp/qedrun-qed-dev-native/.lake/build/lib/lean/QedNative.olean -i /tmp/qedrun-qed-dev-native/.lake/build/lib/lean/QedNative.ilean -c /tmp/qedrun-qed-dev-native/.lake/build/ir/QedNative.c --setup /tmp/qedrun-qed-dev-native/.lake/build/ir/QedNative.setup.json --json\n\u2714 [5/6] Ran QedNative:irArts\n\u2714 [6/6] Ran QedNative/QedNative:default\nBuild completed successfully (6 jobs).\n[exit 0 after 1.78 s]\n"
+  },
+  {
+   "key": "export",
+   "name": "Export",
+   "command": "lake env leanexport QedNative.Basic > export.ndjson",
+   "started_at": "2026-12-02T13:07:40Z",
+   "finished_at": "2026-12-02T13:08:02Z",
+   "seconds": 22.198,
+   "exit_code": 0,
+   "log": "$ lake env leanexport QedNative.Basic > export.ndjson\n[exit 0 after 22.20 s]\nwrote export.ndjson: 347776988 bytes, sha256 fb202db991cf0c65413367a468b0284172f9f495fec2c71d24e382daf10dc7fd\n",
+   "outputs": {
+    "export_sha256": "fb202db991cf0c65413367a468b0284172f9f495fec2c71d24e382daf10dc7fd",
+    "export_bytes": "347776988"
+   }
+  },
+  {
+   "key": "kernel:Lean default",
+   "name": "Kernel: Lean default",
+   "command": "lake env leanchecker QedNative.Basic",
+   "started_at": "2026-12-02T13:08:03Z",
+   "finished_at": "2026-12-02T13:08:03Z",
+   "seconds": 0.433,
+   "exit_code": 0,
+   "log": "$ lake env leanchecker QedNative.Basic\n[exit 0 after 0.43 s]\n"
+  },
+  {
+   "key": "kernel:Lean paranoid",
+   "name": "Kernel: Lean paranoid",
+   "command": "leanchecker-paranoid --from-export export.ndjson",
+   "started_at": "2026-12-02T13:08:03Z",
+   "finished_at": "2026-12-02T13:10:05Z",
+   "seconds": 122.119,
+   "exit_code": 0,
+   "log": "$ leanchecker-paranoid --from-export export.ndjson\nLean default kernel accepts the solution\n[exit 0 after 122.12 s]\n"
+  },
+  {
+   "key": "kernel:nanoda",
+   "name": "Kernel: nanoda",
+   "command": "nanoda_bin nanoda.json",
+   "started_at": "2026-12-02T13:10:05Z",
+   "finished_at": "2026-12-02T13:11:17Z",
+   "seconds": 71.949,
+   "exit_code": 101,
+   "log": "$ nanoda_bin nanoda.json\n\nthread 'main' (13851) panicked at src/tc.rs:230:13:\ndeclaration not found in infer_const, QedNative.fib_thirty._native.native_decide.ax_1_1\nstack backtrace:\n   0: __rustc::rust_begin_unwind\n   1: core::panicking::panic_fmt\n   2: nanoda_lib::tc::TypeChecker::infer\n   3: nanoda_lib::tc::TypeChecker::infer\n   4: nanoda_lib::tc::<impl nanoda_lib::util::ExportFile>::check_declar\n   5: nanoda_bin::main\nnote: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.\n[exit 101 after 71.95 s]\n"
+  },
+  {
+   "key": "kernel:lean4lean",
+   "name": "Kernel: lean4lean",
+   "command": "lean4lean --import export.ndjson",
+   "started_at": "2026-12-02T13:11:17Z",
+   "finished_at": "2026-12-02T13:13:34Z",
+   "seconds": 136.565,
+   "exit_code": 0,
+   "log": "$ lean4lean --import export.ndjson\n[anonymous]:thmDecl _private.Init.Data.String.Lemmas.Lossy.0.String.fromUTF8Lossy_surrogate_append._proof_1_10: lean4lean took 1240\nchecked 58549 declarations\n[exit 0 after 136.56 s]\n"
+  },
+  {
+   "key": "kernel:con-leche",
+   "name": "Kernel: con-leche",
+   "command": "con-leche --jobs=1 export.ndjson",
+   "started_at": "2026-12-02T13:13:34Z",
+   "finished_at": "2026-12-02T13:13:52Z",
+   "seconds": 17.992,
+   "exit_code": 2,
+   "log": "$ con-leche --jobs=1 export.ndjson\ncon-leche: 1 inductive blocks modelled in-process: Lean.Syntax (30 generated records, checked by the fold as declarations and not counted as records of the file)\ncon-leche: not implemented yet: non-standard axiom (QedNative.fib_thirty._native.native_decide.ax_1_1) [at axiom QedNative.fib_thirty._native.native_decide.ax_1_1, fold position 39305] (--verified) t=17.9s\n[exit 2 after 17.99 s]\n"
+  },
+  {
+   "key": "kernel:con-ron",
+   "name": "Kernel: con-ron",
+   "command": "con-ron --jobs=1 export.ndjson",
+   "started_at": "2026-12-02T13:13:52Z",
+   "finished_at": "2026-12-02T13:14:13Z",
+   "seconds": 21.387,
+   "exit_code": 2,
+   "log": "$ con-ron --jobs=1 export.ndjson\ncon-ron: 1 inductive blocks modelled in-process: Lean.Syntax (30 generated records, checked by the fold as declarations and not counted as records of the file)\ncon-ron: declined: non-standard axiom [at axiom QedNative.fib_thirty._native.native_decide.ax_1_1, fold position 39305] (--verified) t=20.746s\n[exit 2 after 21.39 s]\n"
+  },
+  {
+   "key": "axioms",
+   "name": "Axiom check",
+   "command": "lake env lean Axioms.lean",
+   "started_at": "2026-12-02T13:14:13Z",
+   "finished_at": "2026-12-02T13:14:14Z",
+   "seconds": 0.468,
+   "exit_code": 0,
+   "log": "$ lake env lean Axioms.lean\n'QedNative.fib_thirty' depends on axioms: [QedNative.fib_thirty._native.native_decide.ax_1_1]\n[exit 0 after 0.47 s]\n"
+  }
+ ]
+}

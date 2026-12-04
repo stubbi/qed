@@ -4,8 +4,55 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
+
+[[bin]]
+name = "qed-web"
+path = "src/main.rs"
+
+[[bin]]
+name = "qed-seed"
+path = "src/bin/seed.rs"
 
 [dependencies]
+qed-source = { path = "../qed-source", features = ["schemars"] }
 anyhow.workspace = true
+argon2.workspace = true
+askama.workspace = true
+async-trait.workspace = true
+# The workspace takes axum without default features; the site needs these of them.
+axum = { workspace = true, features = ["form", "macros", "matched-path", "original-uri", "query", "tower-log", "tracing"] }
+base64.workspace = true
+chrono.workspace = true
+ed25519-dalek.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+httpdate.workspace = true
+mime_guess.workspace = true
+percent-encoding.workspace = true
+qed-core.workspace = true
+qed-doi.workspace = true
+reqwest.workspace = true
+resvg.workspace = true
+rmcp.workspace = true
+rust-embed.workspace = true
+schemars = { workspace = true, features = ["uuid1"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tower.workspace = true
+
