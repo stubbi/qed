@@ -54,6 +54,11 @@ impl Observer for DbObserver {
         self.seq.lock().await.insert(idx, None);
     }
 
+    async fn step_log_truncated(&self, idx: u32) {
+        let mark = runs::mark_live_log_truncated(&self.pool, self.run, idx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), mark).await;
+    }
+
     async fn step_finished(&self, step: &StepRecord) {
         crate::metrics::step_finished(step);
         if let Err(e) = runs::step_finished(&self.pool, self.run, step).await {
