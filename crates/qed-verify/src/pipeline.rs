@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -104,6 +105,7 @@ impl Executor for LocalExecutor {
 pub trait Observer: Send + Sync {
     async fn step_started(&self, _idx: u32, _name: &str, _kind: StepKind, _command: &[String]) {}
     async fn step_log(&self, _idx: u32, _chunk: &[u8]) {}
+    async fn step_log_truncated(&self, _idx: u32) {}
     async fn step_finished(&self, _step: &StepRecord) {}
     /// A finished step again, after the trusted side changed its verdict, reason or outputs (a
     /// compiled file found after `fetch:source`, say). The record replaces the earlier one.
@@ -319,23 +321,48 @@ impl<'a> Recorder<'a> {
             .await;
         let started = now();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(local::LOG_QUEUE_CHUNKS);
-        let header = format!("$ {}\n", command.join(" "));
-        let mut capture = LogCapture::default();
-        capture.push(header.as_bytes());
-        self.ctx.observer.step_log(idx, header.as_bytes()).await;
-        let mut head = Vec::new();
+        let (live_tx, mut live_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(local::LOG_QUEUE_CHUNKS);
+        let live_truncated = AtomicBool::new(false);
+        let truncated = &live_truncated;
+        let header = format!("$ {}\n", command.join(" ")).into_bytes();
+        let observer = self.ctx.observer;
         let run = self.ctx.executor.run(cmd, tx);
-        let drain = async {
+        let drain = async move {
+            let mut capture = LogCapture::default();
+            capture.push(&header);
+            let mut head = Vec::new();
+            // The live queue has room for the header before source output begins.
+            let mut live = live_tx.try_send(header).ok().map(|()| live_tx);
             while let Some(chunk) = rx.recv().await {
                 if head.len() < 256 * 1024 {
                     head.extend_from_slice(&chunk[..chunk.len().min(256 * 1024 - head.len())]);
                 }
                 capture.push(&chunk);
-                self.ctx.observer.step_log(idx, &chunk).await;
+                if let Some(sender) = &live
+                    && sender.try_send(chunk).is_err()
+                {
+                    // Preserve a contiguous prefix. The authoritative capture continues.
+                    truncated.store(true, Ordering::Relaxed);
+                    live = None;
+                }
+            }
+            (head, capture)
+        };
+        let persist = async {
+            while let Some(chunk) = live_rx.recv().await {
+                observer.step_log(idx, &chunk).await;
+            }
+            if live_truncated.load(Ordering::Relaxed) {
+                observer.step_log_truncated(idx).await;
             }
         };
-        // Keep polling the executor and its deadlines while the observer writes live output.
-        let (outcome, ()) = tokio::join!(run, drain);
+        let capture_run = async { tokio::join!(run, drain) };
+        tokio::pin!(capture_run);
+        // Ending a run never waits for the optional live writer. Its final capture is independent.
+        let (outcome, (head, capture)) = tokio::select! {
+            result = &mut capture_run => result,
+            () = persist => capture_run.await,
+        };
         let (outcome, verdict, reason) = match outcome {
             Ok(o) => {
                 let (v, r) = if let Some(e) = &o.sandbox_error {
@@ -362,7 +389,15 @@ impl<'a> Recorder<'a> {
                 format!("the step could not be run: {e}"),
             ),
         };
-        let log = capture.store(self.ctx.blobs).await.ok();
+        let log = if outcome.log_incomplete {
+            outputs.insert("log_incomplete".into(), json!(true));
+            None
+        } else {
+            capture.store(self.ctx.blobs).await.ok()
+        };
+        if log.is_none() {
+            observer.step_log_truncated(idx).await;
+        }
         if let Some(sig) = outcome.signal {
             outputs.insert("signal_name".into(), json!(signal_name(sig)));
         }
