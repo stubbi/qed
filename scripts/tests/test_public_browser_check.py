@@ -7,7 +7,7 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / "crates/qed-web/tests/e2e/check_site.py"
@@ -19,7 +19,7 @@ class ProductionBrowserTest(unittest.TestCase):
     def run_check(self, *, withdrawn=False, reject=None, options=()):
         playwright = MagicMock()
         request = playwright.request.new_context.return_value
-        reply = request.get.return_value
+        reply = MagicMock()
         reply.status = 200
         reply.json.return_value = {
             "id": RELEASE, "withdrawn": withdrawn,
@@ -28,6 +28,10 @@ class ProductionBrowserTest(unittest.TestCase):
                 {"name": "Smoke.é'x", "status": "verified"},
             ],
         }
+        log_reply = MagicMock()
+        log_reply.status = 200
+        log_reply.json.return_value = {"entries": [{"seq": 71}]}
+        request.get.side_effect = [reply, log_reply]
         browser = playwright.chromium.launch.return_value
         context = browser.new_context.return_value
         page = context.new_page.return_value
@@ -69,16 +73,20 @@ class ProductionBrowserTest(unittest.TestCase):
             return exited.exception.code, stdout.getvalue(), visited, playwright
 
     def test_public_release_and_browser_matrix(self):
-        code, output, visited, playwright = self.run_check()
+        executable = "/tmp/chrome with spaces"
+        code, output, visited, playwright = self.run_check(options=("--chrome-executable", executable))
         self.assertEqual(code, 0)
         self.assertEqual(visited.count(f"/r/{RELEASE}/theorems/Smoke.%C3%A9%27x"), 4)
         self.assertEqual(visited.count("/no/such/page"), 4)
+        self.assertEqual(visited.count("/log/71"), 4)
         self.assertIn("0 problems", output)
         self.assertNotIn("Private", output)
         self.assertFalse(any(path.startswith("/p/mathlib") for path in visited))
-        playwright.request.new_context.return_value.get.assert_called_once_with(
-            f"{ORIGIN}/api/v1/native/releases/{RELEASE}", max_redirects=0, timeout=15000,
-        )
+        self.assertEqual(playwright.request.new_context.return_value.get.call_args_list, [
+            call(f"{ORIGIN}/api/v1/native/releases/{RELEASE}", max_redirects=0, timeout=15000),
+            call(f"{ORIGIN}/api/v1/log/entries?limit=1", max_redirects=0, timeout=15000),
+        ])
+        self.assertEqual(playwright.chromium.launch.call_args.kwargs["executable_path"], Path(executable))
         context_calls = playwright.chromium.launch.return_value.new_context.call_args_list
         self.assertEqual(
             {(call.kwargs["viewport"]["width"], call.kwargs["color_scheme"]) for call in context_calls},

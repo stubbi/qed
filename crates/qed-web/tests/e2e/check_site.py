@@ -41,6 +41,8 @@ parser.add_argument("base_url")
 parser.add_argument("out")
 parser.add_argument("axe_js", type=Path)
 parser.add_argument("--quick", action="store_true")
+parser.add_argument("--chrome-executable", type=Path, default=Path("/usr/bin/google-chrome"),
+                    help="path to the Chrome binary when it is outside /usr/bin")
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--production", action="store_true",
                   help="check public pages and a published native release without signing in")
@@ -130,19 +132,24 @@ except (OSError, UnicodeError):
     raise
 
 
-def production_pages(request):
-    release = f"/r/{args.release}"
+def production_json(request, path, label):
     try:
-        response = request.get(f"{base}/api/v1/native/releases/{args.release}",
-                               max_redirects=0, timeout=15000)
+        response = request.get(base + path, max_redirects=0, timeout=15000)
         if response.status != 200:
-            sys.exit(f"Public release lookup returned HTTP {response.status}.")
+            sys.exit(f"Public {label} lookup returned HTTP {response.status}.")
         result = response.json()
     except (BrowserError, ValueError):
-        sys.exit("The public release API did not return a readable JSON response.")
+        sys.exit(f"The public {label} API did not return a readable JSON response.")
+    if not isinstance(result, dict):
+        sys.exit(f"The public {label} API did not return the expected record.")
+    return result
+
+
+def production_pages(request):
+    release = f"/r/{args.release}"
+    result = production_json(request, f"/api/v1/native/releases/{args.release}", "release")
     if (
-        not isinstance(result, dict)
-        or result.get("id") != str(args.release)
+        result.get("id") != str(args.release)
         or result.get("withdrawn") is not False
         or not isinstance(result.get("results"), list)
     ):
@@ -158,11 +165,18 @@ def production_pages(request):
     if theorem not in names:
         sys.exit("The selected theorem is absent from the public release's listed results.")
     proof = urllib.parse.quote(theorem, safe="")
+    entries = production_json(request, "/api/v1/log/entries?limit=1", "log").get("entries")
+    if not isinstance(entries, list) or not entries or not isinstance(entries[0], dict):
+        sys.exit("The public log has no entry to check.")
+    seq = entries[0].get("seq")
+    if type(seq) is not int or seq < 1:
+        sys.exit("The public log did not return a valid entry number.")
     return {
         "home": "/", "projects": "/p", "sources": "/s", "fields": "/f",
         "revision": release, "theorem-connections": f"{release}/theorems/{proof}",
         "search": f"/search?q={proof}&partial=1", "search-empty": "/search",
-        "log": "/log", "submit": "/submit", "workspace-sign-in": "/workspace",
+        "log": "/log", "log-entry": f"/log/{seq}", "submit": "/submit",
+        "workspace-sign-in": "/workspace",
         "cli": "/cli", "about": "/about", "api": "/api", "mcp": "/mcp",
         "status": "/status", "data": "/data", "witness": "/witness",
         "not-found": "/no/such/page",
@@ -521,7 +535,7 @@ with chrome_tmp(), sync_playwright() as p:
         finally:
             request.dispose()
     try:
-        b = p.chromium.launch(executable_path="/usr/bin/google-chrome", args=chrome_args)
+        b = p.chromium.launch(executable_path=args.chrome_executable, args=chrome_args)
     except BrowserError:
         if args.production:
             sys.exit("Could not launch Chrome for the public browser check.")
