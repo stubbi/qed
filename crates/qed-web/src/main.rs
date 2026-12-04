@@ -4,7 +4,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use qed_web::{config::Config, pisa, state::AppState};
-use tracing_subscriber::{Layer, filter::filter_fn, prelude::*};
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::layer::{Layer, SubscriberExt};
+use tracing_subscriber::util::SubscriberInitExt;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -159,8 +161,10 @@ async fn index_shapes(st: Arc<AppState>) {
 // contain unpublished source even when an operator enables detailed diagnostics.
 fn log_without_mcp_payloads(metadata: &tracing::Metadata<'_>) -> bool {
     let target = metadata.target();
-    !(matches!(*metadata.level(), tracing::Level::DEBUG | tracing::Level::TRACE)
-        && (target == "rmcp" || target.starts_with("rmcp::")))
+    !(matches!(
+        *metadata.level(),
+        tracing::Level::DEBUG | tracing::Level::TRACE,
+    ) && (target == "rmcp" || target.starts_with("rmcp::")))
 }
 
 #[cfg(test)]
