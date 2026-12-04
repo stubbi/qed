@@ -296,15 +296,21 @@ step whose standard output goes to a file writes it to its own directory on the 
 directory must be one of its mounts.
 
 **Every Job.** RuntimeClass `gvisor-qed`; the QED Lean pool's node selector and toleration
-(`sciencehub.sh/pool=qed-lean`, `QED_VERIFY_POOL`); priority class `qed`;
-`automountServiceAccountToken: false`; no Secret, no environment from a Secret, no pull secret;
-only the run's claim and an `emptyDir` at `/tmp`; the pinned verifier image (`QED_VERIFY_IMAGE`);
-uid and gid 65534, `runAsNonRoot`, `fsGroup` 65534, seccomp `RuntimeDefault`,
-`readOnlyRootFilesystem`, no privilege escalation, all capabilities dropped; memory requested at
-its limit; `restartPolicy: Never`, `backoffLimit: 0`; the pod's `activeDeadlineSeconds` is the
-step's time limit and the Job's is ten minutes longer, for scheduling and the image;
-`ttlSecondsAfterFinished` 600. Label `qed.so/step`: `fetch` for the step with network, `build`,
-`replay`, or `collect`; label `qed.so/run`: the run's id.
+(`sciencehub.sh/pool=qed-lean`, `QED_VERIFY_POOL`) and priority class `qed`. The pod mounts the
+run's claim and an `emptyDir` at `/tmp`. `QED_VERIFY_IMAGE` pins the public verifier image by
+digest. If `QED_VERIFY_PULL_SECRET` is set, only the kubelet uses that Secret (ADR 0007).
+Containers receive neither a service account token nor a Secret. They run as uid and gid 65534
+with `runAsNonRoot`, `fsGroup` 65534, a read-only root, no privilege escalation and all capabilities
+dropped. Pod Security requires `RuntimeDefault`. The pinned runsc handler measured in ADR 0006
+ignores OCI seccomp profiles with its configured flags. Memory is requested at its limit.
+The Job uses `restartPolicy: Never`,
+`backoffLimit: 0` and `ttlSecondsAfterFinished: 600`. The pod's `activeDeadlineSeconds` is the step's
+time limit. The Job's deadline is ten minutes longer for scheduling and the image pull.
+`qed.so/step` is `fetch`, `build`, `replay` or `collect`. `qed.so/run` holds the run's id.
+
+The pod is the step's sandbox (ADR 0006). The container runs the command directly under gVisor.
+Default deny covers ingress and egress. Fetch and collect policies allow DNS and HTTPS to their
+named hosts. Build and replay pods have no egress.
 
 **Moving files without a credential.** Before a step, the worker compares what it has under the
 step's mounts with what it last put on the volume. When anything differs, it writes an archive of
@@ -336,17 +342,15 @@ objects when the run ends (`Executor::finish`), and every five minutes the Jobs 
 that are not running and are older than ten minutes (`KubeExecutor::reap`). The staging bucket
 expires `tmp/` after seven days.
 
-**Cost.** Each step that runs a command is one Job; a step that needs inputs or writes outputs adds
-one or two `collect` Jobs. The corpus's good pair: 27 Jobs for 11 steps on v4.36.0, 27 for 12 on
-v4.33.1. A project's build copies its build directory back to the worker; a project whose
-dependencies and build outputs exceed the cap faults until its environment provides them.
+**Cost.** Each step that runs a command is one Job. A step that needs inputs or writes outputs adds
+one or two `collect` Jobs. A project's build copies its build directory back to the worker. A run
+whose dependencies and build outputs exceed the cap faults until its environment provides them.
 
-**Tested.** The Job specs are unit tested (`kube/spec.rs`). The executor runs against a fake cluster
-that runs each Job as its pod spec says, in bubblewrap with the volume's sub-paths bound where the
-spec mounts them, and `collect` with its own code over URLs that each allow one method on one key
-(`kube/tests.rs`). The corpus's good pair passes through the whole pipeline that way on both
-toolchains. The pods the executor makes pass stubbi/cloud's admission policy, evaluated with its
-CEL harness (`docs/integration.md`). No Job has run on a cluster yet.
+**Executor tests.** Unit tests check the Job specs (`kube/spec.rs`). The fake cluster
+(`kube/tests.rs`) runs each command with the volume mounts from its pod spec and runs `collect`
+against in-memory staging with one method per URL. `docs/integration.md` records the admission
+policy checks in `stubbi/cloud`. ADR 0006 records the initial runsc measurements and links to the
+commands for repeating them with the current verifier image.
 
 ## Exports
 

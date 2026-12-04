@@ -10,6 +10,7 @@ use qed_core::rekor::{HttpRekor, MemoryLog, TransparencyLog};
 use qed_verify::local::Sandbox;
 use qed_verify::pipeline::{Executor, LocalExecutor};
 use sqlx::PgPool;
+use tokio::task::{JoinError, JoinSet};
 
 use crate::config::{Blobs, Config, Environments, LogKey};
 
@@ -116,27 +117,37 @@ impl App {
     }
 }
 
-/// Take and run jobs of `class` until `stop`, `slots` at a time.
+/// Take and run jobs of `class` until `stop`, `slots` at a time. Wait for the jobs already
+/// claimed before returning.
 pub async fn job_loop(
     app: Arc<App>,
     class: String,
     slots: usize,
-    stop: tokio::sync::watch::Receiver<bool>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
-    let sem = Arc::new(tokio::sync::Semaphore::new(slots));
+    let mut running = JoinSet::new();
     let kinds = vec![
         "verify".to_string(),
         "ingest".to_string(),
         "sweep".to_string(),
     ];
-    loop {
+    while slots > 0 && !*stop.borrow() {
+        while let Some(result) = running.try_join_next() {
+            report_job_exit(result);
+        }
+        if running.len() == slots {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => break,
+                Some(result) = running.join_next() => report_job_exit(result),
+            }
+            continue;
+        }
         if *stop.borrow() {
             break;
         }
-        let Ok(permit) = sem.clone().acquire_owned().await else {
-            break;
-        };
-        let job = match jobs::claim(
+        // Let a claim already sent to Postgres return its result. It may have set a lease.
+        let delay = match jobs::claim(
             &app.pool,
             &app.config.worker_id,
             &kinds,
@@ -145,41 +156,44 @@ pub async fn job_loop(
         )
         .await
         {
-            Ok(Some(j)) => j,
-            Ok(None) => {
-                drop(permit);
-                tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok(Some(job)) => {
+                running.spawn(run_job(app.clone(), job));
                 continue;
             }
-            Err(e) => {
-                drop(permit);
-                tracing::warn!(error = %e, "claiming a job failed");
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                continue;
+            Ok(None) => Duration::from_secs(2),
+            Err(error) => {
+                tracing::warn!(%error, "claiming a job failed");
+                Duration::from_secs(5)
             }
         };
-        let app2 = app.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let r = match job.kind.as_str() {
-                "verify" => crate::verify::run(&app2, &job).await,
-                "sweep" => crate::sweep::run(&app2, &job).await,
-                other => Err(anyhow::anyhow!("unknown job kind {other}")),
-            };
-            if let Err(e) = r {
-                tracing::warn!(job = %job.id, kind = %job.kind, error = %format!("{e:#}"), "job failed");
-                if let Err(e2) = jobs::fail(
-                    &app2.pool,
-                    job.id,
-                    &app2.config.worker_id,
-                    &format!("{e:#}"),
-                )
-                .await
-                {
-                    tracing::error!(error = %e2, "recording a job failure failed");
-                }
-            }
-        });
+        tokio::select! {
+            _ = stop.changed() => break,
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+    while let Some(result) = running.join_next().await {
+        report_job_exit(result);
+    }
+}
+
+fn report_job_exit(result: Result<(), JoinError>) {
+    if let Err(error) = result {
+        tracing::error!(%error, "job task stopped unexpectedly");
+    }
+}
+
+async fn run_job(app: Arc<App>, job: jobs::Job) {
+    let result = match job.kind.as_str() {
+        "verify" => crate::verify::run(&app, &job).await,
+        "sweep" => crate::sweep::run(&app, &job).await,
+        other => Err(anyhow::anyhow!("unknown job kind {other}")),
+    };
+    if let Err(error) = result {
+        let error = format!("{error:#}");
+        tracing::warn!(job = %job.id, kind = %job.kind, %error, "job failed");
+        if let Err(error) = jobs::fail(&app.pool, job.id, &app.config.worker_id, &error).await {
+            tracing::error!(%error, "recording a job failure failed");
+        }
     }
 }
 

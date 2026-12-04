@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 
 mod archive;
 mod backup;
+mod service;
 
 #[derive(Parser)]
 #[command(name = "qed-worker", about = "QED's worker")]
@@ -352,91 +353,12 @@ async fn main() -> anyhow::Result<()> {
         println!("migrated");
         return Ok(());
     }
-    if let Cmd::Serve = cli.cmd {
-        // One worker runs at a time (stubbi/cloud replaces it, never doubles it), so it applies
-        // the migrations before it takes jobs; nothing else in the cluster does.
-        let pool = qed_core::db::connect(&config.database_url, 2, 600_000).await?;
-        qed_core::db::migrate(&pool).await?;
-        pool.close().await;
+    if matches!(cli.cmd, Cmd::Serve | Cmd::Drain) {
+        return service::run(config, matches!(cli.cmd, Cmd::Serve)).await;
     }
     let app = Arc::new(app::App::new(config).await?);
     match cli.cmd {
-        Cmd::Serve | Cmd::Drain => {
-            let (tx, rx) = tokio::sync::watch::channel(false);
-            let mut handles = Vec::new();
-            if let Some(addr) = app.config.metrics_addr.clone() {
-                tokio::spawn(async move {
-                    if let Err(e) = metrics::serve(addr).await {
-                        tracing::error!(error = %e, "metrics endpoint stopped");
-                    }
-                });
-                handles.push(tokio::spawn(app::metrics_loop(app.clone(), rx.clone())));
-            }
-            if let Some(addr) = app.config.http_addr.clone() {
-                tokio::spawn(async move {
-                    if let Err(e) = metrics::serve_health(addr).await {
-                        tracing::error!(error = %e, "health endpoint stopped");
-                    }
-                });
-            }
-            for (class, slots) in app.config.classes.clone() {
-                if slots > 0 {
-                    handles.push(tokio::spawn(app::job_loop(
-                        app.clone(),
-                        class,
-                        slots,
-                        rx.clone(),
-                    )));
-                }
-            }
-            handles.push(tokio::spawn(app::housekeeping(
-                app.clone(),
-                rx.clone(),
-                matches!(cli.cmd, Cmd::Serve),
-            )));
-            let trust = Arc::new(trust::Trust::from_env(&app.pool)?);
-            tracing::info!(
-                dois = trust.dois.is_some(),
-                reviews = trust.reviews.is_some(),
-                "trust services"
-            );
-            if trust.any() {
-                handles.push(tokio::spawn(trust::trust_loop(
-                    app.pool.clone(),
-                    trust,
-                    rx.clone(),
-                )));
-            }
-            if matches!(cli.cmd, Cmd::Drain) {
-                let parked: Vec<String> = app
-                    .config
-                    .classes
-                    .iter()
-                    .filter(|(_, n)| **n == 0)
-                    .map(|(c, _)| c.clone())
-                    .collect();
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    let left: i64 = sqlx::query_scalar(
-                        "select count(*) from jobs where state in ('queued', 'running') and not (cost_class = any($1) and state = 'queued')",
-                    )
-                    .bind(&parked)
-                    .fetch_one(&app.pool)
-                    .await?;
-                    if left == 0 {
-                        break;
-                    }
-                }
-                signer::sign_and_anchor(&app).await?;
-                let _ = tx.send(true);
-            } else {
-                tokio::signal::ctrl_c().await?;
-                let _ = tx.send(true);
-            }
-            for h in handles {
-                h.abort();
-            }
-        }
+        Cmd::Serve | Cmd::Drain => unreachable!("service commands return before command dispatch"),
         Cmd::IngestCatalogue {
             repo,
             feed,
