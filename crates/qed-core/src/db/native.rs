@@ -455,6 +455,75 @@ pub async fn release(pool: &PgPool, id: Uuid) -> Result<Option<Release>, Error> 
     .map_err(Error::from)
 }
 
+pub async fn start_browser_session(
+    pool: &PgPool,
+    token: &str,
+    session_sha256: &str,
+    previous: Option<&str>,
+    ttl_secs: i64,
+) -> Result<bool, Error> {
+    if !token.strip_prefix("qed_").is_some_and(|secret| {
+        secret.len() == 64 && secret.bytes().all(|digit| digit.is_ascii_hexdigit())
+    }) {
+        return Ok(false);
+    }
+    let mut tx = pool.begin().await?;
+    let done = sqlx::query(
+        "insert into native_sessions (session_sha256, token_id, expires_at)
+         select $2, id, least(expires_at, now() + make_interval(secs => $3::double precision))
+         from native_tokens where token_sha256 = $1 and revoked_at is null and expires_at > now()",
+    )
+    .bind(crate::sha256_hex(token.as_bytes()))
+    .bind(session_sha256)
+    .bind(ttl_secs as f64)
+    .execute(&mut *tx)
+    .await?;
+    if done.rows_affected() != 1 {
+        return Ok(false);
+    }
+    if let Some(previous) = previous {
+        sqlx::query("delete from native_sessions where session_sha256 = $1")
+            .bind(previous)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query(
+        "delete from native_sessions where session_sha256 in (
+            select session_sha256 from native_sessions where expires_at <= now()
+            order by expires_at limit 100 for update skip locked
+         )",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+pub async fn browser_account(
+    pool: &PgPool,
+    session_sha256: &str,
+) -> Result<Option<Account>, Error> {
+    sqlx::query_as(
+        "select i.id, substr(i.handle, 5) as name from native_sessions s
+         join native_tokens t on t.id = s.token_id
+         join identities i on i.id = t.owner_id
+         where s.session_sha256 = $1 and s.expires_at > now() and t.expires_at > now()
+           and t.revoked_at is null and i.handle like 'qed:%'",
+    )
+    .bind(session_sha256)
+    .fetch_optional(pool)
+    .await
+    .map_err(Error::from)
+}
+
+pub async fn end_browser_session(pool: &PgPool, session_sha256: &str) -> Result<(), Error> {
+    sqlx::query("delete from native_sessions where session_sha256 = $1")
+        .bind(session_sha256)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,73 +666,4 @@ mod tests {
         );
         Ok(())
     }
-}
-
-pub async fn start_browser_session(
-    pool: &PgPool,
-    token: &str,
-    session_sha256: &str,
-    previous: Option<&str>,
-    ttl_secs: i64,
-) -> Result<bool, Error> {
-    if !token.strip_prefix("qed_").is_some_and(|secret| {
-        secret.len() == 64 && secret.bytes().all(|digit| digit.is_ascii_hexdigit())
-    }) {
-        return Ok(false);
-    }
-    let mut tx = pool.begin().await?;
-    let done = sqlx::query(
-        "insert into native_sessions (session_sha256, token_id, expires_at)
-         select $2, id, least(expires_at, now() + make_interval(secs => $3::double precision))
-         from native_tokens where token_sha256 = $1 and revoked_at is null and expires_at > now()",
-    )
-    .bind(crate::sha256_hex(token.as_bytes()))
-    .bind(session_sha256)
-    .bind(ttl_secs as f64)
-    .execute(&mut *tx)
-    .await?;
-    if done.rows_affected() != 1 {
-        return Ok(false);
-    }
-    if let Some(previous) = previous {
-        sqlx::query("delete from native_sessions where session_sha256 = $1")
-            .bind(previous)
-            .execute(&mut *tx)
-            .await?;
-    }
-    sqlx::query(
-        "delete from native_sessions where session_sha256 in (
-            select session_sha256 from native_sessions where expires_at <= now()
-            order by expires_at limit 100 for update skip locked
-         )",
-    )
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(true)
-}
-
-pub async fn browser_account(
-    pool: &PgPool,
-    session_sha256: &str,
-) -> Result<Option<Account>, Error> {
-    sqlx::query_as(
-        "select i.id, substr(i.handle, 5) as name from native_sessions s
-         join native_tokens t on t.id = s.token_id
-         join identities i on i.id = t.owner_id
-         where s.session_sha256 = $1 and s.expires_at > now() and t.expires_at > now()
-           and t.revoked_at is null and i.handle like 'qed:%'",
-    )
-    .bind(session_sha256)
-    .fetch_optional(pool)
-    .await
-    .map_err(Error::from)
-}
-
-pub async fn end_browser_session(pool: &PgPool, session_sha256: &str) -> Result<(), Error> {
-    sqlx::query("delete from native_sessions where session_sha256 = $1")
-        .bind(session_sha256)
-        .execute(pool)
-        .await?;
-    Ok(())
 }
