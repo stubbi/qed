@@ -67,7 +67,6 @@ When two of these pull in different directions, the earlier one wins.
 | `scripts/` | Build, release and check scripts of the pipeline (`docs/deployment.md`); `scripts/tests` tests them |
 | `.github/workflows/` | CI, Images (publishes `main`), Merge train, Production check |
 | `docs/` | Architecture, decisions (`docs/decisions/NNNN-*.md`), operations |
-| `prototype/` | The first static prototype and its Python verifier, kept for reference and its attack tests |
 
 ## Commands
 
