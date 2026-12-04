@@ -197,7 +197,10 @@ async fn answers_match_the_generated_schemas() {
         ("post", "/api/v1/native/drafts/{id}/publish"),
         ("get", "/api/v1/native/releases/{id}"),
         ("post", "/api/v1/native/collections"),
-        ("get", "/api/v1/native/collections/{account}/{slug}/{version}"),
+        (
+            "get",
+            "/api/v1/native/collections/{account}/{slug}/{version}",
+        ),
     ]
     .iter()
     .map(|(m, p)| (m.to_string(), p.to_string()))

@@ -1,10 +1,10 @@
 //! Publish and read named, immutable groups of public QED releases.
 
 use askama::Template;
-use axum::{Form, Json};
 use axum::extract::{Path, State, rejection::JsonRejection};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
+use axum::{Form, Json};
 use qed_core::db::collections::{self, Manifest, Member, Release, ReleaseLink};
 use qed_core::db::native::Account;
 use schemars::JsonSchema;
@@ -331,8 +331,12 @@ pub(crate) async fn post_form(
         releases,
     };
     match publish(&state, &owner, &manifest).await {
-        Ok(_) => Redirect::to(&release_path(&owner.name, &manifest.slug, &manifest.version))
-            .into_response(),
+        Ok(_) => Redirect::to(&release_path(
+            &owner.name,
+            &manifest.slug,
+            &manifest.version,
+        ))
+        .into_response(),
         Err(error) => form(&state, input, Some(error)),
     }
 }

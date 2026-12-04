@@ -40,7 +40,10 @@ pub const PATHS: &[(&str, &str)] = &[
     ("post", "/api/v1/native/drafts/{id}/publish"),
     ("get", "/api/v1/native/releases/{id}"),
     ("post", "/api/v1/native/collections"),
-    ("get", "/api/v1/native/collections/{account}/{slug}/{version}"),
+    (
+        "get",
+        "/api/v1/native/collections/{account}/{slug}/{version}",
+    ),
 ];
 
 fn generator(contract: Contract) -> SchemaGenerator {

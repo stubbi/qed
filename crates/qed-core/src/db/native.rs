@@ -695,7 +695,9 @@ mod tests {
         manifest.version = "v2.0".into();
         assert!(collections::publish(&pool, &alice, &manifest).await?.1);
         assert_eq!(
-            collections::versions(&pool, "alice", "research").await?.len(),
+            collections::versions(&pool, "alice", "research")
+                .await?
+                .len(),
             2
         );
         assert_eq!(collections::containing(&pool, id).await?.len(), 2);

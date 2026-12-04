@@ -22,9 +22,14 @@ pub enum Error {
     InvalidTitle,
     #[error("keep release notes to 8000 characters")]
     InvalidNotes,
-    #[error("add 1 to {} different release links in the order they should appear", MAX_MEMBERS)]
+    #[error(
+        "add 1 to {} different release links in the order they should appear",
+        MAX_MEMBERS
+    )]
     InvalidMembers,
-    #[error("one or more release links could not be opened as a currently verified public revision")]
+    #[error(
+        "one or more release links could not be opened as a currently verified public revision"
+    )]
     UnavailableMember,
     #[error("that version already exists with different contents")]
     VersionExists,
@@ -70,7 +75,9 @@ impl Manifest {
             return Err(Error::InvalidNotes);
         }
         let distinct: HashSet<_> = self.releases.iter().collect();
-        if !(1..=MAX_MEMBERS).contains(&self.releases.len()) || distinct.len() != self.releases.len() {
+        if !(1..=MAX_MEMBERS).contains(&self.releases.len())
+            || distinct.len() != self.releases.len()
+        {
             return Err(Error::InvalidMembers);
         }
         Ok(())
@@ -216,10 +223,7 @@ pub struct ReleaseLink {
     pub title: String,
 }
 
-pub async fn containing(
-    pool: &PgPool,
-    revision_id: Uuid,
-) -> Result<Vec<ReleaseLink>, sqlx::Error> {
+pub async fn containing(pool: &PgPool, revision_id: Uuid) -> Result<Vec<ReleaseLink>, sqlx::Error> {
     let rows = sqlx::query_as(
         "select c.account, c.slug, r.version, r.title
          from native_collection_members m

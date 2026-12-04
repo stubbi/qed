@@ -90,7 +90,10 @@ pub(crate) fn verify_origin(state: &AppState, headers: &HeaderMap) -> Result<(),
     ))
 }
 
-pub(crate) async fn account(state: &AppState, headers: &HeaderMap) -> Result<Option<Account>, ApiError> {
+pub(crate) async fn account(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<Account>, ApiError> {
     let Some(session) = cookie_digest(state, headers) else {
         return Ok(None);
     };
