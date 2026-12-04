@@ -49,6 +49,7 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 | `QED_DEFAULT_ENVIRONMENT` | none | Environment for candidates that name none |
 | `QED_BLOB_DIR` | `/var/lib/qed/blobs` | Local blob store directory |
 | `QED_ARTIFACTS_BUCKET`, `QED_ARTIFACTS_REGION` (`nbg1`), `QED_ARTIFACTS_ENDPOINT`, `QED_ARTIFACTS_PREFIX` | none | S3-compatible blob store; used when the bucket is set. Credentials from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` |
+| `QED_STAGING_BUCKET` | `QED_ARTIFACTS_BUCKET` | Bucket for Kubernetes transfers under `tmp/runs/`. Uses the artifacts endpoint, region and AWS credentials. Configure expiry for temporary objects |
 | `QED_LOG_SIGNING_KEY_FILE` | none | The log signing key as a PKCS#8 PEM file, as stubbi/cloud mounts it from the 1Password item `qed-log-signing` |
 | `QED_LOG_KEY` | none | The same key as the base64 of its 32-byte seed (`qed-worker keygen`), for local runs. Without either no head is signed |
 | `QED_REKOR_URL` | none | `https://rekor.sigstore.dev`, or `memory` for tests; unset means no anchoring |

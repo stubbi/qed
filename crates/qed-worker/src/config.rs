@@ -11,6 +11,7 @@ pub enum Blobs {
     Local(PathBuf),
     S3 {
         bucket: String,
+        staging_bucket: String,
         region: String,
         endpoint: Option<String>,
         prefix: String,
@@ -81,9 +82,14 @@ pub fn parse_classes(s: &str) -> anyhow::Result<BTreeMap<String, usize>> {
 
 impl Config {
     pub fn from_env() -> anyhow::Result<Config> {
+        Self::from_env_values(var)
+    }
+
+    fn from_env_values(var: impl Fn(&str) -> Option<String>) -> anyhow::Result<Config> {
         // The artifacts bucket; credentials come from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
         let blobs = match var("QED_ARTIFACTS_BUCKET") {
             Some(bucket) => Blobs::S3 {
+                staging_bucket: var("QED_STAGING_BUCKET").unwrap_or_else(|| bucket.clone()),
                 bucket,
                 region: var("QED_ARTIFACTS_REGION").unwrap_or_else(|| "nbg1".into()),
                 endpoint: var("QED_ARTIFACTS_ENDPOINT"),
@@ -249,6 +255,41 @@ mod tests {
         assert_eq!(m.get("XL"), Some(&0));
         assert!(parse_classes("Q=1").is_err());
         assert!(parse_classes("S").is_err());
+    }
+
+    #[test]
+    fn s3_staging_can_use_a_separate_bucket() -> anyhow::Result<()> {
+        for override_bucket in [None, Some("qed-so-staging")] {
+            let config = Config::from_env_values(|variable| {
+                match variable {
+                    "DATABASE_URL" => Some("postgresql://localhost/qed"),
+                    "QED_ARTIFACTS_BUCKET" => Some("qed-so-artifacts"),
+                    "QED_ARTIFACTS_REGION" => Some("nbg1"),
+                    "QED_ARTIFACTS_ENDPOINT" => Some("https://nbg1.your-objectstorage.com"),
+                    "QED_STAGING_BUCKET" => override_bucket,
+                    _ => None,
+                }
+                .map(str::to_owned)
+            })?;
+            let Blobs::S3 {
+                bucket,
+                staging_bucket,
+                region,
+                endpoint,
+                ..
+            } = config.blobs
+            else {
+                panic!("expected S3 storage");
+            };
+            assert_eq!(bucket, "qed-so-artifacts");
+            assert_eq!(staging_bucket, override_bucket.unwrap_or(&bucket));
+            assert_eq!(region, "nbg1");
+            assert_eq!(
+                endpoint.as_deref(),
+                Some("https://nbg1.your-objectstorage.com")
+            );
+        }
+        Ok(())
     }
 
     #[test]
