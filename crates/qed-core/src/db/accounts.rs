@@ -205,8 +205,14 @@ pub async fn create_token(
         "select exists (select 1 from native_tokens where owner_id = $1
          and not browser_only and revoked_at is null and expires_at > now()
          and lower(label) = lower($2))",
-    ).bind(owner).bind(label).fetch_one(&mut *tx).await?;
-    if duplicate { return Err(Error::TokenNameTaken); }
+    )
+    .bind(owner)
+    .bind(label)
+    .fetch_one(&mut *tx)
+    .await?;
+    if duplicate {
+        return Err(Error::TokenNameTaken);
+    }
     sqlx::query(
         "insert into native_tokens (owner_id, token_sha256, expires_at, label)
          values ($1, $2, now() + interval '30 days', $3)",

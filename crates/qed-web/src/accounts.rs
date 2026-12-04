@@ -166,7 +166,13 @@ struct AccountPage {
     error: Option<String>,
 }
 
-fn form(state: &AppState, recovery: bool, name: String, draft: Option<Uuid>, error: Option<ApiError>) -> Response {
+fn form(
+    state: &AppState,
+    recovery: bool,
+    name: String,
+    draft: Option<Uuid>,
+    error: Option<ApiError>,
+) -> Response {
     let path = if recovery { RECOVER } else { REGISTER };
     let title = if recovery {
         "Recover your account"
@@ -188,11 +194,17 @@ fn form(state: &AppState, recovery: bool, name: String, draft: Option<Uuid>, err
     )
 }
 
-pub(crate) async fn register_page(State(state): State<Shared>, Query(resume): Query<workspace::Resume>) -> Response {
+pub(crate) async fn register_page(
+    State(state): State<Shared>,
+    Query(resume): Query<workspace::Resume>,
+) -> Response {
     form(&state, false, String::new(), resume.draft, None)
 }
 
-pub(crate) async fn recover_page(State(state): State<Shared>, Query(resume): Query<workspace::Resume>) -> Response {
+pub(crate) async fn recover_page(
+    State(state): State<Shared>,
+    Query(resume): Query<workspace::Resume>,
+) -> Response {
     form(&state, true, String::new(), resume.draft, None)
 }
 
@@ -355,7 +367,10 @@ pub(crate) async fn settings(State(state): State<Shared>, headers: HeaderMap) ->
         let Some(owner) = workspace::account(&state, &headers).await? else {
             return Ok(Redirect::to("/workspace").into_response());
         };
-        let enrolled = accounts::credentials(&state.db, &owner.name).await.map_err(db_error)?.is_some();
+        let enrolled = accounts::credentials(&state.db, &owner.name)
+            .await
+            .map_err(db_error)?
+            .is_some();
         let tokens = accounts::tokens(&state.db, owner.id)
             .await
             .map_err(db_error)?;
@@ -420,8 +435,15 @@ pub(crate) async fn revoke_token(
         let owner: Account = workspace::account(&state, &headers)
             .await?
             .ok_or_else(invalid_credentials)?;
-        if accounts::credentials(&state.db, &owner.name).await.map_err(db_error)?.is_none() {
-            return Err(ApiError::bad_request("Set your account password first.", "Open Account access and save a password and recovery code before revoking tokens."));
+        if accounts::credentials(&state.db, &owner.name)
+            .await
+            .map_err(db_error)?
+            .is_none()
+        {
+            return Err(ApiError::bad_request(
+                "Set your account password first.",
+                "Open Account access and save a password and recovery code before revoking tokens.",
+            ));
         }
         accounts::revoke_token(&state.db, owner.id, id)
             .await
@@ -477,17 +499,35 @@ pub(crate) async fn enroll(
 ) -> Response {
     let result = async {
         limit(&state, &headers, peer)?;
-        let owner = workspace::account(&state, &headers).await?.ok_or_else(invalid_credentials)?;
+        let owner = workspace::account(&state, &headers)
+            .await?
+            .ok_or_else(invalid_credentials)?;
         if let Some(error) = password_problem(&input.password) {
             return Err(error);
         }
         let (hash, _) = password_hash(input.password, None).await?;
         let code = random_secret("qed_recovery_")?;
-        if !accounts::enroll(&state.db, owner.id, &hash, &qed_core::sha256_hex(code.as_bytes())).await.map_err(db_error)? {
-            return Err(ApiError::bad_request("This account already has a password.", "Use your existing password or recovery code."));
+        if !accounts::enroll(
+            &state.db,
+            owner.id,
+            &hash,
+            &qed_core::sha256_hex(code.as_bytes()),
+        )
+        .await
+        .map_err(db_error)?
+        {
+            return Err(ApiError::bad_request(
+                "This account already has a password.",
+                "Use your existing password or recovery code.",
+            ));
         }
-        Ok(secret_page(&state, "Save your recovery code", &code,
-            "Your account now has a password. Save this recovery code in your password manager."))
-    }.await;
+        Ok(secret_page(
+            &state,
+            "Save your recovery code",
+            &code,
+            "Your account now has a password. Save this recovery code in your password manager.",
+        ))
+    }
+    .await;
     result.unwrap_or_else(|error| workspace::browser_error(&state, SETTINGS, error))
 }

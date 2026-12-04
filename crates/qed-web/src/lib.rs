@@ -433,4 +433,3 @@ async fn security_headers(req: Request, next: Next) -> Response {
     );
     r
 }
-

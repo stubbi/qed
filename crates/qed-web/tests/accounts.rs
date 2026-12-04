@@ -78,14 +78,29 @@ async fn a_new_author_can_register_issue_tokens_and_recover_access() -> anyhow::
     assert!(recovery.starts_with("qed_recovery_"));
     let cookie = session(&registered).to_string();
     let pending = uuid::Uuid::new_v4().to_string();
-    let failed_login = form(&[("name", "author"), ("password", "wrong password"), ("draft", &pending)]);
+    let failed_login = form(&[
+        ("name", "author"),
+        ("password", "wrong password"),
+        ("draft", &pending),
+    ]);
     let failed_login = post(&site, "/workspace/password", &failed_login, "").await;
     assert_eq!(failed_login.status, StatusCode::UNAUTHORIZED);
     assert!(failed_login.body.contains("value=\"author\""));
-    assert!(failed_login.body.contains(&format!("name=\"draft\" value=\"{pending}\"")));
-    let resumed = form(&[("name", "author"), ("password", PASSWORD), ("draft", &pending)]);
+    assert!(
+        failed_login
+            .body
+            .contains(&format!("name=\"draft\" value=\"{pending}\""))
+    );
+    let resumed = form(&[
+        ("name", "author"),
+        ("password", PASSWORD),
+        ("draft", &pending),
+    ]);
     let resumed = post(&site, "/workspace/password", &resumed, "").await;
-    assert_eq!(resumed.headers[header::LOCATION], format!("/workspace/drafts/{pending}"));
+    assert_eq!(
+        resumed.headers[header::LOCATION],
+        format!("/workspace/drafts/{pending}")
+    );
     let private = site
         .req("GET", "/workspace", &[("cookie", &cookie)], None)
         .await;
@@ -179,33 +194,69 @@ async fn a_new_author_can_register_issue_tokens_and_recover_access() -> anyhow::
 
 #[tokio::test]
 async fn an_existing_account_can_enroll_a_password_and_replace_recovery() -> anyhow::Result<()> {
-    let Some(db) = fresh_db().await else { return Ok(()); };
+    let Some(db) = fresh_db().await else {
+        return Ok(());
+    };
     let site = app(&db.pool).await;
     let token = format!("qed_{}", "a".repeat(64));
     native::issue_token(&db.pool, "legacy", &qed_core::sha256_hex(token.as_bytes())).await?;
     let login = post(&site, "/workspace/sign-in", &form(&[("token", &token)]), "").await;
     assert_eq!(login.status, StatusCode::SEE_OTHER);
     let cookie = session(&login);
-    let settings = site.req("GET", "/workspace/account", &[("cookie", cookie)], None).await;
+    let settings = site
+        .req("GET", "/workspace/account", &[("cookie", cookie)], None)
+        .await;
     assert!(settings.body.contains("Set your account password"));
     let password = form(&[("password", PASSWORD)]);
     let enrolled = post(&site, "/workspace/account/password", &password, cookie).await;
     assert_eq!(enrolled.status, StatusCode::OK, "{}", enrolled.body);
     let first_code = shown_secret(&enrolled.body).to_string();
-    assert_eq!(post(&site, "/workspace/account/password", &password, cookie).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        post(&site, "/workspace/account/password", &password, cookie)
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
     let wrong = form(&[("password", REPLACEMENT)]);
-    assert_eq!(post(&site, "/workspace/account/recovery", &wrong, cookie).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        post(&site, "/workspace/account/recovery", &wrong, cookie)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
     let replacement = post(&site, "/workspace/account/recovery", &password, cookie).await;
     assert_eq!(replacement.status, StatusCode::OK);
     assert_ne!(shown_secret(&replacement.body), first_code);
     let wrong_token = form(&[("password", REPLACEMENT), ("label", "Laptop")]);
-    assert_eq!(post(&site, "/workspace/account/tokens", &wrong_token, cookie).await.status, StatusCode::UNAUTHORIZED);
-    let old_recovery = form(&[("name", "legacy"), ("password", REPLACEMENT), ("recovery", &first_code)]);
-    assert_eq!(post(&site, "/workspace/recover", &old_recovery, "").await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        post(&site, "/workspace/account/tokens", &wrong_token, cookie)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    let old_recovery = form(&[
+        ("name", "legacy"),
+        ("password", REPLACEMENT),
+        ("recovery", &first_code),
+    ]);
+    assert_eq!(
+        post(&site, "/workspace/recover", &old_recovery, "")
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
 
     let internal = format!("qed_{}", "f".repeat(64));
-    let (id, _) = native::issue_token(&db.pool, "legacy", &qed_core::sha256_hex(internal.as_bytes())).await?;
-    sqlx::query("update native_tokens set browser_only = true where id = $1").bind(id).execute(&db.pool).await?;
+    let (id, _) = native::issue_token(
+        &db.pool,
+        "legacy",
+        &qed_core::sha256_hex(internal.as_bytes()),
+    )
+    .await?;
+    sqlx::query("update native_tokens set browser_only = true where id = $1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
     assert!(native::authenticate(&db.pool, &internal).await?.is_none());
     assert!(!native::start_browser_session(&db.pool, &internal, &"0".repeat(64), None, 300).await?);
     db.drop().await;

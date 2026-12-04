@@ -205,7 +205,17 @@ pub(crate) async fn get(
         Ok(Some(_)) if resume.draft.is_some() => private(
             Redirect::to(&resume.draft.map_or_else(|| PATH.into(), draft_path)).into_response(),
         ),
-        Ok(owner) => workspace(&state, owner, SourceForm::default(), None, resume.draft, String::new()).await,
+        Ok(owner) => {
+            workspace(
+                &state,
+                owner,
+                SourceForm::default(),
+                None,
+                resume.draft,
+                String::new(),
+            )
+            .await
+        }
         Err(error) => browser_error(&state, PATH, error),
     }
 }
@@ -494,4 +504,3 @@ pub(crate) async fn publish(
         },
     }
 }
-

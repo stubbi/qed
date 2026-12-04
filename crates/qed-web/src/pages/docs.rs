@@ -378,4 +378,3 @@ pub async fn page_markdown(
         None,
     )
 }
-
