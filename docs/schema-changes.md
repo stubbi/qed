@@ -82,3 +82,11 @@ and `theorems.search`.
   been proved already?" from public passing QED runs.
 - Live run pages read `runs`, `run_steps` and `run_log_chunks`; finished logs are blobs
   (`sha256/<2>/<hex>`).
+
+## 0309_candidate_inputs.sql
+
+`candidates.input_generation` advances on a payload change. Verify jobs carry the generation
+they were queued for, and each completed run records it in `verifications.candidate_input_generation`.
+Generation zero covers existing rows and jobs. The worker checks the current candidate under a
+row lock when recording the run. Comparisons against previous passes use the index on candidate,
+input generation and finish time. The migration leaves existing sealed attestations intact.

@@ -189,3 +189,76 @@ async fn copied_commands_are_safe_for_any_name() {
     }
     db.drop().await;
 }
+
+/// A theorem of a Lake project in a directory of its repository: the commands change into that
+/// directory before they build, quoted like everything else, and the source link and the API's
+/// file name the file from the repository's root.
+#[tokio::test]
+async fn commands_build_a_project_in_its_directory() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let pool = &db.pool;
+    let (slug, verification, file): (String, uuid::Uuid, String) = sqlx::query_as(
+        "select t.slug, t.latest_verification_id,
+                coalesce(d.file, replace(d.module, '.', '/') || '.lean') from theorems t
+         join projects p on p.id = t.project_id
+         join declarations d on d.id = t.latest_declaration_id
+         join verifications v on v.id = t.latest_verification_id
+         where t.status = 'verified' and t.kind <> 'pair' and p.repo_url like 'https://github.com/%'
+           and d.module is not null and jsonb_typeof(v.attestation->'subject') = 'object'
+         order by t.slug limit 1",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("a listed theorem of a project from GitHub with an attestation");
+    // Recorded as the pipeline records it; the hostile part checks the quoting only, since
+    // `qed_core::project::project_directory` never lets such a directory reach a run.
+    let dir = "-projects/eth'; touch pwned; echo '";
+    sqlx::query(
+        "update verifications set attestation = jsonb_set(attestation, '{subject,path}', to_jsonb($2::text)) where id = $1",
+    )
+    .bind(verification)
+    .bind(dir)
+    .execute(pool)
+    .await
+    .expect("path");
+    let (project, name) = slug.split_once('/').expect("project/name");
+    let page = a.get(&qed_web::util::theorem_path(project, name)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let script = check_block(&page.body);
+    let (calls, _, injected) = run(&script);
+    assert!(!injected, "the commands ran something else:\n{script}");
+    let cd = calls
+        .iter()
+        .position(|c| c == &vec!["cd".to_string(), format!("./{dir}")])
+        .unwrap_or_else(|| panic!("no cd into the directory: {calls:?}"));
+    let build = calls
+        .iter()
+        .position(|c| {
+            c.first().map(String::as_str) == Some("lake")
+                && c.get(1).map(String::as_str) == Some("build")
+        })
+        .expect("lake build");
+    assert!(cd < build, "{calls:?}");
+    let api = a
+        .req(
+            "GET",
+            &qed_web::util::theorem_path(project, name).replacen("/t/", "/api/v1/theorems/", 1),
+            &[("accept", "application/json")],
+            None,
+        )
+        .await;
+    let v: serde_json::Value = serde_json::from_str(&api.body).expect("json");
+    assert_eq!(v["file"], format!("{dir}/{file}"), "{}", api.body);
+    assert!(
+        v["source_url"]
+            .as_str()
+            .is_some_and(|u| u.contains(&format!("/{dir}/{file}"))),
+        "{}",
+        api.body
+    );
+    db.drop().await;
+}

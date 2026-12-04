@@ -4,7 +4,7 @@
 //! record without that field. The log chains these digests; nothing else about a verification is
 //! ever signed. The format is documented field by field in `docs/verification.md`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -50,7 +50,16 @@ pub struct ProjectSubject {
     pub external_id: String,
     pub repo: String,
     pub commit: String,
-    /// The lean-toolchain file's content and the lake-manifest.json's SHA-256, as fetched.
+    /// The Lake project's directory inside the repository, when it is not the root. Left out of
+    /// the canonical form when absent, so attestations of root projects keep their digests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Explicit comparator configurations, relative to the project directory. An empty set
+    /// uses the default discovery rule and keeps the canonical shape of earlier attestations.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub comparators: BTreeSet<String>,
+    /// The lean-toolchain file's content and the lake-manifest.json's SHA-256, as fetched (from
+    /// the project's directory).
     pub toolchain_file: String,
     pub manifest_sha256: String,
 }
@@ -185,6 +194,39 @@ pub struct Claim {
     pub conditional: bool,
     /// Each kernel's verdict, by step name.
     pub kernels: BTreeMap<String, StepVerdict>,
+    /// For a project: each comparator configuration it compared, with every named theorem's
+    /// result. Left out of the canonical form when empty, so earlier attestations keep their
+    /// digests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comparisons: Vec<Comparison>,
+}
+
+/// QED's statement check of one comparator configuration in a project run: each theorem the
+/// configuration names must be a theorem of the solution module with the challenge module's
+/// statement. `lake comparator`'s verdict on the same configuration is its own step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Comparison {
+    /// The configuration's path inside the project's directory, and the SHA-256 of its bytes.
+    pub config: String,
+    pub config_sha256: String,
+    pub challenge_module: String,
+    pub solution_module: String,
+    /// `ok` when every named theorem matched; `rejected` when one did not; `fault` when the check
+    /// could not reach a verdict; `skipped` when an earlier step decided the run.
+    pub verdict: StepVerdict,
+    pub theorems: Vec<ComparedTheorem>,
+}
+
+/// One theorem a comparison named.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComparedTheorem {
+    pub name: String,
+    pub verdict: StepVerdict,
+    /// Why it did not match; empty when it did.
+    pub reason: String,
+    /// The statement both modules state, when it matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,6 +376,7 @@ pub(crate) mod tests {
                 axioms: vec![],
                 conditional: false,
                 kernels: BTreeMap::new(),
+                comparisons: vec![],
             },
             run: RunInfo {
                 runner: "qed".into(),
@@ -359,10 +402,97 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_project_subject_seals_the_explicit_comparator_set() -> anyhow::Result<()> {
+        let legacy = serde_json::json!({
+            "kind": "project", "source": "s", "external_id": "p", "repo": "https://github.com/o/p",
+            "commit": "sha", "toolchain_file": "leanprover/lean4:v4.36.0", "manifest_sha256": "hash"
+        });
+        let implicit: Subject = serde_json::from_value(legacy.clone())?;
+        assert_eq!(serde_json::to_value(&implicit)?, legacy);
+        assert_eq!(
+            implicit.digest()?,
+            canonical::sha256_of_serializable(&legacy)?
+        );
+
+        let explicit = |paths| -> anyhow::Result<Subject> {
+            let mut value = legacy.clone();
+            value["comparators"] = serde_json::json!(paths);
+            Ok(serde_json::from_value(value)?)
+        };
+        let a = explicit(vec!["z.json", "a.json", "z.json"])?;
+        let b = explicit(vec!["a.json", "z.json"])?;
+        assert_eq!(a.digest()?, b.digest()?);
+        assert_eq!(
+            serde_json::to_value(&a)?["comparators"],
+            serde_json::json!(["a.json", "z.json"])
+        );
+        assert_ne!(a.digest()?, explicit(vec!["a.json"])?.digest()?);
+        assert_ne!(
+            implicit.digest()?,
+            explicit(vec!["comparator.json"])?.digest()?
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_claim_that_contradicts_its_steps_cannot_be_sealed() {
         let mut a = sample();
         a.steps[0].verdict = StepVerdict::Rejected;
         assert!(matches!(a.seal(), Err(SealError::ResultMismatch { .. })));
+    }
+
+    /// A project at the repository's root has the canonical form it had before projects could sit
+    /// in a directory, so its attestations keep their digests; the directory is part of the
+    /// subject, so two directories of one commit are two subjects.
+    #[test]
+    fn a_projects_directory_is_part_of_its_subject() {
+        let root = r#"{"kind":"project","source":"s","external_id":"https://github.com/o/r@c","repo":"https://github.com/o/r","commit":"c","toolchain_file":"t","manifest_sha256":"m"}"#;
+        let s: Subject = serde_json::from_str(root).unwrap();
+        assert_eq!(
+            crate::canonical::to_vec_of(&s).unwrap(),
+            crate::canonical::to_vec_of(&serde_json::from_str::<serde_json::Value>(root).unwrap())
+                .unwrap()
+        );
+        let Subject::Project(p) = &s else {
+            panic!("{s:?}")
+        };
+        let mut eth = p.clone();
+        eth.path = Some("eth".into());
+        let mut lattices = p.clone();
+        lattices.path = Some("lattices".into());
+        let digests: std::collections::BTreeSet<String> = [p.clone(), eth, lattices]
+            .into_iter()
+            .map(|p| Subject::Project(p).digest().unwrap())
+            .collect();
+        assert_eq!(digests.len(), 3);
+    }
+
+    /// A claim without comparisons has the canonical form it had before projects compared
+    /// configurations; one with them carries every theorem's result.
+    #[test]
+    fn comparisons_are_left_out_when_there_are_none() {
+        let a = sample().seal().unwrap();
+        let text = String::from_utf8(a.canonical_bytes().unwrap()).unwrap();
+        assert!(!text.contains("comparisons"), "{text}");
+        let mut b = sample();
+        b.claim.comparisons.push(Comparison {
+            config: "comparator.json".into(),
+            config_sha256: "00".into(),
+            challenge_module: "Challenge".into(),
+            solution_module: "Solution".into(),
+            verdict: StepVerdict::Ok,
+            theorems: vec![ComparedTheorem {
+                name: "main".into(),
+                verdict: StepVerdict::Ok,
+                reason: String::new(),
+                statement_sha256: Some("ab".into()),
+            }],
+        });
+        let b = b.seal().unwrap();
+        assert_ne!(a.attestation_sha256, b.attestation_sha256);
+        let back: Attestation = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+        assert!(back.check_seal());
+        assert_eq!(back.claim.comparisons[0].theorems[0].name, "main");
     }
 
     #[test]

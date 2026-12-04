@@ -126,6 +126,7 @@ impl SourceAdapter for Reservoir {
             candidates,
             catalogue: vec![],
             cursor: json!({"versions": n}),
+            refused: vec![],
         })
     }
 }

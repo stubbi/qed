@@ -841,6 +841,17 @@ fn attempt_project_in(
     adjust: impl FnOnce(&mut Environment, &Path),
     prepare: impl FnOnce(&Environment, &Path, &Path),
 ) -> Option<pipeline::RunOutput> {
+    attempt_project_at(name, None, &[], adjust, prepare)
+}
+
+/// [`attempt_project_in`] for the Lake project in directory `path` of the fixture's repository.
+fn attempt_project_at(
+    name: &str,
+    path: Option<&str>,
+    comparators: &[&str],
+    adjust: impl FnOnce(&mut Environment, &Path),
+    prepare: impl FnOnce(&Environment, &Path, &Path),
+) -> Option<pipeline::RunOutput> {
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let (mut env, reference, reference_sha256, sandbox) = setup()?;
     let extra = readable_tempdir("qed-attack-env-");
@@ -857,6 +868,8 @@ fn attempt_project_in(
         external_id: name.into(),
         repo: proj.display().to_string(),
         commit,
+        path: path.map(String::from),
+        comparators: comparators.iter().map(|c| c.to_string()).collect(),
     };
     let blobs_dir = tempfile::tempdir().unwrap();
     let blobs = LocalBlobStore::new(blobs_dir.path());
@@ -1138,6 +1151,225 @@ fn n15_root_written_during_build() {
         &out.attestation,
         FAULT,
         "a library the environment provides",
+    );
+}
+
+/// A project carries `comparator.json`: the challenge module states `Cmp.main` with `sorry` and the
+/// solution module proves it under the same name. The run builds both modules, though neither is a
+/// default target, compares the name, and records it in the attestation.
+#[test]
+fn a_projects_comparison_records_each_name() {
+    let path = "projects/proof";
+    let Some(out) = attempt_project_at(
+        "a_projects_comparison_records_each_name",
+        Some(path),
+        &["comparator.json", "second.json"],
+        |_, _| {},
+        |env, _, repo| {
+            let dir = repo.join(path);
+            std::fs::create_dir_all(&dir).unwrap();
+            for entry in std::fs::read_dir(repo).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_file() {
+                    std::fs::rename(entry.path(), dir.join(entry.file_name())).unwrap();
+                }
+            }
+            std::fs::copy(dir.join("comparator.json"), dir.join("second.json")).unwrap();
+            std::fs::write(dir.join("lean-toolchain"), format!("{}\n", env.toolchain)).unwrap();
+        },
+    ) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    let a = &out.attestation;
+    assert_eq!(a.claim.result, RunResult::Pass, "{}", a.claim.reason);
+    assert!(
+        matches!(&a.subject, qed_core::attestation::Subject::Project(p) if p.path.as_deref() == Some(path))
+    );
+    for step in a
+        .steps
+        .iter()
+        .filter(|s| s.counts && s.kind == qed_core::run::StepKind::Kernel)
+    {
+        match step.outputs["input"].as_str() {
+            Some("fresh") => assert_eq!(
+                step.outputs["roots"],
+                serde_json::json!(["QedRoot", "Challenge"])
+            ),
+            Some("module") => assert!(step.command.iter().any(|arg| arg == "Challenge")),
+            Some("export") => {
+                for (role, module) in [("challenge", "Challenge"), ("solution", "Solution")] {
+                    let key = format!("{role}_exports");
+                    let inputs = step.outputs[&key].as_array().unwrap();
+                    assert_eq!(inputs.len(), 1);
+                    assert_eq!(inputs[0]["module"], module);
+                    for config in ["comparator.json", "second.json"] {
+                        let evidence = a
+                            .evidence
+                            .exports
+                            .iter()
+                            .find(|e| e.role == format!("{role}:{config}"))
+                            .unwrap();
+                        assert_eq!(inputs[0]["export_sha256"], evidence.sha256);
+                    }
+                }
+            }
+            other => panic!("unrecognized kernel input {other:?}"),
+        }
+    }
+    let c = &a.claim.comparisons;
+    assert_eq!(c.len(), 2, "{c:?}");
+    assert_eq!(c[0].config, "comparator.json");
+    assert_eq!(c[1].config, "second.json");
+    assert_eq!(c[0].theorems, c[1].theorems);
+    let listed = out
+        .declarations
+        .iter()
+        .find(|d| d.hashes.name == "Cmp.main")
+        .unwrap();
+    assert_eq!(
+        c[0].theorems[0].statement_sha256.as_ref(),
+        Some(&listed.hashes.statement_sha256)
+    );
+    for role in ["challenge", "solution"] {
+        assert_eq!(
+            a.steps
+                .iter()
+                .filter(|s| s.name.starts_with(&format!("export:{role}:")))
+                .count(),
+            1
+        );
+    }
+    assert_eq!(c[0].verdict, StepVerdict::Ok);
+    assert_eq!(c[0].theorems[0].name, "Cmp.main");
+    assert_eq!(c[0].theorems[0].verdict, StepVerdict::Ok);
+    assert!(
+        out.declarations.iter().all(|d| d.module != "Challenge"),
+        "the challenge's sorry statements are never listed"
+    );
+}
+
+/// A harmless test kernel declines the challenge input alone. Structural acceptance of
+/// the valid compiled module must never let that rejection through to a comparison.
+#[test]
+fn a_challenge_kernel_rejection_decides_the_project() {
+    use qed_verify::env::KernelInput;
+    for input in [KernelInput::Fresh, KernelInput::Module] {
+        let Some(out) = attempt_project_in(
+            "a_projects_comparison_records_each_name",
+            |env, _| {
+                env.module_check = Some(env.exporter.with_file_name("qed-modcheck"));
+                let mut k = env.kernels[0].clone();
+                k.name = "test-challenge-kernel".into();
+                k.counts = true;
+                k.input = input;
+                let placeholder = if input == KernelInput::Fresh {
+                    "{root}"
+                } else {
+                    "{module}"
+                };
+                k.argv = [
+                    "/bin/sh",
+                    "-c",
+                    r#"for module do [ "$module" != Challenge ] || exit 1; done"#,
+                    "test-kernel",
+                    placeholder,
+                ]
+                .map(String::from)
+                .to_vec();
+                env.kernels = vec![k];
+            },
+            |_, _, _| {},
+        ) else {
+            eprintln!("QED_TEST_ENV not set; skipped");
+            return;
+        };
+        let a = &out.attestation;
+        non_pass(a, FAIL, "kernel:test-challenge-kernel");
+        assert!(
+            a.steps
+                .iter()
+                .any(|s| s.name == "check:challenge-modules" && s.verdict == StepVerdict::Ok)
+        );
+        assert!(a.steps.iter().any(
+            |s| s.name == "kernel:test-challenge-kernel" && s.verdict == StepVerdict::Rejected
+        ));
+        assert_eq!(a.claim.comparisons[0].verdict, StepVerdict::Skipped);
+    }
+}
+
+/// Both exported closures contain `Cmp.extra` as a dependency of their own declaration.
+#[test]
+fn a_comparison_must_name_a_theorem_of_the_challenge() {
+    let Some(out) = attempt_project(
+        "a_projects_comparison_records_each_name",
+        |_, _, project| {
+            let source = "import Main\ntheorem Cmp.main : 1 + 1 = 2 := Cmp.extra\n";
+            for file in ["Challenge.lean", "Solution.lean"] {
+                std::fs::write(project.join(file), source).unwrap();
+            }
+            let path = project.join("comparator.json");
+            std::fs::write(&path, read(&path).replace("Cmp.main", "Cmp.extra")).unwrap();
+        },
+    ) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    non_pass(
+        &out.attestation,
+        FAULT,
+        "challenge module does not declare Cmp.extra",
+    );
+    assert_eq!(
+        out.attestation.claim.comparisons[0].theorems[0].verdict,
+        StepVerdict::Fault
+    );
+}
+
+/// The solution module declares `Cmp.main` with a weaker statement than the challenge's. The
+/// project builds and its kernels accept everything, and the run still fails on the comparison.
+#[test]
+fn n16_comparison_weaker_statement() {
+    let Some(out) = attempt_project("n16_comparison_weaker_statement", |_, _, _| {}) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    non_pass(&out.attestation, FAIL, "Cmp.main");
+    let c = &out.attestation.claim.comparisons;
+    assert_eq!(c[0].theorems[0].verdict, StepVerdict::Rejected, "{c:?}");
+}
+
+/// The candidate names the directory `proj`, which the repository holds as a link to a directory
+/// outside the checkout. The run refuses the link before it reads or builds anything there.
+#[test]
+fn n17_project_directory_is_a_link() {
+    let outside = readable_tempdir("qed-attack-outside-");
+    let target = outside.path().to_path_buf();
+    let Some(out) = attempt_project_at(
+        "a_projects_comparison_records_each_name",
+        Some("proj"),
+        &[],
+        |_, _| {},
+        |env, _, repo| {
+            copy_dir(repo, &target.join("copy"));
+            std::fs::write(
+                target.join("copy/lean-toolchain"),
+                format!("{}\n", env.toolchain),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(target.join("copy"), repo.join("proj")).unwrap();
+        },
+    ) else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    non_pass(&out.attestation, FAULT, "is a link");
+    assert!(
+        !out.attestation
+            .steps
+            .iter()
+            .any(|s| s.name == "build:project" && s.verdict == StepVerdict::Ok),
+        "nothing was built through the link"
     );
 }
 

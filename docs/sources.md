@@ -38,6 +38,24 @@ CS verification projects (Cedar, ArkLib, VCV-io, Veil, SampCert), Anthropic's FL
 (after the complete proof is public), Palomar (when entries can be listed by machine), benchmark
 statement sets (only with the maintainers' consent; see below).
 
+## Adapters for the day-one queue (3 Dec 2026)
+
+Internal: the registries' names appear here and in code only. Candidates are stored under neutral
+sources, and each is listed under its repository's own project (or its directory's, ADR 0009) with
+the repository's licence. Both adapters have a dry run that needs no database
+(`qed-worker ingest-… --dry-run [--list] [--environments <env files or list>]`) and can answer from
+recorded responses (`--recorded <dir>`; `crates/qed-worker/tests/record_responses.py` records
+them, with each URL in the directory's `index.json`).
+
+| Adapter | Internal label, public source | Reads | Candidate | Live dry run, 3 Dec 2026, with `v4.33.1-mathlib-0df444a3` and `v4.36.0-core` |
+| --- | --- | --- | --- | --- |
+| `ingest::palomar`, `qed-worker ingest-formalizations` | Palomar; source `formalizations`, "Formalizations in public repositories" | `GET data.palomar-registry.org/api/v1/results` page by page (a 409 lists again once), then each `/entries/<id>-v<n>.json`; 500 ms between requests by default, `Retry-After` and backoff on 429 and 5xx, 60 s timeout | One project per repository, commit and `source.project_path`, with every entry's `comparator_config_path` (relative to the directory); entries that share a subject are merged, and the cursor keeps the merge; the registry's trust level and review stay in internal provenance (`index_says`); authors as credit | 1,826 entries, 1,736 candidates: 22 to queue (12 on v4.33.1 with Mathlib `0df444a3`, 10 on v4.36.0 without Mathlib; 8 in a directory), 1,714 stored as skipped because no environment matches their toolchain and Mathlib, 0 refused. About 1,900 requests, 15 minutes |
+| `ingest::erdos`, `qed-worker ingest-linked-solutions` | Erdős problem database (`teorth/erdosproblems`); source `linked-solutions`, "Lean solutions in public repositories" | `data/problems.yaml` at a pinned commit (default `5b5a9d2e`), then per linked repository and commit its root licence file, the `lean-toolchain` of each directory above the linked file, and the `lake-manifest.json` of the one that has it, from `raw.githubusercontent.com` | One project per repository, commit and the nearest directory above the linked file with a `lean-toolchain`; only GitHub links at a 40-digit commit, only repositories whose root licence QED recognises (Apache-2.0, MIT, BSD, ISC, MPL-2.0, GPL, LGPL, AGPL, CC0-1.0, CC-BY-4.0, Unlicense); problem numbers, links and the database's status (`database_status`) stay in internal provenance; problem texts are never copied | 190 links: 47 candidates, 5 to queue (all v4.33.1 with Mathlib `0df444a3`; 3 in a directory), 42 stored as skipped (no environment), 133 refused: 116 `plby/lean-proofs` and 4 other repositories without a licence at the root, 7 registry pages, 5 GitHub links without a commit, 1 Zenodo record |
+
+Two subjects come from both adapters (`linrock/math-proofs` at `1571a487`, `erdos-973`, and at
+`54f27258`, `erdos-689`): each source has its own candidate, so each is run twice. `linrock/math-proofs`
+is MIT at both commits (its `LICENSE`), not Apache-2.0 as the table below read at another commit.
+
 ## Libraries
 
 | Source | Owner, repository | Licence and redistribution | Toolchain, Mathlib (2 Dec 2026) | Size (measured) | Fetch | Candidate | Updates | Special |

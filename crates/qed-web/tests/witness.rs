@@ -57,6 +57,7 @@ fn attestation() -> Attestation {
             axioms: vec![],
             conditional: false,
             kernels: BTreeMap::new(),
+            comparisons: vec![],
         },
         run: RunInfo {
             runner: "ed25519:0000000000000000".into(),

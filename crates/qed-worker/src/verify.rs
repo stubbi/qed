@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use qed_core::db::registry::CandidateInput;
 use qed_core::db::{jobs, record, registry, runs};
 use qed_core::run::{StepKind, StepRecord};
 use qed_verify::pipeline::{self, Context, Observer, RunOutput};
@@ -109,9 +110,24 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("a verify job names its candidate"))?
         .parse()?;
-    let (_source, external_id, _kind, project_id, payload, state) =
-        registry::candidate(&app.pool, candidate_id).await?;
-    if state == "skipped" || state == "parked" {
+    let registry::Candidate {
+        external_id,
+        project_id,
+        payload,
+        state,
+        input_generation,
+    } = registry::candidate(&app.pool, candidate_id).await?;
+    let generation = match job.payload.get("input_generation") {
+        Some(value) => value
+            .as_i64()
+            .ok_or_else(|| anyhow::anyhow!("invalid candidate input generation"))?,
+        None => 0,
+    };
+    let input = CandidateInput {
+        id: candidate_id,
+        generation,
+    };
+    if input_generation != generation || state == "skipped" || state == "parked" {
         jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
         return Ok(());
     }
@@ -166,7 +182,7 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
                 have.join(", ")
             ),
         };
-        registry::set_candidate_state(&app.pool, candidate_id, "skipped", Some(&why)).await?;
+        registry::skip_candidate_input(&app.pool, input, &why).await?;
         jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
         return Ok(());
     };
@@ -183,7 +199,13 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         },
     )
     .await?;
-    registry::begin_run(&app.pool, candidate_id, &env.id).await?;
+    if registry::begin_run(&app.pool, input, &env.id)
+        .await?
+        .is_none()
+    {
+        jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+        return Ok(());
+    }
     let run_id = Uuid::new_v4();
     let kind = match spec {
         Spec::Pair(_) => "pair",
@@ -204,7 +226,7 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     let r = run_created(
         app,
         job,
-        candidate_id,
+        input,
         project_id,
         &external_id,
         &spec,
@@ -224,7 +246,7 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
 async fn run_created(
     app: &App,
     job: &jobs::Job,
-    candidate_id: Uuid,
+    input: CandidateInput,
     project_id: Option<Uuid>,
     external_id: &str,
     spec: &Spec,
@@ -294,11 +316,15 @@ async fn run_created(
     let bytes = att.canonical_bytes()?;
     app.blobs.put(bytes).await?;
     let mut tx = app.pool.begin().await?;
+    anyhow::ensure!(
+        jobs::lock_running(&mut tx, job.id, &app.config.worker_id).await?,
+        "the job's lease was lost before the result was recorded"
+    );
     let rows = declaration_rows(&out);
     let recorded = record::record(
         &mut tx,
         run_id,
-        Some(candidate_id),
+        Some(input),
         project_id,
         att,
         &rows,

@@ -13,8 +13,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use qed_core::attestation::{
-    Attestation, Claim, DeclarationsDigest, EnvironmentRecord, Evidence, ExportRef, InputFile,
-    PairSubject, ProjectSubject, RunInfo, SCHEMA, SourceSubject, Subject, Tool,
+    Attestation, Claim, ComparedTheorem, Comparison, DeclarationsDigest, EnvironmentRecord,
+    Evidence, ExportRef, InputFile, PairSubject, ProjectSubject, RunInfo, SCHEMA, SourceSubject,
+    Subject, Tool,
 };
 use qed_core::blob::{BlobStore, LogCapture};
 use qed_core::run::{RunResult, StepKind, StepRecord, StepVerdict};
@@ -23,7 +24,8 @@ use qed_source::{Revision, SOURCE_FILE};
 use serde_json::{Value, json};
 
 use crate::analysis::{self, Described, Finding, Listed, PairVerdict};
-use crate::env::{Environment, KernelInput, Reference};
+use crate::comparator::{self, ComparatorConfig};
+use crate::env::{Environment, KernelInput, KernelSpec, Reference};
 use crate::export::{Export, Kind, Limits, STANDARD_AXIOMS};
 use crate::libraries::{self, Rules};
 use crate::local::{self, Command, Outcome, Sandbox, Stage};
@@ -497,6 +499,22 @@ impl<'a> Recorder<'a> {
     }
 
     async fn skip(&mut self, name: &str, kind: StepKind, counts: bool, why: &str) {
+        let verdict = if why.starts_with("not applicable") {
+            StepVerdict::NotApplicable
+        } else {
+            StepVerdict::Skipped
+        };
+        self.unrun(name, kind, counts, verdict, why).await;
+    }
+
+    async fn unrun(
+        &mut self,
+        name: &str,
+        kind: StepKind,
+        counts: bool,
+        verdict: StepVerdict,
+        why: &str,
+    ) {
         let idx = self.next_idx();
         let rec = StepRecord {
             idx,
@@ -512,11 +530,7 @@ impl<'a> Recorder<'a> {
             peak_memory_bytes: 0,
             exit_code: None,
             signal: None,
-            verdict: if why.starts_with("not applicable") {
-                StepVerdict::NotApplicable
-            } else {
-                StepVerdict::Skipped
-            },
+            verdict,
             counts,
             reason: why.into(),
             log: None,
@@ -866,6 +880,7 @@ pub async fn run_env_replay(ctx: &Context<'_>, roots: &[String]) -> anyhow::Resu
         needs_export.then_some(export.as_path()),
         roots,
         None,
+        &ComparisonExports::default(),
         &lp,
         &w.join("scratch"),
         &axioms,
@@ -918,6 +933,78 @@ fn restrict(
     Ok((path, left_out, written))
 }
 
+/// The files compared by every configuration that refers to these modules.
+#[derive(Default)]
+struct ComparisonExports {
+    challenges: BTreeMap<String, PathBuf>,
+    solutions: BTreeMap<String, PathBuf>,
+}
+
+/// One isolated input to an export kernel. Restricted kernels can share its filtered file.
+struct KernelExport<'a> {
+    module: Option<(&'static str, &'a str)>,
+    path: &'a Path,
+    dir: PathBuf,
+    restricted: Option<Result<(PathBuf, usize, String), String>>,
+}
+
+impl KernelExport<'_> {
+    fn arguments(
+        &mut self,
+        k: &KernelSpec,
+        limits: Limits,
+        axioms: &[String],
+        evidence: &mut BTreeMap<String, Value>,
+    ) -> Result<Vec<String>, String> {
+        mkdir(&self.dir).map_err(|e| e.to_string())?;
+        evidence.insert(
+            "export_sha256".into(),
+            json!(file_sha256(self.path).map_err(|e| e.to_string())?),
+        );
+        let checked = if k.standard_axioms_only {
+            let restriction = self
+                .restricted
+                .get_or_insert_with(|| restrict(self.path, &self.dir, limits));
+            let (path, left_out, sha) = restriction.as_ref().map_err(Clone::clone)?;
+            if *left_out > 0 {
+                evidence.insert("left_out".into(), json!(left_out));
+                evidence.insert("checked_export_sha256".into(), json!(sha));
+            }
+            path.as_path()
+        } else {
+            self.path
+        };
+        let config = self
+            .dir
+            .join(format!("{}.json", k.name.replace(['/', ' '], "-")));
+        if k.argv.iter().any(|arg| arg.contains("{config}")) {
+            let extra_axioms;
+            let allowed = if self.module.is_some() {
+                extra_axioms = read_export(self.path, limits)?
+                    .consts
+                    .into_iter()
+                    .filter(|c| c.kind == Kind::Axiom)
+                    .map(|c| c.name)
+                    .collect::<Vec<_>>();
+                &extra_axioms
+            } else {
+                axioms
+            };
+            let cfg = json!({"use_stdin": false, "export_file_path": checked,
+                "permitted_axioms": allowed, "unpermitted_axiom_hard_error": false,
+                "num_threads": 2, "nat_extension": true, "string_extension": true});
+            std::fs::write(&config, cfg.to_string()).map_err(|e| e.to_string())?;
+        }
+        Ok(k.argv
+            .iter()
+            .map(|a| {
+                a.replace("{export}", &checked.display().to_string())
+                    .replace("{config}", &config.display().to_string())
+            })
+            .collect())
+    }
+}
+
 /// Kernel steps for the exports and modules of a run. `axioms` are the axioms the kernels take as
 /// given: for a pair the three standard ones, for a project every axiom it declares, because which
 /// axioms a declaration rests on is the analysis's finding, and a kernel that refuses an axiom
@@ -929,11 +1016,38 @@ async fn kernels(
     export: Option<&Path>,
     modules: &[String],
     root: Option<&Path>,
+    compared: &ComparisonExports,
     lean_path: &str,
     scratch: &Path,
     axioms: &[String],
 ) {
-    let mut restricted: Option<Result<(PathBuf, usize, String), String>> = None;
+    let mut inputs: Vec<_> = export
+        .into_iter()
+        .map(|path| (None, path))
+        .chain(
+            [
+                ("challenge_exports", &compared.challenges),
+                ("solution_exports", &compared.solutions),
+            ]
+            .into_iter()
+            .flat_map(|(role, modules)| {
+                modules
+                    .iter()
+                    .map(move |(module, path)| (Some((role, module.as_str())), path.as_path()))
+            }),
+        )
+        .enumerate()
+        .map(|(index, (module, path))| KernelExport {
+            module,
+            path,
+            dir: if index == 0 {
+                scratch.to_path_buf()
+            } else {
+                scratch.join(format!("compared-{index}"))
+            },
+            restricted: None,
+        })
+        .collect();
     for k in &ctx.env.kernels {
         let name = format!("kernel:{}", k.name);
         if rec.decided() {
@@ -971,7 +1085,7 @@ async fn kernels(
         outputs.insert("standard_axioms_only".into(), json!(k.standard_axioms_only));
         let cmd = match k.input {
             KernelInput::Export => {
-                let Some(export) = export else {
+                if inputs.is_empty() {
                     rec.skip(
                         &name,
                         StepKind::Kernel,
@@ -980,50 +1094,40 @@ async fn kernels(
                     )
                     .await;
                     continue;
-                };
-                if let Ok(h) = file_sha256(export) {
-                    outputs.insert("export_sha256".into(), json!(h));
                 }
-                let export: &Path = if k.standard_axioms_only {
-                    if restricted.is_none() {
-                        restricted = Some(restrict(export, scratch, ctx.limits));
-                    }
-                    match restricted.as_ref() {
-                        Some(Ok((path, left_out, sha))) => {
-                            if *left_out > 0 {
-                                outputs.insert("left_out".into(), json!(left_out));
-                                outputs.insert("checked_export_sha256".into(), json!(sha));
-                            }
-                            path.as_path()
+                let mut compared_evidence: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+                let commands: Result<Vec<_>, String> = inputs
+                    .iter_mut()
+                    .map(|input| {
+                        let mut evidence = BTreeMap::new();
+                        let argv = input.arguments(k, ctx.limits, axioms, &mut evidence)?;
+                        if let Some((role, module)) = input.module {
+                            evidence.insert("module".into(), json!(module));
+                            compared_evidence.entry(role).or_default().push(evidence);
+                        } else {
+                            outputs.extend(evidence);
                         }
-                        Some(Err(e)) => {
-                            rec.skip(
-                                &name,
-                                StepKind::Kernel,
-                                k.counts,
-                                &format!("the export could not be restricted: {e}"),
-                            )
-                            .await;
-                            continue;
-                        }
-                        None => export,
-                    }
-                } else {
-                    export
-                };
-                let config = scratch.join(format!("{}.json", k.name.replace(['/', ' '], "-")));
-                let cfg = json!({"use_stdin": false, "export_file_path": export.display().to_string(),
-                    "permitted_axioms": axioms,
-                    "unpermitted_axiom_hard_error": false, "num_threads": 2, "nat_extension": true, "string_extension": true});
-                let _ = std::fs::write(&config, serde_json::to_vec(&cfg).unwrap_or_default());
-                let argv: Vec<String> = k
-                    .argv
-                    .iter()
-                    .map(|a| {
-                        a.replace("{export}", &export.display().to_string())
-                            .replace("{config}", &config.display().to_string())
+                        Ok(argv)
                     })
                     .collect();
+                let commands = match commands {
+                    Ok(commands) => commands,
+                    Err(reason) => {
+                        rec.unrun(
+                            &name,
+                            StepKind::Kernel,
+                            k.counts,
+                            StepVerdict::Fault,
+                            &format!("could not prepare the kernel input: {reason}"),
+                        )
+                        .await;
+                        continue;
+                    }
+                };
+                for (role, evidence) in compared_evidence {
+                    outputs.insert(role.into(), json!(evidence));
+                }
+                let argv = kernel_commands(commands);
                 let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
                 c.env = ctx.lean_env(lean_path);
                 if let Some(d) = &k.toolchain_dir {
@@ -1032,9 +1136,11 @@ async fn kernels(
                     c.env
                         .push(("PATH".into(), format!("{}/bin:/usr/bin:/bin", d.display())));
                 }
-                if let Some(dir) = export.parent() {
-                    c.ro.push(dir.to_path_buf());
-                }
+                let mounts: std::collections::BTreeSet<_> = inputs
+                    .iter()
+                    .filter_map(|input| input.path.parent().map(Path::to_path_buf))
+                    .collect();
+                c.ro.extend(mounts);
                 c.ro.push(scratch.to_path_buf());
                 c
             }
@@ -1076,11 +1182,23 @@ async fn kernels(
                     .await;
                     continue;
                 };
-                let argv: Vec<String> = k
-                    .argv
-                    .iter()
-                    .map(|a| a.replace("{root}", crate::env::ROOT_MODULE))
+                let roots: Vec<&str> = std::iter::once(crate::env::ROOT_MODULE)
+                    .chain(compared.challenges.keys().map(String::as_str))
                     .collect();
+                if !compared.challenges.is_empty() {
+                    outputs.insert("roots".into(), json!(roots));
+                }
+                let argv = kernel_commands(
+                    roots
+                        .iter()
+                        .map(|root| {
+                            k.argv
+                                .iter()
+                                .map(|arg| arg.replace("{root}", root))
+                                .collect()
+                        })
+                        .collect(),
+                );
                 let lp = format!("{lean_path}:{}", root.display());
                 let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
                 c.env = ctx.lean_env(&lp);
@@ -1103,11 +1221,43 @@ async fn kernels(
     }
 }
 
+/// Each process checks one independent input. Only positional references enter the shell
+/// script. The kernel and its arguments come from the trusted profile as separate arguments.
+fn kernel_commands(mut commands: Vec<Vec<String>>) -> Vec<String> {
+    if commands.len() <= 1 {
+        return commands.pop().unwrap_or_default();
+    }
+    let width = commands[0].len();
+    if width == 0 {
+        return Vec::new();
+    }
+    let arguments = (1..=width)
+        .map(|i| format!("\"${{{i}}}\""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let script =
+        format!("while [ \"$#\" -gt 0 ]; do {arguments} || exit \"$?\"; shift {width}; done");
+    let mut argv = vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        script,
+        "kernel-replay".into(),
+    ];
+    argv.extend(commands.into_iter().flatten());
+    argv
+}
+
 /// Whether counted kernels read the run's compiled modules (module or fresh replay).
 fn reads_modules(env: &Environment) -> bool {
     env.kernels
         .iter()
         .any(|k| k.counts && matches!(k.input, KernelInput::Module | KernelInput::Fresh))
+}
+
+#[derive(Clone, Copy)]
+enum ModuleCheck {
+    Replay,
+    Challenges,
 }
 
 /// `check:modules`, where counted kernels read the run's compiled modules: `qed-modcheck` refuses a
@@ -1120,14 +1270,18 @@ async fn check_modules(
     ctx: &Context<'_>,
     modules: &[String],
     lean_path: &str,
+    mode: ModuleCheck,
 ) -> anyhow::Result<Option<PathBuf>> {
-    const NAME: &str = "check:modules";
+    let name = match mode {
+        ModuleCheck::Replay => "check:modules",
+        ModuleCheck::Challenges => "check:challenge-modules",
+    };
     if !reads_modules(ctx.env) || modules.is_empty() {
         return Ok(None);
     }
     if rec.decided() {
         rec.skip(
-            NAME,
+            name,
             StepKind::Analyze,
             true,
             "an earlier step decided the run",
@@ -1136,7 +1290,7 @@ async fn check_modules(
         return Ok(None);
     }
     let Some(tool) = &ctx.env.module_check else {
-        rec.trusted(NAME, StepKind::Analyze, vec![], |_| {
+        rec.trusted(name, StepKind::Analyze, vec![], |_| {
             (
                 StepVerdict::Fault,
                 "the environment names no module check (`module_check`); its counted kernels read \
@@ -1148,11 +1302,12 @@ async fn check_modules(
         .await;
         return Ok(None);
     };
-    let fresh = ctx
-        .env
-        .kernels
-        .iter()
-        .any(|k| k.counts && k.input == KernelInput::Fresh);
+    let fresh = matches!(mode, ModuleCheck::Replay)
+        && ctx
+            .env
+            .kernels
+            .iter()
+            .any(|k| k.counts && k.input == KernelInput::Fresh);
     let dir = ctx.work.join("root");
     mkdir(&dir)?;
     let mut argv = vec![tool.display().to_string()];
@@ -1173,7 +1328,7 @@ async fn check_modules(
     c.rw.push(dir.clone());
     let (o, _) = rec
         .exec(
-            NAME,
+            name,
             StepKind::Analyze,
             c,
             true,
@@ -1596,7 +1751,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         .lean_path(&[], &[sealed_s.clone(), sealed_c.clone()]);
     let mut modules: Vec<String> = spec.challenge.iter().map(|f| f.module.clone()).collect();
     modules.push(SUBMISSION.into());
-    let root = check_modules(&mut rec, ctx, &modules, &sol_lp).await?;
+    let root = check_modules(&mut rec, ctx, &modules, &sol_lp, ModuleCheck::Replay).await?;
     if rec.decided() {
         rec.skip(
             "export:solution",
@@ -1737,6 +1892,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         Some(&sol_export),
         &modules,
         root.as_deref(),
+        &ComparisonExports::default(),
         &sol_lp,
         &w.join("scratch"),
         &standard,
@@ -1925,6 +2081,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
             axioms: pair.as_ref().map(|p| p.axioms.clone()).unwrap_or_default(),
             conditional: false,
             kernels: kernel_verdicts(&steps),
+            comparisons: vec![],
         },
         steps,
         run: ctx.run_info(&started),
@@ -2084,13 +2241,20 @@ pub async fn run_source(ctx: &Context<'_>, spec: &SourceSpec) -> anyhow::Result<
     run_project_input(ctx, ProjectInput::Standalone(&spec.revision)).await
 }
 
+struct PreparedProject {
+    subject: Subject,
+    ancestry: Vec<String>,
+    project_dir: PathBuf,
+    configs: comparator::ProjectConfigs,
+}
+
 async fn fetch_repository(
     ctx: &Context<'_>,
     rec: &mut Recorder<'_>,
     wtmp: &Path,
     fetched: &Path,
     spec: &ProjectSpec,
-) -> anyhow::Result<(Subject, Vec<String>)> {
+) -> anyhow::Result<PreparedProject> {
     // 1. Fetch the source at its commit. A remote repository is the only step with a network.
     let remote = spec.repo.starts_with("https://");
     let mut c = ctx.base_cmd(
@@ -2146,6 +2310,12 @@ async fn fetch_repository(
     let mut ancestry = Vec::new();
     let mut toolchain_file = String::new();
     let mut manifest_sha256 = String::new();
+    let dir_check = match &spec.path {
+        Some(path) if o.ok() => project_directory(fetched, path),
+        _ => Ok(fetched.to_path_buf()),
+    };
+    let project_dir = dir_check.as_deref().unwrap_or(fetched).to_path_buf();
+    let mut configs = Vec::new();
     if o.ok() {
         let head = String::from_utf8_lossy(&rec.last_head)
             .lines()
@@ -2164,21 +2334,29 @@ async fn fetch_repository(
                     .collect()
             })
             .unwrap_or_default();
-        toolchain_file = local::read_capped(&fetched.join("lean-toolchain"), 4096)
-            .map(|b| String::from_utf8_lossy(&b).trim().to_string())
-            .unwrap_or_default();
-        manifest_sha256 = local::read_capped(&fetched.join("lake-manifest.json"), 1 << 20)
-            .map(|b| qed_core::sha256_hex(&b))
-            .unwrap_or_default();
+        if dir_check.is_ok() {
+            toolchain_file = local::read_capped(&project_dir.join("lean-toolchain"), 4096)
+                .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+                .unwrap_or_default();
+            manifest_sha256 = local::read_capped(&project_dir.join("lake-manifest.json"), 1 << 20)
+                .map(|b| qed_core::sha256_hex(&b))
+                .unwrap_or_default();
+        }
         let s = &mut rec.steps[idx as usize];
         s.outputs.insert("commit".into(), json!(head));
         s.outputs
             .insert("lean_toolchain".into(), json!(toolchain_file));
         s.outputs
             .insert("manifest_sha256".into(), json!(manifest_sha256));
+        if let Some(p) = &spec.path {
+            s.outputs.insert("path".into(), json!(p));
+        }
         if head != spec.commit && !spec.commit.is_empty() && !head.starts_with(&spec.commit) {
             s.verdict = StepVerdict::Fault;
             s.reason = format!("checked out {head}, not {}", spec.commit);
+        } else if let Err(why) = &dir_check {
+            s.verdict = StepVerdict::Fault;
+            s.reason = why.clone();
         } else if toolchain_file.trim() != ctx.env.toolchain {
             s.verdict = StepVerdict::Fault;
             s.reason = format!(
@@ -2188,19 +2366,42 @@ async fn fetch_repository(
         } else if let Err(why) = libraries::refuse_compiled(fetched, None) {
             s.verdict = StepVerdict::Fault;
             s.reason = why;
+        } else {
+            match comparator::read_project(&project_dir, &spec.comparators) {
+                Ok(read) => {
+                    if !read.is_empty() {
+                        s.outputs.insert(
+                            "comparators".into(),
+                            json!(read.iter().map(|(rel,c,sha)| json!({
+                            "config": rel, "sha256": sha, "challenge_module": c.challenge_module,
+                            "solution_module": c.solution_module, "theorems": c.theorem_names.len()
+                        })).collect::<Vec<_>>()),
+                        );
+                    }
+                    configs = read;
+                }
+                Err(why) => {
+                    s.verdict = StepVerdict::Fault;
+                    s.reason = why;
+                }
+            }
         }
     }
-    Ok((
-        Subject::Project(ProjectSubject {
+    Ok(PreparedProject {
+        subject: Subject::Project(ProjectSubject {
             source: spec.source.clone(),
             external_id: spec.external_id.clone(),
             repo: spec.repo.clone(),
             commit: spec.commit.clone(),
+            path: spec.path.clone(),
+            comparators: spec.comparators.iter().cloned().collect(),
             toolchain_file,
             manifest_sha256,
         }),
         ancestry,
-    ))
+        project_dir,
+        configs,
+    })
 }
 
 const SOURCE_MODULE: &str = "Proof";
@@ -2301,14 +2502,21 @@ async fn run_project_input(
     let wtmp = w.join("fetch-tmp");
     mkdir(&wtmp)?;
     let fetched = wtmp.join("src");
-    let (subject, ancestry) = match input {
+    let PreparedProject {
+        subject,
+        ancestry,
+        project_dir,
+        configs,
+    } = match input {
         ProjectInput::Repository(spec) => {
             fetch_repository(ctx, &mut rec, &wtmp, &fetched, spec).await?
         }
-        ProjectInput::Standalone(revision) => (
-            prepare_source(ctx, &mut rec, revision, &fetched).await,
-            Vec::new(),
-        ),
+        ProjectInput::Standalone(revision) => PreparedProject {
+            subject: prepare_source(ctx, &mut rec, revision, &fetched).await,
+            ancestry: Vec::new(),
+            project_dir: fetched,
+            configs: Vec::new(),
+        },
     };
     let native = matches!(&subject, Subject::Source(_));
     // 1b. Dependencies, at the manifest's revisions: the environment's own build of a package when
@@ -2322,7 +2530,7 @@ async fn run_project_input(
     let deps = if rec.decided() {
         Vec::new()
     } else {
-        manifest_packages(&fetched)
+        manifest_packages(&project_dir)
     };
     // A package of the environment at another revision would be built under the environment's
     // module roots, which a run may not use; say so before anything is fetched or built.
@@ -2365,14 +2573,14 @@ async fn run_project_input(
             "fetch-dependencies".into(),
         ];
         argv.extend(provided.iter().map(|(n, p)| format!("{n}={}", p.display())));
-        let mut c = ctx.base_cmd(argv, &fetched);
+        let mut c = ctx.base_cmd(argv, &project_dir);
         c.env = ctx.lean_env(&ctx.env.lean_path(&[], &[]));
         c.env
             .push(("GIT_CONFIG_GLOBAL".into(), gitconfig.display().to_string()));
         c.env.push(("GIT_TERMINAL_PROMPT".into(), "0".into()));
         fetch_network_env(&mut c, &wtmp)?;
         c.network = true;
-        c.rw.push(fetched.clone());
+        c.rw.push(project_dir.clone());
         c.ro.push(wtmp.clone());
         if let Some(p) = &ctx.env.packages_dir {
             c.ro.push(p.clone());
@@ -2409,9 +2617,9 @@ async fn run_project_input(
                 outputs,
             )
             .await;
-        // The fetch step ran the packages' lakefiles with write access to the checkout.
+        // The fetch step ran the packages' lakefiles with write access to the project's directory.
         if o.ok()
-            && let Err(why) = libraries::refuse_compiled(&fetched, Some(&provided))
+            && let Err(why) = libraries::refuse_compiled(&project_dir, Some(&provided))
         {
             let s = &mut rec.steps[idx as usize];
             s.verdict = StepVerdict::Fault;
@@ -2426,7 +2634,7 @@ async fn run_project_input(
     let run_libs: Vec<PathBuf> = deps
         .iter()
         .filter(|d| !provided.iter().any(|(n, _)| n == &d.name))
-        .map(|d| lib_of(&fetched.join(".lake/packages").join(&d.name)))
+        .map(|d| lib_of(&project_dir.join(".lake/packages").join(&d.name)))
         .collect();
     // 2. Build with Lake, without a network.
     let mut build_idx = None;
@@ -2444,7 +2652,7 @@ async fn run_project_input(
                 ctx.env.toolchain_dir.join("bin/lake").display().to_string(),
                 "build".into(),
             ],
-            &fetched,
+            &project_dir,
         );
         c.env = ctx.lean_env(&ctx.env.lean_path(&[], &[]));
         if !deps.is_empty() {
@@ -2457,42 +2665,66 @@ async fn run_project_input(
         }
         if native {
             // The mounted input stays immutable while Lake writes build artifacts.
-            c.ro.push(fetched.clone());
-            c.rw.push(fetched.join(".lake"));
+            c.ro.push(project_dir.clone());
+            c.rw.push(project_dir.join(".lake"));
         } else {
-            c.rw.push(fetched.clone());
+            c.rw.push(project_dir.clone());
         }
-        let (_, idx) = rec.exec(
-            "build:project",
-            StepKind::Build,
-            c,
-            true,
-            |o, head, work| match (o.exit_code, o.signal) {
-                (Some(0), _) => (StepVerdict::Ok, String::new()),
-                // Writing into the environment's read-only packages is QED's fault, never the
-                // project's. A project can print this text too; that only turns its failure into
-                // a fault, which is no verdict.
-                (Some(_), None)
-                    if !native && String::from_utf8_lossy(head).contains("read-only file system") => (
-                    StepVerdict::Fault,
-                    "the build tried to write into the environment's packages; the environment is not complete".into(),
-                ),
-                (Some(_), None) => (
-                    StepVerdict::Rejected,
-                    format!("the project does not build: {}", first_error(head, work)),
-                ),
-                _ => (
-                    StepVerdict::Fault,
-                    "the build was killed (signal or memory limit) before it finished".into(),
-                ),
-            },
-            BTreeMap::new(),
-        )
-        .await;
+        let compared = c.clone();
+        let (_, idx) = rec
+            .exec(
+                "build:project",
+                StepKind::Build,
+                c,
+                true,
+                |o, head, work| classify_build("the project does not build", native, o, head, work),
+                BTreeMap::new(),
+            )
+            .await;
         build_idx = Some(idx);
+        // The modules the configurations compare, which are often not among the lakefile's
+        // default targets. `+Module` is Lake's syntax for one module.
+        if !configs.is_empty() {
+            let mut targets: Vec<String> = configs
+                .iter()
+                .flat_map(|(_, c, _)| [c.challenge_module.clone(), c.solution_module.clone()])
+                .collect();
+            targets.sort();
+            targets.dedup();
+            if rec.decided() {
+                rec.skip(
+                    "build:compared",
+                    StepKind::Build,
+                    true,
+                    "an earlier step decided the run",
+                )
+                .await;
+            } else {
+                let mut c = compared;
+                c.argv.truncate(2);
+                c.argv.extend(targets.iter().map(|m| format!("+{m}")));
+                rec.exec(
+                    "build:compared",
+                    StepKind::Build,
+                    c,
+                    true,
+                    |o, head, work| {
+                        classify_build(
+                            "the modules the comparator configurations name do not build",
+                            false,
+                            o,
+                            head,
+                            work,
+                        )
+                    },
+                    BTreeMap::from([("modules".to_string(), json!(targets))]),
+                )
+                .await;
+            }
+        }
     }
     // 3. Export every module the build produced, and describe them for display.
-    let build_lib = fetched.join(".lake/build/lib/lean");
+    let build_lib = project_dir.join(".lake/build/lib/lean");
     let env_libs: Vec<PathBuf> = env_libs.into_iter().filter(|p| p.is_dir()).collect();
     let env_roots = ctx.env.module_roots(&env_libs)?;
     let rules = Rules {
@@ -2505,13 +2737,22 @@ async fn run_project_input(
         env_roots: &env_roots,
     };
     let mut modules = Vec::new();
+    let mut challenges = Vec::new();
+    let mut built: std::collections::BTreeSet<String> = Default::default();
     let mut packages = Vec::new();
     let mut replay = Vec::new();
     let mut libs = vec![build_lib.clone()];
     if !rec.decided() {
-        match libraries::run_modules(&fetched, &build_lib, &run_libs, &rules) {
+        match libraries::run_modules(&project_dir, &build_lib, &run_libs, &rules) {
             Ok(m) => {
-                modules = m.own;
+                built = m.own.iter().cloned().collect();
+                // A challenge module declares the same names as its solution, so the two cannot
+                // be imported together: it is exported on its own for its comparison, and its
+                // statements (closed by `sorry`) are never listed.
+                (challenges, modules) = m
+                    .own
+                    .into_iter()
+                    .partition(|o| configs.iter().any(|(_, c, _)| &c.challenge_module == o));
                 packages = m.packages;
                 replay = m.replay;
                 libs.extend(m.libs);
@@ -2528,7 +2769,18 @@ async fn run_project_input(
     let export = w.join("exports/project.ndjson");
     let lp = ctx.env.lean_path(&env_libs, &libs);
     // 2b. The module check, before anything reads a module the build wrote.
-    let root = check_modules(&mut rec, ctx, &replay, &lp).await?;
+    if !challenges.is_empty() {
+        // Validate challenge modules separately. A fresh replay root cannot import the
+        // unchecked challenge statements alongside the solutions that declare those names.
+        challenges.sort();
+        check_modules(&mut rec, ctx, &challenges, &lp, ModuleCheck::Challenges).await?;
+    }
+    let solution_modules: Vec<_> = replay
+        .iter()
+        .filter(|module| challenges.binary_search(module).is_err())
+        .cloned()
+        .collect();
+    let root = check_modules(&mut rec, ctx, &solution_modules, &lp, ModuleCheck::Replay).await?;
     // The export step also names the project's own declarations, with their positions,
     // docstrings and binders (`--describe-out`); it runs no code the modules registered. The
     // fetched packages' modules are exported and described too: their constants are the run's,
@@ -2563,7 +2815,7 @@ async fn run_project_input(
         argv.extend(packages.iter().cloned());
         let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
         c.env = ctx.lean_env(&lp);
-        c.ro.push(fetched.clone());
+        c.ro.push(project_dir.clone());
         c.rw.push(described_dir.clone());
         c.stdout_to = Some(export.clone());
         rec.exec(
@@ -2634,21 +2886,58 @@ async fn run_project_input(
         reference_constants = rc;
         declared_axioms = ax;
     }
-    // 5. Kernels. A module kernel replays every module the run wrote, the project's and its
-    // fetched packages', so that nothing a listed theorem rests on is taken from the run unchecked;
-    // a fresh kernel replays all they import.
+    // Export the disjoint comparator environments before replay. A challenge may occur in
+    // several configurations; each kernel needs to check its compiled module only once.
+    let comparisons_to_run: Vec<_> = configs
+        .iter()
+        .enumerate()
+        .map(|(index, (rel, cfg, sha))| CompareInputs {
+            index,
+            rel,
+            cfg,
+            config_sha256: sha,
+            built: &built,
+            lean_path: &lp,
+            project_dir: &project_dir,
+        })
+        .collect();
+    let mut compared = ComparisonExports::default();
+    for x in &comparisons_to_run {
+        export_comparison(&mut rec, ctx, x, &mut compared).await?;
+    }
     kernels(
         &mut rec,
         ctx,
         Some(&export),
         &replay,
         root.as_deref(),
+        &compared,
         &lp,
         &w.join("scratch"),
         &declared_axioms,
     )
     .await;
-    // 6. Seal.
+    let requested: std::collections::BTreeSet<_> = configs
+        .iter()
+        .flat_map(|(_, cfg, _)| cfg.theorem_names.iter().map(String::as_str))
+        .collect();
+    let project_statements: BTreeMap<_, _> = listed
+        .iter()
+        .filter(|d| requested.contains(d.hashes.name.as_str()))
+        .map(|d| {
+            (
+                d.hashes.name.as_str(),
+                (d.module.as_str(), d.hashes.statement_sha256.as_str()),
+            )
+        })
+        .collect();
+    let mut comparisons = Vec::new();
+    for x in comparisons_to_run {
+        let (cmp, refs) = compare_config(&mut rec, ctx, x, &project_statements).await?;
+        exports.extend(refs);
+        comparisons.push(cmp);
+    }
+    // 7. Seal.
     let hashes: Vec<DeclarationHashes> = listed.iter().map(|d| d.hashes.clone()).collect();
     let dsha = declarations_sha256(&hashes)?;
     let dcount = hashes.len() as u64;
@@ -2703,6 +2992,7 @@ async fn run_project_input(
             axioms,
             conditional,
             kernels: kernel_verdicts(&steps),
+            comparisons,
         },
         steps,
         run: ctx.run_info(&started),
@@ -2715,6 +3005,396 @@ async fn run_project_input(
         pair: None,
         ancestry,
     })
+}
+
+/// A `lake build`'s verdict: a build that fails is the project's rejection; one that wrote into the
+/// environment's read-only packages, or was killed, is a fault.
+fn classify_build(
+    what: &str,
+    native: bool,
+    o: &Outcome,
+    head: &[u8],
+    work: &Path,
+) -> (StepVerdict, String) {
+    match (o.exit_code, o.signal) {
+        (Some(0), _) => (StepVerdict::Ok, String::new()),
+        // Writing into the environment's read-only packages is QED's fault, never the project's.
+        // A project can print this text too; that only turns its failure into a fault, which is
+        // no verdict.
+        (Some(_), None) if !native && String::from_utf8_lossy(head).contains("read-only file system") => (
+            StepVerdict::Fault,
+            "the build tried to write into the environment's packages; the environment is not complete".into(),
+        ),
+        (Some(_), None) => (
+            StepVerdict::Rejected,
+            format!("{what}: {}", first_error(head, work)),
+        ),
+        _ => (
+            StepVerdict::Fault,
+            "the build was killed (signal or memory limit) before it finished".into(),
+        ),
+    }
+}
+
+/// One comparator configuration of a project run, and what it needs from the run.
+struct CompareInputs<'a> {
+    index: usize,
+    rel: &'a str,
+    cfg: &'a ComparatorConfig,
+    config_sha256: &'a str,
+    /// Every module of the project's build, challenge modules included.
+    built: &'a std::collections::BTreeSet<String>,
+    lean_path: &'a str,
+    project_dir: &'a Path,
+}
+
+impl CompareInputs<'_> {
+    fn module_key(&self, role: &str) -> String {
+        let module = if role == "challenge" {
+            &self.cfg.challenge_module
+        } else {
+            &self.cfg.solution_module
+        };
+        qed_core::sha256_hex(module.as_bytes())
+    }
+
+    fn export(&self, work: &Path, role: &str) -> PathBuf {
+        work.join(format!("exports/compared-{}.ndjson", self.module_key(role)))
+    }
+
+    fn describe_dir(&self, work: &Path, role: &str) -> PathBuf {
+        work.join(format!(
+            "exports/describe/compared-{}",
+            self.module_key(role)
+        ))
+    }
+}
+
+async fn export_comparison(
+    rec: &mut Recorder<'_>,
+    ctx: &Context<'_>,
+    x: &CompareInputs<'_>,
+    compared: &mut ComparisonExports,
+) -> anyhow::Result<()> {
+    let w = &ctx.work;
+    let rel = x.rel;
+    let mut prims: Vec<String> = Vec::new();
+    for p in COMPARATOR_PRIMITIVES {
+        prims.extend(["--also".to_string(), p.to_string()]);
+    }
+    for (role, module, cache) in [
+        (
+            "challenge",
+            &x.cfg.challenge_module,
+            &mut compared.challenges,
+        ),
+        ("solution", &x.cfg.solution_module, &mut compared.solutions),
+    ] {
+        if cache.insert(module.clone(), x.export(w, role)).is_some() {
+            continue;
+        }
+        let name = format!("export:{role}:{rel}");
+        if rec.decided() {
+            rec.skip(
+                &name,
+                StepKind::Export,
+                true,
+                "an earlier step decided the run",
+            )
+            .await;
+            continue;
+        }
+        if !x.built.contains(module) {
+            let why = format!(
+                "{rel} names the {role} module {module}, and the build produced no module of that name"
+            );
+            rec.trusted(&name, StepKind::Export, vec![], |_| {
+                (StepVerdict::Fault, why, BTreeMap::new())
+            })
+            .await;
+            continue;
+        }
+        let dir = x.describe_dir(w, role);
+        mkdir(&dir)?;
+        let mut argv = vec![
+            ctx.env.exporter.display().to_string(),
+            "--describe-out".into(),
+            dir.join("names.jsonl").display().to_string(),
+        ];
+        argv.extend(prims.iter().cloned());
+        argv.push(module.clone());
+        let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
+        c.env = ctx.lean_env(x.lean_path);
+        c.ro.push(x.project_dir.to_path_buf());
+        c.rw.push(dir);
+        c.stdout_to = Some(x.export(w, role));
+        rec.exec(
+            &name,
+            StepKind::Export,
+            c,
+            true,
+            classify_export,
+            BTreeMap::from([("config".to_string(), json!(rel))]),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+/// Bind each named theorem to its module and compare the exports the kernels checked.
+async fn compare_config(
+    rec: &mut Recorder<'_>,
+    ctx: &Context<'_>,
+    x: CompareInputs<'_>,
+    project_statements: &BTreeMap<&str, (&str, &str)>,
+) -> anyhow::Result<(Comparison, Vec<ExportRef>)> {
+    let w = &ctx.work;
+    let rel = x.rel;
+    let skipped = |why: &str| -> Vec<ComparedTheorem> {
+        x.cfg
+            .theorem_names
+            .iter()
+            .map(|n| ComparedTheorem {
+                name: n.clone(),
+                verdict: StepVerdict::Skipped,
+                reason: why.to_string(),
+                statement_sha256: None,
+            })
+            .collect()
+    };
+    let mut cmp = Comparison {
+        config: rel.to_string(),
+        config_sha256: x.config_sha256.to_string(),
+        challenge_module: x.cfg.challenge_module.clone(),
+        solution_module: x.cfg.solution_module.clone(),
+        verdict: StepVerdict::Skipped,
+        theorems: Vec::new(),
+    };
+    let mut refs = Vec::new();
+    let check = format!("analyze:{rel}");
+    if rec.decided() {
+        let why = "an earlier step decided the run";
+        rec.skip(&check, StepKind::Analyze, true, why).await;
+        cmp.theorems = skipped(why);
+        return Ok((cmp, refs));
+    }
+    let ce = read_export(&x.export(w, "challenge"), ctx.limits);
+    let se = read_export(&x.export(w, "solution"), ctx.limits);
+    for (role, e) in [("challenge", &ce), ("solution", &se)] {
+        if let Ok(e) = e {
+            let keep = keep_export(ctx, &x.export(w, role), e.bytes).await;
+            refs.push(export_ref(&format!("{role}:{rel}"), e, keep));
+        }
+    }
+    let owners = |role: &str, module: &str| -> Result<std::collections::BTreeSet<String>, String> {
+        Ok(
+            analysis::read_described(&x.describe_dir(w, role).join("names.jsonl"))?
+                .into_iter()
+                .filter(|d| d.module == module)
+                .filter_map(|d| d.name())
+                .collect(),
+        )
+    };
+    let owned = owners("challenge", &x.cfg.challenge_module)
+        .and_then(|c| owners("solution", &x.cfg.solution_module).map(|s| (c, s)));
+    let mut theorems = Vec::new();
+    let verdict = rec
+        .trusted(
+            &check,
+            StepKind::Analyze,
+            vec!["qed-verify".into(), "compare".into(), rel.to_string()],
+            |log| {
+                let mut out = BTreeMap::new();
+                let (ce, se) = match (ce, se) {
+                    (Ok(c), Ok(s)) => (c, s),
+                    (Err(e), _) => return (StepVerdict::Fault, format!("challenge: {e}"), out),
+                    (_, Err(e)) => return (StepVerdict::Fault, format!("solution: {e}"), out),
+                };
+                let (challenge_names, solution_names) = match owned {
+                    Ok(names) => names,
+                    Err(reason) => return (StepVerdict::Fault, reason, out),
+                };
+                let mut first_rejected = None;
+                let mut first_fault = None;
+                for (name, r) in analysis::compare_names(
+                    &ce,
+                    &se,
+                    &x.cfg.theorem_names,
+                    ctx.reference,
+                    &challenge_names,
+                    &solution_names,
+                ) {
+                    let r = r.and_then(|v| {
+                        let listed = project_statements.get(name.as_str()).copied();
+                        if listed == Some((x.cfg.solution_module.as_str(), v.statement_sha256.as_str())) {
+                            Ok(v)
+                        } else {
+                            Err(Finding::Fault(format!("the project export does not list the same statement for {name} in {}", x.cfg.solution_module)))
+                        }
+                    });
+                    let (verdict, reason, statement) = match r {
+                        Ok(v) => (StepVerdict::Ok, String::new(), Some(v.statement_sha256)),
+                        Err(Finding::Rejected(m)) => (StepVerdict::Rejected, m, None),
+                        Err(Finding::Fault(m)) => (StepVerdict::Fault, m, None),
+                    };
+                    log.extend_from_slice(
+                        format!(
+                            "{name}: {}{}\n",
+                            verdict.as_str(),
+                            if reason.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({reason})")
+                            }
+                        )
+                        .as_bytes(),
+                    );
+                    match verdict {
+                        StepVerdict::Rejected if first_rejected.is_none() => {
+                            first_rejected = Some(format!("{name}: {reason}"))
+                        }
+                        StepVerdict::Fault if first_fault.is_none() => {
+                            first_fault = Some(format!("{name}: {reason}"))
+                        }
+                        _ => {}
+                    }
+                    theorems.push(ComparedTheorem {
+                        name,
+                        verdict,
+                        reason,
+                        statement_sha256: statement,
+                    });
+                }
+                let matched = theorems
+                    .iter()
+                    .filter(|t| t.verdict == StepVerdict::Ok)
+                    .count();
+                out.insert("config".into(), json!(rel));
+                out.insert("theorems".into(), json!(theorems.len()));
+                out.insert("matched".into(), json!(matched));
+                match (first_rejected, first_fault) {
+                    (Some(r), _) => (
+                        StepVerdict::Rejected,
+                        format!(
+                            "{rel}: the solution does not prove what the challenge states: {r}"
+                        ),
+                        out,
+                    ),
+                    (None, Some(f)) => (
+                        StepVerdict::Fault,
+                        format!("{rel}: the comparison reached no verdict: {f}"),
+                        out,
+                    ),
+                    (None, None) => (StepVerdict::Ok, String::new(), out),
+                }
+            },
+        )
+        .await;
+    if theorems.is_empty()
+        && let Some(step) = rec.steps.last()
+    {
+        theorems = skipped(&step.reason);
+        for theorem in &mut theorems {
+            theorem.verdict = verdict;
+        }
+    }
+    cmp.verdict = verdict;
+    cmp.theorems = theorems;
+    // `lake comparator` on the same two exports, as the pair pipeline runs it.
+    if let Some(lc) = &ctx.env.comparator {
+        let name = format!("compare:comparator:{rel}");
+        if rec.decided() {
+            rec.skip(
+                &name,
+                StepKind::Compare,
+                lc.counts,
+                "an earlier step decided the run",
+            )
+            .await;
+        } else {
+            let dir = w.join(format!("comparator/{}", x.index));
+            mkdir(&dir)?;
+            let config = dir.join("comparator.json");
+            std::fs::write(
+                &config,
+                serde_json::to_vec_pretty(&json!({
+                    "challenge_module": x.cfg.challenge_module, "solution_module": x.cfg.solution_module,
+                    "theorem_names": x.cfg.theorem_names, "definition_names": x.cfg.definition_names,
+                    "permitted_axioms": STANDARD_AXIOMS}))?,
+            )?;
+            let argv = vec![
+                lc.lake.display().to_string(),
+                "comparator".into(),
+                "--challenge-from-export".into(),
+                x.export(w, "challenge").display().to_string(),
+                "--solution-from-export".into(),
+                x.export(w, "solution").display().to_string(),
+                "--config".into(),
+                config.display().to_string(),
+                "--inadvisably-no-sandbox".into(),
+            ];
+            let tmp = dir.join("tmp");
+            mkdir(&tmp)?;
+            let mut c = ctx.base_cmd(argv, &dir);
+            c.env = vec![
+                (
+                    "PATH".into(),
+                    format!("{}/bin:/usr/bin:/bin", lc.toolchain_dir.display()),
+                ),
+                ("LEAN_ABORT_ON_PANIC".into(), "1".into()),
+                ("LANG".into(), "C.UTF-8".into()),
+                ("TMPDIR".into(), tmp.display().to_string()),
+            ];
+            c.ro.extend([w.join("exports"), dir.clone()]);
+            c.rw.push(tmp);
+            let mut outputs = BTreeMap::new();
+            outputs.insert("from".into(), json!(lc.from));
+            outputs.insert("note".into(), json!(lc.note));
+            outputs.insert("config".into(), json!(rel));
+            rec.exec(
+                &name,
+                StepKind::Compare,
+                c,
+                lc.counts,
+                classify_comparator,
+                outputs,
+            )
+            .await;
+        }
+    }
+    Ok((cmp, refs))
+}
+
+/// The project's directory `path` inside `checkout`, when it is a directory of the checkout: every
+/// part a real directory, none a link. The checkout is untrusted, so a part that is a link (to
+/// `/etc`, to `..`) is refused rather than followed. An error is the fault's reason.
+fn project_directory(checkout: &Path, path: &str) -> Result<PathBuf, String> {
+    let path = crate::spec::project_path(path).map_err(|e| e.to_string())?;
+    let mut dir = checkout.to_path_buf();
+    for part in path.split('/') {
+        dir.push(part);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(format!(
+                    "{path} is not a directory of the repository: {} is a link, and QED does not follow links in a checkout",
+                    dir.strip_prefix(checkout).unwrap_or(&dir).display()
+                ));
+            }
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "{path} is not a directory of the repository: {} is a file",
+                    dir.strip_prefix(checkout).unwrap_or(&dir).display()
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "the repository has no directory {path} at this commit"
+                ));
+            }
+        }
+    }
+    Ok(dir)
 }
 
 /// A package the project's manifest pins.
@@ -2789,6 +3469,63 @@ fn fetch_network_env(c: &mut Command, dir: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fresh_kernel_must_accept_each_root() {
+        let template = [
+            "/bin/sh".to_string(),
+            "-c".into(),
+            "test \"$1\" != Challenge".into(),
+            "kernel".into(),
+            "{root}".into(),
+        ];
+        for (roots, expected) in [(vec!["QedRoot"], 0), (vec!["QedRoot", "Challenge"], 1)] {
+            let argv = kernel_commands(
+                roots
+                    .iter()
+                    .map(|root| {
+                        template
+                            .iter()
+                            .map(|arg| arg.replace("{root}", root))
+                            .collect()
+                    })
+                    .collect(),
+            );
+            let status = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_project_directory_is_a_real_directory_of_the_checkout() {
+        let t = tempfile::tempdir().unwrap();
+        let co = t.path().join("src");
+        std::fs::create_dir_all(co.join("projects/eth")).unwrap();
+        std::fs::write(co.join("README"), "x").unwrap();
+        std::fs::create_dir_all(t.path().join("outside")).unwrap();
+        std::os::unix::fs::symlink(t.path().join("outside"), co.join("away")).unwrap();
+        std::os::unix::fs::symlink("projects", co.join("up")).unwrap();
+        std::os::unix::fs::symlink("/etc", co.join("projects/etc")).unwrap();
+        assert_eq!(
+            project_directory(&co, "projects/eth").unwrap(),
+            co.join("projects/eth")
+        );
+        for (bad, why) in [
+            ("away", "is a link"),
+            ("up/eth", "is a link"),
+            ("projects/etc", "is a link"),
+            ("README", "is a file"),
+            ("missing", "has no directory"),
+            ("../outside", "dot"),
+            ("/etc", "absolute"),
+        ] {
+            let e = project_directory(&co, bad).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+    }
 
     #[test]
     fn first_error_takes_only_compiler_shaped_lines() {

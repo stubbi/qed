@@ -4,13 +4,14 @@
 //! Housekeeping schedules them ([`schedule`]).
 
 use qed_core::db::jobs::{self, NewJob};
+use qed_core::db::registry::CandidateInput;
 use serde_json::json;
 use sqlx::Row;
 
 use crate::app::App;
 
 /// Enqueue verify jobs for `candidates` (ids), in `environment` when it is given. The idempotency
-/// key holds the sweep and the candidate's payload digest, so a sweep that runs twice queues each
+/// key holds the sweep and the candidate's input generation, so a sweep that runs twice queues each
 /// candidate once, and a candidate whose payload changed is queued again. Returns how many jobs
 /// are new; only their candidates become `queued`, and only those whose run will not be elsewhere
 /// (`registry::begin_run`).
@@ -23,19 +24,32 @@ pub async fn enqueue_verify(
 ) -> anyhow::Result<usize> {
     let mut n = 0;
     for c in candidates {
-        let row = sqlx::query("select cost_class, payload from candidates where id = $1")
-            .bind(c)
-            .fetch_one(pool)
-            .await?;
+        let Some(row) = sqlx::query(
+            "select cost_class, payload, input_generation from candidates
+             where id = $1 and state not in ('skipped', 'parked')",
+        )
+        .bind(c)
+        .fetch_optional(pool)
+        .await?
+        else {
+            continue;
+        };
         let class: String = row.try_get("cost_class")?;
-        let payload: serde_json::Value = row.try_get("payload")?;
-        let digest = qed_core::sha256_hex(payload.to_string().as_bytes());
-        let mut body = json!({"candidate": c.to_string()});
+        let generation: i64 = row.try_get("input_generation")?;
+        let input = CandidateInput { id: *c, generation };
+        let mut body = json!({"candidate": c.to_string(), "input_generation": generation});
         if let Some(e) = environment {
             body["environment"] = json!(e);
         }
         let mut j = NewJob::new("verify", body);
-        j.idempotency_key = Some(format!("verify:{c}:{sweep}:{}", &digest[..12]));
+        j.idempotency_key = Some(if generation == 0 {
+            // Keep the existing idempotency key for candidates whose inputs predate generations.
+            let payload: serde_json::Value = row.try_get("payload")?;
+            let digest = qed_core::sha256_hex(payload.to_string().as_bytes());
+            format!("verify:{c}:{sweep}:{}", &digest[..12])
+        } else {
+            format!("verify:{c}:{sweep}:generation-{generation}")
+        });
         j.priority = priority;
         j.cost_class = match class.as_str() {
             "S" => "S",
@@ -49,14 +63,16 @@ pub async fn enqueue_verify(
         }
         n += 1;
         if let Some(e) = environment
-            && qed_core::db::registry::pass_environment(pool, *c)
+            && qed_core::db::registry::pass_environment(pool, input)
                 .await?
                 .is_some_and(|p| p != e)
         {
             continue;
         }
-        sqlx::query("update candidates set state = 'queued', updated_at = now() where id = $1 and state in ('new', 'verified', 'failed', 'fault', 'skipped')")
+        sqlx::query("update candidates set state = 'queued', updated_at = now()
+                     where id = $1 and input_generation = $2 and state in ('new', 'verified', 'failed', 'fault')")
             .bind(c)
+            .bind(generation)
             .execute(pool)
             .await?;
     }
@@ -79,6 +95,7 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
                 "select c.id from candidates c
                  join lateral (select v.environment_id from verifications v
                                where v.candidate_id = c.id and v.runner = 'qed'
+                                 and v.candidate_input_generation = c.input_generation
                                order by v.finished_at desc limit 1) last on true
                  join environments e on e.id = last.environment_id
                  where c.state in ('verified', 'failed') and last.environment_id <> $1 and e.toolchain = $2",

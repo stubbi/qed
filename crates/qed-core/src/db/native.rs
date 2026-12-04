@@ -848,7 +848,7 @@ mod tests {
         let verification = record::record(
             &mut tx,
             run,
-            Some(candidate),
+            Some(crate::db::registry::CandidateInput::initial(candidate)),
             Some(project),
             &attestation,
             &declarations,
@@ -1018,7 +1018,7 @@ mod tests {
             record::record(
                 &mut tx,
                 recheck_run,
-                Some(candidate),
+                Some(crate::db::registry::CandidateInput::initial(candidate)),
                 Some(project),
                 &recheck,
                 &declarations,

@@ -843,13 +843,14 @@ pub async fn theorem_json(
         file: t
             .file
             .clone()
-            .or_else(|| t.module.as_deref().map(util::module_file)),
+            .or_else(|| t.module.as_deref().map(util::module_file))
+            .map(|f| t.repo_file(&f)),
         line: t.line,
         source_url: match (&t.repository(), &t.commit(), &t.module) {
             (Some(r), Some(c), Some(m)) => util::source_url(
                 r,
                 c,
-                &t.file.clone().unwrap_or_else(|| util::module_file(m)),
+                &t.repo_file(&t.file.clone().unwrap_or_else(|| util::module_file(m))),
                 t.line,
             ),
             _ => None,

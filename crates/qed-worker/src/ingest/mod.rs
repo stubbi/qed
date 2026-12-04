@@ -7,9 +7,13 @@
 //! `docs/verification.md`, "Sources".
 
 pub mod catalogue;
-pub mod comparator_config;
+pub mod environments;
+pub mod erdos;
+pub mod fetch;
 pub mod git_repo;
 pub mod lean_text;
+pub mod palomar;
+pub mod report;
 pub mod reservoir;
 
 use async_trait::async_trait;
@@ -45,6 +49,32 @@ pub struct Found {
     /// The project its theorems are listed under, when it is not the discovery's one (each package
     /// of an index, each submitted repository).
     pub project: Option<ProjectInfo>,
+    /// Who the repository credits, as the source records it (`{"authors": [...]}`); shown as the
+    /// repository's credit, never checked.
+    pub credit: Option<Value>,
+    /// The repository's licence (an SPDX identifier), recorded on its project when the project has
+    /// none yet.
+    pub licence: Option<String>,
+    /// The cost class of its runs (`S`, `M`, `L`, `XL`), when the adapter knows better than the
+    /// default.
+    pub cost_class: Option<&'static str>,
+}
+
+impl Found {
+    /// A candidate with no credit, licence or cost class of its own.
+    pub fn new(external_id: String, spec: Spec, provenance: Value) -> Found {
+        Found {
+            external_id,
+            spec,
+            environment: None,
+            provenance,
+            skip: None,
+            project: None,
+            credit: None,
+            licence: None,
+            cost_class: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +93,9 @@ pub struct Discovery {
     pub candidates: Vec<Found>,
     pub catalogue: Vec<CatalogueItem>,
     pub cursor: Value,
+    /// What the source lists that cannot become a candidate at all (no commit, a path outside the
+    /// repository), with the reason. Not stored; a dry run counts it.
+    pub refused: Vec<(String, String)>,
 }
 
 #[async_trait]
@@ -124,6 +157,14 @@ pub async fn store(
         if let Some(e) = &f.environment {
             payload["environment"] = Value::String(e.clone());
         }
+        if let Some(c) = &f.credit {
+            payload["credit"] = c.clone();
+        }
+        // Store the disposition with the inputs so an authoritative withdrawal cannot be
+        // observed as a runnable project with the implicit comparator fallback.
+        if let Some(why) = &f.skip {
+            payload["skip"] = Value::String(why.clone());
+        }
         let nc = registry::NewCandidate {
             source_id: info.id.clone(),
             external_id: f.external_id.clone(),
@@ -133,12 +174,63 @@ pub async fn store(
             provenance: f.provenance.clone(),
         };
         let (id, needs) = registry::upsert_candidate(pool, &nc).await?;
-        if let Some(why) = &f.skip {
-            registry::set_candidate_state(pool, id, "skipped", Some(why)).await?;
-        } else if needs {
+        if let Some(class) = f.cost_class {
+            sqlx::query("update candidates set cost_class = $2 where id = $1 and cost_class <> $2")
+                .bind(id)
+                .bind(class)
+                .execute(pool)
+                .await?;
+        }
+        if let (Some(l), Some(pid)) = (&f.licence, project_id) {
+            sqlx::query("update projects set licence = $2 where id = $1 and licence is null")
+                .bind(pid)
+                .bind(l)
+                .execute(pool)
+                .await?;
+        }
+        if needs {
             todo.push(id);
         }
     }
-    registry::set_cursor(pool, &info.id, &d.cursor).await?;
     Ok(todo)
+}
+
+/// Record the cursor after all requested work is durable. An interrupted enqueue
+/// can retry the previous discovery with the same verification job keys.
+pub async fn store_and_enqueue(
+    pool: &sqlx::PgPool,
+    adapter: &dyn SourceAdapter,
+    cursor: &Value,
+    d: &Discovery,
+    store_only: bool,
+) -> anyhow::Result<usize> {
+    let source = adapter.info().id;
+    // Discovery can take minutes. Serialize only the database writes, and retry
+    // from the newer cursor if another process recorded this source meanwhile.
+    let mut guard = pool.begin().await?;
+    let locked: bool =
+        sqlx::query_scalar("select pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("ingest:{}", source))
+            .fetch_one(&mut *guard)
+            .await?;
+    anyhow::ensure!(
+        locked,
+        "another ingest is storing {}; retry the command",
+        source
+    );
+    anyhow::ensure!(
+        qed_core::db::registry::cursor(pool, &source).await? == *cursor,
+        "{} was ingested concurrently; retry from the updated cursor",
+        source
+    );
+    let ids = store(pool, adapter, d).await?;
+    let n = if store_only {
+        0
+    } else {
+        crate::sweep::enqueue_verify(pool, &ids, "ingest", 100, None).await?
+    };
+    // A retry after a partial store or enqueue must rediscover the same inputs.
+    qed_core::db::registry::set_cursor(pool, &source, &d.cursor).await?;
+    guard.commit().await?;
+    Ok(n)
 }

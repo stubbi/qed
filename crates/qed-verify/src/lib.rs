@@ -6,6 +6,7 @@
 
 pub mod analysis;
 pub mod collect;
+pub mod comparator;
 pub mod env;
 pub mod export;
 pub mod libraries;

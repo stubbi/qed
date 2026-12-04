@@ -404,9 +404,11 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             .into_iter()
             .map(|d| {
                 let href = match (&t.repository(), &t.commit(), &d.file, &d.module) {
-                    (Some(r), Some(c), Some(f), _) => util::source_url(r, c, f, d.line),
+                    (Some(r), Some(c), Some(f), _) => {
+                        util::source_url(r, c, &t.repo_file(f), d.line)
+                    }
                     (Some(r), Some(c), None, Some(m)) => {
-                        util::source_url(r, c, &util::module_file(m), d.line)
+                        util::source_url(r, c, &t.repo_file(&util::module_file(m)), d.line)
                     }
                     _ => None,
                 };
@@ -524,7 +526,8 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         None => (
             t.file
                 .clone()
-                .or_else(|| t.module.as_deref().map(util::module_file)),
+                .or_else(|| t.module.as_deref().map(util::module_file))
+                .map(|f| t.repo_file(&f)),
             t.line,
         ),
     };
@@ -927,8 +930,15 @@ pub fn check_commands(st: &Shared, t: &TheoremDetail, toolchain: &str, pair: boo
             cache = if mathlib { "lake exe cache get\n" } else { "" }
         ));
     } else {
+        let into_project = match &t.project_path {
+            Some(p) => format!(
+                "# The Lake project sits in a directory of the repository\ncd {}\n",
+                quote(&format!("./{p}"))
+            ),
+            None => String::new(),
+        };
         s.push_str(&format!(
-            "# Fetch the project at the commit QED verified\ngit clone {} && cd {}\ngit checkout {}\n# Build the module with the project's own toolchain ({toolchain})\n{cache}lake build {}\n",
+            "# Fetch the project at the commit QED verified\ngit clone {} && cd {}\ngit checkout {}\n{into_project}# Build the module with the project's own toolchain ({toolchain})\n{cache}lake build {}\n",
             quote(&repo),
             quote(&dir),
             quote(&commit),

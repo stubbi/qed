@@ -81,6 +81,25 @@ enum Cmd {
         #[arg(long)]
         dry: bool,
     },
+    /// Read the formalizations a public registry lists (internal label: palomar; docs/sources.md)
+    /// and enqueue each entry as a project at its pinned commit, in its directory, with its
+    /// comparator configuration.
+    #[command(name = "ingest-formalizations")]
+    IngestPalomar {
+        #[command(flatten)]
+        run: IngestRun,
+    },
+    /// Read the Lean solutions a problem database links (internal label: erdos; docs/sources.md)
+    /// from its problems.yaml at a commit, and enqueue each linked Lake project with an open
+    /// licence at its commit.
+    #[command(name = "ingest-linked-solutions")]
+    IngestErdos {
+        /// The database's commit to read.
+        #[arg(long, default_value = ingest::erdos::DATABASE_COMMIT)]
+        database_commit: String,
+        #[command(flatten)]
+        run: IngestRun,
+    },
     /// List a library's release tags (git ls-remote) and enqueue each new one as a project.
     IngestReleases {
         #[arg(long)]
@@ -107,6 +126,12 @@ enum Cmd {
         repo: String,
         #[arg(long)]
         commit: String,
+        /// The Lake project's directory inside the repository, when it is not the root.
+        #[arg(long)]
+        path: Option<String>,
+        /// A comparator configuration to run, relative to the project's directory (repeatable).
+        #[arg(long)]
+        comparator: Vec<String>,
         #[arg(long)]
         environment: Option<String>,
         #[arg(long, default_value = "S")]
@@ -157,6 +182,90 @@ enum Cmd {
     },
 }
 
+/// How an ingest from a source on the network runs.
+#[derive(clap::Args, Debug, Clone)]
+struct IngestRun {
+    #[arg(long)]
+    limit: Option<usize>,
+    /// Print what would be queued, skipped and refused, and stop. Needs no database and stores
+    /// nothing.
+    #[arg(long)]
+    dry_run: bool,
+    /// With --dry-run, print every candidate too.
+    #[arg(long)]
+    list: bool,
+    /// Read every entry again, not only those the source's cursor has not seen.
+    #[arg(long)]
+    full: bool,
+    /// Answer from responses recorded in this directory (its index.json) instead of the network.
+    #[arg(long)]
+    recorded: Option<PathBuf>,
+    /// With --dry-run, the environments to match: env-*.json files in a directory or a JSON list
+    /// of {id, toolchain, packages}. Default: QED_ENVIRONMENTS, else /opt/qed/environments.
+    #[arg(long)]
+    environments: Option<PathBuf>,
+    /// Milliseconds between two requests to the source.
+    #[arg(long, default_value_t = 500)]
+    interval_ms: u64,
+}
+
+impl IngestRun {
+    /// The fetcher, and the recorded one again when there is one, to report what it lacked.
+    fn fetch(&self) -> anyhow::Result<Fetchers> {
+        match &self.recorded {
+            Some(dir) => {
+                let r = Arc::new(ingest::fetch::RecordedFetch::open(dir)?);
+                Ok((r.clone(), Some(r)))
+            }
+            None => Ok((
+                Arc::new(ingest::fetch::HttpFetch::new(
+                    std::time::Duration::from_millis(self.interval_ms),
+                )?),
+                None,
+            )),
+        }
+    }
+
+    fn dry_environments(&self) -> anyhow::Result<Vec<ingest::environments::EnvSummary>> {
+        let path = self.environments.clone().unwrap_or_else(|| {
+            PathBuf::from(
+                std::env::var("QED_ENVIRONMENTS")
+                    .unwrap_or_else(|_| "/opt/qed/environments".into()),
+            )
+        });
+        ingest::environments::EnvSummary::load(&path)
+    }
+}
+
+/// A source's fetcher, and the recorded responses behind it when it reads them.
+type Fetchers = (
+    Arc<dyn ingest::fetch::Fetch>,
+    Option<Arc<ingest::fetch::RecordedFetch>>,
+);
+
+/// Run an adapter without a database and print what it would do.
+async fn dry_run(
+    adapter: &dyn ingest::SourceAdapter,
+    run: &IngestRun,
+    recorded: Option<&ingest::fetch::RecordedFetch>,
+) -> anyhow::Result<()> {
+    let d = adapter.discover(&serde_json::json!({}), run.limit).await?;
+    print!(
+        "{}",
+        ingest::report::summary(&adapter.info().id, &d, run.list)
+    );
+    if let Some(r) = recorded {
+        let missing = r.missing();
+        if !missing.is_empty() {
+            println!("not among the recorded responses: {}", missing.len());
+            for u in missing {
+                println!("  {u}");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -179,6 +288,35 @@ async fn main() -> anyhow::Result<()> {
     init_tracing();
     metrics::init();
     let cli = Cli::parse();
+    if let Cmd::IngestPalomar { run } = &cli.cmd
+        && run.dry_run
+    {
+        let (fetch, recorded) = run.fetch()?;
+        let adapter = ingest::palomar::Registry {
+            source: ingest::palomar::source(),
+            fetch,
+            base: ingest::palomar::BASE.into(),
+            environments: run.dry_environments()?,
+            full: true,
+        };
+        return dry_run(&adapter, run, recorded.as_deref()).await;
+    }
+    if let Cmd::IngestErdos {
+        database_commit,
+        run,
+    } = &cli.cmd
+        && run.dry_run
+    {
+        let (fetch, recorded) = run.fetch()?;
+        let adapter = ingest::erdos::ErdosProblems {
+            full: run.full,
+            source: ingest::erdos::source(),
+            fetch,
+            commit: database_commit.clone(),
+            environments: run.dry_environments()?,
+        };
+        return dry_run(&adapter, run, recorded.as_deref()).await;
+    }
     if let Cmd::BackupManifest(options) = &cli.cmd {
         return backup::write_manifest(options).await;
     }
@@ -291,6 +429,39 @@ async fn main() -> anyhow::Result<()> {
             };
             run_ingest(&app, &adapter, limit, dry).await?;
         }
+        Cmd::IngestPalomar { run } => {
+            anyhow::ensure!(
+                run.environments.is_none(),
+                "--environments is for --dry-run; a real run matches the worker's own environments"
+            );
+            let (fetch, _) = run.fetch()?;
+            let adapter = ingest::palomar::Registry {
+                source: ingest::palomar::source(),
+                fetch,
+                base: ingest::palomar::BASE.into(),
+                environments: ingest::environments::EnvSummary::of(&app.environments),
+                full: run.full,
+            };
+            run_ingest(&app, &adapter, run.limit, false).await?;
+        }
+        Cmd::IngestErdos {
+            database_commit,
+            run,
+        } => {
+            anyhow::ensure!(
+                run.environments.is_none(),
+                "--environments is for --dry-run; a real run matches the worker's own environments"
+            );
+            let (fetch, _) = run.fetch()?;
+            let adapter = ingest::erdos::ErdosProblems {
+                full: run.full,
+                source: ingest::erdos::source(),
+                fetch,
+                commit: database_commit,
+                environments: ingest::environments::EnvSummary::of(&app.environments),
+            };
+            run_ingest(&app, &adapter, run.limit, false).await?;
+        }
         Cmd::IngestReleases {
             source_id,
             name,
@@ -319,20 +490,32 @@ async fn main() -> anyhow::Result<()> {
             source_id,
             repo,
             commit,
+            path,
+            comparator,
             environment,
             cost_class,
             local,
         } => {
-            let provenance = serde_json::json!({"repository": repo, "commit": commit});
+            let provenance =
+                serde_json::json!({"repository": repo, "commit": commit, "path": path});
             let mut f = if local {
-                ingest::git_repo::local_project_candidate(
+                ingest::git_repo::local_project_candidate_at(
                     &source_id,
                     std::path::Path::new(&repo),
                     &commit,
+                    path.as_deref(),
+                    &comparator,
                     provenance,
                 )?
             } else {
-                ingest::git_repo::project_candidate(&source_id, &repo, &commit, provenance)?
+                ingest::git_repo::project_candidate_at(
+                    &source_id,
+                    &repo,
+                    &commit,
+                    path.as_deref(),
+                    &comparator,
+                    provenance,
+                )?
             };
             f.environment = environment;
             let adapter = Single(source_id, f);
@@ -344,6 +527,7 @@ async fn main() -> anyhow::Result<()> {
                     candidates: vec![adapter.1.clone()],
                     catalogue: vec![],
                     cursor: serde_json::json!({}),
+                    refused: vec![],
                 },
             )
             .await?;
@@ -496,6 +680,7 @@ impl ingest::SourceAdapter for Single {
             candidates: vec![self.1.clone()],
             catalogue: vec![],
             cursor: serde_json::json!({}),
+            refused: vec![],
         })
     }
 }
@@ -509,13 +694,8 @@ async fn run_ingest(
     let info = adapter.info();
     let cursor = qed_core::db::registry::cursor(&app.pool, &info.id).await?;
     let d = adapter.discover(&cursor, limit).await?;
+    let n = ingest::store_and_enqueue(&app.pool, adapter, &cursor, &d, dry).await?;
     let skipped = d.candidates.iter().filter(|c| c.skip.is_some()).count();
-    let ids = ingest::store(&app.pool, adapter, &d).await?;
-    let n = if dry {
-        0
-    } else {
-        sweep::enqueue_verify(&app.pool, &ids, "ingest", 100, None).await?
-    };
     println!(
         "{}: {} candidates found, {} skipped, {} enqueued, {} catalogue items",
         info.id,

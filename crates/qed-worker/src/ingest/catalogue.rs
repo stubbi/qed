@@ -17,7 +17,6 @@
 //! so it cannot make QED read some other file of this machine), and nothing in it is run here.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -61,30 +60,14 @@ pub fn read_file(path: &Path) -> anyhow::Result<String> {
 
 /// The same, with another size limit (a feed is larger than a source file).
 pub fn read_file_max(path: &Path, max: u64) -> anyhow::Result<String> {
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc_flags())
-        .open(path)
+    let bytes = qed_verify::local::read_capped(path, max.saturating_add(1))
         .map_err(|e| anyhow::anyhow!("{} cannot be read as a plain file: {e}", path.display()))?;
-    let md = f.metadata()?;
     anyhow::ensure!(
-        md.file_type().is_file(),
-        "{} is not a regular file",
-        path.display()
-    );
-    anyhow::ensure!(
-        md.len() <= max,
+        bytes.len() as u64 <= max,
         "{} is larger than {max} bytes",
         path.display()
     );
-    let mut s = String::new();
-    std::io::Read::read_to_string(&mut std::io::Read::take(f, max), &mut s)?;
-    Ok(s)
-}
-
-fn libc_flags() -> i32 {
-    // O_NOFOLLOW | O_NONBLOCK
-    0o400000 | 0o4000
+    String::from_utf8(bytes).map_err(|e| anyhow::anyhow!("{} is not UTF-8: {e}", path.display()))
 }
 
 fn checked_dir(repo: &Path, sub: &str) -> anyhow::Result<PathBuf> {
@@ -420,14 +403,10 @@ impl SourceAdapter for Catalogue {
             if let Some(f) = feed.get(pid) {
                 prov["feed"] = f.clone();
             }
-            candidates.push(Found {
-                external_id: pid.clone(),
-                spec,
-                environment: Some(self.environment.clone()),
-                provenance: prov,
-                skip,
-                project: None,
-            });
+            let mut f = Found::new(pid.clone(), spec, prov);
+            f.environment = Some(self.environment.clone());
+            f.skip = skip;
+            candidates.push(f);
             catalogue.push(CatalogueItem {
                 external_id: pid.clone(),
                 kind: if step_of(pid, &reductions).is_some() {
@@ -474,6 +453,7 @@ impl SourceAdapter for Catalogue {
             candidates,
             catalogue,
             cursor: json!({"commit": commit, "proofs": ids.len()}),
+            refused: vec![],
         })
     }
 }
