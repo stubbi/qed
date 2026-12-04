@@ -135,6 +135,43 @@ async fn registry_entries_are_stored_under_a_neutral_source() {
     // The same discovery again changes nothing: the one candidate still waits for its run (the
     // job's idempotency key keeps it to one run), and the skipped ones stay skipped.
     assert_eq!(ingest::store(&pool, &adapter, &d).await.unwrap(), todo);
+    let initial = json!({});
+    sqlx::query("alter table jobs add constraint hold_ingest check (kind <> 'verify')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        ingest::store_and_enqueue(&pool, &adapter, &initial, &d, false)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        qed_core::db::registry::cursor(&pool, "formalizations")
+            .await
+            .unwrap(),
+        initial
+    );
+    sqlx::query("alter table jobs drop constraint hold_ingest")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        ingest::store_and_enqueue(&pool, &adapter, &initial, &d, false)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        qed_core::db::registry::cursor(&pool, "formalizations")
+            .await
+            .unwrap(),
+        d.cursor
+    );
+    assert!(
+        ingest::store_and_enqueue(&pool, &adapter, &initial, &d, false)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

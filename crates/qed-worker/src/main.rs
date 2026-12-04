@@ -761,34 +761,8 @@ async fn run_ingest(
     let info = adapter.info();
     let cursor = qed_core::db::registry::cursor(&app.pool, &info.id).await?;
     let d = adapter.discover(&cursor, limit).await?;
-    // Discovery can take minutes. Serialize only the database writes, and retry
-    // from the newer cursor if another process recorded this source meanwhile.
-    let mut guard = app.pool.begin().await?;
-    let locked: bool =
-        sqlx::query_scalar("select pg_try_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(format!("ingest:{}", info.id))
-            .fetch_one(&mut *guard)
-            .await?;
-    anyhow::ensure!(
-        locked,
-        "another ingest is storing {}; retry the command",
-        info.id
-    );
-    anyhow::ensure!(
-        qed_core::db::registry::cursor(&app.pool, &info.id).await? == cursor,
-        "{} was ingested concurrently; retry from the updated cursor",
-        info.id
-    );
+    let n = ingest::store_and_enqueue(&app.pool, adapter, &cursor, &d, dry).await?;
     let skipped = d.candidates.iter().filter(|c| c.skip.is_some()).count();
-    let ids = ingest::store(&app.pool, adapter, &d).await?;
-    let n = if dry {
-        0
-    } else {
-        sweep::enqueue_verify(&app.pool, &ids, "ingest", 100, None).await?
-    };
-    // A retry after a partial store or enqueue must rediscover the same inputs.
-    qed_core::db::registry::set_cursor(&app.pool, &info.id, &d.cursor).await?;
-    guard.commit().await?;
     println!(
         "{}: {} candidates found, {} skipped, {} enqueued, {} catalogue items",
         info.id,

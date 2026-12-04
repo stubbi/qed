@@ -191,3 +191,43 @@ pub async fn store(
     }
     Ok(todo)
 }
+
+/// Record the cursor after all requested work is durable. An interrupted enqueue
+/// can retry the previous discovery with the same verification job keys.
+pub async fn store_and_enqueue(
+    pool: &sqlx::PgPool,
+    adapter: &dyn SourceAdapter,
+    cursor: &Value,
+    d: &Discovery,
+    store_only: bool,
+) -> anyhow::Result<usize> {
+    let source = adapter.info().id;
+    // Discovery can take minutes. Serialize only the database writes, and retry
+    // from the newer cursor if another process recorded this source meanwhile.
+    let mut guard = pool.begin().await?;
+    let locked: bool =
+        sqlx::query_scalar("select pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("ingest:{}", source))
+            .fetch_one(&mut *guard)
+            .await?;
+    anyhow::ensure!(
+        locked,
+        "another ingest is storing {}; retry the command",
+        source
+    );
+    anyhow::ensure!(
+        qed_core::db::registry::cursor(pool, &source).await? == *cursor,
+        "{} was ingested concurrently; retry from the updated cursor",
+        source
+    );
+    let ids = store(pool, adapter, d).await?;
+    let n = if store_only {
+        0
+    } else {
+        crate::sweep::enqueue_verify(pool, &ids, "ingest", 100, None).await?
+    };
+    // A retry after a partial store or enqueue must rediscover the same inputs.
+    qed_core::db::registry::set_cursor(pool, &source, &d.cursor).await?;
+    guard.commit().await?;
+    Ok(n)
+}
