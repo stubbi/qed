@@ -5,12 +5,12 @@
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use futures::{AsyncBufReadExt, TryStreamExt};
+use futures::io::{AsyncRead, AsyncReadExt};
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{Event, PersistentVolumeClaim, Pod};
 use kube::api::{Api, DeleteParams, ListParams, LogParams, PostParams, PropagationPolicy};
 use qed_verify::local::Outcome;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::Sender;
 
 /// A Job or a volume labelled `qed.so/run`, for reaping.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +33,7 @@ pub trait Cluster: Send + Sync {
         &self,
         job: &Job,
         wait: Duration,
-        log: &UnboundedSender<Vec<u8>>,
+        log: &Sender<Vec<u8>>,
     ) -> anyhow::Result<Outcome>;
     async fn delete_job(&self, name: &str) -> anyhow::Result<()>;
     /// Every Job and volume labelled with a run.
@@ -92,7 +92,7 @@ impl KubeCluster {
         &self,
         name: &str,
         wait: Duration,
-        log: &UnboundedSender<Vec<u8>>,
+        log: &Sender<Vec<u8>>,
     ) -> anyhow::Result<Outcome> {
         let started = Instant::now();
         let deadline = started + wait;
@@ -155,15 +155,11 @@ impl KubeCluster {
             ..Default::default()
         };
         if let Ok(stream) = self.pods.log_stream(&pod_name, &lp).await {
-            let mut lines = stream.lines();
-            let follow = async {
-                while let Ok(Some(line)) = lines.try_next().await {
-                    let _ = log.send(format!("{line}\n").into_bytes());
-                }
-            };
-            let _ =
-                tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), follow)
-                    .await;
+            let _ = tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                follow_pod_logs(stream, log),
+            )
+            .await;
         }
         loop {
             let p = self.pods.get(&pod_name).await?;
@@ -183,6 +179,19 @@ impl KubeCluster {
                 });
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+}
+
+const POD_LOG_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Keep the raw log stream for hashing and leave framing and display to the receiver.
+async fn follow_pod_logs(stream: impl AsyncRead, log: &Sender<Vec<u8>>) {
+    futures::pin_mut!(stream);
+    let mut buffer = [0; POD_LOG_CHUNK_BYTES];
+    while let Ok(n) = stream.read(&mut buffer).await {
+        if n == 0 || log.send(buffer[..n].to_vec()).await.is_err() {
+            break;
         }
     }
 }
@@ -277,7 +286,7 @@ impl Cluster for KubeCluster {
         &self,
         job: &Job,
         wait: Duration,
-        log: &UnboundedSender<Vec<u8>>,
+        log: &Sender<Vec<u8>>,
     ) -> anyhow::Result<Outcome> {
         let name = job
             .metadata
@@ -345,6 +354,28 @@ impl Cluster for KubeCluster {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn pod_logs_deliver_bounded_chunks_without_changing_bytes() {
+        let mut input = "Lean · ready\r\n".as_bytes().to_vec();
+        input.extend(vec![b'a'; 2 * POD_LOG_CHUNK_BYTES]);
+        input.extend_from_slice(b"\xff\nlast diagnostic");
+        let (log, mut messages) = tokio::sync::mpsc::channel(2);
+        let bytes = input.as_slice();
+        let send = async move { follow_pod_logs(futures::io::Cursor::new(bytes), &log).await };
+        let receive = async {
+            let mut reconstructed = Vec::new();
+            while let Some(chunk) = messages.recv().await {
+                assert!(!chunk.is_empty());
+                assert!(chunk.len() <= POD_LOG_CHUNK_BYTES);
+                reconstructed.extend(chunk);
+            }
+            reconstructed
+        };
+
+        let (_, reconstructed) = tokio::join!(send, receive);
+        assert_eq!(reconstructed, input);
+    }
 
     #[test]
     fn exit_codes_signals_and_deadlines_come_from_the_status() {
