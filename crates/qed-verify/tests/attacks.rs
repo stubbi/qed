@@ -841,13 +841,14 @@ fn attempt_project_in(
     adjust: impl FnOnce(&mut Environment, &Path),
     prepare: impl FnOnce(&Environment, &Path, &Path),
 ) -> Option<pipeline::RunOutput> {
-    attempt_project_at(name, None, adjust, prepare)
+    attempt_project_at(name, None, &[], adjust, prepare)
 }
 
 /// [`attempt_project_in`] for the Lake project in directory `path` of the fixture's repository.
 fn attempt_project_at(
     name: &str,
     path: Option<&str>,
+    comparators: &[&str],
     adjust: impl FnOnce(&mut Environment, &Path),
     prepare: impl FnOnce(&Environment, &Path, &Path),
 ) -> Option<pipeline::RunOutput> {
@@ -868,7 +869,7 @@ fn attempt_project_at(
         repo: proj.display().to_string(),
         commit,
         path: path.map(String::from),
-        comparators: vec![],
+        comparators: comparators.iter().map(|c| c.to_string()).collect(),
     };
     let blobs_dir = tempfile::tempdir().unwrap();
     let blobs = LocalBlobStore::new(blobs_dir.path());
@@ -1162,6 +1163,7 @@ fn a_projects_comparison_records_each_name() {
     let Some(out) = attempt_project_at(
         "a_projects_comparison_records_each_name",
         Some(path),
+        &["comparator.json", "second.json"],
         |_, _| {},
         |env, _, repo| {
             let dir = repo.join(path);
@@ -1172,6 +1174,7 @@ fn a_projects_comparison_records_each_name() {
                     std::fs::rename(entry.path(), dir.join(entry.file_name())).unwrap();
                 }
             }
+            std::fs::copy(dir.join("comparator.json"), dir.join("second.json")).unwrap();
             std::fs::write(dir.join("lean-toolchain"), format!("{}\n", env.toolchain)).unwrap();
         },
     ) else {
@@ -1195,14 +1198,48 @@ fn a_projects_comparison_records_each_name() {
             ),
             Some("module") => assert!(step.command.iter().any(|arg| arg == "Challenge")),
             Some("export") => {
-                assert_eq!(step.outputs["challenge_exports"][0]["module"], "Challenge")
+                for (role, module) in [("challenge", "Challenge"), ("solution", "Solution")] {
+                    let key = format!("{role}_exports");
+                    let inputs = step.outputs[&key].as_array().unwrap();
+                    assert_eq!(inputs.len(), 1);
+                    assert_eq!(inputs[0]["module"], module);
+                    for config in ["comparator.json", "second.json"] {
+                        let evidence = a
+                            .evidence
+                            .exports
+                            .iter()
+                            .find(|e| e.role == format!("{role}:{config}"))
+                            .unwrap();
+                        assert_eq!(inputs[0]["export_sha256"], evidence.sha256);
+                    }
+                }
             }
             other => panic!("unrecognized kernel input {other:?}"),
         }
     }
     let c = &a.claim.comparisons;
-    assert_eq!(c.len(), 1, "{c:?}");
+    assert_eq!(c.len(), 2, "{c:?}");
     assert_eq!(c[0].config, "comparator.json");
+    assert_eq!(c[1].config, "second.json");
+    assert_eq!(c[0].theorems, c[1].theorems);
+    let listed = out
+        .declarations
+        .iter()
+        .find(|d| d.hashes.name == "Cmp.main")
+        .unwrap();
+    assert_eq!(
+        c[0].theorems[0].statement_sha256.as_ref(),
+        Some(&listed.hashes.statement_sha256)
+    );
+    for role in ["challenge", "solution"] {
+        assert_eq!(
+            a.steps
+                .iter()
+                .filter(|s| s.name.starts_with(&format!("export:{role}:")))
+                .count(),
+            1
+        );
+    }
     assert_eq!(c[0].verdict, StepVerdict::Ok);
     assert_eq!(c[0].theorems[0].name, "Cmp.main");
     assert_eq!(c[0].theorems[0].verdict, StepVerdict::Ok);
@@ -1311,6 +1348,7 @@ fn n17_project_directory_is_a_link() {
     let Some(out) = attempt_project_at(
         "a_projects_comparison_records_each_name",
         Some("proj"),
+        &[],
         |_, _| {},
         |env, _, repo| {
             copy_dir(repo, &target.join("copy"));

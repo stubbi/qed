@@ -121,13 +121,14 @@ configuration only chooses which theorems are compared:
    and its import closure. A module cannot serve both roles.
 3. `export:challenge:<config>` and `export:solution:<config>` export each module on its own, with
    the comparator's primitives (`--also`) and the exporter's declaration ownership table
-   (`--describe-out`). Each export kernel replays the project export and each distinct challenge
+   (`--describe-out`). Configurations that name the same module share its export and ownership
+   table. Each export kernel replays the project export and every distinct comparator module
    export. Its step records their hashes and any restriction to standard axioms. Every counted
    kernel must accept all its inputs before QED compares the statements.
 4. `analyze:<config>`, trusted and counted, runs the pair pipeline's same-name check on every named
    theorem. QED checks the ownership table from each side before looking up the theorem in the
    exports. The solution theorem must have the challenge's statement hash and universe parameters,
-   and rest only on the standard three axioms. A name that does not match rejects the run; a name
+   agree with the listed theorem's module and statement hash, and rest only on the standard three axioms. A name that does not match rejects the run; a name
    the challenge does not declare is a fault.
 5. `compare:comparator:<config>` runs `lake comparator` on the two exports where the environment's
    profile has it, counted as for pairs.

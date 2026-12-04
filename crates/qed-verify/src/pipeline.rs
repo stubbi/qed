@@ -880,7 +880,7 @@ pub async fn run_env_replay(ctx: &Context<'_>, roots: &[String]) -> anyhow::Resu
         needs_export.then_some(export.as_path()),
         roots,
         None,
-        &[],
+        &ComparisonExports::default(),
         &lp,
         &w.join("scratch"),
         &axioms,
@@ -933,9 +933,16 @@ fn restrict(
     Ok((path, left_out, written))
 }
 
+/// The files compared by every configuration that refers to these modules.
+#[derive(Default)]
+struct ComparisonExports {
+    challenges: BTreeMap<String, PathBuf>,
+    solutions: BTreeMap<String, PathBuf>,
+}
+
 /// One isolated input to an export kernel. Restricted kernels can share its filtered file.
 struct KernelExport<'a> {
-    module: Option<&'a str>,
+    module: Option<(&'static str, &'a str)>,
     path: &'a Path,
     dir: PathBuf,
     restricted: Option<Result<(PathBuf, usize, String), String>>,
@@ -1009,7 +1016,7 @@ async fn kernels(
     export: Option<&Path>,
     modules: &[String],
     root: Option<&Path>,
-    challenges: &[(String, PathBuf)],
+    compared: &ComparisonExports,
     lean_path: &str,
     scratch: &Path,
     axioms: &[String],
@@ -1018,9 +1025,16 @@ async fn kernels(
         .into_iter()
         .map(|path| (None, path))
         .chain(
-            challenges
-                .iter()
-                .map(|(module, path)| (Some(module.as_str()), path.as_path())),
+            [
+                ("challenge_exports", &compared.challenges),
+                ("solution_exports", &compared.solutions),
+            ]
+            .into_iter()
+            .flat_map(|(role, modules)| {
+                modules
+                    .iter()
+                    .map(move |(module, path)| (Some((role, module.as_str())), path.as_path()))
+            }),
         )
         .enumerate()
         .map(|(index, (module, path))| KernelExport {
@@ -1029,7 +1043,7 @@ async fn kernels(
             dir: if index == 0 {
                 scratch.to_path_buf()
             } else {
-                scratch.join(format!("challenge-{index}"))
+                scratch.join(format!("compared-{index}"))
             },
             restricted: None,
         })
@@ -1081,15 +1095,15 @@ async fn kernels(
                     .await;
                     continue;
                 }
-                let mut challenge_evidence = Vec::new();
+                let mut compared_evidence: BTreeMap<&str, Vec<_>> = BTreeMap::new();
                 let commands: Result<Vec<_>, String> = inputs
                     .iter_mut()
                     .map(|input| {
                         let mut evidence = BTreeMap::new();
                         let argv = input.arguments(k, ctx.limits, axioms, &mut evidence)?;
-                        if let Some(module) = input.module {
+                        if let Some((role, module)) = input.module {
                             evidence.insert("module".into(), json!(module));
-                            challenge_evidence.push(evidence);
+                            compared_evidence.entry(role).or_default().push(evidence);
                         } else {
                             outputs.extend(evidence);
                         }
@@ -1110,8 +1124,8 @@ async fn kernels(
                         continue;
                     }
                 };
-                if !challenge_evidence.is_empty() {
-                    outputs.insert("challenge_exports".into(), json!(challenge_evidence));
+                for (role, evidence) in compared_evidence {
+                    outputs.insert(role.into(), json!(evidence));
                 }
                 let argv = kernel_commands(commands);
                 let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
@@ -1169,9 +1183,9 @@ async fn kernels(
                     continue;
                 };
                 let roots: Vec<&str> = std::iter::once(crate::env::ROOT_MODULE)
-                    .chain(challenges.iter().map(|(module, _)| module.as_str()))
+                    .chain(compared.challenges.keys().map(String::as_str))
                     .collect();
-                if !challenges.is_empty() {
+                if !compared.challenges.is_empty() {
                     outputs.insert("roots".into(), json!(roots));
                 }
                 let argv = kernel_commands(
@@ -1878,7 +1892,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         Some(&sol_export),
         &modules,
         root.as_deref(),
-        &[],
+        &ComparisonExports::default(),
         &sol_lp,
         &w.join("scratch"),
         &standard,
@@ -2886,29 +2900,39 @@ async fn run_project_input(
             project_dir: &project_dir,
         })
         .collect();
-    let mut challenge_exports = BTreeMap::new();
+    let mut compared = ComparisonExports::default();
     for x in &comparisons_to_run {
-        export_comparison(&mut rec, ctx, x).await?;
-        challenge_exports
-            .entry(x.cfg.challenge_module.clone())
-            .or_insert_with(|| x.export(w, "challenge"));
+        export_comparison(&mut rec, ctx, x, &mut compared).await?;
     }
-    let challenge_exports: Vec<_> = challenge_exports.into_iter().collect();
     kernels(
         &mut rec,
         ctx,
         Some(&export),
         &replay,
         root.as_deref(),
-        &challenge_exports,
+        &compared,
         &lp,
         &w.join("scratch"),
         &declared_axioms,
     )
     .await;
+    let requested: std::collections::BTreeSet<_> = configs
+        .iter()
+        .flat_map(|(_, cfg, _)| cfg.theorem_names.iter().map(String::as_str))
+        .collect();
+    let project_statements: BTreeMap<_, _> = listed
+        .iter()
+        .filter(|d| requested.contains(d.hashes.name.as_str()))
+        .map(|d| {
+            (
+                d.hashes.name.as_str(),
+                (d.module.as_str(), d.hashes.statement_sha256.as_str()),
+            )
+        })
+        .collect();
     let mut comparisons = Vec::new();
     for x in comparisons_to_run {
-        let (cmp, refs) = compare_config(&mut rec, ctx, x).await?;
+        let (cmp, refs) = compare_config(&mut rec, ctx, x, &project_statements).await?;
         exports.extend(refs);
         comparisons.push(cmp);
     }
@@ -3024,12 +3048,24 @@ struct CompareInputs<'a> {
 }
 
 impl CompareInputs<'_> {
+    fn module_key(&self, role: &str) -> String {
+        let module = if role == "challenge" {
+            &self.cfg.challenge_module
+        } else {
+            &self.cfg.solution_module
+        };
+        qed_core::sha256_hex(module.as_bytes())
+    }
+
     fn export(&self, work: &Path, role: &str) -> PathBuf {
-        work.join(format!("exports/compare-{}-{role}.ndjson", self.index))
+        work.join(format!("exports/compared-{}.ndjson", self.module_key(role)))
     }
 
     fn describe_dir(&self, work: &Path, role: &str) -> PathBuf {
-        work.join(format!("exports/describe/compare-{}-{role}", self.index))
+        work.join(format!(
+            "exports/describe/compared-{}",
+            self.module_key(role)
+        ))
     }
 }
 
@@ -3037,6 +3073,7 @@ async fn export_comparison(
     rec: &mut Recorder<'_>,
     ctx: &Context<'_>,
     x: &CompareInputs<'_>,
+    compared: &mut ComparisonExports,
 ) -> anyhow::Result<()> {
     let w = &ctx.work;
     let rel = x.rel;
@@ -3044,10 +3081,17 @@ async fn export_comparison(
     for p in COMPARATOR_PRIMITIVES {
         prims.extend(["--also".to_string(), p.to_string()]);
     }
-    for (role, module) in [
-        ("challenge", &x.cfg.challenge_module),
-        ("solution", &x.cfg.solution_module),
+    for (role, module, cache) in [
+        (
+            "challenge",
+            &x.cfg.challenge_module,
+            &mut compared.challenges,
+        ),
+        ("solution", &x.cfg.solution_module, &mut compared.solutions),
     ] {
+        if cache.insert(module.clone(), x.export(w, role)).is_some() {
+            continue;
+        }
         let name = format!("export:{role}:{rel}");
         if rec.decided() {
             rec.skip(
@@ -3101,6 +3145,7 @@ async fn compare_config(
     rec: &mut Recorder<'_>,
     ctx: &Context<'_>,
     x: CompareInputs<'_>,
+    project_statements: &BTreeMap<&str, (&str, &str)>,
 ) -> anyhow::Result<(Comparison, Vec<ExportRef>)> {
     let w = &ctx.work;
     let rel = x.rel;
@@ -3178,6 +3223,14 @@ async fn compare_config(
                     &challenge_names,
                     &solution_names,
                 ) {
+                    let r = r.and_then(|v| {
+                        let listed = project_statements.get(name.as_str()).copied();
+                        if listed == Some((x.cfg.solution_module.as_str(), v.statement_sha256.as_str())) {
+                            Ok(v)
+                        } else {
+                            Err(Finding::Fault(format!("the project export does not list the same statement for {name} in {}", x.cfg.solution_module)))
+                        }
+                    });
                     let (verdict, reason, statement) = match r {
                         Ok(v) => (StepVerdict::Ok, String::new(), Some(v.statement_sha256)),
                         Err(Finding::Rejected(m)) => (StepVerdict::Rejected, m, None),

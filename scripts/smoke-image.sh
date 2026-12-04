@@ -113,14 +113,18 @@ for env in v4.36.0-core v4.33.1-core; do
     linked) ln -s proof "$repo/link"; path="link" ;;
     esac
     cp "$project_fixtures/$fixture/"* "$repo/proof/"
+    if [[ "$case_name" == accepted ]]; then
+      cp "$repo/proof/comparator.json" "$repo/proof/second.json"
+    fi
     echo "leanprover/lean4:${env%-core}" >"$repo/proof/lean-toolchain"
     git -C "$repo" init -q
     git -C "$repo" add .
     git -C "$repo" -c user.name=QED -c user.email=smoke@example.invalid commit -qm fixture
     file="$env-$case_name.json"
     jq -n --arg repo "/spec/$env-$case_name" --arg path "$path" \
-      --arg commit "$(git -C "$repo" rev-parse HEAD)" \
-      '{kind:"project", source:"smoke", external_id:"project", $repo, $commit, $path}' >"$spec/$file"
+      --arg commit "$(git -C "$repo" rev-parse HEAD)" --arg case_name "$case_name" \
+      '{kind:"project", source:"smoke", external_id:"project", $repo, $commit, $path,
+        comparators: (if $case_name == "accepted" then ["comparator.json","second.json"] else [] end)}' >"$spec/$file"
     chmod -R a+rX "$repo" "$spec/$file"
     # The image shell expands the profile and spec arguments.
     # shellcheck disable=SC2016
@@ -131,12 +135,13 @@ for env in v4.36.0-core v4.33.1-core; do
         cat /tmp/a.json' smoke "$env" "$file")" || fail "no project attestation for $env $case_name"
     case "$case_name" in
     accepted)
-      jq -e '.claim.result == "pass" and
+      jq -e '.claim.result == "pass" and (.claim.comparisons | length == 2) and
         (.claim.comparisons[0].theorems[0] | .name == "Cmp.main" and .verdict == "ok") and
         ([.steps[] | select(.kind == "kernel" and .counts)] |
           length >= 2 and all(.verdict == "ok" and
             (if .outputs.input == "fresh" then .outputs.roots == ["QedRoot","Challenge"]
-             else .outputs.challenge_exports[0].module == "Challenge" end)))' <<<"$out" >/dev/null ;;
+             else .outputs.challenge_exports[0].module == "Challenge" and
+                  .outputs.solution_exports[0].module == "Solution" end)))' <<<"$out" >/dev/null ;;
     weaker)
       jq -e '.claim.result == "fail" and
         (.claim.comparisons[0].theorems[0] | .name == "Cmp.main" and .verdict == "rejected")' <<<"$out" >/dev/null ;;
