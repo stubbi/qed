@@ -4,7 +4,7 @@
 //! is a Job of its own on the run's volume: the run's directory and the volume hold the same paths.
 //! Before a step, a `collect` Job copies onto the volume what the worker changed under the paths
 //! the step mounts; after it, another copies back what the step may have written. Both move one
-//! archive through the artifacts bucket by pre-signed URLs that the worker makes for exactly those
+//! archive through the staging bucket by pre-signed URLs that the worker makes for exactly those
 //! objects, valid for minutes. No Job holds a credential, and the step's exit code comes from the
 //! API server, never from the step.
 
@@ -61,17 +61,15 @@ impl KubeExecutor {
             "QED_VERIFY_IMAGE must name the verify image by digest"
         );
         let Blobs::S3 {
-            bucket,
+            staging_bucket,
             region,
             endpoint,
             ..
         } = &config.blobs
         else {
-            anyhow::bail!(
-                "the kube executor moves files through the artifacts bucket; set QED_ARTIFACTS_BUCKET"
-            );
+            anyhow::bail!("the kube executor requires S3 storage; set QED_ARTIFACTS_BUCKET");
         };
-        let staging = Arc::new(S3Staging::new(bucket, region, endpoint.as_deref())?);
+        let staging = Arc::new(S3Staging::new(staging_bucket, region, endpoint.as_deref())?);
         let pool = var("QED_VERIFY_POOL").unwrap_or_else(|| "sciencehub.sh/pool=qed-lean".into());
         let (k, v) = pool
             .split_once('=')

@@ -256,9 +256,10 @@ step's time limit and the Job's is ten minutes longer, for scheduling and the im
 
 **Moving files without a credential.** Before a step, the worker compares what it has under the
 step's mounts with what it last put on the volume. When anything differs, it writes an archive of
-the difference (`qed-archive/v1`, `crates/qed-verify/src/transfer.rs`), stores it in the artifacts
-bucket under `tmp/runs/<id>/` with its own key, and starts a `collect` Job. After a step that may
-write, a second `collect` Job packs exactly the paths the step could write and uploads them. A
+the difference (`qed-archive/v1`, `crates/qed-verify/src/transfer.rs`), stores it in the staging
+bucket under `tmp/runs/<id>/` with its own key, and starts a `collect` Job. Set `QED_STAGING_BUCKET`
+to use a separate bucket for these transfers. It defaults to `QED_ARTIFACTS_BUCKET`. After a step
+that may write, a second `collect` Job packs exactly the paths the step could write and uploads them. A
 `collect` Job runs only `qed-verify collect`, with one argument that matters: a pre-signed GET URL
 of a plan the worker wrote, and the plan's SHA-256. The plan holds a URL for the input archive
 (with its SHA-256 and size), or one PUT URL per 64 MiB chunk of the outputs and one for their index.
@@ -280,8 +281,8 @@ the quota: its `FailedCreate` event), a container that cannot start, a pod past 
 a pass or a fail. A step that exits non-zero keeps its exit code even when its outputs cannot be
 copied back. The worker deletes each Job when it has read it, the run's volume and its staged
 objects when the run ends (`Executor::finish`), and every five minutes the Jobs and volumes of runs
-that are not running and are older than ten minutes (`KubeExecutor::reap`). The bucket expires
-`tmp/` after seven days.
+that are not running and are older than ten minutes (`KubeExecutor::reap`). The staging bucket
+expires `tmp/` after seven days.
 
 **Cost.** Each step that runs a command is one Job; a step that needs inputs or writes outputs adds
 one or two `collect` Jobs. The corpus's good pair: 27 Jobs for 11 steps on v4.36.0, 27 for 12 on
