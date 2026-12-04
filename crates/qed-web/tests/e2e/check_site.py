@@ -231,11 +231,22 @@ widths = [390, 1280] if args.quick or args.production else [320, 390, 768, 1280,
 themes = ["light", "dark"]
 failures = []
 
+# Chromium can give closed details content rectangles even though it cannot receive focus.
+DETAILS_VISIBLE = """(el) => {
+  for (let details = el.closest('details:not([open])'); details;
+       details = details.parentElement?.closest('details:not([open])')) {
+    if (!details.querySelector(':scope > summary')?.contains(el)) return false;
+  }
+  return true;
+}"""
+
 CHECK = """() => {
+  const detailsVisible = """ + DETAILS_VISIBLE + """;
   const res = {overflow: document.documentElement.scrollWidth - window.innerWidth, small: [], h1: document.querySelectorAll('h1').length};
   for (const el of document.querySelectorAll('button, input, select, textarea, .nav a, .pager a, summary, .btn')) {
     const r = el.getBoundingClientRect(), s = getComputedStyle(el);
-    if (s.display === 'none' || s.visibility === 'hidden' || el.hidden || r.width === 0) continue;
+    if (s.display === 'none' || s.visibility === 'hidden' || el.hidden ||
+        r.width === 0 || !detailsVisible(el)) continue;
     if (r.height < 24 || r.width < 24) res.small.push((el.id || el.tagName) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height));
   }
   return res;
@@ -258,10 +269,11 @@ FOCUS = """() => {
 }"""
 
 NATIVE_TARGETS = """() => {
+  const detailsVisible = """ + DETAILS_VISIBLE + """;
   const selectors = 'a[href], button, input, select, textarea, summary, [tabindex="0"]';
   const visible = [...document.querySelectorAll(selectors)].filter(el =>
     el.tabIndex >= 0 && !el.matches(':disabled') && el.getClientRects().length &&
-    getComputedStyle(el).visibility === 'visible');
+    getComputedStyle(el).visibility === 'visible' && detailsVisible(el));
   const targets = visible.filter(el => el.closest('main'));
   for (const [i, el] of targets.entries()) el.dataset.keyboardTest = String(i);
   return {total: visible.length, main: targets.length};
@@ -437,11 +449,30 @@ def test_account_flow(browser):
         token_context = new_browser_context(browser, bypass_csp=False, service_workers="block")
         token_page = token_context.new_page()
         load_account_page(token_page, workspace)
+        closed_targets = token_page.evaluate(NATIVE_TARGETS)["main"]
         token_page.get_by_text("Sign in with an access token", exact=True).press("Enter")
+        open_targets = token_page.evaluate(NATIVE_TARGETS)["main"]
+        account_expect(open_targets == closed_targets + 2,
+                       "opening token sign-in must add its input and submit button to the keyboard order")
+        check_account_page(token_page, "account-token-sign-in-expanded")
         submit_account_form(token_page, f"{workspace}/sign-in", "Sign in",
                             (("QED access token", access_token),), destination=workspace)
         account_expect(token_page.get_by_text("Signed in as", exact=False).count() == 1,
                        "the new token did not open the signed-in workspace")
+
+        stage = "token-authenticated account access and password upgrade link"
+        token_page.get_by_role("link", name="Account access", exact=True).press("Enter")
+        token_page.wait_for_url(base + settings)
+        account_expect(token_page.get_by_role("button", name=re.compile(r"^Revoke ")).count() == 0,
+                       "a token-backed session can open a revoke form")
+        upgrade = token_page.get_by_role("link", name="Sign in with your password", exact=True)
+        account_expect(upgrade.get_attribute("href") == login, "password sign-in link targets the wrong route")
+        check_account_page(token_page, "account-access-token-session")
+        upgrade.press("Enter")
+        token_page.wait_for_url(base + login)
+        account_expect(token_page.get_by_label("Account name", exact=True).input_value() == account,
+                       "the password sign-in field did not carry over the signed-in account")
+        check_account_page(token_page, "account-token-session-password-sign-in")
 
         stage = "access token revocation"
         load_account_page(page, settings)
