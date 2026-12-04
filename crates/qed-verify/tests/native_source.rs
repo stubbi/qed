@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -50,25 +50,27 @@ impl Executor for Commands {
     }
 }
 
-fn test_environment() -> Environment {
-    Environment {
+fn test_environment(root: &Path) -> Result<Environment> {
+    let toolchain_dir = root.join("lean");
+    std::fs::create_dir_all(toolchain_dir.join("lib/lean"))?;
+    Ok(Environment {
         id: "native-test".into(),
         toolchain: TOOLCHAIN.into(),
-        toolchain_dir: PathBuf::from("/lean"),
+        toolchain_dir: toolchain_dir.clone(),
         lean_path: Vec::new(),
         read_only: Vec::new(),
         packages: Default::default(),
         packages_dir: None,
         roots: Vec::new(),
-        exporter: PathBuf::from("/lean/qed-export"),
-        reference: PathBuf::from("/lean/reference.json"),
+        exporter: toolchain_dir.join("qed-export"),
+        reference: toolchain_dir.join("reference.json"),
         kernel_profile: "test".into(),
         kernels: Vec::new(),
         comparator: None,
         module_check: None,
         images: Default::default(),
         step_timeout_secs: 1,
-    }
+    })
 }
 
 async fn run(
@@ -102,7 +104,7 @@ async fn run(
 #[tokio::test]
 async fn native_build_receives_exact_read_only_source_and_no_network() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let env = test_environment();
+    let env = test_environment(directory.path())?;
     let reference = Reference {
         toolchain: env.toolchain.clone(),
         lean_githash: String::new(),
@@ -156,7 +158,7 @@ async fn native_build_receives_exact_read_only_source_and_no_network() -> Result
 #[tokio::test]
 async fn mismatched_toolchain_stops_before_build() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let env = test_environment();
+    let env = test_environment(directory.path())?;
     let reference = Reference {
         toolchain: env.toolchain.clone(),
         lean_githash: String::new(),
@@ -292,7 +294,8 @@ impl Observer for StalledLiveWriter {
 
 #[tokio::test]
 async fn authoritative_capture_does_not_wait_for_live_storage() -> Result<()> {
-    let env = test_environment();
+    let toolchain = tempfile::tempdir()?;
+    let env = test_environment(toolchain.path())?;
     let reference = Reference {
         toolchain: env.toolchain.clone(),
         lean_githash: String::new(),
