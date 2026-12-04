@@ -133,7 +133,7 @@ async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
     assert_eq!(private["items"], json!([]));
 
     let theorem = |name: String| json!({"name": name, "statement": "True", "axioms": [], "status": "verified", "uses": []});
-    let mut results: Vec<_> = (0..qed_core::read::search::MATCH_CAP)
+    let mut results: Vec<_> = (0..=qed_core::read::search::MATCH_CAP)
         .map(|i| theorem(format!("Discovery.fixtureProof.Other{i}")))
         .collect();
     results.push(theorem("Discovery.fixtureProof".into()));
@@ -155,10 +155,18 @@ async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
     assert!(result.body.contains("Published QED proofs"));
     assert!(result.body.contains(&proof_path));
     assert!(result.body.contains("published QED proofs on this page."));
+    assert!(result.body.contains("Add a word to narrow the results."));
+    let end = site
+        .get(&format!("/search?{query}&native_after=-1_{}", Uuid::nil()))
+        .await;
+    assert_eq!(end.status, StatusCode::OK);
+    assert!(end.body.contains("No more published proofs match."));
+    assert!(end.body.contains("Add a word to narrow the results."));
 
     let response = site.get(&api).await;
     assert_eq!(response.status, StatusCode::OK);
     let result: Value = serde_json::from_str(&response.body)?;
+    assert_eq!(result["capped"], true);
     assert_eq!(
         result["items"][0]["url"],
         format!("https://qed.so{proof_path}")
@@ -167,6 +175,7 @@ async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
     assert_eq!(symbolic.status, StatusCode::OK);
     let symbolic: Value = serde_json::from_str(&symbolic.body)?;
     assert_eq!(symbolic["items"][0]["name"], "⊕");
+    assert_eq!(symbolic["capped"], false);
     assert_eq!(site.get(&proof_path).await.status, StatusCode::OK);
 
     db.drop().await;

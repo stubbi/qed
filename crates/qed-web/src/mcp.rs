@@ -286,7 +286,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Search verified theorems")),
         Tool::new(
             "search_native_proofs",
-            "Search theorems in published QED releases by Lean name or words in the statement, account or project. Each result links to the exact release and includes the theorem's verification status and date.",
+            "Search theorems in published QED releases by Lean name or words in the statement, account or project. Each result links to the exact release and includes the theorem's verification status and date. When capped is true, narrow the query to find other matches.",
             input::<crate::native_discovery::Request>(),
         )
         .with_title("Search published QED proofs")

@@ -41,6 +41,8 @@ pub(crate) struct Proof {
 pub(crate) struct Page {
     items: Vec<Proof>,
     next_cursor: Option<String>,
+    /// More proofs matched than QED ranked. Narrow the query to find other matches.
+    capped: bool,
 }
 
 pub(crate) async fn get(
@@ -93,5 +95,6 @@ pub(crate) async fn find(state: &AppState, query: Request) -> Result<Page, ApiEr
             })
             .collect(),
         next_cursor: page.next.map(|key| api::cursor_encode('p', &key.encode())),
+        capped: page.capped,
     })
 }

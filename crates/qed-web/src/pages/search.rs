@@ -252,7 +252,7 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         }
         let native_next = native.as_ref().and_then(|page| page.next)
             .map(|key| format!("{base}&native_after={}", util::q(&key.encode())));
-        let count = if has_native {
+        let mut count = if has_native {
             let shown = native.as_ref().map_or(0, |page| page.proofs.len()) as i64;
             let shown = util::plural(shown, "published QED proof", "published QED proofs");
             if count.is_empty() {
@@ -263,6 +263,12 @@ pub async fn get(State(st): State<Shared>, Query(q): Query<SearchQuery>) -> Resp
         } else {
             count
         };
+        if native.as_ref().is_some_and(|page| page.capped) {
+            if !count.is_empty() {
+                count.push(' ');
+            }
+            count.push_str("More published QED proofs match than QED can rank. Add a word to narrow the results.");
+        }
         let results = Results {
             searched,
             count,
