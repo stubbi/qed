@@ -107,8 +107,9 @@ impl KubeCluster {
                     ..Default::default()
                 });
             }
-            // A short-lived step can have a failed Job and a terminated Pod on the first poll.
-            // Prefer the Pod, which still records the process exit and serves its retained log.
+            // Read the Job first so a failure cannot take precedence over a stale Pod listing.
+            // The newer Pod status can still supply the process exit and retained log.
+            let job_failure = self.job_failed(name).await;
             match self.the_pod(name).await? {
                 None => {
                     if started.elapsed() > Duration::from_secs(30)
@@ -143,7 +144,7 @@ impl KubeCluster {
                     }
                 }
             }
-            if let Some((timed_out, why)) = self.job_failed(name).await {
+            if let Some((timed_out, why)) = job_failure {
                 return Ok(Outcome {
                     timed_out,
                     log_incomplete: true,
@@ -179,7 +180,11 @@ impl KubeCluster {
                 .and_then(|s| s.phase.clone())
                 .unwrap_or_default();
             if phase == "Succeeded" || phase == "Failed" {
-                return Ok(outcome_of(&p, started.elapsed().as_millis() as u64, log_eof));
+                return Ok(outcome_of(
+                    &p,
+                    started.elapsed().as_millis() as u64,
+                    log_eof,
+                ));
             }
             if Instant::now() > deadline {
                 return Ok(Outcome {
@@ -381,6 +386,10 @@ mod tests {
     #[tokio::test]
     async fn a_finished_pod_supplies_its_exit_even_when_the_job_failed() {
         use axum::{Json, Router, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
 
         fn finished_pod() -> serde_json::Value {
             json!({
@@ -393,25 +402,36 @@ mod tests {
         }
 
         let diagnostic = "error: Lean default exited with 1\n";
+        let failed_pod = Arc::new(AtomicBool::new(false));
+        let failed_job = Arc::clone(&failed_pod);
         let api = Router::new()
             .route(
                 "/apis/batch/v1/namespaces/test/jobs/step",
-                get(|| async {
-                    Json(json!({
-                        "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "step"},
-                        "status": {"conditions": [{
-                            "type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"
-                        }]}
-                    }))
+                get(move || {
+                    failed_job.store(true, Ordering::SeqCst);
+                    async {
+                        Json(json!({
+                            "apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "step"},
+                            "status": {"conditions": [{
+                                "type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"
+                            }]}
+                        }))
+                    }
                 }),
             )
             .route(
                 "/api/v1/namespaces/test/pods",
-                get(|| async {
-                    Json(json!({
-                        "apiVersion": "v1", "kind": "PodList", "metadata": {},
-                        "items": [finished_pod()]
-                    }))
+                get(move || {
+                    let mut pod = finished_pod();
+                    if !failed_pod.load(Ordering::SeqCst) {
+                        pod["status"] = json!({"phase": "Pending"});
+                    }
+                    async move {
+                        Json(json!({
+                            "apiVersion": "v1", "kind": "PodList", "metadata": {},
+                            "items": [pod]
+                        }))
+                    }
                 }),
             )
             .route(

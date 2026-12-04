@@ -2966,7 +2966,12 @@ mod tests {
             StepVerdict::Rejected
         );
         assert_eq!(
-            classify_comparator(&incomplete, b"error: failed to load export\n", Path::new("/")).0,
+            classify_comparator(
+                &incomplete,
+                b"error: failed to load export\n",
+                Path::new("/")
+            )
+            .0,
             StepVerdict::Fault
         );
         let interrupted = Outcome {
