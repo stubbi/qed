@@ -430,18 +430,17 @@ class MergeTrain(unittest.TestCase):
                 self.assertIn(kind, spec["branches"], change)
             else:
                 self.assertIn(kind, spec["types"], change)
-        self.assertEqual(triggers["workflow_run"]["workflows"], ["CI"])
         condition = self.workflow["jobs"]["train"]["if"]
         self.assertIn("github.event.label.name == 'ship'", condition)
         self.assertIn("contains(github.event.pull_request.labels.*.name, 'ship')", condition)
 
-    def test_ci_is_the_only_check_on_a_pull_requests_head(self):
-        # The train waits for every workflow run on the head; CI finishing is the event for all of
-        # them only while CI is the one workflow that pull requests start.
+    def test_every_check_on_a_pull_request_wakes_the_train(self):
+        # A workflow that checks a pull request must wake the train when it finishes.
         on_pull_requests = {
             workflow["name"] for workflow in WORKFLOWS.values() if "pull_request" in on(workflow)
         }
-        self.assertEqual(on_pull_requests, {"CI"})
+        self.assertIn("CI", on_pull_requests)
+        self.assertEqual(set(on(self.workflow)["workflow_run"]["workflows"]), on_pull_requests)
 
     def test_the_schedule_only_catches_up(self):
         crons = [entry["cron"] for entry in on(self.workflow)["schedule"]]
