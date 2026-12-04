@@ -198,6 +198,13 @@ async fn reap(app: &App, k: &crate::kube::KubeExecutor) -> anyhow::Result<usize>
 /// `sweeps`: also queue the re-verification sweeps that are due (`serve` does; `drain`, which
 /// stops when the queue is empty, does not).
 pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool>, sweeps: bool) {
+    let classes: Vec<_> = app
+        .config
+        .classes
+        .iter()
+        .filter(|(_, slots)| **slots > 0)
+        .map(|(class, _)| class.clone())
+        .collect();
     let mut last_sign =
         std::time::Instant::now() - Duration::from_secs(app.config.head_interval_secs);
     let mut last_reap = std::time::Instant::now() - Duration::from_secs(300);
@@ -223,7 +230,7 @@ pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool
                 Err(e) => tracing::warn!(error = %format!("{e:#}"), "queueing sweeps failed"),
             }
         }
-        if let Err(e) = crate::metrics::refresh(&app.pool).await {
+        if let Err(e) = crate::metrics::refresh(&app.pool, &classes).await {
             tracing::warn!(error = %e, "refreshing metrics failed");
         }
         if let Some(k) = &app.kube

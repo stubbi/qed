@@ -1,14 +1,22 @@
 //! Prometheus metrics, served at `/metrics` beside `/healthz`.
 
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use prometheus::{
     Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
     TextEncoder,
 };
-use qed_core::run::StepRecord;
+use qed_core::{
+    db::{jobs, log},
+    run::StepRecord,
+};
 
 pub static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::new);
+static SNAPSHOT: Mutex<()> = Mutex::new(());
+
+fn lock_snapshot() -> MutexGuard<'static, ()> {
+    SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner())
+}
 
 fn register<T: prometheus::core::Collector + Clone + 'static>(c: T) -> T {
     // Registration fails only for a duplicate name, which is a programming error caught by the tests.
@@ -58,11 +66,29 @@ static JOBS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
         .expect("valid metric"),
     )
 });
+static OLDEST_QUEUED: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_queue_oldest_queued_seconds",
+            "Time the oldest job that is ready to run has waited, in seconds",
+        )
+        .expect("valid metric"),
+    )
+});
 static HEAD: LazyLock<IntGauge> = LazyLock::new(|| {
     register(
         IntGauge::new(
             "qed_log_head_seq",
             "Sequence number of the last signed head",
+        )
+        .expect("valid metric"),
+    )
+});
+static HEAD_SIGNED_AT: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_log_head_signed_timestamp_seconds",
+            "Unix timestamp of the last signed head, in seconds",
         )
         .expect("valid metric"),
     )
@@ -75,7 +101,9 @@ pub fn init() {
     LazyLock::force(&RUN_SECONDS);
     LazyLock::force(&STEP_SECONDS);
     LazyLock::force(&JOBS);
+    LazyLock::force(&OLDEST_QUEUED);
     LazyLock::force(&HEAD);
+    LazyLock::force(&HEAD_SIGNED_AT);
 }
 
 pub fn run_finished(result: &str, secs: f64) {
@@ -93,19 +121,46 @@ pub fn step_finished(s: &StepRecord) {
         .observe(s.wall_ms as f64 / 1000.0);
 }
 
-pub fn head_signed(seq: u64) {
-    HEAD.set(seq as i64);
+fn set_head(head: Option<(i64, i64)>) {
+    let (seq, signed_at) = head.unwrap_or_default();
+    HEAD.set(seq);
+    HEAD_SIGNED_AT.set(signed_at);
 }
 
-pub async fn refresh(pool: &sqlx::PgPool) -> anyhow::Result<()> {
-    for (kind, state, n) in qed_core::db::jobs::counts(pool).await? {
-        JOBS.with_label_values(&[kind.as_str(), state.as_str()])
-            .set(n);
+pub async fn refresh_head(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    let head = log::head_metrics(pool).await?;
+    let _guard = lock_snapshot();
+    set_head(head);
+    Ok(())
+}
+
+fn set_queue(groups: &[jobs::MetricGroup]) {
+    JOBS.reset();
+    for group in groups {
+        JOBS.with_label_values(&[&group.kind, &group.state])
+            .set(group.count);
     }
+    OLDEST_QUEUED.set(
+        groups
+            .iter()
+            .map(|g| g.oldest_queued_seconds)
+            .max()
+            .unwrap_or(0),
+    );
+}
+
+pub async fn refresh(pool: &sqlx::PgPool, classes: &[String]) -> Result<(), sqlx::Error> {
+    let (groups, head) =
+        tokio::try_join!(jobs::metric_groups(pool, classes), log::head_metrics(pool))?;
+    // Scrapes see either the previous snapshot or the replacement, including removed labels.
+    let _guard = lock_snapshot();
+    set_queue(&groups);
+    set_head(head);
     Ok(())
 }
 
 pub fn render() -> String {
+    let _guard = lock_snapshot();
     let mut buf = Vec::new();
     let _ = TextEncoder::new().encode(&REGISTRY.gather(), &mut buf);
     String::from_utf8_lossy(&buf).into_owned()
@@ -114,7 +169,7 @@ pub fn render() -> String {
 /// Serve `/metrics` and `/healthz` on `addr`.
 pub async fn serve(addr: String) -> anyhow::Result<()> {
     use axum::{Router, routing::get};
-    let _ = (&*RUNS, &*RUN_SECONDS, &*STEP_SECONDS, &*JOBS, &*HEAD);
+    init();
     let app = Router::new()
         .route("/metrics", get(|| async { render() }))
         .route("/healthz", get(|| async { "ok" }));
@@ -137,9 +192,35 @@ mod tests {
     #[test]
     fn metrics_render() {
         super::run_finished("pass", 12.0);
-        super::head_signed(3);
+        {
+            let _guard = super::lock_snapshot();
+            super::set_head(Some((3, 1_767_456_000)));
+            super::set_queue(&[super::jobs::MetricGroup {
+                kind: "verify".into(),
+                state: "queued".into(),
+                count: 2,
+                oldest_queued_seconds: 90,
+            }]);
+        }
         let text = super::render();
         assert!(text.contains("qed_runs_total{result=\"pass\"} 1"));
         assert!(text.contains("qed_log_head_seq 3"));
+        assert!(text.contains("qed_log_head_signed_timestamp_seconds 1767456000"));
+        assert!(text.contains("qed_jobs{kind=\"verify\",state=\"queued\"} 2"));
+        assert!(text.contains("qed_queue_oldest_queued_seconds 90"));
+
+        {
+            let _guard = super::lock_snapshot();
+            super::set_queue(&[super::jobs::MetricGroup {
+                kind: "verify".into(),
+                state: "done".into(),
+                count: 2,
+                oldest_queued_seconds: 0,
+            }]);
+        }
+        let text = super::render();
+        assert!(!text.contains("qed_jobs{kind=\"verify\",state=\"queued\"}"));
+        assert!(text.contains("qed_jobs{kind=\"verify\",state=\"done\"} 2"));
+        assert!(text.contains("qed_queue_oldest_queued_seconds 0"));
     }
 }

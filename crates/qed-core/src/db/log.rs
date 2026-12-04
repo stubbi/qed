@@ -36,6 +36,16 @@ pub async fn latest_head(pool: &PgPool) -> anyhow::Result<Option<SignedHead>> {
     .transpose()
 }
 
+/// The newest signed head's sequence and persisted Unix timestamp, for metrics.
+pub async fn head_metrics(pool: &PgPool) -> Result<Option<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "select seq, floor(extract(epoch from created_at))::bigint
+         from log_heads order by seq desc limit 1",
+    )
+    .fetch_optional(pool)
+    .await
+}
+
 pub async fn insert_head(pool: &PgPool, h: &SignedHead) -> anyhow::Result<bool> {
     let r = sqlx::query("insert into log_heads (seq, head, key_id, signature) values ($1, $2, $3, $4) on conflict (seq) do nothing")
         .bind(h.seq as i64)
@@ -98,4 +108,36 @@ pub async fn unanchored_heads(pool: &PgPool) -> anyhow::Result<Vec<SignedHead>> 
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn head_metrics_use_the_persisted_signing_time() -> anyhow::Result<()> {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            return Ok(());
+        };
+        assert!(super::head_metrics(&pool).await?.is_none());
+        sqlx::query(
+            "with fixture as (
+                 insert into verifications
+                     (verifier_version, started_at, finished_at, result, attestation, attestation_sha256)
+                 values ('fixture', now(), now(), 'pass', '{}', 'first'),
+                        ('fixture', now(), now(), 'pass', '{}', 'second')
+                 returning id, attestation_sha256
+             ), entries as (
+                 insert into log_entries (seq, prev, verification_id, attestation_sha256, entry_sha256)
+                 select case when attestation_sha256 = 'first' then 1 else 2 end,
+                        'previous', id, attestation_sha256, attestation_sha256
+                 from fixture returning seq
+             )
+             insert into log_heads (seq, head, key_id, signature, created_at)
+             select seq, 'head', 'key', 'signature', to_timestamp(1767456000 + seq)
+             from entries",
+        )
+        .execute(&pool)
+        .await?;
+        assert_eq!(super::head_metrics(&pool).await?, Some((2, 1_767_456_002)));
+        Ok(())
+    }
 }

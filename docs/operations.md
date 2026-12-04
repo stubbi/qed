@@ -99,7 +99,13 @@ qed-verify witness run --env … --spec … --key … --out <signed.json>
 | `qed_run_seconds` | histogram | |
 | `qed_step_seconds` | histogram | `kind`, `verdict` |
 | `qed_jobs` | gauge | `kind`, `state` |
+| `qed_queue_oldest_queued_seconds` | gauge | |
 | `qed_log_head_seq` | gauge | |
+| `qed_log_head_signed_timestamp_seconds` | gauge | |
+
+Queue metrics cover cost classes with a positive `QED_CLASSES` slot count. The oldest queued
+job's age starts when it becomes eligible to run. The age is zero when no jobs are ready. The
+signed head timestamp is in Unix seconds and is zero before the first head is signed.
 
 Alerts to add in `stubbi/cloud`: no head signed for two intervals; `qed_jobs{state="queued"}`
 growing for an hour with no `qed_runs_total` increase; a run share of `fault` above 20 % over an
