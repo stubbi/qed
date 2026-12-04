@@ -384,41 +384,6 @@ async fn the_site_the_api_and_mcp() {
     let r = a
         .req(
             "POST",
-            "/api/v1/submissions",
-            &[("content-type", "application/json")],
-            Some(r#"{"kind":"repository","repository":"http://example.org/x","commit":"main"}"#),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
-    let v: serde_json::Value = serde_json::from_str(&r.body).expect("json");
-    assert_eq!(v["error"]["fields"].as_array().map(|f| f.len()), Some(2));
-    let body = r#"{"kind":"repository","repository":"https://github.com/example/proofs","commit":"0123456789abcdef0123456789abcdef01234567"}"#;
-    let r = a
-        .req(
-            "POST",
-            "/api/v1/submissions",
-            &[("content-type", "application/json")],
-            Some(body),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::ACCEPTED);
-    let v: serde_json::Value = serde_json::from_str(&r.body).expect("json");
-    let sid = v["submission_id"].as_str().expect("id").to_string();
-    let again = a
-        .req(
-            "POST",
-            "/api/v1/submissions",
-            &[("content-type", "application/json")],
-            Some(body),
-        )
-        .await;
-    let v2: serde_json::Value = serde_json::from_str(&again.body).expect("json");
-    assert_eq!(v2["already_submitted"], true);
-    let r = a.get(&format!("/submit/{sid}")).await;
-    check_head("/submit/{id}", &r, false);
-    let r = a
-        .req(
-            "POST",
             "/api/v1/check",
             &[("content-type", "application/json")],
             Some(r#"{"code":"theorem t : 1 = 1 := by sorry"}"#),
@@ -509,8 +474,6 @@ async fn the_site_the_api_and_mcp() {
         "get_verification",
         "get_log_head",
         "list_sources",
-        "submit_repository",
-        "submit_pair",
         "check_lean",
     ] {
         assert!(names.contains(n), "tool {n} missing");
@@ -623,5 +586,69 @@ async fn the_site_the_api_and_mcp() {
     }
     drop(conn);
 
+    db.drop().await;
+}
+
+/// UX3-3: an axiom is explained as `native_decide`'s only when the compiler made it. A source can
+/// write an axiom with that name; the page then says the source declares it.
+#[tokio::test]
+async fn only_the_compilers_axiom_reads_as_native_decide() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let pool = &db.pool;
+    let (slug, decl, ax): (String, uuid::Uuid, String) = sqlx::query_as(
+        "select t.slug, d.id, x from theorems t
+           join declarations d on d.id = t.latest_declaration_id, unnest(d.axioms) x
+          where x like '%.native_decide.ax_%' and t.visibility = 'public' limit 1",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("a theorem proved with native_decide");
+    let page = || async { a.get(&qed_web::util::slug_path(&slug)).await.body };
+    const NATIVE: &str = "The proof uses native_decide";
+    const OWN: &str = "source declares this axiom.";
+    let p = page().await;
+    assert!(
+        p.contains(NATIVE) && !p.contains(OWN),
+        "the compiler's axiom"
+    );
+
+    let set = |sql: &'static str| {
+        let ax = ax.clone();
+        async move {
+            sqlx::query(sql)
+                .bind(decl)
+                .bind(ax)
+                .execute(pool)
+                .await
+                .expect("update");
+        }
+    };
+    // Written before the theorem that uses it, as a source must.
+    set("update declarations set line = 3 where id = $1 and $2 <> ''").await;
+    let p = page().await;
+    assert!(
+        p.contains(OWN) && !p.contains(NATIVE),
+        "an axiom before its user"
+    );
+    // Named after an earlier declaration, which cannot use it.
+    set("update declarations set line = 1, uses = '{}' where id = $1 and $2 <> ''").await;
+    let p = page().await;
+    assert!(
+        p.contains(OWN) && !p.contains(NATIVE),
+        "a parent that does not use it"
+    );
+    // Inside the theorem and used by it, with another statement.
+    set("update declarations set uses = array[$2] where id = $1").await;
+    sqlx::query("update declarations set type_text = '2 + 2 = 5' where name = $1")
+        .bind(&ax)
+        .execute(pool)
+        .await
+        .expect("statement");
+    let p = page().await;
+    assert!(p.contains(OWN) && !p.contains(NATIVE), "another statement");
     db.drop().await;
 }

@@ -1,0 +1,213 @@
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow, ensure};
+use reqwest::{Client, Method, Url, redirect::Policy};
+use serde_json::Value;
+
+use crate::{restore, write_json};
+
+pub(crate) async fn push(
+    server: &str,
+    token_file: Option<&Path>,
+    project: &str,
+    revision: &qed_source::Revision,
+    json: bool,
+) -> Result<()> {
+    let url = endpoint(server, &["native", "projects", project, "drafts"])?;
+    let result = request(
+        Method::POST,
+        url,
+        Some(token(token_file)?),
+        Some(serde_json::to_value(revision)?),
+    )
+    .await?;
+    print_draft(&result, json)
+}
+
+pub(crate) async fn status(
+    server: &str,
+    token_file: Option<&Path>,
+    draft: &str,
+    json: bool,
+) -> Result<()> {
+    let url = endpoint(server, &["native", "drafts", draft])?;
+    let result = request(Method::GET, url, Some(token(token_file)?), None).await?;
+    print_draft(&result, json)
+}
+
+pub(crate) async fn publish(
+    server: &str,
+    token_file: Option<&Path>,
+    draft: &str,
+    verification: &str,
+    json: bool,
+) -> Result<()> {
+    let url = endpoint(server, &["native", "drafts", draft, "publish"])?;
+    let body = serde_json::json!({"verification_id": verification});
+    let result = request(Method::POST, url, Some(token(token_file)?), Some(body)).await?;
+    if json {
+        return write_json(&result);
+    }
+    println!("{}", string(&result, "release_url")?);
+    Ok(())
+}
+
+pub(crate) async fn clone_release(server: &str, release: &str, directory: &Path) -> Result<()> {
+    let id = release_id(server, release)?;
+    let url = endpoint(server, &["native", "releases", &id])?;
+    let mut result = request(Method::GET, url, None, None).await?;
+    let revision = result
+        .as_object_mut()
+        .and_then(|value| value.remove("revision"))
+        .context("QED returned no source revision")?;
+    let revision: qed_source::Revision = serde_json::from_value(revision)?;
+    ensure!(
+        result["attestation"]["subject"]["revision_sha256"].as_str() == Some(revision.id()),
+        "the downloaded source does not match the published attestation"
+    );
+    if result["withdrawn"].as_bool() == Some(true) {
+        eprintln!("QED withdrew the verification. This is the original published source.");
+    }
+    restore(&revision, directory)
+}
+
+fn release_id(server: &str, reference: &str) -> Result<String> {
+    if let Ok(id) = uuid::Uuid::parse_str(reference) {
+        return Ok(id.to_string());
+    }
+    let url = Url::parse(reference).context("give a release ID or its QED release URL")?;
+    let base = Url::parse(server)?;
+    ensure!(
+        url.origin() == base.origin()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "give a release URL on the configured QED server"
+    );
+    let id = url
+        .path()
+        .strip_prefix("/r/")
+        .context("use a QED release page URL")?;
+    Ok(uuid::Uuid::parse_str(id)
+        .context("the release URL has an invalid ID")?
+        .to_string())
+}
+
+fn print_draft(value: &Value, json: bool) -> Result<()> {
+    if json {
+        return write_json(value);
+    }
+    println!(
+        "Draft {} is {}.",
+        string(value, "id")?,
+        string(value, "state")?
+    );
+    if let Some(verification) = value["verification_id"].as_str() {
+        println!("Verification {verification}");
+    }
+    if let Some(reason) = value["reason"].as_str() {
+        eprintln!("{reason}");
+    }
+    Ok(())
+}
+
+fn string<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
+    value[field]
+        .as_str()
+        .with_context(|| format!("QED returned no {field}"))
+}
+
+fn endpoint(server: &str, parts: &[&str]) -> Result<Url> {
+    let mut url = Url::parse(server).context("read the QED server URL")?;
+    ensure!(
+        url.scheme() == "https"
+            || (url.scheme() == "http"
+                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))),
+        "use HTTPS for a remote QED server"
+    );
+    ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "give the QED server origin, such as https://qed.so"
+    );
+    url.path_segments_mut()
+        .map_err(|()| anyhow!("the QED server has no URL path"))?
+        .clear()
+        .extend(["api", "v1"])
+        .extend(parts.iter().copied());
+    Ok(url)
+}
+
+fn token(path: Option<&Path>) -> Result<String> {
+    let token = match path {
+        Some(path) => {
+            let file =
+                std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+            String::from_utf8(qed_source::read_limited(file, 256)?)?
+        }
+        None => std::env::var("QED_TOKEN")
+            .context("set QED_TOKEN or give --token-file with a QED access token")?,
+    };
+    let token = token.trim();
+    ensure!(
+        token.strip_prefix("qed_").is_some_and(|secret| {
+            secret.len() == 64 && secret.bytes().all(|digit| digit.is_ascii_hexdigit())
+        }),
+        "the QED access token has an invalid format"
+    );
+    Ok(token.into())
+}
+
+async fn request(
+    method: Method,
+    url: Url,
+    token: Option<String>,
+    body: Option<Value>,
+) -> Result<Value> {
+    let client = Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?;
+    let mut request = client.request(method, url);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().await.context("contact QED")?;
+    let status = response.status();
+    if status.is_success() {
+        return response.json().await.context("read QED response");
+    }
+    let error: Value = response.json().await.unwrap_or(Value::Null);
+    let message = error["error"]["message"]
+        .as_str()
+        .unwrap_or("QED refused the request.");
+    let next = error["error"]["next"].as_str().unwrap_or("");
+    anyhow::bail!("{status}. {message} {next}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_references_are_scoped_to_the_configured_origin() -> Result<()> {
+        let id = "77b095ac-87dc-412f-b717-4d5e984480de";
+        assert_eq!(release_id("https://qed.so", id)?, id);
+        assert_eq!(
+            release_id("https://qed.so", &format!("https://qed.so/r/{id}"))?,
+            id
+        );
+        assert!(release_id("https://qed.so", &format!("https://example.com/r/{id}")).is_err());
+        assert!(endpoint("http://qed.so", &["native"]).is_err());
+        assert!(endpoint("http://127.0.0.1:8791", &["native"]).is_ok());
+        Ok(())
+    }
+}

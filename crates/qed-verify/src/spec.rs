@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use qed_source::Revision;
 use serde::{Deserialize, Serialize};
 
 pub use qed_core::attestation::Origin;
@@ -57,11 +58,19 @@ pub struct ProjectSpec {
     pub commit: String,
 }
 
+/// A standalone Lean revision, with a pinned toolchain and optional source citation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceSpec {
+    pub revision: Revision,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Spec {
     Pair(PairSpec),
     Project(ProjectSpec),
+    Source(SourceSpec),
 }
 
 /// A module name that is safe as a path: dotted parts of letters, digits, `_` and `'`.
@@ -96,6 +105,11 @@ pub fn check_challenge_module(module: &str, env_roots: &BTreeSet<String>) -> any
         !env_roots.contains(root) && !crate::env::CORE_ROOTS.contains(&root),
         "challenge module {module} has the name of a library module and would take its place"
     );
+    anyhow::ensure!(
+        root != crate::env::ROOT_MODULE,
+        "a challenge module may not be named {}",
+        crate::env::ROOT_MODULE
+    );
     Ok(())
 }
 
@@ -124,6 +138,7 @@ mod tests {
             "Lean.Elab",
             "QedSubmission",
             "QedSubmission.Extra",
+            "QedRoot",
         ] {
             assert!(check_challenge_module(bad, &roots).is_err(), "{bad}");
         }

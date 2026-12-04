@@ -1,27 +1,42 @@
-# syntax=docker/dockerfile:1.7
-# The verify image: what every step pod runs. Public, no secrets, runs as uid 65534.
-# It holds the Lean toolchains, the kernels, qed-export per toolchain, and qed-verify.
-# An environment with a library (Mathlib at a commit) is a further image built FROM this one
-# (deploy/verify/README.md).
+# syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 #
-#   docker buildx build -f deploy/verify/Dockerfile --sbom=true --provenance=mode=max -t … .
+# qed-verify: what every step pod runs (docs/verification.md, "Kubernetes"). It holds the Lean
+# toolchains, the kernels, qed-export and qed-modcheck per toolchain, and qed-verify. Build this
+# private image from the repository root with scripts/build-image.sh:
+#
+#   scripts/build-image.sh verify <full commit> main-<UTC yyyymmddhhmmss>-<7-char commit> load
+#
+# qed-verify reports QED_COMMIT and QED_TAG (`qed-verify --version`); the build stops without them.
+# Unlike qed-web and qed-worker, the image runs on Debian with a shell and git, as uid 65534: the
+# steps run `/bin/sh` and `git`, and step pods run as 65534
+# (docs/decisions/0007-verify-image-runtime.md). The Images workflow publishes it only when one of
+# its own inputs changed (VERIFY_PATHS in .github/workflows/images.yaml). Base images are pinned by
+# the digest of their multi-platform index; move a pin in a commit of its own.
 
-ARG DEBIAN=public.ecr.aws/docker/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
-# The snapshot.debian.org time DEBIAN was built from, as its /etc/apt/sources.list.d/debian.sources
-# names it. Packages come from that snapshot, so their pinned versions stay available; the build
-# stops when the two disagree. Move both, and the package versions, in one commit.
-ARG DEBIAN_SNAPSHOT=20261123T000000Z
-ARG RUST=public.ecr.aws/docker/library/rust:1.90-bookworm@sha256:01f6ff4b54f6a08c5f70bed529526733858d8d601e6782f77bae936e26254cc4
-
-FROM ${RUST} AS verify
+# Bookworm, as the runtime below, so the binary needs no newer glibc than the image has.
+FROM public.ecr.aws/docker/library/rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS verify
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY migrations ./migrations
-RUN cargo build --locked --release -p qed-verify
+ARG QED_COMMIT
+ARG QED_TAG
+# Paths in panic messages do not depend on where the build ran.
+ENV RUSTFLAGS="--remap-path-prefix=/src=/qed --remap-path-prefix=/usr/local/cargo=/cargo" \
+    CARGO_PROFILE_RELEASE_STRIP=debuginfo
+RUN [[ "${QED_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || { echo "set QED_COMMIT to the full commit" >&2; exit 1; }; \
+    [[ "${QED_TAG}" =~ ^main-[0-9]{14}-([0-9a-f]{7})$ && "${QED_COMMIT}" == "${BASH_REMATCH[1]}"* ]] \
+      || { echo "QED_TAG must be main-<UTC yyyymmddhhmmss>-<first 7 characters of QED_COMMIT>" >&2; exit 1; }; \
+    cargo build --locked --release -p qed-verify; \
+    install -D -m 0555 target/release/qed-verify /out/qed-verify
 
-FROM ${DEBIAN} AS debian
-ARG DEBIAN_SNAPSHOT
+FROM public.ecr.aws/docker/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS debian
+# The snapshot.debian.org time the Debian base was built from, as its
+# /etc/apt/sources.list.d/debian.sources names it. Packages come from that snapshot, so their
+# pinned versions stay available; the build stops when the two disagree. Move the base, the
+# snapshot and the package versions in one commit.
+ARG DEBIAN_SNAPSHOT=20261123T000000Z
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 RUN sources=/etc/apt/sources.list.d/debian.sources; \
     grep -qx "# http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}" "$sources" \
@@ -60,18 +75,35 @@ WORKDIR /opt/lean4lean/v4.33.1
 RUN git clone --quiet https://github.com/digama0/lean4lean .; \
     git checkout --quiet "${LEAN4LEAN_COMMIT}"; \
     PATH="/opt/lean/v4.33.1/bin:$PATH" lake build lean4lean; \
+    install -D -m 0755 .lake/build/bin/lean4lean bin/lean4lean; \
     rm -rf .git
 
+# The core environments (the toolchains alone) and each toolchain's reference table: the local hash
+# of every public constant of its Init, from an export that only the toolchain and qed-export
+# produce. The worker reads them, with the toolchains, from this image's /opt
+# (docs/decisions/0008-environment-images.md).
+FROM lean AS environments
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+COPY --from=verify /out/qed-verify /usr/local/bin/qed-verify
+COPY deploy/verify/environments /opt/qed/environments
+RUN for env in /opt/qed/environments/env-v*-core.json; do \
+      version="${env##*/env-v}"; version="${version%%-*}"; \
+      qed-verify reference --sandbox none --env "$env" --out "/opt/qed/environments/reference-v${version}.json"; \
+    done
+
 FROM debian
-# git and CA certificates for the fetch step; nothing else.
+# git and CA certificates for the fetch steps; Debian's /bin/sh runs the steps' scripts.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates=20250419~deb12u2 git=1:2.39.5-0+deb12u3 \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=lean /opt/lean /opt/lean
 COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-export /opt/qed-export/v4.33.1/bin/qed-export
+COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-modcheck /opt/qed-export/v4.33.1/bin/qed-modcheck
 COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-export /opt/qed-export/v4.36.0/bin/qed-export
-COPY --from=lean /opt/lean4lean/v4.33.1/.lake/build/bin/lean4lean /opt/lean4lean/v4.33.1/bin/lean4lean
-COPY --from=verify /src/target/release/qed-verify /usr/local/bin/qed-verify
+COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-modcheck /opt/qed-export/v4.36.0/bin/qed-modcheck
+COPY --from=lean /opt/lean4lean/v4.33.1/bin/lean4lean /opt/lean4lean/v4.33.1/bin/lean4lean
+COPY --from=environments /opt/qed/environments /opt/qed/environments
+COPY --from=verify /out/qed-verify /usr/local/bin/qed-verify
 ENV QED_VERIFY_BIN=/usr/local/bin/qed-verify
 USER 65534:65534
 WORKDIR /work

@@ -11,9 +11,8 @@
 # 3. The commit is the merge of a pull request into main, and every workflow run on the pull
 #    request's head before the merge passed, with each job in REQUIRED_JOBS successful in
 #    REQUIRED_WORKFLOW. A CI run whose jobs were skipped tested nothing.
-# 4. CI tested the commit's own tree: the pull request's head has the same tree (it was up to date
-#    with main when it merged), or REQUIRED_WORKFLOW passed on the commit after the merge. On push,
-#    a merge that was behind main waits; the completion of CI on it starts the workflow again.
+# 4. REQUIRED_WORKFLOW passed on the exact main commit after the merge. Pull request CI
+#    checks out GitHub's synthetic merge ref. The completed push CI run starts Images.
 #
 # Otherwise it writes publish=false with the reason in the step summary, or fails when the commit
 # must not reach production at all. It judges only the commit it is given. The Images workflow
@@ -83,59 +82,15 @@ fail() {
   exit 1
 }
 
-# A path filter of a workflow trigger as a regular expression: ** crosses directories, * and ?
-# do not.
-filter_regex() {
-  local glob="$1" regex="" i=0 c
-  while ((i < ${#glob})); do
-    c="${glob:i:1}"
-    if [[ "${glob:i:3}" == '**/' ]]; then
-      regex+='(.*/)?'
-      i=$((i + 3))
-      continue
-    fi
-    if [[ "${glob:i:2}" == '**' ]]; then
-      regex+='.*'
-      i=$((i + 2))
-      continue
-    fi
-    case "$c" in
-    '*') regex+='[^/]*' ;;
-    '?') regex+='[^/]' ;;
-    '.' | '+' | '(' | ')' | '{' | '}' | '[' | ']' | '|' | '^' | '$' | \\) regex+="\\$c" ;;
-    *) regex+="$c" ;;
-    esac
-    i=$((i + 1))
-  done
-  printf '^%s$' "$regex"
-}
+# shellcheck source=scripts/paths.sh
+source "$(dirname "${BASH_SOURCE[0]}")/paths.sh"
 
-regexes=()
-negated=()
-while IFS= read -r pattern; do
-  [[ -n "$pattern" ]] || continue
-  regexes+=("$(filter_regex "${pattern#!}")")
-  if [[ "$pattern" == '!'* ]]; then negated+=(1); else negated+=(0); fi
-done <<<"$DEPLOY_PATHS"
-
-# Whether a file that differs between two commits matches DEPLOY_PATHS. As in a workflow's paths
-# filter, the last pattern that matches a file decides.
+# Whether a file that differs between two commits matches DEPLOY_PATHS.
 changes_deploy_paths() {
-  local files file i matched
-  # Without rename detection a file moved out of the paths counts as changed.
-  files="$(git diff --no-renames --name-only "$1" "$2")" ||
-    fail "unable to compare ${1:0:7} with ${2:0:7} in this checkout"
-  while IFS= read -r file; do
-    [[ -n "$file" ]] || continue
-    matched=0
-    for i in "${!regexes[@]}"; do
-      if [[ "$file" =~ ${regexes[i]} ]]; then
-        if ((negated[i])); then matched=0; else matched=1; fi
-      fi
-    done
-    if ((matched)); then return 0; fi
-  done <<<"$files"
-  return 1
+  local status=0
+  paths_changed "$DEPLOY_PATHS" "$1" "$2" || status=$?
+  ((status != 2)) || fail "unable to compare ${1:0:7} with ${2:0:7} in this checkout"
+  return "$status"
 }
 
 # Whether a deploy path differs between a recorded commit and SHA. A commit that is not an
@@ -226,24 +181,17 @@ done < <(jq -r '.[] | [.name, .status, (.conclusion // "-")] | @tsv' <<<"$runs")
 )."
 echo "ok: #$number merged with every check green."
 
-# 4. The commit's own tree. Equal trees mean the pull request was up to date with main when it
-# merged, so its checks tested this commit.
-tree="$(gh api "repos/$REPO/git/commits/$SHA" --jq .tree.sha)"
-tested_tree="$(gh api "repos/$REPO/git/commits/$head" --jq .tree.sha)"
-if [[ "$tree" == "$tested_tree" ]]; then
-  echo "ok: ${SHA:0:7} has the tree that #$number tested."
-  publish true
-fi
+# 4. Check CI on the release SHA. The push event leaves publication to the run
+# triggered when CI finishes, so both events do not race to build the same release.
+[[ "$EVENT" != push ]] || ((manual)) ||
+  skip "Waiting for $REQUIRED_WORKFLOW on ${SHA:0:7}; its completion starts this workflow again."
 
-# Otherwise main moved after the pull request's checks ran, and the merge is a tree nobody tested
-# yet. CI runs on every push to main; its completion starts the Images workflow again.
-[[ "$EVENT" != push ]] ||
-  skip "#$number was behind $BASE when it merged. Waiting for $REQUIRED_WORKFLOW on ${SHA:0:7}; its completion starts this workflow again."
-
-run="$(gh api "repos/$REPO/actions/runs?head_sha=$SHA&event=push&per_page=100" --jq \
-  "[.workflow_runs[] | select(.name == \"$REQUIRED_WORKFLOW\")] | max_by(.created_at) // empty")"
+push_runs="$(bash "$(dirname "${BASH_SOURCE[0]}")/workflow-runs.sh" \
+  "$REPO" "$SHA" push "" "$BASE" ".github/workflows/ci.yaml")" ||
+  fail "unable to read complete push CI history for ${SHA:0:7} on $BASE"
+run="$(jq -rc --arg w "$REQUIRED_WORKFLOW" '.[] | select(.name == $w)' <<<"$push_runs")"
 [[ -n "$run" && "$(jq -r .status <<<"$run")" == completed ]] ||
-  skip "#$number was behind $BASE when it merged, and $REQUIRED_WORKFLOW on ${SHA:0:7} has not finished."
+  skip "$REQUIRED_WORKFLOW on ${SHA:0:7} has not finished."
 
 conclusion="$(jq -r .conclusion <<<"$run")"
 url="$(jq -r .html_url <<<"$run")"

@@ -55,6 +55,17 @@ pub struct ProjectSubject {
     pub manifest_sha256: String,
 }
 
+/// A QED-native source revision, from which QED generated the Lake project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSubject {
+    /// The source revision's identity, including its toolchain and optional citation.
+    pub revision_sha256: String,
+    pub toolchain: String,
+    pub input: InputFile,
+    pub lakefile_sha256: String,
+    pub manifest_sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
     pub repo: String,
@@ -66,6 +77,7 @@ pub struct Origin {
 pub enum Subject {
     Pair(PairSubject),
     Project(ProjectSubject),
+    Source(SourceSubject),
 }
 
 impl Subject {
@@ -73,6 +85,7 @@ impl Subject {
         match self {
             Subject::Pair(p) => &p.source,
             Subject::Project(p) => &p.source,
+            Subject::Source(_) => "native",
         }
     }
 
@@ -80,6 +93,7 @@ impl Subject {
         match self {
             Subject::Pair(p) => &p.external_id,
             Subject::Project(p) => &p.external_id,
+            Subject::Source(s) => &s.revision_sha256,
         }
     }
 

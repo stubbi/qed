@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
 FAKES = Path(__file__).resolve().parent / "fakes"
-REQUIRED_JOBS = ["rust", "pipeline", "image (web)", "image (worker)"]
+REQUIRED_JOBS = ["rust", "pipeline", "image (web)", "image (worker)", "image (verify)"]
 
 
 class Scratch:

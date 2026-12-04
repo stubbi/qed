@@ -278,6 +278,57 @@ pub async fn set_candidate_state<'e, E: sqlx::PgExecutor<'e>>(
     Ok(())
 }
 
+/// The environment of the candidate's latest QED pass, if it ever passed: the environment its
+/// listing and its state belong to. A run in any other environment is another check
+/// (docs/verification.md, "Re-verification").
+pub async fn pass_environment<'e, E: sqlx::PgExecutor<'e>>(
+    exec: E,
+    candidate: Uuid,
+) -> anyhow::Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "select environment_id from verifications
+         where candidate_id = $1 and result = 'pass' and runner = 'qed' and environment_id is not null
+         order by finished_at desc limit 1",
+    )
+    .bind(candidate)
+    .fetch_optional(exec)
+    .await?)
+}
+
+/// A run of the candidate in `environment` starts: the candidate becomes `running`, unless it
+/// passed in another environment. Such a run changes neither its state nor its listing, so a
+/// sweep never leaves it `running` (COR3-01). Returns whether the run is elsewhere.
+pub async fn begin_run(pool: &PgPool, candidate: Uuid, environment: &str) -> anyhow::Result<bool> {
+    let elsewhere = pass_environment(pool, candidate)
+        .await?
+        .is_some_and(|e| e != environment);
+    if !elsewhere {
+        set_candidate_state(pool, candidate, "running", None).await?;
+    }
+    Ok(elsewhere)
+}
+
+/// Up to `size` candidates a listed theorem rests on, at random, each with the environment its
+/// listing rests on, where the daily sample re-checks it.
+pub async fn sample_candidates(pool: &PgPool, size: i64) -> anyhow::Result<Vec<(Uuid, String)>> {
+    let rows = sqlx::query(
+        "select c.id, v.environment_id from candidates c
+         join lateral (select v.environment_id from theorems t
+                       join verifications v on v.id = t.latest_verification_id
+                       where v.candidate_id = c.id and t.status in ('verified', 'conditional')
+                         and v.environment_id is not null
+                       limit 1) v on true
+         where c.state = 'verified'
+         order by random() limit $1",
+    )
+    .bind(size)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|r| Ok((r.try_get("id")?, r.try_get("environment_id")?)))
+        .collect()
+}
+
 pub async fn candidate(
     pool: &PgPool,
     id: Uuid,

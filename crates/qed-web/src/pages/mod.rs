@@ -158,7 +158,7 @@ pub struct Mark {
     pub counts: bool,
 }
 
-/// The six marks of a run, from its kernels record.
+/// The marks of a run, one per kernel, from its kernels record.
 pub fn marks(kernels_json: &serde_json::Value) -> Vec<Mark> {
     kernels::from_json(kernels_json).iter().map(mark).collect()
 }
@@ -307,6 +307,14 @@ impl Row {
             extra: None,
             strip: strip_html(&marks, false),
         }
+    }
+
+    /// As [`Row::from`], with the whole statement: a list of candidates is read statement by
+    /// statement.
+    pub fn with_whole_statement(r: &TheoremRow) -> Row {
+        let mut row = Row::from(r);
+        row.statement = list_statement(r.type_text.as_deref().unwrap_or("")).to_string();
+        row
     }
 }
 

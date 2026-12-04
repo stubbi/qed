@@ -300,9 +300,17 @@ pub async fn project(
         });
         let builds = registry::builds(&st.db, p.id, 10).await?;
         if as_md {
-            let mut md = format!("# {}\n\n{}\n\n{} verified theorems. Source: {}.\n\n", p.name, p.description.clone().unwrap_or_default(), p.theorems, p.source_name);
+            let mut md = format!("# {}\n\n{}\n\n{} listed. Source: {}.\n\n", p.name, p.description.clone().unwrap_or_default(), util::plural(p.theorems, "theorem", "theorems"), p.source_name);
             for r in &rows {
-                md.push_str(&format!("- [{}]({}{}): `{}`\n", r.name, st.cfg.origin, util::slug_path(&r.slug), util::clip(r.type_text.as_deref().unwrap_or(""), 160)));
+                let nonstandard: Vec<String> = r.axioms.iter().flatten().filter(|a| !qed_core::read::is_standard_axiom(a)).cloned().collect();
+                md.push_str(&format!(
+                    "- [{}]({}{}): {} `{}`\n",
+                    crate::render::record_title(&r.name, r.polarity.as_deref()),
+                    st.cfg.origin,
+                    util::slug_path(&r.slug),
+                    crate::render::record_summary(&r.name, &r.status, r.polarity.as_deref(), &util::day_opt(&r.last_verified_at), &nonstandard),
+                    util::clip(r.type_text.as_deref().unwrap_or(""), 160)
+                ));
             }
             if let Some(n) = &next {
                 md.push_str(&format!("\nNext page: {}{}\n", st.cfg.origin, n));

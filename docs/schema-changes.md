@@ -69,7 +69,7 @@ and `theorems.search`.
   `fault`, `skipped`, `not_applicable`). `steps[].counts` says whether the step decided the result.
 - `verifications.kernels`: the same map as `claim.kernels`.
 - `run_steps.outputs`: per step, for example the kernel's `from`, `version`, `binary_sha256`,
-  `input` (`export` or `module`); the export's `sha256`, `bytes`, `declarations`.
+  `input` (`export`, `module` or `fresh`); the export's `sha256`, `bytes`, `declarations`.
 - `witness_runs.submission`: `qed.witness-run/v1`: `{schema, witness, subject_sha256, attestation,
   declarations: [{name, kind, type_sha256, statement_sha256, axioms}], submitted_at}`; the
   signature is over `qed-witness-run/v1\n` + SHA-256 of the canonical payload.

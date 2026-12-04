@@ -1,4 +1,4 @@
-//! Pages that explain: `/about`, `/api`, `/mcp` (the docs page; MCP clients get the server),
+//! Pages that explain: `/about`, `/api`, `/cli`, `/mcp` (the docs page; MCP clients get the server),
 //! `/witness` and `/status`.
 
 use askama::Template;
@@ -10,6 +10,57 @@ use super::browse::result_word;
 use super::{Chrome, Meta, PageResult, html};
 use crate::state::Shared;
 use crate::util;
+
+// Set after the signed release and its anonymous downloads have been checked.
+const PUBLISHED_CLI_VERSION: Option<&str> = None;
+const FIXTURE_CLI_VERSION: &str = "0.0.0-fixture";
+
+struct PublishedCli {
+    version: &'static str,
+    assets: String,
+}
+
+#[derive(Template)]
+#[template(path = "cli.html")]
+struct CliPage {
+    meta: Meta,
+    chrome: Chrome,
+    release: Option<PublishedCli>,
+}
+
+pub async fn cli(State(st): State<Shared>) -> Response {
+    let fixture = !st.cfg.production && st.has_fixtures();
+    let version = if fixture {
+        Some(FIXTURE_CLI_VERSION)
+    } else {
+        PUBLISHED_CLI_VERSION
+    };
+    let release = version.map(|version| PublishedCli {
+        version,
+        assets: format!("https://github.com/stubbi/qed/releases/download/cli-v{version}"),
+    });
+    let meta = Meta::new(
+        &st,
+        "/cli",
+        "QED CLI",
+        "Download the QED command-line client, verify the release signature and submit a Lean proof.",
+    )
+    .ld(serde_json::json!({
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "QED CLI",
+        "url": st.cfg.url("/cli"),
+        "operatingSystem": ["Linux", "macOS", "Windows"]
+    }));
+    html(
+        &CliPage {
+            meta: if fixture { meta.noindex() } else { meta },
+            chrome: Chrome::new(&st, "", vec![]),
+            release,
+        },
+        None,
+    )
+}
 
 #[derive(Template)]
 #[template(path = "about.html")]
@@ -97,9 +148,9 @@ pub struct McpPage {
     pub tools: Vec<(String, String)>,
 }
 
-/// Every MCP tool with its description, in the order `tools/list` gives them.
-pub fn mcp_tools() -> Vec<(String, String)> {
-    crate::mcp::tools()
+/// Every MCP tool this server offers with its description, in the order `tools/list` gives them.
+pub fn mcp_tools(st: &crate::state::AppState) -> Vec<(String, String)> {
+    crate::mcp::offered_tools(st)
         .into_iter()
         .map(|t| {
             (
@@ -115,7 +166,11 @@ pub async fn mcp_page(st: &Shared) -> Response {
         &st.clone(),
         "/mcp",
         "MCP server",
-        "Connect an agent to QED's MCP server at /mcp over streamable HTTP. Tools search verified theorems, answer whether a statement was proved, read projects, runs and the log, submit repositories and check Lean through PISA.",
+        if st.pisa.configured() {
+            "Connect an agent to QED's MCP server at /mcp over streamable HTTP. Tools search verified theorems, answer whether a statement was proved, read projects, runs and the log, and check a Lean file."
+        } else {
+            "Connect an agent to QED's MCP server at /mcp over streamable HTTP. Tools search verified theorems, answer whether a statement was proved, and read projects, runs and the log."
+        },
     );
     let meta = meta.ld(serde_json::json!({"@context": "https://schema.org", "@type": "TechArticle", "name": "QED MCP server", "url": st.cfg.url("/mcp")}));
     html(
@@ -123,7 +178,7 @@ pub async fn mcp_page(st: &Shared) -> Response {
             meta,
             chrome: Chrome::new(st, "api", vec![]),
             origin: st.cfg.origin.clone(),
-            tools: mcp_tools(),
+            tools: mcp_tools(st),
         },
         None,
     )
@@ -318,18 +373,22 @@ pub async fn page_markdown(
                 "# QED REST API\n\nBase: {o}/api/v1. OpenAPI 3.1: {o}/api/openapi.json, with the schema of every answer. Reads need no key.\n\n## Endpoints\n\n"
             );
             for (method, path, summary) in crate::openapi::summaries(o) {
-                md.push_str(&format!("- {method} {path}: {summary}\n"));
+                if path.ends_with("/api/v1/check") && !st.pisa.configured() {
+                    md.push_str(&format!("- {method} {path}: not available. This server has no Lean checker configured, so it answers 503 not_available. GET {o}/api/v1/status says so in pisa.status.\n"));
+                } else {
+                    md.push_str(&format!("- {method} {path}: {summary}\n"));
+                }
             }
             md.push_str(&format!(
-                "\nThe theorem list takes q, project, field, status, sort, first_verified_after, verified_after, limit (1 to 100) and cursor. Before proving a statement, ask GET {o}/api/v1/statements/find?statement=... whether QED has verified it.\n\nErrors: {{\"error\": {{\"code\", \"message\", \"next\"}}}}. Codes: bad_request 400, not_found 404, invalid 422 (with fields), not_supported 422, rate_limited 429, unavailable 503, internal 500. Limits per address: 600 reads a minute, 20 submissions an hour, 10 checks a minute, with RateLimit-* headers.\n"
+                "\nThe theorem list takes q, project, field, status, sort, first_verified_after, verified_after, limit (1 to 100) and cursor. Before proving a statement, ask GET {o}/api/v1/statements/find?statement=... whether QED has verified it.\n\nErrors: {{\"error\": {{\"code\", \"message\", \"next\"}}}}. Codes: bad_request 400, not_found 404, submission_retired 410, invalid 422 (with fields), not_supported 422, rate_limited 429, unavailable 503, internal 500. Per address: 600 reads and 10 checks a minute. Each account can upload 20 drafts an hour.\n"
             ));
             md
         }
         "mcp.md" => {
             let mut md = format!(
-                "# QED MCP server\n\nEndpoint: {o}/mcp (streamable HTTP, no sign-in).\n\nClaude Code: `claude mcp add --transport http qed {o}/mcp`\n\n## Tools\n\n"
+                "# QED MCP server\n\nEndpoint: {o}/mcp (streamable HTTP). Public records need no key. Draft and publish tools accept a QED access token via the HTTP Authorization header.\n\nClaude Code: `claude mcp add --transport http qed {o}/mcp`\n\n## Tools\n\n"
             );
-            for (name, description) in mcp_tools() {
+            for (name, description) in mcp_tools(&st) {
                 md.push_str(&format!("- {name}: {description}\n"));
             }
             md.push_str(&format!(
@@ -338,7 +397,7 @@ pub async fn page_markdown(
             md
         }
         "submit.md" => format!(
-            "# Submit to QED\n\nA public repository at a full commit hash. QED builds it in a sandbox, replays it through the kernels that count for its Lean version and checks its axioms. Only what passes is listed.\n\n- Site: {o}/submit\n- API: POST {o}/api/v1/submissions with {{\"kind\": \"repository\", \"repository\": URL, \"commit\": HASH}}\n- MCP: submit_repository\n- Follow it: GET {o}/api/v1/submissions/{{id}} or the MCP tool get_submission\n\nQED does not check whether a statement means what anyone says it means, or whether a result is new.\n"
+            "# Submit a proof\n\nOpen {o}/workspace and create a QED account, or sign in with your account name and password. Paste Lean source or upload a Lean file, then follow the private run. If it passes, preview and publish the release.\n\n## Terminal\n\nDownload the CLI from {o}/cli. In your QED workspace, open Account access and save a new access token in a private file named qed-token.\n\n```sh\nqed push --project my-proof Proof.lean --token-file qed-token\nqed status <draft-id> --token-file qed-token\nqed publish <draft-id> --verification <verification-id> --token-file qed-token\nqed clone <release-id> restored-proof\n```\n\nUse the verification ID shown by status. If your file has no lean-toolchain pin, pass `--toolchain` with a supported Lean release. To import a file from a local Git checkout, first run `qed import ./checkout --file Proof.lean --output proof.json`, then push `proof.json`. For the API and its authentication, see {o}/api.md. Earlier repository submissions are still available through GET {o}/api/v1/submissions/{{id}}.\n"
         ),
         "log.md" => format!(
             "# The QED log\n\nEach verification's attestation is appended to a hash-chained log. entry_sha256 is SHA-256 of {{\"attestation_sha256\",\"prev\",\"seq\"}} as JSON with sorted keys and no whitespace. Every hour QED signs the newest entry (the head) with Ed25519 over `qed-log-head/v1\\n{{seq}}\\n{{head}}` and records it in Sigstore's Rekor.\n\n- Head: {o}/api/v1/log/head\n- Entries: {o}/api/v1/log/entries?after=0\n- Public keys: {o}/log/key.pem; the head's own key is at its public_key_url, {o}/log/keys/{{key_id}}.pem\n- Page with commands: {o}/log\n"

@@ -20,9 +20,11 @@ image to reproduce a run.
 
 An environment is one toolchain and, optionally, one library at one commit, for example
 `v4.33.1-mathlib-0df444a3`. Its image adds a Lake project under `/opt/env/<id>` with the pinned
-`lakefile.toml` and `lake-manifest.json`, built with the library's build cache, then the environment
-file (`env-<id>.json`) that names the image digest. The cache is untrusted input; see
-`docs/verification.md`, "Mathlib cache safety".
+`lakefile.toml` and `lake-manifest.json`, built from source with `lake build` (no build cache), then
+the environment file (`env-<id>.json`) that names the image digest. The kernels of the
+module-replay profile take these modules as given, so they must be QED's own build (ADR 0005;
+`docs/verification.md`, "Mathlib cache safety"). The catalogue's `v4.33.1-mathlib-0df444a3` image
+was built with the cache and is rebuilt from source before it serves runs.
 
 ## Build, SBOM and signature
 

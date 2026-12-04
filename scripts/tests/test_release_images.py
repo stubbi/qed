@@ -1,0 +1,133 @@
+"""Behaviour of scripts/release-images.sh, which chooses the images a release publishes."""
+
+import unittest
+
+from support import Scratch
+
+IMAGES = "web worker verify"
+VERIFY_PATHS = "\n".join(["Cargo.lock", "crates/qed-source/**", "crates/qed-verify/**", "deploy/verify/**", "!**/*.md"])
+
+
+class ReleaseImages(unittest.TestCase):
+    def setUp(self):
+        self.s = Scratch()
+        self.addCleanup(self.s.close)
+        self.base = self.s.commit(
+            {
+                "crates/qed-web/src/main.rs": "a",
+                "crates/qed-source/src/lib.rs": "a",
+                "crates/qed-verify/src/main.rs": "a",
+                "deploy/verify/Dockerfile": "a",
+                "deploy/verify/README.md": "a",
+            },
+            "base",
+        )
+        self.s.state = {"deployments": [], "writer_runs": {}}
+
+    def choose(self, sha, **env):
+        return self.s.run(
+            "release-images.sh",
+            sha,
+            env={
+                "IMAGES": IMAGES,
+                "VERIFY_PATHS": VERIFY_PATHS,
+                "DEPLOY_WORKFLOW": "images.yaml",
+                "DEPLOY_ENVIRONMENT": "image-handoff",
+                **env,
+            },
+        )
+
+    def record(self, sha, state):
+        number = len(self.s.state["deployments"]) + 1
+        self.s.state["deployments"].insert(
+            0,
+            {
+                "id": number,
+                "sha": sha,
+                "environment": "image-handoff",
+                "statuses": [
+                    {
+                        "state": state,
+                        "log_url": "https://github.com/stubbi/qed/actions/runs/501",
+                        "created_at": "2026-12-01T12:00:00Z",
+                    }
+                ],
+            },
+        )
+        self.s.state["writer_runs"]["501"] = {
+            "head_branch": "main",
+            "path": ".github/workflows/images.yaml",
+            "created_at": "2026-12-01T11:00:00Z",
+            "updated_at": "2026-12-01T13:00:00Z",
+        }
+
+    def assertChooses(self, result, images):
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.s.output.read_text(), f"images={images}\n")
+
+    def test_publishes_every_image_when_no_release_succeeded_yet(self):
+        sha = self.s.commit({"crates/qed-web/src/main.rs": "b"})
+        self.assertChooses(self.choose(sha), "web worker verify")
+
+    def test_leaves_the_verifier_out_when_none_of_its_inputs_changed(self):
+        self.record(self.base, "success")
+        sha = self.s.commit({"crates/qed-web/src/main.rs": "b"})
+        result = self.choose(sha)
+        self.assertChooses(result, "web worker")
+        self.assertIn("verify", result.stdout)
+
+    def test_publishes_the_verifier_when_one_of_its_inputs_changed(self):
+        self.record(self.base, "success")
+        for path in ("crates/qed-source/src/lib.rs", "crates/qed-verify/src/main.rs", "deploy/verify/Dockerfile", "Cargo.lock"):
+            with self.subTest(path=path):
+                sha = self.s.commit({path: f"changed {path}"})
+                self.assertChooses(self.choose(sha), "web worker verify")
+
+    def test_a_moved_input_counts_as_changed(self):
+        self.record(self.base, "success")
+        self.s.git("mv", "deploy/verify/Dockerfile", "deploy/Dockerfile.old")
+        sha = self.s.commit({})
+        self.assertChooses(self.choose(sha), "web worker verify")
+
+    def test_markdown_is_no_input(self):
+        self.record(self.base, "success")
+        sha = self.s.commit({"deploy/verify/README.md": "b"})
+        self.assertChooses(self.choose(sha), "web worker")
+
+    def test_compares_with_the_newest_successful_release(self):
+        # The release of `changed` failed, so its verifier may never have reached stubbi/cloud.
+        self.record(self.base, "success")
+        changed = self.s.commit({"crates/qed-verify/src/main.rs": "b"})
+        self.record(changed, "failure")
+        sha = self.s.commit({"crates/qed-web/src/main.rs": "b"})
+        self.assertChooses(self.choose(sha), "web worker verify")
+
+    def test_publishes_every_image_when_the_release_is_not_an_ancestor(self):
+        self.record("2" * 40, "success")
+        sha = self.s.commit({"crates/qed-web/src/main.rs": "b"})
+        self.assertChooses(self.choose(sha), "web worker verify")
+
+    def test_publishes_every_image_when_the_records_cannot_be_read(self):
+        self.record(self.base, "success")
+        # A deployment without an environment makes the fake GitHub fail the listing.
+        self.s.state["deployments"].append({"id": 99, "sha": self.base, "statuses": []})
+        sha = self.s.commit({"crates/qed-web/src/main.rs": "b"})
+        self.assertChooses(self.choose(sha), "web worker verify")
+
+    def test_an_image_without_inputs_of_its_own_is_always_published(self):
+        self.record(self.base, "success")
+        sha = self.s.commit({"docs/x.md": "b"})
+        self.assertChooses(self.choose(sha), "web worker")
+
+    def test_refuses_without_its_settings(self):
+        sha = self.s.commit({"crates/qed-web/src/main.rs": "b"})
+        for name in ("IMAGES", "DEPLOY_WORKFLOW", "DEPLOY_ENVIRONMENT"):
+            with self.subTest(missing=name):
+                result = self.choose(sha, **{name: ""})
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertEqual(self.s.output.read_text(), "")
+        self.assertEqual(self.choose("main").returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
