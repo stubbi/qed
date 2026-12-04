@@ -177,9 +177,11 @@ fail.
 
 ### Logs
 
-Each step's output is streamed into the database as it arrives (`run_log_chunks`), so a page can show
-a running step live. When the step ends, the log is stored in object storage under its SHA-256
-(`sha256/<2>/<hex>`), the chunks are deleted, and the step row keeps the digest and sizes.
+While a step runs, the database retains the first 4 MiB or 1,024 chunks of its output
+(`run_log_chunks`), whichever fills first. The live view marks a truncated log. The verifier
+continues draining output through bounded queues for the final capture and stream digest.
+When the step ends, the log is stored in object storage under its SHA-256 (`sha256/<2>/<hex>`),
+the live chunks are deleted, and the step row keeps the digest and sizes.
 
 A log is capped at 4 MiB of head and 1 MiB of tail. What is dropped is replaced by one marker line,
 `[qed: log truncated: N bytes dropped here; …]`, and the step records `truncated`, the stored size,
