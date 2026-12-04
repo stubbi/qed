@@ -15,6 +15,7 @@ name = "qed-seed"
 path = "src/bin/seed.rs"
 
 [dependencies]
+qed-source = { path = "../qed-source", features = ["schemars"] }
 anyhow.workspace = true
 askama.workspace = true
 async-trait.workspace = true
@@ -34,7 +35,7 @@ reqwest.workspace = true
 resvg.workspace = true
 rmcp.workspace = true
 rust-embed.workspace = true
-schemars.workspace = true
+schemars = { workspace = true, features = ["uuid1"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

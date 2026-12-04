@@ -2470,8 +2470,12 @@ dependencies = [
  "anyhow",
  "clap",
  "qed-source",
+ "reqwest 0.12.28",
+ "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2485,8 +2489,10 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "object_store",
+ "qed-source",
  "rand_core 0.6.4",
  "reqwest 0.12.28",
+ "schemars",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2541,6 +2547,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hex",
+ "schemars",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2591,6 +2598,7 @@ dependencies = [
  "percent-encoding",
  "qed-core",
  "qed-doi",
+ "qed-source",
  "reqwest 0.12.28",
  "resvg",
  "rmcp",
@@ -3241,11 +3249,13 @@ version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab508826f74a77ca9d5aba6ff19b522583ee3eaf28a19384ff3d0e5835fadf6e"
 dependencies = [
+ "chrono",
  "dyn-clone",
  "ref-cast",
  "schemars_derive",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]

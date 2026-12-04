@@ -18,6 +18,15 @@ struct Cli {
 enum Cmd {
     /// Apply the database migrations.
     Migrate,
+    /// Issue a QED account access token. Save it to a new owner-only file.
+    IssueNativeToken {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Revoke a QED account access token by its public identifier.
+    RevokeNativeToken { id: uuid::Uuid },
     /// Run the job loops, housekeeping and the metrics endpoint until stopped.
     Serve,
     /// Take and run jobs until the queue has none left, then stop (for local runs and tests).
@@ -154,6 +163,20 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let config = config::Config::from_env()?;
+    match &cli.cmd {
+        Cmd::IssueNativeToken { account, out } => {
+            issue_native_token(&config.database_url, account, out).await?;
+            return Ok(());
+        }
+        Cmd::RevokeNativeToken { id } => {
+            let pool = qed_core::db::connect(&config.database_url, 2, 10_000).await?;
+            let revoked = qed_core::db::native::revoke_token(&pool, *id).await?;
+            anyhow::ensure!(revoked, "QED found no active token with id {id}");
+            eprintln!("Revoked QED token {id}.");
+            return Ok(());
+        }
+        _ => {}
+    }
     if let Cmd::Migrate = cli.cmd {
         let pool = qed_core::db::connect(&config.database_url, 2, 600_000).await?;
         qed_core::db::migrate(&pool).await?;
@@ -476,7 +499,10 @@ async fn main() -> anyhow::Result<()> {
             let n = trust::request_review(&app.pool, &reviews, &project, &name).await?;
             println!("queued {n} review requests for {project}/{name}");
         }
-        Cmd::Migrate | Cmd::Keygen => {}
+        Cmd::Migrate
+        | Cmd::Keygen
+        | Cmd::IssueNativeToken { .. }
+        | Cmd::RevokeNativeToken { .. } => {}
     }
     Ok(())
 }
@@ -531,6 +557,46 @@ async fn run_ingest(
         skipped,
         n,
         d.catalogue.len()
+    );
+    Ok(())
+}
+
+async fn issue_native_token(
+    database_url: &str,
+    account: &str,
+    out: &std::path::Path,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use rand::RngCore;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut bytes = [0; 32];
+    rand::rngs::OsRng.try_fill_bytes(&mut bytes)?;
+    let token = format!("qed_{}", hex::encode(bytes));
+    let digest = qed_core::sha256_hex(token.as_bytes());
+    let pool = qed_core::db::connect(database_url, 2, 10_000).await?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(out)
+        .with_context(|| format!("create token file {}", out.display()))?;
+    let (id, expires) = match qed_core::db::native::issue_token(&pool, account, &digest).await {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = std::fs::remove_file(out);
+            return Err(error.into());
+        }
+    };
+    if let Err(error) = writeln!(file, "{token}").and_then(|()| file.sync_all()) {
+        qed_core::db::native::revoke_token(&pool, id).await?;
+        return Err(error).with_context(|| format!("write token file {}", out.display()));
+    }
+    eprintln!(
+        "Saved QED token {id} to {}. It expires on {}.",
+        out.display(),
+        expires.date_naive()
     );
     Ok(())
 }

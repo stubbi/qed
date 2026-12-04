@@ -13,6 +13,7 @@ pub const MAX_SOURCE_BYTES: usize = 256 * 1024;
 const MAX_REVISION_BYTES: usize = 6 * (MAX_SOURCE_BYTES + 4096);
 const SCHEMA: &str = "qed.source/v1";
 
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Citation {
@@ -20,6 +21,7 @@ pub struct Citation {
     pub locator: String,
 }
 
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Source {
@@ -32,6 +34,7 @@ struct Source {
 /// A standalone Lean file and the inputs needed to identify and reproduce it.
 /// The revision is the SHA-256 of the compact JSON encoding of `source`, with the
 /// fields in schema order. It includes the exact source bytes and the citation.
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(try_from = "RevisionInput")]
 pub struct Revision {
@@ -39,6 +42,7 @@ pub struct Revision {
     source: Source,
 }
 
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RevisionInput {
@@ -93,6 +97,10 @@ impl Revision {
 
     pub fn lean(&self) -> &str {
         &self.source.lean
+    }
+
+    pub fn citation(&self) -> Option<&Citation> {
+        self.source.citation.as_ref()
     }
 }
 

@@ -1,0 +1,563 @@
+//! Owner-scoped native drafts and explicit releases of sealed evidence.
+
+use chrono::{DateTime, Utc};
+use qed_source::Revision;
+use serde_json::{Value, json};
+use sqlx::{PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+use crate::attestation::{Attestation, Subject};
+use crate::witness::{DeclarationHashes, declarations_sha256};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("name must contain 2 to 39 lowercase letters, numbers or single hyphens")]
+    InvalidName,
+    #[error("QED has no environment for the pinned Lean release")]
+    UnsupportedToolchain,
+    #[error("QED could not find that draft for this account")]
+    DraftMissing,
+    #[error("only the latest passing verification of this revision can be published")]
+    VerificationChanged,
+    #[error("this revision was already published with a different verification")]
+    AlreadyPublished,
+    #[error("this verification has no theorem QED can list")]
+    NoListableTheorems,
+    #[error("the stored native verification does not match the revision")]
+    InvalidEvidence,
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct Account {
+    pub id: Uuid,
+    pub name: String,
+}
+
+fn is_name(name: &str) -> bool {
+    (2..=39).contains(&name.len())
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && !name.contains("--")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+pub async fn issue_token(
+    pool: &PgPool,
+    account: &str,
+    token_sha256: &str,
+) -> Result<(Uuid, DateTime<Utc>), Error> {
+    if !is_name(account) {
+        return Err(Error::InvalidName);
+    }
+    let mut tx = pool.begin().await?;
+    let handle = format!("qed:{account}");
+    let owner: Uuid = sqlx::query_scalar(
+        "insert into identities (kind, handle, display_name) values ('person', $1, $2)
+         on conflict (handle) do update set handle = excluded.handle returning id",
+    )
+    .bind(handle)
+    .bind(account)
+    .fetch_one(&mut *tx)
+    .await?;
+    let issued = sqlx::query_as(
+        "insert into native_tokens (owner_id, token_sha256, expires_at)
+         values ($1, $2, now() + interval '30 days') returning id, expires_at",
+    )
+    .bind(owner)
+    .bind(token_sha256)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(issued)
+}
+
+pub async fn revoke_token(pool: &PgPool, id: Uuid) -> Result<bool, Error> {
+    let result = sqlx::query(
+        "update native_tokens set revoked_at = now() where id = $1 and revoked_at is null",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+pub async fn authenticate(pool: &PgPool, token: &str) -> Result<Option<Account>, Error> {
+    let Some(secret) = token.strip_prefix("qed_") else {
+        return Ok(None);
+    };
+    if secret.len() != 64 || !secret.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    sqlx::query_as(
+        "select i.id, substr(i.handle, 5) as name
+         from native_tokens t join identities i on i.id = t.owner_id
+         where t.token_sha256 = $1 and t.revoked_at is null and t.expires_at > now()
+           and i.handle like 'qed:%'",
+    )
+    .bind(crate::sha256_hex(token.as_bytes()))
+    .fetch_optional(pool)
+    .await
+    .map_err(Error::from)
+}
+
+#[derive(Debug, serde::Serialize, schemars::JsonSchema, sqlx::FromRow)]
+pub struct Draft {
+    pub id: Uuid,
+    pub project: String,
+    pub revision: String,
+    pub state: String,
+    pub reason: Option<String>,
+    pub run_id: Option<Uuid>,
+    pub verification_id: Option<Uuid>,
+    pub release_id: Option<Uuid>,
+}
+
+pub async fn enqueue(
+    pool: &PgPool,
+    owner: &Account,
+    project: &str,
+    revision: &Revision,
+) -> Result<(Uuid, bool), Error> {
+    if !is_name(project) {
+        return Err(Error::InvalidName);
+    }
+
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "insert into sources (id, name, kind) values ('native', 'QED projects', 'submissions')
+         on conflict (id) do nothing",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let slug = format!("~{}.{project}", owner.name);
+    let project_id: Uuid = sqlx::query_scalar(
+        "insert into projects (slug, source_id, name, owner_id, visibility)
+         values ($1, 'native', $2, $3, 'private')
+         on conflict (slug) do update set slug = excluded.slug
+         where projects.source_id = 'native' and projects.owner_id = excluded.owner_id
+         returning id",
+    )
+    .bind(slug)
+    .bind(project)
+    .bind(owner.id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let key = format!("{project_id}/{}", revision.id());
+    if let Some(id) = sqlx::query_scalar(
+        "select id from candidates where source_id = 'native' and external_id = $1 and owner_id = $2",
+    )
+    .bind(&key)
+    .bind(owner.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        tx.commit().await?;
+        return Ok((id, false));
+    }
+
+    let supported: bool =
+        sqlx::query_scalar("select exists (select 1 from environments where toolchain = $1)")
+            .bind(revision.toolchain())
+            .fetch_one(&mut *tx)
+            .await?;
+    if !supported {
+        return Err(Error::UnsupportedToolchain);
+    }
+
+    let id: Uuid = sqlx::query_scalar(
+        "insert into candidates
+             (source_id, external_id, kind, project_id, owner_id, payload, state, visibility, cost_class)
+         values ('native', $1, 'build', $2, $3, $4, 'queued', 'private', 'S') returning id",
+    )
+    .bind(key)
+    .bind(project_id)
+    .bind(owner.id)
+    .bind(json!({"spec":{"kind":"source","revision":revision}}))
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "insert into jobs (kind, payload, idempotency_key, cost_class)
+         values ('verify', $1, $2, 'S')",
+    )
+    .bind(json!({"candidate":id,"via":"native"}))
+    .bind(format!("verify:{id}:native"))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((id, true))
+}
+
+pub async fn draft(pool: &PgPool, owner: Uuid, id: Uuid) -> Result<Draft, Error> {
+    sqlx::query_as(
+        "select c.id, p.name as project, c.payload #>> '{spec,revision,revision}' as revision,
+                c.state, c.reason, r.id as run_id, r.verification_id, l.id as release_id
+         from candidates c join projects p on p.id = c.project_id
+         left join lateral (
+             select id, verification_id from runs
+              where candidate_id = c.id and visibility = 'private'
+              order by started_at desc, id desc limit 1
+         ) r on true
+         left join native_releases l on l.candidate_id = c.id
+         where c.source_id = 'native' and c.visibility = 'private'
+           and c.id = $1 and c.owner_id = $2 and p.owner_id = $2",
+    )
+    .bind(id)
+    .bind(owner)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(Error::DraftMissing)
+}
+
+#[derive(Debug, serde::Serialize, schemars::JsonSchema, sqlx::FromRow)]
+pub struct DraftRun {
+    pub id: Uuid,
+    pub state: String,
+    pub result: Option<String>,
+    pub verification_id: Option<Uuid>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+pub async fn run(
+    pool: &PgPool,
+    owner: Uuid,
+    draft_id: Uuid,
+    run_id: Uuid,
+) -> Result<DraftRun, Error> {
+    sqlx::query_as(
+        "select r.id, r.state, r.result, r.verification_id, r.started_at, r.finished_at
+         from runs r join candidates c on c.id = r.candidate_id
+         join projects p on p.id = c.project_id
+         where c.source_id = 'native' and c.visibility = 'private' and r.visibility = 'private'
+           and c.id = $1 and c.owner_id = $2 and p.owner_id = $2 and r.id = $3",
+    )
+    .bind(draft_id)
+    .bind(owner)
+    .bind(run_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(Error::DraftMissing)
+}
+
+pub async fn publish(
+    pool: &PgPool,
+    owner: Uuid,
+    draft_id: Uuid,
+    expected: Uuid,
+) -> Result<Uuid, Error> {
+    let mut tx = pool.begin().await?;
+    let (state, source, account, project): (String, Value, String, String) = sqlx::query_as(
+        "select c.state, c.payload #> '{spec,revision}', substr(i.handle, 5), p.name
+         from candidates c join projects p on p.id = c.project_id
+         join identities i on i.id = c.owner_id
+         where c.source_id = 'native' and c.visibility = 'private'
+           and c.id = $1 and c.owner_id = $2 and p.owner_id = $2 for update of c",
+    )
+    .bind(draft_id)
+    .bind(owner)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error::DraftMissing)?;
+    if let Some((release_id, verification_id)) = existing_release(&mut tx, draft_id).await? {
+        return if verification_id == expected {
+            Ok(release_id)
+        } else {
+            Err(Error::AlreadyPublished)
+        };
+    }
+    if state != "verified" {
+        return Err(Error::VerificationChanged);
+    }
+    let (verification_id, result, attestation): (Uuid, String, Value) = sqlx::query_as(
+        "select id, result, attestation from verifications
+         where candidate_id = $1 and visibility = 'private' and runner = 'qed'
+         order by finished_at desc, id desc limit 1",
+    )
+    .bind(draft_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error::VerificationChanged)?;
+    if verification_id != expected || result != "pass" {
+        return Err(Error::VerificationChanged);
+    }
+    let attestation: Attestation =
+        serde_json::from_value(attestation).map_err(|_| Error::InvalidEvidence)?;
+    let revision: Revision =
+        serde_json::from_value(source.clone()).map_err(|_| Error::InvalidEvidence)?;
+    if !attestation.check_seal()
+        || !matches!(&attestation.subject, Subject::Source(bound)
+            if bound.revision_sha256 == revision.id()
+                && bound.toolchain == revision.toolchain()
+                && bound.input.sha256 == crate::sha256_hex(revision.lean().as_bytes()))
+        || attestation.claim.result != crate::run::RunResult::Pass
+    {
+        return Err(Error::InvalidEvidence);
+    }
+    let declarations: Vec<DeclarationRow> = sqlx::query_as(
+        "select name, kind, type_sha256, coalesce(statement_sha256, '') as statement_sha256,
+                type_text, axioms from declarations where verification_id = $1 order by name",
+    )
+    .bind(verification_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let hashes: Vec<_> = declarations.iter().map(DeclarationRow::hashes).collect();
+    let sealed = &attestation.evidence.declarations;
+    let digest = declarations_sha256(&hashes).map_err(|_| Error::InvalidEvidence)?;
+    if sealed.count != hashes.len() as u64 || sealed.sha256 != digest {
+        return Err(Error::InvalidEvidence);
+    }
+    let kernels = crate::listing::counted_kernels(&attestation);
+    let results: Vec<ReleasedTheorem> = declarations
+        .into_iter()
+        .filter(|declaration| declaration.kind == "theorem")
+        .filter_map(|declaration| {
+            let judgement = crate::listing::judge(&declaration.axioms, &kernels);
+            judgement.listed().then_some(ReleasedTheorem {
+                name: declaration.name,
+                statement: declaration.type_text,
+                axioms: declaration.axioms,
+                status: judgement.status.into(),
+            })
+        })
+        .collect();
+    if results.is_empty() {
+        return Err(Error::NoListableTheorems);
+    }
+
+    let id = sqlx::query_scalar(
+        "insert into native_releases (candidate_id, verification_id, account, project, revision, results)
+         values ($1, $2, $3, $4, $5, $6) returning id",
+    )
+    .bind(draft_id)
+    .bind(verification_id)
+    .bind(account)
+    .bind(project)
+    .bind(source)
+    .bind(json!(results))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+#[derive(sqlx::FromRow)]
+struct DeclarationRow {
+    name: String,
+    kind: String,
+    type_sha256: String,
+    statement_sha256: String,
+    type_text: String,
+    axioms: Vec<String>,
+}
+
+impl DeclarationRow {
+    fn hashes(&self) -> DeclarationHashes {
+        DeclarationHashes {
+            name: self.name.clone(),
+            kind: self.kind.clone(),
+            type_sha256: self.type_sha256.clone(),
+            statement_sha256: self.statement_sha256.clone(),
+            axioms: self.axioms.clone(),
+        }
+    }
+}
+
+async fn existing_release(
+    tx: &mut Transaction<'_, Postgres>,
+    draft: Uuid,
+) -> Result<Option<(Uuid, Uuid)>, sqlx::Error> {
+    sqlx::query_as("select id, verification_id from native_releases where candidate_id = $1")
+        .bind(draft)
+        .fetch_optional(&mut **tx)
+        .await
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+pub struct ReleasedTheorem {
+    pub name: String,
+    pub statement: String,
+    pub axioms: Vec<String>,
+    pub status: String,
+}
+
+#[derive(Debug, serde::Serialize, schemars::JsonSchema, sqlx::FromRow)]
+pub struct Release {
+    pub id: Uuid,
+    pub project: String,
+    pub account: String,
+    pub published_at: DateTime<Utc>,
+    pub revision: Value,
+    pub attestation: Value,
+    pub withdrawn: bool,
+    #[sqlx(json)]
+    pub results: Vec<ReleasedTheorem>,
+}
+
+pub async fn release(pool: &PgPool, id: Uuid) -> Result<Option<Release>, Error> {
+    sqlx::query_as(
+        "select l.id, l.project, l.account, l.published_at, l.revision, v.attestation, l.results,
+            coalesce((
+                select r.result = 'fail' from verifications r
+                where r.candidate_id = v.candidate_id and r.subject_sha256 = v.subject_sha256
+                  and r.environment_id = v.environment_id and r.runner = 'qed'
+                  and r.result in ('pass', 'fail')
+                order by r.finished_at desc, r.id desc limit 1
+            ), false) as withdrawn
+         from native_releases l
+         join verifications v on v.id = l.verification_id and v.candidate_id = l.candidate_id
+         where l.id = $1 and v.result = 'pass'",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .map_err(Error::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attestation::{InputFile, SourceSubject};
+    use crate::db::record::{self, DeclarationRow};
+    use crate::run::StepVerdict;
+
+    #[tokio::test]
+    async fn a_release_selects_sealed_passing_evidence_and_keeps_the_draft_private()
+    -> anyhow::Result<()> {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL is required for native publication tests");
+            return Ok(());
+        };
+        let token = format!("qed_{}", "c".repeat(64));
+        issue_token(&pool, "alice", &crate::sha256_hex(token.as_bytes())).await?;
+        let alice = authenticate(&pool, &token).await?.expect("active account");
+        let mut attestation = crate::attestation::tests::sample();
+        let revision = Revision::new(
+            attestation.environment.toolchain.clone(),
+            "theorem proof : True := trivial".into(),
+            None,
+        )?;
+        sqlx::query("insert into environments (id, toolchain) values ($1, $2)")
+            .bind(&attestation.environment.id)
+            .bind(revision.toolchain())
+            .execute(&pool)
+            .await?;
+        let (candidate, _) = enqueue(&pool, &alice, "research", &revision).await?;
+        assert!(matches!(
+            publish(&pool, alice.id, candidate, Uuid::new_v4()).await,
+            Err(Error::VerificationChanged)
+        ));
+        assert!(matches!(
+            publish(&pool, Uuid::new_v4(), candidate, Uuid::new_v4()).await,
+            Err(Error::DraftMissing)
+        ));
+        let project: Uuid = sqlx::query_scalar("select project_id from candidates where id = $1")
+            .bind(candidate)
+            .fetch_one(&pool)
+            .await?;
+        attestation.subject = Subject::Source(SourceSubject {
+            revision_sha256: revision.id().into(),
+            toolchain: revision.toolchain().into(),
+            input: InputFile {
+                role: "source".into(),
+                module: "Proof".into(),
+                path: "Proof.lean".into(),
+                sha256: crate::sha256_hex(revision.lean().as_bytes()),
+                bytes: revision.lean().len() as u64,
+            },
+            lakefile_sha256: "ab".repeat(32),
+            manifest_sha256: "cd".repeat(32),
+        });
+        attestation.steps[0]
+            .outputs
+            .insert("family".into(), json!("nanoda"));
+        let mut own = attestation.steps[0].clone();
+        own.idx = 1;
+        own.verdict = StepVerdict::Ok;
+        own.name = "kernel:lean".into();
+        own.outputs.insert("family".into(), json!("lean"));
+        own.outputs.insert("own".into(), json!(true));
+        attestation.steps.push(own);
+        let theorem = DeclarationRow {
+            name: "logic.proof".into(),
+            kind: "theorem".into(),
+            module: Some("Proof".into()),
+            line: Some(1),
+            type_text: "True".into(),
+            type_sha256: "ab".repeat(32),
+            statement_sha256: "ab".repeat(32),
+            value_sha256: None,
+            axioms: vec![],
+            docstring: None,
+            uses: vec![],
+        };
+        attestation.evidence.declarations.count = 1;
+        attestation.evidence.declarations.sha256 = declarations_sha256(&[DeclarationHashes {
+            name: theorem.name.clone(),
+            kind: theorem.kind.clone(),
+            type_sha256: theorem.type_sha256.clone(),
+            statement_sha256: theorem.statement_sha256.clone(),
+            axioms: theorem.axioms.clone(),
+        }])?;
+        let attestation = attestation.seal()?;
+        let run = Uuid::new_v4();
+        super::super::runs::create_run(
+            &pool,
+            run,
+            Some(candidate),
+            None,
+            "project",
+            "qed",
+            &attestation.environment.id,
+        )
+        .await?;
+        let mut tx = pool.begin().await?;
+        let verification = record::record(
+            &mut tx,
+            run,
+            Some(candidate),
+            Some(project),
+            &attestation,
+            &[theorem],
+            &[],
+        )
+        .await?
+        .verification_id;
+        tx.commit().await?;
+
+        let status = draft(&pool, alice.id, candidate).await?;
+        assert_eq!(status.state, "verified");
+        assert_eq!(status.verification_id, Some(verification));
+        let id = publish(&pool, alice.id, candidate, verification).await?;
+        assert_eq!(publish(&pool, alice.id, candidate, verification).await?, id);
+        sqlx::query("update candidates set payload = '{}' where id = $1")
+            .bind(candidate)
+            .execute(&pool)
+            .await?;
+        let published = release(&pool, id).await?.expect("public release");
+        assert_eq!(published.account, "alice");
+        assert_eq!(published.revision["revision"], revision.id());
+        assert_eq!(
+            published.attestation["attestation_sha256"],
+            attestation.attestation_sha256
+        );
+        assert_eq!(published.results[0].status, "verified");
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("select visibility from runs where id = $1")
+                .bind(run)
+                .fetch_one(&pool)
+                .await?,
+            "private"
+        );
+        assert!(
+            crate::read::verifications::get(&pool, verification)
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+}

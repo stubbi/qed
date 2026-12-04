@@ -99,6 +99,26 @@ and preserve the current selection after switching between graph and list.
 - Check the terminal on an interactive shell and through a pipe. Help shows working
   commands, failures exit nonzero, and stdout remains usable as data.
 
+## Hosted commands
+
+An operator can issue an account token with
+`qed-worker issue-native-token --account alice --out alice-token` and revoke it with
+`qed-worker revoke-native-token <id>`. The token is stored as a digest on the server and
+expires after 30 days. The CLI reads it from `--token-file` or `QED_TOKEN`.
+
+```sh
+qed snapshot Proof.lean -o proof.qed.json
+qed push --project research proof.qed.json --token-file alice-token
+qed status <draft-id> --token-file alice-token
+qed publish <draft-id> --verification <verification-id> --token-file alice-token
+qed clone <release-id> restored-proof
+```
+
+The publish command takes the verification ID shown by status. The public release page
+shows the exact revision, the listed theorem statements and axioms, and the attestation.
+A public release is a separate record. Draft status and run steps remain owner-only.
+The source download can be restored and checked using the same revision digest.
+
 ## Delivery order
 
 1. A portable single-file revision and local tooling. `qed snapshot` and `qed import` produce

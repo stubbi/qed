@@ -203,6 +203,11 @@ async fn answers_match_the_generated_schemas() {
         ("get", "/api/v1/verifications/{id}/steps/{n}/log"),
         ("get", "/api/v1/verifications/{id}/files/{name}"),
         ("post", "/api/v1/witness-runs"),
+        ("post", "/api/v1/native/projects/{project}/drafts"),
+        ("get", "/api/v1/native/drafts/{id}"),
+        ("get", "/api/v1/native/drafts/{id}/runs/{run}"),
+        ("post", "/api/v1/native/drafts/{id}/publish"),
+        ("get", "/api/v1/native/releases/{id}"),
     ]
     .iter()
     .map(|(m, p)| (m.to_string(), p.to_string()))

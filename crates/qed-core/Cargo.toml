@@ -6,6 +6,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+schemars = { workspace = true, features = ["chrono04", "uuid1"] }
+qed-source = { path = "../qed-source" }
 anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true

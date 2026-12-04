@@ -7,6 +7,7 @@
 pub mod jobs;
 pub mod log;
 pub mod lookup;
+pub mod native;
 pub mod record;
 pub mod registry;
 pub mod runs;

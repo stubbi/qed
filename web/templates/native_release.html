@@ -1,0 +1,39 @@
+{% extends "layout.html" %}
+{% block main %}
+<div class="stack-l">
+<header class="stack">
+  <h1>{{ account }} / {{ project }}</h1>
+  <p>Published <time datetime="{{ published_at }}">{{ published_date }}</time></p>
+  {% if withdrawn %}<p class="note bad">Verification withdrawn after a later check. The original source and evidence remain available.</p>{% endif %}
+  <dl class="kv small">
+    <dt>Lean</dt><dd><code>{{ toolchain }}</code></dd>
+    <dt>Revision</dt><dd><code>{{ digest }}</code></dd>
+    {% if let Some(citation) = citation %}
+    <dt>Research source</dt><dd><a href="{{ citation.url }}">{{ citation.locator }}</a></dd>
+    {% endif %}
+  </dl>
+  <p class="row"><a href="{{ download }}">Download revision</a><a href="{{ api }}">View verification evidence (JSON)</a></p>
+</header>
+
+<section class="section" aria-labelledby="results">
+  <header><h2 id="results">Theorems</h2></header>
+  {% for theorem in theorems %}
+  <article class="stack">
+    <h3><code>{{ theorem.name }}</code></h3>
+    <p class="row">
+      {% if withdrawn %}<span class="result">Original verdict: {{ theorem.status }}</span>
+      {% else if theorem.status == "verified" %}
+      <span class="result pass"><span class="sq" aria-hidden="true"></span>Verified</span>
+      {% else %}
+      <span class="result">Conditional</span>
+      {% endif %}
+    </p>
+    <pre class="code" tabindex="0" aria-label="Lean statement"><code>{{ theorem.statement }}</code></pre>
+    {% if !theorem.axioms.is_empty() %}
+      <p class="small">Axioms {% for axiom in theorem.axioms %}<code>{{ axiom }}</code>{% if !loop.last %}, {% endif %}{% endfor %}</p>
+    {% endif %}
+  </article>
+  {% endfor %}
+</section>
+</div>
+{% endblock %}

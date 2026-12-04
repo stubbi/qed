@@ -1,3 +1,5 @@
+mod hosted;
+
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -24,6 +26,12 @@ Examples
 #[derive(Parser)]
 #[command(version, about = "Prepare and check Lean source for QED", after_help = EXAMPLES)]
 struct Cli {
+    /// QED server origin.
+    #[arg(long, global = true, default_value = "https://qed.so")]
+    server: String,
+    /// Read the account token from a file instead of QED_TOKEN.
+    #[arg(long, global = true)]
+    token_file: Option<PathBuf>,
     #[command(subcommand)]
     command: Action,
 }
@@ -82,6 +90,30 @@ enum Action {
         #[command(flatten)]
         citation: Cite,
     },
+    /// Upload a private revision and queue verification.
+    Push {
+        #[arg(long)]
+        project: String,
+        revision: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a draft's current verification.
+    Status {
+        draft: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Publish the selected passing verification of a draft.
+    Publish {
+        draft: String,
+        #[arg(long)]
+        verification: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download a published revision into a new local directory.
+    Clone { release: String, directory: PathBuf },
     /// Restore a QED revision to a new local directory.
     Restore {
         /// QED revision or - to read from standard input.
@@ -110,10 +142,33 @@ impl From<Cite> for Option<Citation> {
     }
 }
 
-fn main() {
-    if let Err(error) = run(Cli::parse().command) {
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    if let Err(error) = dispatch(Cli::parse()).await {
         eprintln!("qed: {error:#}");
         std::process::exit(1);
+    }
+}
+
+async fn dispatch(cli: Cli) -> Result<()> {
+    let server = &cli.server;
+    let token = cli.token_file.as_deref();
+    match cli.command {
+        Action::Push {
+            project,
+            revision,
+            json,
+        } => hosted::push(server, token, &project, &revision, json).await,
+        Action::Status { draft, json } => hosted::status(server, token, &draft, json).await,
+        Action::Publish {
+            draft,
+            verification,
+            json,
+        } => hosted::publish(server, token, &draft, &verification, json).await,
+        Action::Clone { release, directory } => {
+            hosted::clone_release(server, &release, &directory).await
+        }
+        action => run(action),
     }
 }
 
@@ -196,22 +251,36 @@ fn run(action: Action) -> Result<()> {
         Action::Restore {
             revision,
             directory,
-        } => {
-            let revision = read_revision(&revision)?;
-            fs::create_dir(&directory).with_context(|| {
-                format!(
-                    "create {}; choose a new destination directory",
-                    directory.display()
-                )
-            })?;
-            write_source(&revision, &directory)?;
-            eprintln!(
-                "Restored {SOURCE_FILE} and {TOOLCHAIN_FILE} in {}",
-                directory.display()
-            );
-            Ok(())
+        } => restore(&read_revision(&revision)?, &directory),
+        Action::Push { .. }
+        | Action::Status { .. }
+        | Action::Publish { .. }
+        | Action::Clone { .. } => {
+            unreachable!("hosted commands dispatch before local commands")
         }
     }
+}
+
+fn restore(revision: &Revision, directory: &Path) -> Result<()> {
+    fs::create_dir(directory).with_context(|| {
+        format!(
+            "create {}; choose a new destination directory",
+            directory.display()
+        )
+    })?;
+    write_source(revision, directory)?;
+    eprintln!(
+        "Restored {SOURCE_FILE} and {TOOLCHAIN_FILE} in {}",
+        directory.display()
+    );
+    Ok(())
+}
+
+fn write_json(value: &impl serde::Serialize) -> Result<()> {
+    let mut output = io::stdout().lock();
+    serde_json::to_writer(&mut output, value)?;
+    writeln!(output)?;
+    Ok(())
 }
 
 fn is_stdio(path: &Path) -> bool {

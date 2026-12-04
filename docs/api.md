@@ -36,6 +36,19 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 Theorem pages and project pages also come as markdown: add `.md`, or send `Accept: text/markdown`.
 The whole registry is at `/data/theorems.jsonl` and the log at `/data/log.jsonl`.
 
+## Native projects
+
+Draft endpoints use a QED access token in the Authorization header. Published releases
+have a public source download and evidence link.
+
+| Endpoint | Result |
+| --- | --- |
+| `POST /api/v1/native/projects/{project}/drafts` | Queue verification of a private revision. A repeated upload returns the existing draft. |
+| `GET /api/v1/native/drafts/{id}` | Read your draft status and its current verification. |
+| `GET /api/v1/native/drafts/{id}/runs/{run}` | Read the steps of an exact run. |
+| `POST /api/v1/native/drafts/{id}/publish` | Publish the passing verification selected by `verification_id`. |
+| `GET /api/v1/native/releases/{id}` | Read the published source, theorem results and attestation. |
+
 ## Search and read
 
 ```console

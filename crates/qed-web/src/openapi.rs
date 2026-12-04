@@ -34,6 +34,11 @@ pub const PATHS: &[(&str, &str)] = &[
     ("post", "/api/v1/witness-runs"),
     ("get", "/api/v1/status"),
     ("get", "/api/v1/version"),
+    ("post", "/api/v1/native/projects/{project}/drafts"),
+    ("get", "/api/v1/native/drafts/{id}"),
+    ("get", "/api/v1/native/drafts/{id}/runs/{run}"),
+    ("post", "/api/v1/native/drafts/{id}/publish"),
+    ("get", "/api/v1/native/releases/{id}"),
 ];
 
 fn generator(contract: Contract) -> SchemaGenerator {
@@ -154,6 +159,12 @@ pub fn document(origin: &str) -> Value {
     let find_body = s.inp::<FindBody>();
     let check_body = s.inp::<CheckRequest>();
     let hash = json!({"type": "string", "pattern": "^[0-9a-fA-F]{64}$"});
+    let native_revision = s.inp::<qed_source::Revision>();
+    let native_draft = s.out::<crate::native::DraftReply>();
+    let native_run = s.out::<crate::native::DraftRunReply>();
+    let publish_request = s.inp::<crate::native::PublishRequest>();
+    let native_publication = s.out::<crate::native::PublishReply>();
+    let native_release = s.out::<qed_core::db::native::Release>();
     let paths = json!({
         "/api/v1/theorems": {"get": {
             "tags": ["theorems"], "operationId": "listTheorems", "summary": "Search or list verified theorems",
@@ -246,6 +257,53 @@ pub fn document(origin: &str) -> Value {
             "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object"}}}},
             "responses": with(json!({"201": json_body("Stored, with the agreement", witness), "409": err("This run was received before (code duplicate)."), "422": err("The key is not registered (unknown_witness; next says how to register it) or the signature or seal does not hold (refused).")}))
         }},
+        "/api/v1/native/projects/{project}/drafts": {"post": {
+            "tags": ["native projects"], "operationId": "pushNativeDraft",
+            "summary": "Queue verification of a private QED revision",
+            "security": [{"qedAccessToken": []}],
+            "parameters": [path_param("project", "slug")],
+            "requestBody": request(native_revision),
+            "responses": with(json!({"200": json_body("Existing draft", native_draft.clone()),
+                                      "202": json_body("Queued draft", native_draft.clone()),
+                                      "401": err("A current QED access token is required"),
+                                      "422": err("Unsupported toolchain or invalid revision")}))
+        }},
+        "/api/v1/native/drafts/{id}": {"get": {
+            "tags": ["native projects"], "operationId": "getNativeDraft",
+            "summary": "Read the status of a QED draft you own",
+            "security": [{"qedAccessToken": []}],
+            "parameters": [path_param("id", "submission_id")],
+            "responses": with(json!({"200": json_body("Private draft status", native_draft),
+                                      "401": err("A current QED access token is required"),
+                                      "404": err("Draft not found")}))
+        }},
+        "/api/v1/native/drafts/{id}/runs/{run}": {"get": {
+            "tags": ["native projects"], "operationId": "getNativeRun",
+            "summary": "Read a private run and its steps",
+            "security": [{"qedAccessToken": []}],
+            "parameters": [path_param("id", "submission_id"), path_param("run", "verification_id")],
+            "responses": with(json!({"200": json_body("Private run", native_run),
+                                      "401": err("A current QED access token is required"),
+                                      "404": err("Run not found")}))
+        }},
+        "/api/v1/native/drafts/{id}/publish": {"post": {
+            "tags": ["native projects"], "operationId": "publishNativeDraft",
+            "summary": "Publish an exact passing verification",
+            "security": [{"qedAccessToken": []}],
+            "parameters": [path_param("id", "submission_id")],
+            "requestBody": request(publish_request),
+            "responses": with(json!({"200": json_body("Published revision and link", native_publication),
+                                      "401": err("A current QED access token is required"),
+                                      "404": err("Draft not found"),
+                                      "409": err("The passing verification changed or this revision was already published")}))
+        }},
+        "/api/v1/native/releases/{id}": {"get": {
+            "tags": ["native projects"], "operationId": "getNativeRelease",
+            "summary": "Download a published native revision and its attestation",
+            "parameters": [path_param("id", "submission_id")],
+            "responses": with(json!({"200": ok("Published revision", native_release),
+                                      "404": err("Release not found")}))
+        }},
         "/api/v1/status": {"get": {"tags": ["registry"], "operationId": "getStatus", "summary": "Queue, workers, PISA and the log", "responses": with(json!({"200": ok("Status", status)}))}},
         "/api/v1/version": {"get": {"tags": ["registry"], "operationId": "getVersion", "summary": "What this server was built from", "responses": {"200": json_body("The version", version)}}}
     });
@@ -264,6 +322,7 @@ pub fn document(origin: &str) -> Value {
         ],
         "paths": paths,
         "components": {
+            "securitySchemes": {"qedAccessToken": {"type": "http", "scheme": "bearer"}},
             "headers": {
                 "RateLimitLimit": {"description": "Requests allowed in the window", "schema": {"type": "integer"}},
                 "RateLimitRemaining": {"description": "Requests left in the window", "schema": {"type": "integer"}},

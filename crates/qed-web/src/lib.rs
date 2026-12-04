@@ -12,6 +12,7 @@ pub mod assets;
 pub mod config;
 pub mod mcp;
 pub mod metrics;
+mod native;
 pub mod net;
 pub mod og;
 pub mod openapi;
@@ -70,6 +71,11 @@ pub fn app(st: Shared) -> Router {
         )
         .route("/witness-runs", post(api::post_witness))
         .route("/status", get(api::status))
+        .route("/native/projects/{project}/drafts", post(native::push))
+        .route("/native/drafts/{id}", get(native::status))
+        .route("/native/drafts/{id}/runs/{run}", get(native::run))
+        .route("/native/drafts/{id}/publish", post(native::publish))
+        .route("/native/releases/{id}", get(native::release))
         .route_layer(middleware::from_fn(api::known_params))
         .fallback(api::not_found)
         .layer(middleware::from_fn_with_state(st.clone(), api::read_limits))
@@ -89,6 +95,8 @@ pub fn app(st: Shared) -> Router {
         .route("/", get(pages::home::get))
         .route("/index.md", get(pages::home::markdown_get))
         .route("/t/{project}/{*name}", get(pages::theorem::get))
+        .route("/r/{id}", get(native::page))
+        .route("/r/{id}/source.json", get(native::download))
         .route("/p", get(pages::browse::projects))
         .route("/p/{slug}", get(pages::browse::project))
         .route("/p/{slug}/feed.xml", get(seo::project_feed))
