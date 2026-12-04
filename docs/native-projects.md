@@ -137,7 +137,11 @@ confirmation. Tokens expire after 30 days and can be revoked from the same page.
 Browser sessions expire after eight hours. Recovery replaces a lost password and ends
 existing sessions and access tokens. You can replace a lost recovery code after signing in.
 
-Existing accounts can also sign in with a QED access token. QED exchanges the token for a
+Existing token-only accounts can sign in with a QED access token and set a password
+from **Account access** using a separate one-use setup code. An operator issues that
+code with `qed-worker issue-native-enrollment --account alice --out alice-setup`.
+The code expires after 24 hours and grants password setup for that account once.
+Access tokens alone cannot establish a password or recovery credential. QED exchanges the token for a
 short-lived browser session. Paste Lean source or load a local file, choose the toolchain,
 and optionally enter a paper URL and result locator. The draft page preserves a private
 link across reloads and shows each verification step and its diagnostic.

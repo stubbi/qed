@@ -427,25 +427,18 @@ pub(crate) async fn create_token(
 
 pub(crate) async fn revoke_token(
     State(state): State<Shared>,
+    Peer(peer): Peer,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
+    Form(input): Form<RecoveryForm>,
 ) -> Response {
     let result = async {
-        workspace::verify_origin(&state, &headers)?;
+        limit(&state, &headers, peer)?;
         let owner: Account = workspace::account(&state, &headers)
             .await?
             .ok_or_else(invalid_credentials)?;
-        if accounts::credentials(&state.db, &owner.name)
-            .await
-            .map_err(db_error)?
-            .is_none()
-        {
-            return Err(ApiError::bad_request(
-                "Set your account password first.",
-                "Open Account access and save a password and recovery code before revoking tokens.",
-            ));
-        }
-        accounts::revoke_token(&state.db, owner.id, id)
+        let credentials = verify(&state, &owner.name, input.password).await?;
+        accounts::revoke_token(&state.db, owner.id, id, &credentials.password_hash)
             .await
             .map_err(db_error)?;
         Ok(Redirect::to(SETTINGS).into_response())
@@ -491,11 +484,17 @@ pub(crate) async fn replace_recovery(
     result.unwrap_or_else(|error| workspace::browser_error(&state, SETTINGS, error))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct EnrollmentForm {
+    password: String,
+    enrollment: String,
+}
+
 pub(crate) async fn enroll(
     State(state): State<Shared>,
     Peer(peer): Peer,
     headers: HeaderMap,
-    Form(input): Form<RecoveryForm>,
+    Form(input): Form<EnrollmentForm>,
 ) -> Response {
     let result = async {
         limit(&state, &headers, peer)?;
@@ -517,8 +516,8 @@ pub(crate) async fn enroll(
         .map_err(db_error)?
         {
             return Err(ApiError::bad_request(
-                "This account already has a password.",
-                "Use your existing password or recovery code.",
+                "QED could not set this password.",
+                "Use a current setup code for this account, or sign in with its password.",
             ));
         }
         Ok(secret_page(

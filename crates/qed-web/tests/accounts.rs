@@ -132,7 +132,7 @@ async fn a_new_author_can_register_issue_tokens_and_recover_access() -> anyhow::
     let other = format!("qed_{}", "b".repeat(64));
     let (other_token, _) =
         native::issue_token(&db.pool, "other", &qed_core::sha256_hex(other.as_bytes())).await?;
-    qed_core::db::accounts::revoke_token(&db.pool, owner.id, other_token).await?;
+    qed_core::db::accounts::revoke_token(&db.pool, owner.id, other_token, &hash).await?;
     assert!(native::authenticate(&db.pool, &other).await?.is_some());
 
     let wrong_reset = form(&[
@@ -207,7 +207,11 @@ async fn an_existing_account_can_enroll_a_password_and_replace_recovery() -> any
         .req("GET", "/workspace/account", &[("cookie", cookie)], None)
         .await;
     assert!(settings.body.contains("Set your account password"));
-    let password = form(&[("password", PASSWORD)]);
+    let proof = format!("qed_enroll_{}", "c".repeat(64));
+    qed_core::db::accounts::issue_enrollment(&db.pool, "legacy", &qed_core::sha256_hex(proof.as_bytes())).await?;
+    let missing_proof = form(&[("password", PASSWORD), ("enrollment", "invalid")]);
+    assert_eq!(post(&site, "/workspace/account/password", &missing_proof, cookie).await.status, StatusCode::BAD_REQUEST);
+    let password = form(&[("password", PASSWORD), ("enrollment", &proof)]);
     let enrolled = post(&site, "/workspace/account/password", &password, cookie).await;
     assert_eq!(enrolled.status, StatusCode::OK, "{}", enrolled.body);
     let first_code = shown_secret(&enrolled.body).to_string();

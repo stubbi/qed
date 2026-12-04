@@ -243,15 +243,18 @@ async fn lock_credentials(
     Ok(())
 }
 
-pub async fn revoke_token(pool: &PgPool, owner: Uuid, token: Uuid) -> Result<(), Error> {
+pub async fn revoke_token(pool: &PgPool, owner: Uuid, token: Uuid, expected_password_hash: &str) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    lock_credentials(&mut tx, owner, expected_password_hash).await?;
     sqlx::query(
         "update native_tokens set revoked_at = now()
          where owner_id = $1 and id = $2 and not browser_only and revoked_at is null",
     )
     .bind(owner)
     .bind(token)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -277,7 +280,25 @@ pub async fn enroll(
     owner: Uuid,
     password_hash: &str,
     recovery_sha256: &str,
+    enrollment_sha256: &str,
+    session_sha256: &str,
 ) -> Result<bool, Error> {
+    let mut tx = pool.begin().await?;
+    let proof: Option<Uuid> = sqlx::query_scalar(
+        "update native_enrollments e set consumed_at = now()
+         where e.owner_id = $1 and e.token_sha256 = $2 and e.expires_at > now()
+         and e.consumed_at is null and exists (
+             select 1 from native_sessions s join native_tokens t on t.id = s.token_id
+             where s.session_sha256 = $3 and t.owner_id = $1 and t.revoked_at is null
+             and t.expires_at > now() and s.expires_at > now()
+         ) returning e.id",
+    )
+    .bind(owner)
+    .bind(enrollment_sha256)
+    .bind(session_sha256)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if proof.is_none() { return Ok(false); }
     let done = sqlx::query(
         "insert into native_credentials (owner_id, password_hash, recovery_sha256)
          select id, $2, $3 from identities where id = $1 and handle like 'qed:%'
@@ -286,7 +307,33 @@ pub async fn enroll(
     .bind(owner)
     .bind(password_hash)
     .bind(recovery_sha256)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(done.rows_affected() == 1)
+    if done.rows_affected() != 1 { return Ok(false); }
+    tx.commit().await?;
+    Ok(true)
+}
+
+pub async fn issue_enrollment(
+    pool: &PgPool,
+    name: &str,
+    token_sha256: &str,
+) -> Result<(Uuid, DateTime<Utc>), Error> {
+    let issued = sqlx::query_as(
+        "insert into native_enrollments (owner_id, token_sha256)
+         select i.id, $2 from identities i where i.handle = $1 and not exists (
+             select 1 from native_credentials c where c.owner_id = i.id
+         ) returning id, expires_at",
+    )
+    .bind(format!("qed:{name}"))
+    .bind(token_sha256)
+    .fetch_optional(pool)
+    .await?;
+    issued.ok_or(Error::CredentialsChanged)
+}
+
+pub async fn revoke_enrollment(pool: &PgPool, id: Uuid) -> Result<(), Error> {
+    sqlx::query("update native_enrollments set consumed_at = now() where id = $1")
+        .bind(id).execute(pool).await?;
+    Ok(())
 }
