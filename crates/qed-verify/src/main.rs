@@ -2,13 +2,15 @@
 
 use std::path::PathBuf;
 
+use anyhow::Context as _;
+
 use clap::{Parser, Subcommand};
 use qed_core::blob::LocalBlobStore;
 use qed_verify::env::{Environment, Reference};
 use qed_verify::export::{Export, Limits};
 use qed_verify::local::Sandbox;
 use qed_verify::pipeline::{self, Context, LocalExecutor, PrintObserver};
-use qed_verify::spec::Spec;
+use qed_verify::spec::{SourceSpec, Spec};
 
 #[derive(Parser)]
 #[command(name = "qed-verify", about = "The QED verifier")]
@@ -22,9 +24,16 @@ struct RunArgs {
     /// The environment file (toolchain, libraries, exporter, kernels).
     #[arg(long)]
     env: PathBuf,
-    /// The candidate: a pair or a project, as JSON.
+    /// Verification spec as JSON.
+    #[arg(
+        long,
+        required_unless_present = "revision",
+        conflicts_with = "revision"
+    )]
+    spec: Option<PathBuf>,
+    /// Standalone QED revision created by qed snapshot or qed import.
     #[arg(long)]
-    spec: PathBuf,
+    revision: Option<PathBuf>,
     /// Where the sealed attestation is written.
     #[arg(long)]
     out: PathBuf,
@@ -46,7 +55,7 @@ struct RunArgs {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Verify a candidate (pair or project) and write its attestation.
+    /// Verify a candidate and write its attestation.
     Run(RunArgs),
     /// Replay an environment's own library (every module under the given roots) with every
     /// counting kernel, once, and write the result for the environment's record.
@@ -146,7 +155,16 @@ async fn run(
 ) -> anyhow::Result<pipeline::RunOutput> {
     let env = Environment::load(&args.env)?;
     let (reference, reference_sha256) = Reference::load(&env.reference)?;
-    let spec: Spec = serde_json::from_slice(&std::fs::read(&args.spec)?)?;
+    let spec: Spec = if let Some(path) = &args.revision {
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("open revision {}", path.display()))?;
+        let revision = qed_source::Revision::read(file)
+            .with_context(|| format!("read revision {}", path.display()))?;
+        Spec::Source(SourceSpec { revision })
+    } else {
+        let path = args.spec.as_ref().context("provide --spec or --revision")?;
+        serde_json::from_slice(&std::fs::read(path)?)?
+    };
     let sandbox = sandbox_of(&args.sandbox)?;
     let executor = LocalExecutor::new(sandbox);
     let blobs = LocalBlobStore::new(&args.blobs);
@@ -174,6 +192,7 @@ async fn run(
     let out = match &spec {
         Spec::Pair(p) => pipeline::run_pair(&ctx, p).await,
         Spec::Project(p) => pipeline::run_project(&ctx, p).await,
+        Spec::Source(s) => pipeline::run_source(&ctx, s).await,
     };
     if !args.keep {
         let _ = std::fs::remove_dir_all(&work);
