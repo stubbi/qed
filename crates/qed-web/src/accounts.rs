@@ -122,14 +122,22 @@ async fn password_hash(
     .map_err(|_| unavailable())?
 }
 
-async fn verify(state: &AppState, name: &str, password: String) -> Result<Credentials, ApiError> {
+async fn verify(
+    state: &AppState,
+    name: &str,
+    password: String,
+    confirmation: bool,
+) -> Result<Credentials, ApiError> {
     if password.len() > 512 {
         return Err(invalid_credentials());
     }
-    if let Some(seconds) = accounts::reserve_password_attempt(&state.db, name)
-        .await
-        .map_err(db_error)?
-    {
+    let remaining = if confirmation {
+        accounts::reserve_confirmation_attempt(&state.db, name).await
+    } else {
+        accounts::reserve_password_attempt(&state.db, name).await
+    }
+    .map_err(db_error)?;
+    if let Some(seconds) = remaining {
         let mut error = ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
@@ -147,6 +155,21 @@ async fn verify(state: &AppState, name: &str, password: String) -> Result<Creden
     credentials
         .filter(|_| valid)
         .ok_or_else(invalid_credentials)
+}
+
+async fn confirmation_owner(state: &AppState, headers: &HeaderMap) -> Result<Account, ApiError> {
+    let session = workspace::cookie_digest(state, headers).ok_or_else(invalid_credentials)?;
+    accounts::password_session(&state.db, &session)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "password_session_required",
+                "Sign in with your password to manage account access.",
+                "Open /workspace/password, sign in, then return to Account access.",
+            )
+        })
 }
 
 fn invalid_credentials() -> ApiError {
@@ -289,7 +312,7 @@ pub(crate) async fn login(
     let name = input.name.trim().to_ascii_lowercase();
     let result = async {
         limit(&state, &headers, peer)?;
-        let credentials = verify(&state, &name, input.password).await?;
+        let credentials = verify(&state, &name, input.password, false).await?;
         let destination = input.draft.map_or_else(
             || "/workspace".into(),
             |id| format!("/workspace/drafts/{id}"),
@@ -390,6 +413,7 @@ struct TokensPage {
     name: String,
     tokens: Vec<accounts::Token>,
     enrolled: bool,
+    can_confirm: bool,
 }
 
 pub(crate) async fn settings(State(state): State<Shared>, headers: HeaderMap) -> Response {
@@ -401,6 +425,13 @@ pub(crate) async fn settings(State(state): State<Shared>, headers: HeaderMap) ->
             .await
             .map_err(db_error)?
             .is_some();
+        let can_confirm = match workspace::cookie_digest(&state, &headers) {
+            Some(session) => accounts::password_session(&state.db, &session)
+                .await
+                .map_err(db_error)?
+                .is_some(),
+            None => false,
+        };
         let tokens = accounts::tokens(&state.db, owner.id)
             .await
             .map_err(db_error)?;
@@ -417,6 +448,7 @@ pub(crate) async fn settings(State(state): State<Shared>, headers: HeaderMap) ->
                 name: owner.name,
                 tokens,
                 enrolled,
+                can_confirm,
             },
             Some("noindex, nofollow"),
             StatusCode::OK,
@@ -440,8 +472,8 @@ pub(crate) async fn create_token(
 ) -> Response {
     let result = async {
         limit(&state, &headers, peer)?;
-        let owner = workspace::account(&state, &headers).await?.ok_or_else(invalid_credentials)?;
-        let credentials = verify(&state, &owner.name, input.password).await?;
+        let owner = confirmation_owner(&state, &headers).await?;
+        let credentials = verify(&state, &owner.name, input.password, true).await?;
         let label = input.label.trim();
         if label.is_empty() || label.chars().count() > 80 || label.chars().any(char::is_control) {
             return Err(ApiError::bad_request("Name this access token.", "Use 1 to 80 characters."));
@@ -464,10 +496,8 @@ pub(crate) async fn revoke_token(
 ) -> Response {
     let result = async {
         limit(&state, &headers, peer)?;
-        let owner: Account = workspace::account(&state, &headers)
-            .await?
-            .ok_or_else(invalid_credentials)?;
-        let credentials = verify(&state, &owner.name, input.password).await?;
+        let owner = confirmation_owner(&state, &headers).await?;
+        let credentials = verify(&state, &owner.name, input.password, true).await?;
         accounts::revoke_token(&state.db, owner.id, id, &credentials.password_hash)
             .await
             .map_err(db_error)?;
@@ -490,10 +520,8 @@ pub(crate) async fn replace_recovery(
 ) -> Response {
     let result = async {
         limit(&state, &headers, peer)?;
-        let owner = workspace::account(&state, &headers)
-            .await?
-            .ok_or_else(invalid_credentials)?;
-        let credentials = verify(&state, &owner.name, input.password).await?;
+        let owner = confirmation_owner(&state, &headers).await?;
+        let credentials = verify(&state, &owner.name, input.password, true).await?;
         let recovery = random_secret("qed_recovery_")?;
         accounts::replace_recovery(
             &state.db,

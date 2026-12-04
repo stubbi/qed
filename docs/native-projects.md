@@ -134,6 +134,9 @@ Open `/workspace` and create an account with a name and a password. Save the rec
 code shown after registration. Sign in with your password to upload and publish work.
 The **Account access** page creates named CLI and MCP access tokens after password
 confirmation. Tokens expire after 30 days and can be revoked from the same page.
+Managing credentials requires a browser session created with your password. A token
+session links to password sign-in before showing those controls. Public sign-in attempts
+and credential confirmations have independent limits across web replicas.
 Browser sessions expire after eight hours. Recovery replaces a lost password and ends
 existing sessions and access tokens. You can replace a lost recovery code after signing in.
 

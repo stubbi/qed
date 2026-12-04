@@ -249,6 +249,14 @@ pub(crate) async fn password_error(
     workspace(state, None, SourceForm::default(), Some(error), draft, name).await
 }
 
+pub(crate) async fn password_page(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    let name = match account(&state, &headers).await {
+        Ok(owner) => owner.map_or_else(String::new, |owner| owner.name),
+        Err(error) => return browser_error(&state, PATH, error),
+    };
+    workspace(&state, None, SourceForm::default(), None, None, name).await
+}
+
 fn draft_path(id: Uuid) -> String {
     format!("{PATH}/drafts/{id}")
 }

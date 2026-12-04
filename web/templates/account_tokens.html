@@ -6,7 +6,7 @@
   <p>Signed in as <strong>{{ name }}</strong></p>
   <p><a href="/workspace">Back to workspace</a></p>
 </header>
-{% if enrolled %}
+{% if can_confirm %}
 <section class="stack" aria-labelledby="new-token">
   <h2 id="new-token">Create an access token</h2>
   <p>Use a token with the CLI or an MCP client. It grants access to your private drafts and publication and expires in 30 days.</p>
@@ -24,6 +24,9 @@
     <p><button type="submit">Create token</button></p>
   </form>
 </section>
+{% else if enrolled %}
+<p>Sign in with your password to create or revoke access tokens and replace your recovery code.</p>
+<p><a href="/workspace/password">Sign in with your password</a></p>
 {% else %}
 <section class="stack" aria-labelledby="enroll">
   <h2 id="enroll">Set your account password</h2>
@@ -51,7 +54,7 @@
     {% for token in tokens %}
     <li>
       <p><strong>{{ token.label }}</strong> <code>{{ token.id }}</code> · Expires <time datetime="{{ token.expires_at.to_rfc3339() }}">{{ token.expires_at.date_naive() }}</time></p>
-      {% if enrolled %}<form method="post" action="/workspace/account/tokens/{{ token.id }}/revoke" class="stack">
+      {% if can_confirm %}<form method="post" action="/workspace/account/tokens/{{ token.id }}/revoke" class="stack">
         <input type="hidden" name="username" autocomplete="username" value="{{ name }}">
         <div class="field">
           <label for="revoke-{{ token.id }}">Confirm password to revoke {{ token.label }}</label>
@@ -64,7 +67,7 @@
   </ul>
   {% endif %}
 </section>
-{% if enrolled %}<section class="stack" aria-labelledby="replacement-code">
+{% if can_confirm %}<section class="stack" aria-labelledby="replacement-code">
   <h2 id="replacement-code">Replace recovery code</h2>
   <p>Generate a new code if you lost your saved copy.</p>
   <form method="post" action="/workspace/account/recovery" class="stack">

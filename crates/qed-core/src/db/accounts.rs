@@ -38,10 +38,28 @@ fn account_key(name: &str) -> String {
     )
 }
 
+fn confirmation_key(name: &str) -> String {
+    crate::sha256_hex(
+        format!(
+            "qed-password-confirmation/v1\n{}",
+            name.trim().to_ascii_lowercase()
+        )
+        .as_bytes(),
+    )
+}
+
 /// Reserve before hashing so concurrent requests and replicas share the same limit.
 /// A successful password recovery clears the window independently.
 pub async fn reserve_password_attempt(pool: &PgPool, name: &str) -> Result<Option<i64>, Error> {
-    let key = account_key(name);
+    reserve_attempt(pool, account_key(name)).await
+}
+
+/// Only password-backed browser sessions may reserve this independent budget.
+pub async fn reserve_confirmation_attempt(pool: &PgPool, name: &str) -> Result<Option<i64>, Error> {
+    reserve_attempt(pool, confirmation_key(name)).await
+}
+
+async fn reserve_attempt(pool: &PgPool, key: String) -> Result<Option<i64>, Error> {
     let accepted: Option<i32> = sqlx::query_scalar(
         "insert into native_password_attempts (account_sha256, attempts) values ($1, 1)
          on conflict (account_sha256) do update set
@@ -84,6 +102,23 @@ pub async fn credentials(pool: &PgPool, name: &str) -> Result<Option<Credentials
          join identities i on i.id = c.owner_id where i.handle = $1",
     )
     .bind(format!("qed:{name}"))
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn password_session(
+    pool: &PgPool,
+    session_sha256: &str,
+) -> Result<Option<Account>, Error> {
+    Ok(sqlx::query_as(
+        "select i.id, substr(i.handle, 5) as name from native_sessions s
+         join native_tokens t on t.id = s.token_id
+         join identities i on i.id = t.owner_id
+         join native_credentials c on c.owner_id = i.id
+         where s.session_sha256 = $1 and s.expires_at > now() and t.expires_at > now()
+           and t.revoked_at is null and t.browser_only and i.handle like 'qed:%'",
+    )
+    .bind(session_sha256)
     .fetch_optional(pool)
     .await?)
 }
@@ -210,8 +245,9 @@ pub async fn recover(
     .bind(owner)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("delete from native_password_attempts where account_sha256 = $1")
+    sqlx::query("delete from native_password_attempts where account_sha256 in ($1, $2)")
         .bind(account_key(name))
+        .bind(confirmation_key(name))
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;

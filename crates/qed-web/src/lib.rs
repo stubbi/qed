@@ -105,7 +105,10 @@ pub fn app(st: Shared) -> Router {
     let workspace_router = Router::new()
         .route("/workspace", get(workspace::get))
         .route("/workspace/sign-in", post(workspace::sign_in))
-        .route("/workspace/password", post(accounts::login))
+        .route(
+            "/workspace/password",
+            get(workspace::password_page).post(accounts::login),
+        )
         .route(
             "/workspace/register",
             get(accounts::register_page).post(accounts::register),

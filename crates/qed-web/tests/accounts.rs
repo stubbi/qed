@@ -245,6 +245,35 @@ async fn an_existing_account_can_enroll_a_password_and_replace_recovery() -> any
             .status,
         StatusCode::BAD_REQUEST
     );
+    let token_settings = site
+        .req("GET", "/workspace/account", &[("cookie", cookie)], None)
+        .await;
+    assert!(token_settings.body.contains("Sign in with your password"));
+    assert!(
+        !token_settings
+            .body
+            .contains("<button type=\"submit\">Create token")
+    );
+    assert_eq!(
+        post(&site, "/workspace/account/recovery", &password, cookie)
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    let password_page = site
+        .req("GET", "/workspace/password", &[("cookie", cookie)], None)
+        .await;
+    assert_eq!(password_page.status, StatusCode::OK);
+    assert!(password_page.body.contains("value=\"legacy\""));
+    let password_login = post(
+        &site,
+        "/workspace/password",
+        &form(&[("name", "legacy"), ("password", PASSWORD)]),
+        cookie,
+    )
+    .await;
+    assert_eq!(password_login.status, StatusCode::SEE_OTHER);
+    let cookie = session(&password_login);
     let wrong = form(&[("password", REPLACEMENT)]);
     assert_eq!(
         post(&site, "/workspace/account/recovery", &wrong, cookie)
@@ -382,6 +411,59 @@ async fn password_attempts_share_an_account_budget_and_recovery_unblocks_it() ->
             .await?
             .is_none()
     );
+    // Anonymous sign-in traffic cannot prevent a signed-in owner from revoking a token.
+    let cookie = session(&registered);
+    let created = post(
+        &site,
+        "/workspace/account/tokens",
+        &form(&[("label", "Laptop"), ("password", PASSWORD)]),
+        cookie,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    let token = shown_secret(&created.body).to_string();
+    let token_id: uuid::Uuid =
+        sqlx::query_scalar("select id from native_tokens where token_sha256 = $1")
+            .bind(qed_core::sha256_hex(token.as_bytes()))
+            .fetch_one(&db.pool)
+            .await?;
+    let path = format!("/workspace/account/tokens/{token_id}/revoke");
+    let token_login = post(&site, "/workspace/sign-in", &form(&[("token", &token)]), "").await;
+    assert_eq!(token_login.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        post(
+            &site,
+            &path,
+            &form(&[("password", PASSWORD)]),
+            session(&token_login)
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    let revoked = post(&site, &path, &form(&[("password", PASSWORD)]), cookie).await;
+    assert_eq!(revoked.status, StatusCode::SEE_OTHER);
+    assert!(native::authenticate(&db.pool, &token).await?.is_none());
+    for _ in 0..8 {
+        assert!(
+            qed_core::db::accounts::reserve_confirmation_attempt(&db.pool, "rate-author")
+                .await?
+                .is_none()
+        );
+    }
+    assert!(
+        qed_core::db::accounts::reserve_confirmation_attempt(&db.pool, "rate-author")
+            .await?
+            .is_some()
+    );
+    let confirmation_blocked = post(
+        &site,
+        "/workspace/account/recovery",
+        &form(&[("password", PASSWORD)]),
+        cookie,
+    )
+    .await;
+    assert_eq!(confirmation_blocked.status, StatusCode::TOO_MANY_REQUESTS);
     let reset = post(
         &site,
         "/workspace/recover",
@@ -397,6 +479,11 @@ async fn password_attempts_share_an_account_budget_and_recovery_unblocks_it() ->
     for _ in 0..10 {
         assert!(
             qed_core::db::accounts::reserve_password_attempt(&db.pool, "rate-author")
+                .await?
+                .is_none()
+        );
+        assert!(
+            qed_core::db::accounts::reserve_confirmation_attempt(&db.pool, "rate-author")
                 .await?
                 .is_none()
         );
