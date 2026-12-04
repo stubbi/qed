@@ -9,10 +9,10 @@ A bad change is undone by a revert. Nobody builds, pushes or deploys by hand.
 | Step | Where | What happens | Time |
 | --- | --- | --- | --- |
 | 1 | stubbi/qed | A pull request into `main`. | |
-| 2 | `ci.yaml` | Jobs `rust`, `pipeline`, `image (web)` and `image (worker)` run on the pull request. | about 1 min |
+| 2 | `ci.yaml` | Jobs `rust`, `pipeline`, `image (web)` and `image (worker)` run on the pull request. | Depends on the slowest job |
 | 3 | pull request | Mark it ready and label it `ship`, or run `scripts/ship.sh <branch>`. | |
 | 4 | `merge-train.yaml` | The merge train squashes it into `main` once every check on its head passed and every CI job succeeded. The label `merge-commit` keeps the commits. It starts when the pull request is labelled, marked ready or gets a new head, when CI finishes and when `main` moves; a run every six hours catches up after a missed event. | under 1 min after CI |
-| 5 | `ci.yaml` | CI runs again on the merge commit. | about 1 min |
+| 5 | `ci.yaml` | CI runs again on the merge commit. | Depends on the slowest job |
 | 6 | `images.yaml`, job `gate` | `scripts/check-merged-pr.sh` lets the commit through only if it is the tip of `main`, came from a pull request whose checks all passed, and CI tested its own tree. | under 1 min |
 | 7 | `images.yaml`, job `publish` | The gate runs again inside a concurrency group that is never cancelled. For each image, `scripts/build-image.sh` builds and pushes `ghcr.io/stubbi/qed-<name>:main-<UTC yyyymmddhhmmss>-<7-char commit>`, `scripts/smoke-image.sh` checks the pushed digest, and `scripts/sign-image.sh` signs it, attests its SPDX SBOM, and verifies that the certificate names `images.yaml` on `refs/heads/main` and the image's commit. | about 10 min |
 | 8 | `images.yaml`, job `hand-off` | In environment `production`, a token of the dispatch App sends `image-published` to `stubbi/cloud` once per image, with `app`, `image`, `digest` and `tag`. | under 1 min |
@@ -31,9 +31,9 @@ Two rules keep the commit the same from end to end. The Images workflow publishe
 the first seven characters of that commit, checked by the Dockerfile, `scripts/build-image.sh` and
 `scripts/sign-image.sh`. The image, its tag and its signature therefore name one commit.
 
-A merge that was behind `main` is a tree no pull request tested. The gate then waits for CI on the
-merge commit. CI's completion starts the Images workflow again (`workflow_run`), and that run
-publishes the tip.
+Pull request CI checks out GitHub's synthetic merge ref. The release gate requires a successful
+push CI run for the exact `main` commit. Its completion starts Images (`workflow_run`) and that
+run publishes the tip.
 
 A run publishes nothing when nothing that goes into an image changed since the last release. The
 paths are the `push.paths` of `images.yaml`. A run started by hand from the Actions tab publishes

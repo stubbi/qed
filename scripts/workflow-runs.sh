@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 #
 # Prints, as a JSON list, the newest run of each workflow on a commit for one event, optionally
-# only runs created before a time. It fails when GitHub's answer is incomplete or malformed, so a
-# gate never passes on a partial list.
+# only runs created before a time, from a selected head branch, and for a workflow file.
+# It fails when GitHub's answer is incomplete or malformed.
 #
-#   scripts/workflow-runs.sh <owner/repo> <commit> <event> [<created before, RFC 3339>]
+#   scripts/workflow-runs.sh <owner/repo> <commit> <event> [<created before, RFC 3339>] [<head branch>] [<workflow file>]
 #
 # Taken from stubbi/cloud's scripts/workflow-runs.sh.
 
@@ -14,10 +14,13 @@ repo="$1"
 head="$2"
 event="$3"
 merged_at="${4:-}"
+branch="${5:-}"
+workflow="${6:-}"
 
 # Combining head_sha and event can omit runs. Check the event after discovery.
 gh api --paginate "repos/$repo/actions/runs?head_sha=$head&per_page=100" |
-  jq -s --arg head "$head" --arg event "$event" --arg merged "$merged_at" '
+  jq -s --arg head "$head" --arg event "$event" --arg merged "$merged_at" \
+    --arg branch "$branch" --arg workflow "$workflow" '
     def nonempty_string: type == "string" and length > 0;
     def integer: type == "number" and floor == .;
     def incomplete: error("Workflow run history is invalid or incomplete");
@@ -44,5 +47,9 @@ gh api --paginate "repos/$repo/actions/runs?head_sha=$head&per_page=100" |
       or ($runs | length) != $total then incomplete else . end
     | $runs
     | map(select(.head_sha == $head and .event == $event
-      and ($merged == "" or .created_at <= $merged)))
+      and ($merged == "" or .created_at <= $merged)
+      and ($branch == "" or .head_branch == $branch)
+      and ($workflow == "" or .path == $workflow
+        or ($branch != "" and (.path == ($workflow + "@" + $branch)
+          or .path == ($workflow + "@refs/heads/" + $branch))))))
     | group_by(.name) | map(max_by(.created_at))'
