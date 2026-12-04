@@ -21,7 +21,7 @@
   <ol class="stack">
     {% for revision in revisions %}
     <li>
-      <a href="{{ revision.href }}">{{ revision.name }}</a>
+      <a href="{{ revision.href }}">{{ revision.name }} <code>{{ revision.revision }}</code></a>
       <p class="small">{{ revision.state }} · <time datetime="{{ revision.verified_at }}">{{ revision.verified_date }}</time> · <code>{{ revision.toolchain }}</code> · {{ revision.theorem_count }} theorem{% if revision.theorem_count != 1 %}s{% endif %}</p>
     </li>
     {% endfor %}

@@ -174,6 +174,7 @@ pub struct Member {
     pub project: String,
     pub account: String,
     pub toolchain: String,
+    pub revision_sha256: String,
     pub verified_at: DateTime<Utc>,
     pub withdrawn: bool,
     pub conditional: bool,
@@ -202,7 +203,7 @@ pub async fn release(
 pub async fn members(pool: &PgPool, release_id: Uuid) -> Result<Vec<Member>, Error> {
     let rows = sqlx::query_as(
         "select r.id, r.project, r.account, r.revision #>> '{source,toolchain}' as toolchain,
-                r.verified_at, r.withdrawn,
+                r.revision->>'revision' as revision_sha256, r.verified_at, r.withdrawn,
                 r.results @> '[{\"status\":\"conditional\"}]'::jsonb as conditional,
                 jsonb_array_length(r.results) as theorems
          from native_collection_members m

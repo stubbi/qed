@@ -601,3 +601,140 @@ async fn example_failures(md: &str, base: &str, prelude: &str) -> Vec<String> {
     }
     failures
 }
+
+#[tokio::test]
+async fn published_collections_render_and_match_openapi() -> anyhow::Result<()> {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return Ok(());
+    };
+    let a = app(&db.pool).await;
+    let (verification, candidate): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(
+        "select id, candidate_id from verifications
+         where result = 'pass' and candidate_id is not null limit 1",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let revision = qed_source::Revision::new(
+        TOOLCHAIN.into(),
+        "theorem sample : True := trivial".into(),
+        None,
+    )?;
+    let revision_id: uuid::Uuid = sqlx::query_scalar(
+        "insert into native_releases (candidate_id, verification_id, account, project, revision, results)
+         values ($1, $2, 'example', 'sample', $3, $4) returning id",
+    )
+    .bind(candidate)
+    .bind(verification)
+    .bind(json!(&revision))
+    .bind(json!([{"name": "sample", "statement": "True", "axioms": [], "status": "verified"}]))
+    .fetch_one(&db.pool)
+    .await?;
+    let token = format!("qed_{}", "e".repeat(64));
+    qed_core::db::native::issue_token(
+        &db.pool,
+        "collector",
+        &qed_core::sha256_hex(token.as_bytes()),
+    )
+    .await?;
+    let login = a
+        .req(
+            "POST",
+            "/workspace/sign-in",
+            &[
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("origin", "https://qed.so"),
+            ],
+            Some(&format!("token={token}")),
+        )
+        .await;
+    assert_eq!(login.status, StatusCode::SEE_OTHER);
+    let cookie = login.headers[axum::http::header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .expect("session cookie");
+    let form = a
+        .req(
+            "GET",
+            "/workspace/collections/new",
+            &[("cookie", cookie)],
+            None,
+        )
+        .await;
+    assert_eq!(form.status, StatusCode::OK);
+    assert_eq!(
+        form.headers[axum::http::header::CACHE_CONTROL],
+        "private, no-store"
+    );
+
+    let form_data = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("slug", "research")
+        .append_pair("version", "v1.0")
+        .append_pair("title", "Research proofs")
+        .append_pair("notes", "The first set.")
+        .append_pair("links", &format!("https://qed.so/r/{revision_id}"))
+        .finish();
+    let publication = a
+        .req(
+            "POST",
+            "/workspace/collections/new",
+            &[
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("cookie", cookie),
+                ("origin", "https://qed.so"),
+            ],
+            Some(&form_data),
+        )
+        .await;
+    assert_eq!(
+        publication.status,
+        StatusCode::SEE_OTHER,
+        "{}",
+        publication.body
+    );
+    let path = publication.headers[axum::http::header::LOCATION].to_str()?;
+    assert_eq!(path, "/c/collector/research/v1.0");
+    let page = a.get(path).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("Research proofs"));
+    assert!(page.body.contains(&format!("/r/{revision_id}")));
+    assert!(page.body.contains(&revision.id()[..12]));
+    assert!(
+        a.get(&format!("/r/{revision_id}"))
+            .await
+            .body
+            .contains(path)
+    );
+
+    let doc: Value = serde_json::from_str(&a.get("/api/openapi.json").await.body)?;
+    let read_path = "/api/v1/native/collections/collector/research/v1.0";
+    let read = a.get(read_path).await;
+    assert_eq!(read.status, StatusCode::OK);
+    let problems = violations(&doc, "get", read_path, 200, &read.body);
+    assert!(problems.is_empty(), "{problems:?}");
+    let manifest = json!({
+        "slug": "research",
+        "version": "v1.0",
+        "title": "Research proofs",
+        "notes": "The first set.",
+        "releases": [revision_id],
+    });
+    let write_path = "/api/v1/native/collections";
+    let write = a
+        .req(
+            "POST",
+            write_path,
+            &[
+                ("content-type", "application/json"),
+                ("authorization", &format!("Bearer {token}")),
+            ],
+            Some(&manifest.to_string()),
+        )
+        .await;
+    assert_eq!(write.status, StatusCode::OK, "{}", write.body);
+    let problems = violations(&doc, "post", write_path, 200, &write.body);
+    assert!(problems.is_empty(), "{problems:?}");
+    db.drop().await;
+    Ok(())
+}
