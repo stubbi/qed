@@ -248,3 +248,22 @@ python3 -I crates/qed-web/tests/e2e/check_site.py "$QED_BASE_URL" "$QED_SHOTS" \
 `/c/researcher/proofs/v1.0`. The check visits the workspace, private draft, public
 revision, theorem connections, collection form and collection release at 390 and
 1280 px in both themes.
+
+### Public production
+
+After the public route is available, take `QED_RELEASE_ID` from the output
+of a successful native publication smoke on that cluster.
+
+```sh
+QED_SHOTS=$(mktemp -d)
+python3 -I crates/qed-web/tests/e2e/check_site.py https://qed.so "$QED_SHOTS" \
+  node_modules/axe-core/axe.min.js --production --release "$QED_RELEASE_ID"
+```
+
+The script uses the public release API to find a listed theorem in that
+exact revision. Pass `--theorem` to select a particular listed name. It
+visits that revision and its theorem connections along with the public
+indices, search, sign-in and documentation pages at 390 and 1280 px in
+both themes. Every page must return its expected HTTP status without
+a redirect and pass the layout, focus and axe checks. The run uses no
+account credentials and writes screenshots to `QED_SHOTS`.

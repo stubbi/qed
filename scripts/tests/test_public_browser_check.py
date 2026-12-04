@@ -1,0 +1,104 @@
+"""Exercise the browser check's production routing and failure handling."""
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+import runpy
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import MagicMock, patch
+
+
+SCRIPT = Path(__file__).resolve().parents[2] / "crates/qed-web/tests/e2e/check_site.py"
+ORIGIN = "https://qed.so"
+RELEASE = "00000000-0000-4000-8000-000000000001"
+
+
+class ProductionBrowserTest(unittest.TestCase):
+    def run_check(self, *, withdrawn=False, reject=None, options=()):
+        playwright = MagicMock()
+        request = playwright.request.new_context.return_value
+        reply = request.get.return_value
+        reply.status = 200
+        reply.json.return_value = {
+            "id": RELEASE, "withdrawn": withdrawn,
+            "results": [
+                {"name": "Private", "status": "unlisted"},
+                {"name": "Smoke.é'x", "status": "verified"},
+            ],
+        }
+        browser = playwright.chromium.launch.return_value
+        context = browser.new_context.return_value
+        page = context.new_page.return_value
+        visited = []
+
+        def goto(url, **_):
+            visited.append(url.removeprefix(ORIGIN))
+            page.url = url
+            return SimpleNamespace(
+                status=404 if url.endswith("/no/such/page") else 200,
+                headers={"content-type": "text/html; charset=utf-8"},
+                request=SimpleNamespace(redirected_from=object() if url == reject else None),
+            )
+
+        page.goto.side_effect = goto
+        def evaluate(code, *args):
+            if args:
+                return 0
+            if "scrollWidth" in code:
+                return {"overflow": 0, "small": [], "h1": 1}
+            if "outlineStyle" in code:
+                return "ok"
+            return []
+
+        page.evaluate.side_effect = evaluate
+        api = SimpleNamespace(
+            Error=RuntimeError,
+            sync_playwright=MagicMock(),
+        )
+        api.sync_playwright.return_value.__enter__.return_value = playwright
+        with TemporaryDirectory() as directory, redirect_stdout(StringIO()) as stdout:
+            axe = Path(directory, "axe.js")
+            axe.write_text("// axe fixture")
+            argv = [str(SCRIPT), ORIGIN, directory, str(axe),
+                    "--production", "--release", RELEASE, *options]
+            with patch.object(sys, "argv", argv), patch.dict(sys.modules, {"playwright.sync_api": api}):
+                with self.assertRaises(SystemExit) as exited:
+                    runpy.run_path(str(SCRIPT), run_name="__main__")
+            return exited.exception.code, stdout.getvalue(), visited, playwright
+
+    def test_public_release_and_browser_matrix(self):
+        code, output, visited, playwright = self.run_check()
+        self.assertEqual(code, 0)
+        self.assertEqual(visited.count(f"/r/{RELEASE}/theorems/Smoke.%C3%A9%27x"), 4)
+        self.assertEqual(visited.count("/no/such/page"), 4)
+        self.assertIn("0 problems", output)
+        self.assertNotIn("Private", output)
+        self.assertFalse(any(path.startswith("/p/mathlib") for path in visited))
+        playwright.request.new_context.return_value.get.assert_called_once_with(
+            f"{ORIGIN}/api/v1/native/releases/{RELEASE}", max_redirects=0, timeout=15000,
+        )
+        context_calls = playwright.chromium.launch.return_value.new_context.call_args_list
+        self.assertEqual(
+            {(call.kwargs["viewport"]["width"], call.kwargs["color_scheme"]) for call in context_calls},
+            {(390, "light"), (390, "dark"), (1280, "light"), (1280, "dark")},
+        )
+        self.assertTrue(all(not call.kwargs["bypass_csp"] for call in context_calls))
+
+    def test_redirect_fails_even_if_the_final_url_matches(self):
+        code, output, _, _ = self.run_check(reject=ORIGIN + "/")
+        self.assertEqual(code, 1)
+        self.assertIn("expected HTTP 200 HTML without a redirect", output)
+
+    def test_rejects_withdrawn_or_unlisted_evidence(self):
+        for settings in ({"withdrawn": True}, {"options": ("--theorem", "Private")}):
+            with self.subTest(settings=settings):
+                code, output, visited, _ = self.run_check(**settings)
+                self.assertIsInstance(code, str)
+                self.assertNotIn("Private", code + output)
+                self.assertFalse(visited)
+
+
+if __name__ == "__main__":
+    unittest.main()
