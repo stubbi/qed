@@ -13,11 +13,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use qed_core::attestation::{
     Attestation, Claim, DeclarationsDigest, EnvironmentRecord, Evidence, ExportRef, InputFile,
-    PairSubject, ProjectSubject, RunInfo, SCHEMA, Subject, Tool,
+    PairSubject, ProjectSubject, RunInfo, SCHEMA, SourceSubject, Subject, Tool,
 };
 use qed_core::blob::{BlobStore, LogCapture};
 use qed_core::run::{RunResult, StepKind, StepRecord, StepVerdict};
 use qed_core::witness::{DeclarationHashes, declarations_sha256};
+use qed_source::{Revision, SOURCE_FILE};
 use serde_json::{Value, json};
 
 use crate::analysis::{self, Described, Finding, Listed, PairVerdict};
@@ -26,7 +27,7 @@ use crate::export::{Export, Kind, Limits, STANDARD_AXIOMS};
 use crate::libraries::{self, Rules};
 use crate::local::{self, Command, Outcome, Sandbox, Stage};
 use crate::spec::{
-    PairSpec, PairStyle, ProjectSpec, SUBMISSION, check_challenge_module, module_path,
+    PairSpec, PairStyle, ProjectSpec, SUBMISSION, SourceSpec, check_challenge_module, module_path,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -2005,14 +2006,28 @@ pub const COMPARATOR_PRIMITIVES: [&str; 33] = [
     "outParam",
 ];
 
+enum ProjectInput<'a> {
+    Repository(&'a ProjectSpec),
+    Standalone(&'a Revision),
+}
+
 /// Verify a project at a commit.
 pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Result<RunOutput> {
-    let started = now();
-    let mut rec = Recorder::new(ctx);
-    let w = &ctx.work;
-    for d in ["exports", "scratch"] {
-        mkdir(&w.join(d))?;
-    }
+    run_project_input(ctx, ProjectInput::Repository(spec)).await
+}
+
+/// Verify a standalone file from an immutable QED revision.
+pub async fn run_source(ctx: &Context<'_>, spec: &SourceSpec) -> anyhow::Result<RunOutput> {
+    run_project_input(ctx, ProjectInput::Standalone(&spec.revision)).await
+}
+
+async fn fetch_repository(
+    ctx: &Context<'_>,
+    rec: &mut Recorder<'_>,
+    wtmp: &Path,
+    fetched: &Path,
+    spec: &ProjectSpec,
+) -> anyhow::Result<(Subject, Vec<String>)> {
     // 1. Fetch the source at its commit. A remote repository is the only step with a network.
     let remote = spec.repo.starts_with("https://");
     let mut c = ctx.base_cmd(
@@ -2029,7 +2044,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             spec.repo.clone(),
             spec.commit.clone(),
         ],
-        w,
+        wtmp,
     );
     c.env = vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
@@ -2042,12 +2057,9 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     if !remote {
         c.ro.push(PathBuf::from(&spec.repo));
     }
-    let wtmp = w.join("fetch-tmp");
-    mkdir(&wtmp)?;
-    c.cwd = wtmp.clone();
-    c.rw.push(wtmp.clone());
+    c.rw.push(wtmp.to_path_buf());
     if remote {
-        fetch_network_env(&mut c, &wtmp)?;
+        fetch_network_env(&mut c, wtmp)?;
     }
     let (o, idx) = rec
         .exec(
@@ -2068,7 +2080,6 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
             BTreeMap::new(),
         )
         .await;
-    let fetched = wtmp.join("src");
     let mut ancestry = Vec::new();
     let mut toolchain_file = String::new();
     let mut manifest_sha256 = String::new();
@@ -2111,11 +2122,132 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
                 "the project asks for {toolchain_file}; this environment is {}",
                 ctx.env.toolchain
             );
-        } else if let Err(why) = libraries::refuse_compiled(&fetched, None) {
+        } else if let Err(why) = libraries::refuse_compiled(fetched, None) {
             s.verdict = StepVerdict::Fault;
             s.reason = why;
         }
     }
+    Ok((
+        Subject::Project(ProjectSubject {
+            source: spec.source.clone(),
+            external_id: spec.external_id.clone(),
+            repo: spec.repo.clone(),
+            commit: spec.commit.clone(),
+            toolchain_file,
+            manifest_sha256,
+        }),
+        ancestry,
+    ))
+}
+
+const SOURCE_MODULE: &str = "Proof";
+const SOURCE_LAKEFILE: &str = r#"name = "qed_standalone"
+defaultTargets = ["Proof"]
+
+[[lean_lib]]
+name = "Proof"
+"#;
+const SOURCE_MANIFEST: &str = r#"{"version":"1.1.0","packagesDir":".lake/packages","packages":[],"name":"qed_standalone","lakeDir":".lake"}"#;
+
+fn write_standalone_project(revision: &Revision, fetched: &Path) -> anyhow::Result<()> {
+    use std::io::Write;
+
+    std::fs::create_dir(fetched)?;
+    mkdir(&fetched.join(".lake"))?;
+    std::fs::File::create_new(fetched.join(SOURCE_FILE))?.write_all(revision.lean().as_bytes())?;
+    writeln!(
+        std::fs::File::create_new(fetched.join("lean-toolchain"))?,
+        "{}",
+        revision.toolchain()
+    )?;
+    std::fs::File::create_new(fetched.join("lakefile.toml"))?
+        .write_all(SOURCE_LAKEFILE.as_bytes())?;
+    std::fs::File::create_new(fetched.join("lake-manifest.json"))?
+        .write_all(SOURCE_MANIFEST.as_bytes())?;
+    Ok(())
+}
+
+async fn prepare_source(
+    ctx: &Context<'_>,
+    rec: &mut Recorder<'_>,
+    revision: &Revision,
+    fetched: &Path,
+) -> Subject {
+    let subject = SourceSubject {
+        revision_sha256: revision.id().into(),
+        toolchain: revision.toolchain().into(),
+        input: InputFile {
+            role: "source".into(),
+            module: SOURCE_MODULE.into(),
+            path: SOURCE_FILE.into(),
+            sha256: qed_core::sha256_hex(revision.lean().as_bytes()),
+            bytes: revision.lean().len() as u64,
+        },
+        lakefile_sha256: qed_core::sha256_hex(SOURCE_LAKEFILE.as_bytes()),
+        manifest_sha256: qed_core::sha256_hex(SOURCE_MANIFEST.as_bytes()),
+    };
+    rec.trusted(
+        "prepare:source",
+        StepKind::Fetch,
+        vec![
+            "qed-verify".into(),
+            "prepare-source".into(),
+            revision.id().into(),
+        ],
+        |_| {
+            let outputs = BTreeMap::from([
+                ("revision_sha256".into(), json!(subject.revision_sha256)),
+                ("source_sha256".into(), json!(subject.input.sha256)),
+                ("lean_toolchain".into(), json!(subject.toolchain)),
+            ]);
+            if revision.toolchain() != ctx.env.toolchain {
+                return (
+                    StepVerdict::Fault,
+                    format!(
+                        "the revision pins {}; this environment uses {}",
+                        revision.toolchain(),
+                        ctx.env.toolchain
+                    ),
+                    outputs,
+                );
+            }
+            match write_standalone_project(revision, fetched) {
+                Ok(()) => (StepVerdict::Ok, String::new(), outputs),
+                Err(error) => (
+                    StepVerdict::Fault,
+                    format!("could not stage Lean source: {error:#}"),
+                    outputs,
+                ),
+            }
+        },
+    )
+    .await;
+    Subject::Source(subject)
+}
+
+async fn run_project_input(
+    ctx: &Context<'_>,
+    input: ProjectInput<'_>,
+) -> anyhow::Result<RunOutput> {
+    let started = now();
+    let mut rec = Recorder::new(ctx);
+    let w = &ctx.work;
+    for d in ["exports", "scratch"] {
+        mkdir(&w.join(d))?;
+    }
+    let wtmp = w.join("fetch-tmp");
+    mkdir(&wtmp)?;
+    let fetched = wtmp.join("src");
+    let (subject, ancestry) = match input {
+        ProjectInput::Repository(spec) => {
+            fetch_repository(ctx, &mut rec, &wtmp, &fetched, spec).await?
+        }
+        ProjectInput::Standalone(revision) => (
+            prepare_source(ctx, &mut rec, revision, &fetched).await,
+            Vec::new(),
+        ),
+    };
+    let native = matches!(&subject, Subject::Source(_));
     // 1b. Dependencies, at the manifest's revisions: the environment's own build of a package when
     // it has the same revision, otherwise fetched with network access (git hosts only, by
     // NetworkPolicy in production) and built from source by Lake in the next step. No build cache
@@ -2260,7 +2392,13 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
                 c.ro.push(p.clone());
             }
         }
-        c.rw.push(fetched.clone());
+        if native {
+            // The mounted input stays immutable while Lake writes build artifacts.
+            c.ro.push(fetched.clone());
+            c.rw.push(fetched.join(".lake"));
+        } else {
+            c.rw.push(fetched.clone());
+        }
         let (_, idx) = rec.exec(
             "build:project",
             StepKind::Build,
@@ -2271,7 +2409,8 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
                 // Writing into the environment's read-only packages is QED's fault, never the
                 // project's. A project can print this text too; that only turns its failure into
                 // a fault, which is no verdict.
-                (Some(_), None) if String::from_utf8_lossy(head).contains("read-only file system") => (
+                (Some(_), None)
+                    if !native && String::from_utf8_lossy(head).contains("read-only file system") => (
                     StepVerdict::Fault,
                     "the build tried to write into the environment's packages; the environment is not complete".into(),
                 ),
@@ -2481,14 +2620,7 @@ pub async fn run_project(ctx: &Context<'_>, spec: &ProjectSpec) -> anyhow::Resul
     let lean_githash = exports_githash(w);
     let attestation = Attestation {
         schema: SCHEMA.into(),
-        subject: Subject::Project(ProjectSubject {
-            source: spec.source.clone(),
-            external_id: spec.external_id.clone(),
-            repo: spec.repo.clone(),
-            commit: spec.commit.clone(),
-            toolchain_file,
-            manifest_sha256,
-        }),
+        subject,
         environment: ctx.environment_record(&lean_githash),
         evidence: Evidence {
             exports,
