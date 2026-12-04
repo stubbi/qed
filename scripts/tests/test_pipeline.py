@@ -181,6 +181,20 @@ class Actions(unittest.TestCase):
             self.assertNotIn("type=gha", script.read_text(), script.name)
 
 
+    def test_cargo_cache_only_contains_downloads(self):
+        rust = WORKFLOWS["ci.yaml"]["jobs"]["rust"]
+        for operation in ("restore", "save"):
+            cache_steps = [
+                step for step in steps(rust)
+                if step.get("uses", "").startswith(f"actions/cache/{operation}@")
+            ]
+            self.assertEqual(len(cache_steps), 1, operation)
+            self.assertEqual(
+                set(cache_steps[0]["with"]["path"].splitlines()),
+                {"~/.cargo/registry/index", "~/.cargo/registry/cache", "~/.cargo/git/db"},
+                operation,
+            )
+
 class Secrets(unittest.TestCase):
     def test_secrets_reach_only_jobs_on_main_in_their_environment(self):
         for file, name, job in jobs():

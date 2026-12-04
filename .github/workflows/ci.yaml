@@ -45,11 +45,11 @@ jobs:
           --health-retries 12
     env:
       DATABASE_URL: postgres://qed:qed@localhost:5432/qed
-      # Each integration test binary links the whole site; with full debug information the
-      # workspace's tests no longer fit on the runner's disk (run 46987460138).
+      # The integration test binaries link large workspace crates. Keep debug information and
+      # incremental compilation off on the hosted runner.
       CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,18 +60,18 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
           rustup default "$RUST_VERSION"
 
-      # Pull requests only read the cache. Only a push to main writes it, so nothing a pull
-      # request builds can reach what main's runs restore.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Cache Cargo's index and downloads. Rebuild target/ locally to bound runner disk use.
+      # Pull requests only restore the cache. Only successful pushes to main save it.
+      - name: Restore Cargo downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cache
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target
-          key: cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-
+          key: cargo-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-downloads-v1-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install cargo-deny
         run: scripts/install-ci-tools.sh cargo-deny
@@ -88,14 +88,22 @@ jobs:
       - name: Licences and advisories
         run: cargo deny --locked check
 
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Report disk usage
+        if: ${{ !cancelled() }}
+        run: |
+          df -h .
+          if [ -d target ]; then
+            du -sh target
+          fi
+
+      - name: Save Cargo downloads
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target
           key: ${{ steps.cache.outputs.cache-primary-key }}
 
   # The workflows, the scripts and the Dockerfiles that take a change to production, and the tests
