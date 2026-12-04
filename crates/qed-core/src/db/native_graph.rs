@@ -31,7 +31,11 @@ pub struct Graph {
 }
 
 /// Each edge comes from the exact run and stays within the published results.
-pub async fn get(pool: &PgPool, release_id: Uuid, name: &str) -> Result<Option<Graph>, sqlx::Error> {
+pub async fn get(
+    pool: &PgPool,
+    release_id: Uuid,
+    name: &str,
+) -> Result<Option<Graph>, sqlx::Error> {
     sqlx::query_as(
         "with evidence as (
              select r.account, r.project, r.verified_at, r.withdrawn, r.results, l.verification_id
