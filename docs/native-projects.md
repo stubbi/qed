@@ -47,6 +47,58 @@ The list view uses the same records and remains available on small screens and t
 using the keyboard. When comparing revisions, surface changes to statements, axioms and
 downstream verification before showing source changes.
 
+## First publication
+
+Open a new project directly on **Add Lean source**, with paste and file upload in the same
+form. Show the toolchain from the upload or the project default, and let the author select
+a supported pin. After adding a paper URL, offer a field for the theorem number or section.
+Keep the entered source and citation on validation errors, and identify the field to fix.
+Save the draft privately. Give the revision a link that survives retries and each run
+a permanent link to its own evidence.
+
+Keep visibility and run status independently visible. An owner can see that a draft is
+private while its verification is queued, running, complete, or failed. The run page
+shows the current step and the first useful diagnostic, with full logs available from
+the same page. Announce status changes to assistive technology without moving focus.
+After verification, **Publish revision** previews the exact revision, the results it
+will list, and who can see them. A failed run links back to the source and retains the
+previous run for comparison.
+
+The terminal and browser use the same project and run links. Revision JSON can be
+piped or saved to a file, with action messages on standard error. Commands that write
+local artifacts preserve existing files and name the path when they fail. The CLI
+distinguishes local Lean output from QED's hosted verdict.
+
+## Reading and navigating results
+
+Lead with the Lean statement and its verification status. Show axioms and the cited
+result alongside the evidence, with the source, environment and run logs one step away.
+A paper citation explains the origin. Any review of how faithfully the Lean statement
+reflects the cited result has its own label and status.
+
+On a collection release, show the release version and date before the list of results.
+Each entry links to the exact revision or theorem and its evidence. Counts describe
+the entries by status and readers can filter the list without losing the release URL.
+A new release preserves the earlier list and its links.
+
+Open a dependency graph around the selected theorem or project revision. Label arrows
+with their relationship, and let readers expand either direction. Show the same nodes,
+versions and links in a keyboard-accessible list. Keep the selected item shareable
+and preserve the current selection after switching between graph and list.
+
+## Experience checks
+
+- Complete the first-publication workflow through the browser and CLI with a standalone
+  proof and a paper citation. Check validation errors, a failed Lean build, a retry,
+  duplicate submission, publication, and download of the exact published input.
+- Check the new-project form, run, theorem, collection release, and dependency views against
+  WCAG 2.2 AA. Test keyboard-only at 390 and 1280 px, in light and dark themes, and
+  verify status messages with a screen reader.
+- Verify that unpublished titles, relationships and artifacts stay private when someone
+  follows or shares a graph, result or run link. Lists and graphs use the same visibility rules.
+- Check the terminal on an interactive shell and through a pipe. Help shows working
+  commands, failures exit nonzero, and stdout remains usable as data.
+
 ## Delivery order
 
 1. A portable single-file revision and local tooling. `qed snapshot` and `qed import` produce
