@@ -383,6 +383,9 @@ def test_account_flow(browser):
         account_expect(rotated != saved_recovery, "account recovery did not rotate the saved code")
         check_account_page(page, "account-recovered-code")
         load_account_page(page, workspace)
+        account_expect(page.get_by_text("Signed in as", exact=False).count() == 1,
+                       "recovery did not establish a fresh authenticated session")
+        submit_account_form(page, f"{workspace}/sign-out", "Sign out", destination=workspace)
         submit_account_form(page, login, "Sign in",
                             (("Account name", account), ("Password", new_password)),
                             destination=workspace)

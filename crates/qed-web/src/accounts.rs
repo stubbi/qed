@@ -329,14 +329,19 @@ pub(crate) async fn recover(
         }
         let (hash, _) = password_hash(input.password, None).await?;
         let replacement = random_secret("qed_recovery_")?;
-        let changed = accounts::recover(&state.db, &name,
+        let recovered = accounts::recover(&state.db, &name,
             &qed_core::sha256_hex(code.as_bytes()), &hash,
             &qed_core::sha256_hex(replacement.as_bytes())).await.map_err(db_error)?;
-        if !changed {
+        let Some(owner) = recovered else {
             return Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid_recovery", "QED could not use this recovery code.", "Check the account name and use your latest saved recovery code."));
+        };
+        let response = secret_page(&state, "Save your replacement recovery code", &replacement,
+            "Your password has changed. Save this replacement code and continue to your workspace. Previous sessions and access tokens have ended.", input.draft);
+        match signed_in(&state, &headers, owner, &hash, response).await {
+            Ok(response) => Ok(response),
+            Err(_) => Ok(secret_page(&state, "Save your replacement recovery code", &replacement,
+                "Your password has changed. Save this replacement code. Sign in again to continue.", input.draft)),
         }
-        Ok(secret_page(&state, "Save your replacement recovery code", &replacement,
-            "Your password has changed. Save this replacement code, then sign in again. Account recovery ended your previous sessions and access tokens.", input.draft))
     }
     .await;
     result.unwrap_or_else(|error| form(&state, true, name, input.draft, Some(error)))

@@ -394,14 +394,18 @@ async fn password_attempts_share_an_account_budget_and_recovery_unblocks_it() ->
     )
     .await;
     assert_eq!(reset.status, StatusCode::OK);
-    let login = post(
-        &site,
-        "/workspace/password",
-        &form(&[("name", "rate-author"), ("password", REPLACEMENT)]),
-        "",
-    )
-    .await;
-    assert_eq!(login.status, StatusCode::SEE_OTHER);
+    for _ in 0..10 {
+        assert!(
+            qed_core::db::accounts::reserve_password_attempt(&db.pool, "rate-author")
+                .await?
+                .is_none()
+        );
+    }
+    let recovered = site
+        .req("GET", "/workspace", &[("cookie", session(&reset))], None)
+        .await;
+    assert_eq!(recovered.status, StatusCode::OK);
+    assert!(recovered.body.contains("Signed in as"));
     db.drop().await;
     Ok(())
 }

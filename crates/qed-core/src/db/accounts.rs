@@ -188,7 +188,7 @@ pub async fn recover(
     recovery_sha256: &str,
     password_hash: &str,
     replacement_sha256: &str,
-) -> Result<bool, Error> {
+) -> Result<Option<Uuid>, Error> {
     let mut tx = pool.begin().await?;
     let owner: Option<Uuid> = sqlx::query_scalar(
         "update native_credentials c set password_hash = $3, recovery_sha256 = $4
@@ -202,7 +202,7 @@ pub async fn recover(
     .fetch_optional(&mut *tx)
     .await?;
     let Some(owner) = owner else {
-        return Ok(false);
+        return Ok(None);
     };
     sqlx::query(
         "update native_tokens set revoked_at = now() where owner_id = $1 and revoked_at is null",
@@ -215,7 +215,7 @@ pub async fn recover(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(Some(owner))
 }
 
 #[derive(sqlx::FromRow)]
