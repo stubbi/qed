@@ -17,6 +17,7 @@ path = "src/bin/seed.rs"
 [dependencies]
 qed-source = { path = "../qed-source", features = ["schemars"] }
 anyhow.workspace = true
+argon2.workspace = true
 askama.workspace = true
 async-trait.workspace = true
 # The workspace takes axum without default features; the site needs these of them.
@@ -54,3 +55,4 @@ uuid.workspace = true
 [dev-dependencies]
 http-body-util.workspace = true
 tower.workspace = true
+

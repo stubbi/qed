@@ -1,0 +1,257 @@
+//! Account credentials and owner-authorized access tokens.
+
+use chrono::{DateTime, Utc};
+use sqlx::{PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+use super::native::{Account, is_name};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("Use 2 to 39 lowercase letters, numbers or single hyphens.")]
+    InvalidName,
+    #[error("That account name is already in use.")]
+    NameTaken,
+    #[error("Your credentials changed. Sign in again.")]
+    CredentialsChanged,
+    #[error("Revoke an existing access token before creating another.")]
+    TokenLimit,
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+#[derive(sqlx::FromRow)]
+pub struct Credentials {
+    pub owner_id: Uuid,
+    pub password_hash: String,
+}
+
+pub async fn credentials(pool: &PgPool, name: &str) -> Result<Option<Credentials>, Error> {
+    Ok(sqlx::query_as(
+        "select c.owner_id, c.password_hash from native_credentials c
+         join identities i on i.id = c.owner_id where i.handle = $1",
+    )
+    .bind(format!("qed:{name}"))
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn register(
+    pool: &PgPool,
+    name: &str,
+    password_hash: &str,
+    recovery_sha256: &str,
+) -> Result<Account, Error> {
+    if !is_name(name) {
+        return Err(Error::InvalidName);
+    }
+    let mut tx = pool.begin().await?;
+    let owner: Option<Uuid> = sqlx::query_scalar(
+        "insert into identities (kind, handle, display_name) values ('person', $1, $2)
+         on conflict (handle) do nothing returning id",
+    )
+    .bind(format!("qed:{name}"))
+    .bind(name)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let owner = owner.ok_or(Error::NameTaken)?;
+    sqlx::query(
+        "insert into native_credentials (owner_id, password_hash, recovery_sha256)
+         values ($1, $2, $3)",
+    )
+    .bind(owner)
+    .bind(password_hash)
+    .bind(recovery_sha256)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Account {
+        id: owner,
+        name: name.into(),
+    })
+}
+
+pub async fn start_session(
+    pool: &PgPool,
+    owner: Uuid,
+    expected_password_hash: &str,
+    token_sha256: &str,
+    session_sha256: &str,
+    previous: Option<&str>,
+) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    // Serialize password recovery and session creation so an old password cannot
+    // create a fresh session after recovery has revoked the previous sessions.
+    lock_credentials(&mut tx, owner, expected_password_hash).await?;
+    let token: Uuid = sqlx::query_scalar(
+        "insert into native_tokens (owner_id, token_sha256, expires_at, label, browser_only)
+         values ($1, $2, now() + interval '8 hours', 'Browser session', true) returning id",
+    )
+    .bind(owner)
+    .bind(token_sha256)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "insert into native_sessions (session_sha256, token_id, expires_at)
+         values ($1, $2, now() + interval '8 hours')",
+    )
+    .bind(session_sha256)
+    .bind(token)
+    .execute(&mut *tx)
+    .await?;
+    if let Some(previous) = previous {
+        sqlx::query("delete from native_sessions where session_sha256 = $1")
+            .bind(previous)
+            .execute(&mut *tx)
+            .await?;
+    }
+    // Expired browser credentials carry no authority and can be pruned in bounded batches.
+    sqlx::query(
+        "delete from native_sessions where token_id in (
+             select id from native_tokens where owner_id = $1 and browser_only
+             and expires_at <= now() order by expires_at limit 100
+         )",
+    )
+    .bind(owner)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "delete from native_tokens where id in (
+             select t.id from native_tokens t where t.owner_id = $1 and t.browser_only
+             and t.expires_at <= now() and not exists (
+                 select 1 from native_sessions s where s.token_id = t.id
+             ) order by t.expires_at limit 100
+         )",
+    )
+    .bind(owner)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn recover(
+    pool: &PgPool,
+    name: &str,
+    recovery_sha256: &str,
+    password_hash: &str,
+    replacement_sha256: &str,
+) -> Result<bool, Error> {
+    let mut tx = pool.begin().await?;
+    let owner: Option<Uuid> = sqlx::query_scalar(
+        "update native_credentials c set password_hash = $3, recovery_sha256 = $4
+         from identities i where i.id = c.owner_id and i.handle = $1
+         and c.recovery_sha256 = $2 returning c.owner_id",
+    )
+    .bind(format!("qed:{name}"))
+    .bind(recovery_sha256)
+    .bind(password_hash)
+    .bind(replacement_sha256)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(owner) = owner else {
+        return Ok(false);
+    };
+    sqlx::query("update native_tokens set revoked_at = now() where owner_id = $1 and revoked_at is null")
+        .bind(owner)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+#[derive(sqlx::FromRow)]
+pub struct Token {
+    pub id: Uuid,
+    pub label: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+pub async fn tokens(pool: &PgPool, owner: Uuid) -> Result<Vec<Token>, Error> {
+    Ok(sqlx::query_as(
+        "select id, label, expires_at from native_tokens
+         where owner_id = $1 and not browser_only and revoked_at is null and expires_at > now()
+         order by created_at desc, id desc",
+    )
+    .bind(owner)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn create_token(
+    pool: &PgPool,
+    owner: Uuid,
+    expected_password_hash: &str,
+    token_sha256: &str,
+    label: &str,
+) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    lock_credentials(&mut tx, owner, expected_password_hash).await?;
+    let count: i64 = sqlx::query_scalar(
+        "select count(*) from native_tokens where owner_id = $1 and not browser_only
+         and revoked_at is null and expires_at > now()",
+    )
+    .bind(owner)
+    .fetch_one(&mut *tx)
+    .await?;
+    if count >= 20 {
+        return Err(Error::TokenLimit);
+    }
+    sqlx::query(
+        "insert into native_tokens (owner_id, token_sha256, expires_at, label)
+         values ($1, $2, now() + interval '30 days', $3)",
+    )
+    .bind(owner)
+    .bind(token_sha256)
+    .bind(label)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn lock_credentials(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    expected: &str,
+) -> Result<(), Error> {
+    let stored: Option<String> = sqlx::query_scalar(
+        "select password_hash from native_credentials where owner_id = $1 for update",
+    )
+    .bind(owner)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if stored.as_deref() != Some(expected) {
+        return Err(Error::CredentialsChanged);
+    }
+    Ok(())
+}
+
+pub async fn revoke_token(pool: &PgPool, owner: Uuid, token: Uuid) -> Result<(), Error> {
+    sqlx::query(
+        "update native_tokens set revoked_at = now()
+         where owner_id = $1 and id = $2 and not browser_only and revoked_at is null",
+    )
+    .bind(owner)
+    .bind(token)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn replace_recovery(
+    pool: &PgPool,
+    owner: Uuid,
+    expected_password_hash: &str,
+    recovery_sha256: &str,
+) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    lock_credentials(&mut tx, owner, expected_password_hash).await?;
+    sqlx::query("update native_credentials set recovery_sha256 = $2 where owner_id = $1")
+        .bind(owner)
+        .bind(recovery_sha256)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}

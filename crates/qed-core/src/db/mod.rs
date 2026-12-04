@@ -4,6 +4,7 @@
 //! Queries are checked by the integration tests against a real Postgres (`DATABASE_URL`); see
 //! `docs/engine-status.md` for why they are not yet compile-time checked.
 
+pub mod accounts;
 pub mod collections;
 pub mod jobs;
 pub mod log;
@@ -161,3 +162,4 @@ pub(crate) mod testdb {
             .expect("an unknown later migration does not stop the start");
     }
 }
+

@@ -14,7 +14,7 @@
 {% endif %}
 
 {% if account.is_some() %}
-<p><a href="/workspace/collections/new">Publish a collection</a></p>
+<p class="row"><a href="/workspace/collections/new">Publish a collection</a><a href="/workspace/account">Account access</a></p>
 <section class="section" aria-labelledby="add-source">
 <header><h2 id="add-source">Add Lean source</h2></header>
 <p>The source and verification run stay private until you publish a passing revision.</p>
@@ -65,7 +65,14 @@
 {% else %}
 <section class="section" aria-labelledby="sign-in">
 <header><h2 id="sign-in">Sign in</h2></header>
-<p>Use the QED access token issued for your account.</p>
+<form action="/workspace/password" method="post" class="stack">
+  {% if let Some(draft) = resume %}<input type="hidden" name="draft" value="{{ draft }}">{% endif %}
+  <div class="field"><label for="name">Account name</label><input id="name" name="name" autocomplete="username" required maxlength="39" autocapitalize="none" spellcheck="false"></div>
+  <div class="field"><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="128"></div>
+  <p><button type="submit" class="primary">Sign in</button></p>
+</form>
+<p class="row"><a href="/workspace/register">Create account</a><a href="/workspace/recover">Recover account</a></p>
+<details><summary>Sign in with an access token</summary>
 <form action="/workspace/sign-in" method="post" class="stack">
   <div class="field">
     {% if let Some(draft) = resume %}<input type="hidden" name="draft" value="{{ draft }}">{% endif %}
@@ -74,7 +81,9 @@
   </div>
   <p><button type="submit">Sign in</button></p>
 </form>
+</details>
 </section>
 {% endif %}
 </div>
 {% endblock %}
+

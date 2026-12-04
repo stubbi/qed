@@ -130,7 +130,14 @@ The source download can be restored and checked using the same revision digest.
 
 ## Browser workspace
 
-Open `/workspace` and sign in with a QED access token. QED exchanges the token for a
+Open `/workspace` and create an account with a name and a password. Save the recovery
+code shown after registration. Sign in with your password to upload and publish work.
+The **Account access** page creates named CLI and MCP access tokens after password
+confirmation. Tokens expire after 30 days and can be revoked from the same page.
+Browser sessions expire after eight hours. Recovery replaces a lost password and ends
+existing sessions and access tokens. You can replace a lost recovery code after signing in.
+
+Existing accounts can also sign in with a QED access token. QED exchanges the token for a
 short-lived browser session. Paste Lean source or load a local file, choose the toolchain,
 and optionally enter a paper URL and result locator. The draft page preserves a private
 link across reloads and shows each verification step and its diagnostic.
@@ -157,3 +164,4 @@ citation and a supported toolchain. It pushes a draft, checks that a second acco
 read the draft or its artifacts, observes the verifier verdict, publishes the exact revision
 and downloads it from an account with no Git credentials. The downloaded input must have
 the same digest. An unsuccessful run must never produce a publicly listed theorem.
+

@@ -7,6 +7,7 @@ pub const VERSION: &str = env!("QED_VERSION");
 #[cfg(test)]
 mod build_version;
 
+mod accounts;
 pub mod api;
 pub mod assets;
 mod collections;
@@ -104,6 +105,13 @@ pub fn app(st: Shared) -> Router {
     let workspace_router = Router::new()
         .route("/workspace", get(workspace::get))
         .route("/workspace/sign-in", post(workspace::sign_in))
+        .route("/workspace/password", post(accounts::login))
+        .route("/workspace/register", get(accounts::register_page).post(accounts::register))
+        .route("/workspace/recover", get(accounts::recover_page).post(accounts::recover))
+        .route("/workspace/account", get(accounts::settings))
+        .route("/workspace/account/tokens", post(accounts::create_token))
+        .route("/workspace/account/recovery", post(accounts::replace_recovery))
+        .route("/workspace/account/tokens/{id}/revoke", post(accounts::revoke_token))
         .route("/workspace/sign-out", post(workspace::sign_out))
         .route(
             "/workspace/collections/new",
@@ -412,3 +420,4 @@ async fn security_headers(req: Request, next: Next) -> Response {
     );
     r
 }
+

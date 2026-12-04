@@ -89,6 +89,7 @@ if args.native_only:
     theorem = urllib.parse.quote(args.theorem, safe="")
     pages = {
         "workspace": "/workspace",
+        "account-access": "/workspace/account",
         "private-draft": f"/workspace/drafts/{args.draft}",
         "revision": release,
         "theorem-connections": f"{release}/theorems/{theorem}",
@@ -186,6 +187,7 @@ with sync_playwright() as p:
         login.goto(base + "/workspace", wait_until="networkidle")
         if login.url != base + "/workspace":
             sys.exit("The workspace redirected before sign-in.")
+        login.get_by_text("Sign in with an access token", exact=True).click()
         token_input = login.get_by_label("QED access token", exact=True)
         action = token_input.evaluate("input => input.form?.action")
         method = token_input.evaluate("input => input.form?.method")
@@ -251,3 +253,4 @@ for f in failures:
     print("FAIL", f)
 print(f"{len(failures)} problems in {len(pages)} page types x {len(widths)} widths x {len(themes)} themes")
 sys.exit(1 if failures else 0)
+

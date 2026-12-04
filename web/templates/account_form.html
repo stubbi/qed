@@ -1,0 +1,31 @@
+{% extends "layout.html" %}
+{% block main %}
+<article class="stack-l">
+<header class="stack">
+  <h1>{% if recovery %}Recover your account{% else %}Create your QED account{% endif %}</h1>
+  <p>{% if recovery %}Use the recovery code you saved when you created your account.{% else %}Choose your name and password to start verifying Lean source.{% endif %}</p>
+</header>
+{% if let Some(message) = error %}<p role="alert" class="note bad">{{ message }}</p>{% endif %}
+<form action="{% if recovery %}/workspace/recover{% else %}/workspace/register{% endif %}" method="post" class="stack">
+  <div class="field">
+    <label for="account-name">Account name</label>
+    <input id="account-name" name="name" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required minlength="2" maxlength="39" pattern="[a-z0-9]+(-[a-z0-9]+)*" value="{{ name }}" aria-describedby="name-help">
+    <p id="name-help" class="hint">Use lowercase letters, numbers and hyphens. Your public releases use this name.</p>
+  </div>
+  {% if recovery %}
+  <div class="field">
+    <label for="recovery">Recovery code</label>
+    <input id="recovery" name="recovery" type="password" required maxlength="77" autocomplete="off" spellcheck="false">
+  </div>
+  {% endif %}
+  <div class="field">
+    <label for="password">{% if recovery %}New password{% else %}Password{% endif %}</label>
+    <input id="password" name="password" type="password" autocomplete="new-password" required minlength="15" maxlength="128" aria-describedby="password-help">
+    <p id="password-help" class="hint">Use 15 to 128 characters. Save a unique password in your password manager.</p>
+  </div>
+  {% if recovery %}<p>Recovery ends your current sessions and revokes existing access tokens.</p>{% endif %}
+  <p><button class="primary" type="submit">{% if recovery %}Reset password{% else %}Create account{% endif %}</button></p>
+</form>
+<p><a href="/workspace">Sign in to QED</a></p>
+</article>
+{% endblock %}
