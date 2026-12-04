@@ -955,7 +955,7 @@ pub fn service(st: Shared) -> StreamableHttpService<QedMcp, LocalSessionManager>
         .with_json_response(true)
         .with_sse_keep_alive(None)
         .with_allowed_hosts(hosts)
-        .with_max_request_body_bytes(1 << 20);
+        .with_max_request_body_bytes(2 << 20);
     StreamableHttpService::new(
         move || Ok(QedMcp::new(st.clone())),
         Arc::new(LocalSessionManager::default()),

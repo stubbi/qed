@@ -253,7 +253,10 @@ async fn root_file(State(st): State<Shared>, Path(page): Path<String>) -> Respon
 }
 
 /// `/mcp`: browsers asking for HTML get the docs page; MCP clients get the server.
-async fn mcp_dispatch(State(st): State<Shared>, req: Request) -> Response {
+async fn mcp_dispatch(State(st): State<Shared>, mut req: Request) -> Response {
+    if let Some(value) = req.headers_mut().get_mut(header::AUTHORIZATION) {
+        value.set_sensitive(true);
+    }
     let wants_html = req.method() == Method::GET
         && req
             .headers()

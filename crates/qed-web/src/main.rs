@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use qed_web::{config::Config, pisa, state::AppState};
+use tracing_subscriber::{Layer, filter::filter_fn, prelude::*};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -20,11 +21,12 @@ async fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(
+    tracing_subscriber::registry()
+        .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info,sqlx=warn".into()),
         )
+        .with(tracing_subscriber::fmt::layer().with_filter(filter_fn(log_without_mcp_payloads)))
         .init();
     let cfg = Config::from_env()?;
     let db = sqlx::postgres::PgPoolOptions::new()
@@ -150,5 +152,33 @@ async fn index_shapes(st: Arc<AppState>) {
                 }
             }
         }
+    }
+}
+
+// The SDK logs entire tool arguments and results at debug and trace. The request can
+// contain unpublished source even when an operator enables detailed diagnostics.
+fn log_without_mcp_payloads(metadata: &tracing::Metadata<'_>) -> bool {
+    let target = metadata.target();
+    !(matches!(*metadata.level(), tracing::Level::DEBUG | tracing::Level::TRACE)
+        && (target == "rmcp" || target.starts_with("rmcp::")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_skip_mcp_payloads() {
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::sink)
+                .with_filter(filter_fn(log_without_mcp_payloads)),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(!tracing::enabled!(target: "rmcp::service", tracing::Level::DEBUG));
+            assert!(!tracing::enabled!(target: "rmcp::service", tracing::Level::TRACE));
+            assert!(tracing::enabled!(target: "rmcp::service", tracing::Level::WARN));
+            assert!(tracing::enabled!(target: "qed_web::native", tracing::Level::DEBUG));
+        });
     }
 }
