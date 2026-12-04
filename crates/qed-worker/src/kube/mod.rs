@@ -457,11 +457,7 @@ fn fault(why: String) -> Outcome {
 
 #[async_trait]
 impl Executor for KubeExecutor {
-    async fn run(
-        &self,
-        cmd: Command,
-        log: Sender<Vec<u8>>,
-    ) -> anyhow::Result<Outcome> {
+    async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
         let dir = spec::run_dir(&self.settings.work_root, &cmd).ok_or_else(|| {
             anyhow::anyhow!(
                 "the step names no path under {}",
