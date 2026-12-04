@@ -26,6 +26,7 @@ pub const BASE: &str = "https://data.palomar-registry.org";
 /// Largest listing page (the API promises 512 KiB) and entry record QED reads.
 const MAX_PAGE: usize = 1 << 20;
 const MAX_ENTRY: usize = 2 << 20;
+const MAX_PAGES: usize = 4096;
 
 /// The neutral source the candidates are stored under; it names no registry.
 pub fn source() -> SourceInfo {
@@ -107,40 +108,60 @@ fn github_repo(name: &str) -> Option<String> {
 /// The candidate of one entry record. An error means the record cannot become a candidate at
 /// all; a candidate QED cannot check in any environment it has comes back with `skip` set.
 pub fn candidate_of(record: &Value, envs: &[EnvSummary], source: &str) -> Result<Found, String> {
-    let id = record["id"].as_str().unwrap_or_default();
-    let version = record["version"].as_u64().unwrap_or(0);
-    let src = &record["source"];
-    let form = &record["formalization"];
-    if record["status"].as_str() != Some("registered") {
-        return Err(format!("{id} is not registered"));
-    }
-    if record["source_omitted"].as_bool() == Some(true) {
-        return Err(format!("{id} has no source to fetch"));
-    }
-    let repo = src["repository"]
-        .as_str()
-        .and_then(github_repo)
-        .ok_or_else(|| format!("{id} names no GitHub repository QED can fetch"))?;
-    if let Some(u) = src["repository_url"].as_str()
-        && !u.trim_end_matches('/').eq_ignore_ascii_case(&repo)
-    {
-        return Err(format!("{id} names two repositories: {repo} and {u}"));
-    }
-    let commit = src["commit"]
-        .as_str()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let path = src["project_path"]
-        .as_str()
-        .filter(|p| !p.is_empty())
-        .map(|p| qed_verify::spec::project_path(p).map_err(|e| format!("{id}: {e}")))
-        .transpose()?;
-    let config = form["comparator_config_path"]
-        .as_str()
-        .ok_or_else(|| format!("{id} has no comparator configuration"))?;
-    // The registry writes the configuration's path from the repository's root; a run reads it
-    // from the project's directory.
-    let config = match &path {
+    let entry = Contribution::read(record, source)?;
+    entry.candidate(envs, source, std::slice::from_ref(&entry.comparator))
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Contribution {
+    subject: String,
+    repo: String,
+    commit: String,
+    path: Option<String>,
+    comparator: String,
+    authors: Vec<String>,
+    licence: String,
+    toolchain: String,
+    deps: Vec<(String, String)>,
+    provenance: Value,
+}
+
+impl Contribution {
+    fn read(record: &Value, source: &str) -> Result<Self, String> {
+        let id = record["id"].as_str().unwrap_or_default();
+        let version = record["version"].as_u64().unwrap_or(0);
+        let src = &record["source"];
+        let form = &record["formalization"];
+        if record["status"].as_str() != Some("registered") {
+            return Err(format!("{id} is not registered"));
+        }
+        if record["source_omitted"].as_bool() == Some(true) {
+            return Err(format!("{id} has no source to fetch"));
+        }
+        let repo = src["repository"]
+            .as_str()
+            .and_then(github_repo)
+            .ok_or_else(|| format!("{id} names no GitHub repository QED can fetch"))?;
+        if let Some(u) = src["repository_url"].as_str()
+            && !u.trim_end_matches('/').eq_ignore_ascii_case(&repo)
+        {
+            return Err(format!("{id} names two repositories: {repo} and {u}"));
+        }
+        let commit = src["commit"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let path = src["project_path"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .map(|p| qed_verify::spec::project_path(p).map_err(|e| format!("{id}: {e}")))
+            .transpose()?;
+        let config = form["comparator_config_path"]
+            .as_str()
+            .ok_or_else(|| format!("{id} has no comparator configuration"))?;
+        // The registry writes the configuration's path from the repository's root; a run reads it
+        // from the project's directory.
+        let config = match &path {
         Some(p) => config
             .strip_prefix(&format!("{p}/"))
             .ok_or_else(|| {
@@ -151,59 +172,112 @@ pub fn candidate_of(record: &Value, envs: &[EnvSummary], source: &str) -> Result
             .to_string(),
         None => config.to_string(),
     };
-    let toolchain = form["lean_toolchain"].as_str().unwrap_or_default().trim();
-    let deps: Vec<(String, String)> = form["project_dependencies"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|d| Some((d["name"].as_str()?.into(), d["revision"].as_str()?.into())))
-                .collect()
+        let toolchain = form["lean_toolchain"].as_str().unwrap_or_default().trim();
+        let deps: Vec<(String, String)> = form["project_dependencies"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|d| {
+                        Some((d["name"].as_str()?.into(), d["revision"].as_str()?.into()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // A repository without a licence QED can name is not ingested at all, as in the package
+        // index adapter: QED shows statements and links source text only under a licence.
+        let licence = ["detected_identifier", "declared_identifier"]
+            .into_iter()
+            .filter_map(|k| src["license"][k].as_str().map(str::trim))
+            .find(|value| !value.is_empty() && !matches!(*value, "NONE" | "NOASSERTION"))
+            .map(String::from)
+            .ok_or_else(|| format!("{id}: the repository states no licence QED can name"))?;
+        let authors: Vec<String> = record["authors"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x["name"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mathlib = deps
+            .iter()
+            .find(|(n, _)| n == "mathlib")
+            .map(|(_, r)| r.clone());
+        // Internal provenance: what the registry says, as it says it. Never shown, never a verdict.
+        let provenance = json!({
+            "index": "palomar", "entry": id, "version": version,
+            "repository": repo, "commit": commit, "path": path, "comparator": config,
+            "licence": licence, "toolchain": toolchain, "mathlib": mathlib,
+            "theorem_names": form["theorem_names"].as_array().map(|a| a.len()).unwrap_or(0),
+            "registered_at": record["registered_at"],
+            "index_says": {"trust": record["trust"]["level"], "review": record["review"]["outcome"]},
+        });
+        let f = project_candidate_at(
+            source,
+            &repo,
+            &commit,
+            path.as_deref(),
+            std::slice::from_ref(&config),
+            provenance,
+        )
+        .map_err(|e| format!("{id}: {e}"))?;
+        Ok(Self {
+            subject: f.external_id,
+            repo,
+            commit,
+            path,
+            comparator: config,
+            authors,
+            licence,
+            toolchain: toolchain.into(),
+            deps,
+            provenance: f.provenance,
         })
-        .unwrap_or_default();
-    // A repository without a licence QED can name is not ingested at all, as in the package
-    // index adapter: QED shows statements and links source text only under a licence.
-    let licence = ["detected_identifier", "declared_identifier"]
-        .into_iter()
-        .filter_map(|k| src["license"][k].as_str().map(str::trim))
-        .find(|value| !value.is_empty() && !matches!(*value, "NONE" | "NOASSERTION"))
-        .map(String::from)
-        .ok_or_else(|| format!("{id}: the repository states no licence QED can name"))?;
-    let authors: Vec<&str> = record["authors"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|x| x["name"].as_str()).collect())
-        .unwrap_or_default();
-    let mathlib = deps
-        .iter()
-        .find(|(n, _)| n == "mathlib")
-        .map(|(_, r)| r.clone());
-    // Internal provenance: what the registry says, as it says it. Never shown, never a verdict.
-    let provenance = json!({
-        "index": "palomar", "entry": id, "version": version,
-        "repository": repo, "commit": commit, "path": path, "comparator": config,
-        "licence": licence, "toolchain": toolchain, "mathlib": mathlib,
-        "theorem_names": form["theorem_names"].as_array().map(|a| a.len()).unwrap_or(0),
-        "registered_at": record["registered_at"],
-        "index_says": {"trust": record["trust"]["level"], "review": record["review"]["outcome"]},
-    });
-    let mut f = project_candidate_at(
-        source,
-        &repo,
-        &commit,
-        path.as_deref(),
-        std::slice::from_ref(&config),
-        provenance,
-    )
-    .map_err(|e| format!("{id}: {e}"))?;
-    if !authors.is_empty() {
-        f.credit = Some(json!({"authors": authors}));
     }
-    f.licence = Some(licence);
-    f.cost_class = Some("L");
-    match environments::choose(envs, toolchain, &deps) {
-        Ok(e) => f.environment = Some(e.id.clone()),
-        Err(why) => f.skip = Some(why),
+
+    fn candidate(
+        &self,
+        envs: &[EnvSummary],
+        source: &str,
+        comparators: &[String],
+    ) -> Result<Found, String> {
+        let mut f = project_candidate_at(
+            source,
+            &self.repo,
+            &self.commit,
+            self.path.as_deref(),
+            comparators,
+            self.provenance.clone(),
+        )
+        .map_err(|e| e.to_string())?;
+        if !self.authors.is_empty() {
+            f.credit = Some(json!({"authors": self.authors}));
+        }
+        f.licence = Some(self.licence.clone());
+        f.cost_class = Some("L");
+        match environments::choose(envs, &self.toolchain, &self.deps) {
+            Ok(e) => f.environment = Some(e.id.clone()),
+            Err(why) => f.skip = Some(why),
+        }
+        Ok(f)
     }
-    Ok(f)
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct RegistryCursor {
+    seen: BTreeMap<String, u64>,
+    entries: BTreeMap<String, Contribution>,
+    /// Versions whose records could not be read, oldest attempt first.
+    retry: Vec<(String, u64)>,
+    environments: String,
+}
+
+struct Listing {
+    entries: Vec<Listed>,
+    refused: Vec<(String, String)>,
+    /// Present only for a complete, unrestricted refresh.
+    ids: Option<BTreeSet<String>>,
 }
 
 impl Registry {
@@ -216,20 +290,46 @@ impl Registry {
         Ok(serde_json::from_slice(&body)?)
     }
 
-    /// Every entry the listing holds, newest first, up to `limit`. The API answers 409 when the
-    /// registry changed under a cursor; the listing then starts again, once.
+    async fn record(&self, entry: &Listed) -> Result<Value, String> {
+        let url = format!("{}/{}", self.base, entry.path);
+        let record = self
+            .json(&url, MAX_ENTRY)
+            .await
+            .map_err(|e| format!("its record could not be read: {e}"))?;
+        if record["id"].as_str() != Some(entry.id.as_str())
+            || record["version"].as_u64() != Some(entry.version)
+        {
+            return Err("its record names another entry or version".into());
+        }
+        Ok(record)
+    }
+
+    /// List new entries first, then fill any remaining budget with the oldest failed attempts.
+    /// A 409 means the registry changed under a page cursor, so start the listing again once.
     async fn listing(
         &self,
         limit: Option<usize>,
-        seen: &BTreeMap<String, u64>,
-    ) -> anyhow::Result<(Vec<Listed>, Vec<(String, String)>)> {
+        cursor: &RegistryCursor,
+    ) -> anyhow::Result<Listing> {
+        let pending: BTreeMap<_, _> = cursor
+            .retry
+            .iter()
+            .enumerate()
+            .map(|(i, (id, version))| ((id.as_str(), *version), i))
+            .collect();
         let mut restarted = false;
         'again: loop {
-            let mut out = Vec::new();
+            let mut entries = Vec::new();
             let mut refused = Vec::new();
+            let mut retries = BTreeMap::new();
+            let mut ids = (self.full && limit.is_none()).then(BTreeSet::new);
             let mut next: Option<String> = None;
             let mut pages = BTreeSet::new();
             loop {
+                anyhow::ensure!(
+                    pages.len() < MAX_PAGES,
+                    "the registry listed more than {MAX_PAGES} pages"
+                );
                 let url = match &next {
                     None => format!("{}/api/v1/results", self.base),
                     Some(c) => format!("{}/api/v1/results?cursor={}", self.base, query_value(c)),
@@ -252,13 +352,21 @@ impl Registry {
                     "the listing has schema version {}, QED reads 1",
                     page["schema_version"]
                 );
-                let entries = page["entries"]
+                let page_entries = page["entries"]
                     .as_array()
                     .ok_or_else(|| anyhow::anyhow!("the listing has no entries array"))?;
-                for e in entries {
+                for e in page_entries {
+                    if let (Some(ids), Some(id)) = (&mut ids, e["id"].as_str()) {
+                        ids.insert(id.to_string());
+                    }
                     match listed(e) {
-                        Ok(l) if !self.full && seen.get(&l.id) == Some(&l.version) => {}
-                        Ok(l) => out.push(l),
+                        Ok(l) => {
+                            if let Some(priority) = pending.get(&(l.id.as_str(), l.version)) {
+                                retries.insert(*priority, l);
+                            } else if self.full || cursor.seen.get(&l.id) != Some(&l.version) {
+                                entries.push(l);
+                            }
+                        }
                         Err(why) => {
                             refused.push((e["id"].as_str().unwrap_or("?").to_string(), why))
                         }
@@ -271,14 +379,18 @@ impl Registry {
                         "the listing repeated a page cursor"
                     );
                 }
-                if next.is_none() || limit.is_some_and(|l| out.len() >= l) {
+                if next.is_none() || limit.is_some_and(|l| entries.len() >= l) {
                     break;
                 }
             }
-            if let Some(l) = limit {
-                out.truncate(l);
-            }
-            return Ok((out, refused));
+            let count = limit.unwrap_or(usize::MAX);
+            entries.truncate(count);
+            entries.extend(retries.into_values().take(count - entries.len()));
+            return Ok(Listing {
+                entries,
+                refused,
+                ids,
+            });
         }
     }
 }
@@ -290,60 +402,94 @@ impl SourceAdapter for Registry {
     }
 
     async fn discover(&self, cursor: &Value, limit: Option<usize>) -> anyhow::Result<Discovery> {
+        let mut cursor: RegistryCursor = if cursor.get("entries").is_some() {
+            serde_json::from_value(cursor.clone())?
+        } else {
+            if cursor.get("subjects").is_some() {
+                tracing::info!("rebuilding the ingest cursor from registry entry records");
+            }
+            // The old cursor stored only unions. It cannot say which entry owned a path.
+            RegistryCursor::default()
+        };
         let environments = qed_core::sha256_hex(&serde_json::to_vec(&self.environments)?);
-        let changed = cursor["environments"]
-            .as_str()
-            .is_some_and(|v| v != environments);
-        let mut seen: BTreeMap<String, u64> = match cursor.get("seen") {
-            Some(stored) if !changed => serde_json::from_value(stored.clone())?,
-            _ => BTreeMap::new(),
-        };
-        // The checkout and its configurations are pinned by commit. Refreshing
-        // environments or retrying a partial listing must retain earlier comparisons.
-        let mut subjects: BTreeMap<String, Subject> = match cursor.get("subjects") {
-            Some(stored) => serde_json::from_value(stored.clone())?,
-            None => BTreeMap::new(),
-        };
-        let (entries, mut refused) = self.listing(limit, &seen).await?;
-        // Entries that pin one repository, commit and directory are one candidate: one run builds
-        // the project and compares every entry's configuration. What earlier runs saw of a subject
-        // is in the cursor, so a new entry adds its configuration instead of replacing the others.
-        let mut touched: BTreeMap<String, Found> = BTreeMap::new();
-        for l in &entries {
-            let url = format!("{}/{}", self.base, l.path);
-            let record = match self.json(&url, MAX_ENTRY).await {
-                Ok(r) => r,
-                Err(e) => {
-                    // Not marked as seen: the next run reads it again.
-                    refused.push((l.id.clone(), format!("its record could not be read: {e}")));
+        if cursor.environments != environments {
+            cursor.seen.clear();
+            cursor.environments = environments;
+        }
+        let Listing {
+            entries,
+            mut refused,
+            ids,
+        } = self.listing(limit, &cursor).await?;
+        // Keep a representative for every touched subject, including those that lose all entries.
+        let mut touched = BTreeMap::new();
+        if let Some(ids) = ids {
+            cursor.seen.retain(|id, _| ids.contains(id));
+            cursor.retry.retain(|(id, _)| ids.contains(id));
+            cursor.entries.retain(|id, contribution| {
+                if ids.contains(id) {
+                    true
+                } else {
+                    touched.insert(contribution.subject.clone(), contribution.clone());
+                    false
+                }
+            });
+        }
+        for l in entries {
+            cursor.retry.retain(|(id, _)| id != &l.id);
+            let record = match self.record(&l).await {
+                Ok(record) => record,
+                Err(why) => {
+                    // Keep the last usable contribution until we can read the new version.
+                    refused.push((l.id.clone(), why));
+                    cursor.retry.push((l.id, l.version));
                     continue;
                 }
             };
-            if record["id"].as_str() != Some(l.id.as_str())
-                || record["version"].as_u64() != Some(l.version)
-            {
-                refused.push((
-                    l.id.clone(),
-                    "its record names another entry or version".into(),
-                ));
-                continue;
+            if let Some(old) = cursor.entries.remove(&l.id) {
+                touched.insert(old.subject.clone(), old);
             }
-            match candidate_of(&record, &self.environments, &self.source.id) {
-                Ok(f) => {
-                    subjects
-                        .entry(f.external_id.clone())
-                        .or_default()
-                        .add(&l.id, &f);
-                    touched.insert(f.external_id.clone(), f);
+            match Contribution::read(&record, &self.source.id) {
+                Ok(contribution) => {
+                    touched.insert(contribution.subject.clone(), contribution.clone());
+                    cursor.entries.insert(l.id.clone(), contribution);
                 }
                 Err(why) => refused.push((l.id.clone(), why)),
             }
-            seen.insert(l.id.clone(), l.version);
+            cursor.seen.insert(l.id, l.version);
+        }
+
+        let mut by_subject: BTreeMap<&str, Vec<(&str, &Contribution)>> = BTreeMap::new();
+        for (id, contribution) in &cursor.entries {
+            if touched.contains_key(&contribution.subject) {
+                by_subject
+                    .entry(&contribution.subject)
+                    .or_default()
+                    .push((id, contribution));
+            }
         }
         let mut candidates = Vec::new();
-        for (id, mut f) in touched {
-            if let Some(known) = subjects.get(&id) {
-                known.apply(&mut f);
+        for (id, previous) in touched {
+            let entries = by_subject.remove(id.as_str()).unwrap_or_default();
+            let representative = entries.first().map_or(&previous, |(_, entry)| *entry);
+            let names: Vec<_> = entries.iter().map(|(name, _)| name).collect();
+            let comparators: Vec<_> = entries
+                .iter()
+                .map(|(_, entry)| entry.comparator.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let authors: BTreeSet<_> = entries
+                .iter()
+                .flat_map(|(_, entry)| entry.authors.iter())
+                .collect();
+            let mut f = representative
+                .candidate(&self.environments, &self.source.id, &comparators)
+                .map_err(anyhow::Error::msg)?;
+            f.provenance["entries"] = json!(names);
+            f.credit = (!authors.is_empty()).then(|| json!({"authors": authors}));
+            if entries.is_empty() {
+                f.skip = Some("the source no longer lists a comparison for this project".into());
             }
             candidates.push(f);
         }
@@ -351,52 +497,9 @@ impl SourceAdapter for Registry {
             project: None,
             candidates,
             catalogue: vec![],
-            cursor: json!({"seen": seen, "subjects": subjects, "environments": environments}),
+            cursor: serde_json::to_value(cursor)?,
             refused,
         })
-    }
-}
-
-/// What the entries of one subject (repository, commit, directory) say together.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-struct Subject {
-    entries: Vec<String>,
-    comparators: Vec<String>,
-    authors: Vec<String>,
-}
-
-impl Subject {
-    fn add(&mut self, entry: &str, f: &Found) {
-        let union = |v: &mut Vec<String>, more: Vec<String>| {
-            v.extend(more);
-            v.sort();
-            v.dedup();
-        };
-        union(&mut self.entries, vec![entry.to_string()]);
-        if let qed_verify::spec::Spec::Project(p) = &f.spec {
-            union(&mut self.comparators, p.comparators.clone());
-        }
-        let authors: Vec<String> = f
-            .credit
-            .as_ref()
-            .and_then(|c| c["authors"].as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        union(&mut self.authors, authors);
-    }
-
-    fn apply(&self, f: &mut Found) {
-        if let qed_verify::spec::Spec::Project(p) = &mut f.spec {
-            p.comparators = self.comparators.clone();
-        }
-        if !self.authors.is_empty() {
-            f.credit = Some(json!({"authors": self.authors}));
-        }
-        f.provenance["entries"] = json!(self.entries);
     }
 }
 
@@ -596,10 +699,7 @@ mod tests {
         previous["environments"] = json!("previous environments");
         let refreshed = a.discover(&previous, Some(1)).await.unwrap();
         assert_eq!(refreshed.cursor["seen"].as_object().unwrap().len(), 1);
-        assert_eq!(
-            refreshed.cursor["subjects"][&shared.external_id],
-            previous["subjects"][&shared.external_id]
-        );
+        assert_eq!(refreshed.cursor["entries"], previous["entries"]);
 
         // A later run that sees one of the three entries anew keeps the other configurations.
         let mut cursor = d.cursor.clone();
@@ -627,6 +727,187 @@ mod tests {
         }
         let report = crate::ingest::report::summary(&a.source.id, &d, false);
         assert!(report.contains("would store as skipped 23"), "{report}");
+    }
+
+    const A: &str = "PALOMAR-2026-12-02-000001";
+    const B: &str = "PALOMAR-2026-12-02-000002";
+    const C: &str = "PALOMAR-2026-12-02-000003";
+
+    #[derive(Default)]
+    struct RegistryFixture(std::sync::Mutex<BTreeMap<String, Value>>);
+
+    impl RegistryFixture {
+        fn listing(&self, entries: &[(&str, u64)]) {
+            let entries: Vec<_> = entries
+                .iter()
+                .map(|(id, version)| {
+                    json!({"id": id, "version": version, "path": format!("entries/{id}-v{version}.json")})
+                })
+                .collect();
+            self.0.lock().unwrap().insert(
+                "/api/v1/results".into(),
+                json!({"schema_version": 1, "entries": entries}),
+            );
+        }
+
+        fn entry(&self, id: &str, version: u64, repo: &str, config: &str, author: &str) {
+            let commit = "a".repeat(40);
+            let record = json!({
+                "id": id, "version": version, "status": "registered",
+                "source": {
+                    "repository": repo, "commit": commit,
+                    "license": {"detected_identifier": "MIT"}
+                },
+                "formalization": {
+                    "lean_toolchain": "leanprover/lean4:v4.36.0",
+                    "comparator_config_path": config
+                },
+                "authors": [{"name": author}],
+            });
+            self.0
+                .lock()
+                .unwrap()
+                .insert(format!("/entries/{id}-v{version}.json"), record);
+        }
+
+        fn adapter(self: &Arc<Self>, full: bool) -> Registry {
+            Registry {
+                source: source(),
+                fetch: self.clone(),
+                base: BASE.into(),
+                environments: envs(),
+                full,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Fetch for RegistryFixture {
+        async fn get(&self, url: &str, _max: usize) -> anyhow::Result<Option<Vec<u8>>> {
+            let key = url.strip_prefix(BASE).expect("registry origin");
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(key)
+                .map(|v| v.to_string().into_bytes()))
+        }
+    }
+
+    fn comparators(found: &Found) -> &[String] {
+        let Spec::Project(spec) = &found.spec else {
+            panic!("expected a project candidate")
+        };
+        &spec.comparators
+    }
+
+    #[tokio::test]
+    async fn a_stale_record_does_not_starve_later_entries_and_can_be_retried() {
+        let registry = Arc::new(RegistryFixture::default());
+        registry.listing(&[(A, 1), (B, 1), (C, 1)]);
+        // The first entry is missing, and the second URL returns the wrong version.
+        registry.entry(B, 2, "o/second", "comparison.json", "B");
+        let wrong = registry.0.lock().unwrap()[&format!("/entries/{B}-v2.json")].clone();
+        registry
+            .0
+            .lock()
+            .unwrap()
+            .insert(format!("/entries/{B}-v1.json"), wrong);
+        registry.entry(C, 1, "o/third", "comparison.json", "C");
+        let adapter = registry.adapter(false);
+
+        let first = adapter.discover(&json!({}), Some(1)).await.unwrap();
+        assert_eq!(first.refused[0].0, A);
+        let second = adapter.discover(&first.cursor, Some(1)).await.unwrap();
+        assert_eq!(second.refused[0].0, B);
+        let third = adapter.discover(&second.cursor, Some(1)).await.unwrap();
+        assert_eq!(third.candidates[0].provenance["entries"], json!([C]));
+
+        // A stays unavailable. A retry of it must yield to B, which has recovered.
+        let retry = adapter.discover(&third.cursor, Some(1)).await.unwrap();
+        assert_eq!(retry.refused[0].0, A);
+        registry.entry(B, 1, "o/second", "comparison.json", "B");
+        let recovered = adapter.discover(&retry.cursor, Some(1)).await.unwrap();
+        assert_eq!(recovered.candidates[0].provenance["entries"], json!([B]));
+    }
+
+    #[tokio::test]
+    async fn a_corrected_entry_replaces_only_its_own_comparator_and_credit() {
+        let registry = Arc::new(RegistryFixture::default());
+        registry.listing(&[(A, 1), (B, 1)]);
+        registry.entry(A, 1, "o/shared", "old.json", "Old");
+        registry.entry(B, 1, "o/shared", "other.json", "Other");
+        let adapter = registry.adapter(false);
+        let before = adapter.discover(&json!({}), None).await.unwrap();
+        assert_eq!(
+            comparators(&before.candidates[0]),
+            ["old.json", "other.json"]
+        );
+
+        registry.listing(&[(A, 2), (B, 1)]);
+        registry.entry(A, 2, "o/shared", "fixed.json", "Fixed");
+        let after = adapter.discover(&before.cursor, Some(1)).await.unwrap();
+        assert_eq!(after.candidates.len(), 1);
+        assert_eq!(
+            comparators(&after.candidates[0]),
+            ["fixed.json", "other.json"]
+        );
+        assert_eq!(
+            after.candidates[0].credit,
+            Some(json!({"authors": ["Fixed", "Other"]}))
+        );
+
+        registry.listing(&[(A, 3), (B, 1)]);
+        registry.entry(A, 3, "o/shared", "fixed.json", "Fixed");
+        registry
+            .0
+            .lock()
+            .unwrap()
+            .get_mut(&format!("/entries/{A}-v3.json"))
+            .unwrap()["status"] = json!("withdrawn");
+        let withdrawn = adapter.discover(&after.cursor, Some(1)).await.unwrap();
+        assert_eq!(comparators(&withdrawn.candidates[0]), ["other.json"]);
+        assert_eq!(withdrawn.candidates[0].provenance["entries"], json!([B]));
+    }
+
+    #[tokio::test]
+    async fn a_full_scan_reassigns_a_moved_entry_and_retires_a_removed_subject() {
+        let registry = Arc::new(RegistryFixture::default());
+        registry.listing(&[(A, 1), (B, 1), (C, 1)]);
+        registry.entry(A, 1, "o/shared", "moving.json", "A");
+        registry.entry(B, 1, "o/shared", "staying.json", "B");
+        registry.entry(C, 1, "o/removed", "removed.json", "C");
+        let before = registry
+            .adapter(false)
+            .discover(&json!({}), None)
+            .await
+            .unwrap();
+
+        registry.listing(&[(A, 2), (B, 1)]);
+        registry.entry(A, 2, "o/new", "moved.json", "A");
+        let full = registry.adapter(true);
+        let partial = full.discover(&before.cursor, Some(1)).await.unwrap();
+        assert!(
+            !partial
+                .candidates
+                .iter()
+                .any(|f| f.external_id.contains("/removed@"))
+        );
+
+        let after = full.discover(&before.cursor, None).await.unwrap();
+        let find = |name: &str| {
+            after
+                .candidates
+                .iter()
+                .find(|f| f.external_id.contains(name))
+                .unwrap()
+        };
+        assert_eq!(comparators(find("/shared@")), ["staying.json"]);
+        assert_eq!(comparators(find("/new@")), ["moved.json"]);
+        let removed = find("/removed@");
+        assert!(removed.skip.is_some());
+        assert!(comparators(removed).is_empty());
+        assert_eq!(removed.provenance["entries"], json!([]));
     }
 
     /// The API answers 409 when the registry changed under a cursor: the listing starts again.
@@ -672,10 +953,14 @@ mod tests {
             environments: vec![],
             full: false,
         };
-        let (listed, refused) = a.listing(None, &BTreeMap::new()).await.unwrap();
-        assert!(refused.is_empty());
+        let listing = a.listing(None, &RegistryCursor::default()).await.unwrap();
+        assert!(listing.refused.is_empty());
         assert_eq!(
-            listed.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+            listing
+                .entries
+                .iter()
+                .map(|l| l.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["PALOMAR-2026-12-02-000002", "PALOMAR-2026-12-02-000001"]
         );
     }
