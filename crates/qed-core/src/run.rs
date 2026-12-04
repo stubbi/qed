@@ -113,7 +113,7 @@ pub struct StepRecord {
     pub reason: String,
     pub log: Option<LogRef>,
     /// What the step produced that later steps or witnesses compare: `export_sha256`,
-    /// `export_bytes`, `olean_sha256`, `declarations_sha256` and the like. Strings and integers only.
+    /// `export_bytes`, `olean_sha256`, `declarations_sha256` and the like. Values are strings, integers or booleans.
     pub outputs: BTreeMap<String, Value>,
 }
 
