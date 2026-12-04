@@ -1,0 +1,25 @@
+name: Bug report
+description: Report a problem with QED or its documentation.
+body:
+  - type: markdown
+    attributes:
+      value: For security issues, use [private vulnerability reporting](https://github.com/stubbi/qed/security/advisories/new).
+  - type: input
+    id: location
+    attributes:
+      label: Where did you see it?
+      description: A page URL, API endpoint, MCP tool, or command is enough.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened?
+      description: Include what you expected and how to reproduce the problem.
+    validations:
+      required: true
+  - type: input
+    id: verification
+    attributes:
+      label: Verification run or source commit
+      description: Include these if the issue concerns a verification.
