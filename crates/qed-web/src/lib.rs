@@ -7,16 +7,21 @@ pub const VERSION: &str = env!("QED_VERSION");
 #[cfg(test)]
 mod build_version;
 
+mod accounts;
 pub mod api;
 pub mod assets;
+mod collections;
 pub mod config;
 pub mod mcp;
 pub mod metrics;
+mod native;
+mod native_discovery;
 pub mod net;
 pub mod og;
 pub mod openapi;
 pub mod pages;
 pub mod pisa;
+mod proof_graph;
 pub mod ratelimit;
 pub mod render;
 pub mod responses;
@@ -25,9 +30,8 @@ pub mod seed;
 pub mod seo;
 pub mod shell;
 pub mod state;
-pub mod submit;
-pub mod toolchain;
 pub mod util;
+mod workspace;
 
 use std::time::Duration;
 
@@ -70,6 +74,21 @@ pub fn app(st: Shared) -> Router {
         )
         .route("/witness-runs", post(api::post_witness))
         .route("/status", get(api::status))
+        .route("/native/projects/{project}/drafts", post(native::push))
+        .route("/native/drafts/{id}", get(native::status))
+        .route("/native/drafts/{id}/runs/{run}", get(native::run))
+        .route("/native/drafts/{id}/publish", post(native::publish))
+        .route("/native/search", get(native_discovery::get))
+        .route("/native/releases/{id}", get(native::release))
+        .route(
+            "/native/releases/{id}/theorems/{*name}",
+            get(proof_graph::get_api),
+        )
+        .route("/native/collections", post(collections::post_api))
+        .route(
+            "/native/collections/{account}/{slug}/{version}",
+            get(collections::get_api),
+        )
         .route_layer(middleware::from_fn(api::known_params))
         .fallback(api::not_found)
         .layer(middleware::from_fn_with_state(st.clone(), api::read_limits))
@@ -85,10 +104,50 @@ pub fn app(st: Shared) -> Router {
                 .max_age(Duration::from_secs(86400)),
         );
 
+    let workspace_router = Router::new()
+        .route("/workspace", get(workspace::get))
+        .route("/workspace/sign-in", post(workspace::sign_in))
+        .route(
+            "/workspace/password",
+            get(workspace::password_page).post(accounts::login),
+        )
+        .route(
+            "/workspace/register",
+            get(accounts::register_page).post(accounts::register),
+        )
+        .route(
+            "/workspace/recover",
+            get(accounts::recover_page).post(accounts::recover),
+        )
+        .route("/workspace/account", get(accounts::settings))
+        .route("/workspace/account/password", post(accounts::enroll))
+        .route("/workspace/account/tokens", post(accounts::create_token))
+        .route(
+            "/workspace/account/recovery",
+            post(accounts::replace_recovery),
+        )
+        .route(
+            "/workspace/account/tokens/{id}/revoke",
+            post(accounts::revoke_token),
+        )
+        .route("/workspace/sign-out", post(workspace::sign_out))
+        .route(
+            "/workspace/collections/new",
+            get(collections::new_page).post(collections::post_form),
+        )
+        .route("/workspace/drafts", post(workspace::push))
+        .route("/workspace/drafts/{id}", get(workspace::draft))
+        .route("/workspace/drafts/{id}/publish", post(workspace::publish))
+        .layer(middleware::from_fn(workspace::uncached));
+
     Router::new()
         .route("/", get(pages::home::get))
         .route("/index.md", get(pages::home::markdown_get))
         .route("/t/{project}/{*name}", get(pages::theorem::get))
+        .route("/r/{id}", get(native::page))
+        .route("/r/{id}/source.json", get(native::download))
+        .route("/r/{id}/theorems/{*name}", get(proof_graph::page))
+        .route("/c/{account}/{slug}/{version}", get(collections::page))
         .route("/p", get(pages::browse::projects))
         .route("/p/{slug}", get(pages::browse::project))
         .route("/p/{slug}/feed.xml", get(seo::project_feed))
@@ -109,11 +168,9 @@ pub fn app(st: Shared) -> Router {
         .route("/log/key.pem", get(pages::log::key_pem))
         .route("/log/keys/{file}", get(pages::log::one_key_pem))
         .route("/log/{seq}", get(pages::log::entry))
-        .route(
-            "/submit",
-            get(pages::submit::form).post(pages::submit::post),
-        )
+        .route("/submit", get(pages::submit::get).post(pages::submit::post))
         .route("/submit/{id}", get(pages::submit::status))
+        .route("/cli", get(pages::docs::cli))
         .route("/about", get(pages::docs::about))
         .route("/api", get(pages::docs::api))
         .route("/data", get(pages::docs::data))
@@ -147,6 +204,7 @@ pub fn app(st: Shared) -> Router {
         .route("/api/v1/version", get(version))
         .route("/doi/{*doi}", get(pages::doi::resolve))
         .nest("/api/v1", api)
+        .merge(workspace_router)
         .merge(if st.cfg.metrics_bind.is_none() {
             internal_routes()
         } else {
@@ -222,7 +280,10 @@ async fn root_file(State(st): State<Shared>, Path(page): Path<String>) -> Respon
 }
 
 /// `/mcp`: browsers asking for HTML get the docs page; MCP clients get the server.
-async fn mcp_dispatch(State(st): State<Shared>, req: Request) -> Response {
+async fn mcp_dispatch(State(st): State<Shared>, mut req: Request) -> Response {
+    if let Some(value) = req.headers_mut().get_mut(header::AUTHORIZATION) {
+        value.set_sensitive(true);
+    }
     let wants_html = req.method() == Method::GET
         && req
             .headers()
@@ -243,7 +304,9 @@ async fn mcp_dispatch(State(st): State<Shared>, req: Request) -> Response {
         return api::ApiError::limited(&d, "MCP requests a minute").into_response();
     }
     let svc = mcp::service(st.clone());
-    let Ok(r) = svc.oneshot(req).await;
+    let Ok(mut r) = svc.oneshot(req).await;
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r.map(Body::new).into_response()
 }
 

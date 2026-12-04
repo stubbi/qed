@@ -104,25 +104,10 @@ impl App {
     }
 }
 
-/// A repository host that answers every `lean-toolchain` read with `0`.
-pub struct FakeRepoFiles(pub qed_web::toolchain::Toolchain);
-
-#[async_trait::async_trait]
-impl qed_web::toolchain::RepoFiles for FakeRepoFiles {
-    async fn lean_toolchain(
-        &self,
-        _repo: &str,
-        _commit: &str,
-        _dir: Option<&str>,
-    ) -> qed_web::toolchain::Toolchain {
-        self.0.clone()
-    }
-}
-
-/// The toolchain the fake host answers by default; the seed has an environment for it.
+/// The Lean toolchain in the development fixtures.
 pub const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
 
-/// The site on a freshly seeded database, with a repository host that answers [`TOOLCHAIN`].
+/// The site on a freshly seeded database.
 pub async fn app(pool: &PgPool) -> App {
     app_with(pool, |_| {}).await
 }
@@ -150,8 +135,7 @@ pub async fn seed(pool: &PgPool) {
         .expect("vacuum");
 }
 
-/// The app on a database [`seed`] already seeded, with a repository host that answers
-/// [`TOOLCHAIN`], and its state changed by `f`.
+/// The app on an already seeded database, with its state changed by `f`.
 pub async fn app_seeded(pool: &PgPool, f: impl FnOnce(&mut AppState)) -> App {
     let names: Vec<(String, String)> =
         sqlx::query_as("select name, '' from theorems where status in ('verified','conditional')")
@@ -163,9 +147,6 @@ pub async fn app_seeded(pool: &PgPool, f: impl FnOnce(&mut AppState)) -> App {
         Config::for_tests("unused"),
         Arc::new(fake_pisa::FakePisa::new(names)),
     );
-    st.repo_files = Arc::new(FakeRepoFiles(qed_web::toolchain::Toolchain::Named(
-        TOOLCHAIN.into(),
-    )));
     f(&mut st);
     let st = Arc::new(st);
     st.set_fixtures(true);

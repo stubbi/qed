@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use qed_core::db::{jobs, record, registry, runs};
@@ -18,7 +19,7 @@ use crate::app::App;
 pub struct DbObserver {
     pool: PgPool,
     run: Uuid,
-    seq: tokio::sync::Mutex<std::collections::HashMap<u32, i32>>,
+    seq: tokio::sync::Mutex<std::collections::HashMap<u32, Option<i32>>>,
 }
 
 #[async_trait]
@@ -31,18 +32,41 @@ impl Observer for DbObserver {
 
     async fn step_log(&self, idx: u32, chunk: &[u8]) {
         let seq = {
-            let mut m = self.seq.lock().await;
-            let s = m.entry(idx).or_insert(0);
-            *s += 1;
-            *s
+            let mut steps = self.seq.lock().await;
+            let Some(seq) = steps.entry(idx).or_insert(Some(0)).as_mut() else {
+                return;
+            };
+            *seq += 1;
+            *seq
         };
-        if let Err(e) = runs::append_log(&self.pool, self.run, idx, seq, chunk).await {
-            tracing::warn!(run = %self.run, error = %e, "could not record live log text");
+        let store = runs::append_log(&self.pool, self.run, idx, seq, chunk);
+        match tokio::time::timeout(Duration::from_secs(2), store).await {
+            Ok(Ok(true)) => return,
+            Ok(Ok(false)) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(run = %self.run, step = idx, %error, "could not record live log text");
+            }
+            Err(_) => {
+                tracing::warn!(run = %self.run, step = idx, "live log write timed out");
+            }
         }
+        // Keep hashing and capturing the final log even when live storage fills or faults.
+        self.seq.lock().await.insert(idx, None);
+    }
+
+    async fn step_log_truncated(&self, idx: u32) {
+        let mark = runs::mark_live_log_truncated(&self.pool, self.run, idx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), mark).await;
     }
 
     async fn step_finished(&self, step: &StepRecord) {
         crate::metrics::step_finished(step);
+        if let Err(e) = runs::step_finished(&self.pool, self.run, step).await {
+            tracing::warn!(run = %self.run, step = %step.name, error = %e, "could not record a step");
+        }
+    }
+
+    async fn step_amended(&self, step: &StepRecord) {
         if let Err(e) = runs::step_finished(&self.pool, self.run, step).await {
             tracing::warn!(run = %self.run, step = %step.name, error = %e, "could not record a step");
         }
@@ -92,21 +116,35 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         return Ok(());
     }
     let spec: Spec = serde_json::from_value(payload["spec"].clone())?;
+    if matches!(&spec, Spec::Source(_)) {
+        let visibility: String =
+            sqlx::query_scalar("select visibility from candidates where id = $1")
+                .bind(candidate_id)
+                .fetch_one(&app.pool)
+                .await?;
+        anyhow::ensure!(
+            visibility == "private",
+            "native source runs use private candidates"
+        );
+    }
     let prov: Option<Value> =
         sqlx::query_scalar("select claim from provenance where candidate_id = $1 limit 1")
             .bind(candidate_id)
             .fetch_optional(&app.pool)
             .await?;
-    let toolchain = prov
-        .as_ref()
-        .and_then(|p| p["toolchain"].as_str().map(String::from))
-        .or_else(|| payload["toolchain"].as_str().map(String::from));
+    let toolchain = match &spec {
+        Spec::Source(s) => Some(s.revision.toolchain()),
+        _ => prov
+            .as_ref()
+            .and_then(|p| p["toolchain"].as_str())
+            .or_else(|| payload["toolchain"].as_str()),
+    };
     // A sweep names the environment to check in; otherwise the candidate's own choice.
     let chosen = match job.payload["environment"].as_str() {
         Some(id) => app.environments.by_id.get(id),
         None => app.environments.choose(
             &payload,
-            toolchain.as_deref(),
+            toolchain,
             app.config.default_environment.as_deref(),
         ),
     };
@@ -117,7 +155,7 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
             .values()
             .map(|(e, _, _)| e.toolchain.as_str())
             .collect();
-        let why = match toolchain.as_deref() {
+        let why = match toolchain {
             Some(t) => format!(
                 "QED has no environment for {}; it checks {}",
                 t.trim(),
@@ -145,11 +183,11 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
         },
     )
     .await?;
-    registry::set_candidate_state(&app.pool, candidate_id, "running", None).await?;
+    registry::begin_run(&app.pool, candidate_id, &env.id).await?;
     let run_id = Uuid::new_v4();
     let kind = match spec {
         Spec::Pair(_) => "pair",
-        Spec::Project(_) => "project",
+        Spec::Project(_) | Spec::Source(_) => "project",
     };
     runs::create_run(
         &app.pool,
@@ -243,6 +281,7 @@ async fn run_created(
     let out = match spec {
         Spec::Pair(p) => pipeline::run_pair(&ctx, p).await,
         Spec::Project(p) => pipeline::run_project(&ctx, p).await,
+        Spec::Source(s) => pipeline::run_source(&ctx, s).await,
     };
     hb.abort();
     app.executor.finish(&work).await;
@@ -256,8 +295,16 @@ async fn run_created(
     app.blobs.put(bytes).await?;
     let mut tx = app.pool.begin().await?;
     let rows = declaration_rows(&out);
-    let recorded =
-        record::record(&mut tx, run_id, Some(candidate_id), project_id, att, &rows).await?;
+    let recorded = record::record(
+        &mut tx,
+        run_id,
+        Some(candidate_id),
+        project_id,
+        att,
+        &rows,
+        &out.ancestry,
+    )
+    .await?;
     let finished = if att.claim.result == qed_core::run::RunResult::Fault {
         jobs::retry_fault(&mut *tx, job.id, &app.config.worker_id, &att.claim.reason).await?
     } else {

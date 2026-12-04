@@ -1,7 +1,8 @@
 //! The Kubernetes objects of a run: its volume, one Job per step, and the `collect` Jobs that move
 //! its files. Each fits stubbi/cloud's rules for namespace `qed-verify` (deploy/apps/qed/verify.yaml):
-//! RuntimeClass `gvisor-qed` on the QED Lean pool, no service account token, no Secret, only
-//! emptyDir and claimed volumes, the pinned verifier image, and a `qed.so/step` label.
+//! RuntimeClass `gvisor-qed` on the QED Lean pool, no service account token, no Secret in a volume
+//! or the environment (a pull secret is for the kubelet alone), only emptyDir and claimed volumes,
+//! the pinned verifier image, and a `qed.so/step` label.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,6 +20,13 @@ pub const VOLUME_MOUNT: &str = "/volume";
 /// Where a step whose standard output goes to a file writes it; the step's own directory on the
 /// volume (`.qed/steps/<n>`), and nothing else of the volume it does not mount.
 pub const STEP_OUT: &str = "/qed-step";
+
+const MIN_POD_DEADLINE: Duration = Duration::from_secs(60);
+const JOB_STARTUP_MARGIN: Duration = Duration::from_secs(600);
+
+pub(super) fn job_deadline(pod_deadline: Duration) -> Duration {
+    pod_deadline.max(MIN_POD_DEADLINE) + JOB_STARTUP_MARGIN
+}
 
 #[derive(Debug, Clone)]
 pub struct JobSettings {
@@ -38,12 +46,35 @@ pub struct JobSettings {
     pub step_cpu: String,
     /// Finished Jobs go away after this even when the worker is gone.
     pub ttl_after_finished: Duration,
-    /// How long a pre-signed URL is valid.
-    pub url_ttl: Duration,
     pub collect_timeout: Duration,
     /// The most a step's outputs may weigh, packed.
     pub max_output_bytes: u64,
     pub chunk_bytes: u64,
+    /// The Secret the kubelet pulls the private verifier image with (`QED_VERIFY_PULL_SECRET`,
+    /// ADR 0007). Pods name it in `imagePullSecrets` only, so no container can read it.
+    pub pull_secret: Option<String>,
+}
+
+impl JobSettings {
+    pub(super) fn collect_url_ttl(&self) -> Duration {
+        // Sign before submitting the Job. Allow a minute to prepare and submit the plan.
+        job_deadline(self.collect_timeout) + Duration::from_secs(60)
+    }
+}
+
+/// Whether the API server accepts `name` as a Secret's name: a DNS-1123 subdomain
+/// (`IsDNS1123Subdomain` in k8s.io/apimachinery), at most 253 characters of `a-z`, `0-9`, `-` and
+/// `.`, each part between dots starting and ending with a letter or digit.
+pub fn is_secret_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
 }
 
 fn labels(run: &str, step: &str) -> Value {
@@ -95,7 +126,7 @@ fn pod_spec(
         "enableServiceLinks": false,
         "nodeSelector": {key: value},
         "tolerations": [{"key": key, "operator": "Equal", "value": value, "effect": "NoSchedule"}],
-        "activeDeadlineSeconds": deadline.as_secs().max(60),
+        "activeDeadlineSeconds": deadline.max(MIN_POD_DEADLINE).as_secs(),
         "terminationGracePeriodSeconds": 5,
         "securityContext": {"runAsUser": 65534, "runAsGroup": 65534, "runAsNonRoot": true,
             "fsGroup": 65534, "fsGroupChangePolicy": "OnRootMismatch",
@@ -108,6 +139,9 @@ fn pod_spec(
     });
     if let Some(p) = &s.priority_class {
         spec["priorityClassName"] = json!(p);
+    }
+    if let Some(name) = &s.pull_secret {
+        spec["imagePullSecrets"] = json!([{"name": name}]);
     }
     spec
 }
@@ -134,7 +168,7 @@ fn job(
             "backoffLimit": 0,
             // The pod's own deadline starts when it is placed; this one also covers the wait for
             // a node and the image.
-            "activeDeadlineSeconds": deadline.as_secs().max(60) + 600,
+            "activeDeadlineSeconds": job_deadline(deadline).as_secs(),
             "ttlSecondsAfterFinished": s.ttl_after_finished.as_secs(),
             "template": {"metadata": {"labels": l}, "spec": pod},
         },
@@ -308,10 +342,10 @@ pub(crate) fn test_settings(work_root: &Path) -> JobSettings {
         step_memory: "14Gi".into(),
         step_cpu: "1".into(),
         ttl_after_finished: Duration::from_secs(600),
-        url_ttl: Duration::from_secs(900),
         collect_timeout: Duration::from_secs(900),
         max_output_bytes: 4 << 30,
         chunk_bytes: 64 << 20,
+        pull_secret: None,
     }
 }
 
@@ -321,6 +355,29 @@ mod tests {
 
     fn settings() -> JobSettings {
         test_settings(Path::new("/var/lib/qed/work"))
+    }
+
+    #[test]
+    fn collect_urls_cover_the_job_deadline_with_one_minute_to_submit() {
+        let mut s = settings();
+        for (timeout, expected) in [(30, 660), (900, 1500), (1800, 2400)] {
+            s.collect_timeout = Duration::from_secs(timeout);
+            let job = collect_job(
+                &s,
+                "qed-x-in",
+                "x",
+                "qed-run-x",
+                "https://example.test",
+                "sha",
+            )
+            .unwrap();
+            let deadline = job.spec.unwrap().active_deadline_seconds.unwrap();
+            assert_eq!(deadline, expected);
+            assert_eq!(
+                s.collect_url_ttl(),
+                Duration::from_secs((deadline + 60) as u64)
+            );
+        }
     }
 
     fn build_cmd(dir: &Path) -> Command {
@@ -456,6 +513,73 @@ mod tests {
             j["spec"]["template"]["metadata"]["labels"]["qed.so/step"],
             "fetch"
         );
+    }
+
+    #[test]
+    fn every_pod_names_the_pull_secret_when_one_is_set() {
+        let mut s = settings();
+        let dir = s.work_root.join("qed-run-1");
+        let cmd = build_cmd(&dir);
+        let pods = |s: &JobSettings| -> Vec<Value> {
+            [
+                step_job(s, "n", "1", "qed-run-1", &dir, 1, &cmd).unwrap(),
+                collect_job(s, "n", "1", "qed-run-1", "https://h/p", &"a".repeat(64)).unwrap(),
+            ]
+            .iter()
+            .map(|j| serde_json::to_value(j).unwrap()["spec"]["template"]["spec"].clone())
+            .collect()
+        };
+        for p in pods(&s) {
+            assert!(p.get("imagePullSecrets").is_none(), "{p}");
+        }
+        s.pull_secret = Some("ghcr-pull".into());
+        for p in pods(&s) {
+            assert_eq!(p["imagePullSecrets"], json!([{"name": "ghcr-pull"}]));
+            assert!(
+                p["volumes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|v| v.get("secret").is_none()),
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_secret_name_is_what_the_api_server_accepts() {
+        let longest = "a".repeat(253);
+        for ok in [
+            "ghcr-pull",
+            "a",
+            "0",
+            "qed.verify-pull",
+            "a-b.c-d",
+            &longest,
+        ] {
+            assert!(is_secret_name(ok), "{ok}");
+        }
+        let too_long = "a".repeat(254);
+        for bad in [
+            "",
+            "Ghcr-pull",
+            "-a",
+            "a-",
+            ".a",
+            "a.",
+            "a..b",
+            "a.-b",
+            "a-.b",
+            "a_b",
+            "a b",
+            " a",
+            "a\n",
+            "a/b",
+            "ä",
+            &too_long,
+        ] {
+            assert!(!is_secret_name(bad), "{bad:?}");
+        }
     }
 
     #[test]

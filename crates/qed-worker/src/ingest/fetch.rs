@@ -42,6 +42,7 @@ impl HttpFetch {
         Ok(HttpFetch {
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
+                .https_only(true)
                 .connect_timeout(Duration::from_secs(10))
                 .redirect(reqwest::redirect::Policy::limited(3))
                 .user_agent(concat!("qed-ingest/", env!("CARGO_PKG_VERSION")))
@@ -92,12 +93,12 @@ impl HttpFetch {
         loop {
             match resp.chunk().await {
                 Ok(Some(c)) => {
-                    body.extend_from_slice(&c);
-                    if body.len() > max {
+                    if c.len() > max.saturating_sub(body.len()) {
                         return Err(Retry::Never(anyhow::anyhow!(
                             "{url} sent more than {max} bytes"
                         )));
                     }
+                    body.extend_from_slice(&c);
                 }
                 Ok(None) => return Ok(Some(body)),
                 Err(e) => return Err(Retry::After(None, e.without_url().to_string())),

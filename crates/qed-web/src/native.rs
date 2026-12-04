@@ -1,0 +1,418 @@
+//! HTTP endpoints for authenticated QED-native drafts and published revisions.
+
+use askama::Template;
+use axum::Json;
+use axum::extract::{ConnectInfo, FromRequestParts, Path, State, rejection::JsonRejection};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts};
+use axum::response::{IntoResponse, Response};
+use qed_core::db::native;
+use qed_source::Revision;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::api::ApiError;
+use crate::ratelimit;
+use crate::state::{AppState, Shared};
+
+pub(crate) struct Owner(pub(crate) native::Account);
+
+impl FromRequestParts<Shared> for Owner {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &Shared) -> Result<Self, ApiError> {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<std::net::SocketAddr>>()
+            .map(|info| info.0);
+        let ip = crate::net::client_ip(&parts.headers, peer, state.cfg.trust_proxy);
+        authenticate(state, Some(&parts.headers), &ip)
+            .await
+            .map(Self)
+    }
+}
+
+pub(crate) async fn authenticate(
+    state: &AppState,
+    headers: Option<&HeaderMap>,
+    ip: &str,
+) -> Result<native::Account, ApiError> {
+    let token = headers
+        .and_then(|headers| headers.get(header::AUTHORIZATION))
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+        .map(|(_, token)| token)
+        .ok_or_else(unauthenticated)?;
+    let limit = state
+        .limiter
+        .hit(ratelimit::READ, &format!("native-auth:{ip}"));
+    if !limit.allowed {
+        return Err(ApiError::limited(
+            &limit,
+            "authentication requests a minute",
+        ));
+    }
+    native::authenticate(&state.db, token)
+        .await
+        .map_err(api_error)?
+        .ok_or_else(unauthenticated)
+}
+
+fn unauthenticated() -> ApiError {
+    let mut error = ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        "authentication_required",
+        "A current QED access token is required.",
+        "Send the token in the Authorization header using Bearer authentication.",
+    );
+    error.header("www-authenticate", "Bearer realm=\"QED\"".into());
+    error
+}
+
+pub(crate) fn api_error(error: native::Error) -> ApiError {
+    use native::Error::*;
+    match error {
+        InvalidName => ApiError::bad_request(
+            "The project name is invalid.",
+            "Use 2 to 39 lowercase letters, numbers or single hyphens.",
+        ),
+        UnsupportedToolchain => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_toolchain",
+            "QED has no environment for the pinned Lean release.",
+            "Choose a supported Lean release and save a new revision.",
+        ),
+        DraftMissing => ApiError::not_found(
+            "QED could not find this draft.",
+            "Open a draft created by the current account.",
+        ),
+        VerificationChanged | AlreadyPublished => ApiError::new(
+            StatusCode::CONFLICT,
+            "verification_changed",
+            error.to_string(),
+            "Refresh the draft, inspect the run and select a passing verification.",
+        ),
+        NoListableTheorems => ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "no_listable_theorems",
+            "This verification had no theorem QED can list.",
+            "Check the proof and its assumptions, then upload a new revision.",
+        ),
+        InvalidEvidence => ApiError::unavailable(
+            "QED could not confirm the evidence for this revision.",
+            "View the draft status and contact QED support if this persists.",
+        ),
+        Database(error) => error.into(),
+    }
+}
+
+pub(crate) fn body_error(error: JsonRejection) -> ApiError {
+    ApiError::new(
+        error.status(),
+        "invalid_body",
+        error.body_text(),
+        "Send application/json with the expected fields.",
+    )
+}
+
+pub(crate) fn no_store(status: StatusCode, value: impl Serialize) -> Response {
+    let mut response = (status, Json(value)).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+pub(crate) struct DraftReply {
+    #[serde(flatten)]
+    draft: native::Draft,
+    status_url: String,
+    run_url: Option<String>,
+}
+
+fn reply(draft: native::Draft) -> DraftReply {
+    DraftReply {
+        status_url: format!("/api/v1/native/drafts/{}", draft.id),
+        run_url: draft
+            .run_id
+            .map(|run| format!("/api/v1/native/drafts/{}/runs/{run}", draft.id)),
+        draft,
+    }
+}
+
+pub(crate) async fn push(
+    State(state): State<Shared>,
+    Owner(owner): Owner,
+    Path(project): Path<String>,
+    body: Result<Json<Revision>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(revision) = body.map_err(body_error)?;
+    let (body, created) = push_reply(&state, &owner, &project, &revision).await?;
+    let status = if created {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    let location = HeaderValue::from_str(&body.status_url).ok();
+    let mut response = no_store(status, body);
+    if let Some(location) = location {
+        response.headers_mut().insert(header::LOCATION, location);
+    }
+    Ok(response)
+}
+
+pub(crate) async fn push_reply(
+    state: &AppState,
+    owner: &native::Account,
+    project: &str,
+    revision: &Revision,
+) -> Result<(DraftReply, bool), ApiError> {
+    let limit = state.limiter.hit(ratelimit::SUBMIT, &owner.id.to_string());
+    if !limit.allowed {
+        return Err(ApiError::limited(&limit, "draft uploads an hour"));
+    }
+    let (id, created) = native::enqueue(&state.db, owner, project, revision)
+        .await
+        .map_err(api_error)?;
+    Ok((draft_reply(state, owner.id, id).await?, created))
+}
+
+pub(crate) async fn draft_reply(
+    state: &AppState,
+    owner: Uuid,
+    id: Uuid,
+) -> Result<DraftReply, ApiError> {
+    native::draft(&state.db, owner, id)
+        .await
+        .map(reply)
+        .map_err(api_error)
+}
+
+pub(crate) async fn status(
+    State(state): State<Shared>,
+    Owner(owner): Owner,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    Ok(no_store(
+        StatusCode::OK,
+        draft_reply(&state, owner.id, id).await?,
+    ))
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+pub(crate) struct DraftRunReply {
+    run: native::DraftRun,
+    steps: Vec<Value>,
+}
+
+pub(crate) async fn run(
+    State(state): State<Shared>,
+    Owner(owner): Owner,
+    Path((draft, id)): Path<(Uuid, Uuid)>,
+) -> Result<Response, ApiError> {
+    Ok(no_store(
+        StatusCode::OK,
+        run_reply(&state, owner.id, draft, id).await?,
+    ))
+}
+
+pub(crate) async fn run_reply(
+    state: &AppState,
+    owner: Uuid,
+    draft: Uuid,
+    id: Uuid,
+) -> Result<DraftRunReply, ApiError> {
+    let run = native::run(&state.db, owner, draft, id)
+        .await
+        .map_err(api_error)?;
+    let steps = qed_core::read::runs::run_steps(&state.db, id).await?;
+    let steps = steps
+        .into_iter()
+        .map(|step| {
+            serde_json::json!({
+                "name": step.name,
+                "status": step.status,
+                "reason": step.reason,
+                "exit_code": step.exit_code,
+            })
+        })
+        .collect();
+    Ok(DraftRunReply { run, steps })
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PublishRequest {
+    verification_id: Uuid,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+pub(crate) struct PublishReply {
+    id: Uuid,
+    release_url: String,
+    api_url: String,
+}
+
+pub(crate) async fn publish(
+    State(state): State<Shared>,
+    Owner(owner): Owner,
+    Path(id): Path<Uuid>,
+    body: Result<Json<PublishRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(request) = body.map_err(body_error)?;
+    Ok(no_store(
+        StatusCode::OK,
+        publication(&state, owner.id, id, request.verification_id).await?,
+    ))
+}
+
+pub(crate) async fn publication(
+    state: &AppState,
+    owner: Uuid,
+    draft: Uuid,
+    verification: Uuid,
+) -> Result<PublishReply, ApiError> {
+    let id = native::publish(&state.db, owner, draft, verification)
+        .await
+        .map_err(api_error)?;
+    Ok(PublishReply {
+        id,
+        release_url: state.cfg.url(&format!("/r/{id}")),
+        api_url: state.cfg.url(&format!("/api/v1/native/releases/{id}")),
+    })
+}
+
+pub(crate) async fn release(
+    State(state): State<Shared>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<native::Release>, ApiError> {
+    Ok(Json(public_release(&state, id).await?))
+}
+
+pub(crate) async fn public_release(
+    state: &AppState,
+    id: Uuid,
+) -> Result<native::Release, ApiError> {
+    native::release(&state.db, id)
+        .await
+        .map_err(api_error)?
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "QED could not find this release.",
+                "Use the published release link.",
+            )
+        })
+}
+
+#[derive(Template)]
+#[template(path = "native_release.html")]
+struct ReleasePage {
+    meta: crate::pages::Meta,
+    chrome: crate::pages::Chrome,
+    id: Uuid,
+    account: String,
+    project: String,
+    published_at: String,
+    published_date: String,
+    digest: String,
+    toolchain: String,
+    citation: Option<qed_source::Citation>,
+    download: String,
+    api: String,
+    theorems: Vec<native::ReleasedTheorem>,
+    collections: Vec<crate::collections::CollectionLink>,
+    withdrawn: bool,
+}
+
+impl ReleasePage {
+    fn theorem_path(&self, name: &str) -> String {
+        crate::proof_graph::path(self.id, name)
+    }
+}
+
+pub(crate) async fn page(State(state): State<Shared>, Path(id): Path<Uuid>) -> Response {
+    use crate::pages::{Chrome, Meta, PageError, html};
+    let path = format!("/r/{id}");
+    let release = match native::release(&state.db, id).await {
+        Ok(Some(release)) => release,
+        Ok(None) => {
+            return PageError::not_found(
+                "QED could not find this release.",
+                "Use the published release link.",
+            )
+            .render(&state, &path);
+        }
+        Err(native::Error::Database(error)) => return PageError::Db(error).render(&state, &path),
+        Err(error) => return api_error(error).into_response(),
+    };
+    let Ok(revision) = serde_json::from_value::<Revision>(release.revision) else {
+        return api_error(native::Error::InvalidEvidence).into_response();
+    };
+    let title = format!("{} / {}", release.account, release.project);
+    let mut meta = Meta::new(
+        &state,
+        &path,
+        &title,
+        "A published Lean revision and its verification evidence.",
+    );
+    meta = meta.ld(serde_json::json!({
+        "@type": "SoftwareSourceCode",
+        "name": title,
+        "url": state.cfg.url(&path),
+        "datePublished": release.published_at.to_rfc3339(),
+        "programmingLanguage": "Lean",
+        "codeRepository": state.cfg.url(&format!("{path}/source.json")),
+    }));
+    if release.withdrawn {
+        meta = meta.noindex();
+    }
+    let collections = match qed_core::db::collections::containing(&state.db, id).await {
+        Ok(rows) => rows
+            .into_iter()
+            .map(crate::collections::CollectionLink::from)
+            .collect(),
+        Err(error) => return PageError::Db(error).render(&state, &path),
+    };
+    let page = ReleasePage {
+        meta,
+        chrome: Chrome::new(&state, "", vec![]),
+        id,
+        account: release.account,
+        project: release.project,
+        published_at: release.published_at.to_rfc3339(),
+        published_date: release.published_at.date_naive().to_string(),
+        digest: revision.id().into(),
+        toolchain: revision.toolchain().into(),
+        citation: revision.citation().cloned(),
+        download: format!("{path}/source.json"),
+        api: format!("/api/v1/native/releases/{id}"),
+        theorems: release.results,
+        collections,
+        withdrawn: release.withdrawn,
+    };
+    html(&page, release.withdrawn.then_some("noindex, follow"))
+}
+
+pub(crate) async fn download(
+    State(state): State<Shared>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    let release = native::release(&state.db, id)
+        .await
+        .map_err(api_error)?
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "QED could not find this release.",
+                "Use the published release link.",
+            )
+        })?;
+    let mut response = Json(release.revision).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static(r#"attachment; filename="proof.qed.json""#),
+    );
+    Ok(response)
+}

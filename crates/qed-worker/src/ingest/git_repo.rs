@@ -19,7 +19,7 @@ pub fn project_candidate(
 
 /// A project candidate for the Lake project in directory `path` of `repo` at `commit` (the root
 /// when `None`), running the comparator configurations `comparators` (paths inside that
-/// directory). The directory is part of the candidate's identity and its project's (ADR 0006).
+/// directory). The directory is part of the candidate's identity and its project's (ADR 0009).
 pub fn project_candidate_at(
     source: &str,
     repo: &str,

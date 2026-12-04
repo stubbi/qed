@@ -1,4 +1,4 @@
-# 0006: A Lake project in a directory of its repository is a project of its own
+# 0009: A Lake project in a directory of its repository is a project of its own
 
 Status: proposed, 3 Dec 2026.
 
@@ -28,8 +28,7 @@ ADR 0004 says a repository has one project.
    path, and the name is `owner/repo/path`.
 3. The slug takes ADR 0004's hashed form (`github-owner-repo-path-` and 12 hex digits), because
    `owner.repo.path` could be the GitHub repository `owner/repo.path`.
-4. Submissions through the site, the API (`path`) and MCP (`path`) take the directory. The site
-   reads `lean-toolchain` from it.
+4. Ingest adapters and the worker’s `submit-project --path` command can name a directory.
 
 ## Consequences
 

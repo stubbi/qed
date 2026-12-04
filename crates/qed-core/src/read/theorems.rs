@@ -526,9 +526,14 @@ pub struct TheoremLink {
     pub project_slug: String,
     pub status: String,
     pub type_text: Option<String>,
+    /// `disproof` when the record is a disproof of `name` (`super::is_disproof`).
+    pub polarity: Option<String>,
+    pub first_verified_at: Option<DateTime<Utc>>,
+    pub last_verified_at: Option<DateTime<Utc>>,
 }
 
-const LINK_SELECT: &str = "select t.slug, t.name, p.slug as project_slug, t.status, d.type_text
+const LINK_SELECT: &str = "select t.slug, t.name, p.slug as project_slug, t.status, d.type_text,
+        t.polarity, t.first_verified_at, t.last_verified_at
     from theorems t join projects p on p.id = t.project_id and p.visibility = 'public'
     left join declarations d on d.id = t.latest_declaration_id";
 
@@ -542,7 +547,8 @@ pub async fn by_names(
         return Ok(vec![]);
     }
     let sql =
-        "select distinct on (t.name) t.slug, t.name, p.slug as project_slug, t.status, d.type_text
+        "select distinct on (t.name) t.slug, t.name, p.slug as project_slug, t.status, d.type_text,
+                t.polarity, t.first_verified_at, t.last_verified_at
          from theorems t join projects p on p.id = t.project_id and p.visibility = 'public'
          left join declarations d on d.id = t.latest_declaration_id
          where t.name = any($1) and t.status = any($2) and t.visibility = 'public'
@@ -586,6 +592,28 @@ pub async fn definitions(
     .bind(verification_id)
     .bind(names)
     .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// The source line of each of `names` that the run `verification_id` exported, and whether it uses
+/// any of `used`.
+pub async fn lines_using(
+    pool: &PgPool,
+    verification_id: Uuid,
+    names: &[String],
+    used: &[String],
+) -> Result<Vec<(String, Option<i32>, bool)>, sqlx::Error> {
+    if names.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "select name, line, uses && $3 from declarations
+         where verification_id = $1 and name = any($2)",
+    )
+    .bind(verification_id)
+    .bind(names)
+    .bind(used)
     .fetch_all(pool)
     .await
 }

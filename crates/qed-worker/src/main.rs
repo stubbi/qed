@@ -7,6 +7,9 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 
+mod archive;
+mod backup;
+
 #[derive(Parser)]
 #[command(name = "qed-worker", about = "QED's worker")]
 struct Cli {
@@ -16,8 +19,26 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Export blob addresses covered by a pinned signed and Rekor-anchored log head.
+    BackupManifest(backup::Options),
     /// Apply the database migrations.
     Migrate,
+    /// Issue a QED account access token. Save it to a new owner-only file.
+    IssueNativeToken {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Issue a one-use setup code for an existing QED account.
+    IssueNativeEnrollment {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Revoke a QED account access token by its public identifier.
+    RevokeNativeToken { id: uuid::Uuid },
     /// Run the job loops, housekeeping and the metrics endpoint until stopped.
     Serve,
     /// Take and run jobs until the queue has none left, then stop (for local runs and tests).
@@ -124,6 +145,13 @@ enum Cmd {
     SignHead,
     /// Re-check every link of the log and the latest signed head.
     VerifyLog,
+    /// Archive the sealed attestation of one published native release and print its receipt.
+    ArchiveNativeRelease {
+        id: uuid::Uuid,
+        /// The minimum acceptable expiry of the exact archived version (RFC 3339).
+        #[arg(long)]
+        retain_until: chrono::DateTime<chrono::Utc>,
+    },
     /// Register a witness's public key.
     RegisterWitness {
         #[arg(long)]
@@ -282,6 +310,9 @@ async fn main() -> anyhow::Result<()> {
         };
         return dry_run(&adapter, run, recorded.as_deref()).await;
     }
+    if let Cmd::BackupManifest(options) = &cli.cmd {
+        return backup::write_manifest(options).await;
+    }
     if let Cmd::Keygen = cli.cmd {
         let s = qed_core::log::LogSigner::generate();
         let k = qed_core::log::publish_key(&s.verifying_key())?;
@@ -290,7 +321,30 @@ async fn main() -> anyhow::Result<()> {
         println!("public_key {}", k.public_key);
         return Ok(());
     }
+    if let Cmd::ArchiveNativeRelease { id, retain_until } = cli.cmd {
+        let receipt = archive::promote(id, retain_until).await?;
+        println!("{}", serde_json::to_string(&receipt)?);
+        return Ok(());
+    }
     let config = config::Config::from_env()?;
+    match &cli.cmd {
+        Cmd::IssueNativeToken { account, out } => {
+            issue_native_token(&config.database_url, account, out, false).await?;
+            return Ok(());
+        }
+        Cmd::IssueNativeEnrollment { account, out } => {
+            issue_native_token(&config.database_url, account, out, true).await?;
+            return Ok(());
+        }
+        Cmd::RevokeNativeToken { id } => {
+            let pool = qed_core::db::connect(&config.database_url, 2, 10_000).await?;
+            let revoked = qed_core::db::native::revoke_token(&pool, *id).await?;
+            anyhow::ensure!(revoked, "QED found no active token with id {id}");
+            eprintln!("Revoked QED token {id}.");
+            return Ok(());
+        }
+        _ => {}
+    }
     if let Cmd::Migrate = cli.cmd {
         let pool = qed_core::db::connect(&config.database_url, 2, 600_000).await?;
         qed_core::db::migrate(&pool).await?;
@@ -308,12 +362,14 @@ async fn main() -> anyhow::Result<()> {
     match cli.cmd {
         Cmd::Serve | Cmd::Drain => {
             let (tx, rx) = tokio::sync::watch::channel(false);
+            let mut handles = Vec::new();
             if let Some(addr) = app.config.metrics_addr.clone() {
                 tokio::spawn(async move {
                     if let Err(e) = metrics::serve(addr).await {
                         tracing::error!(error = %e, "metrics endpoint stopped");
                     }
                 });
+                handles.push(tokio::spawn(app::metrics_loop(app.clone(), rx.clone())));
             }
             if let Some(addr) = app.config.http_addr.clone() {
                 tokio::spawn(async move {
@@ -322,7 +378,6 @@ async fn main() -> anyhow::Result<()> {
                     }
                 });
             }
-            let mut handles = Vec::new();
             for (class, slots) in app.config.classes.clone() {
                 if slots > 0 {
                     handles.push(tokio::spawn(app::job_loop(
@@ -658,7 +713,13 @@ async fn main() -> anyhow::Result<()> {
             let n = trust::request_review(&app.pool, &reviews, &project, &name).await?;
             println!("queued {n} review requests for {project}/{name}");
         }
-        Cmd::Migrate | Cmd::Keygen => {}
+        Cmd::BackupManifest(_) => unreachable!("backup manifest returns before worker startup"),
+        Cmd::Migrate
+        | Cmd::Keygen
+        | Cmd::IssueNativeToken { .. }
+        | Cmd::RevokeNativeToken { .. }
+        | Cmd::IssueNativeEnrollment { .. }
+        | Cmd::ArchiveNativeRelease { .. } => {}
     }
     Ok(())
 }
@@ -700,6 +761,24 @@ async fn run_ingest(
     let info = adapter.info();
     let cursor = qed_core::db::registry::cursor(&app.pool, &info.id).await?;
     let d = adapter.discover(&cursor, limit).await?;
+    // Discovery can take minutes. Serialize only the database writes, and retry
+    // from the newer cursor if another process recorded this source meanwhile.
+    let mut guard = app.pool.begin().await?;
+    let locked: bool =
+        sqlx::query_scalar("select pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("ingest:{}", info.id))
+            .fetch_one(&mut *guard)
+            .await?;
+    anyhow::ensure!(
+        locked,
+        "another ingest is storing {}; retry the command",
+        info.id
+    );
+    anyhow::ensure!(
+        qed_core::db::registry::cursor(&app.pool, &info.id).await? == cursor,
+        "{} was ingested concurrently; retry from the updated cursor",
+        info.id
+    );
     let skipped = d.candidates.iter().filter(|c| c.skip.is_some()).count();
     let ids = ingest::store(&app.pool, adapter, &d).await?;
     let n = if dry {
@@ -707,6 +786,9 @@ async fn run_ingest(
     } else {
         sweep::enqueue_verify(&app.pool, &ids, "ingest", 100, None).await?
     };
+    // A retry after a partial store or enqueue must rediscover the same inputs.
+    qed_core::db::registry::set_cursor(&app.pool, &info.id, &d.cursor).await?;
+    guard.commit().await?;
     println!(
         "{}: {} candidates found, {} skipped, {} enqueued, {} catalogue items",
         info.id,
@@ -714,6 +796,61 @@ async fn run_ingest(
         skipped,
         n,
         d.catalogue.len()
+    );
+    Ok(())
+}
+
+async fn issue_native_token(
+    database_url: &str,
+    account: &str,
+    out: &std::path::Path,
+    enrollment: bool,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use rand::RngCore;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut bytes = [0; 32];
+    rand::rngs::OsRng.try_fill_bytes(&mut bytes)?;
+    let prefix = if enrollment { "qed_enroll_" } else { "qed_" };
+    let token = format!("{prefix}{}", hex::encode(bytes));
+    let digest = qed_core::sha256_hex(token.as_bytes());
+    let pool = qed_core::db::connect(database_url, 2, 10_000).await?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(out)
+        .with_context(|| format!("create token file {}", out.display()))?;
+    let issued: anyhow::Result<_> = if enrollment {
+        qed_core::db::accounts::issue_enrollment(&pool, account, &digest)
+            .await
+            .map_err(Into::into)
+    } else {
+        qed_core::db::native::issue_token(&pool, account, &digest)
+            .await
+            .map_err(Into::into)
+    };
+    let (id, expires) = match issued {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = std::fs::remove_file(out);
+            return Err(error);
+        }
+    };
+    if let Err(error) = writeln!(file, "{token}").and_then(|()| file.sync_all()) {
+        if enrollment {
+            qed_core::db::accounts::revoke_enrollment(&pool, id).await?;
+        } else {
+            qed_core::db::native::revoke_token(&pool, id).await?;
+        }
+        return Err(error).with_context(|| format!("write token file {}", out.display()));
+    }
+    eprintln!(
+        "Saved QED credential {id} to {}. It expires on {}.",
+        out.display(),
+        expires.date_naive()
     );
     Ok(())
 }

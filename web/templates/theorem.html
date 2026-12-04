@@ -139,7 +139,7 @@
   <p class="dim">None of the constants this theorem uses has its own page in QED yet.</p>
   {%- else %}
   <ul class="links cols2">
-  {%- for d in deps %}<li><a href="{{ d.href }}">{{ d.name_html|safe }}</a>{% if !d.statement.is_empty() %}<span class="ts">{{ d.statement }}</span>{% endif %}</li>{% endfor %}
+  {%- for d in deps %}{% include "parts/link.html" %}{% endfor %}
   </ul>
   {%- endif %}
   {%- if !deps_other.is_empty() %}
@@ -155,7 +155,7 @@
   <p class="dim">No listed theorem uses this one yet.</p>
   {%- else %}
   <ul class="links cols2">
-  {%- for d in dependents %}<li><a href="{{ d.href }}">{{ d.name_html|safe }}</a>{% if !d.statement.is_empty() %}<span class="ts">{{ d.statement }}</span>{% endif %}</li>{% endfor %}
+  {%- for d in dependents %}{% include "parts/link.html" %}{% endfor %}
   </ul>
   {%- endif %}
 </section>
@@ -164,7 +164,7 @@
 <section class="section" aria-labelledby="h-related">
   <header><h2 id="h-related">Related statements</h2><span class="aside">same module, then similar names</span></header>
   <ul class="links cols2">
-  {%- for d in related %}<li><a href="{{ d.href }}">{{ d.name_html|safe }}</a>{% if !d.statement.is_empty() %}<span class="ts">{{ d.statement }}</span>{% endif %}</li>{% endfor %}
+  {%- for d in related %}{% include "parts/link.html" %}{% endfor %}
   </ul>
 </section>
 {%- endif %}

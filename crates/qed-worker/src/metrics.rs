@@ -1,14 +1,22 @@
 //! Prometheus metrics, served at `/metrics` beside `/healthz`.
 
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use prometheus::{
     Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
     TextEncoder,
 };
-use qed_core::run::StepRecord;
+use qed_core::{
+    db::{jobs, log},
+    run::StepRecord,
+};
 
 pub static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::new);
+static SNAPSHOT: Mutex<()> = Mutex::new(());
+
+fn lock_snapshot() -> MutexGuard<'static, ()> {
+    SNAPSHOT.lock().unwrap_or_else(|error| error.into_inner())
+}
 
 fn register<T: prometheus::core::Collector + Clone + 'static>(c: T) -> T {
     // Registration fails only for a duplicate name, which is a programming error caught by the tests.
@@ -58,11 +66,47 @@ static JOBS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
         .expect("valid metric"),
     )
 });
+static OLDEST_QUEUED: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_queue_oldest_queued_seconds",
+            "Time the oldest job that is ready to run has waited, in seconds",
+        )
+        .expect("valid metric"),
+    )
+});
+static SNAPSHOT_AT: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_queue_snapshot_unixtime_seconds",
+            "Unix timestamp of the last successful database snapshot",
+        )
+        .expect("valid metric"),
+    )
+});
 static HEAD: LazyLock<IntGauge> = LazyLock::new(|| {
     register(
         IntGauge::new(
             "qed_log_head_seq",
             "Sequence number of the last signed head",
+        )
+        .expect("valid metric"),
+    )
+});
+static HEAD_SIGNED_AT: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_log_head_signed_timestamp_seconds",
+            "Unix timestamp of the last signed head, in seconds",
+        )
+        .expect("valid metric"),
+    )
+});
+static OLDEST_UNSIGNED_AT: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_log_oldest_unsigned_timestamp_seconds",
+            "Unix timestamp of the oldest entry not covered by a signed head",
         )
         .expect("valid metric"),
     )
@@ -75,7 +119,11 @@ pub fn init() {
     LazyLock::force(&RUN_SECONDS);
     LazyLock::force(&STEP_SECONDS);
     LazyLock::force(&JOBS);
+    LazyLock::force(&OLDEST_QUEUED);
+    LazyLock::force(&SNAPSHOT_AT);
     LazyLock::force(&HEAD);
+    LazyLock::force(&HEAD_SIGNED_AT);
+    LazyLock::force(&OLDEST_UNSIGNED_AT);
 }
 
 pub fn run_finished(result: &str, secs: f64) {
@@ -93,19 +141,42 @@ pub fn step_finished(s: &StepRecord) {
         .observe(s.wall_ms as f64 / 1000.0);
 }
 
-pub fn head_signed(seq: u64) {
-    HEAD.set(seq as i64);
+fn set_head(head: &log::HeadMetrics) {
+    HEAD.set(head.seq);
+    HEAD_SIGNED_AT.set(head.signed_timestamp_seconds);
+    OLDEST_UNSIGNED_AT.set(head.oldest_unsigned_timestamp_seconds);
 }
 
-pub async fn refresh(pool: &sqlx::PgPool) -> anyhow::Result<()> {
-    for (kind, state, n) in qed_core::db::jobs::counts(pool).await? {
-        JOBS.with_label_values(&[kind.as_str(), state.as_str()])
-            .set(n);
+fn set_queue(groups: &[jobs::MetricGroup], snapshot_at: i64) {
+    JOBS.reset();
+    for group in groups {
+        JOBS.with_label_values(&[&group.kind, &group.state])
+            .set(group.count);
     }
+    OLDEST_QUEUED.set(
+        groups
+            .iter()
+            .map(|g| g.oldest_queued_seconds)
+            .max()
+            .unwrap_or(0),
+    );
+    SNAPSHOT_AT.set(snapshot_at);
+}
+
+pub async fn refresh(pool: &sqlx::PgPool, classes: &[String]) -> Result<(), sqlx::Error> {
+    // Use the start of the successful read so a slow query never makes old data look newer.
+    let snapshot_at = chrono::Utc::now().timestamp();
+    let (groups, head) =
+        tokio::try_join!(jobs::metric_groups(pool, classes), log::head_metrics(pool))?;
+    // Scrapes see either the previous snapshot or the replacement, including removed labels.
+    let _guard = lock_snapshot();
+    set_queue(&groups, snapshot_at);
+    set_head(&head);
     Ok(())
 }
 
 pub fn render() -> String {
+    let _guard = lock_snapshot();
     let mut buf = Vec::new();
     let _ = TextEncoder::new().encode(&REGISTRY.gather(), &mut buf);
     String::from_utf8_lossy(&buf).into_owned()
@@ -114,7 +185,7 @@ pub fn render() -> String {
 /// Serve `/metrics` and `/healthz` on `addr`.
 pub async fn serve(addr: String) -> anyhow::Result<()> {
     use axum::{Router, routing::get};
-    let _ = (&*RUNS, &*RUN_SECONDS, &*STEP_SECONDS, &*JOBS, &*HEAD);
+    init();
     let app = Router::new()
         .route("/metrics", get(|| async { render() }))
         .route("/healthz", get(|| async { "ok" }));
@@ -134,12 +205,59 @@ pub async fn serve_health(addr: String) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn metrics_render() {
+    #[tokio::test]
+    async fn metrics_render() {
         super::run_finished("pass", 12.0);
-        super::head_signed(3);
+        let sampled_at = 1_767_456_010;
+        {
+            let _guard = super::lock_snapshot();
+            super::set_head(&super::log::HeadMetrics {
+                seq: 3,
+                signed_timestamp_seconds: 1_767_456_000,
+                oldest_unsigned_timestamp_seconds: 1_767_456_005,
+            });
+            super::set_queue(
+                &[super::jobs::MetricGroup {
+                    kind: "verify".into(),
+                    state: "queued".into(),
+                    count: 2,
+                    oldest_queued_seconds: 90,
+                }],
+                sampled_at,
+            );
+        }
         let text = super::render();
         assert!(text.contains("qed_runs_total{result=\"pass\"} 1"));
         assert!(text.contains("qed_log_head_seq 3"));
+        assert!(text.contains("qed_log_head_signed_timestamp_seconds 1767456000"));
+        assert!(text.contains("qed_log_oldest_unsigned_timestamp_seconds 1767456005"));
+        assert!(text.contains("qed_jobs{kind=\"verify\",state=\"queued\"} 2"));
+        assert!(text.contains("qed_queue_oldest_queued_seconds 90"));
+        assert!(text.contains("qed_queue_snapshot_unixtime_seconds 1767456010"));
+
+        let pool = sqlx::PgPool::connect_lazy("postgresql://localhost/qed").unwrap();
+        pool.close().await;
+        assert!(super::refresh(&pool, &["S".into()]).await.is_err());
+        let text = super::render();
+        assert!(text.contains("qed_queue_oldest_queued_seconds 90"));
+        assert!(text.contains("qed_queue_snapshot_unixtime_seconds 1767456010"));
+
+        {
+            let _guard = super::lock_snapshot();
+            super::set_queue(
+                &[super::jobs::MetricGroup {
+                    kind: "verify".into(),
+                    state: "done".into(),
+                    count: 2,
+                    oldest_queued_seconds: 0,
+                }],
+                sampled_at + 30,
+            );
+        }
+        let text = super::render();
+        assert!(!text.contains("qed_jobs{kind=\"verify\",state=\"queued\"}"));
+        assert!(text.contains("qed_jobs{kind=\"verify\",state=\"done\"} 2"));
+        assert!(text.contains("qed_queue_oldest_queued_seconds 0"));
+        assert!(text.contains("qed_queue_snapshot_unixtime_seconds 1767456040"));
     }
 }

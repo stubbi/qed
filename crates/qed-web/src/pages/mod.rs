@@ -308,6 +308,14 @@ impl Row {
             strip: strip_html(&marks, false),
         }
     }
+
+    /// As [`Row::from`], with the whole statement: a list of candidates is read statement by
+    /// statement.
+    pub fn with_whole_statement(r: &TheoremRow) -> Row {
+        let mut row = Row::from(r);
+        row.statement = list_statement(r.type_text.as_deref().unwrap_or("")).to_string();
+        row
+    }
 }
 
 /// Render a template into an HTML response with the site's headers.

@@ -192,7 +192,7 @@ impl RepoId {
         })
     }
 
-    /// The Lake project in directory `path` of this repository (ADR 0006): a project of its own, so
+    /// The Lake project in directory `path` of this repository (ADR 0009): a project of its own, so
     /// that two directories of one commit are two builds and their theorems never share a page.
     /// Its key is the repository's key, `//` and the path; no repository key holds `//`, since
     /// [`RepoId::parse`] refuses empty parts. Its slug takes the hashed form of rule 2 of ADR 0004,

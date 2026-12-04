@@ -41,7 +41,7 @@ statement sets (only with the maintainers' consent; see below).
 ## Adapters for the day-one queue (3 Dec 2026)
 
 Internal: the registries' names appear here and in code only. Candidates are stored under neutral
-sources, and each is listed under its repository's own project (or its directory's, ADR 0006) with
+sources, and each is listed under its repository's own project (or its directory's, ADR 0009) with
 the repository's licence. Both adapters have a dry run that needs no database
 (`qed-worker ingest-… --dry-run [--list] [--environments <env files or list>]`) and can answer from
 recorded responses (`--recorded <dir>`; `crates/qed-worker/tests/record_responses.py` records

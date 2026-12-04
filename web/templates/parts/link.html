@@ -1,0 +1,1 @@
+<li><a href="{{ d.href }}">{{ d.name_html|safe }}</a>{% if !d.statement.is_empty() %}<span class="ts">{{ d.statement }}</span>{% endif %}<span class="lm">{{ d.status }} <time datetime="{{ d.date_iso }}">{{ d.date }}</time></span></li>

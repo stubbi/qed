@@ -10,7 +10,7 @@
 //! package revisions. The registry's own verdicts, trust levels and reviews are kept as internal
 //! provenance and never decide anything: QED verifies every entry itself.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -132,9 +132,8 @@ pub fn candidate_of(record: &Value, envs: &[EnvSummary], source: &str) -> Result
         .to_ascii_lowercase();
     let path = src["project_path"]
         .as_str()
-        .map(|p| p.trim_matches('/').to_string())
         .filter(|p| !p.is_empty())
-        .map(|p| qed_verify::spec::project_path(&p).map_err(|e| format!("{id}: {e}")))
+        .map(|p| qed_verify::spec::project_path(p).map_err(|e| format!("{id}: {e}")))
         .transpose()?;
     let config = form["comparator_config_path"]
         .as_str()
@@ -163,9 +162,10 @@ pub fn candidate_of(record: &Value, envs: &[EnvSummary], source: &str) -> Result
         .unwrap_or_default();
     // A repository without a licence QED can name is not ingested at all, as in the package
     // index adapter: QED shows statements and links source text only under a licence.
-    let licence = src["license"]["detected_identifier"]
-        .as_str()
-        .or_else(|| src["license"]["declared_identifier"].as_str())
+    let licence = ["detected_identifier", "declared_identifier"]
+        .into_iter()
+        .filter_map(|k| src["license"][k].as_str().map(str::trim))
+        .find(|value| !value.is_empty() && !matches!(*value, "NONE" | "NOASSERTION"))
         .map(String::from)
         .ok_or_else(|| format!("{id}: the repository states no licence QED can name"))?;
     let authors: Vec<&str> = record["authors"]
@@ -227,6 +227,7 @@ impl Registry {
             let mut out = Vec::new();
             let mut refused = Vec::new();
             let mut next: Option<String> = None;
+            let mut pages = BTreeSet::new();
             loop {
                 let url = match &next {
                     None => format!("{}/api/v1/results", self.base),
@@ -250,7 +251,10 @@ impl Registry {
                     "the listing has schema version {}, QED reads 1",
                     page["schema_version"]
                 );
-                for e in page["entries"].as_array().into_iter().flatten() {
+                let entries = page["entries"]
+                    .as_array()
+                    .ok_or_else(|| anyhow::anyhow!("the listing has no entries array"))?;
+                for e in entries {
                     match listed(e) {
                         Ok(l) => out.push(l),
                         Err(why) => {
@@ -259,6 +263,12 @@ impl Registry {
                     }
                 }
                 next = page["next"].as_str().map(String::from);
+                if let Some(token) = &next {
+                    anyhow::ensure!(
+                        pages.insert(token.clone()),
+                        "the listing repeated a page cursor"
+                    );
+                }
                 if next.is_none() || limit.is_some_and(|l| out.len() >= l) {
                     break;
                 }
@@ -279,7 +289,7 @@ impl SourceAdapter for Registry {
 
     async fn discover(&self, cursor: &Value, limit: Option<usize>) -> anyhow::Result<Discovery> {
         let (mut seen, mut subjects): (BTreeMap<String, u64>, BTreeMap<String, Subject>) =
-            if self.full {
+            if self.full && limit.is_none() {
                 Default::default()
             } else {
                 (
@@ -293,7 +303,7 @@ impl SourceAdapter for Registry {
         // is in the cursor, so a new entry adds its configuration instead of replacing the others.
         let mut touched: BTreeMap<String, Found> = BTreeMap::new();
         for l in &entries {
-            if seen.get(&l.id) == Some(&l.version) {
+            if !self.full && seen.get(&l.id) == Some(&l.version) {
                 continue;
             }
             let url = format!("{}/{}", self.base, l.path);

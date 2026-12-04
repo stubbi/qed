@@ -28,7 +28,7 @@ pub const CHECK: Limit = Limit {
     limit: 10,
     window: 60,
 };
-/// Submissions (site, API and MCP together).
+/// Draft uploads per account and workspace sign-in attempts per client.
 pub const SUBMIT: Limit = Limit {
     name: "submit",
     limit: 20,

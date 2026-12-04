@@ -68,6 +68,11 @@ async fn a_running_run_reads_over_rest_and_mcp() {
     )
     .await
     .expect("step 1");
+    assert!(
+        dbruns::append_log(pool, run, 0, 1, b"Retained fetch output\n")
+            .await
+            .expect("log")
+    );
     dbruns::step_finished(
         pool,
         run,
@@ -89,11 +94,26 @@ async fn a_running_run_reads_over_rest_and_mcp() {
             counts: true,
             reason: String::new(),
             log: None,
-            outputs: BTreeMap::new(),
+            outputs: BTreeMap::from([("log_incomplete".into(), json!(true))]),
         },
     )
     .await
     .expect("step 1 finished");
+    let terminal_flag: bool =
+        sqlx::query_scalar("select log_truncated from run_steps where run_id = $1 and idx = 0")
+            .bind(run)
+            .fetch_one(pool)
+            .await
+            .expect("terminal truncation flag");
+    assert!(terminal_flag);
+    // Older rows can have an incomplete attestation with an inconsistent live flag.
+    sqlx::query(
+        "update run_steps set log_truncated = false, log_bytes = 1048576 where run_id = $1 and idx = 0",
+    )
+    .bind(run)
+    .execute(pool)
+    .await
+    .expect("stale live flag");
     dbruns::step_started(
         pool,
         run,
@@ -104,9 +124,11 @@ async fn a_running_run_reads_over_rest_and_mcp() {
     )
     .await
     .expect("step 2");
-    dbruns::append_log(pool, run, 1, 0, b"Building Demo.Basic\n")
-        .await
-        .expect("log");
+    assert!(
+        dbruns::append_log(pool, run, 1, 1, b"Building Demo.Basic\n")
+            .await
+            .expect("log")
+    );
 
     // The submission names the run under way.
     let r = a
@@ -149,7 +171,19 @@ async fn a_running_run_reads_over_rest_and_mcp() {
             [("fetch:source", "passed"), ("build:project", "running")],
             "{v}"
         );
+        // AGT3-3: no kernel verdict until the run is sealed, rather than six "not_run".
+        assert_eq!(v["kernels"], json!([]), "{v}");
     }
+    // UX3-6: the run page shows no kernel strip while the run is under way.
+    let page = a.get(&format!("/v/{run}")).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("data-live-run="), "a live page");
+    assert!(
+        !page.body.contains("class=\"strip"),
+        "a strip of kernels not run yet"
+    );
+    assert!(page.body.contains("QED kept only part of this log."));
+    assert!(!page.body.contains("The full log was"));
     let log = a
         .req(
             "GET",
@@ -167,6 +201,35 @@ async fn a_running_run_reads_over_rest_and_mcp() {
     )
     .await;
     assert!(m.to_string().contains("Building Demo.Basic"), "{m}");
+
+    let retained = a
+        .get(&format!("/api/v1/verifications/{run}/steps/1/log"))
+        .await;
+    assert_eq!(retained.status, StatusCode::OK);
+    assert_eq!(retained.body, "Retained fetch output\n");
+    assert_eq!(retained.headers["x-qed-log-truncated"], "true");
+    let m = tool(
+        &a,
+        "get_step_log",
+        json!({ "id": run.to_string(), "step": 1 }),
+    )
+    .await;
+    assert_eq!(m["structuredContent"]["cut_when_stored"], true, "{m}");
+
+    // Simulate a live prefix retained by a worker from before the storage cap.
+    sqlx::query("insert into run_log_chunks (run_id, step_idx, seq, data) values ($1, 1, 2, $2)")
+        .bind(run)
+        .bind(vec![b'x'; qed_core::blob::LOG_HEAD_CAP + 1])
+        .execute(pool)
+        .await
+        .expect("legacy oversized chunk");
+    let capped = a
+        .get(&format!("/api/v1/verifications/{run}/steps/2/log"))
+        .await;
+    assert_eq!(capped.status, StatusCode::OK);
+    assert_eq!(capped.body.len(), qed_core::blob::LOG_HEAD_CAP);
+    assert!(capped.body.starts_with("Building Demo.Basic\n"));
+    assert_eq!(capped.headers["x-qed-log-truncated"], "true");
 
     // A sealed verification is still sealed, with its files.
     let sealed: Uuid = sqlx::query_scalar(

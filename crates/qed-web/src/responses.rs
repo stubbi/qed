@@ -74,9 +74,13 @@ pub struct TheoremList {
 pub struct MatchedItem {
     #[serde(flatten)]
     pub item: TheoremItem,
-    /// How it matched.
+    /// How it matched. `statement_sha256` and `type_sha256` are exact. The others are candidates
+    /// from the text or from PISA: `same_shape` (the same text once names and notation are set
+    /// aside), `similar_statement` (with `score`), `similar_in_meaning` (PISA's search) and
+    /// `negated_shape` (it reads as the negation of the statement given, or that statement as its
+    /// negation). A candidate can state something else.
     #[serde(rename = "match")]
-    #[schemars(extend("enum" = ["statement_sha256", "type_sha256", "same_statement", "similar_statement", "similar_in_meaning", "negation"]))]
+    #[schemars(extend("enum" = ["statement_sha256", "type_sha256", "same_shape", "similar_statement", "similar_in_meaning", "negated_shape"]))]
     pub how: &'static str,
     /// Text similarity from 0 to 1, for `similar_statement`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -86,17 +90,21 @@ pub struct MatchedItem {
 /// What "has this been proved already?" answers.
 #[derive(Serialize, JsonSchema)]
 pub struct StatementMatches {
-    /// Yes, Probably, Probably disproved, No match, or why the input could not be compared, in a
-    /// few sentences.
+    /// In a few sentences: "Yes" for a hash match, "No exact match" when QED found only
+    /// candidates from the text, "No match", or why the input could not be compared.
     pub answer: String,
     /// False when the input does not read as a Lean statement.
     pub parsed: bool,
+    /// Theorems with the hash sent: an equal `statement_sha256` (the type and every definition it
+    /// uses) or an equal `type_sha256` (the exported type). Empty when only text was sent.
     pub exact: Vec<MatchedItem>,
+    /// Candidates: verified theorems with a similar statement, `same_shape` first, then by
+    /// `score`. QED compared the text, not the types: read each statement before relying on it.
     pub similar: Vec<MatchedItem>,
-    /// Theorems QED verified that state the negation of this statement (`polarity: disproof` for
-    /// a pair), or whose statement this one negates: the statement does not hold as written. Each
-    /// has `match: negation`.
-    pub disproved: Vec<MatchedItem>,
+    /// Candidates: verified theorems whose statement reads as the negation of the statement given,
+    /// or whose statement it reads as negating (`match: negated_shape`). QED compared the text,
+    /// not the types: read each statement before relying on it.
+    pub negations: Vec<MatchedItem>,
     pub note: &'static str,
 }
 
@@ -298,7 +306,7 @@ pub struct TheoremRecord {
     pub kind: String,
     pub type_sha256: Option<String>,
     pub statement_sha256: Option<String>,
-    /// The author's title.
+    /// The first paragraph of the author's docstring: the author's words, not QED's.
     pub title: Option<String>,
     /// The author's docstring.
     pub docstring: Option<String>,
@@ -392,6 +400,8 @@ pub struct VerificationRecord {
     pub verifier: String,
     pub subject: Subject,
     pub environment: Environment,
+    /// Each kernel's verdict. Empty until the run is sealed: while `result` is `running`, the
+    /// `kernel:` entries in `steps` say how far each kernel has got.
     pub kernels: Vec<KernelVerdict>,
     pub steps: Vec<Step>,
     /// Declarations the run recorded.
@@ -543,20 +553,6 @@ pub struct FieldList {
     pub items: Vec<Field>,
 }
 
-/// A submission QED queued, or found already queued.
-#[derive(Serialize, JsonSchema)]
-pub struct SubmissionCreated {
-    #[schemars(with = "String", extend("format" = "uuid"))]
-    pub submission_id: Uuid,
-    #[schemars(with = "String", extend("format" = "uuid"))]
-    pub candidate_id: Uuid,
-    pub state: String,
-    pub already_submitted: bool,
-    pub status_url: String,
-    pub api_url: String,
-    pub next: &'static str,
-}
-
 /// A run of a submission.
 #[derive(Serialize, JsonSchema)]
 pub struct SubmissionRun {
@@ -587,9 +583,10 @@ pub struct Submission {
     pub kind: Option<String>,
     pub state: Option<String>,
     pub reason: Option<String>,
-    /// True once QED has a result; stop polling then.
+    /// True once QED has a result; stop polling then. A run that ends in a fault is tried again,
+    /// up to five attempts: `state` is `fault` and `finished` stays false until the last one.
     pub finished: bool,
-    /// Its place in the queue while it waits.
+    /// Its place in the queue while it waits, also for a fault QED tries again.
     pub queue_position: Option<i64>,
     /// When not finished: ask again after this many seconds.
     pub poll_after_seconds: Option<i64>,
@@ -704,7 +701,7 @@ pub struct Status {
 }
 
 /// What went wrong with one field of a request.
-#[derive(Serialize, JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct FieldError {
     pub field: String,
     pub code: String,
@@ -715,7 +712,7 @@ pub struct FieldError {
 /// An error.
 #[derive(Serialize, JsonSchema)]
 pub struct ErrorDetail {
-    #[schemars(extend("enum" = ["bad_request", "not_found", "invalid", "not_supported", "rate_limited", "unavailable", "internal", "unknown_witness", "refused", "duplicate", "not_available"]))]
+    #[schemars(extend("enum" = ["bad_request", "not_found", "invalid", "not_supported", "rate_limited", "unavailable", "internal", "unknown_witness", "refused", "duplicate", "not_available", "submission_retired", "version_exists", "unavailable_release", "authentication_required", "invalid_body", "verification_changed", "unsupported_toolchain", "no_listable_theorems"]))]
     pub code: String,
     /// What went wrong.
     pub message: String,
