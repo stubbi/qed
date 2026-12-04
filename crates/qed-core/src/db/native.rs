@@ -703,13 +703,14 @@ mod tests {
         let status = draft(&pool, alice.id, candidate).await?;
         assert_eq!(status.state, "verified");
         assert_eq!(status.verification_id, Some(verification));
+        let mut evidence_reader = pool.acquire().await?;
         assert!(
-            public_release_evidence(&mut pool.acquire().await?, candidate)
+            public_release_evidence(&mut evidence_reader, candidate)
                 .await?
                 .is_none()
         );
         assert!(
-            public_release_evidence(&mut pool.acquire().await?, verification)
+            public_release_evidence(&mut evidence_reader, verification)
                 .await?
                 .is_none()
         );
@@ -751,12 +752,13 @@ mod tests {
             attestation.attestation_sha256
         );
         assert_eq!(published.results[0].status, "verified");
-        let archived = public_release_evidence(&mut pool.acquire().await?, id)
+        let archived = public_release_evidence(&mut evidence_reader, id)
             .await?
             .expect("published release evidence");
         assert_eq!(archived.verification_id, verification);
         assert_eq!(archived.attestation_sha256, attestation.attestation_sha256);
         assert_eq!(archived.bytes, attestation.canonical_bytes()?);
+        drop(evidence_reader);
 
         sqlx::query("update declarations set uses = '{}' where verification_id = $1")
             .bind(verification)
