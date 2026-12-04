@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -39,7 +39,7 @@ pub trait Executor: Send + Sync {
     async fn run(
         &self,
         cmd: Command,
-        log: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        log: tokio::sync::mpsc::Sender<Vec<u8>>,
     ) -> anyhow::Result<Outcome>;
     /// Release what the executor holds for the run in `work` (its volume, its staged files). Called
     /// once the run ended, whatever its result.
@@ -73,12 +73,12 @@ impl Executor for LocalExecutor {
     async fn run(
         &self,
         cmd: Command,
-        log: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        log: tokio::sync::mpsc::Sender<Vec<u8>>,
     ) -> anyhow::Result<Outcome> {
         let sandbox = self.sandbox;
         tokio::task::spawn_blocking(move || {
             local::run(sandbox, &cmd, &mut |b| {
-                let _ = log.send(b.to_vec());
+                let _ = log.blocking_send(b.to_vec());
             })
         })
         .await?
@@ -318,41 +318,24 @@ impl<'a> Recorder<'a> {
             .step_started(idx, name, kind, &command)
             .await;
         let started = now();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(local::LOG_QUEUE_CHUNKS);
         let header = format!("$ {}\n", command.join(" "));
-        let capture = Arc::new(Mutex::new(LogCapture::default()));
-        capture
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(header.as_bytes());
+        let mut capture = LogCapture::default();
+        capture.push(header.as_bytes());
         self.ctx.observer.step_log(idx, header.as_bytes()).await;
         let mut head = Vec::new();
         let run = self.ctx.executor.run(cmd, tx);
-        tokio::pin!(run);
-        let outcome = loop {
-            tokio::select! {
-                chunk = rx.recv() => {
-                    if let Some(chunk) = chunk {
-                        if head.len() < 256 * 1024 {
-                            head.extend_from_slice(&chunk[..chunk.len().min(256 * 1024 - head.len())]);
-                        }
-                        capture.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk);
-                        self.ctx.observer.step_log(idx, &chunk).await;
-                    }
+        let drain = async {
+            while let Some(chunk) = rx.recv().await {
+                if head.len() < 256 * 1024 {
+                    head.extend_from_slice(&chunk[..chunk.len().min(256 * 1024 - head.len())]);
                 }
-                r = &mut run => break r,
+                capture.push(&chunk);
+                self.ctx.observer.step_log(idx, &chunk).await;
             }
         };
-        while let Ok(chunk) = rx.try_recv() {
-            if head.len() < 256 * 1024 {
-                head.extend_from_slice(&chunk[..chunk.len().min(256 * 1024 - head.len())]);
-            }
-            capture
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(&chunk);
-            self.ctx.observer.step_log(idx, &chunk).await;
-        }
+        // Keep polling the executor and its deadlines while the observer writes live output.
+        let (outcome, ()) = tokio::join!(run, drain);
         let (outcome, verdict, reason) = match outcome {
             Ok(o) => {
                 let (v, r) = if let Some(e) = &o.sandbox_error {
@@ -379,10 +362,7 @@ impl<'a> Recorder<'a> {
                 format!("the step could not be run: {e}"),
             ),
         };
-        let cap = Arc::try_unwrap(capture)
-            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
-            .unwrap_or_default();
-        let log = cap.store(self.ctx.blobs).await.ok();
+        let log = capture.store(self.ctx.blobs).await.ok();
         if let Some(sig) = outcome.signal {
             outputs.insert("signal_name".into(), json!(signal_name(sig)));
         }
