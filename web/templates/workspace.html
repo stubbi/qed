@@ -28,7 +28,7 @@
     <select id="toolchain" name="toolchain" required>
       <option value="">Choose a Lean release</option>
       {% for pin in toolchains %}
-      <option{% if pin == form.toolchain %} selected{% endif %}>{{ pin }}</option>
+      <option{% if pin.as_str() == form.toolchain.as_str() %} selected{% endif %}>{{ pin }}</option>
       {% endfor %}
     </select>
   </div>
