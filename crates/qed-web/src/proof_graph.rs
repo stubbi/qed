@@ -66,6 +66,8 @@ struct ProofPage {
     chrome: Chrome,
     meta: Meta,
     release_path: String,
+    source_path: String,
+    evidence_path: String,
     project: String,
     name: String,
     statement: String,
@@ -92,7 +94,7 @@ pub(crate) async fn page(
     };
     let release_path = format!("/r/{release}");
     let project = format!("{} / {}", graph.account, graph.project);
-    let meta = Meta::new(
+    let mut meta = Meta::new(
         &state,
         &canonical,
         &graph.theorem.name,
@@ -104,10 +106,15 @@ pub(crate) async fn page(
         "url": state.cfg.url(&canonical),
         "isPartOf": state.cfg.url(&release_path),
     }));
+    if graph.withdrawn {
+        meta = meta.noindex();
+    }
     html(
         &ProofPage {
             meta,
             chrome: Chrome::new(&state, "", vec![]),
+            source_path: format!("{release_path}/source.json"),
+            evidence_path: format!("/api/v1/native/releases/{release}"),
             release_path,
             project,
             name: graph.theorem.name,
@@ -120,6 +127,6 @@ pub(crate) async fn page(
             uses: neighbors(release, graph.uses, graph.withdrawn),
             used_by: neighbors(release, graph.used_by, graph.withdrawn),
         },
-        None,
+        graph.withdrawn.then_some("noindex, follow"),
     )
 }

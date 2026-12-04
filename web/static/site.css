@@ -388,6 +388,7 @@ form.filters input, form.filters select { width: 100%; }
   .proof-focus::before, .proof-focus::after {
     position: absolute; top: 50%; width: 30px; border-top: 1px solid var(--line); content: "";
   }
-  .proof-focus::before { right: 100%; }
-  .proof-focus::after { left: 100%; }
+  .proof-focus::before, .proof-focus::after { display: none; }
+  .proof-focus.has-inputs::before { right: 100%; display: block; }
+  .proof-focus.has-outputs::after { left: 100%; display: block; }
 }

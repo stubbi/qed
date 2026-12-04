@@ -188,6 +188,10 @@ $ curl -s http://127.0.0.1:8791/api/v1/log/head | jq '{seq, key_id, signature_va
 the development data, and a loop that recomputes every entry's hash and link. An entry's hash is
 SHA-256 of `{"attestation_sha256":…,"prev":…,"seq":…}` with sorted keys and no whitespace.
 
+The theorem connections response preserves the original theorem and link statuses.
+When `withdrawn` is true, a later check in the same environment withdrew the revision.
+The original graph and verification date remain available for reference.
+
 ## Earlier repository submissions
 
 Follow an earlier submission with `GET /api/v1/submissions/{id}` or `get_submission` over

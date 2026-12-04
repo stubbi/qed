@@ -38,24 +38,20 @@ pub async fn get(
 ) -> Result<Option<Graph>, sqlx::Error> {
     sqlx::query_as(
         "with evidence as (
-             select r.account, r.project, r.verified_at, r.withdrawn, r.results, l.verification_id
-             from native_public_releases r join native_releases l on l.id = r.id
-             where r.id = $1
+             select account, project, verified_at, withdrawn, results
+             from native_public_releases where id = $1
          ), proofs as (
-             select d.name, d.uses, published.theorem, published.theorem->>'status' as status
-             from evidence e
-             cross join lateral jsonb_array_elements(e.results) as published(theorem)
-             join declarations d on d.verification_id = e.verification_id
-                               and d.name = published.theorem->>'name'
+             select theorem, theorem->>'name' as name, theorem->>'status' as status
+             from evidence e cross join lateral jsonb_array_elements(e.results) as published(theorem)
          )
          select e.account, e.project, e.verified_at, e.withdrawn, focus.theorem,
                 coalesce((
                     select jsonb_agg(jsonb_build_object('name', p.name, 'status', p.status) order by p.name)
-                    from proofs p where p.name <> focus.name and p.name = any(focus.uses)
+                    from proofs p where p.name <> focus.name and (focus.theorem->'uses') ? p.name
                 ), '[]'::jsonb) as uses,
                 coalesce((
                     select jsonb_agg(jsonb_build_object('name', p.name, 'status', p.status) order by p.name)
-                    from proofs p where p.name <> focus.name and focus.name = any(p.uses)
+                    from proofs p where p.name <> focus.name and (p.theorem->'uses') ? focus.name
                 ), '[]'::jsonb) as used_by
          from evidence e cross join proofs focus where focus.name = $2",
     )

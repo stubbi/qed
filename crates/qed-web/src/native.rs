@@ -314,6 +314,9 @@ pub(crate) async fn page(State(state): State<Shared>, Path(id): Path<Uuid>) -> R
         "programmingLanguage": "Lean",
         "codeRepository": state.cfg.url(&format!("{path}/source.json")),
     }));
+    if release.withdrawn {
+        meta = meta.noindex();
+    }
     let collections = match qed_core::db::collections::containing(&state.db, id).await {
         Ok(rows) => rows
             .into_iter()
@@ -338,7 +341,7 @@ pub(crate) async fn page(State(state): State<Shared>, Path(id): Path<Uuid>) -> R
         collections,
         withdrawn: release.withdrawn,
     };
-    html(&page, None)
+    html(&page, release.withdrawn.then_some("noindex, follow"))
 }
 
 pub(crate) async fn download(

@@ -1,5 +1,7 @@
 //! Owner-scoped native drafts and explicit releases of sealed evidence.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use qed_source::Revision;
 use serde_json::{Value, json};
@@ -361,7 +363,8 @@ async fn released_theorems(
 ) -> Result<Vec<ReleasedTheorem>, Error> {
     let declarations: Vec<DeclarationRow> = sqlx::query_as(
         "select name, kind, type_sha256, coalesce(statement_sha256, '') as statement_sha256,
-                type_text, axioms from declarations where verification_id = $1 order by name",
+                type_text, axioms, coalesce(uses, '{}') as uses
+         from declarations where verification_id = $1 order by name",
     )
     .bind(verification_id)
     .fetch_all(connection)
@@ -373,7 +376,7 @@ async fn released_theorems(
         return Err(Error::InvalidEvidence);
     }
     let kernels = crate::listing::counted_kernels(attestation);
-    let results: Vec<ReleasedTheorem> = declarations
+    let mut results: Vec<ReleasedTheorem> = declarations
         .into_iter()
         .filter(|declaration| declaration.kind == "theorem")
         .filter_map(|declaration| {
@@ -383,9 +386,18 @@ async fn released_theorems(
                 statement: declaration.type_text,
                 axioms: declaration.axioms,
                 status: judgement.status.into(),
+                uses: declaration.uses,
             })
         })
         .collect();
+    let listed: HashSet<String> = results.iter().map(|theorem| theorem.name.clone()).collect();
+    for theorem in &mut results {
+        theorem
+            .uses
+            .retain(|name| name != &theorem.name && listed.contains(name));
+        theorem.uses.sort();
+        theorem.uses.dedup();
+    }
     Ok(results)
 }
 
@@ -397,6 +409,7 @@ struct DeclarationRow {
     statement_sha256: String,
     type_text: String,
     axioms: Vec<String>,
+    uses: Vec<String>,
 }
 
 impl DeclarationRow {
@@ -427,6 +440,8 @@ pub struct ReleasedTheorem {
     pub statement: String,
     pub axioms: Vec<String>,
     pub status: String,
+    #[serde(default)]
+    pub uses: Vec<String>,
 }
 
 #[derive(Debug, serde::Serialize, schemars::JsonSchema, sqlx::FromRow)]
@@ -664,6 +679,10 @@ mod tests {
         );
         assert_eq!(published.results[0].status, "verified");
 
+        sqlx::query("update declarations set uses = '{}' where verification_id = $1")
+            .bind(verification)
+            .execute(&pool)
+            .await?;
         let premise = native_graph::get(&pool, id, "logic.proof")
             .await?
             .expect("published theorem");
@@ -732,6 +751,52 @@ mod tests {
             2
         );
         assert_eq!(collections::containing(&pool, id).await?.len(), 2);
+
+        for (result, finished, withdrawn) in [
+            (crate::run::RunResult::Fail, "2026-12-02T10:01:01Z", true),
+            (crate::run::RunResult::Pass, "2026-12-02T10:01:02Z", false),
+        ] {
+            let mut recheck = attestation.clone();
+            recheck.claim.result = result;
+            if withdrawn {
+                recheck.steps[1].verdict = StepVerdict::Rejected;
+                recheck.steps[1].exit_code = Some(1);
+            }
+            recheck.run.finished_at = finished.into();
+            let recheck = recheck.seal()?;
+            let recheck_run = Uuid::new_v4();
+            super::super::runs::create_run(
+                &pool,
+                recheck_run,
+                Some(candidate),
+                None,
+                "project",
+                "qed",
+                &recheck.environment.id,
+            )
+            .await?;
+            let mut tx = pool.begin().await?;
+            record::record(
+                &mut tx,
+                recheck_run,
+                Some(candidate),
+                Some(project),
+                &recheck,
+                &declarations,
+                &[],
+            )
+            .await?;
+            tx.commit().await?;
+            let graph = native_graph::get(&pool, id, "logic.dependent")
+                .await?
+                .expect("original graph");
+            assert_eq!(graph.withdrawn, withdrawn);
+            assert_eq!(graph.uses[0].name, "logic.proof");
+            assert_eq!(
+                collections::members(&pool, collection).await?[0].withdrawn,
+                withdrawn
+            );
+        }
         assert_eq!(
             sqlx::query_scalar::<_, String>("select visibility from runs where id = $1")
                 .bind(run)

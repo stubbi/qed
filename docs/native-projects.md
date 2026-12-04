@@ -48,8 +48,9 @@ of the build dependency lock.
 | Collection contents | Included in a research release | The collection release manifest |
 
 The published theorem page links to the other published theorems it uses and the results
-that use it in the same verification. Each connected name opens the same view around that
-theorem, under the original revision's URL.
+that use it in the same verification. QED saves those connections with the release from
+the verifier's declaration records. Each link opens the same view around another theorem,
+under the original revision's URL.
 
 Start each view with immediate neighbors and let the reader expand the branch they need.
 The list view uses the same records and remains available on small screens and to readers
