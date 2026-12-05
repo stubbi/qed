@@ -24,6 +24,7 @@ COPY . .
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS build
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 COPY --from=planner /src/recipe.json recipe.json
 RUN cargo chef cook --locked --release --bin qed-web --recipe-path recipe.json
 COPY . .
