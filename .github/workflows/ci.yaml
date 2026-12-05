@@ -173,6 +173,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 0
 
@@ -195,7 +196,7 @@ jobs:
 
       - name: Expose the job's cache runtime
         if: steps.inputs.outputs.build == 'true' && matrix.image != 'verify'
-        uses: ./.github/actions/build-runtime
+        uses: ./.github/actions/build-runtime # zizmor: ignore[self-repository] actionlint 1.7.12 rejects $/; checkout is the exact run SHA and no action file is changed.
 
       - name: Build and check the image
         id: build

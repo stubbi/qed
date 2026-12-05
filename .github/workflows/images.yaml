@@ -226,7 +226,7 @@ jobs:
       # workflow_run receives read-only cache access. Import the layers main CI saved.
       - name: Expose the job's cache runtime
         if: steps.gate.outputs.publish == 'true'
-        uses: ./.github/actions/build-runtime
+        uses: ./.github/actions/build-runtime # zizmor: ignore[self-repository] actionlint 1.7.12 rejects $/; checkout is the exact run SHA and no action file is changed.
 
       - name: Log in to ghcr.io
         if: steps.gate.outputs.publish == 'true'

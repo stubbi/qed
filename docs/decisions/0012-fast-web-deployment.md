@@ -46,7 +46,10 @@ also supports workflow_run's read-only cache access. Do not cache the large
 multi-toolchain verifier image. Caches carry no secrets or runtime configuration.
 
 A local Node action exposes only the masked job cache token and results URL to
-buildx. It has no dependencies, rejects line breaks and echoes no credential value
+buildx. It loads from a fresh checkout of the exact run revision; no preceding step
+changes action files. Retain the workspace-relative reference while pinned
+actionlint 1.7.12 rejects GitHub's newer self-repository syntax. Suppress only that
+audit finding at the two references. It has no dependencies, rejects line breaks and echoes no credential value
 outside the runner's masking command. The token stays out of arguments and cache
 contents. Cache export is best effort and bounded to two minutes. Normal builds
 work without cache credentials. GitHub's cache eviction may cause a cold build.

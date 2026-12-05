@@ -26,6 +26,8 @@ FEWER = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
 
 # (what it weakens, file, text, replacement, test module that must fail)
 MUTATIONS = [
+    ("the runtime action checkout no longer names the exact run", CI,
+     '          ref: ${{ github.sha }}\n', '          ref: main\n', "test_build_cache"),
     ("a web manifest's shared feature changes skip worker validation", "scripts/web-change.py",
      '        if name.endswith("/Cargo.toml"):\n            return "full"\n', "", "test_image_scope"),
     ("publication starts before dispatch permission is checked", IMAGES,

@@ -107,6 +107,16 @@ class RuntimeAction(unittest.TestCase):
 
 
 class WorkflowCache(unittest.TestCase):
+    def test_runtime_action_comes_from_the_exact_run_checkout(self):
+        for file, job_name in (("ci", "image"), ("images", "publish")):
+            workflow = yaml.safe_load((ROOT / f".github/workflows/{file}.yaml").read_text())
+            steps = workflow["jobs"][job_name]["steps"]
+            checkout = next(s for s in steps if s.get("uses", "").startswith("actions/checkout@"))
+            self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
+            runtime = next(s for s in steps if "build-runtime" in s.get("uses", ""))
+            self.assertEqual(runtime["uses"], "./.github/actions/build-runtime")
+            self.assertLess(steps.index(checkout), steps.index(runtime))
+
     def test_image_cache_export_follows_successful_smoke_on_main_only(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yaml").read_text())
         steps = workflow["jobs"]["image"]["steps"]
