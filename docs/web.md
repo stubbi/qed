@@ -182,7 +182,7 @@ scripts/dev.sh seed        # build, write the development fixtures, serve on 127
 | Variable | Default | What |
 | --- | --- | --- |
 | `DATABASE_URL` | `postgres://qed@127.0.0.1:5434/qed_web` | |
-| `QED_BASE_URL` | `http://127.0.0.1:8791` | Canonical origin; `https://qed.so` in production, which also turns on production mode |
+| `QED_BASE_URL` | `http://127.0.0.1:8791` | Canonical origin; `https://qedsquare.com` in production, which also turns on production mode |
 | `QED_HTTP` | `127.0.0.1:8791` | The public listener |
 | `QED_METRICS` | | A second listener for `/metrics` and `/internal/*`; when set, the public listener does not serve them |
 | `QED_ENV` | | `production` refuses fixtures and the development log key, logs JSON, trusts `X-Forwarded-For` |
@@ -193,7 +193,7 @@ scripts/dev.sh seed        # build, write the development fixtures, serve on 127
 | `QED_LOG_KEYS` | | `key_id:hex` of each public key that signs heads |
 | `QED_INDEXNOW_KEY`, `QED_INDEXNOW_ENABLED` | | IndexNow key file and pings |
 | `QED_INTERNAL_TOKEN` | derived from `QED_SECRET` | Bearer token for `/internal/*` |
-| `QED_REDIRECT_HOSTS` | `qed.show,www.qed.show,www.qed.so` | Hosts answered with a 301 to the origin |
+| `QED_REDIRECT_HOSTS` | All QED public hosts, listed in `config.rs` | Aliases answered with HTTP 308 to the origin; the canonical host is excluded. Legacy `qed.so` API and MCP routes remain direct |
 | `QED_AI_TRAINING` | | `disallow` adds training crawlers to robots.txt |
 | `QED_MCP_REGISTRY_AUTH` | | The line served at `/.well-known/mcp-registry-auth` |
 | `QED_IP_SALT` | derived from `QED_SECRET` | Salt for the hashed address stored with a submission |
@@ -262,7 +262,7 @@ of a successful native publication smoke on that cluster.
 
 ```sh
 QED_SHOTS=$(mktemp -d)
-python3 -I crates/qed-web/tests/e2e/check_site.py https://qed.so "$QED_SHOTS" \
+python3 -I crates/qed-web/tests/e2e/check_site.py https://qedsquare.com "$QED_SHOTS" \
   node_modules/axe-core/axe.min.js --production --release "$QED_RELEASE_ID"
 ```
 

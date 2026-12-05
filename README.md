@@ -1,9 +1,9 @@
 # QED ∎
 
-[QED](https://qed.so) is a registry of proofs verified in Lean.
+[QED](https://qedsquare.com) is a registry of proofs verified in Lean.
 Find a theorem and see its exact statement, the axioms it uses and the run that checked it.
 
-[Search the registry](https://qed.so/search) · [Submit a project](https://qed.so/submit) · [Verification log](https://qed.so/log)
+[Search the registry](https://qedsquare.com/search) · [Submit a project](https://qedsquare.com/submit) · [Verification log](https://qedsquare.com/log)
 
 ## What QED verifies
 
@@ -14,22 +14,22 @@ axioms each theorem depends on. QED puts attestations in an append-only log and 
 The checked claim is the Lean statement on the record. When you cite a result, use the theorem
 record and its source revision. Use the verification link to cite the specific run.
 
-See [how verification works](docs/verification.md) and [how to repeat a run](https://qed.so/witness).
+See [how verification works](docs/verification.md) and [how to repeat a run](https://qedsquare.com/witness).
 
 ## Use QED from code
 
 The REST API and MCP server offer the same registry to programs and agents. Reads need no API key.
 
 ```sh
-curl -fsS 'https://qed.so/api/v1/theorems?q=prime&limit=5'
+curl -fsS 'https://qedsquare.com/api/v1/theorems?q=prime&limit=5'
 ```
 
 | Interface | Reference |
 | --- | --- |
-| CLI | [Download and submit a proof](https://qed.so/cli) |
-| REST API | [API guide](https://qed.so/api) · [OpenAPI schema](https://qed.so/api/openapi.json) |
-| MCP | [Connection instructions](https://qed.so/mcp) |
-| Bulk downloads | [Theorems and verification log](https://qed.so/data) |
+| CLI | [Download and submit a proof](https://qedsquare.com/cli) |
+| REST API | [API guide](https://qedsquare.com/api) · [OpenAPI schema](https://qedsquare.com/api/openapi.json) |
+| MCP | [Connection instructions](https://qedsquare.com/mcp) |
+| Bulk downloads | [Theorems and verification log](https://qedsquare.com/data) |
 
 ## Work on QED
 

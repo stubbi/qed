@@ -7,7 +7,7 @@ Follow its approved decisions. Treat sections marked open as subjects for iterat
 
 ## What QED is
 
-QED (`https://qed.so`) is the registry of record for Lean-verified results: mathematics, physics,
+QED (`https://qedsquare.com`) is the registry of record for Lean-verified results: mathematics, physics,
 computer science, anything that builds in Lean 4. Every entry on the site was verified by QED itself.
 A source's own claim that something compiles is never enough to list it.
 

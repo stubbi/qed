@@ -143,7 +143,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(settings.datacite.endpoint, DATACITE_TEST_ENDPOINT);
-        assert_eq!(settings.service.origin, "https://qed.so");
+        assert_eq!(settings.service.origin, "https://qedsquare.com");
         assert_eq!(settings.service.batch_size, 100);
         assert!(!format!("{settings:?}").contains("\"pw\""));
     }

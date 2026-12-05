@@ -115,7 +115,7 @@ const DESCRIPTION_TYPE: &[&str] = &[
 ];
 
 fn json_of(record: &qed_doi::EntryRecord, entry: &qed_doi::EntryRef) -> Value {
-    let mapped = datacite_attributes(DOI, "https://qed.so", entry, record).unwrap();
+    let mapped = datacite_attributes(DOI, "https://qedsquare.com", entry, record).unwrap();
     serde_json::to_value(&mapped.attributes).unwrap()
 }
 
@@ -215,7 +215,7 @@ fn theorem_record_is_exactly_this() {
         json!({
             "doi": DOI,
             "event": "publish",
-            "url": "https://qed.so/doi/10.82995/qed.2612.k7q2m",
+            "url": "https://qedsquare.com/doi/10.82995/qed.2612.k7q2m",
             "schemaVersion": "http://datacite.org/schema/kernel-4",
             "creators": [{"name": "QED", "nameType": "Organizational"}],
             "titles": [{"title": "QED verification of Nat.exists_infinite_primes in Mathlib"}],
@@ -324,7 +324,8 @@ fn a_conditional_entry_names_its_axioms() {
             )
     );
     record.extra_axioms.clear();
-    let err = datacite_attributes(DOI, "https://qed.so", &theorem_entry(), &record).unwrap_err();
+    let err =
+        datacite_attributes(DOI, "https://qedsquare.com", &theorem_entry(), &record).unwrap_err();
     assert_eq!(err.code(), "incomplete_record");
 }
 
@@ -337,8 +338,8 @@ fn nothing_unverified_gets_metadata() {
     ] {
         let mut record = theorem_record();
         record.status = status;
-        let err =
-            datacite_attributes(DOI, "https://qed.so", &theorem_entry(), &record).unwrap_err();
+        let err = datacite_attributes(DOI, "https://qedsquare.com", &theorem_entry(), &record)
+            .unwrap_err();
         assert_eq!(err.code(), "not_verified", "{status:?}");
         assert!(!err.next_step().is_empty());
     }
@@ -348,7 +349,8 @@ fn nothing_unverified_gets_metadata() {
 fn a_bad_paper_id_is_left_out_and_reported() {
     let mut record = theorem_record();
     record.papers.push(Paper::Arxiv("not-an-id".into()));
-    let mapped = datacite_attributes(DOI, "https://qed.so", &theorem_entry(), &record).unwrap();
+    let mapped =
+        datacite_attributes(DOI, "https://qedsquare.com", &theorem_entry(), &record).unwrap();
     assert_eq!(mapped.skipped.len(), 1);
     assert_eq!(mapped.skipped[0].code(), "not_an_arxiv_id");
     assert_eq!(mapped.attributes.related_identifiers.len(), 5);
@@ -370,12 +372,13 @@ fn incomplete_records_are_refused() {
     for (what, change) in cases {
         let mut record = theorem_record();
         change(&mut record);
-        let err = datacite_attributes(DOI, "https://qed.so", &entry, &record).unwrap_err();
+        let err = datacite_attributes(DOI, "https://qedsquare.com", &entry, &record).unwrap_err();
         assert_eq!(err.code(), "incomplete_record", "{what}");
     }
     let mut record = project_record();
     record.work.commit = "0".repeat(40);
-    let err = datacite_attributes(DOI, "https://qed.so", &project_entry(), &record).unwrap_err();
+    let err =
+        datacite_attributes(DOI, "https://qedsquare.com", &project_entry(), &record).unwrap_err();
     assert_eq!(
         err.code(),
         "incomplete_record",

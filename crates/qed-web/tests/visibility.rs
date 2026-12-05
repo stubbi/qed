@@ -250,9 +250,9 @@ async fn private_records_appear_nowhere() {
     }
     let index = a.get("/sitemap.xml").await;
     pages.extend(
-        links(&index.body, "https://qed.so/sitemaps/")
+        links(&index.body, "https://qedsquare.com/sitemaps/")
             .into_iter()
-            .map(|u| u.trim_start_matches("https://qed.so").to_string()),
+            .map(|u| u.trim_start_matches("https://qedsquare.com").to_string()),
     );
     for path in &pages {
         let r = a.get(path).await;

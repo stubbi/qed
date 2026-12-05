@@ -117,7 +117,7 @@ impl DataCite {
             .user_agent(concat!(
                 "qed-doi/",
                 env!("CARGO_PKG_VERSION"),
-                " (https://qed.so)"
+                " (https://qedsquare.com)"
             ))
             .build()
             .map_err(|e| DoiError::Config(format!("The HTTP client could not start: {e}")))?;

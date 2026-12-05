@@ -205,7 +205,7 @@ pub fn theorem_svg(
         "Verified by QED"
     };
     frame(&format!(
-        r#"{wm}<text x="80" y="150" font-family="IBM Plex Sans" font-weight="600" font-size="24" fill="{GREY}" letter-spacing="2">THEOREM IN {proj}</text>{name_svg}<text x="80" y="{sy}" font-family="JetBrains Mono" font-size="24" fill="{GREY}">{st}</text>{strip}<text x="80" y="600" font-family="IBM Plex Sans" font-weight="600" font-size="26" fill="{INK}">{status} on {date}</text><text x="1120" y="600" text-anchor="end" font-family="IBM Plex Sans" font-size="26" fill="{GREY}">qed.so</text>"#,
+        r#"{wm}<text x="80" y="150" font-family="IBM Plex Sans" font-weight="600" font-size="24" fill="{GREY}" letter-spacing="2">THEOREM IN {proj}</text>{name_svg}<text x="80" y="{sy}" font-family="JetBrains Mono" font-size="24" fill="{GREY}">{st}</text>{strip}<text x="80" y="600" font-family="IBM Plex Sans" font-weight="600" font-size="26" fill="{INK}">{status} on {date}</text><text x="1120" y="600" text-anchor="end" font-family="IBM Plex Sans" font-size="26" fill="{GREY}">qedsquare.com</text>"#,
         wm = wordmark(80.0, 92.0, 48.0),
         proj = esc(&project.to_uppercase()),
         sy = y + 8.0,
@@ -218,7 +218,7 @@ pub fn theorem_svg(
 /// A project's card.
 pub fn project_svg(name: &str, count: &str, commit: &str) -> String {
     frame(&format!(
-        r#"{wm}<text x="80" y="290" font-family="STIX Two Text" font-weight="600" font-size="80" fill="{INK}">{n}</text><text x="80" y="370" font-family="IBM Plex Sans" font-size="34" fill="{INK}">{c} verified theorems</text><text x="80" y="420" font-family="IBM Plex Sans" font-size="26" fill="{GREY}">{commit}</text><text x="80" y="600" font-family="IBM Plex Sans" font-size="26" fill="{GREY}">Each replayed through independent kernels by QED · qed.so</text>"#,
+        r#"{wm}<text x="80" y="290" font-family="STIX Two Text" font-weight="600" font-size="80" fill="{INK}">{n}</text><text x="80" y="370" font-family="IBM Plex Sans" font-size="34" fill="{INK}">{c} verified theorems</text><text x="80" y="420" font-family="IBM Plex Sans" font-size="26" fill="{GREY}">{commit}</text><text x="80" y="600" font-family="IBM Plex Sans" font-size="26" fill="{GREY}">Each replayed through independent kernels by QED · qedsquare.com</text>"#,
         wm = wordmark(80.0, 130.0, 60.0),
         n = esc(name),
         c = esc(count),

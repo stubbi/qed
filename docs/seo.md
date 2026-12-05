@@ -17,7 +17,7 @@ an unlisted theorem, and that the sitemaps hold exactly the listed theorems.
 ## Every page
 
 - `<title>` names the thing: `Nat.exists_infinite_primes · Mathlib · QED`.
-- `<link rel="canonical">` on the configured origin, `https://qed.so` in production. Query strings
+- `<link rel="canonical">` on the configured origin, `https://qedsquare.com` in production. Query strings
   that only filter or page are not canonical, except `?ns=` and `?module=` on a project.
 - A meta description from real content: the theorem's name, project, date of the run and the start
   of its Lean statement; a project's count and commit.
@@ -83,7 +83,7 @@ User-agent: *
 Allow: /
 Disallow: /internal/
 
-Sitemap: https://qed.so/sitemap.xml
+Sitemap: https://qedsquare.com/sitemap.xml
 ```
 
 `QED_AI_TRAINING=disallow` adds a `Disallow: /` group for GPTBot, ClaudeBot, Google-Extended,
@@ -92,9 +92,15 @@ owner decides whether to set it.
 
 ## Hosts
 
-`qed.show`, `www.qed.show` and `www.qed.so` answer every request with a 301 to the same path on
-`https://qed.so` (`QED_REDIRECT_HOSTS`). The ingress redirects first; the application is the
-fallback.
+`qedsquare.com` is the canonical host. `qedsquared.com`, `qedsquare.org`,
+`qedsquared.org`, `qed2.org`, `qed.so` and `qed.show`, with their `www` names,
+redirect to the same path and query on `https://qedsquare.com` with HTTP 308.
+The application owns these redirects (`QED_REDIRECT_HOSTS`); the ingress routes
+all names to it after the canonical-origin cutover.
+
+Existing clients keep direct access to `/api`, `/api/*` and `/mcp` on `qed.so`.
+The MCP Registry proof at `/.well-known/mcp-registry-auth` also stays on that
+host because the registry identity remains `so.qed/qed`.
 
 ## Speed
 

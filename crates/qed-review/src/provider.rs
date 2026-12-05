@@ -94,7 +94,7 @@ pub(crate) fn client(config: &HttpConfig) -> Result<reqwest::Client, ReviewError
         .user_agent(concat!(
             "qed-review/",
             env!("CARGO_PKG_VERSION"),
-            " (https://qed.so)"
+            " (https://qedsquare.com)"
         ))
         .build()
         .map_err(|e| ReviewError::Config(format!("The HTTP client could not start: {e}")))

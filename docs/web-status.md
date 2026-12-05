@@ -17,7 +17,7 @@ engine.
   (`Organization` and `BreadcrumbList` site-wide, `SoftwareSourceCode` on theorems, `Dataset` on
   `/data`), a sitemap index with id-range shards, Atom feeds, Open Graph images rendered with resvg
   and cached, `/llms.txt`, OpenSearch, IndexNow key file and hook, `qed.show` answering 301 to
-  `qed.so`, and one switch (`QED_AI_TRAINING=disallow`) for AI training crawlers.
+  `qedsquare.com`, and one switch (`QED_AI_TRAINING=disallow`) for AI training crawlers.
 - REST API `/api/v1` with an OpenAPI 3.1 document at `/api/openapi.json`, JSON errors with
   `code`, `message` and `next`, keyset cursors, rate limits with `RateLimit-*` headers, CORS for
   GET. MCP at `/mcp` (streamable HTTP, stateless) with twelve annotated tools, each with an output schema, resources for theorem

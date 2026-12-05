@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, call, patch
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / "crates/qed-web/tests/e2e/check_site.py"
-ORIGIN = "https://qed.so"
+ORIGIN = "https://qedsquare.com"
 RELEASE = "00000000-0000-4000-8000-000000000001"
 
 

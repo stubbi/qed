@@ -52,7 +52,7 @@ mode.add_argument("--account-flow", action="store_true",
                   help="create one disposable account and test account forms on a held deployment")
 parser.add_argument("--allow-http-loopback", action="store_true")
 parser.add_argument("--loopback-tls-port", type=int,
-                    help="map https://qed.so to this unprivileged loopback bridge port")
+                    help="map the approved QED origin to this unprivileged loopback bridge port")
 parser.add_argument("--loopback-tls-spki",
                     help="one base64 SHA-256 SPKI fingerprint from the loopback bridge")
 parser.add_argument("--token-file", type=Path)
@@ -74,16 +74,16 @@ chrome_args = ["--no-sandbox"]
 if loopback_tls:
     if (
         not private_mode
-        or base != "https://qed.so"
+        or base not in {"https://qedsquare.com", "https://qed.so"}
         or args.allow_http_loopback
         or args.loopback_tls_port is None
         or not 1024 <= args.loopback_tls_port <= 65535
         or not re.fullmatch(r"[A-Za-z0-9+/]{43}=", args.loopback_tls_spki or "")
     ):
-        parser.error("held TLS requires private mode, https://qed.so, a loopback port and exactly one SPKI fingerprint")
+        parser.error("held TLS requires private mode, an approved QED origin, a loopback port and exactly one SPKI fingerprint")
     chrome_args += [
         "--no-proxy-server",
-        f"--host-resolver-rules=MAP qed.so 127.0.0.1:{args.loopback_tls_port}",
+        f"--host-resolver-rules=MAP {urllib.parse.urlsplit(base).hostname} 127.0.0.1:{args.loopback_tls_port}",
         f"--ignore-certificate-errors-spki-list={args.loopback_tls_spki}",
     ]
 if private_mode or args.production:
@@ -442,7 +442,7 @@ def new_browser_context(browser, **options):
         # The same listener refuses other hosts and plaintext proxy requests.
         options["proxy"] = {
             "server": f"http://127.0.0.1:{args.loopback_tls_port}",
-            "bypass": "qed.so",
+            "bypass": urllib.parse.urlsplit(base).hostname,
         }
     return browser.new_context(**options)
 

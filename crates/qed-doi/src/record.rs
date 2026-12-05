@@ -295,7 +295,7 @@ pub struct Mapped {
     pub skipped: Vec<DoiError>,
 }
 
-/// `https://qed.so/doi/10.82995/qed.2612.k7q2m`: where every QED DOI resolves (ADR 0002).
+/// `https://qedsquare.com/doi/10.82995/qed.2612.k7q2m`: where every QED DOI resolves (ADR 0002).
 pub fn landing_url(origin: &str, doi: &str) -> String {
     format!("{}/doi/{doi}", origin.trim_end_matches('/'))
 }

@@ -1,6 +1,6 @@
 # REST API
 
-Everything the site shows is JSON under `https://qed.so/api/v1`. Reads need no key. The OpenAPI 3.1
+Everything the site shows is JSON under `https://qedsquare.com/api/v1`. Reads need no key. The OpenAPI 3.1
 document is served at `/api/openapi.json`. Its schemas are generated from the types the handlers
 serialize (`crates/qed-web/src/responses.rs`). `crates/qed-web/tests/site.rs` fails when the
 document and the router disagree, and `crates/qed-web/tests/openapi.rs` fails when an answer of a
@@ -28,7 +28,7 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/fields` | Field and area ids with counts |
 | `POST /api/v1/submissions` | Retired repository upload. Returns `410 submission_retired` with the native upload path |
 | `GET /api/v1/submissions/{id}` | Where a submission stands, its runs, what it listed, and what a run checked but did not list, with the reason |
-| `POST /api/v1/check` | One Lean file checked by PISA, on a server that runs a Lean checker. QED does not list or log the result. qed.so runs none at launch: it answers 503 `not_available` (see PISA below) |
+| `POST /api/v1/check` | One Lean file checked by PISA, on a server that runs a Lean checker. QED does not list or log the result. qedsquare.com runs none at launch: it answers 503 `not_available` (see PISA below) |
 | `POST /api/v1/witness-runs` | A signed witness run (`qed.witness-run/v1`). `201` with the agreement; `422 unknown_witness` (the error's `next` says how to register a key) or `refused`; `409 duplicate` |
 | `GET /api/v1/status` | Database, PISA, queue, workers, candidates and the log head |
 | `GET /api/v1/version` | The version and commit the server was built from, and the images the deployment runs |
@@ -245,7 +245,7 @@ checker, and nothing offers what it would do:
 - `/api.md` marks `POST /api/v1/check` as not available;
 - `GET /api/v1/status` says `"pisa": {"status": "not configured"}`.
 
-qed.so runs no Lean checker at launch (ADR 0003: `qed-verify` is the only path to a verdict).
+qedsquare.com runs no Lean checker at launch (ADR 0003: `qed-verify` is the only path to a verdict).
 
 ```console
 $ curl -s -X POST http://127.0.0.1:8791/api/v1/check -H 'content-type: application/json' \

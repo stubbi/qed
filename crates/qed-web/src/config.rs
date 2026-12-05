@@ -2,10 +2,27 @@
 
 use std::net::SocketAddr;
 
+const PUBLIC_HOSTS: &[&str] = &[
+    "qedsquare.com",
+    "www.qedsquare.com",
+    "qedsquared.com",
+    "www.qedsquared.com",
+    "qedsquare.org",
+    "www.qedsquare.org",
+    "qedsquared.org",
+    "www.qedsquared.org",
+    "qed2.org",
+    "www.qed2.org",
+    "qed.so",
+    "www.qed.so",
+    "qed.show",
+    "www.qed.show",
+];
+
 /// Where the site runs and what it may talk to.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// The canonical origin, `https://qed.so` in production. No trailing slash.
+    /// The canonical origin, `https://qedsquare.com` in production. No trailing slash.
     pub origin: String,
     /// The canonical host, taken from `origin`.
     pub host: String,
@@ -59,8 +76,11 @@ pub const DEV_LOG_KEY_SEED: [u8; 32] = *b"qed dev fixture key, not secret!";
 impl Config {
     /// The public origin, from `QED_BASE_URL`, without a trailing slash.
     pub fn origin_from_env() -> String {
-        std::env::var("QED_BASE_URL")
-            .ok()
+        Self::public_origin(std::env::var("QED_BASE_URL").ok())
+    }
+
+    fn public_origin(value: Option<String>) -> String {
+        value
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "http://127.0.0.1:8791".into())
             .trim_end_matches('/')
@@ -69,16 +89,18 @@ impl Config {
 
     /// Read the configuration from the environment.
     pub fn from_env() -> anyhow::Result<Config> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        let origin = Config::origin_from_env();
-        // The canonical origin is production whatever QED_ENV says: it refuses fixtures and the
-        // development log key.
-        let production =
-            var("QED_ENV").is_some_and(|v| v == "production") || origin == "https://qed.so";
-        let host = url::Url::parse(&origin)?
-            .host_str()
-            .unwrap_or("qed.so")
-            .to_string();
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> anyhow::Result<Config> {
+        let var = |k: &str| lookup(k).filter(|v| !v.trim().is_empty());
+        let origin = Self::public_origin(var("QED_BASE_URL"));
+        let url = url::Url::parse(&origin)?;
+        let host = url.host_str().unwrap_or("qedsquare.com").to_string();
+        // Every public QED host refuses development fixtures and the development log key,
+        // including the retained domains when QED_ENV is absent.
+        let production = var("QED_ENV").is_some_and(|v| v == "production")
+            || PUBLIC_HOSTS.contains(&host.as_str());
         let bind: SocketAddr = var("QED_HTTP")
             .unwrap_or_else(|| "127.0.0.1:8791".into())
             .parse()?;
@@ -118,7 +140,7 @@ impl Config {
             log_keys.push((DEV_LOG_KEY_ID.to_string(), dev.verifying_key().to_bytes()));
         }
         let redirect_hosts = var("QED_REDIRECT_HOSTS")
-            .unwrap_or_else(|| "qed.show,www.qed.show,www.qed.so".into())
+            .unwrap_or_else(|| PUBLIC_HOSTS.join(","))
             .split(',')
             .map(|h| h.trim().to_ascii_lowercase())
             .filter(|h| !h.is_empty())
@@ -159,8 +181,8 @@ impl Config {
     pub fn for_tests(database_url: &str) -> Config {
         let dev = ed25519_dalek::SigningKey::from_bytes(&DEV_LOG_KEY_SEED);
         Config {
-            origin: "https://qed.so".into(),
-            host: "qed.so".into(),
+            origin: "https://qedsquare.com".into(),
+            host: "qedsquare.com".into(),
             bind: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
             metrics_bind: None,
             database_url: database_url.into(),
@@ -170,11 +192,10 @@ impl Config {
             indexnow_key: Some("0123456789abcdef0123456789abcdef".into()),
             indexnow_enabled: false,
             internal_token: Some("test-internal-token".into()),
-            redirect_hosts: vec![
-                "qed.show".into(),
-                "www.qed.show".into(),
-                "www.qed.so".into(),
-            ],
+            redirect_hosts: PUBLIC_HOSTS
+                .iter()
+                .map(|host| (*host).to_string())
+                .collect(),
             trust_proxy: true,
             ip_salt: "test".into(),
             repo_url: "https://github.com/stubbi/qed".into(),
@@ -185,5 +206,37 @@ impl Config {
     /// An absolute URL on the canonical origin.
     pub fn url(&self, path: &str) -> String {
         format!("{}{}", self.origin, path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_origins_require_production_secrets_and_never_add_the_fixture_key() {
+        for origin in [
+            "https://qedsquare.com",
+            "https://QEDSQUARE.COM:443/",
+            "https://qed.so",
+        ] {
+            let lookup = |name: &str| (name == "QED_BASE_URL").then(|| origin.to_string());
+            let error = Config::from_lookup(lookup).expect_err("public origins require a secret");
+            assert!(
+                error.to_string().contains("QED_SECRET"),
+                "{origin}: {error}"
+            );
+            let lookup = |name: &str| match name {
+                "QED_BASE_URL" => Some(origin.to_string()),
+                "QED_SECRET" => Some("test-secret".into()),
+                _ => None,
+            };
+            let config = Config::from_lookup(lookup).expect("production configuration");
+            assert!(config.production, "{origin}");
+            assert!(config.log_keys.iter().all(|(id, _)| id != DEV_LOG_KEY_ID));
+        }
+        let config = Config::from_lookup(|_| None).expect("development configuration");
+        assert!(!config.production);
+        assert!(config.log_keys.iter().any(|(id, _)| id == DEV_LOG_KEY_ID));
     }
 }

@@ -111,7 +111,7 @@ and preserve the current selection after switching between graph and list.
 
 ## Hosted commands
 
-[Download the QED CLI](https://qed.so/cli) for Linux, macOS or Windows. Downloading and
+[Download the QED CLI](https://qedsquare.com/cli) for Linux, macOS or Windows. Downloading and
 running it needs no Git installation, checkout or GitHub account. `qed import` uses
 local Git and `qed check` uses local Elan.
 

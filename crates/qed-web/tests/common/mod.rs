@@ -73,10 +73,13 @@ impl App {
         headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> Resp {
-        let mut b = Request::builder()
-            .method(method)
-            .uri(uri)
-            .header(header::HOST, "qed.so");
+        let mut b = Request::builder().method(method).uri(uri);
+        if !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+        {
+            b = b.header(header::HOST, "qedsquare.com");
+        }
         for (k, v) in headers {
             b = b.header(*k, *v);
         }
@@ -197,7 +200,7 @@ pub fn check_head(path: &str, r: &Resp, indexable: bool) {
     );
     let canonical = attr(html, "<link rel=\"canonical\" href=\"").unwrap_or("");
     assert!(
-        canonical.starts_with("https://qed.so/"),
+        canonical.starts_with("https://qedsquare.com/"),
         "{path} has canonical {canonical:?}"
     );
     let desc = attr(html, "<meta name=\"description\" content=\"").unwrap_or("");

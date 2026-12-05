@@ -155,7 +155,10 @@ async fn the_site_the_api_and_mcp() {
 
     // Sitemaps list only listed theorems, and robots.txt points at them.
     let r = a.get("/robots.txt").await;
-    assert!(r.body.contains("Sitemap: https://qed.so/sitemap.xml"));
+    assert!(
+        r.body
+            .contains("Sitemap: https://qedsquare.com/sitemap.xml")
+    );
     let r = a.get("/sitemap.xml").await;
     assert!(r.body.contains("/sitemaps/theorems-1.xml"));
     let r = a.get("/sitemaps/theorems-1.xml").await;
@@ -200,19 +203,19 @@ async fn the_site_the_api_and_mcp() {
     let r = a.get("/server.json").await;
     let v: serde_json::Value = serde_json::from_str(&r.body).expect("server.json");
     assert_eq!(v["name"], "so.qed/qed");
-    assert_eq!(v["remotes"][0]["url"], "https://qed.so/mcp");
+    assert_eq!(v["remotes"][0]["url"], "https://qedsquare.com/mcp");
 
-    // qed.show redirects permanently to qed.so.
+    // qed.show redirects permanently to qedsquare.com.
     let req = Request::builder()
         .uri("/t/mathlib/Nat.exists_infinite_primes?x=1")
         .header(header::HOST, "qed.show")
         .body(Body::empty())
         .expect("request");
     let resp = a.router.clone().oneshot(req).await.expect("response");
-    assert_eq!(resp.status(), StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(resp.status(), StatusCode::PERMANENT_REDIRECT);
     assert_eq!(
         resp.headers()[header::LOCATION],
-        "https://qed.so/t/mathlib/Nat.exists_infinite_primes?x=1"
+        "https://qedsquare.com/t/mathlib/Nat.exists_infinite_primes?x=1"
     );
 
     // The REST API.
@@ -497,7 +500,7 @@ async fn the_site_the_api_and_mcp() {
         v["result"]["structuredContent"]["error"]["code"],
         "not_found"
     );
-    let r = mcp(r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"https://qed.so/t/mathlib/Nat.exists_infinite_primes"}}"#).await;
+    let r = mcp(r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"https://qedsquare.com/t/mathlib/Nat.exists_infinite_primes"}}"#).await;
     assert!(
         r.body.contains("# Nat.exists_infinite_primes"),
         "{}",

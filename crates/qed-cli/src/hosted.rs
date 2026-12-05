@@ -132,7 +132,7 @@ fn endpoint(server: &str, parts: &[&str]) -> Result<Url> {
             && url.path() == "/"
             && url.query().is_none()
             && url.fragment().is_none(),
-        "give the QED server origin, such as https://qed.so"
+        "give the QED server origin, such as https://qedsquare.com"
     );
     url.path_segments_mut()
         .map_err(|()| anyhow!("the QED server has no URL path"))?
@@ -200,13 +200,22 @@ mod tests {
     #[test]
     fn release_references_are_scoped_to_the_configured_origin() -> Result<()> {
         let id = "77b095ac-87dc-412f-b717-4d5e984480de";
-        assert_eq!(release_id("https://qed.so", id)?, id);
+        assert_eq!(release_id("https://qedsquare.com", id)?, id);
         assert_eq!(
-            release_id("https://qed.so", &format!("https://qed.so/r/{id}"))?,
+            release_id(
+                "https://qedsquare.com",
+                &format!("https://qedsquare.com/r/{id}")
+            )?,
             id
         );
-        assert!(release_id("https://qed.so", &format!("https://example.com/r/{id}")).is_err());
-        assert!(endpoint("http://qed.so", &["native"]).is_err());
+        assert!(
+            release_id(
+                "https://qedsquare.com",
+                &format!("https://example.com/r/{id}")
+            )
+            .is_err()
+        );
+        assert!(endpoint("http://qedsquare.com", &["native"]).is_err());
         assert!(endpoint("http://127.0.0.1:8791", &["native"]).is_ok());
         Ok(())
     }

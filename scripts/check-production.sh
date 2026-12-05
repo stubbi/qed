@@ -16,7 +16,7 @@
 
 set -euo pipefail
 
-SITE="${SITE:-https://qed.so}"
+SITE="${SITE:-https://qedsquare.com}"
 LAG_MINUTES="${LAG_MINUTES:-60}"
 QED_PRODUCTION="${QED_PRODUCTION:-held}"
 now="${NOW:-$(date -u +%s)}"

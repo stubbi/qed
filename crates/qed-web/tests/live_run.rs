@@ -145,7 +145,7 @@ async fn a_live_run_is_finished_only_once_recorded() {
         .clone()
         .oneshot(
             Request::get(format!("/v/{run}/events"))
-                .header(header::HOST, "qed.so")
+                .header(header::HOST, "qedsquare.com")
                 .body(Body::empty())
                 .expect("request"),
         )
