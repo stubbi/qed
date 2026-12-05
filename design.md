@@ -318,11 +318,14 @@ a real database and covers fixture exclusion, native navigation, metadata and as
 The stills are the first visible frame of the pinned renderer, paused through its existing
 controller with the foreground hidden. Capture each reference below at display densities
 1, 1.5 and 2 without downsampling. Encode with `cwebp -q 78 -m 6`.
-The browser requests only one of the 18 files; the selected file is 44–560 KB.
+The browser requests only one of the 27 files; the selected file is 28–560 KB.
 
 | Geometry | Reference in CSS pixels |
 | --- | --- |
 | Mobile | 430 × 932 |
+| Compact mobile | 480 × 720 |
+| Narrow landscape | 600 × 450 |
+| Wide narrow landscape | 600 × 360 |
 | Desktop | 1440 × 900 |
 | Tall desktop | 1600 × 1000 |
 | Wide | 1600 × 900 |
@@ -339,7 +342,7 @@ Playwright and Chrome to check the visible field with and without the renderer. 
 samples the upper background band, compares the spatial luminance profile of the
 still with the first live frame, verifies that only the selected still downloads, and
 checks keyboard focus. It includes ordinary, Retina, fractional-density, mobile,
-portrait tablet and ultrawide viewports. The copper hero keeps its dark surface in either system appearance.
+portrait tablet, narrow landscape and ultrawide viewports. The copper hero keeps its dark surface in either system appearance.
 
 ## Maintaining this reference
 

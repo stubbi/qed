@@ -112,12 +112,20 @@ def check(browser, url, out, width, height, dpr, theme, fallback):
           return {
             source: image.currentSrc,
             downloaded: performance.getEntriesByType('resource')
-              .filter(r => /milky-way-(desktop|mobile|wide|ultrawide)(-tall)?(-1_5x|-2x)?\./.test(r.name))
+              .filter(r => /milky-way-(desktop|mobile|wide|ultrawide)(-tall|-compact|-landscape|-wide)?(-1_5x|-2x)?\./.test(r.name))
               .map(r => r.name)
           };
         }""")
         if mobile:
-            variant = "mobile"
+            aspect = width / height
+            if aspect >= 1.5:
+                variant = "mobile-wide"
+            elif aspect >= 1:
+                variant = "mobile-landscape"
+            elif aspect >= 11 / 20:
+                variant = "mobile-compact"
+            else:
+                variant = "mobile"
         elif width / height >= 2:
             variant = "ultrawide"
         else:
@@ -172,7 +180,8 @@ def main():
         try:
             for width, height, dpr in ((390, 844, 1), (390, 844, 3), (1280, 800, 1),
                                        (1512, 982, 2), (1440, 900, 1.5), (1440, 810, 2),
-                                       (1920, 1080, 1), (1920, 800, 1), (768, 1024, 2)):
+                                       (1920, 1080, 1), (1920, 800, 1), (768, 1024, 2),
+                                       (360, 640, 2), (600, 450, 2), (568, 320, 2)):
                 for theme in ("light", "dark"):
                     profiles = [check(browser, args.base_url.rstrip("/") + "/", args.out,
                                       width, height, dpr, theme, fallback)

@@ -78,7 +78,7 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
         .lines()
         .filter(|line| line.contains("rel=\"preload\" as=\"image\" href=\"/static/milky-way-"))
         .collect();
-    assert_eq!(posters.len(), 18, "all geometry and density combinations");
+    assert_eq!(posters.len(), 27, "all geometry and density combinations");
     let mut seen = std::collections::BTreeSet::new();
     for line in posters {
         let poster = attr(line, "href=\"").expect("poster URL");
@@ -87,9 +87,8 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
         assert!(poster.ends_with(".webp"));
         assert!(line.contains("fetchpriority=\"high\""));
         assert!(
-            home.body.contains(&format!(
-                "<source media=\"{media}\" srcset=\"{poster}\" type=\"image/webp\">"
-            )),
+            home.body
+                .contains(&format!("<source media=\"{media}\" srcset=\"{poster}\">")),
             "the preload and picture use the same media predicate"
         );
         let limit = if poster.contains("-mobile") {

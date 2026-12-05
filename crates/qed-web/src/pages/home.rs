@@ -35,7 +35,16 @@ fn hero_posters(st: &Shared) -> Vec<HeroPoster> {
     // device pixel ratio at two. Select one still near the actual viewport
     // height, aspect ratio and render density, without downloading the others.
     let geometries = [
-        ("(width < 640px)", "mobile"),
+        ("(width < 640px) and (aspect-ratio < 11/20)", "mobile"),
+        (
+            "(width < 640px) and (11/20 <= aspect-ratio < 1/1)",
+            "mobile-compact",
+        ),
+        (
+            "(width < 640px) and (1/1 <= aspect-ratio < 3/2)",
+            "mobile-landscape",
+        ),
+        ("(width < 640px) and (aspect-ratio >= 3/2)", "mobile-wide"),
         ("(width >= 640px) and (aspect-ratio >= 2/1)", "ultrawide"),
         (
             "(width >= 640px) and (aspect-ratio < 5/3) and (height < 950px)",
