@@ -13,7 +13,7 @@ class BuildCache(unittest.TestCase):
     def setUp(self):
         self.s = Scratch()
         self.addCleanup(self.s.close)
-        self.head = self.s.commit({"deploy/web/Dockerfile": "FROM scratch"})
+        self.head = self.s.commit({f"deploy/{image}/Dockerfile": "FROM scratch" for image in ("web", "worker", "verify")})
         self.tag = f"main-20261205000000-{self.head[:7]}"
         self.bin = self.s.dir / "bin"
         self.bin.mkdir()
@@ -29,9 +29,9 @@ class BuildCache(unittest.TestCase):
                     "GITHUB_EVENT_NAME": "push", "ACTIONS_RUNTIME_TOKEN": "synthetic-token",
                     "ACTIONS_RESULTS_URL": "https://results-receiver.actions.githubusercontent.com/"}
 
-    def build(self, mode="load", **env):
+    def build(self, mode="load", image="web", **env):
         self.log.write_text("")
-        result = subprocess.run(["bash", str(ROOT / "scripts/build-image.sh"), "web", self.head, self.tag, mode],
+        result = subprocess.run(["bash", str(ROOT / "scripts/build-image.sh"), image, self.head, self.tag, mode],
                                 cwd=self.s.repo, env={**self.env, **env}, capture_output=True, text=True)
         return result, [json.loads(line) for line in self.log.read_text().splitlines()]
 
@@ -49,6 +49,23 @@ class BuildCache(unittest.TestCase):
             result, calls = self.build(**{missing: ""})
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn("--cache-from", calls[0])
+
+    def test_cached_runtime_epoch_is_fixed_across_source_revisions(self):
+        for change in ("first", "second"):
+            self.head = self.s.commit({"web/style.css": change})
+            self.tag = f"main-20261205000000-{self.head[:7]}"
+            for image in ("web", "worker"):
+                result, calls = self.build(image=image)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                epochs = [arg for arg in calls[0] if arg.startswith("SOURCE_DATE_EPOCH=")]
+                self.assertEqual(epochs, ["SOURCE_DATE_EPOCH=0"], "A per-commit epoch invalidates Docker WORKDIR and dependency layers")
+
+    def test_verifier_keeps_its_commit_epoch(self):
+        result, calls = self.build(image="verify")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        epoch = self.s.git("show", "-s", "--format=%ct", self.head)
+        self.assertIn(f"SOURCE_DATE_EPOCH={epoch}", calls[0])
+        self.assertNotIn("--cache-from", calls[0])
 
     def test_only_a_main_push_in_this_repository_can_export(self):
         for changed in ({"GITHUB_EVENT_NAME": "pull_request"}, {"GITHUB_EVENT_NAME": "workflow_run"},
