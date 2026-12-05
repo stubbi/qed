@@ -12,7 +12,7 @@ The product and engineering rules in [AGENTS.md](AGENTS.md) still apply.
 
 | Area | Status | Decision |
 | --- | --- | --- |
-| Identity | Established | QED followed by the solid end-of-proof square |
+| Identity | Selected | QED with the stronger end-of-proof square (study C); compact Q and square |
 | Hero background | Approved | The actual Milky Way component, with its original composition and motion |
 | Background colour | Approved | Original copper palette |
 | Search hierarchy | Selected | Registry layout; a prominent search field below one title |
@@ -23,6 +23,7 @@ The product and engineering rules in [AGENTS.md](AGENTS.md) still apply.
 | Footer | Approved | About and GitHub, inside the hero viewport |
 | Result counter | Approved | Exact grouped count below search; label verified Lean results |
 | Search examples | Approved | Whole phrases fade and drift; pause during interaction |
+| About opening | Approved | Building a foundation for science; accessible and reproducible research as the guiding belief |
 | Design beyond the hero | Open | Further iteration required |
 | Production integration | Implemented | Server-rendered page, separate self-hosted decorative module; ADR 0010 |
 
@@ -38,6 +39,13 @@ Particles are decorative. They do not represent records, verdicts or the size of
 
 Use the word QED followed by a solid square. Follow the square's specific uses in
 [AGENTS.md](AGENTS.md#brand). Keep verification marks legible over every surface.
+
+The selected wordmark uses STIX Two Text at weight 600 with a baseline-aligned square.
+At 28 px lettering, the square is 11 px on each side and the gap is 5 px. Scale these
+proportions together. The compact mark is Q followed by the same end-of-proof sign on a
+black square background. Use it for favicons, app icons and compact avatars. Keep the
+full wordmark wherever it remains readable. The small-size cutoff and print minimum
+remain open pending physical proofing.
 
 ## Hero background
 
@@ -92,7 +100,7 @@ Keep the existing font pairing, using the files in `web/static/fonts`.
 
 | Role | Typeface | Hero treatment |
 | --- | --- | --- |
-| QED mark | STIX Two Text | 600, 28 px; 7 px gap before a 9 px solid square |
+| QED mark | STIX Two Text | 600, 28 px; 5 px gap before an 11 px solid square |
 | Hero title | IBM Plex Sans | 600, up to 64 px; 1.08 line height; tracking −0.045 em |
 | Navigation | IBM Plex Sans | 400, 13 px desktop; 12 px narrow screens |
 | Search input | IBM Plex Sans | 400, 20 px desktop; 16 px narrow screens |
@@ -130,6 +138,51 @@ scientific registry throughout.
 The selected [Registry hero](web/templates/home.html) uses **The proof registry**.
 There is no eyebrow or explanatory hero paragraph. The search field and the short count line
 carry the remaining information.
+
+### Brand voice and editorial standard
+
+Write from the perspective of the people who do the research. Their proofs belong to their
+projects. They choose when to publish a checked revision, and other researchers can return to
+that revision and reproduce its verification. QED keeps the record. The story should reflect
+this model of contribution and reuse; avoid describing QED primarily as a collector of other
+people's repositories.
+
+The brand rests on the belief that research depends on accessibility and reproducibility.
+Use the founder's own language where it expresses that belief. Give the reader enough context
+for its importance to be clear, without manufacturing a dramatic story or a grand promise.
+
+AI-written prose often relies on abstract nouns, repeated sentence structures and unnecessary
+clauses. For each copy pass:
+
+- Put a person or a specific thing at the centre of the sentence. Prefer a verb that says what
+  happens to a noun that describes the process in abstract terms.
+- Give each sentence a reason to be there. Cut repeated assurances, generic conclusions,
+  decorative headings and explanatory phrases that add no fact.
+- Let the subject determine the rhythm. Do not force every paragraph into the same structure or
+  every section into a slogan followed by an explanation.
+- Use a real example when it helps the reader understand the work. Keep technical terms when
+  they are necessary. Never invent an anecdote, testimonial or claim to make the writing sound
+  more human.
+- Read the copy aloud. It should sound like a careful researcher or founder speaking about work
+  they know. The approved opening sets the register for the rest of the site.
+
+Apply the writing rules in [AGENTS.md](AGENTS.md#writing) throughout. The aim is to write with
+specificity and a recognizable voice, not to satisfy a particular AI detection score.
+The editorial guidance draws on [Reinhart et al., 2025](https://doi.org/10.1073/pnas.2422455122)
+and [GOV.UK's clear language guidance](https://guidance.publishing.service.gov.uk/writing-to-gov-uk-standards/tone-of-voice/clear-language/).
+
+### About opening
+
+The approved opening of the [About page](web/templates/about.html) is:
+
+> Building a foundation for science.
+>
+> Research depends on the ability to access and reproduce the work of others. That principle must hold in the age of machine-made proofs. We are building QED as a public record of verified results in Lean.
+
+Use “a foundation” to express the ambition of QED as part of scientific infrastructure.
+The shared belief is that research depends on access and reproducibility. Keep the language
+close to that conviction. The section index underlines the section in view. It follows scrolling and native fragment links.
+The links remain usable without JavaScript.
 
 ### Header and footer
 

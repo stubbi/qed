@@ -50,6 +50,46 @@
   initCopy(document);
   initFind(document);
 
+  // Keep the section index in step with reading position. Native links work without this.
+  var index = $("[data-section-index]");
+  if (index) {
+    var sections = all('a[href^="#"]', index).map(function (link) {
+      return { link: link, heading: document.getElementById(link.hash.slice(1)) };
+    }).filter(function (section) { return section.heading; });
+    var current = -1, pending = false;
+    var update = function () {
+      pending = false;
+      var next = 0, limit = Math.min(120, window.innerHeight / 3);
+      sections.forEach(function (section, i) {
+        if (section.heading.getBoundingClientRect().top <= limit) next = i;
+      });
+      // The last heading might never reach the reading line in a tall window.
+      var end = document.documentElement.scrollHeight;
+      if (end > window.innerHeight && window.scrollY + window.innerHeight >= end - 2)
+        next = sections.length - 1;
+      if (next === current) return;
+      current = next;
+      sections.forEach(function (section, i) {
+        if (i === current) section.link.setAttribute("aria-current", "location");
+        else section.link.removeAttribute("aria-current");
+      });
+    };
+    var schedule = function () {
+      if (pending) return;
+      pending = true;
+      window.requestAnimationFrame(update);
+    };
+    if (sections.length) {
+      window.addEventListener("scroll", schedule, { passive: true });
+      window.addEventListener("resize", schedule);
+      window.addEventListener("hashchange", schedule);
+      window.addEventListener("pageshow", schedule);
+      document.addEventListener("toggle", schedule, true);
+      if (document.fonts) document.fonts.ready.then(schedule);
+      update();
+    }
+  }
+
   // Open the step a line anchor points into (#step-4-L120).
   var m = location.hash.match(/^#step-(\d+)(-L\d+)?$/);
   if (m) {

@@ -71,12 +71,13 @@ pub fn render(svg: &str, w: u32, h: u32) -> Option<Vec<u8>> {
 }
 
 fn wordmark(x: f32, y: f32, size: f32) -> String {
-    let w = size * 0.42;
-    let h = size * 0.6;
+    // The selected STIX wordmark has a 5px gap and an 11px square at 28px.
+    let square = size * 11.0 / 28.0;
+    let gap = size * 5.0 / 28.0;
     format!(
-        r#"<text x="{x}" y="{y}" font-family="STIX Two Text" font-weight="600" font-size="{size}" fill="{INK}">QED</text><rect x="{rx}" y="{ry}" width="{w}" height="{h}" fill="{INK}"/>"#,
-        rx = x + size * 2.02,
-        ry = y - h
+        r#"<text x="{x}" y="{y}" font-family="STIX Two Text" font-weight="600" font-size="{size}" fill="{INK}">QED</text><rect x="{rx}" y="{ry}" width="{square}" height="{square}" fill="{INK}"/>"#,
+        rx = x + size * 2.144 + gap,
+        ry = y - square
     )
 }
 
@@ -226,11 +227,9 @@ pub fn project_svg(name: &str, count: &str, commit: &str) -> String {
     ))
 }
 
-/// The app icon: the mark on paper.
+/// The app icon uses the same compact artwork as the SVG favicon.
 pub fn icon_svg() -> String {
-    format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><rect width="512" height="512" rx="96" fill="{PAPER}"/><rect x="176" y="112" width="160" height="288" fill="{INK}"/></svg>"#
-    )
+    include_str!("../../../web/static/favicon.svg").to_owned()
 }
 
 fn png(bytes: Arc<Vec<u8>>, max_age: u32) -> Response {
