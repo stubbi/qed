@@ -1,7 +1,7 @@
 {% extends "layout.html" %}
 {% block extra_head %}
 {% for poster in posters -%}
-<link rel="preload" as="image" href="{{ poster.url }}" media="{{ poster.media }}" fetchpriority="high">
+<link rel="preload" as="image" imagesrcset="{{ poster.srcset }}" media="{{ poster.media }}" fetchpriority="high">
 {% endfor -%}
 <link rel="modulepreload" href="{{ background_js }}" fetchpriority="low">
 {% endblock %}
@@ -12,7 +12,7 @@
   <button class="qs-pause" type="button" aria-label="Pause animations" hidden>Pause</button>
   <picture class="qs-poster" aria-hidden="true">
     {% for poster in posters -%}
-    <source media="{{ poster.media }}" srcset="{{ poster.url }}">
+    <source media="{{ poster.media }}" srcset="{{ poster.srcset }}">
     {% endfor -%}
     <img src="{{ poster_desktop }}" alt="" width="1440" height="900" fetchpriority="high">
   </picture>

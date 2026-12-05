@@ -27,56 +27,60 @@ pub struct Home {
 
 struct HeroPoster {
     media: String,
-    url: String,
+    srcset: String,
 }
 
 fn hero_posters(st: &Shared) -> Vec<HeroPoster> {
-    // The original renderer has a constant vertical field of view, and caps
-    // device pixel ratio at two. Select one still near the actual viewport
-    // height, aspect ratio and render density, without downloading the others.
-    let geometries = [
-        ("(width < 640px) and (aspect-ratio < 11/20)", "mobile"),
-        (
-            "(width < 640px) and (11/20 <= aspect-ratio < 1/1)",
-            "mobile-compact",
-        ),
-        (
-            "(width < 640px) and (1/1 <= aspect-ratio < 3/2)",
-            "mobile-landscape",
-        ),
-        ("(width < 640px) and (aspect-ratio >= 3/2)", "mobile-wide"),
-        ("(width >= 640px) and (aspect-ratio >= 2/1)", "ultrawide"),
-        (
-            "(width >= 640px) and (aspect-ratio < 5/3) and (height < 950px)",
-            "desktop",
-        ),
-        (
-            "(width >= 640px) and (aspect-ratio < 5/3) and (height >= 950px)",
-            "desktop-tall",
-        ),
-        (
-            "(width >= 640px) and (5/3 <= aspect-ratio < 2/1) and (height < 950px)",
-            "wide",
-        ),
-        (
-            "(width >= 640px) and (5/3 <= aspect-ratio < 2/1) and (height >= 950px)",
-            "wide-tall",
-        ),
-    ];
-    let densities = [
-        ("(resolution < 1.25dppx)", ""),
-        ("(1.25dppx <= resolution < 1.75dppx)", "-1_5x"),
-        ("(resolution >= 1.75dppx)", "-2x"),
-    ];
-    geometries
-        .into_iter()
-        .flat_map(|(geometry, variant)| {
-            densities.map(move |(density, suffix)| HeroPoster {
-                media: format!("{geometry} and {density}"),
-                url: st.assets.url(&format!("milky-way-{variant}{suffix}.webp")),
-            })
-        })
-        .collect()
+    // The original renderer has a constant vertical field of view, fixed
+    // particle sizes, and a render density capped at two. Match all three.
+    let mut posters = Vec::new();
+    let mut add = |media: String, variant: String| {
+        let url = |suffix: &str| st.assets.url(&format!("milky-way-{variant}{suffix}.webp"));
+        posters.push(HeroPoster {
+            media,
+            srcset: format!("{} 1x, {} 1.5x, {} 2x", url(""), url("-1_5x"), url("-2x")),
+        });
+    };
+    for (aspect, variant) in [
+        ("(aspect-ratio < 11/20)", "mobile"),
+        ("(11/20 <= aspect-ratio < 1/1)", "mobile-compact"),
+        ("(1/1 <= aspect-ratio < 3/2)", "mobile-landscape"),
+        ("(aspect-ratio >= 3/2)", "mobile-wide"),
+    ] {
+        add(format!("(width < 640px) and {aspect}"), variant.into());
+    }
+    for (aspect, family) in [
+        ("(aspect-ratio < 5/3)", "desktop"),
+        ("(5/3 <= aspect-ratio < 2/1)", "wide"),
+        ("(aspect-ratio >= 2/1)", "ultrawide"),
+    ] {
+        for (height, suffix) in [
+            ("(height < 570px)", "-short"),
+            ("(570px <= height < 750px)", "-medium"),
+        ] {
+            add(
+                format!("(width >= 640px) and {aspect} and {height}"),
+                format!("{family}{suffix}"),
+            );
+        }
+        if family == "ultrawide" {
+            add(
+                format!("(width >= 640px) and {aspect} and (height >= 750px)"),
+                family.into(),
+            );
+        } else {
+            for (height, suffix) in [
+                ("(750px <= height < 950px)", ""),
+                ("(height >= 950px)", "-tall"),
+            ] {
+                add(
+                    format!("(width >= 640px) and {aspect} and {height}"),
+                    format!("{family}{suffix}"),
+                );
+            }
+        }
+    }
+    posters
 }
 
 pub async fn get(State(st): State<Shared>, headers: HeaderMap) -> Response {

@@ -313,23 +313,29 @@ a real database and covers fixture exclusion, native navigation, metadata and as
 | Decorative renderer | 450,000 bytes with gzip |
 | Desktop still at 1× | 260,000 bytes |
 | Desktop still at 1.5× or 2× | 600,000 bytes |
-| Mobile still | 120,000 bytes |
+| Mobile still | 140,000 bytes |
 
 The stills are the first visible frame of the pinned renderer, paused through its existing
 controller with the foreground hidden. Capture each reference below at display densities
 1, 1.5 and 2 without downsampling. Encode with `cwebp -q 78 -m 6`.
-The browser requests only one of the 27 files; the selected file is 28–560 KB.
+The browser requests only one of the 45 files; the selected file is 28–560 KB.
 
 | Geometry | Reference in CSS pixels |
 | --- | --- |
-| Mobile | 430 × 932 |
-| Compact mobile | 480 × 720 |
+| Mobile | 480 × 870 |
+| Compact mobile | 600 × 600 |
 | Narrow landscape | 600 × 450 |
 | Wide narrow landscape | 600 × 360 |
+| Short desktop | 720 × 450 |
+| Medium desktop | 1040 × 650 |
 | Desktop | 1440 × 900 |
 | Tall desktop | 1600 × 1000 |
+| Short wide | 800 × 450 |
+| Medium wide | 1156 × 650 |
 | Wide | 1600 × 900 |
 | Tall wide | 1920 × 1080 |
+| Short ultrawide | 1080 × 450 |
+| Medium ultrawide | 1560 × 650 |
 | Ultrawide | 2160 × 900 |
 
 The still uses the same palette and camera framing. A single capture at arbitrary

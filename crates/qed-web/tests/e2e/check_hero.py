@@ -112,7 +112,7 @@ def check(browser, url, out, width, height, dpr, theme, fallback):
           return {
             source: image.currentSrc,
             downloaded: performance.getEntriesByType('resource')
-              .filter(r => /milky-way-(desktop|mobile|wide|ultrawide)(-tall|-compact|-landscape|-wide)?(-1_5x|-2x)?\./.test(r.name))
+              .filter(r => /milky-way-(desktop|mobile|wide|ultrawide)(-tall|-compact|-landscape|-wide|-short|-medium)?(-1_5x|-2x)?\./.test(r.name))
               .map(r => r.name)
           };
         }""")
@@ -126,11 +126,13 @@ def check(browser, url, out, width, height, dpr, theme, fallback):
                 variant = "mobile-compact"
             else:
                 variant = "mobile"
-        elif width / height >= 2:
-            variant = "ultrawide"
         else:
-            variant = "wide" if width / height >= 5 / 3 else "desktop"
-            if height >= 950:
+            variant = "ultrawide" if width / height >= 2 else "wide" if width / height >= 5 / 3 else "desktop"
+            if height < 570:
+                variant += "-short"
+            elif height < 750:
+                variant += "-medium"
+            elif height >= 950 and variant != "ultrawide":
                 variant += "-tall"
         if dpr >= 1.75:
             variant += "-2x"
@@ -181,7 +183,9 @@ def main():
             for width, height, dpr in ((390, 844, 1), (390, 844, 3), (1280, 800, 1),
                                        (1512, 982, 2), (1440, 900, 1.5), (1440, 810, 2),
                                        (1920, 1080, 1), (1920, 800, 1), (768, 1024, 2),
-                                       (360, 640, 2), (600, 450, 2), (568, 320, 2)):
+                                       (360, 640, 2), (600, 450, 2), (568, 320, 2),
+                                       (430, 800, 2), (600, 610, 2), (640, 400, 2),
+                                       (800, 500, 2), (1000, 625, 2), (1080, 450, 1.5)):
                 for theme in ("light", "dark"):
                     profiles = [check(browser, args.base_url.rstrip("/") + "/", args.out,
                                       width, height, dpr, theme, fallback)
