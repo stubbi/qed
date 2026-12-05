@@ -167,19 +167,32 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+      actions: read # proves that the ancestor baseline passed the complete CI contract
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      - name: Decide whether image inputs changed
+        id: inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          IMAGE: ${{ matrix.image }}
+        run: scripts/ci-image.sh "$IMAGE" "$SHA" "$BASE_SHA"
 
       - name: Make room for the verify image
-        if: matrix.image == 'verify'
+        if: steps.inputs.outputs.build == 'true' && matrix.image == 'verify'
         run: scripts/free-runner-disk.sh
 
       - name: Install buildx with the pinned BuildKit
+        if: steps.inputs.outputs.build == 'true'
         run: scripts/install-ci-tools.sh buildx
 
       - name: Build and check the image
+        if: steps.inputs.outputs.build == 'true'
         env:
           IMAGE: ${{ matrix.image }}
           SHA: ${{ github.sha }}

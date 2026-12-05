@@ -26,6 +26,14 @@ FEWER = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
 
 # (what it weakens, file, text, replacement, test module that must fail)
 MUTATIONS = [
+    ("an unchanged image is reused without proving the main CI jobs", "scripts/ci-image.sh",
+     'length == 0\' <<<"$jobs"', 'length >= 0\' <<<"$jobs"', "test_image_scope"),
+    ("a shared change takes the web-only image path", "scripts/web-change.py",
+     'name.startswith(("web/", "crates/qed-web/"))',
+     'name.startswith(("web/", "crates/qed-web/", "crates/qed-core/"))', "test_image_scope"),
+    ("CI chooses image inputs against the head instead of the PR base", CI,
+     '${{ github.event.pull_request.base.sha || github.event.before }}',
+     '${{ github.sha }}', "test_image_scope"),
     # Actions minutes
     ("the merge train polls every ten minutes again", TRAIN,
      "    - cron: '41 */6 * * *'\n", "    - cron: '*/10 * * * *'\n", "test_actions_budget"),
