@@ -67,31 +67,22 @@ pub async fn cli(State(st): State<Shared>) -> Response {
 pub struct AboutPage {
     pub meta: Meta,
     pub chrome: Chrome,
-    pub origin: String,
     pub repo_url: String,
-    pub listed: String,
 }
 
 pub async fn about(State(st): State<Shared>) -> Response {
-    let listed = st
-        .counts()
-        .await
-        .map(|c| c.verified + c.conditional)
-        .unwrap_or(0);
     let meta = Meta::new(
         &st,
         "/about",
         "About QED",
-        "What QED is, what a verification checks and what it does not, how statuses and kernels are shown, where the theorems come from and under which licences, and answers to common questions.",
+        "Publish verified Lean results on QED, read the source and evidence for a revision, and reproduce its verification.",
     );
     let meta = meta.ld(serde_json::json!({"@context": "https://schema.org", "@type": "AboutPage", "name": "About QED", "url": st.cfg.url("/about")}));
     html(
         &AboutPage {
             meta,
             chrome: Chrome::new(&st, "about", vec![]),
-            origin: st.cfg.origin.clone(),
             repo_url: st.cfg.repo_url.clone(),
-            listed: util::plural(listed, "theorem is", "theorems are"),
         },
         None,
     )
@@ -366,7 +357,7 @@ pub async fn page_markdown(
     let o = &st.cfg.origin;
     let body = match page.as_str() {
         "about.md" => format!(
-            "# About QED\n\nQED lists Lean theorems that QED verified itself. A source's own report that a proof compiles is never enough.\n\n## What a verification checks\n\n1. Sandboxed build of the project at one commit, with no network during the build.\n2. Export of the compiled environment with lean4export.\n3. Replay of every declaration through independent kernels. On Lean 4.36 and later, six kernels count: Lean default, Lean paranoid, nanoda, lean4lean, con-leche, con-ron. On Lean 4.33.1, Lean 4.33.1's own kernel and lean4lean count, and the Lean 4.36 kernels run as advisory kernels. Each theorem record's kernel_verdicts says which kernels counted.\n4. Axioms of each theorem. Anything beyond propext, Classical.choice and Quot.sound makes it conditional.\n5. For a challenge and a solution, comparator checks the statements and definitions are unchanged.\n\n## What it does not check\n\nWhether a Lean statement means what its authors say in words. Docstrings are shown as the author's.\n\nMore: {o}/about\n"
+            "# About QED\n\nResearch depends on the ability to access and reproduce the work of others. That principle must hold in the age of machine-made proofs. We are building QED as a public record of verified results in Lean.\n\n## Projects and releases\n\nFor projects created on QED, authors choose which checked revisions to publish. Drafts stay private. A published revision has a stable URL and retains the exact source and verification evidence. A collection release can refer to results from several projects. QED also checks public repositories and automatically lists the results that pass.\n\n## What a verification checks\n\n1. QED builds the exact source revision under its recorded toolchain, without network access during the build.\n2. lean4export writes the compiled environment.\n3. Independent kernels re-check declarations. On Lean 4.36 and later, six kernels count: Lean default, Lean paranoid, nanoda, lean4lean, con-leche and con-ron. On Lean 4.33.1, Lean's own kernel and lean4lean count; the Lean 4.36 kernels are advisory. The verification record identifies which kernels counted.\n4. QED records the axioms each theorem uses. A passing result is conditional if it depends on axioms beyond propext, Classical.choice or Quot.sound.\n5. For challenge and solution pairs, comparator checks that the statements and definitions they use stay the same.\n\n## The statement\n\nQED's verdict applies to the exact Lean statement under its listed assumptions. Readers must decide whether a formal statement expresses a claim in a paper. Author descriptions and model opinions remain separate.\n\n## Reuse\n\nA published revision provides its source and evidence. If QED later withdraws its verification, the release retains its source and original evidence and is no longer listed. Cite the exact revision or theorem URL. The log records sealed attestations. Private runs are logged by their hashes only. The log page explains how to check the records independently.\n\nMore: {o}/about\n"
         ),
         "api.md" => {
             let mut md = format!(

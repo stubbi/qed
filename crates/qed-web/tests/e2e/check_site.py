@@ -335,6 +335,43 @@ def check_home_safe_areas(page, label):
           root.querySelector('.qs-skip').blur();
         }""", {"properties": properties, "previous": previous})
 
+def check_about_contents(page, label):
+    """The section index follows reading position and native navigation."""
+    expected = "projects"
+
+    def current(section):
+        nonlocal expected
+        expected = section
+        page.wait_for_function("""id => {
+          const links = document.querySelectorAll('.qa-contents a[aria-current="location"]');
+          return links.length === 1 && links[0].hash === '#' + id &&
+            getComputedStyle(links[0]).textDecorationLine.includes('underline');
+        }""", arg=section, timeout=3000)
+
+    try:
+        page.evaluate("() => { document.activeElement?.blur(); scrollTo(0, 0); }")
+        current("projects")
+        page.evaluate("() => document.getElementById('reading').scrollIntoView()")
+        current("reading")
+        page.evaluate("() => document.getElementById('checks').scrollIntoView()")
+        current("checks")
+        page.evaluate("() => scrollTo(0, document.documentElement.scrollHeight)")
+        current("faq")
+        page.goto(page.url.split("#")[0] + "#not")
+        current("not")
+        page.evaluate('''() => document.querySelector('.qa-contents a[href="#log"]').focus()''')
+        page.keyboard.press("Enter")
+        current("log")
+    except BrowserError:
+        failures.append(f"{label}: section index did not highlight {expected}")
+    finally:
+        page.evaluate("""() => {
+          history.replaceState(null, '', location.pathname);
+          document.activeElement?.blur();
+          scrollTo(0, 0);
+        }""")
+
+
 def check_page(page, name, width, theme, *, mask=(), stretch=True):
     label = f"{name} {width} {theme}"
     page.screenshot(path=os.path.join(out, f"{name}_{width}_{theme}.png"),
@@ -371,6 +408,8 @@ def check_page(page, name, width, theme, *, mask=(), stretch=True):
             failures.append(f"{label}: axe {violation}")
     if name == "home" and width in (390, 1280):
         check_home_safe_areas(page, label)
+    if name == "about" and width in (390, 1280):
+        check_about_contents(page, label)
     if stretch and width <= 390:
         wide = page.evaluate(STRETCH, LONG)
         if wide > 0:

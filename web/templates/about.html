@@ -1,64 +1,151 @@
 {% extends "layout.html" %}
-{% block main %}
-<div class="layout">
-<article class="prose" aria-labelledby="h-about">
-  <h1 id="h-about">About QED</h1>
-  <p class="lead mt"><b>QED.</b> A registry of Lean theorems that QED verified itself. A source's own report that a proof compiles is never enough to list it. QED fetches the project, builds it, exports what Lean compiled and replays every declaration through independent kernels. Each run is sealed in a public, hash-chained log. {{ listed }} listed today.<span class="end" aria-hidden="true"></span></p>
+{% block body_class %}about-page{% endblock %}
+{% block body %}
+<div id="qed-about">
+  <a class="qa-skip" href="#main">Skip to content</a>
+  <header class="qa-header qa-gutter">
+    <a class="qa-brand" href="/" aria-label="QED home">QED<span class="qa-square" aria-hidden="true"></span></a>
+    <nav aria-label="Main"><a href="/explore">Explore</a><a href="/connect">Connect your agent</a><a href="/auth">Sign in</a></nav>
+  </header>
+  <main id="main" tabindex="-1">
+    <header class="qa-intro qa-gutter">
+      <p class="qa-label">About QED</p>
+      <h1>Building a foundation<br class="qa-title-break"> for science.</h1>
+      <p class="qa-lead">Research depends on the ability to access and reproduce the work of others. That principle must hold in the age of machine-made proofs. We are building QED as a public record of verified results in Lean.</p>
+      <a class="qa-intro-link" href="#projects">How QED works <span aria-hidden="true">↓</span></a>
+    </header>
 
-  <h2 id="checks">What a verification checks</h2>
-  <ol>
-    <li><b>Sandboxed build.</b> The project is fetched at one commit. Lake resolves its dependencies from the manifest, with network access only to the git hosts. Packages are built from source: QED fetches no build cache, and it refuses a repository that holds compiled files. The build itself has no network, runs as an unprivileged user under gVisor and bubblewrap, and has limits on CPU, memory, time and disk.</li>
-    <li><b>Export.</b> <code>lean4export</code> writes the compiled environment of each module, as Lean's import loads it. On Lean 4.36 and later, every kernel reads the export, never the build's output. On Lean 4.33.1, the kernels that count read the compiled modules, as the next item says.</li>
-    <li><b>Kernel replay.</b> Independent kernels re-check every declaration, each in its own sandbox. Which kernels count depends on the Lean version. On Lean 4.36 and later, six kernels check the export and all six count: Lean's kernel, Lean's kernel in paranoid mode, nanoda, lean4lean, con-leche and con-ron. On Lean 4.33.1, two kernels count: Lean 4.33.1's own kernel and lean4lean built for that version. Without a library, they load the project's modules as Lean's import does and re-check every declaration loaded, Lean's own included. With Mathlib, they re-check every module the run built, on top of the library's modules, which QED built from source. Before that, QED refuses a module whose list of names does not match its list of declarations. The kernels from Lean 4.36 also run there as advisory kernels: the page shows their verdicts, and they do not decide the result. A kernel that crashes or runs out of time or memory gives no verdict, and the theorem is not listed. A kernel that declines an axiom it does not support is shown as declined; the theorem can then be listed only as conditional. con-leche and con-ron decline the axiom that <code>native_decide</code> adds: <code>Lean.ofReduceBool</code> before Lean 4.36, and from Lean 4.36 one axiom per use, named after the theorem, such as <code>Foo.bar._native.native_decide.ax_1_1</code>. That axiom states the result of a decision procedure that Lean's compiler compiled and ran, so the proof trusts the compiler.</li>
-    <li><b>Axioms.</b> For each theorem, every axiom it rests on. <code>propext</code>, <code>Classical.choice</code> and <code>Quot.sound</code> are standard. Any other axiom is listed on the theorem's page and the theorem is marked conditional.</li>
-    <li><b>Pairs.</b> For a challenge and a solution, comparator checks that the solution proves each challenge theorem with the same statement, and that the definitions those statements use are unchanged.</li>
-  </ol>
-  <p>The worker trusts the kernels' exit codes and Lean's own reader of compiled files, which writes the export and loads what the Lean 4.33.1 kernels check. On Lean 4.33.1 with Mathlib, it also trusts the library's modules, which QED built from source and replays once per environment. It records the image digest of every component it ran.</p>
+    <div class="qa-document qa-gutter">
+      <nav class="qa-contents" aria-label="On this page" data-section-index>
+        <p class="qa-label">On this page</p>
+        <a href="#projects">Projects and releases</a>
+        <a href="#checks">Verification</a>
+        <a href="#not">The statement</a>
+        <a href="#reading">Using a result</a>
+        <a href="#log">Reproducing a check</a>
+        <a href="#licences">Sources and credit</a>
+        <a href="#faq">Using QED</a>
+      </nav>
 
-  <h2 id="not">What it does not check</h2>
-  <p>The Lean statement is the claim. QED shows exactly what Lean checked. It does not judge whether a formal statement means what its authors, a paper or a problem list say in words, and no page on this site says that it does. Docstrings and titles are shown as the author's.</p>
-  <p>QED also does not judge whether a result is new or important, and it does not review who gets credit. Credit is what the project records.</p>
+      <div class="qa-sections">
+        <section class="qa-section" aria-labelledby="projects">
+          <h2 id="projects">Projects and releases</h2>
+          <p>A project on QED can begin with one proof and grow into a library. Authors choose which checked revisions to publish. Until then, their drafts remain private.</p>
+          <p>A published revision has its own address. It contains the source that QED checked and the record of that run, so another researcher can return to the same version even after the project has changed.</p>
+          <p>Results from several projects can also belong to a single collection, such as the theorems associated with a paper. Each release of the collection fixes which revisions it contains.</p>
+          <p>QED also checks public repositories and automatically lists the results that pass.</p>
+        </section>
 
-  <h2 id="reading">How to read a theorem page</h2>
-  <ul>
-    <li><b>The mark.</b> The end-of-proof square follows the name QED. On a theorem page, one of them stands for each kernel of the run: <span class="strip" aria-hidden="true"><i class="k acc"></i></span> filled means the kernel accepted, <span class="strip" aria-hidden="true"><i class="k dec"></i></span> half filled means it declined an axiom it does not support, <span class="strip" aria-hidden="true"><i class="k nr"></i></span> outlined means it did not run, <span class="strip" aria-hidden="true"><i class="k rej"></i></span> struck means it rejected, and <span class="strip" aria-hidden="true"><i class="k nov"></i></span> barred means it gave no verdict. A short mark, <span class="strip" aria-hidden="true"><i class="k acc"></i><i class="k acc adv"></i></span> beside a full one, is an advisory kernel: QED runs it and shows its verdict, and the verdict does not decide. The list of kernels below the marks says which kernels counted.</li>
-    <li><b>Verified.</b> The latest run passed: every kernel that counts for its Lean version accepted, and the theorem uses only the three standard axioms.</li>
-    <li><b>Conditional.</b> The latest run passed, and the theorem uses an axiom beyond the standard three. The axiom is named on the page. Kernels that do not support such axioms decline them, and the page says which.</li>
-    <li><b>Not listed.</b> Runs that are waiting, failed or gave no verdict are not listed and are kept out of search engines. A submission's status page shows them.</li>
-    <li><b>Runs.</b> Every run that produced the theorem, newest first, each with its environment and its entry in the log.</li>
-  </ul>
+        <section class="qa-section" aria-labelledby="checks">
+          <h2 id="checks">How we check a proof</h2>
+          <p class="qa-section-lead">Before a result can appear in the registry, we check its source independently. The same procedure applies to work by people and by machines.</p>
+          <ol class="qa-process">
+            <li>
+              <div class="qa-step">
+                <h3>Build from source</h3>
+                <p>We build the exact source for the revision using its recorded Lean version. The dependency lock fixes which libraries a Lake project uses. The build runs without network access.</p>
+                <details class="qa-detail"><summary>Build isolation</summary><div>
+                  <p>For Lake builds, dependencies are fetched according to the manifest. Network access during fetching is restricted to git hosts. QED fetches no build cache and refuses repository imports that contain compiled files.</p>
+                  <p>The build runs as an unprivileged user under gVisor and bubblewrap. Limits apply to CPU, memory, time and disk usage.</p>
+                </div></details>
+              </div>
+            </li>
+            <li>
+              <div class="qa-step">
+                <h3>Export the Lean environment</h3>
+                <p><code>lean4export</code> writes the environment from each compiled module. It includes the declarations and definitions that Lean loaded.</p>
+                <details class="qa-detail"><summary>What the kernels read</summary><div>
+                  <p>On Lean 4.36 and later, every kernel reads the export. On Lean 4.33.1, the kernels that count load the compiled modules as Lean's import does.</p>
+                </div></details>
+              </div>
+            </li>
+            <li>
+              <div class="qa-step">
+                <h3>Check with independent kernels</h3>
+                <p>Several kernels re-check the declarations, each in a separate sandbox. Which verdicts count depends on the Lean version.</p>
+                <details class="qa-detail"><summary>Which kernels count</summary><div>
+                  <p>For Lean 4.36 and later, six kernels count: Lean's kernel, Lean's kernel in paranoid mode, nanoda, lean4lean, con-leche and con-ron.</p>
+                  <p>For Lean 4.33.1, Lean's own kernel and lean4lean built for that version count. Without a library, they re-check every declaration loaded, including Lean's own.</p>
+                  <p>With Mathlib, they re-check each module the run built, on top of library modules QED built from source and replays once per environment. Before replay, QED checks that the module's list of names matches its declarations.</p>
+                  <p>The Lean 4.36 kernels also run on Lean 4.33.1 exports in an advisory role. Their verdicts appear in the record and do not affect the result's status.</p>
+                  <p>If a kernel that counts crashes or runs out of time or memory, it gives no verdict and the result is not listed. A kernel may decline an axiom it does not support. The result can then be listed only as conditional.</p>
+                </div></details>
+              </div>
+            </li>
+            <li>
+              <div class="qa-step">
+                <h3>Record the axioms</h3>
+                <p>We record every axiom the theorem uses. For a verified result, every kernel that counts must accept the proof and the theorem must use only the standard axioms.</p>
+                <details class="qa-detail"><summary>Standard and additional axioms</summary><div>
+                  <p>The standard axioms are <code>propext</code>, <code>Classical.choice</code> and <code>Quot.sound</code>. If the run otherwise passes, the presence of any other axiom makes the result conditional. The page names those axioms.</p>
+                  <p>con-leche and con-ron decline the axiom added by <code>native_decide</code>. Before Lean 4.36 this axiom is <code>Lean.ofReduceBool</code>. From Lean 4.36, each use adds a named axiom, for example <code>Foo.bar._native.native_decide.ax_1_1</code>. The proof therefore relies on the result of a decision procedure compiled and run by Lean's compiler.</p>
+                </div></details>
+              </div>
+            </li>
+          </ol>
+          <p class="qa-note">For challenge and solution pairs, comparator also checks that the solution proves the same statements without changing the definitions they use.</p>
+          <details class="qa-detail qa-trust"><summary>What the verification trusts</summary><div>
+            <p>QED trusts the kernels' exit codes and Lean's reader of compiled files. For Lean 4.33.1 with Mathlib, it also trusts library modules that QED builds from source and replays once per environment. The run records the image digest of every component it used.</p>
+          </div></details>
+        </section>
 
-  <h2 id="log">The log</h2>
-  <p>Each run's attestation is appended to a log in which every entry names the hash of the entry before it. Every hour QED signs the newest hash with Ed25519 and records the signed head in Sigstore's Rekor. The <a href="/log">log page</a> gives the commands to check a head, its signature and the chain. Witnesses can repeat runs on their own machines and post signed results; the <a href="/witness">witness page</a> explains how.</p>
+        <section class="qa-section qa-statement" aria-labelledby="not">
+          <h2 id="not">The Lean statement is the claim.</h2>
+          <p>Read the statement in Lean before you rely on a result. The verdict applies to that statement under the listed axioms. If the author cites a paper, you still need to establish whether the Lean statement expresses the same claim.</p>
+          <p>Titles, descriptions and docstrings come from the author. Model reviews, where shown, are labelled as opinions and never change a verdict.</p>
+          <p>QED does not decide whether a result is new or important. Credit follows the project's own record.</p>
+        </section>
 
-  <h2 id="licences">Sources and licences</h2>
-  <p>Each theorem belongs to its project and keeps the project's licence, which its page names. The <a href="/s">sources page</a> lists where candidates come from. QED copies statements, docstrings and positions from the compiled export so that a page can show them. It does not copy proofs onto its pages; it links to them at the verified commit.</p>
-  <p>QED's own code is released under the Apache-2.0 licence at <a href="{{ repo_url }}">{{ repo_url }}</a>. The fonts are STIX Two Text, IBM Plex Sans and JetBrains Mono, each under the SIL Open Font License, served from this site.</p>
+        <section class="qa-section" aria-labelledby="reading">
+          <h2 id="reading">Using a result</h2>
+          <p>When you use someone's theorem in your own work, you need to know which version you are relying on. Its record identifies the statement, the axioms and the date on which QED checked it. The source and verification evidence are available from the record.</p>
+          <p>In a published QED project, you can follow the references from a theorem to other theorems in that revision. You can also see which results refer back to it.</p>
+          <dl class="qa-statuses">
+            <div><dt>Verified</dt><dd>Every kernel that counts accepted the proof. The theorem depends only on the standard axioms.</dd></div>
+            <div><dt>Conditional</dt><dd>The run passed with additional axioms. The record names them and shows any kernels that declined.</dd></div>
+            <div><dt>Not listed</dt><dd>Drafts of QED projects stay private until the author publishes them, even after a successful check. Queued or failed checks and checks without a verdict stay out of the registry and search engines.</dd></div>
+          </dl>
+          <div class="qa-marks">
+            <h3>Kernel verdicts</h3>
+            <p>Each square shows the outcome for one kernel.</p>
+            <dl class="qa-mark-key">
+              <div><dt><span class="strip" aria-hidden="true"><i class="k acc"></i></span> Accepted</dt><dd>The proof passed its check.</dd></div>
+              <div><dt><span class="strip" aria-hidden="true"><i class="k dec"></i></span> Declined</dt><dd>The kernel does not support an axiom used in the proof.</dd></div>
+              <div><dt><span class="strip" aria-hidden="true"><i class="k nr"></i></span> Did not run</dt><dd>No check was run.</dd></div>
+              <div><dt><span class="strip" aria-hidden="true"><i class="k rej"></i></span> Rejected</dt><dd>The proof failed its check.</dd></div>
+              <div><dt><span class="strip" aria-hidden="true"><i class="k nov"></i></span> No verdict</dt><dd>The check stopped without a decision.</dd></div>
+              <div><dt><span class="strip" aria-hidden="true"><i class="k acc adv"></i></span> Advisory</dt><dd>The shorter mark shows a verdict that does not count.</dd></div>
+            </dl>
+          </div>
+        </section>
 
-  <h2 id="faq">Questions</h2>
-  <h3>Does a listed theorem mean the conjecture is solved?</h3>
-  <p>It means Lean's kernels accepted a proof of the Lean statement on the page. Whether that statement says the same thing as the conjecture in words is a question for people. QED does not answer it.</p>
-  <h3>Who decides what is listed?</h3>
-  <p>The verification runs decide. Ingest, verification, listing and re-verification are automatic. A person may change QED's code, configuration and policy. No one edits a verdict.</p>
-  <h3>What happens when Lean or Mathlib changes?</h3>
-  <p>QED verifies each new release again. A theorem's page shows every run with the toolchain and library revisions it used. If a later run fails, the theorem stops being listed, and its earlier runs stay in the log.</p>
-  <h3>How do I cite a theorem?</h3>
-  <p>Each theorem page has a BibTeX entry and a plain-text citation. They name the project, the module, the commit and the verification.</p>
-  <h3>Can agents use QED?</h3>
-  <p>Yes. The <a href="/api">REST API</a> and the <a href="/mcp">MCP server</a> do what the site does, with errors that say what went wrong and what to do next. Every theorem page is also available as markdown.</p>
-</article>
-<aside class="rail" aria-label="On this page">
-  <section>
-    <h2 class="eyebrow">On this page</h2>
-    <ul class="links plain">
-      <li><a href="#checks">What a verification checks</a></li>
-      <li><a href="#not">What it does not check</a></li>
-      <li><a href="#reading">How to read a theorem page</a></li>
-      <li><a href="#log">The log</a></li>
-      <li><a href="#licences">Sources and licences</a></li>
-      <li><a href="#faq">Questions</a></li>
-    </ul>
-  </section>
-</aside>
+        <section class="qa-section" aria-labelledby="log">
+          <h2 id="log">Reproducing a check</h2>
+          <p>You can download a published revision and run the checks yourself. The verification record identifies the environment used. It remains available if a later check changes the result's status.</p>
+          <p>QED seals each run in an attestation and adds an entry to its log. Each entry names the hash of the one before it. For private runs, the log contains only hashes. QED signs the head with Ed25519 and records the signed head in Sigstore's Rekor.</p>
+          <p>The log page gives the commands to check the chain and signature. The witness page explains how to repeat a check on your own machine and record a signed result.</p>
+          <div class="qa-links"><a href="/log">Inspect the log <span aria-hidden="true">↗</span></a><a href="/witness">Run a witness <span aria-hidden="true">↗</span></a></div>
+        </section>
+
+        <section class="qa-section" aria-labelledby="licences">
+          <h2 id="licences">Sources and credit</h2>
+          <p>Authors can link their work to a paper and identify the theorem or section it formalizes. For a result imported from a repository, QED preserves the project's source, commit, credit and licence. Statements and docstrings come from the compiled export. The page links to the proof at the verified commit.</p>
+          <p>A published QED revision retains the submitted source. QED's own code is available under the Apache-2.0 licence. The site's fonts use the SIL Open Font License.</p>
+          <div class="qa-links"><a href="/s">Browse sources <span aria-hidden="true">↗</span></a><a href="{{ repo_url }}">Read the code <span aria-hidden="true">↗</span></a></div>
+        </section>
+
+        <section class="qa-section qa-faq" aria-labelledby="faq">
+          <h2 id="faq">Using QED</h2>
+          <details><summary>Who decides whether a result passes</summary><div><p>The checks determine the verdict. QED runs them automatically, including when a result is checked again. No one can edit a verdict by hand.</p></div></details>
+          <details><summary>When a later verification fails</summary><div><p>The result stops being listed. For a published QED revision, the release page shows that its verification has been withdrawn. Its original source and evidence remain available.</p></div></details>
+          <details><summary>Citing a result</summary><div><p>Use the link to the published theorem or revision you relied on. It identifies the version that was checked. Some theorem pages also provide BibTeX and plain-text citations.</p></div></details>
+          <details><summary>Using QED with an agent</summary><div><p>Agents can search published work, retrieve the evidence and work on their own projects through the <a href="/api">API</a> or <a href="/mcp">MCP server</a>. The same rules about verification and visibility apply.</p></div></details>
+        </section>
+        <a class="qa-back" href="/">Search the registry <span aria-hidden="true">→</span></a>
+      </div>
+    </div>
+  </main>
+  <footer class="qa-footer qa-gutter"><nav aria-label="Footer"><a href="/about" aria-current="page">About</a><a href="{{ chrome.repo_url }}">GitHub</a></nav><a href="#main">Back to top <span aria-hidden="true">↑</span></a></footer>
 </div>
+<script src="{{ chrome.js }}" defer></script>
 {% endblock %}
