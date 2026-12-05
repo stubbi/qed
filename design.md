@@ -152,7 +152,8 @@ footer navigation.
 
 Use the selected Registry arrangement: left-aligned title, search field, then the count line.
 The field is at most 760 px wide and 76 px tall, with 8 px internal padding. At narrow widths it
-is 68 px tall with 6 px padding. Keep 4.8% side gutters and respect device safe areas.
+is 68 px tall with 6 px padding. Keep 4.8% side gutters. Respect device safe areas on all
+four sides, including the header, focused skip link and footer in short windows.
 
 The page occupies `100svh`. Header, hero content and footer fit together without normal scrolling.
 Use smaller spacing in short windows. Preserve access to content under zoom; a very short viewport

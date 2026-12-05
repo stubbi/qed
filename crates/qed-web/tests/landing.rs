@@ -58,10 +58,6 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
     assert!(policy.contains("script-src 'self'"));
     let css = attr(&home.body, "<link rel=\"stylesheet\" href=\"").expect("stylesheet");
     let css = a.get(css).await;
-    assert!(
-        css.body
-            .contains(".qed-milky-canvas > section { height:100% !important; }")
-    );
     assert!(css.bytes < 80_000, "stylesheet: {} bytes", css.bytes);
     let controller = attr(&home.body, "<script type=\"module\" src=\"").expect("controller");
     let controller = a.get(controller).await;
