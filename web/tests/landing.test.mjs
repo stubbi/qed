@@ -13,11 +13,11 @@ async function mount(total,{reduced=false,initialFocus=false}={}){
     setAttribute(name,value){this[name]=value;},
     animate(){return {finished:Promise.resolve(),cancel(){}};}
   });
-  const root=make(),frame=make(),form=make(),input=make(),pause=make(),example=make(),qualifier=make(),digits=make();
+  const root=make(),frame=make(),form=make(),input=make(),submit=make(),pause=make(),example=make(),qualifier=make(),digits=make();
   input.value='';qualifier.dataset.verifiedCount=String(total);digits.textContent=String(total);
   frame.contentWindow={postMessage(data){messages.push(data);}};
   root.querySelector=selector=>({'iframe':frame,'form':form,'.qs-pause':pause,'.qs-example':example,'.qs-qualifier':qualifier})[selector];
-  form.querySelector=()=>input;form.contains=element=>element===input;
+  form.querySelector=()=>input;form.contains=element=>element===input||element===submit;
   qualifier.querySelector=()=>digits;
   const document={hidden:false,activeElement:initialFocus?input:null,getElementById:()=>root,addEventListener:(type,fn)=>events.set('document:'+type,fn)};
   const window={addEventListener:(type,fn)=>events.set('window:'+type,fn),postMessage(data){messages.push(data);},requestIdleCallback(){}};
@@ -41,7 +41,7 @@ async function mount(total,{reduced=false,initialFocus=false}={}){
   async function fire(element,type,event){element.events.get(type)?.(event);await flush();}
   function visible(value){intersection([{isIntersecting:value}]);}
   function ready(){events.get('window:message')({source:window,data:{type:'qed-milky-ready'}});}
-  return {root,form,input,pause,example,digits,media,document,messages,timers,events,visible,ready,advance,fire};
+  return {root,form,input,submit,pause,example,digits,media,document,messages,timers,events,visible,ready,advance,fire};
 }
 
 const hero=await mount(1234567);
@@ -99,4 +99,14 @@ const alreadyFocused=await mount(1234,{initialFocus:true});alreadyFocused.visibl
 assert.equal(alreadyFocused.messages.at(-1).paused,true,'Focus acquired before the module loads holds the scene');
 assert.equal(alreadyFocused.digits.textContent,'1,234');
 assert.equal(alreadyFocused.timers.size,0,'Early focus prevents example motion');
+const keyboard=await mount(1234,{initialFocus:true});keyboard.visible(true);keyboard.ready();
+keyboard.document.activeElement=keyboard.submit;
+await keyboard.fire(keyboard.form,'focusout');
+assert.equal(keyboard.messages.at(-1).paused,true,'Tabbing from input to Search keeps the scene held');
+assert.equal(keyboard.timers.size,0,'Moving within search does not restart hints');
+await keyboard.advance(5000);
+assert.equal(keyboard.example.textContent,'infinitely many primes','Keyboard navigation preserves the held hint');
+keyboard.document.activeElement=null;
+await keyboard.fire(keyboard.form,'focusout');
+assert.equal(keyboard.messages.at(-1).paused,false,'Leaving the whole search form resumes the scene');
 process.stdout.write('Registry hero keeps exact counts, user input, held motion, and reduced-motion behaviour.\n');
