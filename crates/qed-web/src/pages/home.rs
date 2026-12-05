@@ -21,8 +21,53 @@ pub struct Home {
     pub counted_at: String,
     pub landing_js: String,
     pub background_js: String,
-    pub poster_mobile: String,
+    posters: Vec<HeroPoster>,
     pub poster_desktop: String,
+}
+
+struct HeroPoster {
+    media: String,
+    url: String,
+}
+
+fn hero_posters(st: &Shared) -> Vec<HeroPoster> {
+    // The original renderer has a constant vertical field of view, and caps
+    // device pixel ratio at two. Select one still near the actual viewport
+    // height, aspect ratio and render density, without downloading the others.
+    let geometries = [
+        ("(width < 640px)", "mobile"),
+        ("(width >= 640px) and (aspect-ratio >= 2/1)", "ultrawide"),
+        (
+            "(width >= 640px) and (aspect-ratio < 5/3) and (height < 950px)",
+            "desktop",
+        ),
+        (
+            "(width >= 640px) and (aspect-ratio < 5/3) and (height >= 950px)",
+            "desktop-tall",
+        ),
+        (
+            "(width >= 640px) and (5/3 <= aspect-ratio < 2/1) and (height < 950px)",
+            "wide",
+        ),
+        (
+            "(width >= 640px) and (5/3 <= aspect-ratio < 2/1) and (height >= 950px)",
+            "wide-tall",
+        ),
+    ];
+    let densities = [
+        ("(resolution < 1.25dppx)", ""),
+        ("(1.25dppx <= resolution < 1.75dppx)", "-1_5x"),
+        ("(resolution >= 1.75dppx)", "-2x"),
+    ];
+    geometries
+        .into_iter()
+        .flat_map(|(geometry, variant)| {
+            densities.map(move |(density, suffix)| HeroPoster {
+                media: format!("{geometry} and {density}"),
+                url: st.assets.url(&format!("milky-way-{variant}{suffix}.webp")),
+            })
+        })
+        .collect()
 }
 
 pub async fn get(State(st): State<Shared>, headers: HeaderMap) -> Response {
@@ -72,7 +117,7 @@ async fn inner(st: &Shared, headers: &HeaderMap) -> PageResult {
         counted_at: c.counted_at.as_ref().map(util::rfc3339).unwrap_or_default(),
         landing_js: st.assets.url("landing.js"),
         background_js: st.assets.url("milky-way.js"),
-        poster_mobile: st.assets.url("milky-way-mobile.webp"),
+        posters: hero_posters(st),
         poster_desktop: st.assets.url("milky-way-desktop.webp"),
     };
     Ok(html(&page, None))

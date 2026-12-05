@@ -1,7 +1,8 @@
 {% extends "layout.html" %}
 {% block extra_head %}
-<link rel="preload" as="image" href="{{ poster_mobile }}" media="(width < 640px)" fetchpriority="high">
-<link rel="preload" as="image" href="{{ poster_desktop }}" media="(width >= 640px)" fetchpriority="high">
+{% for poster in posters %}
+<link rel="preload" as="image" href="{{ poster.url }}" media="{{ poster.media }}" fetchpriority="high">
+{% endfor %}
 <link rel="modulepreload" href="{{ background_js }}" fetchpriority="low">
 {% endblock %}
 {% block body_class %}home-page{% endblock %}
@@ -10,8 +11,10 @@
   <a class="qs-access qs-skip" href="#qs-registry-input">Skip to search</a>
   <button class="qs-pause" type="button" aria-label="Pause animations" hidden>Pause</button>
   <picture class="qs-poster" aria-hidden="true">
-    <source media="(width < 640px)" srcset="{{ poster_mobile }}" type="image/webp">
-    <img src="{{ poster_desktop }}" alt="" width="1280" height="800" fetchpriority="high">
+    {% for poster in posters %}
+    <source media="{{ poster.media }}" srcset="{{ poster.url }}" type="image/webp">
+    {% endfor %}
+    <img src="{{ poster_desktop }}" alt="" width="1440" height="900" fetchpriority="high">
   </picture>
   <div class="qs-field" id="qed-milky-root" aria-hidden="true"></div>
   <header class="qs-header">
