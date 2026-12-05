@@ -37,6 +37,17 @@ Dockerfiles, with the same pinned Rust image, directory and compiler flags in ev
 stage. Cargo verifies registry checksums. The crate archive's published SHA-256 is
 `ada7988681f22918824509059546e0f7bc937eef4f857e30e23d871fa2ef76fc`.
 Source copying and release-specific arguments follow the dependency layer.
+Web and worker use a fixed `SOURCE_DATE_EPOCH=0`. A commit-derived epoch changes
+Docker's `WORKDIR` cache key and invalidates dependency layers across revisions.
+The verifier retains its commit epoch. Image labels, embedded version and signatures
+still identify the exact commit and release tag. Both policies remain reproducible.
+The first measured repeat exposed this miss despite successful cache import; the
+fix follows [Docker's cache rules](https://docs.docker.com/build/cache/invalidation/).
+Cancel superseded CI on main as well as PRs. Its database and loaded images are
+ephemeral; interrupted cache exports are disposable. CI cannot reach production
+credentials or push packages. Keep state-changing publication and deployment jobs
+uncancelled. A superseded domain-change CI held the first optimized main run for
+almost five minutes before it was manually cancelled.
 
 Use GitHub's branch-scoped BuildKit cache service v2, one scope per web/worker
 image. This replaces the old prohibition on compiled caches. GitHub prevents main

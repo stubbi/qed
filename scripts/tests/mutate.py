@@ -26,6 +26,10 @@ FEWER = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
 
 # (what it weakens, file, text, replacement, test module that must fail)
 MUTATIONS = [
+    ("superseded main CI holds the queue", CI,
+     '  cancel-in-progress: true\n', "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n", "test_actions_budget"),
+    ("runtime dependency layers change their timestamp with every commit", "scripts/build-image.sh",
+     'epoch=0\n', 'epoch="$(git show -s --format=%ct "$commit")"\n', "test_build_cache"),
     ("the runtime action checkout no longer names the exact run", CI,
      '          ref: ${{ github.sha }}\n', '          ref: main\n', "test_build_cache"),
     ("a web manifest's shared feature changes skip worker validation", "scripts/web-change.py",

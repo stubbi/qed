@@ -105,6 +105,15 @@ class Cron(unittest.TestCase):
 
 
 class Budget(unittest.TestCase):
+    def test_new_main_ci_cancels_disposable_superseded_validation(self):
+        ci = yaml.safe_load((WORKFLOW_DIR / "ci.yaml").read_text())
+        self.assertEqual(ci["concurrency"], {
+            "group": "${{ github.workflow }}-${{ github.ref }}", "cancel-in-progress": True,
+        })
+        for job in ci["jobs"].values():
+            self.assertNotIn("environment", job, "cancellable CI must not reach production credentials")
+            self.assertNotEqual(job.get("permissions", {}).get("packages"), "write")
+
     def test_the_schedules_stay_within_the_budget(self):
         rows = scheduled_minutes()
         total = sum(r[3] for r in rows)
