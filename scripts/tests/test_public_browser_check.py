@@ -16,7 +16,7 @@ RELEASE = "00000000-0000-4000-8000-000000000001"
 
 
 class ProductionBrowserTest(unittest.TestCase):
-    def run_check(self, *, withdrawn=False, reject=None, search_link=True, options=()):
+    def run_check(self, *, withdrawn=False, reject=None, search_link=True, safe_area_failure=False, options=()):
         playwright = MagicMock()
         request = playwright.request.new_context.return_value
         reply = MagicMock()
@@ -35,6 +35,7 @@ class ProductionBrowserTest(unittest.TestCase):
         browser = playwright.chromium.launch.return_value
         context = browser.new_context.return_value
         page = context.new_page.return_value
+        page.viewport_size = {"width": 390, "height": 844}
         page.locator.return_value.count.return_value = int(search_link)
         visited = []
 
@@ -49,7 +50,11 @@ class ProductionBrowserTest(unittest.TestCase):
 
         page.goto.side_effect = goto
         def evaluate(code, *args):
+            if "const outside = targets.filter" in code:
+                return {"outside": ["Sign in"] if safe_area_failure else [], "scroll": False, "cropped": False}
             if args:
+                if isinstance(args[0], list):
+                    return [""] * len(args[0])
                 return 0
             if "scrollWidth" in code:
                 return {"overflow": 0, "small": [], "h1": 1}
@@ -108,6 +113,14 @@ class ProductionBrowserTest(unittest.TestCase):
         code, output, _, _ = self.run_check(search_link=False)
         self.assertEqual(code, 1)
         self.assertEqual(output.count("missing the exact published theorem link"), 4)
+
+    def test_cutout_failure_is_reported_in_both_window_heights(self):
+        code, output, _, playwright = self.run_check(safe_area_failure=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(output.count("safe-area layout at 844px"), 4)
+        self.assertEqual(output.count("safe-area layout at 480px"), 4)
+        page = playwright.chromium.launch.return_value.new_context.return_value.new_page.return_value
+        page.set_viewport_size.assert_any_call({"width": 390, "height": 480})
 
     def test_rejects_withdrawn_or_unlisted_evidence(self):
         for settings in ({"withdrawn": True}, {"options": ("--theorem", "Private")}):
