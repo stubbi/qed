@@ -77,8 +77,10 @@ fn release_id(server: &str, reference: &str) -> Result<String> {
     }
     let url = Url::parse(reference).context("give a release ID or its QED release URL")?;
     let base = Url::parse(server)?;
+    let retained = base.origin().ascii_serialization() == "https://qedsquare.com"
+        && url.origin().ascii_serialization() == "https://qed.so";
     ensure!(
-        url.origin() == base.origin()
+        (url.origin() == base.origin() || retained)
             && url.username().is_empty()
             && url.password().is_none()
             && url.query().is_none()
@@ -196,6 +198,23 @@ async fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_release_links_are_resolved_on_the_new_official_server_only() -> Result<()> {
+        let id = "77b095ac-87dc-412f-b717-4d5e984480de";
+        let reference = format!("https://qed.so/r/{id}");
+        assert_eq!(release_id("https://qedsquare.com", &reference)?, id);
+        assert!(release_id("https://example.com", &reference).is_err());
+        for prefix in [
+            "http://qed.so",
+            "https://qed.so:444",
+            "https://qed.so.example",
+            "https://user@qed.so",
+        ] {
+            assert!(release_id("https://qedsquare.com", &format!("{prefix}/r/{id}")).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn release_references_are_scoped_to_the_configured_origin() -> Result<()> {

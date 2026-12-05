@@ -388,6 +388,9 @@ async fn canonical_host(State(st): State<Shared>, req: Request, next: Next) -> R
         .map(|h| h.split(':').next().unwrap_or(h).to_ascii_lowercase());
     if let Some(h) = host
         && h != st.cfg.host
+        // During preparation the new home already serves HTTPS while the old origin is live.
+        // A cached permanent redirect back to qed.so would loop after the cutover.
+        && !(h == "qedsquare.com" && st.cfg.host == "qed.so")
         && st.cfg.redirect_hosts.iter().any(|r| r == &h)
     {
         let path = req.uri().path();

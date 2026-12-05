@@ -16,7 +16,7 @@ engine.
 - SEO: canonical URLs, titles that name the thing, descriptions from content, JSON-LD
   (`Organization` and `BreadcrumbList` site-wide, `SoftwareSourceCode` on theorems, `Dataset` on
   `/data`), a sitemap index with id-range shards, Atom feeds, Open Graph images rendered with resvg
-  and cached, `/llms.txt`, OpenSearch, IndexNow key file and hook, `qed.show` answering 301 to
+  and cached, `/llms.txt`, OpenSearch, IndexNow key file and hook, `qed.show` answering 308 to
   `qedsquare.com`, and one switch (`QED_AI_TRAINING=disallow`) for AI training crawlers.
 - REST API `/api/v1` with an OpenAPI 3.1 document at `/api/openapi.json`, JSON errors with
   `code`, `message` and `next`, keyset cursors, rate limits with `RateLimit-*` headers, CORS for

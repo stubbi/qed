@@ -7,16 +7,12 @@ use axum::http::{StatusCode, header};
 use common::App;
 use qed_web::{config::Config, state::AppState};
 
-fn site(include_canonical_alias: bool) -> App {
+fn site_with(change: impl FnOnce(&mut Config)) -> App {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://nobody@127.0.0.1:9/none")
         .expect("a lazy pool");
     let mut config = Config::for_tests("unused");
-    config.origin = "https://qedsquare.com".into();
-    config.host = "qedsquare.com".into();
-    if include_canonical_alias {
-        config.redirect_hosts.push("qedsquare.com".into());
-    }
+    change(&mut config);
     App {
         router: qed_web::app(Arc::new(AppState::new(
             pool,
@@ -24,6 +20,27 @@ fn site(include_canonical_alias: bool) -> App {
             qed_web::pisa::from_config(None),
         ))),
     }
+}
+
+fn site(include_canonical_alias: bool) -> App {
+    site_with(|config| {
+        if include_canonical_alias {
+            config.redirect_hosts.push("qedsquare.com".into());
+        }
+    })
+}
+
+#[tokio::test]
+async fn staging_never_redirects_the_future_canonical_host_back_to_qed_so() {
+    let site = site_with(|config| {
+        config.origin = "https://qed.so".into();
+        config.host = "qed.so".into();
+    });
+    let response = site
+        .req("GET", "/api/v1/version", &[("host", "qedsquare.com")], None)
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert!(!response.headers.contains_key(header::LOCATION));
 }
 
 #[tokio::test]
