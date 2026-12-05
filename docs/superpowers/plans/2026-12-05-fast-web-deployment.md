@@ -11,7 +11,8 @@
 
 - Full Rust formatting, clippy, tests and cargo-deny remain mandatory.
 - Shared/unknown inputs and uncertain history require full image builds.
-- Only trusted main runs may write reusable caches. No App or secret changes.
+- Only trusted main runs may write reusable caches. The user authorized the existing dispatch
+  App's Actions write grant on stubbi/cloud. No secret or repository-scope changes.
 - Exact main revision, smoke tests, signatures, SBOMs and GitOps pins remain mandatory.
 
 ## Review focus

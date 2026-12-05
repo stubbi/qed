@@ -26,6 +26,11 @@ FEWER = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
 
 # (what it weakens, file, text, replacement, test module that must fail)
 MUTATIONS = [
+    ("publication starts before dispatch permission is checked", IMAGES,
+     "needs: [gate, preflight]", "needs: gate", "test_dispatch_preflight"),
+    ("a dispatch preflight failure is ignored", IMAGES,
+     "    name: Check dispatch installation permissions\n",
+     "    name: Check dispatch installation permissions\n    continue-on-error: true\n", "test_dispatch_preflight"),
     ("an unchanged image is reused without proving the main CI jobs", "scripts/ci-image.sh",
      'length == 0\' <<<"$jobs"', 'length >= 0\' <<<"$jobs"', "test_image_scope"),
     ("a shared change takes the web-only image path", "scripts/web-change.py",

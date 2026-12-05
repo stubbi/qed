@@ -19,7 +19,8 @@ PRs import caches; only trusted main CI exports them. The signing workflow impor
 cache and still builds, smoke-tests, signs and attests the exact main revision.
 
 Validate the dispatch App permission in a main-only preflight before expensive publication.
-The owner controls the existing App installation; do not grant permissions or change secrets.
+The user explicitly authorized the existing App's Actions write grant on stubbi/cloud.
+The installation remains scoped to that repository. No secret changes are needed.
 
 Cloud changes are a separate PR: cancel obsolete read-only CI, and reuse only proven unchanged
 OpenTofu and alert checks for exact generated image pins. Manifest, policy and signature checks

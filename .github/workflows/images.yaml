@@ -119,9 +119,28 @@ jobs:
             !**/*.md
         run: scripts/check-merged-pr.sh "$SHA"
 
+  # Fail before compilation if the existing dispatch installation cannot accept the hand-off.
+  # This secret-bearing job checks out no code and requests only the grant the receiver needs.
+  preflight:
+    name: Check dispatch installation permissions
+    needs: gate
+    if: github.ref == 'refs/heads/main' && needs.gate.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: production
+    permissions: {}
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.DISPATCH_APP_ID }}
+          private-key: ${{ secrets.DISPATCH_APP_PRIVATE_KEY }}
+          owner: stubbi
+          repositories: cloud
+          permission-actions: write
+
   publish:
     name: Build, push, sign and attest
-    needs: gate
+    needs: [gate, preflight]
     if: needs.gate.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     # The verify image is about 7 GB: building, pushing, scanning and attesting it takes most of this.
@@ -239,7 +258,7 @@ jobs:
           done
           echo "digests=$digests" >>"$GITHUB_OUTPUT"
 
-  # The only job that can reach stubbi/cloud. The environment `production` admits main only and
+  # The environment `production` admits main only and
   # holds the key of the dispatch App, installed on stubbi/cloud alone with Actions write
   # (docs/deployment.md, "Owner steps"). Nothing from the repository runs here.
   hand-off:

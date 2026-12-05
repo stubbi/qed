@@ -234,13 +234,14 @@ class Secrets(unittest.TestCase):
                 self.assertEqual(job.get("environment"), SECRET_ENVIRONMENT[secret], f"{file} {name}")
                 self.assertTrue(only_on_main(job.get("if")), f"{file} {name} must run on main only: {job.get('if')}")
 
-    def test_each_environment_has_one_job(self):
+    def test_only_the_dispatch_checks_and_merge_train_reach_secret_environments(self):
         users = {}
         for file, name, job in jobs():
             if "environment" in job:
                 env = job["environment"]
                 users.setdefault(env if isinstance(env, str) else env["name"], []).append((file, name))
-        self.assertEqual(users, {"production": [("images.yaml", "hand-off")], "merge-train": [("merge-train.yaml", "train")]})
+        self.assertEqual(users, {"production": [("images.yaml", "preflight"), ("images.yaml", "hand-off")],
+                                 "merge-train": [("merge-train.yaml", "train")]})
 
     def test_the_production_environment_is_reached_only_from_main(self):
         triggers = set(on(WORKFLOWS["images.yaml"]))
@@ -329,7 +330,7 @@ class Publishing(unittest.TestCase):
         gate = self.workflow["jobs"]["gate"]
         publish = self.workflow["jobs"]["publish"]
         self.assertTrue(only_on_main(gate["if"]))
-        self.assertEqual(publish["needs"], "gate")
+        self.assertEqual(publish["needs"], ["gate", "preflight"])
         self.assertEqual(publish["if"], "needs.gate.outputs.publish == 'true'")
         self.assertEqual(publish["concurrency"], {"group": "images-publish", "cancel-in-progress": False})
         runs = [s.get("run", "") for s in steps(publish)]
