@@ -97,6 +97,4 @@ window.addEventListener('pagehide',event=>{
 window.addEventListener('pageshow',()=>{suspended=false;focused=form.contains(document.activeElement);observer.observe(root);update();});
 update();
 // The content is usable before this optional module loads or renders its first frame.
-function loadBackground(){import(root.dataset.backgroundSrc).catch(()=>{});}
-if('requestIdleCallback' in window)window.requestIdleCallback(loadBackground,{timeout:500});
-else setTimeout(loadBackground,0);
+import(root.dataset.backgroundSrc).catch(()=>{});

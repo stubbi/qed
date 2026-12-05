@@ -48,11 +48,17 @@ Reuse the component. Do not replace it with a newly drawn galaxy or an approxima
 The earlier Spiral and Star sea studies are superseded.
 
 Preserve the original particle generation, distribution and density. Preserve the camera,
-scale, placement, pointer response and postprocessing. Preserve the original orbital motion
+scale, pointer response and postprocessing. At widths of 640 px and above, preserve the
+original placement. Below 640 px, move the outer galaxy group from x = −1.2 to x = 0 so
+the copper field is visible in the narrow camera frustum. Keep the vertical position and
+scale unchanged. Preserve the original orbital motion
 and nebula simulation. Do not introduce a different centre or a black-hole treatment.
 
 The background covers the whole hero. Keep the original edge softness and vignette.
-The exact preview adds no gradient or tint over the animation.
+The exact preview adds no gradient or tint over the animation. A still of the actual renderer
+appears while the animated scene starts, including when JavaScript or WebGL is unavailable.
+The home page preloads only the still for its viewport width and starts loading the animated
+renderer without waiting for idle time or the window load event.
 
 ### Component settings
 
@@ -218,7 +224,8 @@ Its SHA-256 is `6d9bc719bbd780df422ba6e93d796c68714feda442e251df14a459d507bb1058
 
 [build-hero.py](scripts/build-hero.py) mounts the original component, removes the source demo's
 labels, and adds an adapter for pause and resume. Its frame gate preserves
-elapsed time and clears pending frames instead of resetting the simulation. The visual effect is preserved.
+elapsed time and clears pending frames instead of resetting the simulation. The visual effect is preserved. The adapter also updates the outer group position on viewport
+resize, without remounting the scene.
 Run `python3 scripts/build-hero.py` to rebuild the decorative module. `--check` verifies that the
 committed module matches the pinned source and adapter.
 
@@ -248,9 +255,17 @@ a real database and covers fixture exclusion, native navigation, metadata and as
 | Shared stylesheet | 80,000 bytes uncompressed |
 | Landing controller | 14,000 bytes uncompressed |
 | Decorative renderer | 450,000 bytes with gzip |
+| Desktop still | 120,000 bytes |
+| Mobile still | 40,000 bytes |
+
+The stills were captured from the pinned renderer at 1280 × 800 and 390 × 844, with the
+foreground hidden, and encoded as WebP. Their sizes are 88,288 and 26,156 bytes respectively.
+They use the same palette and framing as the animated scene.
 
 The visual check covers 390 and 1280 pixels, light and dark appearance, reduced motion and visible
-keyboard focus. The copper hero keeps its dark surface in either system appearance.
+keyboard focus. Run `python3 crates/qed-web/tests/e2e/check_hero.py BASE_URL OUTDIR` with
+Playwright and Chrome to check the visible field with and without the renderer. The check
+samples the upper background band, verifies the selected still, and checks keyboard focus. The copper hero keeps its dark surface in either system appearance.
 
 ## Maintaining this reference
 

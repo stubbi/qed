@@ -10,11 +10,11 @@ QED normally uses server-rendered HTML with no client framework. The background 
 
 ## Decision
 
-Render the title, navigation, native search, exact database count and footer with Askama. Use one stylesheet. Load the pinned renderer as a separate, self-hosted JavaScript module after the useful content is available. Mount it only in an aria-hidden decorative container. It owns no application state, route, input or registry data.
+Render the title, navigation, native search, exact database count and footer with Askama. Use one stylesheet. Preload the pinned renderer as a separate, self-hosted JavaScript module with low fetch priority. Start its import in the landing controller. Preload one viewport-specific WebP still of the same renderer, at high fetch priority, to display during startup or when the live renderer is unavailable. Mount it only in an aria-hidden decorative container. It owns no application state, route, input or registry data.
 
 Keep the strict Content Security Policy. Do not add external origins, inline executable scripts, eval permissions or frames. Use the existing hashed immutable asset names and HTTP compression. Retain the source hash and licence notices with the vendored code.
 
-Preserve the component's visual code. Adapt its mount point and lifecycle. The pause gate preserves elapsed simulation time and clears pending frames. Browser Back restores the held renderer. Reduced motion renders a still frame. Search, hidden pages and offscreen scenes stop ongoing work. A visible text action pauses all hero animation.
+Preserve the component's visual code and original framing at widths of 640 px and above. Adapt its mount point and lifecycle. On narrower screens, translate the outer galaxy group horizontally to keep the field in view. The pause gate preserves elapsed simulation time and clears pending frames. Browser Back restores the held renderer. Reduced motion renders a still frame. Search, hidden pages and offscreen scenes stop ongoing work. A visible text action pauses all hero animation.
 
 ## Consequences
 

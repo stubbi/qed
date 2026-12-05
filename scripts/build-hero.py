@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the pinned Milky Way renderer without changing its visual code."""
+"""Build the pinned Milky Way renderer with the QED mount and responsive framing."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -23,6 +23,12 @@ def render():
             'onCreated:u((qedState)=>{qedState.gl.setClearColor(p.backgroundColor,1);qedCaptureMilkyState(qedState)},"onCreated")',
         'onReady:u(()=>T(!0),"onReady")':
             'onReady:u(()=>{T(!0);parent.postMessage({type:"qed-milky-ready"},"*")},"onReady")',
+        'document.readyState==="complete"?P():window.addEventListener("load",P,{once:!0})':
+            'P()',
+        'A({dpr:Math.max(1,Math.min(2,window.devicePixelRatio||1))})':
+            'A({dpr:Math.max(1,Math.min(2,window.devicePixelRatio||1)),width:window.innerWidth})',
+        'position:[-1.2,.5,0]':
+            'position:qedGalaxyPosition(E.width)',
     }
     for before, after in changes.items():
         if module.count(before) != 1:

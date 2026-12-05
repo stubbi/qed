@@ -16,6 +16,7 @@
 {%- for f in chrome.preload %}
 <link rel="preload" href="{{ f }}" as="font" type="font/woff2" crossorigin>
 {%- endfor %}
+{% block extra_head %}{% endblock %}
 <link rel="icon" href="{{ chrome.favicon_svg }}" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="apple-touch-icon" href="{{ chrome.touch_icon }}">

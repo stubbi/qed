@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 const source=readFileSync(fileURLToPath(new URL('../static/landing.js',import.meta.url)),'utf8');
 
 async function mount(total,{reduced=false,initialFocus=false}={}){
-  let now=0,id=0,intersection;
+  let now=0,id=0,intersection,backgroundLoads=0;
   const raf=new Map(),timers=new Map(),events=new Map(),messages=[];
   const make=()=>({dataset:{},textContent:'',hidden:false,events:new Map(),
     addEventListener(type,fn){this.events.set(type,fn);},
@@ -16,6 +16,7 @@ async function mount(total,{reduced=false,initialFocus=false}={}){
   const root=make(),frame=make(),form=make(),input=make(),submit=make(),pause=make(),example=make(),qualifier=make(),digits=make();
   input.value='';qualifier.dataset.verifiedCount=String(total);digits.textContent=String(total);
   frame.contentWindow={postMessage(data){messages.push(data);}};
+  root.dataset.backgroundSrc='/static/milky-way.test.js';
   root.querySelector=selector=>({'iframe':frame,'form':form,'.qs-pause':pause,'.qs-example':example,'.qs-qualifier':qualifier})[selector];
   form.querySelector=()=>input;form.contains=element=>element===input||element===submit;
   qualifier.querySelector=()=>digits;
@@ -28,9 +29,10 @@ async function mount(total,{reduced=false,initialFocus=false}={}){
     setTimeout:(fn,delay)=>{timers.set(++id,{fn,at:now+delay});return id;},clearTimeout:key=>timers.delete(key),
     queueMicrotask,performance:{now:()=>now},Intl,
     // The background loader is separately checked against the pinned original bundle.
+    loadRenderer(url){assert.equal(url,root.dataset.backgroundSrc);backgroundLoads++;return Promise.resolve();},
     Uint8Array,atob(){throw new Error('No WebGL document in behaviour checks');},MILKY_WAY_GZIP:''
   });
-  await new vm.Script('(async()=>{'+source+'})()').runInContext(context);
+  await new vm.Script('(async()=>{'+source.replace('import(root.dataset.backgroundSrc)','loadRenderer(root.dataset.backgroundSrc)')+'})()').runInContext(context);
   async function flush(){for(let i=0;i<5;i++)await Promise.resolve();}
   async function advance(ms){
     now+=ms;
@@ -41,10 +43,11 @@ async function mount(total,{reduced=false,initialFocus=false}={}){
   async function fire(element,type,event){element.events.get(type)?.(event);await flush();}
   function visible(value){intersection([{isIntersecting:value}]);}
   function ready(){events.get('window:message')({source:window,data:{type:'qed-milky-ready'}});}
-  return {root,form,input,submit,pause,example,digits,media,document,messages,timers,events,visible,ready,advance,fire};
+  return {backgroundLoads,root,form,input,submit,pause,example,digits,media,document,messages,timers,events,visible,ready,advance,fire};
 }
 
 const hero=await mount(1234567);
+assert.equal(hero.backgroundLoads,1,'The renderer starts loading without waiting for an idle callback or timer');
 assert.equal(hero.digits.textContent,'1,234,567','The final server value remains readable before intersection');
 hero.visible(true);hero.ready();
 await hero.advance(475);

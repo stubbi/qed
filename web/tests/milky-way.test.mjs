@@ -49,3 +49,13 @@ assert.equal(clock.running,true,'A held repaint restores the running flag');
 setFrameloop('always');now+=16;scheduledFrame();
 assert(Math.abs(angle-resizedAt.angle-.016*.35*.18)<1e-8,'Resume after resize excludes paused wall time');
 process.stdout.write('Pause/resume preserves orientation, time, and pending-frame state across six cycles.\n');
+
+// Narrow framing is based on the current viewport and leaves the approved desktop scene intact.
+const position=bridge.match(/function qedGalaxyPosition\(width\)\{(.*?)\n\}/s);
+assert(position,'The responsive scene position must remain identifiable');
+const galaxyPosition=new Function('width',position[1]);
+for(const width of [320,390,639])assert.deepEqual(galaxyPosition(width),[0,.5,0]);
+for(const width of [640,768,1280,1920])assert.deepEqual(galaxyPosition(width),[-1.2,.5,0]);
+assert(source.includes('position:qedGalaxyPosition(E.width)'), 'The generated scene uses responsive framing');
+assert(source.includes('width:window.innerWidth'), 'Resize updates the framing width');
+assert(!source.includes('document.readyState==="complete"?P():window.addEventListener("load",P,{once:!0})'), 'Startup must not wait for the window load event');
