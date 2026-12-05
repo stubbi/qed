@@ -9,7 +9,7 @@ pays for the public registry.
 ## What someone gains by plugging QED into their work
 
 A researcher works on a Lean project with one or more agents. They connect QED once: the MCP server
-(`qed.so/mcp`), a token, or the GitHub App on their repository. From then on:
+(`qedsquare.com/mcp`), a token, or the GitHub App on their repository. From then on:
 
 | They get | How it works |
 | --- | --- |

@@ -2,7 +2,7 @@
   "mcpServers": {
     "qed": {
       "type": "http",
-      "url": "https://qed.so/mcp"
+      "url": "https://qedsquare.com/mcp"
     }
   }
 }

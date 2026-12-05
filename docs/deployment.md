@@ -50,7 +50,7 @@ the deployed pins when checking a rollout.
 
 ## CLI releases
 
-The public [CLI download page](https://qed.so/cli) links to an independently selected,
+The public [CLI download page](https://qedsquare.com/cli) links to an independently selected,
 published CLI version. The archives install without a Git checkout, Rust or Lean. They
 contain a native executable and licence notices for Linux (x86-64 and ARM64, glibc
 2.35 or later), macOS (Intel and Apple silicon) and Windows (x86-64).

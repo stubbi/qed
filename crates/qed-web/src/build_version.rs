@@ -95,7 +95,7 @@ mod tests {
 
     #[test]
     fn the_server_json_version_is_this_build() {
-        let v = crate::mcp::server_json("https://qed.so");
+        let v = crate::mcp::server_json("https://qedsquare.com");
         assert_eq!(v["version"], crate::VERSION);
         assert_ne!(crate::VERSION, env!("CARGO_PKG_VERSION"));
         let core = crate::VERSION.split('+').next().unwrap_or("");

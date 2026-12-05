@@ -21,7 +21,7 @@ async fn post(app: &App, path: &str, body: &str, cookie: &str) -> common::Resp {
         path,
         &[
             ("content-type", "application/x-www-form-urlencoded"),
-            ("origin", "https://qed.so"),
+            ("origin", "https://qedsquare.com"),
             ("cookie", cookie),
         ],
         Some(body),

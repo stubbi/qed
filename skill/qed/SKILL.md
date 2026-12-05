@@ -1,11 +1,11 @@
 ---
 name: qed
-description: Find, check and cite Lean 4 theorems that QED (qed.so) verified itself, through its MCP server. Use when work involves Lean or formal mathematics. Before proving a statement, ask QED whether it is already proved and search for lemmas. After proving, upload Lean source to QED for an independent check and follow the run. When citing or judging a formal result, read its QED record. Research without formal statements has no use for it.
+description: Find, check and cite Lean 4 theorems that QED (qedsquare.com) verified itself, through its MCP server. Use when work involves Lean or formal mathematics. Before proving a statement, ask QED whether it is already proved and search for lemmas. After proving, upload Lean source to QED for an independent check and follow the run. When citing or judging a formal result, read its QED record. Research without formal statements has no use for it.
 ---
 
 # QED
 
-QED (https://qed.so) lists Lean 4 theorems that QED verified itself: a sandboxed build, an export
+QED (https://qedsquare.com) lists Lean 4 theorems that QED verified itself: a sandboxed build, an export
 of the compiled environment, a replay through several independent kernels and an axiom check.
 Every record names its project, commit, toolchain, axioms, kernel verdicts and run, with a sealed
 attestation in a signed, append-only log.
@@ -15,14 +15,14 @@ what a docstring, a README or a paper says. Report it that way.
 
 ## Connect
 
-The MCP server is `https://qed.so/mcp` (streamable HTTP, no sign-in).
+The MCP server is `https://qedsquare.com/mcp` (streamable HTTP, no sign-in).
 
 ```sh
-claude mcp add --transport http qed https://qed.so/mcp
+claude mcp add --transport http qed https://qedsquare.com/mcp
 ```
 
 Other clients: `mcp.json` next to this file. Without MCP, the REST API at
-`https://qed.so/api/v1` returns the same JSON (`/api/openapi.json` describes it).
+`https://qedsquare.com/api/v1` returns the same JSON (`/api/openapi.json` describes it).
 
 ## Before proving: has it been proved already?
 
@@ -49,18 +49,18 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
      and ask again.
 2. Call `search_theorems` for lemmas: a Lean name or its start, or words. Filter with `project`,
    `field` and `status`; page with `cursor`. A server that runs a Lean checker also returns
-   `similar_in_meaning`, matches by meaning. qed.so runs none at launch, so the field is absent
+   `similar_in_meaning`, matches by meaning. qedsquare.com runs none at launch, so the field is absent
    there. An absent or empty `similar_in_meaning` says nothing about what QED holds.
 3. Call `get_theorem` (`project`, `name`) before you depend on a result. Check `environment`
    (toolchain and package revisions) against your project, and `axioms`.
 
 ## Verify and publish a draft
 
-Upload a Lean file at https://qed.so/workspace or run `qed push` with a QED access token.
+Upload a Lean file at https://qedsquare.com/workspace or run `qed push` with a QED access token.
 Follow the private draft with `qed status`, then use `qed publish` with the exact passing
 verification ID. MCP clients can send the QED access token in the HTTP Authorization
 header and use `push_native_draft`, `get_native_draft`, `get_native_run` and
-`publish_native_draft`. The draft REST API is documented at https://qed.so/api.md.
+`publish_native_draft`. The draft REST API is documented at https://qedsquare.com/api.md.
 
 For an earlier repository submission, call `get_submission` with its id. It links to
 verification records and says when to poll again. On servers that offer it, `check_lean`
@@ -110,8 +110,8 @@ call a review a check or a verification.
 ## Citing
 
 - When `get_theorem` returns a `doi` (with `doi_url`), cite the DOI. It resolves through
-  `https://qed.so/doi/{doi}` to the theorem page.
-- Otherwise cite the theorem page, `https://qed.so/t/{project}/{name}`, with the verification id
+  `https://qedsquare.com/doi/{doi}` to the theorem page.
+- Otherwise cite the theorem page, `https://qedsquare.com/t/{project}/{name}`, with the verification id
   and the date. The page and its markdown (the MCP resource at the same address) carry BibTeX
   under "Cite".
 
@@ -163,7 +163,7 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `search_native_proofs` | Find theorems in published QED revisions and open the exact release |
 | `publish_collection`, `get_collection_release` | Publish and read versioned collections |
 | `get_native_proof_graph` | Read connections among released theorems |
-| `check_lean` | Check one file without a listing. Offered only where a Lean checker runs; qed.so runs none at launch |
+| `check_lean` | Check one file without a listing. Offered only where a Lean checker runs; qedsquare.com runs none at launch |
 
 Every tool checks its arguments against its input schema. A wrong type or a value out of range is
 refused with `bad_request`, and `next` lists the arguments the tool takes.

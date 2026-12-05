@@ -908,7 +908,12 @@ impl ServerHandler for QedMcp {
         _c: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         let prefix = format!("{}/t/", self.st.cfg.origin);
-        let Some(rest) = request.uri.strip_prefix(&prefix) else {
+        let rest = request.uri.strip_prefix(&prefix).or_else(|| {
+            (self.st.cfg.host == "qedsquare.com")
+                .then(|| request.uri.strip_prefix("https://qed.so/t/"))
+                .flatten()
+        });
+        let Some(rest) = rest else {
             return Err(ErrorData::resource_not_found(
                 format!(
                     "{} is not a QED theorem page. Resource URIs look like {prefix}mathlib/Nat.Prime.two_le.",
@@ -955,6 +960,9 @@ pub fn service(st: Shared) -> StreamableHttpService<QedMcp, LocalSessionManager>
         "::1".into(),
         st.cfg.host.clone(),
     ];
+    if st.cfg.host == "qedsquare.com" {
+        hosts.extend(["qed.so".into(), "qed.so:443".into()]);
+    }
     if let Ok(u) = url::Url::parse(&st.cfg.origin)
         && let Some(p) = u.port()
     {

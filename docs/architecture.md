@@ -54,7 +54,7 @@ image digests of every component.
 ## Components
 
 ```
-            qed.so ──▶ Traefik ──▶ qed-web (2+) ──▶ Postgres (CloudNativePG)
+     qedsquare.com ──▶ Traefik ──▶ qed-web (2+) ──▶ Postgres (CloudNativePG)
                                                           ▲
                                                           │
                                                      qed-worker ──▶ Kubernetes Jobs (qed-verify, gVisor)
@@ -85,5 +85,7 @@ Lean source to private drafts through the browser workspace, CLI or API.
 
 ## Hosting
 
-Kubernetes on Hetzner, defined in `stubbi/cloud` (`deploy/apps/qed`, `infra/`). DNS zones `qed.so`
-and `qed.show` in Hetzner DNS through OpenTofu; `qed.show` redirects to `qed.so`.
+Kubernetes on Hetzner, defined in `stubbi/cloud` (`deploy/apps/qed`, `infra/`).
+QED's domains use Namecheap BasicDNS. Expected records live in
+`stubbi/cloud:deploy/apps/qed/dns.yaml` and a scheduled check detects drift.
+`qedsquare.com` is canonical; the other purchased names forward there.

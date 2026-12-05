@@ -1,19 +1,19 @@
 # MCP server
 
-QED serves the Model Context Protocol at `https://qed.so/mcp` over streamable HTTP, built on the
+QED serves the Model Context Protocol at `https://qedsquare.com/mcp` over streamable HTTP, built on the
 official Rust SDK (`rmcp` 3.12). Public reads need no key. Draft and publish tools require a QED
 access token. A browser that asks `/mcp` for HTML gets the docs page.
 
 ## Connect
 
 ```sh
-claude mcp add --transport http qed https://qed.so/mcp
+claude mcp add --transport http qed https://qedsquare.com/mcp
 ```
 
 Clients that read a JSON configuration:
 
 ```json
-{"mcpServers": {"qed": {"type": "http", "url": "https://qed.so/mcp"}}}
+{"mcpServers": {"qed": {"type": "http", "url": "https://qedsquare.com/mcp"}}}
 ```
 
 The server is stateless (no `Mcp-Session-Id`), so any replica answers any request, and it prefers
@@ -60,7 +60,7 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 | `publish_collection` | Publish a collection release | false | Save a versioned collection of exact revisions |
 | `get_collection_release` | Read a collection release | true | Get its members and verification status |
 | `get_native_proof_graph` | Read a theorem's proof connections | true | Follow direct references among released theorems |
-| `check_lean` | Check a Lean file | true | PISA's check of one file. QED does not list or log the answer. Listed only on a server with a Lean checker; qed.so runs none at launch, and a call answers `not_available` |
+| `check_lean` | Check a Lean file | true | PISA's check of one file. QED does not list or log the answer. Listed only on a server with a Lean checker; qedsquare.com runs none at launch, and a call answers `not_available` |
 
 Every tool checks its arguments against its `inputSchema` before it runs: an argument of the wrong
 type, outside its range, not in its list of values, missing, or unknown is refused with code
@@ -141,7 +141,7 @@ $ curl -s -X POST http://127.0.0.1:8791/mcp $HEADERS -d '{"jsonrpc":"2.0","id":4
 ## Resources
 
 Each listed theorem is a resource at its page address, returned as markdown. `resources/list` gives
-the 50 theorems QED verified most recently for the first time; the template `https://qed.so/t/{project}/{name}` covers the rest.
+the 50 theorems QED verified most recently for the first time; the template `https://qedsquare.com/t/{project}/{name}` covers the rest.
 
 ```console
 $ curl -s -X POST http://127.0.0.1:8791/mcp $HEADERS -d '{"jsonrpc":"2.0","id":5,"method":"resources/read",
@@ -169,6 +169,11 @@ a refused HTTP request is a 429 with `Retry-After`.
 
 ## The MCP Registry
 
+The registry identity stays `so.qed/qed` across the website-domain migration.
+Existing clients can keep using `https://qed.so/mcp` directly. New clients use
+`https://qedsquare.com/mcp`; returned record links use the canonical origin.
+The ownership proof on `qed.so` remains available.
+
 `qed-web server-json` prints the record for the official MCP Registry, named `so.qed/qed`, from
 `QED_BASE_URL`; `/server.json` serves the same. The command reads no other setting, so it runs
 without the database or `QED_SECRET`. No workflow publishes the record yet: publishing is a step
@@ -177,7 +182,7 @@ for the owner, with the registry's `mcp-publisher` tool, once the domain proof i
 chooses that over the DNS record.
 
 ```console
-$ QED_BASE_URL=https://qed.so qed-web server-json
+$ QED_BASE_URL=https://qedsquare.com qed-web server-json
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "description": "Lean 4 theorems that QED built and re-checked in independent kernels, with exact statements and axioms.",
@@ -185,12 +190,12 @@ $ QED_BASE_URL=https://qed.so qed-web server-json
   "remotes": [
     {
       "type": "streamable-http",
-      "url": "https://qed.so/mcp"
+      "url": "https://qedsquare.com/mcp"
     }
   ],
   "title": "QED",
   "version": "2026.12.21553+7d16c6d",
-  "websiteUrl": "https://qed.so"
+  "websiteUrl": "https://qedsquare.com"
 }
 ```
 

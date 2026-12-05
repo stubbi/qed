@@ -1,7 +1,7 @@
 # The QED skill
 
 `qed/` is the skill that tells an agent when and how to use QED: search before proving, submit
-after proving, read a record, cite it. It needs the MCP server at `https://qed.so/mcp`, which the
+after proving, read a record, cite it. It needs the MCP server at `https://qedsquare.com/mcp`, which the
 skill does not replace. The server's own record in the MCP Registry, `so.qed/qed`, is published
 from `qed-web server-json` (see the site's `docs/mcp.md`); this directory adds no second one.
 
@@ -14,10 +14,10 @@ from `qed-web server-json` (see the site's `docs/mcp.md`); this directory adds n
 
 | Where | How |
 | --- | --- |
-| Claude Code, for one person | Copy `qed/` to `~/.claude/skills/qed/`, then `claude mcp add --transport http qed https://qed.so/mcp` |
+| Claude Code, for one person | Copy `qed/` to `~/.claude/skills/qed/`, then `claude mcp add --transport http qed https://qedsquare.com/mcp` |
 | Claude Code, for a project | Copy `qed/` to `.claude/skills/qed/` in the project, and add the server from `qed/mcp.json` to the project's `.mcp.json` |
-| claude.ai | Zip the `qed` directory and upload it as a custom skill in the settings. Add `https://qed.so/mcp` as a custom connector |
-| Claude API | Upload the directory through the Skills API (`/v1/skills`) and connect `https://qed.so/mcp` through the API's MCP connector. Skills there run without network access, so the MCP server makes the calls |
+| claude.ai | Zip the `qed` directory and upload it as a custom skill in the settings. Add `https://qedsquare.com/mcp` as a custom connector |
+| Claude API | Upload the directory through the Skills API (`/v1/skills`) and connect `https://qedsquare.com/mcp` through the API's MCP connector. Skills there run without network access, so the MCP server makes the calls |
 | Other agents that read `SKILL.md` | Put `qed/` where the agent loads skills and add the MCP server from `qed/mcp.json` |
 
 ## Publish it
@@ -28,7 +28,7 @@ from `qed-web server-json` (see the site's `docs/mcp.md`); this directory adds n
    `crates/qed-web/tests/openapi.rs` fails when `SKILL.md` leaves a tool out. Mark a tool or field
    "planned" until the site serves it; none is planned today.
 3. Release the directory as a zip with the site's version, and list it in the skill directories
-   the owner chooses. Each listing links `https://qed.so` and the MCP server's registry name
+   the owner chooses. Each listing links `https://qedsquare.com` and the MCP server's registry name
    `so.qed/qed`.
 4. Record every listing in the distribution plan with its URL and the version it serves.
 

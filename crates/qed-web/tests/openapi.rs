@@ -230,7 +230,7 @@ async fn answers_match_the_generated_schemas() {
         let url = f["url"]
             .as_str()
             .expect("url")
-            .replace("https://qed.so", "");
+            .replace("https://qedsquare.com", "");
         let r = a.get(&url).await;
         assert_eq!(r.status, StatusCode::OK, "{url}");
         if url.ends_with(".json") {
@@ -676,7 +676,7 @@ async fn published_collections_render_and_match_openapi() -> anyhow::Result<()> 
             "/workspace/sign-in",
             &[
                 ("content-type", "application/x-www-form-urlencoded"),
-                ("origin", "https://qed.so"),
+                ("origin", "https://qedsquare.com"),
             ],
             Some(&format!("token={token}")),
         )
@@ -706,7 +706,7 @@ async fn published_collections_render_and_match_openapi() -> anyhow::Result<()> 
         .append_pair("version", "v1.0")
         .append_pair("title", "Research proofs")
         .append_pair("notes", "The first set.")
-        .append_pair("links", &format!("https://qed.so/r/{revision_id}"))
+        .append_pair("links", &format!("https://qedsquare.com/r/{revision_id}"))
         .finish();
     let publication = a
         .req(
@@ -715,7 +715,7 @@ async fn published_collections_render_and_match_openapi() -> anyhow::Result<()> 
             &[
                 ("content-type", "application/x-www-form-urlencoded"),
                 ("cookie", cookie),
-                ("origin", "https://qed.so"),
+                ("origin", "https://qedsquare.com"),
             ],
             Some(&form_data),
         )

@@ -1,4 +1,4 @@
-# Checks every two hours that https://qed.so runs main's latest release
+# Checks every two hours that https://qedsquare.com runs main's latest release
 # (scripts/check-production.sh). A failed run is the alert: GitHub notifies the repository's
 # watchers. It fails once production has lagged LAG_MINUTES behind a hand-off, so a release stuck
 # anywhere between the hand-off and the cluster shows within LAG_MINUTES plus two hours. Every
@@ -26,7 +26,7 @@ concurrency:
 
 jobs:
   check:
-    name: Check qed.so
+    name: Check qedsquare.com
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -40,7 +40,7 @@ jobs:
           filter: blob:none
           persist-credentials: false
 
-      - name: Compare qed.so with main's latest release
+      - name: Compare qedsquare.com with main's latest release
         env:
           GH_TOKEN: ${{ github.token }}
           QED_PRODUCTION: live

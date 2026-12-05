@@ -156,8 +156,8 @@ async fn what_is_offered_follows_what_is_configured() {
     // The guides say the same: no checker at launch, and no meaning search without one.
     let skill = include_str!("../../../skill/qed/SKILL.md");
     assert!(
-        skill.contains("qed.so\n   runs none at launch")
-            || skill.contains("qed.so runs none at launch")
+        skill.contains("qedsquare.com\n   runs none at launch")
+            || skill.contains("qedsquare.com runs none at launch")
     );
     assert!(!skill.contains("Find theorems by name, words or meaning"));
     db.drop().await;

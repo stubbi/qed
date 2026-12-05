@@ -27,7 +27,7 @@ Examples
 #[command(version, about = "Prepare and check Lean source for QED", after_help = EXAMPLES)]
 struct Cli {
     /// QED server origin.
-    #[arg(long, global = true, default_value = "https://qed.so")]
+    #[arg(long, global = true, default_value = "https://qedsquare.com")]
     server: String,
     /// Read the account token from a file instead of QED_TOKEN.
     #[arg(long, global = true)]

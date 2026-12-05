@@ -1,7 +1,7 @@
 //! DOIs for QED's verification records (ADR 0002).
 //!
 //! Every verified entry gets one DOI, `10.<prefix>/qed.YYMM.xxxxx`, that resolves to
-//! `https://qed.so/doi/{doi}`. The DOI is reserved in the `dois` table before it is registered
+//! `https://qedsquare.com/doi/{doi}`. The DOI is reserved in the `dois` table before it is registered
 //! with DataCite, so a registration that failed or got no answer is retried with the same DOI.
 //! `docs/dois.md` describes how the worker and the site use this crate.
 

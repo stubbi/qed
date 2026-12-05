@@ -77,8 +77,10 @@ fn release_id(server: &str, reference: &str) -> Result<String> {
     }
     let url = Url::parse(reference).context("give a release ID or its QED release URL")?;
     let base = Url::parse(server)?;
+    let retained = base.origin().ascii_serialization() == "https://qedsquare.com"
+        && url.origin().ascii_serialization() == "https://qed.so";
     ensure!(
-        url.origin() == base.origin()
+        (url.origin() == base.origin() || retained)
             && url.username().is_empty()
             && url.password().is_none()
             && url.query().is_none()
@@ -132,7 +134,7 @@ fn endpoint(server: &str, parts: &[&str]) -> Result<Url> {
             && url.path() == "/"
             && url.query().is_none()
             && url.fragment().is_none(),
-        "give the QED server origin, such as https://qed.so"
+        "give the QED server origin, such as https://qedsquare.com"
     );
     url.path_segments_mut()
         .map_err(|()| anyhow!("the QED server has no URL path"))?
@@ -198,15 +200,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_release_links_are_resolved_on_the_new_official_server_only() -> Result<()> {
+        let id = "77b095ac-87dc-412f-b717-4d5e984480de";
+        let reference = format!("https://qed.so/r/{id}");
+        assert_eq!(release_id("https://qedsquare.com", &reference)?, id);
+        assert!(release_id("https://example.com", &reference).is_err());
+        for prefix in [
+            "http://qed.so",
+            "https://qed.so:444",
+            "https://qed.so.example",
+            "https://user@qed.so",
+        ] {
+            assert!(release_id("https://qedsquare.com", &format!("{prefix}/r/{id}")).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn release_references_are_scoped_to_the_configured_origin() -> Result<()> {
         let id = "77b095ac-87dc-412f-b717-4d5e984480de";
-        assert_eq!(release_id("https://qed.so", id)?, id);
+        assert_eq!(release_id("https://qedsquare.com", id)?, id);
         assert_eq!(
-            release_id("https://qed.so", &format!("https://qed.so/r/{id}"))?,
+            release_id(
+                "https://qedsquare.com",
+                &format!("https://qedsquare.com/r/{id}")
+            )?,
             id
         );
-        assert!(release_id("https://qed.so", &format!("https://example.com/r/{id}")).is_err());
-        assert!(endpoint("http://qed.so", &["native"]).is_err());
+        assert!(
+            release_id(
+                "https://qedsquare.com",
+                &format!("https://example.com/r/{id}")
+            )
+            .is_err()
+        );
+        assert!(endpoint("http://qedsquare.com", &["native"]).is_err());
         assert!(endpoint("http://127.0.0.1:8791", &["native"]).is_ok());
         Ok(())
     }

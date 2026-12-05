@@ -89,7 +89,7 @@ No conflicts. Its new commands take `Command`'s default, so they carry the stage
 
 `qed-worker serve` applies the migrations before it takes jobs, since nothing else in the cluster
 does. Inside a cluster the executor defaults to `kube`, so a local sandbox never runs submitted code
-in the worker's own pod. The site treats `https://qed.so` as production even without `QED_ENV`,
+in the worker's own pod. The site treats `https://qedsquare.com` as production even without `QED_ENV`,
 because production refuses fixtures and the published development log key.
 
 ### Migrations
@@ -179,7 +179,7 @@ Where cloud's manifests and the app disagree and cloud's choice is the one to ch
    - A test for cloud: `scripts/cloud/qed-pods.test.mjs` here runs the pods this executor makes
      through `scripts/admission.mjs` and Pod Security `restricted` (see "Fixes after the
      integration", 3).
-2. **`QED_ENV=production`** on qed-web: the app now treats `https://qed.so` as production, but the
+2. **`QED_ENV=production`** on qed-web: the app now treats `https://qedsquare.com` as production, but the
    setting also turns on JSON logs.
 3. **Metric names.** The worker exports `qed_jobs{kind,state}` for enabled cost classes,
    `qed_queue_oldest_queued_seconds` for the oldest job that is ready to run, and
@@ -428,7 +428,7 @@ Postgres 16 on 127.0.0.1:55571; qed-web from this branch on 127.0.0.1:8577 seede
 | `tests/openapi.rs` | 41 REST calls (errors included) fit their generated schemas strictly; all 17 MCP tools fit their output schemas; 10 bad MCP arguments are refused with the field, the rule and the value; every route and tool is in docs/api.md, docs/mcp.md, /api, /api.md, /mcp, /mcp.md and the skill; the 13 curl examples of docs/api.md run with jq and print the documented fields. With the old docs it fails with `Cannot iterate over number (6)` |
 | `python3 -I crates/qed-web/tests/e2e/check_site.py http://127.0.0.1:8577 <out> axe.min.js --quick` (Chrome, axe-core 4.10.3) | 0 problems in 30 page types × 390 and 1280 px × light and dark: no sideways scroll (also with a 190-character name in the breadcrumb and headings at 390 px), targets at least 24 px, focus visible, one h1, axe WCAG 2.2 A and AA 0 violations |
 | a live run in Chrome at 390 px, moved by SQL | between steps and after sealing it keeps following; a new step appears; on recording the verification's page replaces it, the address changes, focus stays on the step's summary, the live region says "The run has finished: …"; axe 0 before and after |
-| `QED_BASE_URL=https://qed.so qed-web server-json` without `QED_SECRET` | prints the record |
+| `QED_BASE_URL=https://qedsquare.com qed-web server-json` without `QED_SECRET` | prints the record |
 | MCP over HTTP (`tools/list`, a bad `limit`, `get_log_entries`, `submit_pair`) | 17 tools; `bad_request` naming `limit`; two entries with `prev` and `entry_sha256`; `not_supported` |
 | grep of every added line and commit message for the words AGENTS.md "Writing" bans | none |
 

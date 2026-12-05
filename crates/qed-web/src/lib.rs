@@ -378,8 +378,8 @@ async fn fallback(State(st): State<Shared>, uri: Uri) -> Response {
     .render(&st, uri.path())
 }
 
-/// Requests for `qed.show` and the `www.` names answer with a permanent redirect to the canonical
-/// origin. The ingress redirects too; this is the fallback.
+/// Aliases preserve the method and raw path/query when moving to the canonical origin.
+/// Legacy clients keep their credentials on qed.so instead of following a cross-host redirect.
 async fn canonical_host(State(st): State<Shared>, req: Request, next: Next) -> Response {
     let host = req
         .headers()
@@ -387,15 +387,29 @@ async fn canonical_host(State(st): State<Shared>, req: Request, next: Next) -> R
         .and_then(|h| h.to_str().ok())
         .map(|h| h.split(':').next().unwrap_or(h).to_ascii_lowercase());
     if let Some(h) = host
+        && h != st.cfg.host
+        // During preparation the new home already serves HTTPS while the old origin is live.
+        // A cached permanent redirect back to qed.so would loop after the cutover.
+        && !(h == "qedsquare.com" && st.cfg.host == "qed.so")
         && st.cfg.redirect_hosts.iter().any(|r| r == &h)
     {
+        let path = req.uri().path();
+        if h == "qed.so"
+            && st.cfg.host == "qedsquare.com"
+            && (path == "/api"
+                || path.starts_with("/api/")
+                || path == "/mcp"
+                || path == "/.well-known/mcp-registry-auth")
+        {
+            return next.run(req).await;
+        }
         let pq = req
             .uri()
             .path_and_query()
             .map(|p| p.as_str())
             .unwrap_or("/");
         let to = format!("{}{pq}", st.cfg.origin);
-        let mut r = StatusCode::MOVED_PERMANENTLY.into_response();
+        let mut r = StatusCode::PERMANENT_REDIRECT.into_response();
         if let Ok(v) = HeaderValue::from_str(&to) {
             r.headers_mut().insert(header::LOCATION, v);
         }
@@ -438,4 +452,66 @@ async fn security_headers(req: Request, next: Next) -> Response {
         HeaderValue::from_static("max-age=63072000; includeSubDomains"),
     );
     r
+}
+
+#[cfg(test)]
+mod canonical_host_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn legacy_client_requests_keep_their_method_authorization_and_body() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:9/none")
+            .expect("a lazy pool");
+        let mut cfg = config::Config::for_tests("unused");
+        cfg.origin = "https://qedsquare.com".into();
+        cfg.host = "qedsquare.com".into();
+        cfg.redirect_hosts.push("qed.so".into());
+        let st = Arc::new(state::AppState::new(pool, cfg, pisa::from_config(None)));
+        let router = Router::new()
+            .fallback(any(|request: Request| async {
+                let method = request.method().clone();
+                let authorization = request.headers()[header::AUTHORIZATION].clone();
+                let body = axum::body::to_bytes(request.into_body(), 1024)
+                    .await
+                    .expect("body");
+                (
+                    [(header::AUTHORIZATION, authorization)],
+                    format!("{method}:{}", String::from_utf8_lossy(&body)),
+                )
+            }))
+            .layer(middleware::from_fn_with_state(st, canonical_host));
+        for path in [
+            "/api",
+            "/api/v1/native/projects/test/drafts",
+            "/mcp",
+            "/.well-known/mcp-registry-auth",
+        ] {
+            let request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::HOST, "QED.SO:443")
+                .header(header::AUTHORIZATION, "Bearer retained-token")
+                .body(Body::from("{\"proof\":\"True\"}"))
+                .expect("request");
+            let response = router.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                response.headers()[header::AUTHORIZATION],
+                "Bearer retained-token"
+            );
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .expect("body");
+            assert_eq!(&body[..], b"POST:{\"proof\":\"True\"}");
+        }
+        let request = Request::builder()
+            .uri("/apiary")
+            .header(header::HOST, "qed.so")
+            .body(Body::empty())
+            .expect("request");
+        let response = router.oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
+    }
 }

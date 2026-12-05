@@ -122,9 +122,14 @@ fn client(endpoint: &str) -> DataCite {
 }
 
 fn attributes(doi: &str) -> qed_doi::Attributes {
-    datacite_attributes(doi, "https://qed.so", &theorem_entry(), &theorem_record())
-        .unwrap()
-        .attributes
+    datacite_attributes(
+        doi,
+        "https://qedsquare.com",
+        &theorem_entry(),
+        &theorem_record(),
+    )
+    .unwrap()
+    .attributes
 }
 
 #[tokio::test]

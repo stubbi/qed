@@ -169,7 +169,7 @@ async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
     assert_eq!(result["capped"], true);
     assert_eq!(
         result["items"][0]["url"],
-        format!("https://qed.so{proof_path}")
+        format!("https://qedsquare.com{proof_path}")
     );
     let symbolic = site.get("/api/v1/native/search?q=%E2%8A%95").await;
     assert_eq!(symbolic.status, StatusCode::OK);
@@ -209,7 +209,7 @@ async fn browser_sign_in_and_draft_submission_stay_on_the_qed_origin() -> anyhow
 
     let same = [
         ("content-type", "application/x-www-form-urlencoded"),
-        ("origin", "https://qed.so"),
+        ("origin", "https://qedsquare.com"),
     ];
     let signed = site
         .req("POST", "/workspace/sign-in", &same, Some(&login))

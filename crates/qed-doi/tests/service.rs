@@ -244,7 +244,7 @@ async fn a_batch_registers_what_is_due() {
     assert_eq!(report.registered, vec![a.doi.clone(), b.doi.clone()]);
     assert!(report.failed.is_empty() && report.retrying.is_empty());
     let stored = registrar.get(&a.doi).unwrap();
-    assert_eq!(stored.url, format!("https://qed.so/doi/{}", a.doi));
+    assert_eq!(stored.url, format!("https://qedsquare.com/doi/{}", a.doi));
     for row in store.all() {
         assert_eq!(row.state, DoiState::Registered);
         assert_eq!(row.attempts, 1);

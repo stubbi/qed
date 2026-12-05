@@ -32,7 +32,7 @@ pub trait EntrySource: Send + Sync {
 
 #[derive(Debug, Clone)]
 pub struct ServiceConfig {
-    /// `https://qed.so`; DOIs resolve to `{origin}/doi/{doi}`.
+    /// `https://qedsquare.com`; DOIs resolve to `{origin}/doi/{doi}`.
     pub origin: String,
     pub batch_size: u32,
     /// Attempts before a DOI that keeps getting no answer is marked failed.
@@ -48,7 +48,7 @@ pub struct ServiceConfig {
 impl Default for ServiceConfig {
     fn default() -> ServiceConfig {
         ServiceConfig {
-            origin: "https://qed.so".into(),
+            origin: "https://qedsquare.com".into(),
             batch_size: 100,
             max_attempts: 8,
             lease: Duration::from_secs(600),
