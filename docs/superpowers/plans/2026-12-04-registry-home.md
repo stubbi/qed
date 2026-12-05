@@ -54,6 +54,8 @@
 
 ## Execution record
 
+Preparation record. Final review, CI and deployment outcomes are recorded in PR #80 and the release workflows.
+
 - Work is on `feat/copper-registry-home`, based on `857141e`. The approved local design studies remain outside the release commit.
 - The old-home test failed on the title. The new landing test and the supported local workspace crates pass against real Postgres. The original queued-frame pause regression failed before the clock fix and passes after it.
 - The full workspace requires Linux because the existing verifier calls `libc::pipe2`. Local checks use the supported crates; Linux CI remains the full release gate.

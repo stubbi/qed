@@ -24,7 +24,7 @@ The product and engineering rules in [AGENTS.md](AGENTS.md) still apply.
 | Result counter | Approved | Exact grouped count below search; label verified Lean results |
 | Search examples | Approved | Whole phrases fade and drift; pause during interaction |
 | Design beyond the hero | Open | Further iteration required |
-| Production integration | Implemented; release pending | Server-rendered page, separate self-hosted decorative module; ADR 0010 |
+| Production integration | Implemented | Server-rendered page, separate self-hosted decorative module; ADR 0010 |
 
 ## Character
 
