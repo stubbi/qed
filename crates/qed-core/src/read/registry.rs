@@ -41,6 +41,23 @@ pub async fn counts(pool: &PgPool) -> Result<Counts, sqlx::Error> {
     .await
 }
 
+/// Verified results for the hero. Development fixtures are never proof evidence.
+/// Production refuses fixture databases, so its count uses the existing summary.
+pub async fn verified_results(pool: &PgPool, counts: &Counts) -> Result<i64, sqlx::Error> {
+    if !counts.has_fixtures {
+        return Ok(counts.verified);
+    }
+    sqlx::query_scalar(
+        "select count(*) from theorems t
+         join projects p on p.id = t.project_id
+         join verifications v on v.id = t.latest_verification_id
+         where t.status = 'verified' and t.visibility = 'public' and p.visibility = 'public'
+           and v.visibility = 'public' and v.attestation->>'fixture' is distinct from 'true'",
+    )
+    .fetch_one(pool)
+    .await
+}
+
 /// A source with its listed theorems and its candidates by state.
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct Source {

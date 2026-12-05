@@ -297,6 +297,44 @@ def check_native_keyboard(page):
         errors.append(f"reached {len(seen)} of {counts['main']} native keyboard targets")
     return errors
 
+
+def check_home_safe_areas(page, label):
+    """Exercise cutout insets and short windows without changing the device settings."""
+    viewport = page.viewport_size
+    properties = [f"--qs-safe-{side}" for side in ("top", "right", "bottom", "left")]
+    previous = page.evaluate("""properties => {
+      const root = document.getElementById('qed-home');
+      return properties.map(name => root.style.getPropertyValue(name));
+    }""", properties)
+    try:
+        for height in (viewport["height"], 480):
+            page.set_viewport_size({"width": viewport["width"], "height": height})
+            result = page.evaluate("""() => {
+              const root = document.getElementById('qed-home');
+              for (const [side, value] of Object.entries({top:47,right:47,bottom:34,left:47}))
+                root.style.setProperty('--qs-safe-' + side, value + 'px');
+              root.querySelector('.qs-skip').focus();
+              const targets = [...root.querySelectorAll('.qs-header a, .qs-footer a, .qs-pause:not([hidden]), .qs-skip, .qs-search')];
+              const outside = targets.filter(el => {
+                const r = el.getBoundingClientRect();
+                return r.top < 46.5 || r.bottom > innerHeight - 33.5 ||
+                  r.left < 46.5 || r.right > innerWidth - 46.5;
+              }).map(el => el.getAttribute('aria-label') || el.textContent.trim());
+              const section = root.querySelector('.qed-milky-canvas > section');
+              return {outside, scroll: document.documentElement.scrollHeight > innerHeight + 1,
+                cropped: section && Math.abs(section.getBoundingClientRect().height - root.getBoundingClientRect().height) > 1};
+            }""")
+            if result["outside"] or result["scroll"] or result["cropped"]:
+                failures.append(f"{label}: safe-area layout at {height}px: {result}")
+    finally:
+        page.set_viewport_size(viewport)
+        page.evaluate("""({properties, previous}) => {
+          const root = document.getElementById('qed-home');
+          properties.forEach((name, index) => previous[index] ?
+            root.style.setProperty(name, previous[index]) : root.style.removeProperty(name));
+          root.querySelector('.qs-skip').blur();
+        }""", {"properties": properties, "previous": previous})
+
 def check_page(page, name, width, theme, *, mask=(), stretch=True):
     label = f"{name} {width} {theme}"
     page.screenshot(path=os.path.join(out, f"{name}_{width}_{theme}.png"),
@@ -331,6 +369,8 @@ def check_page(page, name, width, theme, *, mask=(), stretch=True):
         }""")
         for violation in violations:
             failures.append(f"{label}: axe {violation}")
+    if name == "home" and width in (390, 1280):
+        check_home_safe_areas(page, label)
     if stretch and width <= 390:
         wide = page.evaluate(STRETCH, LONG)
         if wide > 0:

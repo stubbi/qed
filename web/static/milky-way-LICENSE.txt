@@ -1,0 +1,35 @@
+Milky Way by Hyperiux Vault
+Original component attribution: Built using Hyperiux Vault: https://vault.hyperiux.com
+Component page: https://21st.dev/@hyperiux/components/milky-way
+Preview: https://cdn.21st.dev/hyperiux/milky-way/default/bundle.1789117542576-7afbe128-0b19-4dab-b596-426ec221728c.html
+Source SHA-256: 6d9bc719bbd780df422ba6e93d796c68714feda442e251df14a459d507bb1058
+
+The component page specifies the MIT License.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+The original preview contains bundled third-party code. Its embedded notices
+remain in the original and generated preview files.
+
+QED removes the source demo's text and rotating badge. It mounts the original
+background component with its original particleSize 0.6, rotationSpeed 0.35,
+mouseInfluence true and copper colours. The pause adapter preserves R3F's
+simulation clock and clears pending frames when switching the frame loop.
+Pause does not remount or re-render the component. A paused resize paints one
+frame at the held simulation time. Browser Back preserves the mounted scene.

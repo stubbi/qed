@@ -1,21 +1,14 @@
-//! The home page: search first, what QED is, the latest verified theorems, counts.
+//! The registry home: native search and the verified-only database count.
 
 use askama::Template;
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::Response;
-use qed_core::read::{fields, registry, theorems};
+use qed_core::read::{registry, theorems};
 
-use super::{Chrome, Meta, PageResult, Row, html, markdown, wants_markdown};
+use super::{Chrome, Meta, PageResult, html, markdown, wants_markdown};
 use crate::state::Shared;
 use crate::util;
-
-pub struct Card {
-    pub name: String,
-    pub href: String,
-    pub blurb: String,
-    pub count: String,
-}
 
 #[derive(Template)]
 #[template(path = "home.html")]
@@ -23,16 +16,11 @@ pub struct Home {
     pub meta: Meta,
     pub chrome: Chrome,
     pub verified: String,
-    pub conditional: String,
-    pub projects: String,
-    pub runs: String,
-    pub log_entries: String,
+    pub verified_raw: i64,
+    pub result_label: &'static str,
     pub counted_at: String,
-    pub listed: i64,
-    pub rows: Vec<Row>,
-    pub fields: Vec<Card>,
-    pub sources: Vec<Card>,
-    pub examples: Vec<(String, String)>,
+    pub landing_js: String,
+    pub background_js: String,
 }
 
 pub async fn get(State(st): State<Shared>, headers: HeaderMap) -> Response {
@@ -44,40 +32,10 @@ pub async fn get(State(st): State<Shared>, headers: HeaderMap) -> Response {
 
 async fn inner(st: &Shared, headers: &HeaderMap) -> PageResult {
     let c = st.counts().await?;
-    let latest = theorems::latest(&st.db, 12).await?;
-    let fc = registry::field_counts(&st.db).await?;
-    let count_of = |id: &str| -> i64 { qed_core::read::stats::count_in(&fc, id) };
-    let fields_cards: Vec<Card> = fields::FIELDS
-        .iter()
-        .filter(|f| f.is_top())
-        .map(|f| Card {
-            name: f.name.into(),
-            href: format!("/f/{}", f.id),
-            blurb: f.blurb.into(),
-            count: util::plural(count_of(f.id), "verified theorem", "verified theorems"),
-        })
-        .collect();
-    let sources: Vec<Card> = registry::sources(&st.db)
-        .await?
-        .into_iter()
-        .filter(|s| s.theorems > 0)
-        .take(6)
-        .map(|s| Card {
-            href: format!("/s/{}", util::seg(&s.id)),
-            blurb: s.description.clone().unwrap_or_default(),
-            count: util::plural(s.theorems, "verified theorem", "verified theorems"),
-            name: s.name,
-        })
-        .collect();
     let listed = c.verified + c.conditional;
-    let description = format!(
-        "QED lists {} Lean theorems that it verified itself, each with its exact statement, each kernel's verdict, \
-         its axioms and a sealed record in a public, signed log.",
-        util::n(listed)
-    );
-    let mut meta = Meta::new(st, "/", "QED", &description);
-    meta.og_title = "QED: Lean theorems verified by QED".into();
-    meta.title = "QED: the registry of Lean-verified theorems".into();
+    let description = "QED is the registry of Lean-verified results. Search exact statements, their assumptions and the evidence of each verification.";
+    let mut meta = Meta::new(st, "/", "The proof registry", description);
+    meta.og_title = "The proof registry · QED".into();
     meta.markdown = Some("/index.md".into());
     let meta = meta.ld(serde_json::json!({
         "@context": "https://schema.org",
@@ -97,35 +55,21 @@ async fn inner(st: &Shared, headers: &HeaderMap) -> PageResult {
         ]
     }));
     if wants_markdown(headers) {
+        let latest = theorems::latest(&st.db, 12).await?;
         return Ok(home_markdown(st, &latest, listed).await);
     }
+    let mut chrome = Chrome::new(st, "home", vec![]);
+    chrome.preload.push(st.assets.url("fonts/plex-600.woff2"));
+    let verified = registry::verified_results(&st.db, &c).await?;
     let page = Home {
         meta,
-        chrome: Chrome::new(st, "home", vec![]),
-        verified: util::n(c.verified),
-        conditional: util::n(c.conditional),
-        projects: util::n(c.projects),
-        runs: util::n(c.verifications),
-        log_entries: util::n(c.log_entries),
-        counted_at: c.counted_at.as_ref().map(util::when).unwrap_or_default(),
-        listed,
-        rows: latest.iter().map(Row::from).collect(),
-        fields: fields_cards,
-        sources,
-        examples: vec![
-            (
-                "infinitely many primes".into(),
-                "/search?q=infinitely+many+primes".into(),
-            ),
-            (
-                "Nat.Prime.two_le".into(),
-                "/search?q=Nat.Prime.two_le".into(),
-            ),
-            (
-                "quadratic reciprocity".into(),
-                "/search?q=quadratic+reciprocity".into(),
-            ),
-        ],
+        chrome,
+        verified: util::n(verified),
+        verified_raw: verified,
+        result_label: if verified == 1 { "result" } else { "results" },
+        counted_at: c.counted_at.as_ref().map(util::rfc3339).unwrap_or_default(),
+        landing_js: st.assets.url("landing.js"),
+        background_js: st.assets.url("milky-way.js"),
     };
     Ok(html(&page, None))
 }

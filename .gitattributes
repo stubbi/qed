@@ -1,0 +1,3 @@
+# Keep the pinned shader source byte-for-byte; review its adapter and generator.
+web/vendor/milky-way-preview.original.html linguist-vendored -text -whitespace
+web/static/milky-way.js linguist-generated text eol=lf -whitespace

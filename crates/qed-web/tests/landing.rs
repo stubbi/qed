@@ -1,0 +1,119 @@
+//! The landing page stays usable without the decorative renderer.
+mod common;
+
+use axum::http::{StatusCode, header};
+use common::*;
+
+#[tokio::test]
+async fn registry_home_uses_database_counts_and_self_hosted_assets() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+    let home = a.get("/").await;
+    check_head("/", &home, true);
+    assert!(
+        home.body
+            .contains("<title>The proof registry · QED</title>")
+    );
+    assert!(home.body.contains("<h1>The proof registry</h1>"));
+    assert!(home.body.contains("initial-scale=1, viewport-fit=cover"));
+    assert!(!a.get("/about").await.body.contains("viewport-fit=cover"));
+    for (href, label) in [
+        ("/explore", "Explore"),
+        ("/connect", "Connect your agent"),
+        ("/auth", "Sign in"),
+        ("/about", "About"),
+    ] {
+        assert!(home.body.contains(&format!("href=\"{href}\">{label}</a>")));
+    }
+    assert!(home.body.contains(">GitHub</a>"));
+    assert!(home.body.contains("action=\"/search\" method=\"get\""));
+    assert!(home.body.contains("name=\"q\" type=\"search\""));
+    assert!(home.body.contains("Search verified Lean results"));
+    assert!(home.body.contains("aria-label=\"Pause animations\""));
+    assert!(home.body.contains("aria-label=\"Pause animations\" hidden"));
+    let counts = qed_core::read::registry::counts(&db.pool)
+        .await
+        .expect("counts");
+    assert!(
+        counts.conditional > 0,
+        "the fixture must distinguish conditional entries"
+    );
+    assert!(home.body.contains("data-verified-count=\"0\""));
+    assert!(home.body.contains("0 verified Lean results"));
+    assert!(
+        home.body.contains("Development data."),
+        "fixture verdicts stay labelled"
+    );
+    assert!(!home.body.contains("srcdoc="));
+    assert!(!home.body.contains("style="));
+    assert!(!home.body.contains("copy-preview-controls"));
+    assert!(home.bytes < 16_384, "home HTML: {} bytes", home.bytes);
+    let policy = home.headers["content-security-policy"]
+        .to_str()
+        .expect("CSP");
+    assert!(!policy.contains("unsafe-inline") && !policy.contains("unsafe-eval"));
+    assert!(policy.contains("script-src 'self'"));
+    let css = attr(&home.body, "<link rel=\"stylesheet\" href=\"").expect("stylesheet");
+    let css = a.get(css).await;
+    assert!(css.bytes < 80_000, "stylesheet: {} bytes", css.bytes);
+    let controller = attr(&home.body, "<script type=\"module\" src=\"").expect("controller");
+    let controller = a.get(controller).await;
+    assert!(
+        controller.bytes < 14_000,
+        "controller: {} bytes",
+        controller.bytes
+    );
+    let background = attr(&home.body, "data-background-src=\"").expect("renderer");
+    assert!(background.starts_with("/static/milky-way."));
+    let background = a
+        .req("GET", background, &[("accept-encoding", "gzip")], None)
+        .await;
+    assert_eq!(background.status, StatusCode::OK);
+    assert_eq!(background.headers[header::CONTENT_ENCODING], "gzip");
+    assert!(
+        background.bytes < 450_000,
+        "compressed renderer: {} bytes",
+        background.bytes
+    );
+
+    // Simulate a mixed database in this isolated test. Only nonfixture evidence counts.
+    let run: uuid::Uuid = sqlx::query_scalar(
+        "select t.latest_verification_id from theorems t join projects p on p.id = t.project_id
+         join verifications v on v.id = t.latest_verification_id
+         where t.status = 'verified' and t.visibility = 'public' and p.visibility = 'public'
+           and v.visibility = 'public' limit 1",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("a fixture run");
+    sqlx::query("update verifications set attestation = attestation - 'fixture' where id = $1")
+        .bind(run)
+        .execute(&db.pool)
+        .await
+        .expect("simulate a nonfixture run in the test database");
+    let expected: i64 = sqlx::query_scalar(
+        "select count(*) from theorems t join projects p on p.id = t.project_id
+         where t.latest_verification_id = $1 and t.status = 'verified'
+           and t.visibility = 'public' and p.visibility = 'public'",
+    )
+    .bind(run)
+    .fetch_one(&db.pool)
+    .await
+    .expect("nonfixture result count");
+    assert!(expected > 0 && expected < counts.verified);
+    let mixed = a.get("/").await;
+    assert!(
+        mixed
+            .body
+            .contains(&format!("data-verified-count=\"{expected}\""))
+    );
+    let label = if expected == 1 { "result" } else { "results" };
+    assert!(mixed.body.contains(&format!(
+        "{} verified Lean {label}",
+        qed_web::util::n(expected)
+    )));
+    db.drop().await;
+}
