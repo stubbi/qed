@@ -26,6 +26,8 @@ FEWER = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
 
 # (what it weakens, file, text, replacement, test module that must fail)
 MUTATIONS = [
+    ("a web manifest's shared feature changes skip worker validation", "scripts/web-change.py",
+     '        if name.endswith("/Cargo.toml"):\n            return "full"\n', "", "test_image_scope"),
     ("publication starts before dispatch permission is checked", IMAGES,
      "needs: [gate, preflight]", "needs: gate", "test_dispatch_preflight"),
     ("a dispatch preflight failure is ignored", IMAGES,

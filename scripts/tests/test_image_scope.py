@@ -22,13 +22,16 @@ class Scope(unittest.TestCase):
     def test_web_assets_and_server_code_take_the_web_path(self):
         for path in ("web/a.css", "web/templates/home.html", "crates/qed-web/src/pages/home.rs"):
             with self.subTest(path=path):
+                self.s.git("checkout", "--detach", self.base)
                 head = self.s.commit({path: "changed"})
                 self.assertEqual(self.scope(self.base, head), "web")
 
     def test_shared_unknown_and_policy_changes_require_all_images(self):
         for path in ("crates/qed-core/src/lib.rs", "Cargo.lock", "migrations/001.sql",
-                     "scripts/build-image.sh", ".github/workflows/ci.yaml", "new-build-input"):
+                     "crates/qed-web/Cargo.toml", "scripts/build-image.sh",
+                     ".github/workflows/ci.yaml", "new-build-input"):
             with self.subTest(path=path):
+                self.s.git("checkout", "--detach", self.base)
                 head = self.s.commit({"web/a.css": "changed", path: "changed"})
                 self.assertEqual(self.scope(self.base, head), "full")
 
@@ -102,6 +105,9 @@ class CiImages(unittest.TestCase):
         self.assertEqual(self.needs(base="0" * 40), "build=true\n")
         self.s.state["runs"] = []
         self.assertEqual(self.needs(), "build=true\n")
+        run = workflow_run(11, "CI", self.base, "push", "2026-12-05T01:00:00Z")
+        run.update(head_branch="main", path=".github/workflows/ci.yaml")
+        self.s.state["runs"] = [run]
         self.head = self.s.commit({"crates/qed-core/src/new.rs": "changed"})
         self.assertEqual(self.needs(), "build=true\n")
 
@@ -110,6 +116,10 @@ class CiImages(unittest.TestCase):
         self.head = self.s.commit({"docs/operations.md": "changed"})
         for image in ("web", "worker", "verify"):
             self.assertEqual(self.needs(image), "build=false\n")
+
+    def test_web_manifest_changes_still_build_worker_after_a_green_base(self):
+        self.head = self.s.commit({"crates/qed-web/Cargo.toml": "changed features"})
+        self.assertEqual(self.needs("worker"), "build=true\n")
 
     def test_unknown_image_is_rejected(self):
         r = self.s.run("ci-image.sh", "typo", self.head, self.base)

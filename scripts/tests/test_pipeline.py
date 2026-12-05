@@ -254,18 +254,20 @@ class HandOff(unittest.TestCase):
     job = WORKFLOWS["images.yaml"]["jobs"]["hand-off"]
 
     def test_runs_nothing_from_the_repository(self):
-        uses = [s["uses"].split("@")[0] for s in steps(self.job) if "uses" in s]
-        self.assertEqual(uses, ["actions/create-github-app-token"])
-        for step in steps(self.job):
-            self.assertNotIn("scripts/", step.get("run", ""))
-        self.assertEqual(self.job["permissions"], {})
+        for job in (self.job, WORKFLOWS["images.yaml"]["jobs"]["preflight"]):
+            uses = [s["uses"].split("@")[0] for s in steps(job) if "uses" in s]
+            self.assertEqual(uses, ["actions/create-github-app-token"])
+            for step in steps(job):
+                self.assertNotIn("scripts/", step.get("run", ""))
+            self.assertEqual(job["permissions"], {})
 
     def test_its_token_has_only_actions_write_on_stubbi_cloud(self):
-        token = steps(self.job)[0]["with"]
-        self.assertEqual(token["owner"], "stubbi")
-        self.assertEqual(token["repositories"], "cloud")
-        self.assertEqual({k: v for k, v in token.items() if k.startswith("permission-")}, {"permission-actions": "write"})
-        self.assertEqual(token["private-key"], "${{ secrets.DISPATCH_APP_PRIVATE_KEY }}")
+        for job in (self.job, WORKFLOWS["images.yaml"]["jobs"]["preflight"]):
+            token = steps(job)[0]["with"]
+            self.assertEqual(token["owner"], "stubbi")
+            self.assertEqual(token["repositories"], "cloud")
+            self.assertEqual({k: v for k, v in token.items() if k.startswith("permission-")}, {"permission-actions": "write"})
+            self.assertEqual(token["private-key"], "${{ secrets.DISPATCH_APP_PRIVATE_KEY }}")
 
     def test_hands_off_exactly_the_images_the_release_published(self):
         run = steps(self.job)[1]["run"]

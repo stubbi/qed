@@ -27,7 +27,9 @@ builds remain in the run, and the receiver treats an already-pinned digest as su
 ## Routine web changes
 
 `scripts/web-change.py` recognizes a complete diff confined to `web/` and
-`crates/qed-web/`, optionally with documentation. CI reuses worker and verifier
+`crates/qed-web/`, optionally with documentation. Crate manifests always take the
+full path because their dependency features can affect other workspace binaries.
+CI reuses worker and verifier
 checks only when the exact ancestor base has a successful main CI run with all five
 required jobs. Unknown inputs, shared crates, missing history or incomplete CI
 evidence require all image checks. The job names and full Rust checks stay the same.

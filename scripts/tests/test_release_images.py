@@ -75,6 +75,12 @@ class ReleaseImages(unittest.TestCase):
         result = self.choose(sha)
         self.assertChooses(result, "web")
 
+    def test_web_manifest_changes_republish_the_worker(self):
+        # --bin selects workspace binaries and can unify dependency features from web's manifest.
+        self.record(self.base, "success")
+        sha = self.s.commit({"crates/qed-web/Cargo.toml": "changed features"})
+        self.assertChooses(self.choose(sha), "web worker")
+
     def test_publishes_the_verifier_when_one_of_its_inputs_changed(self):
         self.record(self.base, "success")
         for path in ("crates/qed-source/src/lib.rs", "crates/qed-verify/src/main.rs", "deploy/verify/Dockerfile", "Cargo.lock"):

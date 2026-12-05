@@ -22,6 +22,8 @@ unchanged image check only after proving an exact ancestor's successful main CI
 run and every required job. Only a complete diff confined to web source and
 non-runtime documentation can reuse worker/verifier checks. Unknown paths, shared
 inputs, malformed names and uncertain history take the full CI image path.
+Crate manifests take the full path even inside qed-web: workspace binary selection
+can unify their dependency features into the worker build.
 Publication uses the last successful release as its baseline. A failed hand-off
 cannot advance it. Retain the verifier's existing input rules for other releases.
 

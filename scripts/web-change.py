@@ -20,6 +20,9 @@ def classify(base, head):
     for name in names:
         if any(ord(c) < 32 or ord(c) == 127 for c in name):
             return "full"
+        # Workspace binary selection unifies dependency features across member manifests.
+        if name.endswith("/Cargo.toml"):
+            return "full"
         if name.startswith(("web/", "crates/qed-web/")):
             web = True
         elif not (name.startswith("docs/") or name in {
