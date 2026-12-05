@@ -19,7 +19,10 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
     );
     assert!(home.body.contains("<h1>The proof registry</h1>"));
     assert!(home.body.contains("initial-scale=1, viewport-fit=cover"));
-    assert!(!a.get("/about").await.body.contains("viewport-fit=cover"));
+    let about = a.get("/about").await;
+    assert!(!about.body.contains("viewport-fit=cover"));
+    assert!(!about.body.contains("milky-way"));
+
     for (href, label) in [
         ("/explore", "Explore"),
         ("/connect", "Connect your agent"),
@@ -66,7 +69,50 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
         "controller: {} bytes",
         controller.bytes
     );
+    let mobile =
+        attr(&home.body, "<source media=\"(width < 640px)\" srcset=\"").expect("mobile poster");
+    let desktop =
+        attr(&home.body, "<img src=\"/static/milky-way-desktop.").expect("desktop poster");
+    let desktop = format!("/static/milky-way-desktop.{desktop}");
+    assert!(
+        home.body
+            .contains("class=\"qs-poster\" aria-hidden=\"true\"")
+    );
+    for (poster, media, prefix, limit) in [
+        (
+            mobile,
+            "(width < 640px)",
+            "/static/milky-way-mobile.",
+            40_000,
+        ),
+        (
+            desktop.as_str(),
+            "(width >= 640px)",
+            "/static/milky-way-desktop.",
+            120_000,
+        ),
+    ] {
+        assert!(poster.starts_with(prefix) && poster.ends_with(".webp"));
+        assert!(home.body.contains(&format!(
+            "rel=\"preload\" as=\"image\" href=\"{poster}\" media=\"{media}\" fetchpriority=\"high\""
+        )));
+        let response = a.get(poster).await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.headers[header::CONTENT_TYPE], "image/webp");
+        assert!(
+            response.headers[header::CACHE_CONTROL]
+                .to_str()
+                .unwrap()
+                .contains("immutable")
+        );
+        assert!(response.bytes < limit, "poster: {} bytes", response.bytes);
+    }
     let background = attr(&home.body, "data-background-src=\"").expect("renderer");
+    assert!(
+        home.body
+            .contains(&format!("rel=\"modulepreload\" href=\"{background}\""))
+    );
+
     assert!(background.starts_with("/static/milky-way."));
     let background = a
         .req("GET", background, &[("accept-encoding", "gzip")], None)

@@ -21,6 +21,8 @@ pub struct Home {
     pub counted_at: String,
     pub landing_js: String,
     pub background_js: String,
+    pub poster_mobile: String,
+    pub poster_desktop: String,
 }
 
 pub async fn get(State(st): State<Shared>, headers: HeaderMap) -> Response {
@@ -70,6 +72,8 @@ async fn inner(st: &Shared, headers: &HeaderMap) -> PageResult {
         counted_at: c.counted_at.as_ref().map(util::rfc3339).unwrap_or_default(),
         landing_js: st.assets.url("landing.js"),
         background_js: st.assets.url("milky-way.js"),
+        poster_mobile: st.assets.url("milky-way-mobile.webp"),
+        poster_desktop: st.assets.url("milky-way-desktop.webp"),
     };
     Ok(html(&page, None))
 }

@@ -9,6 +9,10 @@ const qedMilkyFrameGates=new WeakSet();
 const qedMilkyPalettes={
   original:{coreColor:'#f5f5ff',accentColor:'#ffe6ad',outerColor:'#e05c12'}
 };
+// The original wide framing puts the galaxy outside a narrow camera frustum.
+function qedGalaxyPosition(width){
+  return width<640?[0,.5,0]:[-1.2,.5,0];
+}
 function qedRenderMilky(){
   qedMilkyRoot.render(At.jsx(Dm.StrictMode,{children:At.jsx('div',{
     className:'qed-milky-canvas',

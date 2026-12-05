@@ -1,9 +1,18 @@
 {% extends "layout.html" %}
+{% block extra_head %}
+<link rel="preload" as="image" href="{{ poster_mobile }}" media="(width < 640px)" fetchpriority="high">
+<link rel="preload" as="image" href="{{ poster_desktop }}" media="(width >= 640px)" fetchpriority="high">
+<link rel="modulepreload" href="{{ background_js }}" fetchpriority="low">
+{% endblock %}
 {% block body_class %}home-page{% endblock %}
 {% block body %}
 <div id="qed-home" data-background-src="{{ background_js }}">
   <a class="qs-access qs-skip" href="#qs-registry-input">Skip to search</a>
   <button class="qs-pause" type="button" aria-label="Pause animations" hidden>Pause</button>
+  <picture class="qs-poster" aria-hidden="true">
+    <source media="(width < 640px)" srcset="{{ poster_mobile }}" type="image/webp">
+    <img src="{{ poster_desktop }}" alt="" width="1280" height="800" fetchpriority="high">
+  </picture>
   <div class="qs-field" id="qed-milky-root" aria-hidden="true"></div>
   <header class="qs-header">
     <a class="qs-brand" href="/" aria-label="QED home">QED<span class="qs-square" aria-hidden="true"></span></a>
