@@ -109,4 +109,14 @@ assert.equal(keyboard.example.textContent,'infinitely many primes','Keyboard nav
 keyboard.document.activeElement=null;
 await keyboard.fire(keyboard.form,'focusout');
 assert.equal(keyboard.messages.at(-1).paused,false,'Leaving the whole search form resumes the scene');
+const hidden=await mount(1234);hidden.visible(true);hidden.ready();await hidden.advance(200);
+hidden.document.hidden=true;hidden.events.get('document:visibilitychange')();
+assert.equal(hidden.messages.at(-1).paused,true,'Hidden tabs stop background animation');
+assert.equal(hidden.digits.textContent,'1,234','Hiding a tab completes its count');
+assert.equal(hidden.timers.size,0,'Hidden tabs schedule no hint motion');
+const hiddenHint=hidden.example.textContent;await hidden.advance(10000);
+assert.equal(hidden.example.textContent,hiddenHint,'Hints stay still while the tab is hidden');
+hidden.document.hidden=false;hidden.events.get('document:visibilitychange')();
+assert.equal(hidden.messages.at(-1).paused,false,'Returning to the tab resumes the held scene');
+assert.equal(hidden.digits.textContent,'1,234','Returning does not replay the count entrance');
 process.stdout.write('Registry hero keeps exact counts, user input, held motion, and reduced-motion behaviour.\n');
