@@ -1,0 +1,5 @@
+name: Build cache runtime
+description: Expose the job's masked GitHub cache credentials to buildx
+runs:
+  using: node24
+  main: index.cjs

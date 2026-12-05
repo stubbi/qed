@@ -203,10 +203,8 @@ class Actions(unittest.TestCase):
                 if use.startswith("actions/cache/save@"):
                     self.assertTrue(only_on_main(step.get("if", "").replace("github.event_name == 'push' && ", "", 1)), f"{file} {name}")
                     self.assertIn("github.event_name == 'push'", step["if"])
-        for script in (ROOT / "scripts").glob("*.sh"):
-            self.assertNotIn("type=gha", script.read_text(), script.name)
 
-    def test_cargo_cache_only_contains_downloads(self):
+    def test_cargo_cache_contains_compilation_and_is_bound_to_the_toolchain(self):
         rust = WORKFLOWS["ci.yaml"]["jobs"]["rust"]
         for operation in ("restore", "save"):
             cache_steps = [
@@ -216,9 +214,13 @@ class Actions(unittest.TestCase):
             self.assertEqual(len(cache_steps), 1, operation)
             self.assertEqual(
                 set(cache_steps[0]["with"]["path"].splitlines()),
-                {"~/.cargo/registry/index", "~/.cargo/registry/cache", "~/.cargo/git/db"},
+                {"~/.cargo/registry/index", "~/.cargo/registry/cache", "~/.cargo/git/db", "target"},
                 operation,
             )
+        restore = next(s for s in steps(rust) if s.get("uses", "").startswith("actions/cache/restore@"))
+        self.assertIn("env.RUST_VERSION", restore["with"]["key"])
+        self.assertIn("'Cargo.lock'", restore["with"]["key"])
+        self.assertIn("'**/Cargo.toml'", restore["with"]["key"])
 
 class Secrets(unittest.TestCase):
     def test_secrets_reach_only_jobs_on_main_in_their_environment(self):

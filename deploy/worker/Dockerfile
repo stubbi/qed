@@ -11,15 +11,25 @@
 # read-only. Base images are pinned by the digest of their multi-platform index; move a pin in a
 # commit of its own.
 
-FROM public.ecr.aws/docker/library/rust:1.100.1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS build
+FROM public.ecr.aws/docker/library/rust:1.100.1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS chef
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+# Cargo verifies registry checksums; the version and its dependency lock are fixed.
+RUN cargo install --locked --version 0.1.78 cargo-chef
 WORKDIR /src
+# These flags must match the dependency cook and the final application build.
+ENV RUSTFLAGS="--remap-path-prefix=/src=/qed --remap-path-prefix=/usr/local/cargo=/cargo" \
+    CARGO_PROFILE_RELEASE_STRIP=debuginfo
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS build
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --locked --release --bin qed-worker --bin qed-verify --recipe-path recipe.json
 COPY . .
 ARG QED_COMMIT
 ARG QED_TAG
-# Paths in panic messages do not depend on where the build ran.
-ENV RUSTFLAGS="--remap-path-prefix=/src=/qed --remap-path-prefix=/usr/local/cargo=/cargo" \
-    CARGO_PROFILE_RELEASE_STRIP=debuginfo
 RUN [[ "${QED_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || { echo "set QED_COMMIT to the full commit" >&2; exit 1; }; \
     [[ "${QED_TAG}" =~ ^main-[0-9]{14}-([0-9a-f]{7})$ && "${QED_COMMIT}" == "${BASH_REMATCH[1]}"* ]] \
       || { echo "QED_TAG must be main-<UTC yyyymmddhhmmss>-<first 7 characters of QED_COMMIT>" >&2; exit 1; }; \

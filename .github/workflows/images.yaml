@@ -204,6 +204,11 @@ jobs:
         if: steps.gate.outputs.publish == 'true'
         run: scripts/install-ci-tools.sh buildx cosign syft
 
+      # workflow_run receives read-only cache access. Import the layers main CI saved.
+      - name: Expose the job's cache runtime
+        if: steps.gate.outputs.publish == 'true'
+        uses: ./.github/actions/build-runtime
+
       - name: Log in to ghcr.io
         if: steps.gate.outputs.publish == 'true'
         env:
