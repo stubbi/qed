@@ -351,15 +351,15 @@ def check_about_contents(page, label):
     try:
         page.evaluate("() => { document.activeElement?.blur(); scrollTo(0, 0); }")
         current("projects")
-        page.locator("#reading").evaluate("el => el.scrollIntoView()")
+        page.evaluate("() => document.getElementById('reading').scrollIntoView()")
         current("reading")
-        page.locator("#checks").evaluate("el => el.scrollIntoView()")
+        page.evaluate("() => document.getElementById('checks').scrollIntoView()")
         current("checks")
         page.evaluate("() => scrollTo(0, document.documentElement.scrollHeight)")
         current("faq")
         page.goto(page.url.split("#")[0] + "#not")
         current("not")
-        page.locator('.qa-contents a[href="#log"]').focus()
+        page.evaluate('''() => document.querySelector('.qa-contents a[href="#log"]').focus()''')
         page.keyboard.press("Enter")
         current("log")
     except BrowserError:

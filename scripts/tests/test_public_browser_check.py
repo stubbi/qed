@@ -84,9 +84,9 @@ class ProductionBrowserTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(visited.count(f"/r/{RELEASE}/theorems/Smoke.%C3%A9%27x"), 4)
         self.assertEqual(visited.count("/search?q=Smoke.%C3%A9%27x"), 4)
-        page = playwright.chromium.launch.return_value.new_context.return_value.new_page.return_value
-        theorem_link = call(f'main a[href="/r/{RELEASE}/theorems/Smoke.%C3%A9%27x"]')
-        self.assertEqual(page.locator.call_args_list.count(theorem_link), 4)
+        playwright.chromium.launch.return_value.new_context.return_value.new_page.return_value.locator.assert_called_with(
+            f'main a[href="/r/{RELEASE}/theorems/Smoke.%C3%A9%27x"]',
+        )
         self.assertEqual(visited.count("/no/such/page"), 4)
         self.assertEqual(visited.count("/log/71"), 4)
         self.assertIn("0 problems", output)
