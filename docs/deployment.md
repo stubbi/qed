@@ -5,12 +5,13 @@ The deployment repository pins each image by digest.
 
 ## How a change reaches production
 
-1. Open a pull request into `main`. CI runs the Rust and pipeline checks and builds
-   and smoke-tests all three images. Drafts already run CI on each new commit.
+1. Open a pull request into `main`. CI runs all Rust and pipeline checks. It builds
+   and smoke-tests changed images, with proven baseline reuse as described below.
+   Drafts already run CI on each new commit.
 2. Once review and checks are complete, mark the pull request ready and add the
    `ship` label. The merge train reads checks from the current pull request head.
-3. CI runs again on `main`. Images waits for that exact commit to pass before
-   building, testing, and signing a release.
+3. CI runs again on `main`. Images waits for that exact commit to pass and checks
+   the dispatch installation's permission before building, testing and signing a release.
 4. The release sends each signed image to the deployment repository. The receiving
    workflow checks the signature, tag, and digest before opening a pin pull request.
    QED waits for each receiving workflow to succeed before it records the release
@@ -20,6 +21,38 @@ The deployment repository pins each image by digest.
 
 If a receiving run fails after an image was published, use the existing signed tag
 and digest when retrying its handoff. The release summary records the image references.
+Retry only the failed hand-off job with `gh run rerun --job <job-id>`. Successful
+builds remain in the run, and the receiver treats an already-pinned digest as success.
+
+## Routine web changes
+
+`scripts/web-change.py` recognizes a complete diff confined to `web/` and
+`crates/qed-web/`, optionally with documentation. Crate manifests always take the
+full path because their dependency features can affect other workspace binaries.
+CI reuses worker and verifier
+checks only when the exact ancestor base has a successful main CI run with all five
+required jobs. Unknown inputs, shared crates, missing history or incomplete CI
+evidence require all image checks. The job names and full Rust checks stay the same.
+New cross-component compile-time inputs must update this boundary and its tests.
+
+Publication compares against the last successful hand-off, rather than the last
+attempt. A routine web change publishes only web. Shared changes retain the existing
+per-image input rules. A manual dispatch requests the normal rebuild path.
+
+Cargo compilation is cached by runner, toolchain, lock file and manifests. Pull
+requests restore; only successful main pushes save. Web and worker Dockerfiles use
+cargo-chef 0.1.78 to keep dependency compilation separate from application sources.
+Each image imports its own GitHub Actions BuildKit v2 scope. Only main CI exports,
+after smoke tests. Images imports those layers and still builds and signs the exact
+main commit. The verifier cache is omitted because its toolchains are too large.
+Missing credentials or an evicted cache cause a cold build. Cache exports have a
+two-minute timeout and cannot fail a validated CI run. See
+[ADR 0012](decisions/0012-fast-web-deployment.md) for the trust boundary.
+
+The first release of a build-policy change takes the full path and warms caches.
+Measure a later web change from PR push, main merge, signed image and receiving pin
+to `/api/v1/version` on qed.so. Report those intervals separately. Five minutes is a
+target until an observed release meets it.
 
 ## Rolling back
 

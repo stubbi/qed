@@ -5,6 +5,7 @@
 #
 #   scripts/build-image.sh <name> <commit> <tag> load   into the local Docker as ghcr.io/stubbi/qed-<name>:<tag>
 #   scripts/build-image.sh <name> <commit> <tag> push   to ghcr.io/stubbi/qed-<name>:<tag>; prints the digest
+#   scripts/build-image.sh <name> <commit> <tag> cache  save web/worker build layers after main CI smoke tests
 #
 # CI builds every pull request with `load`, and the Images workflow publishes main with `push`.
 # Both run this script, so CI tests the build that main publishes. <tag> is
@@ -20,7 +21,7 @@ fail() {
   exit 2
 }
 
-[[ $# -eq 4 ]] || fail "usage: scripts/build-image.sh <name> <commit> <tag> load|push"
+[[ $# -eq 4 ]] || fail "usage: scripts/build-image.sh <name> <commit> <tag> load|push|cache"
 name="$1"
 commit="$2"
 tag="$3"
@@ -30,7 +31,12 @@ mode="$4"
 [[ "$tag" =~ ^main-([0-9]{14})-([0-9a-f]{7})$ && "$commit" == "${BASH_REMATCH[2]}"* ]] ||
   fail "'$tag' is not main-<UTC yyyymmddhhmmss>-<first 7 characters of $commit>"
 time="${BASH_REMATCH[1]}"
-[[ "$mode" == load || "$mode" == push ]] || fail "the last argument is load or push, not '$mode'"
+[[ "$mode" == load || "$mode" == push || "$mode" == cache ]] || fail "the last argument is load, push or cache, not '$mode'"
+if [[ "$mode" == cache ]]; then
+  [[ "${GITHUB_ACTIONS:-}" == true && "${GITHUB_REPOSITORY:-}" == stubbi/qed &&
+    "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/main &&
+    ("$name" == web || "$name" == worker) ]] || fail 'cache exports require web/worker CI on a main push in stubbi/qed'
+fi
 [[ "$(git rev-parse HEAD)" == "$commit" ]] || fail "the checkout is at $(git rev-parse HEAD), not $commit"
 [[ -z "$(git status --porcelain --untracked-files=all)" ]] || fail "the checkout has changes; build from a clean tree"
 
@@ -58,6 +64,23 @@ args=(
   --label "org.opencontainers.image.licenses=Apache-2.0"
   --metadata-file "$metadata"
 )
+
+cache=false
+if [[ "${GITHUB_ACTIONS:-}" == true && -n "${ACTIONS_RUNTIME_TOKEN:-}" && -n "${ACTIONS_RESULTS_URL:-}" &&
+  ("$name" == web || "$name" == worker) ]]; then
+  cache=true
+  args+=(--cache-from "type=gha,scope=qed-$name-v1,version=2,timeout=1m")
+fi
+if [[ "$mode" == cache ]]; then
+  if [[ "$cache" == true ]]; then
+    # The image has already passed its smoke test. Cache service loss must not fail CI.
+    if ! docker "${args[@]}" --cache-to "type=gha,scope=qed-$name-v1,mode=max,version=2,ignore-error=true,timeout=2m" \
+      --output type=cacheonly . >&2; then
+      echo 'Cache export unavailable; the next build can run cold.' >&2
+    fi
+  fi
+  exit 0
+fi
 
 if [[ "$mode" == load ]]; then
   # Smoke tests load the image locally. Use fast compression for this transfer.

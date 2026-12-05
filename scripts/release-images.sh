@@ -46,6 +46,21 @@ if [[ -n "$since" ]] && ! { git cat-file -e "$since^{commit}" 2>/dev/null &&
   since=""
 fi
 
+# Manual requests retain the explicit rebuild behaviour. Routine web releases need only web.
+if [[ -n "$since" && "${GITHUB_EVENT_NAME:-}" != workflow_dispatch && "${GITHUB_RUN_ATTEMPT:-1}" == 1 ]]; then
+  scope="$(python3 "$(dirname "${BASH_SOURCE[0]}")/web-change.py" "$since" "$SHA")"
+  known=1
+  for name in $IMAGES; do case "$name" in web | worker | verify) ;; *) known=0 ;; esac; done
+  if ((known)) && [[ "$scope" == web || "$scope" == docs ]]; then
+    chosen=""
+    if [[ "$scope" == web && " $IMAGES " == *" web "* ]]; then chosen=web; fi
+    echo "Publishing: $chosen (input scope=$scope since ${since:0:7})"
+    [[ -z "${GITHUB_STEP_SUMMARY:-}" ]] || echo "Images of this release: $chosen." >>"$GITHUB_STEP_SUMMARY"
+    [[ -z "${GITHUB_OUTPUT:-}" ]] || echo "images=$chosen" >>"$GITHUB_OUTPUT"
+    exit 0
+  fi
+fi
+
 chosen=()
 for name in $IMAGES; do
   [[ "$name" =~ ^[a-z]+$ ]] || usage "'$name' in IMAGES is not an image name"

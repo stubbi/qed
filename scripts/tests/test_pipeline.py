@@ -203,10 +203,8 @@ class Actions(unittest.TestCase):
                 if use.startswith("actions/cache/save@"):
                     self.assertTrue(only_on_main(step.get("if", "").replace("github.event_name == 'push' && ", "", 1)), f"{file} {name}")
                     self.assertIn("github.event_name == 'push'", step["if"])
-        for script in (ROOT / "scripts").glob("*.sh"):
-            self.assertNotIn("type=gha", script.read_text(), script.name)
 
-    def test_cargo_cache_only_contains_downloads(self):
+    def test_cargo_cache_contains_compilation_and_is_bound_to_the_toolchain(self):
         rust = WORKFLOWS["ci.yaml"]["jobs"]["rust"]
         for operation in ("restore", "save"):
             cache_steps = [
@@ -216,9 +214,13 @@ class Actions(unittest.TestCase):
             self.assertEqual(len(cache_steps), 1, operation)
             self.assertEqual(
                 set(cache_steps[0]["with"]["path"].splitlines()),
-                {"~/.cargo/registry/index", "~/.cargo/registry/cache", "~/.cargo/git/db"},
+                {"~/.cargo/registry/index", "~/.cargo/registry/cache", "~/.cargo/git/db", "target"},
                 operation,
             )
+        restore = next(s for s in steps(rust) if s.get("uses", "").startswith("actions/cache/restore@"))
+        self.assertIn("env.RUST_VERSION", restore["with"]["key"])
+        self.assertIn("'Cargo.lock'", restore["with"]["key"])
+        self.assertIn("'**/Cargo.toml'", restore["with"]["key"])
 
 class Secrets(unittest.TestCase):
     def test_secrets_reach_only_jobs_on_main_in_their_environment(self):
@@ -232,13 +234,14 @@ class Secrets(unittest.TestCase):
                 self.assertEqual(job.get("environment"), SECRET_ENVIRONMENT[secret], f"{file} {name}")
                 self.assertTrue(only_on_main(job.get("if")), f"{file} {name} must run on main only: {job.get('if')}")
 
-    def test_each_environment_has_one_job(self):
+    def test_only_the_dispatch_checks_and_merge_train_reach_secret_environments(self):
         users = {}
         for file, name, job in jobs():
             if "environment" in job:
                 env = job["environment"]
                 users.setdefault(env if isinstance(env, str) else env["name"], []).append((file, name))
-        self.assertEqual(users, {"production": [("images.yaml", "hand-off")], "merge-train": [("merge-train.yaml", "train")]})
+        self.assertEqual(users, {"production": [("images.yaml", "preflight"), ("images.yaml", "hand-off")],
+                                 "merge-train": [("merge-train.yaml", "train")]})
 
     def test_the_production_environment_is_reached_only_from_main(self):
         triggers = set(on(WORKFLOWS["images.yaml"]))
@@ -251,18 +254,20 @@ class HandOff(unittest.TestCase):
     job = WORKFLOWS["images.yaml"]["jobs"]["hand-off"]
 
     def test_runs_nothing_from_the_repository(self):
-        uses = [s["uses"].split("@")[0] for s in steps(self.job) if "uses" in s]
-        self.assertEqual(uses, ["actions/create-github-app-token"])
-        for step in steps(self.job):
-            self.assertNotIn("scripts/", step.get("run", ""))
-        self.assertEqual(self.job["permissions"], {})
+        for job in (self.job, WORKFLOWS["images.yaml"]["jobs"]["preflight"]):
+            uses = [s["uses"].split("@")[0] for s in steps(job) if "uses" in s]
+            self.assertEqual(uses, ["actions/create-github-app-token"])
+            for step in steps(job):
+                self.assertNotIn("scripts/", step.get("run", ""))
+            self.assertEqual(job["permissions"], {})
 
     def test_its_token_has_only_actions_write_on_stubbi_cloud(self):
-        token = steps(self.job)[0]["with"]
-        self.assertEqual(token["owner"], "stubbi")
-        self.assertEqual(token["repositories"], "cloud")
-        self.assertEqual({k: v for k, v in token.items() if k.startswith("permission-")}, {"permission-actions": "write"})
-        self.assertEqual(token["private-key"], "${{ secrets.DISPATCH_APP_PRIVATE_KEY }}")
+        for job in (self.job, WORKFLOWS["images.yaml"]["jobs"]["preflight"]):
+            token = steps(job)[0]["with"]
+            self.assertEqual(token["owner"], "stubbi")
+            self.assertEqual(token["repositories"], "cloud")
+            self.assertEqual({k: v for k, v in token.items() if k.startswith("permission-")}, {"permission-actions": "write"})
+            self.assertEqual(token["private-key"], "${{ secrets.DISPATCH_APP_PRIVATE_KEY }}")
 
     def test_hands_off_exactly_the_images_the_release_published(self):
         run = steps(self.job)[1]["run"]
@@ -327,7 +332,7 @@ class Publishing(unittest.TestCase):
         gate = self.workflow["jobs"]["gate"]
         publish = self.workflow["jobs"]["publish"]
         self.assertTrue(only_on_main(gate["if"]))
-        self.assertEqual(publish["needs"], "gate")
+        self.assertEqual(publish["needs"], ["gate", "preflight"])
         self.assertEqual(publish["if"], "needs.gate.outputs.publish == 'true'")
         self.assertEqual(publish["concurrency"], {"group": "images-publish", "cancel-in-progress": False})
         runs = [s.get("run", "") for s in steps(publish)]

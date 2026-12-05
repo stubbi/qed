@@ -69,12 +69,17 @@ class ReleaseImages(unittest.TestCase):
         sha = self.s.commit({"crates/qed-web/src/main.rs": "b"})
         self.assertChooses(self.choose(sha), "web worker verify")
 
-    def test_leaves_the_verifier_out_when_none_of_its_inputs_changed(self):
+    def test_publishes_only_web_when_the_complete_change_is_web(self):
         self.record(self.base, "success")
         sha = self.s.commit({"crates/qed-web/src/main.rs": "b"})
         result = self.choose(sha)
-        self.assertChooses(result, "web worker")
-        self.assertIn("verify", result.stdout)
+        self.assertChooses(result, "web")
+
+    def test_web_manifest_changes_republish_the_worker(self):
+        # --bin selects workspace binaries and can unify dependency features from web's manifest.
+        self.record(self.base, "success")
+        sha = self.s.commit({"crates/qed-web/Cargo.toml": "changed features"})
+        self.assertChooses(self.choose(sha), "web worker")
 
     def test_publishes_the_verifier_when_one_of_its_inputs_changed(self):
         self.record(self.base, "success")
@@ -114,10 +119,14 @@ class ReleaseImages(unittest.TestCase):
         sha = self.s.commit({"crates/qed-web/src/main.rs": "b"})
         self.assertChooses(self.choose(sha), "web worker verify")
 
-    def test_an_image_without_inputs_of_its_own_is_always_published(self):
+    def test_documentation_changes_do_not_publish_runtime_images(self):
         self.record(self.base, "success")
         sha = self.s.commit({"docs/x.md": "b"})
-        self.assertChooses(self.choose(sha), "web worker")
+        self.assertChooses(self.choose(sha), "")
+
+    def test_manual_requests_can_rebuild_unchanged_inputs(self):
+        self.record(self.base, "success")
+        self.assertChooses(self.choose(self.base, GITHUB_EVENT_NAME="workflow_dispatch"), "web worker")
 
     def test_refuses_without_its_settings(self):
         sha = self.s.commit({"crates/qed-web/src/main.rs": "b"})
