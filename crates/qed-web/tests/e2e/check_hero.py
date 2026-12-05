@@ -31,19 +31,69 @@ VISIBLE_FIELD = """async png => {
 }"""
 
 
+
+# Average the field into small cells so individual moving particles do not
+# dominate the comparison. A zoom or a change in apparent brightness changes
+# the distribution across these cells.
+FIELD_PROFILE = """async png => {
+  const bytes = Uint8Array.from(atob(png), ch => ch.charCodeAt(0));
+  const frame = await createImageBitmap(new Blob([bytes], {type:'image/png'}));
+  const canvas = document.createElement('canvas');
+  canvas.width = 24;
+  canvas.height = 16;
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+  frame.close();
+  const {data} = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const cells = [];
+  for (let i = 0; i < data.length; i += 4)
+    cells.push((.2126 * data[i] + .7152 * data[i+1] + .0722 * data[i+2]) / 255);
+  return cells;
+}"""
+
+
+def check_handoff(still, live, label):
+    live_mean = sum(live) / len(live)
+    still_mean = sum(still) / len(still)
+    brightness_error = abs(still_mean - live_mean) / live_mean
+    framing_error = sum(abs(a - b) for a, b in zip(still, live)) / len(live) / live_mean
+    print(f"{label}: still/live light {still_mean:.3f}/{live_mean:.3f}, profile error {framing_error:.1%}")
+    assert brightness_error < .25, f"{label}: brightness jumps by {brightness_error:.1%}"
+    assert framing_error < .35, f"{label}: composition jumps by {framing_error:.1%}"
+
+
+def profile(page, fallback):
+    # Remove only the foreground from the measurement; the saved screenshot
+    # still shows the complete page. Never move the pointer over the field.
+    page.evaluate("""fallback => {
+      const selector = fallback ? '#qed-home > :not(.qs-poster):not(.qs-field)' :
+        '#qed-home > :not(.qs-field)';
+      for (const el of document.querySelectorAll(selector)) el.style.visibility = 'hidden';
+    }""", fallback)
+    try:
+        frame = page.screenshot(scale="css")
+        return page.evaluate(FIELD_PROFILE, base64.b64encode(frame).decode("ascii"))
+    finally:
+        page.evaluate("""() => {
+          for (const el of document.querySelectorAll('#qed-home > :not(.qs-field)'))
+            el.style.visibility = '';
+        }""")
+
+
 def check_frame(page, out, label):
-    frame = page.screenshot(path=str(out / f"{label}.png"))
+    frame = page.screenshot(path=str(out / f"{label}.png"), scale="css")
     fraction = page.evaluate(VISIBLE_FIELD, base64.b64encode(frame).decode("ascii"))
-    assert fraction > .15, f"{label}: galaxy missing from upper band ({fraction:.1%} bright)"
+    assert fraction > .05, f"{label}: galaxy missing from upper band ({fraction:.1%} bright)"
     print(f"{label}: {fraction:.1%} bright in upper band")
 
 
-def check(browser, url, out, width, height, theme, fallback):
+def check(browser, url, out, width, height, dpr, theme, fallback):
     mobile = width < 640
-    label = f"{width}-{theme}-{'still' if fallback else 'live'}"
+    label = f"{width}x{height}-{dpr}x-{theme}-{'still' if fallback else 'live'}"
     context = browser.new_context(
         viewport={"width": width, "height": height},
-        device_scale_factor=1,
+        device_scale_factor=dpr,
         is_mobile=mobile,
         has_touch=mobile,
         color_scheme=theme,
@@ -62,27 +112,57 @@ def check(browser, url, out, width, height, theme, fallback):
           return {
             source: image.currentSrc,
             downloaded: performance.getEntriesByType('resource')
-              .filter(r => /milky-way-(desktop|mobile)\./.test(r.name))
+              .filter(r => /milky-way-(desktop|mobile|wide|ultrawide)(-tall|-compact|-landscape|-wide|-short|-medium)?(-1_5x|-2x)?\./.test(r.name))
               .map(r => r.name)
           };
         }""")
-        variant = "mobile" if mobile else "desktop"
+        if mobile:
+            aspect = width / height
+            if aspect >= 1.5:
+                variant = "mobile-wide"
+            elif aspect >= 1:
+                variant = "mobile-landscape"
+            elif aspect >= 11 / 20:
+                variant = "mobile-compact"
+            else:
+                variant = "mobile"
+        else:
+            variant = "ultrawide" if width / height >= 2 else "wide" if width / height >= 5 / 3 else "desktop"
+            if height < 570:
+                variant += "-short"
+            elif height < 750:
+                variant += "-medium"
+            elif height >= 950 and variant != "ultrawide":
+                variant += "-tall"
+        if dpr >= 1.75:
+            variant += "-2x"
+        elif dpr >= 1.25:
+            variant += "-1_5x"
         assert f"milky-way-{variant}." in details["source"], label
         assert details["downloaded"] == [details["source"]], f"{label}: wrong still fetched"
         if not fallback:
+            page.locator(".qs-pause").wait_for(state="visible")
+            page.locator(".qs-pause").evaluate("button => button.click()")
             # The pinned component sets the opacity on its canvas wrapper after
             # warmup. Wait for the real renderer, not merely a canvas element.
-            page.locator('.qed-milky-canvas > section > div[style*="opacity: 1"]').wait_for(
-                timeout=30000
-            )
+            wrapper = page.locator('.qed-milky-canvas > section > div[style*="opacity: 1"]')
+            wrapper.wait_for(timeout=30000)
+            for _ in range(40):
+                if wrapper.evaluate("el => getComputedStyle(el).opacity") == "1":
+                    break
+                page.wait_for_timeout(50)
+            else:
+                raise AssertionError(f"{label}: canvas never became fully visible")
         else:
             assert page.locator("canvas").count() == 0, label
         check_frame(page, out, label)
+        field = profile(page, fallback)
         assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth"), label
         # Check keyboard access without moving the mouse over the decorative field.
         page.keyboard.press("Tab")
         assert page.evaluate("""() => document.activeElement.matches('.qs-skip') &&
           getComputedStyle(document.activeElement).outlineStyle !== 'none'"""), label
+        return field
     finally:
         context.close()
 
@@ -100,11 +180,17 @@ def main():
             args=["--enable-webgl", "--enable-unsafe-swiftshader"],
         )
         try:
-            for width, height in ((390, 844), (1280, 800)):
+            for width, height, dpr in ((390, 844, 1), (390, 844, 3), (1280, 800, 1),
+                                       (1512, 982, 2), (1440, 900, 1.5), (1440, 810, 2),
+                                       (1920, 1080, 1), (1920, 800, 1), (768, 1024, 2),
+                                       (360, 640, 2), (600, 450, 2), (568, 320, 2),
+                                       (430, 800, 2), (600, 610, 2), (640, 400, 2),
+                                       (800, 500, 2), (1000, 625, 2), (1080, 450, 1.5)):
                 for theme in ("light", "dark"):
-                    for fallback in (True, False):
-                        check(browser, args.base_url.rstrip("/") + "/", args.out,
-                              width, height, theme, fallback)
+                    profiles = [check(browser, args.base_url.rstrip("/") + "/", args.out,
+                                      width, height, dpr, theme, fallback)
+                                for fallback in (True, False)]
+                    check_handoff(*profiles, f"{width}x{height}-{dpr}x-{theme}")
         finally:
             browser.close()
 

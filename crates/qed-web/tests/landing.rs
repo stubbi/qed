@@ -69,44 +69,55 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
         "controller: {} bytes",
         controller.bytes
     );
-    let mobile =
-        attr(&home.body, "<source media=\"(width < 640px)\" srcset=\"").expect("mobile poster");
-    let desktop =
-        attr(&home.body, "<img src=\"/static/milky-way-desktop.").expect("desktop poster");
-    let desktop = format!("/static/milky-way-desktop.{desktop}");
     assert!(
         home.body
             .contains("class=\"qs-poster\" aria-hidden=\"true\"")
     );
-    for (poster, media, prefix, limit) in [
-        (
-            mobile,
-            "(width < 640px)",
-            "/static/milky-way-mobile.",
-            40_000,
-        ),
-        (
-            desktop.as_str(),
-            "(width >= 640px)",
-            "/static/milky-way-desktop.",
-            120_000,
-        ),
-    ] {
-        assert!(poster.starts_with(prefix) && poster.ends_with(".webp"));
-        assert!(home.body.contains(&format!(
-            "rel=\"preload\" as=\"image\" href=\"{poster}\" media=\"{media}\" fetchpriority=\"high\""
-        )));
-        let response = a.get(poster).await;
-        assert_eq!(response.status, StatusCode::OK);
-        assert_eq!(response.headers[header::CONTENT_TYPE], "image/webp");
+    let posters: Vec<_> = home
+        .body
+        .lines()
+        .filter(|line| {
+            line.contains("rel=\"preload\" as=\"image\" imagesrcset=\"/static/milky-way-")
+        })
+        .collect();
+    assert_eq!(posters.len(), 15, "all geometry combinations");
+    let mut seen = std::collections::BTreeSet::new();
+    for line in posters {
+        let sources = attr(line, "imagesrcset=\"").expect("poster sources");
+        let media = attr(line, "media=\"").expect("poster media predicate");
+        assert!(line.contains("fetchpriority=\"high\""));
         assert!(
-            response.headers[header::CACHE_CONTROL]
-                .to_str()
-                .unwrap()
-                .contains("immutable")
+            home.body
+                .contains(&format!("<source media=\"{media}\" srcset=\"{sources}\">")),
+            "the preload and picture use the same media predicate and source list"
         );
-        assert!(response.bytes < limit, "poster: {} bytes", response.bytes);
+        let choices: Vec<_> = sources.split(", ").collect();
+        assert_eq!(choices.len(), 3);
+        for (choice, expected_density) in choices.into_iter().zip(["1x", "1.5x", "2x"]) {
+            let (poster, density) = choice.split_once(' ').expect("poster density descriptor");
+            assert_eq!(density, expected_density);
+            assert!(seen.insert(poster), "each still is preloaded once");
+            assert!(poster.ends_with(".webp"));
+            let limit = if poster.contains("-mobile") {
+                140_000
+            } else if density == "1x" {
+                260_000
+            } else {
+                600_000
+            };
+            let response = a.get(poster).await;
+            assert_eq!(response.status, StatusCode::OK);
+            assert_eq!(response.headers[header::CONTENT_TYPE], "image/webp");
+            assert!(
+                response.headers[header::CACHE_CONTROL]
+                    .to_str()
+                    .expect("cache policy")
+                    .contains("immutable")
+            );
+            assert!(response.bytes < limit, "poster: {} bytes", response.bytes);
+        }
     }
+    assert_eq!(seen.len(), 45);
     let background = attr(&home.body, "data-background-src=\"").expect("renderer");
     assert!(
         home.body

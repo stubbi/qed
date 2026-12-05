@@ -413,6 +413,10 @@ body.home-page { background:#000; }
 #qed-home .qed-milky-canvas { position:relative; width:100%; height:100%; overflow:hidden; }
 /* The original preview viewport equalled its stage. Preserve that sizing. */
 #qed-home .qed-milky-canvas > section { height:100% !important; background:transparent !important; }
+/* Ease the handoff between the captured frame and the moving particles. */
+@media (prefers-reduced-motion:no-preference) {
+  #qed-home .qed-milky-canvas > section > div { transition:opacity 160ms ease-out; }
+}
 #qed-home .qs-header { position:absolute; z-index:3; top:0; left:0; right:0; padding:max(31px,var(--qs-safe-top)) max(4.8%,var(--qs-safe-right)) 31px max(4.8%,var(--qs-safe-left)); display:flex; justify-content:space-between; align-items:center; gap:20px; pointer-events:none; }
 #qed-home a { color:inherit; text-decoration:none; touch-action:manipulation; }
 #qed-home a:hover { text-decoration:underline; text-underline-offset:4px; }

@@ -21,8 +21,66 @@ pub struct Home {
     pub counted_at: String,
     pub landing_js: String,
     pub background_js: String,
-    pub poster_mobile: String,
+    posters: Vec<HeroPoster>,
     pub poster_desktop: String,
+}
+
+struct HeroPoster {
+    media: String,
+    srcset: String,
+}
+
+fn hero_posters(st: &Shared) -> Vec<HeroPoster> {
+    // The original renderer has a constant vertical field of view, fixed
+    // particle sizes, and a render density capped at two. Match all three.
+    let mut posters = Vec::new();
+    let mut add = |media: String, variant: String| {
+        let url = |suffix: &str| st.assets.url(&format!("milky-way-{variant}{suffix}.webp"));
+        posters.push(HeroPoster {
+            media,
+            srcset: format!("{} 1x, {} 1.5x, {} 2x", url(""), url("-1_5x"), url("-2x")),
+        });
+    };
+    for (aspect, variant) in [
+        ("(aspect-ratio < 11/20)", "mobile"),
+        ("(11/20 <= aspect-ratio < 1/1)", "mobile-compact"),
+        ("(1/1 <= aspect-ratio < 3/2)", "mobile-landscape"),
+        ("(aspect-ratio >= 3/2)", "mobile-wide"),
+    ] {
+        add(format!("(width < 640px) and {aspect}"), variant.into());
+    }
+    for (aspect, family) in [
+        ("(aspect-ratio < 5/3)", "desktop"),
+        ("(5/3 <= aspect-ratio < 2/1)", "wide"),
+        ("(aspect-ratio >= 2/1)", "ultrawide"),
+    ] {
+        for (height, suffix) in [
+            ("(height < 570px)", "-short"),
+            ("(570px <= height < 750px)", "-medium"),
+        ] {
+            add(
+                format!("(width >= 640px) and {aspect} and {height}"),
+                format!("{family}{suffix}"),
+            );
+        }
+        if family == "ultrawide" {
+            add(
+                format!("(width >= 640px) and {aspect} and (height >= 750px)"),
+                family.into(),
+            );
+        } else {
+            for (height, suffix) in [
+                ("(750px <= height < 950px)", ""),
+                ("(height >= 950px)", "-tall"),
+            ] {
+                add(
+                    format!("(width >= 640px) and {aspect} and {height}"),
+                    format!("{family}{suffix}"),
+                );
+            }
+        }
+    }
+    posters
 }
 
 pub async fn get(State(st): State<Shared>, headers: HeaderMap) -> Response {
@@ -72,7 +130,7 @@ async fn inner(st: &Shared, headers: &HeaderMap) -> PageResult {
         counted_at: c.counted_at.as_ref().map(util::rfc3339).unwrap_or_default(),
         landing_js: st.assets.url("landing.js"),
         background_js: st.assets.url("milky-way.js"),
-        poster_mobile: st.assets.url("milky-way-mobile.webp"),
+        posters: hero_posters(st),
         poster_desktop: st.assets.url("milky-way-desktop.webp"),
     };
     Ok(html(&page, None))
