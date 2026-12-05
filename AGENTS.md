@@ -2,6 +2,9 @@
 
 Guidance for people and coding agents working on QED. `CLAUDE.md` links here.
 
+The visual design reference is [design.md](design.md). Read it before visual work.
+Follow its approved decisions. Treat sections marked open as subjects for iteration.
+
 ## What QED is
 
 QED (`https://qed.so`) is the registry of record for Lean-verified results: mathematics, physics,

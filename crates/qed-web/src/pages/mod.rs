@@ -56,7 +56,7 @@ impl Meta {
             robots: None,
             og_type: "website",
             og_image: st.cfg.url("/og/site.png"),
-            og_image_alt: "QED followed by the end-of-proof mark, with the line: Lean theorems verified by QED.".into(),
+            og_image_alt: "QED followed by the end-of-proof mark, with the lines: The proof registry. Verified Lean results.".into(),
             json_ld: "{}".into(),
             markdown: None,
             feed: None,

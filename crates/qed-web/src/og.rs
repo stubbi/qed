@@ -165,14 +165,9 @@ fn frame(body: &str) -> String {
 
 /// The site's default card.
 pub fn site_svg() -> String {
-    let all: Vec<(String, &'static str, bool)> = qed_core::read::kernels::KERNELS
-        .iter()
-        .map(|(n, _)| (n.to_string(), "acc", true))
-        .collect();
     frame(&format!(
-        r#"{wm}<text x="80" y="300" font-family="STIX Two Text" font-weight="600" font-size="62" fill="{INK}">Lean decides what is proved.</text><text x="80" y="378" font-family="STIX Two Text" font-weight="600" font-size="62" fill="{INK}">QED keeps the evidence.</text>{st}<text x="80" y="590" font-family="IBM Plex Sans" font-size="24" fill="{GREY}">Lean theorems verified by QED, each replayed through independent kernels</text>"#,
+        r#"{wm}<text x="80" y="315" font-family="IBM Plex Sans" font-weight="600" font-size="76" fill="{INK}">The proof registry</text><text x="80" y="385" font-family="IBM Plex Sans" font-size="30" fill="{GREY}">Verified Lean results</text>"#,
         wm = wordmark(80.0, 150.0, 76.0),
-        st = strip(80.0, 430.0, &all)
     ))
 }
 

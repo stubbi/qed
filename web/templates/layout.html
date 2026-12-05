@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1{% if chrome.nav == "home" %}, viewport-fit=cover{% endif %}">
 <title>{{ meta.title }}</title>
 <meta name="description" content="{{ meta.description }}">
 <link rel="canonical" href="{{ meta.canonical }}">
@@ -20,8 +20,10 @@
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="apple-touch-icon" href="{{ chrome.touch_icon }}">
 <link rel="manifest" href="/site.webmanifest">
+{% if chrome.nav == "home" %}<meta name="theme-color" content="#000000">{% else %}
 <meta name="theme-color" content="#f3f4ef" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0f1318" media="(prefers-color-scheme: dark)">
+{% endif %}
 <link rel="search" type="application/opensearchdescription+xml" title="QED" href="/opensearch.xml">
 <link rel="alternate" type="application/atom+xml" title="QED: newly verified theorems" href="/feed.xml">
 {%- if let Some(feed) = meta.feed %}
@@ -45,7 +47,8 @@
 <meta name="twitter:image" content="{{ meta.og_image }}">
 <script type="application/ld+json">{{ meta.json_ld|safe }}</script>
 </head>
-<body>
+<body class="{% block body_class %}{% endblock %}">
+{% block body %}
 <a class="skip" href="#main">Skip to content</a>
 {%- if chrome.fixtures %}
 <div class="fixture" role="note"><div class="wrap"><b>Development data.</b> The verdicts on this server are fixtures written by the seed tool. They are not verifications.</div></div>
@@ -104,5 +107,6 @@
   </div>
 </footer>
 <script src="{{ chrome.js }}" defer></script>
+{% endblock %}
 </body>
 </html>

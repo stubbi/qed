@@ -86,6 +86,14 @@ jobs:
       - name: Test
         run: cargo test --all --locked
 
+      - name: Check the landing renderer and interactions
+        run: |
+          python3 scripts/build-hero.py --check
+          node --check web/static/landing.js
+          node --check web/static/milky-way.js
+          node web/tests/landing.test.mjs
+          node web/tests/milky-way.test.mjs
+
       - name: Licences and advisories
         run: cargo deny --locked check
 

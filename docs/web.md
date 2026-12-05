@@ -11,7 +11,7 @@ thing, breadcrumbs say where it sits, and it links back to search.
 
 | Address | Page | Indexed |
 | --- | --- | --- |
-| `/` | Search first, what QED is in one paragraph, counts from the database, newly verified theorems (by first verification), fields, sources | yes |
+| `/` | The proof registry: native search, the verified-only database count, copper Milky Way, and header/footer links | yes |
 | `/t/{project}/{Lean.Name}` | A theorem. `.md` or `Accept: text/markdown` gives markdown | listed theorems only |
 | `/p`, `/p/{project}` | Projects; one project with its namespaces, modules and theorems by name. `?ns=Nat.Prime` or `?module=Mathlib.Data.Nat` narrows it, `?status=` filters, `?from=` jumps to a name, `?after=` continues | the project, a namespace and a module yes; `?status=`, `?from=`, `?after=` and module groups no |
 | `/p/{project}/b/{commit}` | One build of a project and its runs | no |
@@ -106,6 +106,12 @@ badge and the Open Graph images.
 - One stylesheet (`web/static/site.css`) and one script (`web/static/site.js`, under 4 kB): copy
   buttons, find in a log, search as you type, live runs. Every page works without it.
 - No inline styles or scripts: the Content-Security-Policy forbids them.
+
+The approved home page follows [design.md](../design.md). It uses the same stylesheet and a small
+landing controller, with the exact copper Milky Way loaded as a separate decorative module.
+[ADR 0010](decisions/0010-hero-renderer.md) records this limited exception to the framework rule.
+Its title, native search, database count and links work without JavaScript. The home test measures
+the HTML, stylesheet, controller and compressed renderer separately.
 
 ## Accessibility
 

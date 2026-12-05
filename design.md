@@ -1,0 +1,258 @@
+---
+name: QED
+status: evolving
+---
+
+# QED design
+
+This is the reference for QED's visual design. It records approved decisions as we iterate.
+The product and engineering rules in [AGENTS.md](AGENTS.md) still apply.
+
+## Decision status
+
+| Area | Status | Decision |
+| --- | --- | --- |
+| Identity | Established | QED followed by the solid end-of-proof square |
+| Hero background | Approved | The actual Milky Way component, with its original composition and motion |
+| Background colour | Approved | Original copper palette |
+| Search hierarchy | Selected | Registry layout; a prominent search field below one title |
+| Copy voice | Approved | Short factual wording; avoid formulaic reassurance and repeated brand attribution |
+| Hero typography | Approved | STIX Two Text for the mark; IBM Plex Sans for the interface |
+| Hero title | Approved | The proof registry |
+| Header | Approved | Explore, Connect your agent, Sign in |
+| Footer | Approved | About and GitHub, inside the hero viewport |
+| Result counter | Approved | Exact grouped count below search; label verified Lean results |
+| Search examples | Approved | Whole phrases fade and drift; pause during interaction |
+| Design beyond the hero | Open | Further iteration required |
+| Production integration | Implemented; release pending | Server-rendered page, separate self-hosted decorative module; ADR 0010 |
+
+## Character
+
+QED is a registry of verified results across science. The background suggests a universe
+that continues beyond the frame. It gives the site a sense of discovery.
+
+The square marks a completed proof. The surrounding field gives it a larger setting.
+Particles are decorative. They do not represent records, verdicts or the size of the registry.
+
+## Identity
+
+Use the word QED followed by a solid square. Follow the square's specific uses in
+[AGENTS.md](AGENTS.md#brand). Keep verification marks legible over every surface.
+
+## Hero background
+
+Use the actual Milky Way component by Hyperiux Vault. The implementation is
+[milky-way.js](web/static/milky-way.js), generated from the pinned original source below.
+
+Reuse the component. Do not replace it with a newly drawn galaxy or an approximate particle field.
+The earlier Spiral and Star sea studies are superseded.
+
+Preserve the original particle generation, distribution and density. Preserve the camera,
+scale, placement, pointer response and postprocessing. Preserve the original orbital motion
+and nebula simulation. Do not introduce a different centre or a black-hole treatment.
+
+The background covers the whole hero. Keep the original edge softness and vignette.
+The exact preview adds no gradient or tint over the animation.
+
+### Component settings
+
+| Property | Approved value |
+| --- | --- |
+| `particleSize` | `0.6` |
+| `rotationSpeed` | `0.35` |
+| `mouseInfluence` | `true` |
+| `backgroundColor` | `#000000` |
+| `coreColor` | `#f5f5ff` |
+| `accentColor` | `#ffe6ad` |
+| `outerColor` | `#e05c12` |
+
+These are the original copper colours. They belong to the background. They do not establish
+the colour of links, actions or verification states elsewhere on QED.
+
+Copper is the selected palette. Production has no palette selector.
+
+### Interaction and motion
+
+Keep the original gentle pointer response. Text entry and navigation must remain usable.
+Provide a way to pause the background. Honour reduced motion and stop work when the page
+is hidden or the hero is outside the viewport.
+
+Hold the existing scene during search focus. Resume from the same orientation and simulation
+time. A pause must never remount the scene, regenerate particles or reset its clock.
+
+The selected hero has no review controls, palette selector, status readout or debug text.
+A quiet **Pause** text action in the lower corner remains discoverable with a mouse, touch and
+keyboard. It becomes **Resume** when paused. This meets the pause requirement for continuous
+decorative motion; stopping only while an input has focus does not. The skip-to-search action
+appears on keyboard focus. Reduced motion uses a still frame and hides the redundant pause action.
+
+## Typography
+
+Keep the existing font pairing, using the files in `web/static/fonts`.
+
+| Role | Typeface | Hero treatment |
+| --- | --- | --- |
+| QED mark | STIX Two Text | 600, 28 px; 7 px gap before a 9 px solid square |
+| Hero title | IBM Plex Sans | 600, up to 64 px; 1.08 line height; tracking −0.045 em |
+| Navigation | IBM Plex Sans | 400, 13 px desktop; 12 px narrow screens |
+| Search input | IBM Plex Sans | 400, 20 px desktop; 16 px narrow screens |
+| Search action | IBM Plex Sans | 600, 15 px desktop; 13 px narrow screens |
+| Count and qualifier | IBM Plex Sans | 14 px desktop; 13 px narrow screens; tabular digits |
+| Lean code elsewhere | JetBrains Mono | Follow the existing code treatment |
+
+The title scales with the container. Do not shrink editable text below 16 px. Keep a 44 px
+minimum hit area on the mark and navigation. These choices establish the hero, not a complete
+type scale for every page.
+
+## Words and voice
+
+Write as a careful human editor. Follow the writing rules in [AGENTS.md](AGENTS.md#writing).
+Use specific nouns and ordinary language. Each line must add useful information.
+
+The hero gets one title and, if needed, one short factual qualifier. Search is its main action.
+Remove explanatory paragraphs that repeat the title. Keep the verification explanation with
+the evidence or the sections that explain the registry.
+
+Use **verified Lean results** for the aggregate below search. A result is the formal claim with its
+checked proof, including theorems and lemmas across QED's fields. The counter counts result
+records, never proof attempts, verification runs or supporting definitions. A statement is the
+claim being checked; a proof is its evidence. Use those words in their specific contexts.
+
+The line **Lean results, verified by QED** was rejected. It sounds formulaic and repeats the
+brand as reassurance. Avoid that pattern in hero copy. Explicit attribution belongs where it
+clarifies who performed a particular verification.
+
+Cut generic promises, promotional superlatives and rhetorical flourishes. Do not end a
+straightforward description with a second clause that congratulates QED. Do not repeat the
+same idea in an eyebrow, headline and paragraph. The interface must sound like QED's plain
+scientific registry throughout.
+
+The selected [Registry hero](web/templates/home.html) uses **The proof registry**.
+There is no eyebrow or explanatory hero paragraph. The search field and the short count line
+carry the remaining information.
+
+### Header and footer
+
+| Position | Label | Destination |
+| --- | --- | --- |
+| Header mark | QED and square | `/` |
+| Header | Explore | `/explore` |
+| Header | Connect your agent | `/connect` |
+| Header | Sign in | `/auth` |
+| Footer | About | `/about` |
+| Footer | GitHub | The configured QED repository URL |
+
+Use plain text links. Keep the header quiet and aligned with the mark. The three new destinations
+may return 404 until their pages are built. Do not substitute existing pages for these routes.
+The footer contains only About and GitHub. Keep it within the same viewport as the hero, aligned
+to the side gutter. The lower corner pause action is an accessibility control, separate from
+footer navigation.
+
+## Layout and components
+
+Use the selected Registry arrangement: left-aligned title, search field, then the count line.
+The field is at most 760 px wide and 76 px tall, with 8 px internal padding. At narrow widths it
+is 68 px tall with 6 px padding. Keep 4.8% side gutters and respect device safe areas.
+
+The page occupies `100svh`. Header, hero content and footer fit together without normal scrolling.
+Use smaller spacing in short windows. Preserve access to content under zoom; a very short viewport
+may scroll when necessary to avoid hiding an action. Do not add another content section below
+the footer.
+
+| Token | Value | Use |
+| --- | --- | --- |
+| Search radius | 3 px | Outer search field |
+| Action radius | 2 px | Search button and accessibility controls |
+| Mark radius | 0 | Identity square |
+| Search surface | `#f3f0e8` | Warm light surface over the copper field |
+| Search ink | `#201d18` | Input text |
+| Main text | `#f5f3ed` | Title and mark |
+| Secondary text | `#dedbd4` | Count qualifier |
+| Focus ring | `#e6c18e` | Visible keyboard focus, with dark separation from the image |
+
+Keep the qualifier directly on the background. No rectangular fill, badge or card behind it.
+Use a restrained text shadow for contrast against particles.
+
+### Result count
+
+Place the count in the qualifier line below search: **{exact count} verified Lean results**.
+Use digit grouping, full integer precision and the singular at one. Do not abbreviate this line
+to K or M. Reserve the final number's width so its label stays still during entry.
+
+Use the database's count of public result records with `verified` status. Conditional records
+have their own status and must not be added to a count labelled verified. Exclude fixtures,
+queued work, failed runs and supporting declarations. Preserve the query's `counted_at` value.
+The production page must render the final count on the server and work without JavaScript.
+
+The entrance counts up once over about 950 ms, easing to the exact value. The accessible text
+always contains the final number. Honour reduced motion and finish immediately if search takes
+focus. Do not roll numbers continually while someone uses the page. No count animation is needed
+when the real value is zero. Preserve every database integer exactly. Above JavaScript's safe
+integer range, show the exact final value without a numerical count-up.
+
+The production page uses the database summary and its counted date. The server caches that
+summary for 60 seconds; summary views refresh every five minutes. It is not a continuously
+ticking estimate. Production refuses databases containing development fixtures.
+Development views filter fixtures out of this count and retain their development-data notice.
+
+### Search examples
+
+Use useful queries from the existing search: **infinitely many primes**, **Nat.Prime.two_le** and
+**quadratic reciprocity**. The current refinement holds each phrase for 4.3 seconds, then uses a
+short opacity and 5 px vertical transition. Animate only transform and opacity.
+
+Examples are decorative hints, never input values. Keep a stable accessible label. On focus,
+show **Theorem name or keywords** and hold the background. Stop example changes on hover, typing,
+reduced motion, a hidden page or an offscreen hero. Do not add a blinking caret.
+
+Typography, spacing and control treatments must be reviewed at 390 and 1280 pixels.
+Check text against the brightest moving regions and with keyboard focus visible.
+Follow WCAG 2.2 AA and the plain writing rules in [AGENTS.md](AGENTS.md).
+
+## Implementation reference
+
+The original preview is pinned in
+[milky-way-preview.original.html](web/vendor/milky-way-preview.original.html).
+Its SHA-256 is `6d9bc719bbd780df422ba6e93d796c68714feda442e251df14a459d507bb1058`.
+
+[build-hero.py](scripts/build-hero.py) mounts the original component, removes the source demo's
+labels, and adds an adapter for pause and resume. Its frame gate preserves
+elapsed time and clears pending frames instead of resetting the simulation. The visual effect is preserved.
+Run `python3 scripts/build-hero.py` to rebuild the decorative module. `--check` verifies that the
+committed module matches the pinned source and adapter.
+
+The foreground lives in [home.html](web/templates/home.html), the scoped home section of
+[site.css](web/static/site.css), and [landing.js](web/static/landing.js). The page is rendered by
+[home.rs](crates/qed-web/src/pages/home.rs). Search submits a normal GET request to `/search`.
+
+The component's source and licence are recorded in
+[milky-way-LICENSE.txt](web/static/milky-way-LICENSE.txt).
+Keep those notices with any reused code.
+
+The reference bundles React and Three.js. [ADR 0010](docs/decisions/0010-hero-renderer.md) limits
+that exception to the decorative renderer. The interface remains server-rendered and usable
+without JavaScript. Other pages do not load the renderer. All assets are self-hosted at immutable
+hashed URLs and compressed by the server. The strict Content Security Policy is preserved.
+
+### Checks and budgets
+
+`web/tests/landing.test.mjs` covers exact counts, early focus, held hints, manual pause, reduced
+motion and browser restoration. `web/tests/milky-way.test.mjs` exercises the real bundled frame
+gate through pause, resume, pending frames and a paused canvas resize. The Rust landing test uses
+a real database and covers fixture exclusion, native navigation, metadata and asset delivery.
+
+| Resource | Maximum, enforced by the landing test |
+| --- | --- |
+| Home HTML | 16,384 bytes uncompressed |
+| Shared stylesheet | 80,000 bytes uncompressed |
+| Landing controller | 14,000 bytes uncompressed |
+| Decorative renderer | 450,000 bytes with gzip |
+
+The visual check covers 390 and 1280 pixels, light and dark appearance, reduced motion and visible
+keyboard focus. The copper hero keeps its dark surface in either system appearance.
+
+## Maintaining this reference
+
+Record an accepted decision here after each design iteration. Mark unresolved choices open.
+Add concrete tokens and component rules as they are chosen. Do not promote an unselected
+prototype into the design system.
