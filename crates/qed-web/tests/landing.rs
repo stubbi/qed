@@ -80,7 +80,7 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
             line.contains("rel=\"preload\" as=\"image\" imagesrcset=\"/static/milky-way-")
         })
         .collect();
-    assert_eq!(posters.len(), 15, "all geometry combinations");
+    assert_eq!(posters.len(), 19, "all geometry combinations");
     let mut seen = std::collections::BTreeSet::new();
     for line in posters {
         let sources = attr(line, "imagesrcset=\"").expect("poster sources");
@@ -117,7 +117,7 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
             assert!(response.bytes < limit, "poster: {} bytes", response.bytes);
         }
     }
-    assert_eq!(seen.len(), 45);
+    assert_eq!(seen.len(), 57);
     let background = attr(&home.body, "data-background-src=\"").expect("renderer");
     assert!(
         home.body

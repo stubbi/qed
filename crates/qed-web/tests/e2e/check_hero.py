@@ -5,6 +5,8 @@ and Chrome, but no image-processing packages. Screenshots are saved in OUTDIR.
 """
 import argparse
 import base64
+import re
+import time
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -54,13 +56,15 @@ FIELD_PROFILE = """async png => {
 
 
 def check_handoff(still, live, label):
+    # The canvas appears on the frame the still shows, so only encoding and resampling
+    # may separate them.
     live_mean = sum(live) / len(live)
     still_mean = sum(still) / len(still)
     brightness_error = abs(still_mean - live_mean) / live_mean
     framing_error = sum(abs(a - b) for a, b in zip(still, live)) / len(live) / live_mean
     print(f"{label}: still/live light {still_mean:.3f}/{live_mean:.3f}, profile error {framing_error:.1%}")
-    assert brightness_error < .25, f"{label}: brightness jumps by {brightness_error:.1%}"
-    assert framing_error < .35, f"{label}: composition jumps by {framing_error:.1%}"
+    assert brightness_error < BRIGHTNESS_LIMIT, f"{label}: brightness jumps by {brightness_error:.1%}"
+    assert framing_error < FRAMING_LIMIT, f"{label}: composition jumps by {framing_error:.1%}"
 
 
 def profile(page, fallback):
@@ -79,6 +83,15 @@ def profile(page, fallback):
           for (const el of document.querySelectorAll('#qed-home > :not(.qs-field)'))
             el.style.visibility = '';
         }""")
+
+
+STILL = re.compile(r"milky-way-(desktop|mobile|portrait|wide|ultrawide)"
+                   r"(-tall|-compact|-short|-square|-landscape|-wide|-medium)?(-1_5x|-2x)?\.")
+
+# Measured on frame zero against the captured stills: encoding and resampling stay well
+# below these. A still from another moment, or with other framing, exceeds them.
+BRIGHTNESS_LIMIT = .04
+FRAMING_LIMIT = .05
 
 
 def check_frame(page, out, label):
@@ -100,6 +113,14 @@ def check(browser, url, out, width, height, dpr, theme, fallback):
     )
     try:
         page = context.new_page()
+        # Record requests here: the held page clock replaces the page's performance timeline.
+        requested = []
+        page.on("request", lambda request: requested.append(request.url))
+        if not fallback:
+            # Hold the page clock. Frames and timers run only when the check advances it, so
+            # the crossfade timer cannot start time before frame zero is compared.
+            page.clock.install(time=0)
+            page.clock.pause_at(1000)
         if fallback:
             # Prevent both the modulepreload and dynamic import from fetching the
             # renderer. The HTML and CSS alone must give the page its background.
@@ -107,27 +128,29 @@ def check(browser, url, out, width, height, dpr, theme, fallback):
         response = page.goto(url, wait_until="domcontentloaded")
         assert response and response.ok, f"{label}: home request failed"
         image = page.locator(".qs-poster img")
-        details = image.evaluate(r"""async image => {
-          await image.decode();
-          return {
-            source: image.currentSrc,
-            downloaded: performance.getEntriesByType('resource')
-              .filter(r => /milky-way-(desktop|mobile|wide|ultrawide)(-tall|-compact|-landscape|-wide|-short|-medium)?(-1_5x|-2x)?\./.test(r.name))
-              .map(r => r.name)
-          };
-        }""")
+        details = {
+            "source": image.evaluate("async image => { await image.decode(); return image.currentSrc; }"),
+            "downloaded": [url for url in requested if STILL.search(url)],
+        }
+        aspect = width / height
         if mobile:
-            aspect = width / height
             if aspect >= 1.5:
                 variant = "mobile-wide"
             elif aspect >= 1:
                 variant = "mobile-landscape"
+            elif aspect >= 4 / 5:
+                variant = "mobile-square"
+            elif aspect >= 5 / 8:
+                variant = "mobile-short"
             elif aspect >= 11 / 20:
                 variant = "mobile-compact"
             else:
                 variant = "mobile"
+        elif aspect < 17 / 20:
+            variant = "portrait-tall" if height >= 1150 else "portrait"
         else:
-            variant = "ultrawide" if width / height >= 2 else "wide" if width / height >= 5 / 3 else "desktop"
+            variant = "ultrawide" if aspect >= 2 else "wide" if aspect >= 5 / 3 else "desktop"
+        if variant in ("desktop", "wide", "ultrawide"):
             if height < 570:
                 variant += "-short"
             elif height < 750:
@@ -139,20 +162,24 @@ def check(browser, url, out, width, height, dpr, theme, fallback):
         elif dpr >= 1.25:
             variant += "-1_5x"
         assert f"milky-way-{variant}." in details["source"], label
-        assert details["downloaded"] == [details["source"]], f"{label}: wrong still fetched"
+        assert details["downloaded"] == [details["source"]], f"{label}: wrong still fetched {details}"
         if not fallback:
-            page.locator(".qs-pause").wait_for(state="visible")
-            page.locator(".qs-pause").evaluate("button => button.click()")
-            # The pinned component sets the opacity on its canvas wrapper after
-            # warmup. Wait for the real renderer, not merely a canvas element.
-            wrapper = page.locator('.qed-milky-canvas > section > div[style*="opacity: 1"]')
-            wrapper.wait_for(timeout=30000)
-            for _ in range(40):
-                if wrapper.evaluate("el => getComputedStyle(el).opacity") == "1":
+            # The bridge shows the canvas once it holds frame zero with the still's framing.
+            scene = "() => document.getElementById('qed-milky-root').dataset.scene || ''"
+            for _ in range(3000):
+                if page.evaluate(scene):
                     break
-                page.wait_for_timeout(50)
+                page.clock.run_for(16)
+            else:
+                raise AssertionError(f"{label}: the renderer never showed its canvas")
+            # The crossfade runs on the compositor, outside the held page clock.
+            for _ in range(200):
+                if page.evaluate("() => getComputedStyle(document.getElementById('qed-milky-root')).opacity") == "1":
+                    break
+                time.sleep(.05)
             else:
                 raise AssertionError(f"{label}: canvas never became fully visible")
+            assert page.evaluate(scene) == "shown", f"{label}: time started before the comparison"
         else:
             assert page.locator("canvas").count() == 0, label
         check_frame(page, out, label)
@@ -185,7 +212,9 @@ def main():
                                        (1920, 1080, 1), (1920, 800, 1), (768, 1024, 2),
                                        (360, 640, 2), (600, 450, 2), (568, 320, 2),
                                        (430, 800, 2), (600, 610, 2), (640, 400, 2),
-                                       (800, 500, 2), (1000, 625, 2), (1080, 450, 1.5)):
+                                       (800, 500, 2), (1000, 625, 2), (1080, 450, 1.5),
+                                       (390, 664, 3), (375, 548, 2), (820, 1180, 2),
+                                       (1024, 1292, 2), (1920, 970, 1), (1512, 865, 2)):
                 for theme in ("light", "dark"):
                     profiles = [check(browser, args.base_url.rstrip("/") + "/", args.out,
                                       width, height, dpr, theme, fallback)

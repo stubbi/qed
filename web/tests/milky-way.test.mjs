@@ -37,11 +37,12 @@ for(let i=0;i<5;i++){
 // A paused canvas resize must render without advancing simulation time.
 const bridge=readFileSync(dir+'vendor/milky-way-bridge.js','utf8');
 const repaint=bridge.match(/function qedPaintHeldMilky\(\)\{(.*?)\n\}/s);
-assert(repaint,'Held repaint remains identifiable');
+const heldAdvance=bridge.match(/function qedAdvanceMilky\(state,time\)\{.*?\n\}/s);
+assert(repaint&&heldAdvance,'Held repaint remains identifiable');
 setFrameloop('never');
 const resizedAt={elapsed:clock.elapsedTime,angle};now+=2000;
 state.advance=(timestamp)=>run(timestamp,state);
-new Function('qedMilkyGetState','qedMilkyPageHidden','performance',repaint[1])(()=>state,false,{now:()=>now});
+new Function('qedMilkyGetState','qedMilkyPageHidden','performance',heldAdvance[0]+repaint[1])(()=>state,false,{now:()=>now});
 assert.equal(angle,resizedAt.angle,'A paused resize keeps the held orientation');
 assert.equal(clock.elapsedTime,resizedAt.elapsed,'A paused resize keeps simulation time');
 assert.equal(clock.autoStart,true,'A held repaint restores clock auto-start');

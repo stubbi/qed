@@ -67,9 +67,21 @@ The exact preview adds no gradient or tint over the animation. A still of the ac
 appears while the animated scene starts, including when JavaScript or WebGL is unavailable.
 The home page preloads one still chosen for display density, viewport height and aspect ratio.
 The captures preserve the original particle sizes at 1×, 1.5× and 2× render density;
-the renderer caps the density at 2×. Select the closest capture before starting the animation.
-An opacity transition of 160 ms eases the handoff, with no transition under reduced motion.
-Start loading the animated renderer without waiting for idle time or the window load event.
+the renderer caps the density at 2×. Sprite sizes are capped in device pixels, so the look
+depends on the render density. The renderer therefore draws at the density of the displayed
+still, and a display at 1.25× or 1.75× matches its still exactly. Start loading the animated
+renderer without waiting for idle time or the window load event.
+
+The handoff from the still to the animation must not be visible. Every still is frame zero:
+the scene after the component's warm-up, before any time has passed. The renderer runs its
+warm-up with time held at zero and keeps its canvas hidden until it holds that frame. It then
+shows the canvas with the framing of the displayed still: the same scale, the same window for
+the edge blur and vignette, and the same particle size. A 400 ms crossfade runs on that held
+frame. Time then starts from rest and reaches full speed after 1.6 s, while the framing returns
+to the original over 3 s, both on a smootherstep curve. A slow change at the edges of the view
+goes unnoticed. After that the original renderer runs unchanged. While motion is held
+(pause, search focus, reduced motion, a hidden page) the still stays in place, since it shows
+the same frame. Without a displayed still the canvas appears as soon as it holds frame zero.
 
 ### Component settings
 
@@ -101,7 +113,7 @@ The selected hero has no review controls, palette selector, status readout or de
 A quiet **Pause** text action in the lower corner remains discoverable with a mouse, touch and
 keyboard. It becomes **Resume** when paused. This meets the pause requirement for continuous
 decorative motion; stopping only while an input has focus does not. The skip-to-search action
-appears on keyboard focus. Reduced motion uses a still frame and hides the redundant pause action.
+appears on keyboard focus. Reduced motion keeps the still frame and hides the redundant pause action.
 
 ## Typography
 
@@ -330,39 +342,53 @@ a real database and covers fixture exclusion, native navigation, metadata and as
 | Desktop still at 1.5× or 2× | 600,000 bytes |
 | Mobile still | 140,000 bytes |
 
-The stills are the first visible frame of the pinned renderer, paused through its existing
-controller with the foreground hidden. Capture each reference below at display densities
-1, 1.5 and 2 without downsampling. Encode with `cwebp -q 78 -m 6`.
-The browser requests only one of the 45 files; the selected file is 28–560 KB.
+The stills are frame zero of the pinned renderer, with the foreground hidden.
+[capture-hero-stills.py](scripts/capture-hero-stills.py) captures each reference below at
+display densities 1, 1.5 and 2 without downsampling and encodes WebP at quality 78, method 6.
+The browser requests only one of the 57 files.
 
-| Geometry | Reference in CSS pixels |
-| --- | --- |
-| Mobile | 480 × 870 |
-| Compact mobile | 600 × 600 |
-| Narrow landscape | 600 × 450 |
-| Wide narrow landscape | 600 × 360 |
-| Short desktop | 720 × 450 |
-| Medium desktop | 1040 × 650 |
-| Desktop | 1440 × 900 |
-| Tall desktop | 1600 × 1000 |
-| Short wide | 800 × 450 |
-| Medium wide | 1156 × 650 |
-| Wide | 1600 × 900 |
-| Tall wide | 1920 × 1080 |
-| Short ultrawide | 1080 × 450 |
-| Medium ultrawide | 1560 × 650 |
-| Ultrawide | 2160 × 900 |
+The camera keeps its vertical field of view, so the scene scales with the viewport height and
+stays centred. Each still therefore reaches the widest aspect ratio of its group: `object-fit:
+cover` scales it by height and crops its sides, exactly as the camera does. Narrow stills stay
+below 640 px wide, where the galaxy moves to the centre. Only viewports wider than 2:1 below
+640 px, or wider than 12:5 above, crop a still by width; there the first frame takes the
+still's zoom and returns to the original during the ease. The closer a still's aspect ratio is
+to the viewport's, the less the edge blur and vignette change during the ease. The groups are
+narrow where common devices sit: phones in a browser with its toolbars between 11:20 and 5:8,
+and tablets held upright below 17:20.
 
-The still uses the same palette and camera framing. A single capture at arbitrary
-dimensions cannot exactly match an animated frame; selecting the closest geometry
-and density keeps the handoff visually consistent.
+| Geometry | Aspect ratios | Reference in CSS pixels |
+| --- | --- | --- |
+| Mobile | below 11:20 | 480 × 870 |
+| Compact mobile | 11:20 to 5:8 | 440 × 704 |
+| Short mobile | 5:8 to 4:5 | 480 × 600 |
+| Square mobile | 4:5 to 1:1 | 600 × 600 |
+| Narrow landscape | 1:1 to 3:2 | 630 × 420 |
+| Wide narrow landscape | from 3:2 | 632 × 316 |
+| Portrait, below 1150 px tall | below 17:20 | 936 × 1100 |
+| Tall portrait | below 17:20 | 1106 × 1300 |
+| Short desktop | 17:20 to 5:3 | 750 × 450 |
+| Medium desktop | 17:20 to 5:3 | 1084 × 650 |
+| Desktop | 17:20 to 5:3 | 1500 × 900 |
+| Tall desktop | 17:20 to 5:3 | 1668 × 1000 |
+| Short wide | 5:3 to 2:1 | 900 × 450 |
+| Medium wide | 5:3 to 2:1 | 1300 × 650 |
+| Wide | 5:3 to 2:1 | 1800 × 900 |
+| Tall wide | 5:3 to 2:1 | 2080 × 1040 |
+| Short ultrawide | from 2:1 | 1080 × 450 |
+| Medium ultrawide | from 2:1 | 1560 × 650 |
+| Ultrawide | from 2:1 | 2160 × 900 |
+
+Recapture every still with the script after any change that could alter frame zero: the
+pinned source, the warm-up, the settings or the bridge's startup sequence.
 
 The visual check covers 390 and 1280 pixels, light and dark appearance, reduced motion and visible
 keyboard focus. Run `python3 crates/qed-web/tests/e2e/check_hero.py BASE_URL OUTDIR` with
 Playwright and Chrome to check the visible field with and without the renderer. The check
 samples the upper background band, compares the spatial luminance profile of the
 still with the first live frame, verifies that only the selected still downloads, and
-checks keyboard focus. It includes ordinary, Retina, fractional-density, mobile,
+checks keyboard focus. It holds the page clock so frame zero stays on screen, and fails when
+light differs by 4 % or the profile by 5 %; the measured handoff stays below 2 %. It includes ordinary, Retina, fractional-density, mobile,
 portrait tablet, narrow landscape and ultrawide viewports. The copper hero keeps its dark surface in either system appearance.
 
 ## Maintaining this reference
