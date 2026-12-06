@@ -5,6 +5,7 @@ pub mod browse;
 pub mod docs;
 pub mod doi;
 pub mod explore;
+pub mod feed;
 pub mod home;
 pub mod log;
 pub mod press;

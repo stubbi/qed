@@ -60,6 +60,15 @@
         if (!me || !/^[a-z0-9-]{2,39}$/.test(me.handle)) return;
         signIn.textContent = "@" + me.handle;
         signIn.setAttribute("href", "/@" + me.handle);
+        // Follow buttons say whether this account follows the page already.
+        all("form[data-follow]").forEach(function (f) {
+          if ((me.follows || []).indexOf(f.getAttribute("data-follow")) < 0) return;
+          var b = $("button", f), v = $('input[name="follow"]', f);
+          if (!b || !v) return;
+          v.value = "0";
+          b.textContent = "Following";
+          b.setAttribute("aria-pressed", "true");
+        });
       })
       .catch(function () {});
   }

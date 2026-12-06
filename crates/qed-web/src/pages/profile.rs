@@ -56,6 +56,8 @@ pub struct ProfilePage {
     /// The account's name, when it is not the handle.
     pub name: Option<String>,
     pub standing: Standing,
+    /// How many accounts follow the page, or nothing when none do.
+    pub followers: String,
     pub summary: String,
     pub projects: Vec<ProjectRow>,
     pub cards: Vec<Card>,
@@ -229,6 +231,10 @@ async fn inner(st: &Shared, handle: &str, q: &ProfileQuery, headers: &HeaderMap)
         github: format!("https://github.com/{login}"),
         name,
         standing,
+        followers: match qed_core::db::follows::followers(&st.db, &login).await? {
+            0 => String::new(),
+            n => util::plural(n, "follower", "followers"),
+        },
         summary,
         projects: projects
             .iter()

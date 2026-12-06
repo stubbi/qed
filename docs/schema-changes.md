@@ -3,6 +3,12 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0311_native_follows.sql (native, 6 Dec 2026)
+
+- New table `follows` (`follower_id`, `handle`, `created_at`): an account follows a page at
+  `/@handle`, another account or a GitHub owner. At most 1,000 per account. Home reads the results
+  first verified in the past 30 days in the repositories of what it follows. Writer: site.
+
 ## 0310_native_sign_in.sql (native, 6 Dec 2026)
 
 - New table `account_logins` (`provider`, `subject`, `identity_id`, `login`): a GitHub account that

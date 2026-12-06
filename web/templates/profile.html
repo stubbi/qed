@@ -27,6 +27,10 @@
       <p class="pf-summary">{{ summary }}</p>
       <p class="pf-claim"><span class="pf-unclaimed">Unclaimed</span> QED attributes these projects to the GitHub account <a href="{{ github }}" rel="nofollow">{{ login }}</a> because it owns their repositories. Nobody has signed in as this account yet. <a href="/auth">Sign in with GitHub to claim it</a>.</p>
       {%- endmatch %}
+      <form method="post" action="/follows" class="pf-follow" data-follow="{{ login.to_ascii_lowercase() }}">
+        <input type="hidden" name="handle" value="{{ login }}"><input type="hidden" name="follow" value="1">
+        <button type="submit" aria-pressed="false">Follow</button>{% if !followers.is_empty() %}<span>{{ followers }}</span>{% endif %}
+      </form>
     </header>
     <div class="pf-body qa-gutter">
       {%- if first_page %}

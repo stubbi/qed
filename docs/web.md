@@ -21,6 +21,7 @@ thing, breadcrumbs say where it sits, and it links back to search.
 | `/explore` | Search and browse in one list: fields with counts, status, first verified, orders by date and by use, popular searches | the page without a query or filter |
 | `/@{handle}` | A QED account, or a GitHub owner QED attributes verified repositories to: its projects and newest results. An owner is unclaimed until the person who signs in as it claims it; `.md` for agents | the first page |
 | `/auth`, `/auth/code`, `/auth/new` | Sign in with GitHub or an email code; choose a handle for a new account. `/auth/me` says who is signed in, for the header | no |
+| `/home` | Signed in: the results first verified in the past 30 days in the repositories of the accounts and owners one follows, grouped by project and day. `/` leads here when signed in. `POST /follows` follows and unfollows | no |
 | `/search` | Search by name or words; `?mode=statement` asks whether a statement has been proved already | the empty form only |
 | `/v/{id}` | A verification run, shown like a CI run | no |
 | `/v/{id}/steps/{n}/log.txt`, `/v/{id}/attestation.json`, `/v/{id}/events` | A step's log, the attestation, server-sent events while a run is in progress | no |
