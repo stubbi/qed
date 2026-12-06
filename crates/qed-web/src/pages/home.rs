@@ -33,6 +33,9 @@ struct HeroPoster {
 fn hero_posters(st: &Shared) -> Vec<HeroPoster> {
     // The original renderer has a constant vertical field of view, fixed
     // particle sizes, and a render density capped at two. Match all three.
+    // Each still reaches the widest aspect ratio of its group, so object-fit:
+    // cover crops its sides and keeps the camera's scale. The capture sizes
+    // are in scripts/capture-hero-stills.py.
     let mut posters = Vec::new();
     let mut add = |media: String, variant: String| {
         let url = |suffix: &str| st.assets.url(&format!("milky-way-{variant}{suffix}.webp"));
@@ -43,14 +46,26 @@ fn hero_posters(st: &Shared) -> Vec<HeroPoster> {
     };
     for (aspect, variant) in [
         ("(aspect-ratio < 11/20)", "mobile"),
-        ("(11/20 <= aspect-ratio < 1/1)", "mobile-compact"),
+        ("(11/20 <= aspect-ratio < 5/8)", "mobile-compact"),
+        ("(5/8 <= aspect-ratio < 4/5)", "mobile-short"),
+        ("(4/5 <= aspect-ratio < 1/1)", "mobile-square"),
         ("(1/1 <= aspect-ratio < 3/2)", "mobile-landscape"),
         ("(aspect-ratio >= 3/2)", "mobile-wide"),
     ] {
         add(format!("(width < 640px) and {aspect}"), variant.into());
     }
+    // Tablets held upright.
+    for (height, variant) in [
+        ("(height < 1150px)", "portrait"),
+        ("(height >= 1150px)", "portrait-tall"),
+    ] {
+        add(
+            format!("(width >= 640px) and (aspect-ratio < 17/20) and {height}"),
+            variant.into(),
+        );
+    }
     for (aspect, family) in [
-        ("(aspect-ratio < 5/3)", "desktop"),
+        ("(17/20 <= aspect-ratio < 5/3)", "desktop"),
         ("(5/3 <= aspect-ratio < 2/1)", "wide"),
         ("(aspect-ratio >= 2/1)", "ultrawide"),
     ] {
