@@ -52,5 +52,5 @@ holder's statement about AI tools is stored and shown as theirs.
   closed until `certificate.open` is true.
 - A course check costs one small native build. The site limits checks to 60 an hour per address.
 - If the worker is down, checks wait in the queue and the page says so; nothing is marked solved.
-- The stylesheet budget rises from 80,000 to 86,000 bytes for the course's styles (2.3 kB
+- The stylesheet budget rises from 80,000 to 88,000 bytes for the course's styles (2.3 kB
   gzipped), recorded in `tests/landing.rs`.

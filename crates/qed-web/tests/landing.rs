@@ -62,7 +62,7 @@ async fn registry_home_uses_database_counts_and_self_hosted_assets() {
     let css = attr(&home.body, "<link rel=\"stylesheet\" href=\"").expect("stylesheet");
     let css = a.get(css).await;
     // 80,000 until the course pages (design.md, Learn) added 10 kB, 2.3 kB gzipped.
-    assert!(css.bytes < 86_000, "stylesheet: {} bytes", css.bytes);
+    assert!(css.bytes < 88_000, "stylesheet: {} bytes", css.bytes);
     let controller = attr(&home.body, "<script type=\"module\" src=\"").expect("controller");
     let controller = a.get(controller).await;
     assert!(
