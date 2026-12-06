@@ -99,6 +99,18 @@ fn hero_posters(st: &Shared) -> Vec<HeroPoster> {
 }
 
 pub async fn get(State(st): State<Shared>, headers: HeaderMap) -> Response {
+    // Signed in, the mark leads Home. Only a request with a session cookie asks the database.
+    if crate::workspace::cookie_digest(&st, &headers).is_some()
+        && crate::auth::current(&st, &headers).await.is_some()
+    {
+        let mut r =
+            axum::response::IntoResponse::into_response(axum::response::Redirect::to("/home"));
+        r.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("private, no-store"),
+        );
+        return r;
+    }
     match inner(&st, &headers).await {
         Ok(r) => r,
         Err(e) => e.render(&st, "/"),

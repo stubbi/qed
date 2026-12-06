@@ -403,6 +403,16 @@ pages are cached for everyone. An account's page says **Account**, the name, whe
 GitHub login. An owner's page says **Claimed** by @handle once its person signs in, or
 **Unclaimed** with a link to sign in.
 
+## Following and Home
+
+Every `/@handle` page has **Follow**, with the number of followers beside it; the script turns it
+into **Following** for someone who follows the page already. `/home` is **New from what you
+follow**: the results first verified in the past 30 days in the repositories of the followed
+accounts and owners, one group per project and day. A group's heading is `owner / project` with
+**{n} new results · {date}**, then three of Explore's cards and **All of {project}**. With nothing
+to show, Home lists the owners with the most verified results, each with **Follow**. When signed
+in, the mark leads to Home.
+
 ## Implementation reference
 
 The original preview is pinned in

@@ -7,6 +7,7 @@
 pub mod accounts;
 pub mod backup;
 pub mod collections;
+pub mod follows;
 pub mod jobs;
 pub mod log;
 pub mod lookup;

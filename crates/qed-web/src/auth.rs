@@ -263,8 +263,15 @@ pub async fn get(State(st): State<Shared>, headers: HeaderMap) -> Response {
 pub async fn me(State(st): State<Shared>, headers: HeaderMap) -> Response {
     let r = match current(&st, &headers).await {
         Some(a) => {
-            axum::Json(serde_json::json!({ "handle": a.name, "url": format!("/@{}", a.name) }))
-                .into_response()
+            let follows = qed_core::db::follows::following(&st.db, a.id)
+                .await
+                .unwrap_or_default();
+            axum::Json(serde_json::json!({
+                "handle": a.name,
+                "url": format!("/@{}", a.name),
+                "follows": follows,
+            }))
+            .into_response()
         }
         None => StatusCode::NO_CONTENT.into_response(),
     };
