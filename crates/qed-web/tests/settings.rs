@@ -106,6 +106,19 @@ async fn settings_change_name_sign_in_methods_sessions_and_tokens() {
     let made = post(&a, "/auth/new", "handle=grace&name=Grace", &pending).await;
     let me = cookie(&made, SESSION);
 
+    // Signed in, the sign-in page leads to a new proof and to settings, and every page's header
+    // has the New proof link for the script to show.
+    let signed = get(&a, "/auth", &me).await;
+    assert!(signed.body.contains("href=\"/workspace\">New proof</a>"));
+    assert!(signed.body.contains("href=\"/settings\">Settings</a>"));
+    assert!(signed.body.contains("data-new-proof hidden>New proof</a>"));
+    assert!(
+        get(&a, "/cli", "")
+            .await
+            .body
+            .contains("href=\"/settings#st-tokens\"")
+    );
+
     let page = get(&a, "/settings", &me).await;
     assert_eq!(page.status, StatusCode::OK);
     assert_eq!(page.headers[header::CACHE_CONTROL], "private, no-store");
