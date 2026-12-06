@@ -125,6 +125,20 @@ main { padding: 26px 0 64px; min-height: 60vh; }
 .crumbs ol { display: flex; flex-wrap: wrap; gap: 2px 6px; padding: 0; margin: 0; min-width: 0; }
 .crumbs li + li::before { content: "/" / ""; color: var(--ink-3); margin-right: 6px; }
 
+/* ---- suggestions under a search field (site.js, initSuggest) ---- */
+.sg-host { position: relative; }
+.sg { position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 40; padding: 4px 0; text-align: left;
+  background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 4px;
+  box-shadow: 0 10px 28px rgba(0,0,0,.18); font: 400 15px/1.35 var(--body); }
+.sg[hidden] { display: none; }
+.sg-h { padding: 8px 14px 3px; font-size: 12.5px; color: var(--ink-3); }
+.sg-o { display: flex; align-items: center; min-height: 40px; padding: 7px 14px; cursor: pointer; overflow-wrap: anywhere; }
+.sg-o b { font-weight: 600; }
+.sg-o code { font: 400 14px/1.35 var(--mono); background: none; padding: 0; }
+.sg-o:hover, .sg-o.on { background: var(--accent-soft); }
+.sg-s { border-top: 1px solid var(--rule); color: var(--ink-2); }
+@media (pointer: coarse) { .sg-o { min-height: 44px; } }
+
 /* ---- controls ---- */
 input:not([type]), input[type="search"], input[type="text"], input[type="url"],
 input[type="email"], input[type="password"], select, textarea {
@@ -754,6 +768,12 @@ body.about-page, body.press-page, body.explore-page, body.profile-page, body.aut
 #qed-explore .xp-box button { flex:none; min-width:100px; padding:0 22px; border:0; border-radius:2px; background:#211e19; color:#fbf8f1; font:600 15px/1 var(--body); cursor:pointer; }
 #qed-explore .xp-box button:hover { background:#3a3022; }
 #qed-explore .xp-box button:focus-visible { outline:2px solid #201d18; outline-offset:2px; }
+#qed-explore .sg { top:calc(100% + 6px); background:#f3f0e8; color:#201d18; border:1px solid #d9d2c3; border-radius:3px; box-shadow:0 14px 40px rgba(0,0,0,.55); font-size:16px; }
+#qed-explore .sg-h { color:#5f5a50; }
+#qed-explore .sg-o { padding:8px 16px; }
+#qed-explore .sg-o code { font-size:15px; color:#201d18; }
+#qed-explore .sg-o:hover, #qed-explore .sg-o.on { background:#e2dbcb; }
+#qed-explore .sg-s { border-top-color:#d9d2c3; color:#3a352d; }
 #qed-explore .xp-count { margin:16px 0 0; font-size:14px; color:#dedbd4; font-variant-numeric:tabular-nums; }
 #qed-explore .xp-count b { font-weight:600; color:var(--qa-ink); }
 #qed-explore .xp-counted { color:var(--qa-muted); }

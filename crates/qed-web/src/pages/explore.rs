@@ -11,6 +11,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use qed_core::read::explore::{self, Facets, Filters, Order, Usage};
+use qed_core::read::query::Parsed;
 use qed_core::read::theorems::TheoremRow;
 use qed_core::read::{fields, native_search, search, stats};
 use serde::Deserialize;
@@ -46,6 +47,8 @@ pub struct ExploreQuery {
     pub after: Option<String>,
     /// `1` returns only the part of the page below the search box, for `site.js`.
     pub partial: Option<String>,
+    /// `1` searches the query as typed, without correcting its spelling.
+    pub verbatim: Option<String>,
 }
 
 /// The state of the page: what the reader asked for, read leniently from the query string.
@@ -54,6 +57,8 @@ struct Ask {
     q: String,
     filters: Filters,
     sort: Option<Order>,
+    /// Search the query as typed, without correcting it.
+    verbatim: bool,
 }
 
 impl Ask {
@@ -91,6 +96,7 @@ impl Ask {
                     .filter(|d| explore::AGES.contains(d)),
             },
             sort: p.sort.as_deref().and_then(Order::parse),
+            verbatim: p.verbatim.as_deref() == Some("1"),
         }
     }
 
@@ -122,6 +128,9 @@ impl Ask {
         }
         if let Some(o) = self.sort {
             parts.push(format!("sort={}", o.as_str()));
+        }
+        if self.verbatim && !self.q.is_empty() {
+            parts.push("verbatim=1".into());
         }
         if parts.is_empty() {
             "/explore".into()
@@ -227,6 +236,18 @@ pub struct NativeCard {
     pub conditional: bool,
 }
 
+/// The notice above results found for a corrected query.
+pub struct Corrected {
+    /// The query searched.
+    pub query: String,
+    /// That query, as the search.
+    pub href: String,
+    /// The query as typed.
+    pub typed: String,
+    /// The search for the query as typed.
+    pub verbatim_href: String,
+}
+
 /// What the "No result" box offers.
 pub struct Fix {
     pub label: String,
@@ -255,6 +276,7 @@ pub struct Body {
     pub chips: Vec<Chip>,
     pub clear_all: String,
     pub statement_like: bool,
+    pub corrected: Option<Corrected>,
     pub partial_note: Option<String>,
     pub native: Vec<NativeCard>,
     pub native_more: Option<String>,
@@ -495,8 +517,17 @@ async fn body(
     after: Option<&str>,
 ) -> Result<(Body, explore::Page), sqlx::Error> {
     let order = ask.order();
-    let page = explore::page(&st.db, &ask.q, &ask.filters, order, after, PAGE).await?;
-    let terms = search::query_terms(&ask.q);
+    let page = explore::page(
+        &st.db,
+        &ask.q,
+        &ask.filters,
+        order,
+        after,
+        PAGE,
+        !ask.verbatim,
+    )
+    .await?;
+    let terms = Parsed::parse(page.corrected.as_deref().unwrap_or(&ask.q)).marks();
     let f = &ask.filters;
     let facets = &page.facets;
     let browsing = ask.q.is_empty() && f.is_empty();
@@ -841,6 +872,15 @@ async fn body(
     } else {
         None
     };
+    let corrected = page.corrected.as_ref().map(|c| Corrected {
+        query: c.clone(),
+        href: ask.with(|a| {
+            a.q = c.clone();
+            a.verbatim = false;
+        }),
+        typed: util::clip(&ask.q, 80),
+        verbatim_href: ask.with(|a| a.verbatim = true),
+    });
     let total = page.total();
     let partial_note = page.partial.then(|| {
         format!(
@@ -880,6 +920,7 @@ async fn body(
         chips,
         clear_all,
         statement_like: super::search::looks_like_statement(&ask.q),
+        corrected,
         partial_note,
         native,
         native_more,
@@ -958,7 +999,13 @@ pub async fn get(
             )
                 .into_response());
         }
-        if !ask.q.is_empty() && after.is_none() && page.total() > 0 {
+        // Only a search that finds every word as typed can become a popular one.
+        if !ask.q.is_empty()
+            && after.is_none()
+            && page.total() > 0
+            && !page.partial
+            && page.corrected.is_none()
+        {
             count_search(&st, &ask.q, &headers, &peer).await;
         }
         let title = if ask.q.is_empty() {
@@ -1022,7 +1069,9 @@ pub async fn searched(
     let q: String = s.q.chars().take(300).collect();
     if explore::search_key(&q).is_some() && !is_bot(&headers) {
         match search::search(&st.db, &q, &search::Filters::default(), None, 1).await {
-            Ok(found) if !found.rows.is_empty() => count_search(&st, &q, &headers, &peer).await,
+            Ok(found) if !found.rows.is_empty() && !found.partial => {
+                count_search(&st, &q, &headers, &peer).await
+            }
             Ok(_) => {}
             Err(e) => tracing::warn!(error = %e, "checking a counted search failed"),
         }

@@ -12,6 +12,7 @@ use chrono::{DateTime, Duration, Utc};
 use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
+use super::query::Parsed;
 use super::search::{self, MATCH_CAP};
 use super::theorems::{self, ROW_SELECT, RecentFilter, RecentKey, Sort, TheoremRow};
 use super::{LISTED_SQL, fields};
@@ -127,6 +128,8 @@ pub struct Page {
     pub capped: bool,
     /// No theorem matched every word; these match some of them.
     pub partial: bool,
+    /// The query searched instead of a misspelt one (`search::correction`).
+    pub corrected: Option<String>,
     /// The theorem whose name is exactly the query, which comes first.
     pub exact: Option<Uuid>,
 }
@@ -137,7 +140,8 @@ impl Page {
     }
 }
 
-/// One page of the list for `q` (words, a Lean name, or nothing to browse).
+/// One page of the list for `q` (words, a Lean name, or nothing to browse). With `correct`, a
+/// query that matches nothing is searched again with its misspelt words corrected.
 pub async fn page(
     pool: &PgPool,
     q: &str,
@@ -145,6 +149,7 @@ pub async fn page(
     order: Order,
     after: Option<&str>,
     limit: i64,
+    correct: bool,
 ) -> Result<Page, sqlx::Error> {
     let q = q.trim();
     if filters.status.as_deref() == Some("open") {
@@ -153,7 +158,7 @@ pub async fn page(
     let mut page = if q.is_empty() {
         browse(pool, filters, order, after, limit).await?
     } else {
-        find(pool, q, filters, order, after, limit).await?
+        find(pool, q, filters, order, after, limit, correct).await?
     };
     page.facets.open = open_count(pool, q, &filters.field_ids()).await?;
     Ok(page)
@@ -161,8 +166,8 @@ pub async fn page(
 
 /// The words of `q` as a `to_tsquery` expression, or `None` when it has none.
 fn open_words(q: &str) -> Option<String> {
-    let terms = search::query_terms(q);
-    (!terms.is_empty()).then(|| search::all_words(&terms))
+    let parsed = Parsed::parse(q);
+    (!parsed.is_empty()).then(|| parsed.all())
 }
 
 /// Push the conditions every open statement in a list meets.
@@ -311,18 +316,35 @@ async fn find(
     order: Order,
     after: Option<&str>,
     limit: i64,
+    correct: bool,
 ) -> Result<Page, sqlx::Error> {
     let now = Utc::now();
-    let terms = search::query_terms(q);
-    let mut tsq = search::all_words(&terms);
+    let parsed = Parsed::parse(q);
+    let mut tsq = parsed.all();
     let none = search::Filters::default();
     let mut all = hits(pool, q, &tsq, &none).await?;
+    let mut searched = q.to_string();
+    let mut corrected = None;
+    if all.is_empty()
+        && correct
+        && let Some(c) = search::correction(pool, q, &parsed).await
+    {
+        let ctsq = Parsed::parse(&c).all();
+        let found = hits(pool, &c, &ctsq, &none).await?;
+        if !found.is_empty() {
+            all = found;
+            tsq = ctsq;
+            searched = c.clone();
+            corrected = Some(c);
+        }
+    }
     let mut partial = false;
-    if all.is_empty() && terms.len() > 1 {
-        tsq = search::any_word(&terms);
+    if all.is_empty() && parsed.len() > 1 {
+        tsq = parsed.any();
         all = hits(pool, q, &tsq, &none).await?;
         partial = !all.is_empty();
     }
+    let q = searched.as_str();
     let capped = all.first().is_some_and(|h| h.words >= MATCH_CAP);
     let ids = filters.field_ids();
     let status = filters.status.as_deref();
@@ -415,6 +437,7 @@ async fn find(
         facets,
         capped,
         partial,
+        corrected,
         exact,
     })
 }
@@ -560,6 +583,7 @@ async fn browse(
         facets,
         capped: false,
         partial: false,
+        corrected: None,
         exact: None,
     })
 }

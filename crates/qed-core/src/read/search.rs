@@ -8,6 +8,7 @@
 use sqlx::{FromRow, PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
+use super::query::{self, Parsed};
 use super::theorems::{ROW_SELECT, TheoremRow};
 use super::{LISTED, LISTED_SQL, like_escape};
 
@@ -37,6 +38,9 @@ pub struct Results {
     pub capped: bool,
     /// True when no theorem matched every word, and these match some of them.
     pub partial: bool,
+    /// The query searched instead, when nothing matched the query as typed and a spelling the
+    /// registry's words know did match.
+    pub corrected: Option<String>,
     /// Where the next page starts, when there is one.
     pub next: Option<SearchKey>,
 }
@@ -117,49 +121,6 @@ fn name_like(q: &str) -> bool {
     !q.is_empty() && !q.contains(char::is_whitespace)
 }
 
-/// The words of a query as `to_tsquery` terms: lower case, letters and digits only.
-pub fn query_terms(q: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for w in words(q).split_whitespace() {
-        let t: String = w
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect();
-        if !t.is_empty() && !out.contains(&t) {
-            out.push(t);
-        }
-    }
-    out
-}
-
-/// Every word, each as the start of a word: `'two':* & 'le':*`.
-pub(super) fn all_words(terms: &[String]) -> String {
-    terms
-        .iter()
-        .map(|t| format!("'{t}':*"))
-        .collect::<Vec<_>>()
-        .join(" & ")
-}
-
-/// Any word, each cut to its first part so that `primes` finds `prime` and `infinitely` finds
-/// `infinite`: `'prime':* | 'infinit':*`.
-pub(super) fn any_word(terms: &[String]) -> String {
-    terms
-        .iter()
-        .map(|t| {
-            let n = t.chars().count();
-            let keep = if n <= 4 {
-                n
-            } else {
-                (n * 7).div_ceil(10).max(4)
-            };
-            format!("'{}':*", t.chars().take(keep).collect::<String>())
-        })
-        .collect::<Vec<_>>()
-        .join(" | ")
-}
-
 /// The filters of a search as SQL on `theorems t`.
 fn push_filters(b: &mut QueryBuilder<'_, Postgres>, filters: &Filters) {
     b.push(format!(
@@ -189,6 +150,10 @@ fn push_filters(b: &mut QueryBuilder<'_, Postgres>, filters: &Filters) {
         b.push(" and t.last_verified_at >= ").push_bind(d);
     }
 }
+
+/// How much use counts in a match's score: `ln(1 + uses)` times this, so a lemma 1,000 theorems
+/// use gains about 1, as much as a word match in its docstring. Name matches score 30 to 90.
+const USE_WEIGHT: f64 = 0.15;
 
 /// How a search found a theorem, from the most to the least specific.
 const PIN_EXACT: i32 = 3;
@@ -289,23 +254,28 @@ pub(super) fn push_scored(
             select distinct on (id) id, name, search, pin from (select * from p union all select * from w) x
             where id is not null order by id, pin desc
          ), scored as (
-            select id, (pin * 30 + (case when lower(name) = lower(",
+            select m.id, (m.pin * 30 + (case when lower(m.name) = lower(",
     );
     b.push_bind(q.to_string()).push(") then 10 else 0 end)");
     if !tsq.is_empty() {
-        b.push(" + ts_rank(search, to_tsquery('simple', ")
+        b.push(" + ts_rank(m.search, to_tsquery('simple', ")
             .push_bind(tsq.to_string())
             .push(")) * 4");
     }
-    b.push(" + similarity(name, ")
+    b.push(" + similarity(m.name, ")
         .push_bind(q.to_string())
-        .push(") * 2 + (case when name ilike ")
+        .push(") * 2 + (case when m.name ilike ")
         .push_bind(format!("%{}%", like_escape(q)))
-        .push(" then 1 else 0 end))::float8 as score from m)");
+        .push(format!(
+            " then 1 else 0 end) + ln(1 + coalesce(u.used_by, 0)) * {USE_WEIGHT})::float8 as score
+            from m left join web_usage_stats u on u.name = m.name)"
+        ));
 }
 
-/// Search listed theorems. `q` may be words, a Lean name or the start of one. Theorems that
-/// match every word come first; when none does, theorems that match some of the words.
+/// Search listed theorems. `q` may be words, symbols, a Lean name or the start of one
+/// (`query::Parsed`). Theorems that match every word come first. When none does, the query is
+/// searched with a misspelt word corrected, and when that finds nothing either, theorems that
+/// match some of the words.
 pub async fn search(
     pool: &PgPool,
     q: &str,
@@ -313,13 +283,36 @@ pub async fn search(
     after: Option<SearchKey>,
     limit: i64,
 ) -> Result<Results, sqlx::Error> {
+    search_as(pool, q, filters, after, limit, true).await
+}
+
+/// [`search`], with `correct` false searching the query only as typed.
+pub async fn search_as(
+    pool: &PgPool,
+    q: &str,
+    filters: &Filters,
+    after: Option<SearchKey>,
+    limit: i64,
+    correct: bool,
+) -> Result<Results, sqlx::Error> {
     let q = q.trim();
-    let terms = query_terms(q);
+    let parsed = Parsed::parse(q);
     let (mut hits, mut total, mut capped) =
-        ranked(pool, q, &all_words(&terms), filters, after, limit).await?;
+        ranked(pool, q, &parsed.all(), filters, after, limit).await?;
     let mut partial = false;
-    if total == 0 && terms.len() > 1 {
-        (hits, total, capped) = ranked(pool, q, &any_word(&terms), filters, after, limit).await?;
+    let mut corrected = None;
+    if total == 0
+        && correct
+        && let Some(c) = correction(pool, q, &parsed).await
+    {
+        let r = ranked(pool, &c, &Parsed::parse(&c).all(), filters, after, limit).await?;
+        if r.1 > 0 {
+            (hits, total, capped) = r;
+            corrected = Some(c);
+        }
+    }
+    if total == 0 && parsed.len() > 1 {
+        (hits, total, capped) = ranked(pool, q, &parsed.any(), filters, after, limit).await?;
         partial = true;
     }
     let more = hits.len() as i64 > limit;
@@ -339,8 +332,55 @@ pub async fn search(
         total,
         capped,
         partial,
+        corrected,
         next,
     })
+}
+
+/// Words of the vocabulary (`web_search_words`) near each word of a query that starts none of
+/// them. A word starts a vocabulary word when it is one or is the start of one, so a word being
+/// typed is never corrected.
+const CORRECT_SQL: &str = "select t.term, (
+        select w.word from web_search_words w
+        where w.word % t.term
+        order by w.word <-> t.term, w.n desc, w.word limit 1) as near
+    from unnest($1::text[]) t(term)
+    where not exists (
+        select 1 from web_search_words v
+        where v.word collate \"C\" >= t.term collate \"C\"
+          and v.word collate \"C\" < (t.term || chr(1114111)) collate \"C\")";
+
+/// The query with each misspelt word replaced by the nearest word the registry's names,
+/// titles and docstrings use, or `None` when no word needs it. Words shorter than four letters
+/// are left as typed. A failure here leaves the query as typed: it never fails a search.
+pub async fn correction(pool: &PgPool, q: &str, parsed: &Parsed) -> Option<String> {
+    let words: Vec<String> = parsed
+        .typed()
+        .iter()
+        .filter(|w| w.len() >= 4 && w.chars().all(|c| c.is_ascii_lowercase()))
+        .cloned()
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    let rows: Vec<(String, Option<String>)> = match sqlx::query_as(CORRECT_SQL)
+        .bind(&words)
+        .fetch_all(pool)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, "looking up a spelling failed");
+            return None;
+        }
+    };
+    let mut out = q.to_string();
+    for (word, near) in rows {
+        if let Some(near) = near {
+            out = query::replace_word(&out, &word, &near);
+        }
+    }
+    (out != q).then_some(out)
 }
 
 /// Load theorem rows for ids, keeping the order of `ids`.
@@ -394,18 +434,6 @@ mod tests {
     }
 
     use super::words;
-
-    #[test]
-    fn query_terms_and_expressions() {
-        let t = super::query_terms("infinitely many primes, Nat.Prime!");
-        assert_eq!(t, vec!["infinitely", "many", "primes", "nat", "prime"]);
-        assert_eq!(super::all_words(&t[..2]), "'infinitely':* & 'many':*");
-        assert_eq!(
-            super::any_word(&t[..3]),
-            "'infinit':* | 'many':* | 'prime':*"
-        );
-        assert!(super::query_terms("≤ → ∀").is_empty());
-    }
 
     #[test]
     fn search_keys_round_trip() {

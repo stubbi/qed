@@ -8,8 +8,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use qed_core::read::{
-    self, fields, kernels, log as qlog, registry, runs, search, stats, submissions, theorems,
-    verifications,
+    self, fields, kernels, log as qlog, registry, runs, search, stats, submissions, suggest,
+    theorems, verifications,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -197,6 +197,7 @@ const PARAMS: &[(&str, &[&str])] = &[
     ),
     ("/log/entries", &["after", "limit"]),
     ("/native/search", &["q", "status", "limit", "cursor"]),
+    ("/suggest", &["q"]),
 ];
 
 /// Refuse query parameters an endpoint does not take, naming the ones it does.
@@ -296,6 +297,8 @@ pub struct TheoremPage {
     pub capped: bool,
     /// True when no theorem matched every word, and these match some of them.
     pub partial: bool,
+    /// The query searched instead of `q`, with misspelt words corrected.
+    pub corrected: Option<String>,
     pub sort: Option<theorems::Sort>,
     pub next_cursor: Option<String>,
 }
@@ -312,11 +315,14 @@ pub struct ListRequest {
     pub verified_after: Option<String>,
     pub limit: Option<i64>,
     pub cursor: Option<String>,
+    /// `true` searches `q` only as written, without correcting a misspelt word.
+    pub as_typed: Option<String>,
 }
 
 /// The parameters `GET /api/v1/theorems` takes.
 pub const LIST_PARAMS: &[&str] = &[
     "q",
+    "as_typed",
     "project",
     "field",
     "status",
@@ -425,11 +431,22 @@ pub async fn theorem_page(
             Some(k) => Some(search::SearchKey::decode(&k).ok_or_else(bad_cursor)?),
             None => None,
         };
-        let r = search::search(&st.db, &q, &filters, after, limit).await?;
+        let as_typed = match some(&req.as_typed) {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(v) => {
+                return Err(ApiError::bad_request(
+                    format!("as_typed {v} is not true or false."),
+                    "Pass as_typed=true to search q only as written, or leave it out.",
+                ));
+            }
+        };
+        let r = search::search_as(&st.db, &q, &filters, after, limit, !as_typed).await?;
         return Ok(TheoremPage {
             total: Some(r.total),
             capped: r.capped,
             partial: r.partial,
+            corrected: r.corrected,
             sort: None,
             next_cursor: r.next.map(|k| cursor_encode('s', &k.encode())),
             rows: r.rows,
@@ -479,6 +496,7 @@ pub async fn theorem_page(
         rows,
         total,
         capped: false,
+        corrected: None,
         partial: false,
         sort: Some(sort),
     })
@@ -506,6 +524,7 @@ pub fn page_json(st: &AppState, page: &TheoremPage) -> r::TheoremList {
         } else {
             "every word"
         }),
+        corrected_query: page.corrected.clone(),
         next_cursor: page.next_cursor.clone(),
         similar_in_meaning: None,
         note: None,
@@ -646,6 +665,89 @@ pub fn item(st: &AppState, r: &theorems::TheoremRow) -> TheoremItem {
             &nonstandard,
         ),
     }
+}
+
+/// What `GET /api/v1/suggest` takes.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SuggestRequest {
+    pub q: Option<String>,
+}
+
+/// `GET /api/v1/suggest`: what to offer while someone types `q`. The site's search fields read it.
+pub async fn suggest(
+    State(st): State<Shared>,
+    ApiQuery(req): ApiQuery<SuggestRequest>,
+) -> ApiResult {
+    ok(suggest_json(&st, req.q.as_deref().unwrap_or("")).await?)
+}
+
+/// Fields and areas whose names contain every word of `q` at the start of a word, most specific
+/// first: `number th` finds Number theory.
+pub fn fields_for(q: &str) -> Vec<&'static fields::Field> {
+    let words: Vec<String> = q
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() || q.trim().chars().count() < 3 {
+        return vec![];
+    }
+    let mut out: Vec<&'static fields::Field> = fields::FIELDS
+        .iter()
+        .filter(|f| {
+            let name = f.name.to_lowercase();
+            let parts: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).collect();
+            words
+                .iter()
+                .all(|w| parts.iter().any(|p| p.starts_with(w.as_str())))
+        })
+        .collect();
+    out.sort_by_key(|f| (f.is_top(), f.name.len()));
+    out.truncate(2);
+    out
+}
+
+/// The suggestions for `q` as the API returns them.
+pub async fn suggest_json(st: &AppState, q: &str) -> Result<r::Suggestions, ApiError> {
+    let q: String = q.chars().take(120).collect();
+    let popular = st.popular_searches().await;
+    let found = suggest::suggest(&st.db, &q, &popular).await?;
+    let trimmed = q.trim();
+    let explore = |query: &str| st.cfg.url(&format!("/explore?q={}", util::q(query)));
+    Ok(r::Suggestions {
+        q: trimmed.to_string(),
+        completions: found
+            .completions
+            .into_iter()
+            .map(|c| r::Completion {
+                url: explore(&c),
+                q: c,
+            })
+            .collect(),
+        theorems: found
+            .theorems
+            .into_iter()
+            .map(|t| r::NameSuggestion {
+                url: st.cfg.url(&util::theorem_path(&t.project, &t.name)),
+                project: t.project,
+                name: t.name,
+                status: t.status,
+                used_by: t.used_by,
+            })
+            .collect(),
+        fields: fields_for(trimmed)
+            .into_iter()
+            .map(|f| r::FieldSuggestion {
+                id: f.id,
+                name: f.name,
+                url: st.cfg.url(&format!("/explore?field={}", util::q(f.id))),
+            })
+            .collect(),
+        statement_search: crate::pages::search::looks_like_statement(trimmed).then(|| {
+            st.cfg
+                .url(&format!("/search?mode=statement&q={}", util::q(trimmed)))
+        }),
+    })
 }
 
 /// `GET /api/v1/theorems`

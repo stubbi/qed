@@ -47,7 +47,11 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    - "No match": QED compared text only. This is not evidence that the statement is unproved.
    - `parsed: false`: the input does not read as Lean, or nests more than 400 levels deep. Fix it
      and ask again.
-2. Call `search_theorems` for lemmas: a Lean name or its start, or words. Filter with `project`,
+2. Call `search_theorems` for lemmas: a Lean name or its start, or words. Symbols and plain words
+   also match the tokens Lean names use (`≤` or `less than or equal` finds `le`, `divides` finds
+   `dvd`); quote words that must stand together and put `-` before a word to leave it out. When
+   nothing matches, QED corrects misspelt words and names the query it searched in
+   `corrected_query`; pass `as_typed: true` to search only as written. Filter with `project`,
    `field` and `status`; page with `cursor`. A server that runs a Lean checker also returns
    `similar_in_meaning`, matches by meaning. qedsquare.com runs none at launch, so the field is absent
    there. An absent or empty `similar_in_meaning` says nothing about what QED holds.

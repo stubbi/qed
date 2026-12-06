@@ -26,6 +26,7 @@ pub const PATHS: &[(&str, &str)] = &[
     ("get", "/api/v1/projects"),
     ("get", "/api/v1/projects/{slug}"),
     ("get", "/api/v1/fields"),
+    ("get", "/api/v1/suggest"),
     ("post", "/api/v1/submissions"),
     ("get", "/api/v1/submissions/{id}"),
     ("post", "/api/v1/check"),
@@ -155,6 +156,7 @@ pub fn document(origin: &str) -> Value {
     let projects = s.out::<r::ProjectList>();
     let project = s.out::<r::Project>();
     let fields = s.out::<r::FieldList>();
+    let suggestions = s.out::<r::Suggestions>();
     let submission = s.out::<r::Submission>();
     let matches = s.out::<r::StatementMatches>();
     let checked = s.out::<r::CheckAnswer>();
@@ -178,9 +180,10 @@ pub fn document(origin: &str) -> Value {
     let paths = json!({
         "/api/v1/theorems": {"get": {
             "tags": ["theorems"], "operationId": "listTheorems", "summary": "Search or list verified theorems",
-            "description": "Only verified and conditional theorems are returned. With q, results are ranked: q matches the start of a Lean name and the words of names, statements and docstrings, and QED ranks at most 2,000 matches. Without q, theorems come newest first. Both page by keyset cursor.",
+            "description": "Only verified and conditional theorems are returned. With q, results are ranked: q matches the start of a Lean name and the words of names, statements and docstrings, and QED ranks at most 2,000 matches. Symbols and common words also match the tokens Lean names use for them, such as ≤ and le or divides and dvd. Quoted words must stand together and -word leaves a word out. When nothing matches, QED corrects misspelt words and says so in corrected_query. Without q, theorems come newest first. Both page by keyset cursor.",
             "parameters": [
                 query("q", "Words, a Lean name or part of one", json!({"type": "string", "maxLength": 300})),
+                query("as_typed", "true searches q only as written, without correcting a misspelt word", json!({"type": "boolean", "default": false})),
                 query("project", "A project slug, such as mathlib", json!({"type": "string"})),
                 query("field", "A field id from /api/v1/fields, such as mathematics/number-theory", json!({"type": "string"})),
                 query("status", "verified or conditional", json!({"type": "string", "enum": ["verified", "conditional"]})),
@@ -231,6 +234,12 @@ pub fn document(origin: &str) -> Value {
         "/api/v1/projects": {"get": {"tags": ["registry"], "operationId": "listProjects", "summary": "Projects with verified theorems", "responses": with(json!({"200": ok("Projects", projects)}))}},
         "/api/v1/projects/{slug}": {"get": {"tags": ["registry"], "operationId": "getProject", "summary": "One project", "parameters": [path_param("slug", "Project slug")], "responses": with(json!({"200": ok("The project", project), "404": err("No such project")}))}},
         "/api/v1/fields": {"get": {"tags": ["registry"], "operationId": "listFields", "summary": "Fields and areas with counts", "responses": with(json!({"200": ok("Fields", fields)}))}},
+        "/api/v1/suggest": {"get": {
+            "tags": ["theorems"], "operationId": "suggest", "summary": "Suggestions while someone types a search",
+            "description": "Searches that complete q, theorems whose Lean name matches it, fields whose names match it, and statement search when q reads as a Lean statement. Each part reads a bounded number of rows, so it is fast enough for every key press.",
+            "parameters": [query("q", "What has been typed so far", json!({"type": "string", "maxLength": 120}))],
+            "responses": with(json!({"200": ok("Suggestions", suggestions)}))
+        }},
         "/api/v1/submissions": {"post": {
             "tags": ["submissions"], "operationId": "createSubmission", "summary": "Retired repository submission",
             "description": "Upload Lean source with the native draft endpoint or use the browser workspace.",

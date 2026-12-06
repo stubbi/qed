@@ -312,7 +312,7 @@ gutters.
 
 | Area | Rule |
 | --- | --- |
-| Search | First element under the header, left-aligned, at most 880 px wide, 60 px tall (56 px below 760 px). The hero's field: warm light surface, 3 px radius, dark Search action. Placeholder **Theorem name or keywords**. Results load as the person types; Escape clears. |
+| Search | First element under the header, left-aligned, at most 880 px wide, 60 px tall (56 px below 760 px). The hero's field: warm light surface, 3 px radius, dark Search action. Placeholder **Theorem name or keywords**. Results load as the person types; suggestions open under the field ([Suggestions](#suggestions)); Escape closes them, then clears. |
 | Count line | Below the search. Browsing: **{count} verified Lean results**, then conditional and the number first verified in the past 7 days, then when the summaries were counted. With a query or filters: the matching count, split into verified and conditional. Conditional records are never added to a number labelled verified. |
 | Hint line | While the field is empty: **Popular this week** with the four searches the most visitors made in the past 7 days, or **Try** with fixed examples when fewer than three qualify. **Search by Lean statement** on the right. |
 | Rail | 248 to 288 px on the left: Fields, then Status, then First verified. Every option shows its count for the current query and the other filters. Not sticky. |
@@ -334,13 +334,48 @@ Explore has no project filter.
 
 | Tab | Order | Shown |
 | --- | --- | --- |
-| Best match | Lean name matches first, then docstring and statement words | Only with a query; the default then |
+| Best match | Lean name matches first, then docstring and statement words; among close matches, the more used a little higher | Only with a query; the default then |
 | New | Date QED first verified the result, newest first | Default without a query |
 | Most used | Number of listed theorems whose latest declaration uses it | Always |
 | Rising | Uses by theorems first verified in the past 30 days | Always |
 
 Popularity comes from verified dependencies, never from page views. An exact Lean name is pinned
 first under any order and marked **Exact name match**.
+
+### Queries
+
+A query matches the way people write and the way Lean names are written. Each word also matches
+its plain English stem (`primes`, `prime`) and the token Mathlib's naming conventions use for it:
+`divides` and `∣` find `dvd`, `≤` and `less than or equal` find `le`, `square root` finds
+`sqrt`. Tokens of three letters or fewer match whole words, so `le` never finds `legendre`. In a
+query of several words, filler such as `the`, `of` and `is` is not required. `"Quoted words"`
+must stand together; `-word` leaves a word out.
+
+When nothing matches every word, the search tries again with misspelt words corrected to the
+nearest word the registry's names, titles and docstrings use, and says so above the list:
+**Showing results for {query}** with **Search as typed**. A word being typed is never corrected,
+because it starts a known word. Searches found this way are not counted as popular ones.
+
+### Suggestions
+
+A list box under the search field, in the ARIA combobox pattern, at most eight rows in groups:
+**Searches** that complete what was typed (popular searches first, then words the registry uses,
+taken after other words from the theorems those words find, so that each completion finds
+something), **Theorems** whose Lean name matches (exact, then names that start with it, then the
+most used), **Fields** whose names match, and **Search by Lean statement** when the text reads as
+one. A Lean name with a dot or an underscore puts Theorems first.
+
+| Rule | Value |
+| --- | --- |
+| Completion | The part typed in regular weight, the completion in 600 |
+| Rows | 40 px tall, 44 px on touch screens; no scrolling inside the list |
+| Explore | The search surface `#f3f0e8` with ink `#201d18`, group labels `#5f5a50`, active row `#e2dbcb`, border `#d9d2c3`, 3 px radius |
+| Interior pages | The page's surface and ink, active row in the accent's soft colour |
+| Keys | Down and Up move and copy a search into the field, past the ends back to the text typed; Enter picks; Escape closes and restores the text; Tab closes |
+| Picking | A search runs; a theorem or statement search opens its page; a field filters by it |
+
+The header search of interior pages has the same list. Without JavaScript the field is a plain
+search field.
 
 ### Result card
 
@@ -373,12 +408,12 @@ and links **Connect your agent**.
 
 ### Popular searches
 
-A search counts once per visitor and UTC day, when it finds a listed theorem: a form sent, or a
-query the person typed and stayed on for 2.5 seconds. Crawlers and clicks on the suggestions do
-not count. The visitor is stored as 16 bytes of SHA-256 over the day's salt, the client address
+A search counts once per visitor and UTC day, when it finds a listed theorem with every word as
+typed: a form sent, a search picked from the suggestions, or a query the person typed and stayed
+on for 2.5 seconds. Crawlers and clicks on **Popular this week** or **Try** do not count. The visitor is stored as 16 bytes of SHA-256 over the day's salt, the client address
 and the user agent. The salt is random, is deleted the next day, and is stored nowhere else.
 Counts older than 8 days are deleted. A search is offered when at least five visitors made it in
-the past 7 days and it still finds a verified result.
+the past 7 days and it still finds a verified result with every word.
 
 ## Open statements
 

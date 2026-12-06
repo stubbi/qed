@@ -110,8 +110,12 @@ impl AppState {
             Ok(candidates) => {
                 for (q, _) in candidates {
                     let none = qed_core::read::search::Filters::default();
-                    match qed_core::read::search::search(&self.db, &q, &none, None, 1).await {
-                        Ok(r) if r.rows.iter().any(|t| t.status == "verified") => found.push(q),
+                    match qed_core::read::search::search_as(&self.db, &q, &none, None, 1, false)
+                        .await
+                    {
+                        Ok(r) if !r.partial && r.rows.iter().any(|t| t.status == "verified") => {
+                            found.push(q)
+                        }
                         Ok(_) => {}
                         Err(e) => tracing::warn!(error = %e, "checking a popular search failed"),
                     }

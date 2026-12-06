@@ -111,6 +111,9 @@ pub struct SearchArgs {
     pub limit: Option<i64>,
     /// next_cursor from a previous call with the same arguments.
     pub cursor: Option<String>,
+    /// True searches the query only as written. By default, when nothing matches, QED corrects
+    /// misspelt words and says so in corrected_query.
+    pub as_typed: Option<bool>,
 }
 
 /// Arguments of `find_statement`.
@@ -278,7 +281,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "search_theorems",
-            "Search Lean theorems that QED verified, by a Lean name (whole, its start or its last part) or by words in names, statements and docstrings. Without a query, theorems come newest first. Each result has its statement, status, polarity, dates, non-standard axioms, the verification behind it, and summary: one sentence to report. polarity: disproof means QED verified that the statement the name refers to does not hold; report it as a disproof of that name, never as the name verified. QED ranks at most 2,000 matches by words; total_is_lower_bound says when more match, and next_cursor gives the next page.",
+            "Search Lean theorems that QED verified, by a Lean name (whole, its start or its last part) or by words in names, statements and docstrings. Symbols and plain words also match the tokens Lean names use for them: ≤ or less than or equal finds le, divides finds dvd. \"Quoted words\" must stand together; -word leaves a word out. When nothing matches, QED corrects misspelt words and returns the query it searched as corrected_query; as_typed: true turns that off. Without a query, theorems come newest first. Each result has its statement, status, polarity, dates, non-standard axioms, the verification behind it, and summary: one sentence to report. polarity: disproof means QED verified that the statement the name refers to does not hold; report it as a disproof of that name, never as the name verified. QED ranks at most 2,000 matches by words; total_is_lower_bound says when more match, and next_cursor gives the next page.",
             input::<SearchArgs>(),
         )
         .with_title("Search verified theorems")
@@ -625,6 +628,7 @@ impl QedMcp {
                     verified_after: a.verified_after,
                     limit: Some(a.limit.unwrap_or(10)),
                     cursor: a.cursor,
+                    as_typed: a.as_typed.map(|b| b.to_string()),
                 };
                 let page = api::theorem_page(st, &req, 10).await?;
                 let mut out = api::page_json(st, &page);

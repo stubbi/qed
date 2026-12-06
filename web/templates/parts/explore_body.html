@@ -77,6 +77,9 @@
     {%- if statement_like %}
     <p class="xp-note">This looks like a Lean statement. Statement search compares it with every statement QED verified, apart from the names of bound variables. <a href="/search?mode=statement">Search by Lean statement</a></p>
     {%- endif %}
+    {%- if let Some(c) = corrected %}
+    <p class="xp-partial" data-corrected>Showing results for <a href="{{ c.href }}" data-k="corrected"><b>{{ c.query }}</b></a>. No result matches every word of “{{ c.typed }}”. <a href="{{ c.verbatim_href }}">Search as typed</a></p>
+    {%- endif %}
     {%- if let Some(n) = partial_note %}
     <p class="xp-partial">{{ n }}</p>
     {%- endif %}

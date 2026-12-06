@@ -64,11 +64,28 @@ class ProductionBrowserTest(unittest.TestCase):
             ok=True, body=lambda: (ROOT / "web/static/favicon.svg").read_bytes(),
         )
 
+        # Explore's search field and its suggestions: open after typing, closed after Escape.
+        field = MagicMock()
+        expanded = iter(["true", "false"] * 8)
+        attributes = {"role": "combobox", "aria-controls": "xq-sg", "aria-activedescendant": "xq-sg-0"}
+        field.get_attribute.side_effect = (
+            lambda name: next(expanded) if name == "aria-expanded" else attributes.get(name)
+        )
+        field.input_value.return_value = "prim"
+        suggestions = MagicMock()
+        suggestions.first.get_attribute.side_effect = (
+            lambda name: {"id": "xq-sg-0", "aria-selected": "true", "data-kind": "t"}.get(name)
+        )
+
         def locator(selector):
             if selector == ".press-preview img":
                 return specimens
             if selector == "main a[download]":
                 return downloads
+            if selector == "#xq":
+                return field
+            if selector == "#xq-sg [role=option]":
+                return suggestions
             return search
 
         page.locator.side_effect = locator

@@ -1,4 +1,5 @@
-// QED: the one script. Copy buttons, find-in-log, search as you type, explore, and live run updates.
+// QED: the one script. Copy buttons, find-in-log, search as you type, suggestions, explore, and live
+// run updates.
 // Every page works without it.
 (function () {
   "use strict";
@@ -209,6 +210,172 @@
     all("select", form).forEach(function (s) { s.addEventListener("change", run); });
   }
 
+  // Suggestions under a search field, in the ARIA combobox pattern: searches that complete what
+  // was typed, theorems by Lean name, fields, and statement search. Arrow keys move through them
+  // and copy a search into the field, Enter picks, Escape closes and restores what was typed.
+  // pick(kind, value, url) acts on a choice: kind is q (a search), t (a theorem), f (a field) or
+  // s (statement search). Without this script the field is a plain search field.
+  var initSuggest = function (input, pick) {
+    if (!input || !input.form || !window.fetch || !window.JSON) return;
+    var form = input.form, id = input.id + "-sg";
+    var box = document.createElement("div");
+    box.className = "sg"; box.id = id; box.hidden = true;
+    box.setAttribute("role", "listbox");
+    box.setAttribute("aria-label", "Suggestions");
+    form.appendChild(box);
+    form.classList.add("sg-host");
+    input.setAttribute("role", "combobox");
+    input.setAttribute("aria-autocomplete", "list");
+    input.setAttribute("aria-expanded", "false");
+    input.setAttribute("aria-controls", id);
+    var typed = input.value, options = [], active = -1, timer, ctl, cache = {}, shown = null;
+    var node = function (tag, cls, text) {
+      var e = document.createElement(tag);
+      if (cls) e.className = cls;
+      if (text) e.textContent = text;
+      return e;
+    };
+    var open = function (yes) {
+      box.hidden = !yes;
+      input.setAttribute("aria-expanded", yes ? "true" : "false");
+      if (!yes) { active = -1; input.removeAttribute("aria-activedescendant"); }
+    };
+    var setActive = function (i) {
+      active = i;
+      options.forEach(function (o, k) {
+        o.classList.toggle("on", k === i);
+        o.setAttribute("aria-selected", k === i ? "true" : "false");
+      });
+      if (i < 0) { input.removeAttribute("aria-activedescendant"); input.value = typed; return; }
+      input.setAttribute("aria-activedescendant", options[i].id);
+      input.value = options[i].getAttribute("data-kind") === "q" ? options[i].getAttribute("data-value") : typed;
+    };
+    var render = function (d) {
+      // The same answer again keeps the row the reader is on.
+      if (d === shown && !box.hidden) return;
+      shown = d;
+      box.innerHTML = ""; options = []; active = -1;
+      var t = typed.trim(), lower = t.toLowerCase();
+      var rows = function (list, kind, value, text) {
+        return (list || []).map(function (x) { return { kind: kind, value: x[value], text: x[text], url: x.url }; });
+      };
+      var searches = rows(d.completions, "q", "q", "q");
+      var theorems = rows(d.theorems, "t", "name", "name");
+      var fields = rows(d.fields, "f", "id", "name");
+      var statement = d.statement_search ? [{ kind: "s", value: t, text: "Search by Lean statement", url: d.statement_search }] : [];
+      // At most eight rows: fields and statement search keep their place, theorems give way first.
+      var room = 8 - fields.length - statement.length;
+      searches = searches.slice(0, Math.min(searches.length, Math.max(room - Math.min(theorems.length, 2), 2)));
+      theorems = theorems.slice(0, Math.max(room - searches.length, 0));
+      var nameFirst = /[._]/.test(t) && !/\s/.test(t);
+      var groups = nameFirst ? [["Theorems", theorems], ["Searches", searches]] : [["Searches", searches], ["Theorems", theorems]];
+      groups.push(["Fields", fields], ["", statement]);
+      groups.forEach(function (g, gi) {
+        if (!g[1].length) return;
+        var group = node("div", "sg-g");
+        group.setAttribute("role", "group");
+        if (g[0]) {
+          var h = node("div", "sg-h", g[0]);
+          h.id = id + "-g" + gi;
+          h.setAttribute("role", "presentation");
+          group.appendChild(h);
+          group.setAttribute("aria-labelledby", h.id);
+        } else {
+          group.setAttribute("aria-label", "Statement search");
+        }
+        g[1].forEach(function (s) {
+          var o = node("div", "sg-o sg-" + s.kind);
+          o.id = id + "-" + options.length;
+          o.setAttribute("role", "option");
+          o.setAttribute("aria-selected", "false");
+          o.setAttribute("data-kind", s.kind);
+          o.setAttribute("data-value", s.value);
+          o.setAttribute("data-url", s.url);
+          var label = node(s.kind === "t" ? "code" : "span");
+          if (s.kind === "q" && lower && s.text.toLowerCase().indexOf(lower) === 0) {
+            // The part that completes what was typed carries the weight.
+            label.appendChild(document.createTextNode(s.text.slice(0, t.length)));
+            label.appendChild(node("b", "", s.text.slice(t.length)));
+          } else if (s.kind === "q") {
+            label.appendChild(node("b", "", s.text));
+          } else {
+            label.textContent = s.text;
+          }
+          o.appendChild(label);
+          group.appendChild(o);
+          options.push(o);
+        });
+        box.appendChild(group);
+      });
+      open(options.length > 0 && document.activeElement === input);
+    };
+    var ask = function (text) {
+      var key = text.replace(/^\s+/, "").slice(0, 120);
+      if (key.trim().length < 2) { box.innerHTML = ""; options = []; shown = null; open(false); return; }
+      if (cache[key]) { render(cache[key]); return; }
+      if (ctl) ctl.abort();
+      ctl = window.AbortController ? new AbortController() : null;
+      fetch("/api/v1/suggest?q=" + encodeURIComponent(key), { headers: { Accept: "application/json" }, signal: ctl ? ctl.signal : undefined })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (d) {
+          if (!d) return;
+          cache[key] = d;
+          if (input.value === text) render(d);
+        })
+        .catch(function () {});
+    };
+    var choose = function (o) {
+      var kind = o.getAttribute("data-kind"), value = o.getAttribute("data-value");
+      open(false);
+      input.value = kind === "q" ? value : typed;
+      typed = input.value;
+      pick(kind, value, o.getAttribute("data-url"));
+    };
+    input.addEventListener("input", function () {
+      typed = input.value;
+      clearTimeout(timer);
+      timer = setTimeout(function () { ask(input.value); }, 90);
+    });
+    input.addEventListener("focus", function () { if (input.value.trim().length >= 2) ask(input.value); });
+    input.addEventListener("blur", function () { open(false); });
+    input.addEventListener("keydown", function (e) {
+      var shown = !box.hidden;
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        if (!options.length) return;
+        e.preventDefault();
+        if (!shown) { open(true); return; }
+        var n = options.length, i = active;
+        // Past the last row the field holds what was typed again, as it does before the first.
+        if (e.key === "ArrowDown") i = i + 1 >= n ? -1 : i + 1;
+        else i = i < 0 ? n - 1 : i - 1;
+        setActive(i);
+      } else if (e.key === "Enter" && shown && active >= 0) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        choose(options[active]);
+      } else if (e.key === "Enter") {
+        open(false);
+      } else if (e.key === "Escape" && shown) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        input.value = typed;
+        open(false);
+      }
+    });
+    // Keep the focus in the field while a row is clicked.
+    box.addEventListener("mousedown", function (e) { e.preventDefault(); });
+    box.addEventListener("click", function (e) {
+      var o = e.target.closest("[role=option]");
+      if (o) choose(o);
+    });
+    form.addEventListener("submit", function () { open(false); });
+  };
+
+  // The header search of every other page: a pick opens the theorem, the field or the search.
+  initSuggest($("#hq"), function (kind, value, url) {
+    location.href = kind === "q" ? "/explore?q=" + encodeURIComponent(value) : url;
+  });
+
   // Explore: load the list in place as the reader types or follows a link in it, keep the address
   // in step, open the filters as a sheet on narrow screens, and report a search the reader stayed
   // on so that it can count towards the week's popular searches. Every link works without this.
@@ -302,10 +469,23 @@
       var p = current(), q = xinput.value.trim();
       if (q) p.set("q", q); else p.delete("q");
       p.delete("after");
+      p.delete("verbatim");
       if (!q && p.get("sort") === "best") p.delete("sort");
       load(p, "replace");
       report(q);
     };
+    initSuggest(xinput, function (kind, value, url) {
+      if (kind === "q") {
+        clearTimeout(xtimer);
+        var p = current();
+        p.set("q", value); p.delete("after"); p.delete("verbatim");
+        load(p, "push");
+        report(value);
+        return;
+      }
+      if (kind === "f") { xinput.value = ""; load(new URLSearchParams({ field: value }), "push"); return; }
+      location.href = url;
+    });
     xinput.addEventListener("input", function () { clearTimeout(xtimer); xtimer = setTimeout(typed, 200); });
     xinput.addEventListener("keydown", function (e) {
       if (e.key === "Escape" && xinput.value) { e.preventDefault(); xinput.value = ""; clearTimeout(xtimer); typed(); }

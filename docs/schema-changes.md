@@ -3,6 +3,16 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0109_web_search_words.sql (site, 6 Dec 2026)
+
+- New materialized view `web_search_words` (`word`, `n`): each word of the names, titles and
+  docstrings of listed public theorems that at least two of them use, with how many do, from
+  weights A to C of `theorems.search`. Refreshed hourly with `web_usage_stats`.
+  Search corrects misspelt words to these, and suggestions complete words from them. Indexes: the
+  word in byte order (unique) and a trigram GiST index.
+- New index `web_theorems_name_lower` on `lower(theorems.name)` for listed theorems: suggestions
+  complete a Lean name in any letter case.
+
 ## 0313_native_discussions.sql (native, 6 Dec 2026)
 
 - New table `discussions` (`id`, `theorem_id`, `author_id`, `title`, `created_at`, `updated_at`)
