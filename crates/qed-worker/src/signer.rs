@@ -44,12 +44,18 @@ pub async fn sign_and_anchor_with(
         return Ok(None);
     };
     let latest = dblog::latest_head(pool).await?;
+    let key = signer.verifying_key();
     if let Some(l) = &latest {
+        // A head with this key's signature is one this signer wrote. After a key rotation the
+        // last head carries the old key; signing resumes once a head of the new key is stored by
+        // `qed-worker sign-head`, run by the operator.
         anyhow::ensure!(
-            names_entry(&entries, l.seq, &l.head),
-            "the last signed head (seq {}) is not an entry of the chain: the chain was rewritten \
-             or the head was not signed by QED; nothing is signed until this is resolved",
-            l.seq
+            names_entry(&entries, l.seq, &l.head) && verify_head(&key, l),
+            "the last signed head (seq {}) is not an entry of the chain signed with key {}: the \
+             chain was rewritten or the head was not signed by this signer; nothing is signed \
+             until this is resolved",
+            l.seq,
+            signer.key_id()
         );
     }
     let mut signed = None;
@@ -61,7 +67,6 @@ pub async fn sign_and_anchor_with(
         }
     }
     if let Some(rekor) = rekor {
-        let key = signer.verifying_key();
         for h in dblog::unanchored_heads(pool).await? {
             anyhow::ensure!(
                 names_entry(&entries, h.seq, &h.head) && verify_head(&key, &h),

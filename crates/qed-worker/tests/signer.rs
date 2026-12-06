@@ -118,15 +118,15 @@ async fn sign_signs_and_anchors_each_new_head_refuses_a_forged_one_and_stops_on_
     append(&pool, 2, 3).await;
     wait_for((3, 2)).await;
 
-    // Anyone who can write the database can store a head. Here entry 4 and a forged head at seq 4
-    // arrive in one transaction, so the signer never sees the entry without it. The signer neither
-    // anchors that head nor signs past it.
+    // Anyone who can write the database can store a head. Here entry 4 and a head at seq 4 with
+    // that entry's true digest but no valid signature arrive in one transaction, so the signer
+    // never sees the entry without it. The signer neither anchors that head nor signs past it.
     let mut tx = pool.begin().await.unwrap();
     append_in(&mut tx, 3).await;
     sqlx::query(
-        "insert into log_heads (seq, head, key_id, signature) values (4, $1, 'ed25519:0', 'AA==')",
+        "insert into log_heads (seq, head, key_id, signature)
+         select 4, entry_sha256, 'ed25519:0', 'AA==' from log_entries where seq = 4",
     )
-    .bind("f".repeat(64))
     .execute(&mut *tx)
     .await
     .unwrap();
@@ -144,7 +144,8 @@ async fn sign_signs_and_anchors_each_new_head_refuses_a_forged_one_and_stops_on_
     assert!(out.status.success(), "{}", out.status);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("the last signed head (seq 4) is not an entry of the chain"),
+        stderr
+            .contains("the last signed head (seq 4) is not an entry of the chain signed with key"),
         "{stderr}"
     );
 

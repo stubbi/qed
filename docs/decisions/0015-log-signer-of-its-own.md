@@ -21,10 +21,10 @@ and anchor heads.
    serves `/healthz`. It builds no executor, loads no Lean environment and takes no job. It
    refuses to start without a key.
 2. The signer trusts no stored head. Before it signs, it re-checks the whole chain and that the
-   last signed head is an entry of it, so the chain it signs extends the one it signed before.
-   It anchors only heads that are entries of the chain and carry its own key's signature. When
-   a check fails it signs and anchors nothing, and the age of the oldest unsigned entry and of
-   the oldest unanchored head both grow, which the worker exports as metrics.
+   last signed head is an entry of it and carries its own key's signature. It anchors only heads
+   that are entries of the chain and carry that signature. When a check fails it signs and
+   anchors nothing, and the age of the oldest unsigned entry and of the oldest unanchored head
+   both grow, which the worker exports as metrics.
 3. In production it runs as its own Deployment, `qed-signer`, in `stubbi/cloud`. It is the only
    pod that mounts `qed-log-signing`. Its network policy allows the database and Rekor only.
    The worker's Deployment mounts no key and loses its egress to Rekor.
@@ -36,16 +36,17 @@ the signer.
 
 ## Consequences
 
-- A fault in the code that reads step outputs cannot read the key, sign an arbitrary message,
-  or make the signer sign a head that is not an entry of the chain or that rewrites what it
-  signed before.
+- A fault in the code that reads step outputs cannot read the key or sign an arbitrary message,
+  and a head it stores is refused unless this signer signed it.
+- The signer keeps no state of its own; it reads the database. While the worker and the signer
+  share one database role, a compromised worker can delete heads and rewrite `log_entries`, and
+  the signer would then sign a chain that does not extend what it signed before. Heads already
+  anchored in Rekor would contradict that chain in public, so the rewrite is visible, not
+  prevented. Separate roles, with the worker unable to change `log_heads`, `log_head_anchors`,
+  `signing_keys` or existing `log_entries` (stubbi/qed#132), close this, and come next.
 - The worker still writes verifications and appends them to the log, as its job requires. A
-  compromised worker can append a fabricated record, and the signer seals it with the rest. The
-  split narrows what such a worker can do; it does not make the worker trusted. Witnesses who
-  reproduce runs remain the check on a record's content.
-- The worker and the signer share one database role. Separate roles, with the worker unable to
-  write `log_heads`, `log_head_anchors` and `signing_keys`, would make a forged head impossible
-  to store rather than refused. That is a follow-up.
+  compromised worker can append a fabricated record, and the signer seals it with the rest.
+  Witnesses who reproduce runs remain the check on a record's content.
 - Only one process signs. A second worker replica would not sign or anchor anything. Scaling the
   worker out still needs its concurrency limits per cost class to hold across processes; today
   they hold per process.
