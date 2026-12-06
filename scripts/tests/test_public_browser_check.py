@@ -1,5 +1,5 @@
 """Exercise the browser check's production routing and failure handling."""
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from io import StringIO
 from pathlib import Path
 import runpy
@@ -10,13 +10,15 @@ import unittest
 from unittest.mock import MagicMock, call, patch
 
 
-SCRIPT = Path(__file__).resolve().parents[2] / "crates/qed-web/tests/e2e/check_site.py"
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "crates/qed-web/tests/e2e/check_site.py"
 ORIGIN = "https://qedsquare.com"
 RELEASE = "00000000-0000-4000-8000-000000000001"
 
 
 class ProductionBrowserTest(unittest.TestCase):
-    def run_check(self, *, withdrawn=False, reject=None, search_link=True, safe_area_failure=False, options=()):
+    def run_check(self, *, withdrawn=False, reject=None, search_link=True, safe_area_failure=False,
+                  bad_media_kit=False, options=()):
         playwright = MagicMock()
         request = playwright.request.new_context.return_value
         reply = MagicMock()
@@ -36,7 +38,40 @@ class ProductionBrowserTest(unittest.TestCase):
         context = browser.new_context.return_value
         page = context.new_page.return_value
         page.viewport_size = {"width": 390, "height": 844}
-        page.locator.return_value.count.return_value = int(search_link)
+        search = MagicMock()
+        search.count.return_value = int(search_link)
+        specimens = MagicMock()
+        specimens.count.return_value = 3
+        specimens.evaluate_all.return_value = [True] * 3
+
+        # Exercise the public press checker with the same bytes the server embeds.
+        assets = ROOT / "web/static/press"
+        downloads = MagicMock()
+        links, events = [], []
+        for name in sorted(p.name for p in assets.iterdir() if p.suffix in (".svg", ".png", ".zip")):
+            link = MagicMock()
+            link.get_attribute.return_value = f"/static/press/{name}"
+            links.append(link)
+            path = assets / name
+            if bad_media_kit and name == "qed-media-kit.zip":
+                path = assets / "qed-compact-mark.svg"
+            events.append(nullcontext(SimpleNamespace(value=SimpleNamespace(
+                suggested_filename=name, path=lambda path=path: str(path),
+            ))))
+        downloads.all.return_value = links
+        page.expect_download.side_effect = events
+        page.request.get.return_value = SimpleNamespace(
+            ok=True, body=lambda: (ROOT / "web/static/favicon.svg").read_bytes(),
+        )
+
+        def locator(selector):
+            if selector == ".press-preview img":
+                return specimens
+            if selector == "main a[download]":
+                return downloads
+            return search
+
+        page.locator.side_effect = locator
         visited = []
 
         def goto(url, **_):
@@ -50,6 +85,10 @@ class ProductionBrowserTest(unittest.TestCase):
 
         page.goto.side_effect = goto
         def evaluate(code, *args):
+            if "dataset.keyboardTest = String(i)" in code:
+                return {"total": 1, "main": 1}
+            if "document.activeElement?.dataset.keyboardTest" in code:
+                return "0"
             if "const outside = targets.filter" in code:
                 return {"outside": ["Sign in"] if safe_area_failure else [], "scroll": False, "cropped": False}
             if args:
@@ -84,9 +123,12 @@ class ProductionBrowserTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(visited.count(f"/r/{RELEASE}/theorems/Smoke.%C3%A9%27x"), 4)
         self.assertEqual(visited.count("/search?q=Smoke.%C3%A9%27x"), 4)
-        playwright.chromium.launch.return_value.new_context.return_value.new_page.return_value.locator.assert_called_with(
-            f'main a[href="/r/{RELEASE}/theorems/Smoke.%C3%A9%27x"]',
-        )
+        page = playwright.chromium.launch.return_value.new_context.return_value.new_page.return_value
+        self.assertEqual(page.locator.call_args_list.count(
+            call(f'main a[href="/r/{RELEASE}/theorems/Smoke.%C3%A9%27x"]')
+        ), 4)
+        self.assertEqual(visited.count("/press"), 4)
+        self.assertEqual(page.expect_download.call_count, 7)
         self.assertEqual(visited.count("/no/such/page"), 4)
         self.assertEqual(visited.count("/log/71"), 4)
         self.assertIn("0 problems", output)
@@ -121,6 +163,11 @@ class ProductionBrowserTest(unittest.TestCase):
         self.assertEqual(output.count("safe-area layout at 480px"), 4)
         page = playwright.chromium.launch.return_value.new_context.return_value.new_page.return_value
         page.set_viewport_size.assert_any_call({"width": 390, "height": 480})
+
+    def test_press_download_failure_is_reported(self):
+        code, output, _, _ = self.run_check(bad_media_kit=True)
+        self.assertEqual(code, 1)
+        self.assertIn("press 390 light: invalid media kit archive", output)
 
     def test_rejects_withdrawn_or_unlisted_evidence(self):
         for settings in ({"withdrawn": True}, {"options": ("--theorem", "Private")}):
