@@ -330,7 +330,7 @@ impl Course {
             quizzes: self
                 .modules
                 .iter()
-                .filter(|m| m.kind == Kind::Core && !m.quiz.is_empty())
+                .filter(|m| m.kind != Kind::Optional && !m.quiz.is_empty())
                 .map(|m| m.id.clone())
                 .collect(),
         }];
@@ -569,6 +569,42 @@ mod tests {
         );
         assert_eq!(proof_in_file(t3, &file).as_deref(), Some("  sorry"));
         assert!(proof_in_file(t1, "theorem other : True := by trivial").is_none());
+    }
+
+    #[test]
+    fn the_certificate_needs_every_quiz_on_the_path() {
+        let mut c = Course::builtin();
+        let quiz = Question {
+            prompt: "?".into(),
+            code: String::new(),
+            options: vec!["a".into(), "b".into()],
+            answer: 0,
+            explanation: "-".into(),
+        };
+        for m in c.modules.iter_mut() {
+            m.quiz.push(quiz.clone());
+        }
+        let parts = c.parts();
+        let course = &parts[0];
+        let core: Vec<&str> = c
+            .modules
+            .iter()
+            .filter(|m| m.kind != Kind::Optional)
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(course.quizzes, core);
+        assert!(
+            course.quizzes.iter().any(|q| q == "C"),
+            "the final project's quiz counts"
+        );
+        assert!(!course.quizzes.iter().any(|q| q == "M" || q == "P"));
+        assert_eq!(
+            parts
+                .iter()
+                .find(|p| p.id == "M")
+                .map(|p| p.quizzes.clone()),
+            Some(vec!["M".to_string()])
+        );
     }
 
     #[test]
