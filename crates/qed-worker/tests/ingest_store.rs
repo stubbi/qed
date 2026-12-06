@@ -252,18 +252,69 @@ async fn a_fault_is_tried_again_once_per_sweep() {
         .push(palomar::candidate_of(&record, &envs(), "formalizations").unwrap());
     let todo = ingest::store(&pool, &adapter, &d).await.unwrap();
     let c = todo[0];
-    sqlx::query("update candidates set state = 'fault' where id = $1")
-        .bind(c)
+    let fault = || async {
+        sqlx::query("update candidates set state = 'fault' where id = $1")
+            .bind(c)
+            .execute(&pool)
+            .await
+            .unwrap();
+    };
+    let verify_jobs = || async {
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from jobs where kind = 'verify' and payload->>'candidate' = $1",
+        )
+        .bind(c.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let retry = |tag: &'static str| {
+        let pool = pool.clone();
+        async move {
+            qed_worker::sweep::retry_faults(&pool, tag, 200)
+                .await
+                .unwrap()
+        }
+    };
+
+    // The job that faulted waits out its backoff: no second job beside it.
+    fault().await;
+    sqlx::query(
+        "insert into jobs (kind, payload, idempotency_key, run_after, attempts)
+         values ('verify', $1, 'verify:backoff', now() + interval '30 seconds', 1)",
+    )
+    .bind(json!({"candidate": c.to_string()}))
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retry("sweep-0").await, 0);
+    assert_eq!(verify_jobs().await, 1);
+    sqlx::query("update jobs set state = 'done' where idempotency_key = 'verify:backoff'")
         .execute(&pool)
         .await
         .unwrap();
 
-    assert_eq!(
-        qed_worker::sweep::retry_faults(&pool, "sweep-a", 200)
-            .await
-            .unwrap(),
-        1
-    );
+    // A learner's resubmission holds the candidate's lock and queues it again; the sweep waits for
+    // that, then finds nothing to do.
+    let mut learner = pool.begin().await.unwrap();
+    sqlx::query("select 1 from candidates where id = $1 for update")
+        .bind(c)
+        .execute(&mut *learner)
+        .await
+        .unwrap();
+    sqlx::query("update candidates set state = 'queued' where id = $1")
+        .bind(c)
+        .execute(&mut *learner)
+        .await
+        .unwrap();
+    let sweep = tokio::spawn(retry("sweep-1"));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    learner.commit().await.unwrap();
+    assert_eq!(sweep.await.unwrap(), 0);
+    assert_eq!(verify_jobs().await, 1);
+
+    fault().await;
+    assert_eq!(retry("sweep-a").await, 1);
     let (state,): (String,) = sqlx::query_as("select state from candidates where id = $1")
         .bind(c)
         .fetch_one(&pool)
@@ -271,7 +322,8 @@ async fn a_fault_is_tried_again_once_per_sweep() {
         .unwrap();
     assert_eq!(state, "queued");
     let (attempts,): (i32,) = sqlx::query_as(
-        "select max_attempts from jobs where kind = 'verify' and payload->>'candidate' = $1",
+        "select max_attempts from jobs where kind = 'verify' and payload->>'candidate' = $1
+           and idempotency_key like 'verify:%:sweep-a:%'",
     )
     .bind(c.to_string())
     .fetch_one(&pool)
