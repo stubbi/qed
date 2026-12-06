@@ -118,7 +118,7 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_PISA_URL` | none | PISA client, off when unset; never a verdict source |
 | `QED_VERIFY_NAMESPACE`, `QED_VERIFY_IMAGE`, `QED_VERIFY_RUNTIME_CLASS` | `qed-verify`, none, `gvisor-qed` | Kubernetes executor: where Jobs run, the verifier image by digest, the RuntimeClass |
 | `QED_VERIFY_PULL_SECRET` | none | Optional Secret name for kubelet image pulls from an authenticated registry |
-| `QED_VERIFY_POOL`, `QED_VERIFY_PRIORITY_CLASS` | `sciencehub.sh/pool=qed-lean`, `qed` | The node selector and toleration of the QED Lean pool; the Jobs' priority class |
+| `QED_VERIFY_POOL`, `QED_VERIFY_PRIORITY_CLASS` | `sciencehub.sh/pool=qed-lean`, `qed-verify` | The node selector and toleration of the QED Lean pool; the Jobs' priority class, which must be at or above the cluster autoscaler's expendable cutoff (-10 by default) so that a waiting Job starts a node |
 | `QED_VERIFY_VOLUME_SIZE`, `QED_VERIFY_STORAGE_CLASS` | `20Gi`, the cluster's default | Each run's PersistentVolumeClaim |
 | `QED_STEP_MEMORY`, `QED_STEP_CPU` | `14Gi`, `1` | A step's memory (requested at the limit) and CPU request |
 | `QED_VERIFY_MAX_OUTPUT_BYTES` | 4 GiB | The most a step's outputs may weigh when they are copied back to the worker; fewer than 1,024 chunks of 64 MiB |

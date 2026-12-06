@@ -335,7 +335,7 @@ pub(crate) fn test_settings(work_root: &Path) -> JobSettings {
         image: "ghcr.io/stubbi/qed-verify@sha256:00".into(),
         runtime_class: "gvisor-qed".into(),
         pool: ("sciencehub.sh/pool".into(), "qed-lean".into()),
-        priority_class: Some("qed".into()),
+        priority_class: Some("qed-verify".into()),
         work_root: work_root.to_path_buf(),
         volume_size: "20Gi".into(),
         storage_class: None,
