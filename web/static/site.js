@@ -50,6 +50,67 @@
   initCopy(document);
   initFind(document);
 
+  // Passkeys on /auth: sign in with one, or add one when signed in. Without WebAuthn the buttons
+  // stay hidden and the other ways to sign in remain.
+  var b64u = {
+    enc: function (buf) {
+      var s = "";
+      new Uint8Array(buf).forEach(function (b) { s += String.fromCharCode(b); });
+      return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    },
+    dec: function (s) {
+      s = s.replace(/-/g, "+").replace(/_/g, "/");
+      while (s.length % 4) s += "=";
+      var b = atob(s), a = new Uint8Array(b.length);
+      for (var i = 0; i < b.length; i++) a[i] = b.charCodeAt(i);
+      return a.buffer;
+    }
+  };
+  var postJson = function (url, body) {
+    return fetch(url, {
+      method: "POST", credentials: "same-origin",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(body)
+    }).then(function (r) {
+      return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || "That did not work."); return j; });
+    });
+  };
+  all("button[data-passkey]").forEach(function (btn) {
+    if (!window.PublicKeyCredential || !navigator.credentials || !window.fetch) return;
+    btn.hidden = false;
+    var note = document.getElementById("au-passkey-note");
+    var say = function (t) { if (note) { note.textContent = t; note.hidden = false; } };
+    btn.addEventListener("click", function () {
+      var purpose = btn.getAttribute("data-passkey");
+      btn.disabled = true;
+      postJson("/auth/passkey/options", { purpose: purpose }).then(function (o) {
+        o.challenge = b64u.dec(o.challenge);
+        if (purpose === "register") {
+          o.user.id = b64u.dec(o.user.id);
+          o.excludeCredentials = (o.excludeCredentials || []).map(function (c) {
+            return { type: c.type, id: b64u.dec(c.id) };
+          });
+          return navigator.credentials.create({ publicKey: o }).then(function (c) {
+            return postJson("/auth/passkey/register", {
+              clientDataJSON: b64u.enc(c.response.clientDataJSON),
+              attestationObject: b64u.enc(c.response.attestationObject)
+            });
+          }).then(function () { say("Passkey added. Next time, sign in with it."); });
+        }
+        return navigator.credentials.get({ publicKey: o }).then(function (c) {
+          return postJson("/auth/passkey/sign-in", {
+            id: b64u.enc(c.rawId),
+            clientDataJSON: b64u.enc(c.response.clientDataJSON),
+            authenticatorData: b64u.enc(c.response.authenticatorData),
+            signature: b64u.enc(c.response.signature)
+          });
+        }).then(function (j) { if (/^\/@[a-z0-9-]+$/.test(j.url)) location.assign(j.url); });
+      }).catch(function (e) {
+        say(e && e.name === "NotAllowedError" ? "The passkey request was cancelled or timed out." : (e && e.message) || "That did not work.");
+      }).then(function () { btn.disabled = false; });
+    });
+  });
+
   // The header says who is signed in. Pages are cached for everyone, so it asks; without the
   // script the link still leads to /auth, which says the same.
   var signIn = $('header nav a[href="/auth"]');

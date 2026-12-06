@@ -25,6 +25,7 @@ axum = { workspace = true, features = ["form", "macros", "matched-path", "origin
 base64.workspace = true
 chrono.workspace = true
 ed25519-dalek.workspace = true
+p256.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 hex.workspace = true

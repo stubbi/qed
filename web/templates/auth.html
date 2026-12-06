@@ -17,6 +17,8 @@
       </form>
       <p class="au-note">QED reads your GitHub ID, login and name. It never posts to GitHub.</p>
       {%- endif %}
+      <button class="au-secondary au-passkey" type="button" data-passkey="sign-in" hidden>Sign in with a passkey</button>
+      <p id="au-passkey-note" class="au-note" role="status" hidden></p>
       {%- if github && email %}<p class="au-or"><span>or</span></p>{% endif %}
       {%- if email %}
       <form method="post" action="/auth/email" class="au-form">
@@ -55,6 +57,8 @@
       {%- if github %}
       <form method="post" action="/auth/github"><button class="au-secondary" type="submit">Link a GitHub account</button></form>
       {%- endif %}
+      <button class="au-secondary au-passkey" type="button" data-passkey="register" hidden>Add a passkey</button>
+      <p id="au-passkey-note" class="au-note" role="status" hidden></p>
       <form method="post" action="/auth/sign-out"><button class="au-secondary" type="submit">Sign out</button></form>
     {%- endmatch %}
     </div>

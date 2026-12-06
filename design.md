@@ -395,7 +395,9 @@ project alone.
 
 `/auth` is one narrow column in the document shell. **Continue with GitHub** is the primary action;
 below a rule, **Email address** and **Email me a code**. A line under the GitHub button says what
-QED reads. `/auth/code` asks for the six digits with a numeric, one-time-code field. Someone new
+QED reads. **Sign in with a passkey** follows when the browser supports passkeys,
+and someone signed in can **Add a passkey**; both stay hidden without the script. `/auth/code` asks
+for the six digits with a numeric, one-time-code field. Someone new
 lands on **Choose your handle**, with the GitHub login suggested when it is free, and a name. The
 handle of a GitHub owner QED lists is reserved for the person who signs in as that account. After
 signing in, the header's **Sign in** becomes **@handle**, set by the script from `/auth/me`, since

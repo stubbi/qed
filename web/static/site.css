@@ -672,6 +672,8 @@ body.about-page, body.press-page, body.explore-page, body.profile-page, body.aut
 #qed-auth .au-secondary:hover { background:var(--qa-surface); }
 #qed-auth button:focus-visible { outline:2px solid var(--qa-focus); outline-offset:3px; }
 #qed-auth .au-form button { margin-top:8px; }
+#qed-auth .au-passkey { margin:0 0 12px; }
+#qed-auth button:disabled { opacity:.6; cursor:progress; }
 #qed-auth .au-note, #qed-auth .au-hint, #qed-auth .au-small { margin:6px 0 0; color:var(--qa-muted); font-size:13px; }
 #qed-auth .au-small { margin-top:28px; }
 #qed-auth .au-or { display:flex; align-items:center; gap:12px; margin:24px 0; color:var(--qa-muted); font-size:13px; }

@@ -3,6 +3,14 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0312_native_passkeys.sql (native, 6 Dec 2026)
+
+- New table `passkeys` (`credential_id`, `identity_id`, `alg`, `public_key`, `sign_count`, `name`,
+  `created_at`, `last_used_at`): a WebAuthn credential that signs in to an account. ES256 or
+  EdDSA; at most 20 per account. The counter only moves forwards.
+- New table `passkey_challenges` (`challenge`, `identity_id`, `expires_at`): a challenge QED
+  handed out, for five minutes and one use; a registration's names its account. Writer: site.
+
 ## 0311_native_follows.sql (native, 6 Dec 2026)
 
 - New table `follows` (`follower_id`, `handle`, `created_at`): an account follows a page at
