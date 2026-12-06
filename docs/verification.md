@@ -702,9 +702,11 @@ Every recorded verification appends one entry in the same transaction that write
 `entry_sha256 = sha256(canonical {attestation_sha256, prev, seq})`, starting from 64 zeros. A
 transaction-level advisory lock serialises appends. A private run is logged by its hashes only.
 
-**Signed heads.** The worker signs the head every `QED_HEAD_INTERVAL_SECS` (an hour by default) when
-it moved: Ed25519 over `qed-log-head/v1\n{seq}\n{entry_sha256}`. The key id is `ed25519:` and the
-first 16 hex digits of the SHA-256 of the public key. Public keys are published in `signing_keys`
+**Signed heads.** `qed-worker sign`, a process of its own that holds the key and runs no
+verification, signs the head every `QED_HEAD_INTERVAL_SECS` (an hour by default) when it moved:
+Ed25519 over `qed-log-head/v1\n{seq}\n{entry_sha256}`. It signs only a chain that verifies and
+contains the last head it signed, and anchors only heads that are entries of that chain and carry
+its signature (ADR 0015). The key id is `ed25519:` and the first 16 hex digits of the SHA-256 of the public key. Public keys are published in `signing_keys`
 (PEM) and served by the site. `qed-worker verify-log` re-checks every link, that every stored
 attestation still has the digest the log sealed (an attestation edited in the database is found),
 and the latest head's signature.

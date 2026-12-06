@@ -100,6 +100,16 @@ pub fn verify_chain(entries: &[Entry]) -> Result<Option<Entry>, ChainError> {
     Ok(prev.cloned())
 }
 
+/// True when `head` is entry `seq` of `entries`, a chain that [`verify_chain`] accepted. A stored
+/// head that is not an entry of the verified chain was forged, or the chain was rewritten under it.
+pub fn names_entry(entries: &[Entry], seq: u64, head: &str) -> bool {
+    seq >= 1
+        && usize::try_from(seq - 1)
+            .ok()
+            .and_then(|i| entries.get(i))
+            .is_some_and(|e| e.seq == seq && e.entry_sha256 == head)
+}
+
 /// A signing key from the operating system's random source. The seed comes from `rand_core`'s
 /// `OsRng`, so the key does not depend on which `rand_core` the signature library uses.
 pub fn random_signing_key() -> SigningKey {
@@ -250,6 +260,18 @@ mod tests {
     use super::*;
     use crate::canonical;
     use serde_json::json;
+
+    #[test]
+    fn a_head_names_an_entry_only_with_its_seq_and_digest() {
+        let c = chain(3);
+        assert!(names_entry(&c, 2, &c[1].entry_sha256));
+        assert!(names_entry(&c, 3, &c[2].entry_sha256));
+        assert!(!names_entry(&c, 2, &c[2].entry_sha256));
+        assert!(!names_entry(&c, 0, &c[0].entry_sha256));
+        assert!(!names_entry(&c, 4, &c[2].entry_sha256));
+        assert!(!names_entry(&c, u64::MAX, &c[2].entry_sha256));
+        assert!(!names_entry(&[], 1, GENESIS));
+    }
 
     fn chain(n: usize) -> Vec<Entry> {
         let mut out: Vec<Entry> = Vec::new();

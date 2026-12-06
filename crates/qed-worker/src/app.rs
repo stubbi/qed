@@ -89,21 +89,8 @@ impl App {
             }
             other => anyhow::bail!("unknown QED_EXECUTOR {other:?}; use local or kube"),
         };
-        let signer = match &config.log_key {
-            None => None,
-            Some(LogKey::SeedBase64(seed)) => Some(LogSigner::from_seed_base64(seed)?),
-            Some(LogKey::PemFile(path)) => {
-                let pem = std::fs::read_to_string(path).map_err(|e| {
-                    anyhow::anyhow!("QED_LOG_SIGNING_KEY_FILE {}: {e}", path.display())
-                })?;
-                Some(LogSigner::from_pkcs8_pem(&pem)?)
-            }
-        };
-        let rekor: Option<Arc<dyn TransparencyLog>> = match config.rekor.as_deref() {
-            None => None,
-            Some("memory") => Some(Arc::new(MemoryLog::default())),
-            Some(url) => Some(Arc::new(HttpRekor::new(url)?)),
-        };
+        let signer = log_signer(&config)?;
+        let rekor = transparency_log(&config)?;
         Ok(App {
             pool,
             config,
@@ -115,6 +102,28 @@ impl App {
             rekor,
         })
     }
+}
+
+/// The log signing key, when one is configured. Production gives it to `qed-worker sign` only.
+pub fn log_signer(config: &Config) -> anyhow::Result<Option<LogSigner>> {
+    Ok(match &config.log_key {
+        None => None,
+        Some(LogKey::SeedBase64(seed)) => Some(LogSigner::from_seed_base64(seed)?),
+        Some(LogKey::PemFile(path)) => {
+            let pem = std::fs::read_to_string(path)
+                .map_err(|e| anyhow::anyhow!("QED_LOG_SIGNING_KEY_FILE {}: {e}", path.display()))?;
+            Some(LogSigner::from_pkcs8_pem(&pem)?)
+        }
+    })
+}
+
+/// The transparency log signed heads are anchored in, when one is configured.
+pub fn transparency_log(config: &Config) -> anyhow::Result<Option<Arc<dyn TransparencyLog>>> {
+    Ok(match config.rekor.as_deref() {
+        None => None,
+        Some("memory") => Some(Arc::new(MemoryLog::default())),
+        Some(url) => Some(Arc::new(HttpRekor::new(url)?)),
+    })
 }
 
 /// Take and run jobs of `class` until `stop`, `slots` at a time. Wait for the jobs already
