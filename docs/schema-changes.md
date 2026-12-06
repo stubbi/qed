@@ -7,7 +7,7 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
 - New materialized view `web_search_words` (`word`, `n`): each word of the names, titles and
   docstrings of listed public theorems that at least two of them use, with how many do, from
-  `ts_stat` over weights A to C of `theorems.search`. Refreshed hourly with `web_usage_stats`.
+  weights A to C of `theorems.search`. Refreshed hourly with `web_usage_stats`.
   Search corrects misspelt words to these, and suggestions complete words from them. Indexes: the
   word in byte order (unique) and a trigram GiST index.
 - New index `web_theorems_name_lower` on `lower(theorems.name)` for listed theorems: suggestions
