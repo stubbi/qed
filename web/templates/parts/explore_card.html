@@ -1,0 +1,15 @@
+      <li class="xp-card">
+        {%- if c.exact %}<p class="xp-exact">Exact name match</p>{% endif %}
+        <div class="xp-head">
+          <h3 class="xp-name">{% if c.disproof %}<span class="xp-dis">Disproof of </span>{% endif %}<a href="{{ c.href }}" id="{{ c.copy_id }}">{{ c.name_html|safe }}</a></h3>
+          <p class="xp-ev">{{ c.strip|safe }}<span{% if c.conditional %} class="cond"{% endif %}>{{ c.status }}</span><time datetime="{{ c.date_iso }}">{{ c.date }}</time>{% if let Some(r) = c.rerun %}<span class="xp-rerun">· checked again <time datetime="{{ r.1 }}">{{ r.0 }}</time></span>{% endif %}</p>
+        </div>
+        {%- if let Some(d) = c.doc_html %}
+        <p class="xp-doc">{{ d|safe }} <span class="xp-by">author's docstring</span></p>
+        {%- endif %}
+        <p class="xp-stmt"><code>{% if let Some(h) = c.hypotheses_html %}<span class="xp-hyp">{{ h|safe }}</span> : {% endif %}<span class="xp-claim">{{ c.claim_html|safe }}</span></code></p>
+        <div class="xp-meta">
+          <span class="xp-where"><span class="xp-proj">{% if let Some(o) = c.owner %}<a href="{{ o.1 }}">{{ o.0 }}</a><span aria-hidden="true">/</span>{% endif %}<a href="{{ c.project.1 }}">{{ c.project.0 }}</a></span>{% if let Some(f) = c.field %}<a href="{{ f.1 }}">{{ f.0 }}</a>{% endif %}{% if let Some(m) = c.module %}<span class="xp-mod">{{ m }}</span>{% endif %}{% if let Some(n) = c.note %}<span class="cond">{{ n }}</span>{% endif %}</span>
+          <span class="xp-use">{% if let Some(u) = c.used %}<span{% if c.used_em %} class="em"{% endif %}>{{ u }}</span>{% endif %}<button type="button" class="xp-copy" data-copy="{{ c.copy_id }}" hidden>Copy name</button></span>
+        </div>
+      </li>

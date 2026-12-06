@@ -224,6 +224,8 @@ async fn private_records_appear_nowhere() {
         "/s/submissions".into(),
         "/f/mathematics".into(),
         "/f/mathematics/number-theory".into(),
+        "/@leanprover-community".into(),
+        "/@leanprover-community.md".into(),
         "/search?q=secret".into(),
         format!("/search?q={IN_PRIVATE_PROJECT}"),
         format!("/search?q={PRIVATE_IN_PUBLIC}"),

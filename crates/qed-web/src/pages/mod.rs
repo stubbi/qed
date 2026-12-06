@@ -8,6 +8,7 @@ pub mod explore;
 pub mod home;
 pub mod log;
 pub mod press;
+pub mod profile;
 pub mod run;
 pub mod search;
 pub mod submit;

@@ -456,6 +456,7 @@ pub async fn theorem_page(
         status: some(&req.status).map(String::from),
         first_verified_after,
         verified_after,
+        ..Default::default()
     };
     let rows = theorems::recent_page(&st.db, &filter, sort, after, limit + 1).await?;
     let more = rows.len() as i64 > limit;
