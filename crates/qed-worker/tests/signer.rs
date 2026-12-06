@@ -48,21 +48,26 @@ async fn sign_refuses_to_start_without_a_key() {
 /// Append log entries `from..to`, each for a verification of its own.
 async fn append(pool: &PgPool, from: u32, to: u32) {
     for i in from..to {
-        let id: Uuid = sqlx::query_scalar(
-            "insert into verifications
-                 (verifier_version, started_at, finished_at, result, attestation, attestation_sha256)
-             values ('fixture', now(), now(), 'pass', '{}', $1) returning id",
-        )
-        .bind(format!("{i:064x}"))
-        .fetch_one(pool)
-        .await
-        .unwrap();
         let mut tx = pool.begin().await.unwrap();
-        record::append_log(&mut tx, id, &format!("{i:064x}"))
-            .await
-            .unwrap();
+        append_in(&mut tx, i).await;
         tx.commit().await.unwrap();
     }
+}
+
+/// Append the log entry of a new verification, numbered `i`, inside `tx`.
+async fn append_in(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, i: u32) {
+    let id: Uuid = sqlx::query_scalar(
+        "insert into verifications
+             (verifier_version, started_at, finished_at, result, attestation, attestation_sha256)
+         values ('fixture', now(), now(), 'pass', '{}', $1) returning id",
+    )
+    .bind(format!("{i:064x}"))
+    .fetch_one(&mut **tx)
+    .await
+    .unwrap();
+    record::append_log(tx, id, &format!("{i:064x}"))
+        .await
+        .unwrap();
 }
 
 async fn heads(pool: &PgPool) -> (i64, i64) {
@@ -113,16 +118,19 @@ async fn sign_signs_and_anchors_each_new_head_refuses_a_forged_one_and_stops_on_
     append(&pool, 2, 3).await;
     wait_for((3, 2)).await;
 
-    // Anyone who can write the database can store a head. The signer neither anchors one that is
-    // not an entry of the chain nor signs past it.
+    // Anyone who can write the database can store a head. Here entry 4 and a forged head at seq 4
+    // arrive in one transaction, so the signer never sees the entry without it. The signer neither
+    // anchors that head nor signs past it.
+    let mut tx = pool.begin().await.unwrap();
+    append_in(&mut tx, 3).await;
     sqlx::query(
         "insert into log_heads (seq, head, key_id, signature) values (4, $1, 'ed25519:0', 'AA==')",
     )
     .bind("f".repeat(64))
-    .execute(&pool)
+    .execute(&mut *tx)
     .await
     .unwrap();
-    append(&pool, 3, 4).await;
+    tx.commit().await.unwrap();
     sleep(Duration::from_secs(3)).await;
     assert_eq!(heads(&pool).await, (4, 2));
 
