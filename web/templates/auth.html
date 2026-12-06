@@ -12,9 +12,7 @@
       <p class="au-lead">Follow people and projects, claim the work QED attributes to your GitHub account, and publish proofs of your own.</p>
       {%- if let Some(e) = error %}<p class="au-error" role="alert">{{ e }}</p>{% endif %}
       {%- if github %}
-      <form method="post" action="/auth/github">
-        <button class="au-primary" type="submit">Continue with GitHub</button>
-      </form>
+      <a class="au-primary au-go" href="/auth/github">Continue with GitHub</a>
       <p class="au-note">QED reads your GitHub ID, login and name. It never posts to GitHub.</p>
       {%- endif %}
       <button class="au-secondary au-passkey" type="button" data-passkey="sign-in" hidden>Sign in with a passkey</button>
@@ -55,7 +53,7 @@
       <h1>You are signed in</h1>
       <p class="au-lead">As <a href="/@{{ handle }}">@{{ handle }}</a>.</p>
       {%- if github %}
-      <form method="post" action="/auth/github"><button class="au-secondary" type="submit">Link a GitHub account</button></form>
+      <a class="au-secondary au-go" href="/auth/github">Link a GitHub account</a>
       {%- endif %}
       <button class="au-secondary au-passkey" type="button" data-passkey="register" hidden>Add a passkey</button>
       <p id="au-passkey-note" class="au-note" role="status" hidden></p>

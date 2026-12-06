@@ -165,7 +165,10 @@ pub fn app(st: Shared) -> Router {
         .route("/follows", post(pages::feed::post))
         .route("/auth", get(auth::get))
         .route("/auth/me", get(auth::me))
-        .route("/auth/github", post(auth::github_start))
+        .route(
+            "/auth/github",
+            get(auth::github_go).post(auth::github_start),
+        )
         .route("/auth/github/callback", get(auth::github_callback))
         .route("/auth/email", post(auth::email_start))
         .route("/auth/code", get(auth::code_get).post(auth::code_post))
