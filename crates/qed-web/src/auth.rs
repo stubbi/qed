@@ -26,6 +26,21 @@ const PATH: &str = "/auth";
 const STATE_COOKIE: (&str, &str) = ("__Host-qed-oauth", "qed-dev-oauth");
 const PENDING_COOKIE: (&str, &str) = ("__Host-qed-pending", "qed-dev-pending");
 const CODE_COOKIE: (&str, &str) = ("__Host-qed-code", "qed-dev-code");
+/// Where to go after a sign-in that settings asked for. Its only value is `settings`.
+const NEXT_COOKIE: (&str, &str) = ("__Host-qed-next", "qed-dev-next");
+
+/// The page a sign-in returns to when settings asked for it, instead of `fallback`.
+pub(crate) fn after_sign_in(st: &AppState, headers: &HeaderMap, fallback: String) -> String {
+    match read_cookie(st, headers, NEXT_COOKIE).as_deref() {
+        Some("settings") => "/settings".into(),
+        _ => fallback,
+    }
+}
+
+/// Forget where to go after a sign-in.
+pub(crate) fn clear_next(st: &AppState, r: &mut Response) {
+    set_cookie(st, r, NEXT_COOKIE, "", 0);
+}
 /// Codes one address may be sent in an hour.
 const CODES_PER_HOUR: i64 = 5;
 
@@ -57,6 +72,8 @@ pub struct AuthPage {
     pub github: bool,
     pub email: bool,
     pub error: Option<String>,
+    /// Settings sent someone here to sign in again.
+    pub again: bool,
 }
 
 fn page(st: &AppState, step: Step, error: Option<String>, status: StatusCode) -> Response {
@@ -78,6 +95,7 @@ fn page(st: &AppState, step: Step, error: Option<String>, status: StatusCode) ->
         github: st.github.is_some(),
         email: st.mailer.is_some(),
         error,
+        again: false,
     };
     private(html_status(&page, Some("noindex"), status))
 }
@@ -137,7 +155,7 @@ fn read_cookie(
         .map(|(_, v)| v.to_string())
 }
 
-fn random_hex() -> Option<String> {
+pub(crate) fn random_hex() -> Option<String> {
     let mut b = [0u8; 32];
     getrandom::fill(&mut b).ok()?;
     Some(hex::encode(b))
@@ -199,6 +217,7 @@ async fn signed_in(st: &AppState, headers: &HeaderMap, account: &Account, next: 
         return unavailable(st, "QED could not start a session. Try again in a minute.");
     };
     let previous = cookie_digest(st, headers);
+    let next = after_sign_in(st, headers, next.to_string());
     if let Err(e) = signin::start_session(
         &st.db,
         account.id,
@@ -223,7 +242,7 @@ async fn signed_in(st: &AppState, headers: &HeaderMap, account: &Account, next: 
     )
         .into_response();
     let mut r = cookie_response(st, r, &secret, i64::from(signin::SESSION_DAYS) * 86_400);
-    for pair in [STATE_COOKIE, PENDING_COOKIE, CODE_COOKIE] {
+    for pair in [STATE_COOKIE, PENDING_COOKIE, CODE_COOKIE, NEXT_COOKIE] {
         set_cookie(st, &mut r, pair, "", 0);
     }
     r
@@ -254,7 +273,31 @@ async fn hold(st: &AppState, proof: &Proof) -> Response {
     r
 }
 
-pub async fn get(State(st): State<Shared>, headers: HeaderMap) -> Response {
+#[derive(Deserialize, Default)]
+pub struct AuthQuery {
+    next: Option<String>,
+}
+
+pub async fn get(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<AuthQuery>,
+) -> Response {
+    // Settings asks for a fresh sign-in before it creates an access token.
+    if q.next.as_deref() == Some("settings") {
+        let page = AuthPage {
+            meta: Meta::new(&st, PATH, "Sign in again", "Sign in to QED again.").noindex(),
+            chrome: Chrome::new(&st, "auth", vec![]),
+            step: Step::Start,
+            github: st.github.is_some(),
+            email: st.mailer.is_some(),
+            error: None,
+            again: true,
+        };
+        let mut r = private(html_status(&page, Some("noindex"), StatusCode::OK));
+        set_cookie(&st, &mut r, NEXT_COOKIE, "settings", 600);
+        return r;
+    }
     match current(&st, &headers).await {
         Some(a) => page(&st, Step::In { handle: a.name }, None, StatusCode::OK),
         None => page(&st, Step::Start, None, StatusCode::OK),
@@ -439,7 +482,7 @@ pub async fn github_callback(
                 if let Err(e) = linked.await {
                     return failed(&st, e);
                 }
-                return signed_in(&st, &headers, &account, &format!("/@{}", account.name)).await;
+                return signed_in(&st, &headers, &account, "/settings").await;
             }
             hold(&st, &proof).await
         }
@@ -613,8 +656,7 @@ pub async fn code_post(
                     if let Err(e) = tx.commit().await {
                         return failed(&st, e);
                     }
-                    return signed_in(&st, &headers, &account, &format!("/@{}", account.name))
-                        .await;
+                    return signed_in(&st, &headers, &account, "/settings").await;
                 }
                 hold(&st, &proof).await
             }

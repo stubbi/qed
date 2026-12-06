@@ -13,6 +13,7 @@ pub mod press;
 pub mod profile;
 pub mod run;
 pub mod search;
+pub mod settings;
 pub mod submit;
 pub mod theorem;
 

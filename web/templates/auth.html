@@ -8,8 +8,13 @@
     <div class="au-box">
     {%- match step %}
     {%- when Step::Start %}
+      {%- if again %}
+      <h1>Sign in again</h1>
+      <p class="au-lead">Then QED takes you back to your settings, where you can create an access token for the next ten minutes.</p>
+      {%- else %}
       <h1>Sign in to QED</h1>
       <p class="au-lead">Follow people and projects, claim the work QED attributes to your GitHub account, and publish proofs of your own.</p>
+      {%- endif %}
       {%- if let Some(e) = error %}<p class="au-error" role="alert">{{ e }}</p>{% endif %}
       {%- if github %}
       <a class="au-primary au-go" href="/auth/github">Continue with GitHub</a>
@@ -56,6 +61,7 @@
     {%- when Step::In with { handle } %}
       <h1>You are signed in</h1>
       <p class="au-lead">As <a href="/@{{ handle }}">@{{ handle }}</a>.</p>
+      <a class="au-primary au-go" href="/settings">Settings</a>
       {%- if github %}
       <a class="au-secondary au-go" href="/auth/github">Link a GitHub account</a>
       {%- endif %}

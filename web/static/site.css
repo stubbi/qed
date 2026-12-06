@@ -657,6 +657,7 @@ body.about-page, body.press-page, body.explore-page, body.profile-page, body.aut
 #qed-profile .fd-follow button, #qed-profile .pf-follow button { min-height:36px; padding:0 14px; border:1px solid #69675f; border-radius:2px; background:transparent; color:var(--qa-ink); font:600 13px/1 var(--body); cursor:pointer; }
 #qed-profile .fd-follow button:hover, #qed-profile .pf-follow button:hover { background:var(--qa-surface); }
 #qed-profile .pf-follow button[aria-pressed="true"] { background:#f3f0e8; border-color:#f3f0e8; color:#201d18; }
+#qed-profile a.pf-settings { display:inline-flex; align-items:center; min-height:36px; margin:16px 0 0; padding:0 14px; border:1px solid #69675f; border-radius:2px; font:600 13px/1 var(--body); text-decoration:none; }
 #qed-profile .pf-follow { display:flex; align-items:center; gap:12px; margin:16px 0 0; color:var(--qa-muted); font-size:13px; }
 #qed-profile .ds-title { font-size:clamp(28px,3.4vw,42px); overflow-wrap:anywhere; }
 #qed-profile .pf-label a { color:var(--qa-body); }
@@ -706,6 +707,20 @@ body.about-page, body.press-page, body.explore-page, body.profile-page, body.aut
 #qed-auth .au-small { margin-top:28px; }
 #qed-auth .au-or { display:flex; align-items:center; gap:12px; margin:24px 0; color:var(--qa-muted); font-size:13px; }
 #qed-auth .au-or::before, #qed-auth .au-or::after { content:""; flex:1; border-top:1px solid var(--qa-rule); }
+#qed-auth .st-box { max-width:600px; }
+#qed-auth .st-box > section { margin:40px 0 0; padding-top:28px; border-top:1px solid var(--qa-rule); }
+#qed-auth .st-box h2 { margin:0 0 4px; font-size:20px; }
+#qed-auth .st-box h2 + form { margin-top:14px; }
+#qed-auth .st-box > .au-note { margin:0 0 18px; color:var(--qa-ink); }
+#qed-auth .st-box section > .au-small:first-of-type { margin-top:4px; }
+#qed-auth .st-list { list-style:none; margin:16px 0; padding:0; }
+#qed-auth .st-list li { display:flex; align-items:center; justify-content:space-between; gap:16px; padding:12px 0; border-bottom:1px solid var(--qa-rule); overflow-wrap:anywhere; }
+#qed-auth .st-kind { color:var(--qa-muted); font-size:13px; }
+#qed-auth .st-meta { color:var(--qa-muted); font-size:13px; }
+#qed-auth button.st-act { width:auto; min-height:44px; padding:0 14px; border:1px solid #69675f; background:transparent; color:var(--qa-ink); font-size:14px; }
+#qed-auth .st-new { padding:20px; border:1px solid var(--qa-focus); }
+#qed-auth .st-secret { display:block; padding:12px; background:var(--qa-surface); font:500 14px/1.4 var(--mono); overflow-wrap:anywhere; user-select:all; }
+#qed-auth .st-box > form:last-child { margin-top:40px; }
 
 /* Press: the official marks are the specimens, shown against their intended surfaces. */
 #qed-press .press-intro { display:flex; justify-content:space-between; align-items:end; gap:32px; padding-top:65px; padding-bottom:60px; }

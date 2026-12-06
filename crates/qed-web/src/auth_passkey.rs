@@ -297,9 +297,8 @@ async fn start(
     {
         return failed(e);
     }
-    let r = answer(
-        StatusCode::OK,
-        json!({ "url": format!("/@{}", account.name) }),
-    );
+    let url = crate::auth::after_sign_in(st, headers, format!("/@{}", account.name));
+    let mut r = answer(StatusCode::OK, json!({ "url": url }));
+    crate::auth::clear_next(st, &mut r);
     crate::workspace::cookie_response(st, r, &secret, i64::from(signin::SESSION_DAYS) * 86_400)
 }
