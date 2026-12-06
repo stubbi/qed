@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod config;
+pub mod declared;
 pub mod ingest;
 pub mod kube;
 pub mod metrics;
