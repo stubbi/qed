@@ -1,7 +1,8 @@
 //! Re-verification sweeps: when an environment changes (a new Lean or Mathlib release, a new kernel
-//! profile), and a random sample every day, candidates are verified again. A sweep enqueues verify
-//! jobs; their runs are new verifications beside the old ones, and nothing earlier is changed.
-//! Housekeeping schedules them ([`schedule`]).
+//! profile), and a random sample every day, candidates are verified again. Candidates whose last
+//! run ended in a fault, which is no verdict, are tried again every six hours. A sweep enqueues
+//! verify jobs; their runs are new verifications beside the old ones, and nothing earlier is
+//! changed. Housekeeping schedules them ([`schedule`]).
 
 use qed_core::db::jobs::{self, NewJob};
 use qed_core::db::registry::CandidateInput;
@@ -21,6 +22,34 @@ pub async fn enqueue_verify(
     sweep: &str,
     priority: i32,
     environment: Option<&str>,
+) -> anyhow::Result<usize> {
+    enqueue(pool, candidates, sweep, priority, environment, None).await
+}
+
+/// How often candidates whose run ended in a fault are tried again.
+pub const FAULT_RETRY_SECS: i64 = 6 * 3600;
+
+/// Queue one more attempt for each candidate whose last run ended in a fault, at most `limit`, the
+/// longest waiting first. A fault says the infrastructure failed, so once it is fixed the
+/// candidate gets its verdict without anyone asking. One attempt per sweep, so a fault that
+/// persists costs one run every six hours. Returns how many were queued.
+pub async fn retry_faults(pool: &sqlx::PgPool, sweep: &str, limit: i64) -> anyhow::Result<usize> {
+    let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "select id from candidates where state = 'fault' order by updated_at limit $1",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    enqueue(pool, &ids, sweep, 150, None, Some(1)).await
+}
+
+async fn enqueue(
+    pool: &sqlx::PgPool,
+    candidates: &[uuid::Uuid],
+    sweep: &str,
+    priority: i32,
+    environment: Option<&str>,
+    attempts: Option<i32>,
 ) -> anyhow::Result<usize> {
     let mut n = 0;
     for c in candidates {
@@ -51,6 +80,9 @@ pub async fn enqueue_verify(
             format!("verify:{c}:{sweep}:generation-{generation}")
         });
         j.priority = priority;
+        if let Some(a) = attempts {
+            j.max_attempts = a;
+        }
         j.cost_class = match class.as_str() {
             "S" => "S",
             "L" => "L",
@@ -86,6 +118,12 @@ pub async fn enqueue_verify(
 pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     let reason = job.payload["reason"].as_str().unwrap_or("sample");
     let env = job.payload["environment"].as_str();
+    if reason == "faults" {
+        let n = retry_faults(&app.pool, &format!("sweep-{}", job.id), 200).await?;
+        tracing::info!(reason, enqueued = n, "sweep");
+        jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+        return Ok(());
+    }
     let ids: Vec<uuid::Uuid> = match (reason, env) {
         ("environment", Some(env)) => {
             let Some((e, _, _)) = app.environments.by_id.get(env) else {
@@ -147,6 +185,12 @@ pub async fn schedule(app: &App) -> anyhow::Result<usize> {
         json!({"reason": "sample", "size": app.config.sweep_sample_size}),
     );
     j.idempotency_key = Some(format!("sweep:sample:{every}:{slot}"));
+    j.cost_class = "S";
+    j.priority = 300;
+    n += usize::from(jobs::enqueue_new(&app.pool, j).await?.1);
+    let slot = chrono::Utc::now().timestamp() / FAULT_RETRY_SECS;
+    let mut j = NewJob::new("sweep", json!({"reason": "faults"}));
+    j.idempotency_key = Some(format!("sweep:faults:{slot}"));
     j.cost_class = "S";
     j.priority = 300;
     n += usize::from(jobs::enqueue_new(&app.pool, j).await?.1);

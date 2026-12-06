@@ -220,3 +220,75 @@ async fn linked_solutions_are_stored_only_with_a_licence() {
         "every stored project carries its repository's licence"
     );
 }
+
+#[tokio::test]
+async fn a_fault_is_tried_again_once_per_sweep() {
+    let Some(pool) = pool().await else {
+        eprintln!("DATABASE_URL is not set: skipping");
+        return;
+    };
+    let fetch = Arc::new(RecordedFetch::open(&data("palomar")).unwrap());
+    let adapter = palomar::Registry {
+        source: palomar::source(),
+        fetch: fetch.clone(),
+        base: palomar::BASE.into(),
+        environments: envs(),
+        full: false,
+    };
+    let mut d = adapter.discover(&json!({}), Some(25)).await.unwrap();
+    let body = fetch
+        .get(
+            &format!(
+                "{}/entries/PALOMAR-2026-09-20-000008-v1.json",
+                palomar::BASE
+            ),
+            1 << 20,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let record: Value = serde_json::from_slice(&body).unwrap();
+    d.candidates
+        .push(palomar::candidate_of(&record, &envs(), "formalizations").unwrap());
+    let todo = ingest::store(&pool, &adapter, &d).await.unwrap();
+    let c = todo[0];
+    sqlx::query("update candidates set state = 'fault' where id = $1")
+        .bind(c)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        qed_worker::sweep::retry_faults(&pool, "sweep-a", 200)
+            .await
+            .unwrap(),
+        1
+    );
+    let (state,): (String,) = sqlx::query_as("select state from candidates where id = $1")
+        .bind(c)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "queued");
+    let (attempts,): (i32,) = sqlx::query_as(
+        "select max_attempts from jobs where kind = 'verify' and payload->>'candidate' = $1",
+    )
+    .bind(c.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(attempts, 1, "one attempt per sweep");
+    // The same sweep again queues nothing; a candidate that is not in fault is left alone.
+    assert_eq!(
+        qed_worker::sweep::retry_faults(&pool, "sweep-a", 200)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        qed_worker::sweep::retry_faults(&pool, "sweep-b", 200)
+            .await
+            .unwrap(),
+        0
+    );
+}
