@@ -405,3 +405,131 @@ pub async fn rename(pool: &PgPool, owner: Uuid, name: &str) -> Result<(), Error>
         .await?;
     Ok(())
 }
+
+/// Hand out a passkey challenge for five minutes: for registering, with the account; for signing
+/// in, without one.
+pub async fn new_challenge(
+    pool: &PgPool,
+    challenge: &[u8],
+    owner: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("delete from passkey_challenges where expires_at < now()")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "insert into passkey_challenges (challenge, identity_id, expires_at)
+         values ($1, $2, now() + interval '5 minutes')",
+    )
+    .bind(challenge)
+    .bind(owner)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Use a challenge once. True when QED handed it out for `owner` (or for signing in) and it is
+/// still valid.
+pub async fn take_challenge(
+    pool: &PgPool,
+    challenge: &[u8],
+    owner: Option<Uuid>,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "delete from passkey_challenges
+         where challenge = $1 and identity_id is not distinct from $2 and expires_at > now()",
+    )
+    .bind(challenge)
+    .bind(owner)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// A stored passkey.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Passkey {
+    pub credential_id: Vec<u8>,
+    pub identity_id: Uuid,
+    pub alg: i32,
+    pub public_key: Vec<u8>,
+    pub sign_count: i64,
+    pub name: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+pub async fn add_passkey(
+    pool: &PgPool,
+    owner: Uuid,
+    credential_id: &[u8],
+    alg: i64,
+    public_key: &[u8],
+    count: u32,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "insert into passkeys (credential_id, identity_id, alg, public_key, sign_count)
+         select $1, $2, $3, $4, $5 where (select count(*) from passkeys where identity_id = $2) < 20
+         on conflict do nothing",
+    )
+    .bind(credential_id)
+    .bind(owner)
+    .bind(alg as i32)
+    .bind(public_key)
+    .bind(i64::from(count))
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+pub async fn passkey(pool: &PgPool, credential_id: &[u8]) -> Result<Option<Passkey>, sqlx::Error> {
+    sqlx::query_as("select * from passkeys where credential_id = $1")
+        .bind(credential_id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn passkeys(pool: &PgPool, owner: Uuid) -> Result<Vec<Passkey>, sqlx::Error> {
+    sqlx::query_as("select * from passkeys where identity_id = $1 order by created_at")
+        .bind(owner)
+        .fetch_all(pool)
+        .await
+}
+
+/// Record a sign-in with a passkey: its counter moves only forwards.
+pub async fn passkey_used(
+    pool: &PgPool,
+    credential_id: &[u8],
+    count: u32,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "update passkeys set sign_count = $2, last_used_at = now()
+         where credential_id = $1 and (sign_count < $2 or ($2 = 0 and sign_count = 0))",
+    )
+    .bind(credential_id)
+    .bind(i64::from(count))
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// The account's own passkey, removed.
+pub async fn remove_passkey(
+    pool: &PgPool,
+    owner: Uuid,
+    credential_id: &[u8],
+) -> Result<(), sqlx::Error> {
+    sqlx::query("delete from passkeys where identity_id = $1 and credential_id = $2")
+        .bind(owner)
+        .bind(credential_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// The account an ID belongs to, as a signed-in account.
+pub async fn account(pool: &PgPool, id: Uuid) -> Result<Option<Account>, sqlx::Error> {
+    sqlx::query_as("select id, substr(handle, 5) as name from identities where id = $1 and handle like 'qed:%'")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}

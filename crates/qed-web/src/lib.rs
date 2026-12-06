@@ -11,6 +11,7 @@ mod accounts;
 pub mod api;
 pub mod assets;
 mod auth;
+mod auth_passkey;
 mod collections;
 pub mod config;
 pub mod identity;
@@ -22,6 +23,7 @@ pub mod net;
 pub mod og;
 pub mod openapi;
 pub mod pages;
+pub mod passkey;
 pub mod pisa;
 mod proof_graph;
 pub mod ratelimit;
@@ -169,6 +171,9 @@ pub fn app(st: Shared) -> Router {
         .route("/auth/code", get(auth::code_get).post(auth::code_post))
         .route("/auth/new", get(auth::new_get).post(auth::new_post))
         .route("/auth/sign-out", post(auth::sign_out))
+        .route("/auth/passkey/options", post(auth_passkey::options))
+        .route("/auth/passkey/register", post(auth_passkey::register))
+        .route("/auth/passkey/sign-in", post(auth_passkey::sign_in))
         .route("/explore", get(pages::explore::get))
         .route("/explore/searches", post(pages::explore::searched))
         .route("/v/{id}", get(pages::run::get))
