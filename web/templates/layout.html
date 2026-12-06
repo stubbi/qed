@@ -21,7 +21,8 @@
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="apple-touch-icon" href="{{ chrome.touch_icon }}">
 <link rel="manifest" href="/site.webmanifest">
-{% if chrome.nav == "home" %}<meta name="theme-color" content="#000000">{% else %}
+{% if chrome.nav == "home" %}<meta name="theme-color" content="#000000">{% else if chrome.nav == "about" || chrome.nav == "press" %}<meta name="theme-color" content="#10100f">
+{% else %}
 <meta name="theme-color" content="#f3f4ef" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0f1318" media="(prefers-color-scheme: dark)">
 {% endif %}
@@ -95,6 +96,7 @@
     </div>
     <nav aria-label="Site">
       <a href="/about">About</a>
+      <a href="/press">Press</a>
       <a href="/search">Search</a>
       <a href="/log">Log</a>
       <a href="/status">Status</a>

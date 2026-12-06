@@ -97,7 +97,8 @@ pub async fn sitemap_index(State(st): State<Shared>) -> Response {
 /// `/sitemaps/pages.xml`: home, browse pages, projects, sources, fields with theorems, docs.
 pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
     let mut urls: Vec<(String, Option<String>)> = [
-        "/", "/p", "/s", "/f", "/log", "/about", "/api", "/mcp", "/submit", "/data", "/witness",
+        "/", "/p", "/s", "/f", "/log", "/about", "/press", "/api", "/mcp", "/submit", "/data",
+        "/witness",
     ]
     .iter()
     .map(|p| (st.cfg.url(p), None))
@@ -300,6 +301,7 @@ pub async fn llms(State(st): State<Shared>) -> Response {
          - [Sources]({o}/s.md): where candidates come from and their licences\n\
          - [About]({o}/about.md): what a verification checks and what it does not\n\n\
          ## Optional\n\n\
+         - [Press]({o}/press): official logos and media kit\n\
          - [Newly verified]({o}/index.md): the theorems QED verified most recently for the first time\n\
          - [Data]({o}/data): the export of every listed theorem as JSON lines\n\
          - [Sitemap]({o}/sitemap.xml)\n",

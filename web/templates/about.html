@@ -3,10 +3,7 @@
 {% block body %}
 <div id="qed-about">
   <a class="qa-skip" href="#main">Skip to content</a>
-  <header class="qa-header qa-gutter">
-    <a class="qa-brand" href="/" aria-label="QED home">QED<span class="qa-square" aria-hidden="true"></span></a>
-    <nav aria-label="Main"><a href="/explore">Explore</a><a href="/connect">Connect your agent</a><a href="/auth">Sign in</a></nav>
-  </header>
+  {% include "parts/document_header.html" %}
   <main id="main" tabindex="-1">
     <header class="qa-intro qa-gutter">
       <p class="qa-label">About QED</p>
@@ -145,7 +142,7 @@
       </div>
     </div>
   </main>
-  <footer class="qa-footer qa-gutter"><nav aria-label="Footer"><a href="/about" aria-current="page">About</a><a href="{{ chrome.repo_url }}">GitHub</a></nav><a href="#main">Back to top <span aria-hidden="true">↑</span></a></footer>
+  {% include "parts/document_footer.html" %}
 </div>
 <script src="{{ chrome.js }}" defer></script>
 {% endblock %}

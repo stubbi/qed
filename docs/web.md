@@ -183,6 +183,7 @@ scripts/dev.sh seed        # build, write the development fixtures, serve on 127
 | --- | --- | --- |
 | `DATABASE_URL` | `postgres://qed@127.0.0.1:5434/qed_web` | |
 | `QED_BASE_URL` | `http://127.0.0.1:8791` | Canonical origin; `https://qedsquare.com` in production, which also turns on production mode |
+| `QED_PRESS_EMAIL` | | Public press contact address shown on /press; if unset, the page links to the issue tracker |
 | `QED_HTTP` | `127.0.0.1:8791` | The public listener |
 | `QED_METRICS` | | A second listener for `/metrics` and `/internal/*`; when set, the public listener does not serve them |
 | `QED_ENV` | | `production` refuses fixtures and the development log key, logs JSON, trusts `X-Forwarded-For` |

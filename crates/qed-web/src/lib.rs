@@ -172,6 +172,7 @@ pub fn app(st: Shared) -> Router {
         .route("/submit/{id}", get(pages::submit::status))
         .route("/cli", get(pages::docs::cli))
         .route("/about", get(pages::docs::about))
+        .route("/press", get(pages::press::get))
         .route("/api", get(pages::docs::api))
         .route("/data", get(pages::docs::data))
         .route("/data/theorems.jsonl", get(seo::export_theorems))
