@@ -2,6 +2,7 @@
 //! Askama template from `web/templates`.
 
 pub mod browse;
+pub mod discussion;
 pub mod docs;
 pub mod doi;
 pub mod explore;

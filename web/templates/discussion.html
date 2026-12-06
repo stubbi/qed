@@ -1,0 +1,35 @@
+{% extends "layout.html" %}
+{% block body_class %}profile-page{% endblock %}
+{% block body %}
+<div id="qed-profile">
+  <a class="qa-skip" href="#main">Skip to content</a>
+  {% include "parts/document_header.html" %}
+  <main id="main" tabindex="-1">
+    <header class="pf-intro qa-gutter">
+      <p class="pf-label">Discussion on <a href="{{ theorem.1 }}">{{ theorem.0 }}</a></p>
+      <h1 class="ds-title">{{ title }}</h1>
+      <p class="pf-claim">What people write here is theirs. It never changes QED's verdict on the result.</p>
+    </header>
+    <div class="pf-body qa-gutter">
+      {%- if let Some(e) = earlier %}<p class="pf-next"><a href="{{ e }}"><span aria-hidden="true">←</span> Earlier comments</a></p>{% endif %}
+      <ol class="ds-comments">
+        {%- for c in comments %}
+        <li id="c{{ c.id }}">
+          <p class="ds-by"><a href="/@{{ c.author }}">@{{ c.author }}</a> · <time datetime="{{ c.date_iso }}">{{ c.date }}</time></p>
+          {%- for p in c.paragraphs %}<p>{{ p }}</p>{% endfor %}
+        </li>
+        {%- endfor %}
+      </ol>
+      {%- if let Some(l) = later %}<p class="pf-next"><a href="{{ l }}">Later comments <span aria-hidden="true">→</span></a></p>{% endif %}
+      <form method="post" action="/d/{{ id }}" class="ds-form" id="end">
+        <label for="ds-body">Reply</label>
+        <textarea id="ds-body" name="body" rows="5" maxlength="10000" required></textarea>
+        <p class="ds-hint">Signed-in accounts can reply. Leave a blank line between paragraphs.</p>
+        <button type="submit">Reply</button>
+      </form>
+    </div>
+  </main>
+  {% include "parts/document_footer.html" %}
+</div>
+<script src="{{ chrome.js }}" defer></script>
+{% endblock %}

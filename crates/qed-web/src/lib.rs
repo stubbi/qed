@@ -162,6 +162,11 @@ pub fn app(st: Shared) -> Router {
         .route("/f/{*id}", get(pages::browse::field))
         .route("/search", get(pages::search::get))
         .route("/home", get(pages::feed::get))
+        .route("/d", post(pages::discussion::start))
+        .route(
+            "/d/{id}",
+            get(pages::discussion::get).post(pages::discussion::reply),
+        )
         .route("/follows", post(pages::feed::post))
         .route("/auth", get(auth::get))
         .route("/auth/me", get(auth::me))

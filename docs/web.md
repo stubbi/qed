@@ -22,6 +22,7 @@ thing, breadcrumbs say where it sits, and it links back to search.
 | `/@{handle}` | A QED account, or a GitHub owner QED attributes verified repositories to: its projects and newest results. An owner is unclaimed until the person who signs in as it claims it; `.md` for agents | the first page |
 | `/auth`, `/auth/code`, `/auth/new` | Sign in with GitHub, an email code or a passkey; choose a handle for a new account. `/auth/me` says who is signed in, for the header; `/auth/passkey/*` answers the browser's WebAuthn calls | no |
 | `/home` | Signed in: the results first verified in the past 30 days in the repositories of the accounts and owners one follows, grouped by project and day. `/` leads here when signed in. `POST /follows` follows and unfollows | no |
+| `/d/{id}` | A discussion on a result; `POST /d` starts one from the result's page, `POST /d/{id}` replies. Signed-in accounts post; a discussion never changes a verdict | no |
 | `/search` | Search by name or words; `?mode=statement` asks whether a statement has been proved already | the empty form only |
 | `/v/{id}` | A verification run, shown like a CI run | no |
 | `/v/{id}/steps/{n}/log.txt`, `/v/{id}/attestation.json`, `/v/{id}/events` | A step's log, the attestation, server-sent events while a run is in progress | no |
