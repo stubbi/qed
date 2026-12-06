@@ -44,7 +44,10 @@ attributes by email address or by name. A name-only credit stays text. A person'
 claimed when they sign in with GitHub and GitHub confirms that the owner of one of its listed
 repositories has the same ID, so a renamed login cannot claim another account's work. An
 organization is claimed by installing the QED GitHub App on the GitHub organization, which only its
-owners can do; the installer becomes an admin. A person can hide a group of credits from their profile. The result page keeps the
+owners can do; the installer becomes an admin. A handle and a GitHub login share `/@name`. A handle
+that is a GitHub login goes only to the account that signed in as that GitHub account: QED asks
+GitHub when the handle is chosen. If a GitHub account takes a handle's name later and QED lists its
+repositories, `/@name` shows that owner, because GitHub's ownership is evidence and a handle is not. A person can hide a group of credits from their profile. The result page keeps the
 source's attribution in every case, and a person cannot delete a credit.
 
 An open statement is a theorem whose own proof is `sorry`. The listing rules in

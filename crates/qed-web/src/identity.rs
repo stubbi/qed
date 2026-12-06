@@ -35,6 +35,8 @@ pub trait GitHub: Send + Sync {
     async fn exchange(&self, code: &str, redirect_uri: &str) -> Result<String, ServiceError>;
     /// The account a user access token belongs to.
     async fn user(&self, token: &str) -> Result<GitHubUser, ServiceError>;
+    /// Whether a GitHub user or organization has `login` now. Public data: no user token.
+    async fn login_exists(&self, login: &str) -> Result<bool, ServiceError>;
     /// The numeric ID of the account that owns `owner/repo`, as GitHub sees it now.
     async fn repo_owner_id(
         &self,
@@ -130,6 +132,37 @@ impl GitHub for GitHubApp {
             .json()
             .await
             .map_err(|_| ServiceError::Unavailable("GitHub"))
+    }
+
+    async fn login_exists(&self, login: &str) -> Result<bool, ServiceError> {
+        let url = format!("https://api.github.com/users/{login}");
+        let ask = |app: bool| {
+            let r = self
+                .http
+                .get(&url)
+                .header(reqwest::header::ACCEPT, "application/vnd.github+json");
+            // The App's client credentials raise the limit from 60 requests an hour per address.
+            if app {
+                r.basic_auth(&self.client_id, Some(&self.client_secret))
+            } else {
+                r
+            }
+        };
+        let mut r = ask(true)
+            .send()
+            .await
+            .map_err(|_| ServiceError::Unavailable("GitHub"))?;
+        if r.status() == reqwest::StatusCode::UNAUTHORIZED {
+            r = ask(false)
+                .send()
+                .await
+                .map_err(|_| ServiceError::Unavailable("GitHub"))?;
+        }
+        match r.status() {
+            s if s.is_success() => Ok(true),
+            reqwest::StatusCode::NOT_FOUND => Ok(false),
+            _ => Err(ServiceError::Unavailable("GitHub")),
+        }
     }
 
     async fn repo_owner_id(
