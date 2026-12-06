@@ -123,7 +123,7 @@ async fn inner(st: &Shared, headers: &HeaderMap) -> PageResult {
                 "description": description,
                 "potentialAction": {
                     "@type": "SearchAction",
-                    "target": {"@type": "EntryPoint", "urlTemplate": st.cfg.url("/search?q={search_term_string}")},
+                    "target": {"@type": "EntryPoint", "urlTemplate": st.cfg.url("/explore?q={search_term_string}")},
                     "query-input": "required name=search_term_string"
                 }
             }

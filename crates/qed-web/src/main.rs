@@ -110,7 +110,8 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// Recompute the summary views behind every count on the site, now and then every
-/// `QED_STATS_REFRESH_SECS` (300 by default). One replica does it at a time.
+/// `QED_STATS_REFRESH_SECS` (300 by default), and the use counts hourly. One replica does it at a
+/// time. Each round also deletes the search counts of `/explore` that are older than 8 days.
 async fn refresh_summaries(st: Arc<AppState>) {
     let every = std::env::var("QED_STATS_REFRESH_SECS")
         .ok()
@@ -118,8 +119,26 @@ async fn refresh_summaries(st: Arc<AppState>) {
         .filter(|v| *v >= 10)
         .unwrap_or(300);
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(every));
+    // How often uses are counted again: hourly, as they read every listed declaration.
+    let slow_every = (3600 / every).max(1);
+    let mut ticks: u64 = 0;
     loop {
         tick.tick().await;
+        if ticks.is_multiple_of(slow_every) {
+            let started = std::time::Instant::now();
+            match qed_core::read::stats::refresh_slow(&st.db).await {
+                Ok(true) => tracing::info!(
+                    seconds = started.elapsed().as_secs_f64(),
+                    "use counts refreshed"
+                ),
+                Ok(false) => tracing::debug!("another process is counting uses"),
+                Err(e) => tracing::warn!(error = %e, "counting uses failed"),
+            }
+        }
+        ticks += 1;
+        if let Err(e) = qed_core::read::explore::forget_old_searches(&st.db).await {
+            tracing::warn!(error = %e, "deleting old search counts failed");
+        }
         let started = std::time::Instant::now();
         if let Err(e) = st.refresh_log_keys().await {
             tracing::warn!(error = %e, "reading the published log keys failed");

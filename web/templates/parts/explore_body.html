@@ -1,0 +1,137 @@
+<p class="xp-count" id="xp-count" aria-live="polite"><b>{{ count_num }}</b> {{ count_text }}{% if let Some(c) = counted %}<span class="xp-counted"> · counted <time datetime="{{ c.1 }}">{{ c.0 }}</time></span>{% endif %}</p>
+<div class="xp-hint">
+  <p class="xp-try">{% if !examples.is_empty() %}<span>{{ examples_label }}</span>{% for e in examples %}<a href="{{ e.1 }}">{{ e.0 }}</a>{% endfor %}{% endif %}</p>
+  <a class="xp-statement" href="/search?mode=statement">Search by Lean statement</a>
+</div>
+<div class="xp-mob">
+  <button type="button" class="xp-chip xp-open" data-filters aria-controls="xp-rail" aria-expanded="false" hidden>Filters{% if filters_on > 0 %} · {{ filters_on }}{% endif %}</button>
+  {%- for o in top_chips %}
+  <a class="xp-tag{% if o.on %} on{% endif %}" href="{{ o.href }}" data-k="{{ o.key }}"{% if o.on %} aria-current="true"{% endif %}>{{ o.label }}</a>
+  {%- endfor %}
+</div>
+<div class="xp-body">
+  <aside class="xp-rail" id="xp-rail" aria-labelledby="xp-rail-h">
+    <div class="xp-sheet-head">
+      <h2 id="xp-rail-h">Filters</h2>
+      <button type="button" class="xp-btn" data-close>Done</button>
+    </div>
+    <section class="xp-group" aria-labelledby="xp-g-fields">
+      <div class="xp-gh"><h3 id="xp-g-fields">Fields</h3>{% if let Some(h) = fields_clear %}<a class="xp-clear" href="{{ h }}">Clear</a>{% endif %}</div>
+      <a class="xp-row xp-top{% if all_fields.on %} on{% endif %}" href="{{ all_fields.href }}" data-k="{{ all_fields.key }}"{% if all_fields.on %} aria-current="true"{% endif %}><span>{{ all_fields.label }}</span><span class="n">{{ all_fields.count }}</span></a>
+      {%- for g in groups %}
+      <div class="xp-field">
+        <a class="xp-row xp-top{% if g.top.on %} on{% endif %}{% if g.top.empty %} zero{% endif %}" href="{{ g.top.href }}" data-k="{{ g.top.key }}"{% if g.top.on %} aria-current="true"{% endif %}><span>{{ g.top.label }}</span><span class="n">{{ g.top.count }}</span></a>
+        {%- if !g.areas.is_empty() %}
+        <div class="xp-tags">
+          {%- for o in g.areas %}
+          <a class="xp-tag{% if o.on %} on{% endif %}{% if o.empty %} zero{% endif %}" href="{{ o.href }}" data-k="{{ o.key }}"{% if o.on %} aria-current="true"{% endif %}>{{ o.label }} <span class="n">{{ o.count }}</span></a>
+          {%- endfor %}
+        </div>
+        {%- endif %}
+        {%- if !g.more.is_empty() %}
+        <details class="xp-more" data-k="more-{{ g.top.key }}">
+          <summary>Show {{ g.more.len() }} more areas</summary>
+          <div class="xp-tags">
+            {%- for o in g.more %}
+            <a class="xp-tag{% if o.empty %} zero{% endif %}" href="{{ o.href }}" data-k="{{ o.key }}">{{ o.label }} <span class="n">{{ o.count }}</span></a>
+            {%- endfor %}
+          </div>
+        </details>
+        {%- endif %}
+      </div>
+      {%- endfor %}
+    </section>
+    <section class="xp-group" aria-labelledby="xp-g-status">
+      <div class="xp-gh"><h3 id="xp-g-status">Status</h3><a class="xp-clear" href="/about#reading">What these mean</a></div>
+      {%- for o in statuses %}
+      <a class="xp-row{% if o.on %} on{% endif %}{% if o.empty %} zero{% endif %}" href="{{ o.href }}" data-k="{{ o.key }}"{% if o.on %} aria-current="true"{% endif %}><span>{{ o.label }}{% if let Some(h) = o.hint %}<small>{{ h }}</small>{% endif %}</span><span class="n">{{ o.count }}</span></a>
+      {%- endfor %}
+    </section>
+    <section class="xp-group" aria-labelledby="xp-g-since">
+      <div class="xp-gh"><h3 id="xp-g-since">First verified</h3></div>
+      {%- for o in ages %}
+      <a class="xp-row{% if o.on %} on{% endif %}{% if o.empty %} zero{% endif %}" href="{{ o.href }}" data-k="{{ o.key }}"{% if o.on %} aria-current="true"{% endif %}><span>{{ o.label }}</span><span class="n">{{ o.count }}</span></a>
+      {%- endfor %}
+    </section>
+    <div class="xp-sheet-foot">
+      <a class="xp-btn" href="{{ clear_all }}">Clear all</a>
+      <button type="button" class="xp-btn solid" data-close>{{ show_label }}</button>
+    </div>
+  </aside>
+  <section class="xp-main" id="results" aria-labelledby="xp-results-h" tabindex="-1">
+    <h2 id="xp-results-h" class="sr-only">Results</h2>
+    <nav class="xp-tabs" aria-label="Order of results">
+      {%- for t in tabs %}
+      <a href="{{ t.href }}" data-k="t-{{ t.label }}"{% if t.on %} aria-current="true"{% endif %}>{{ t.label }}</a>
+      {%- endfor %}
+    </nav>
+    <p class="xp-caption">{{ caption }}</p>
+    {%- if !chips.is_empty() %}
+    <div class="xp-chips">
+      {%- for c in chips %}
+      <a class="xp-chip" href="{{ c.href }}" aria-label="Remove the filter {{ c.label }}">{{ c.label }}<span aria-hidden="true">×</span></a>
+      {%- endfor %}
+      <a class="xp-clear" href="{{ clear_all }}">Clear all</a>
+    </div>
+    {%- endif %}
+    {%- if statement_like %}
+    <p class="xp-note">This looks like a Lean statement. Statement search compares it with every statement QED verified, apart from the names of bound variables. <a href="/search?mode=statement">Search by Lean statement</a></p>
+    {%- endif %}
+    {%- if let Some(n) = partial_note %}
+    <p class="xp-partial">{{ n }}</p>
+    {%- endif %}
+    {%- if !native.is_empty() %}
+    <section class="xp-native" aria-labelledby="xp-native-h">
+      <h3 id="xp-native-h">Published on QED</h3>
+      <ul>
+        {%- for n in native %}
+        <li>
+          <a class="xp-nname" href="{{ n.href }}">{{ n.name_html|safe }}</a>
+          <code>{{ n.statement }}</code>
+          <span class="xp-nmeta"><a href="{{ n.release }}">{{ n.project }}</a> · {% if n.conditional %}<span class="cond">Conditional</span>{% else %}Verified{% endif %} <time datetime="{{ n.date_iso }}">{{ n.date }}</time></span>
+        </li>
+        {%- endfor %}
+      </ul>
+      {%- if let Some(m) = native_more %}<a class="xp-clear" href="{{ m }}">All published proofs for this search</a>{% endif %}
+    </section>
+    {%- endif %}
+    {%- if !cards.is_empty() %}
+    <ol class="xp-list" data-list>
+      {%- for c in cards %}
+      <li class="xp-card">
+        {%- if c.exact %}<p class="xp-exact">Exact name match</p>{% endif %}
+        <div class="xp-head">
+          <h3 class="xp-name">{% if c.disproof %}<span class="xp-dis">Disproof of </span>{% endif %}<a href="{{ c.href }}" id="{{ c.copy_id }}">{{ c.name_html|safe }}</a></h3>
+          <p class="xp-ev">{{ c.strip|safe }}<span{% if c.conditional %} class="cond"{% endif %}>{{ c.status }}</span><time datetime="{{ c.date_iso }}">{{ c.date }}</time>{% if let Some(r) = c.rerun %}<span class="xp-rerun">· checked again <time datetime="{{ r.1 }}">{{ r.0 }}</time></span>{% endif %}</p>
+        </div>
+        {%- if let Some(d) = c.doc_html %}
+        <p class="xp-doc">{{ d|safe }} <span class="xp-by">author's docstring</span></p>
+        {%- endif %}
+        <p class="xp-stmt"><code>{% if let Some(h) = c.hypotheses_html %}<span class="xp-hyp">{{ h|safe }}</span> : {% endif %}<span class="xp-claim">{{ c.claim_html|safe }}</span></code></p>
+        <div class="xp-meta">
+          <span class="xp-where">{% if let Some(f) = c.field %}<a href="{{ f.1 }}">{{ f.0 }}</a>{% endif %}{% if let Some(m) = c.module %}<span class="xp-mod">{{ m }}</span>{% endif %}{% if let Some(n) = c.note %}<span class="cond">{{ n }}</span>{% endif %}</span>
+          <span class="xp-use">{% if let Some(u) = c.used %}<span{% if c.used_em %} class="em"{% endif %}>{{ u }}</span>{% endif %}<button type="button" class="xp-copy" data-copy="{{ c.copy_id }}" hidden>Copy name</button></span>
+        </div>
+      </li>
+      {%- endfor %}
+    </ol>
+    {%- endif %}
+    {%- if let Some(m) = more %}
+    <p class="xp-pager"><a class="xp-btn" href="{{ m }}" data-more>Show more</a></p>
+    {%- endif %}
+    {%- if let Some(t) = no_match %}
+    <div class="xp-empty">
+      <p class="xp-empty-title"><span class="xp-sq" aria-hidden="true"></span>{{ t }}</p>
+      <p class="xp-fixes">{% for f in fixes %}<a class="xp-btn" href="{{ f.href }}">{{ f.label }}</a>{% endfor %}<a class="xp-btn" href="/search?mode=statement">Search by Lean statement</a></p>
+      <p class="xp-small">QED lists only results it verified. Check the spelling of a Lean name, or use fewer words.</p>
+    </div>
+    {%- endif %}
+    {%- if empty_registry %}
+    <div class="xp-empty">
+      <p class="xp-empty-title big"><span class="xp-sq" aria-hidden="true"></span>No verified results yet</p>
+      <p>Results appear here once QED verifies them. Each one shows its Lean statement, the kernels that accepted it and the date of the run.</p>
+      <p class="xp-fixes"><a class="xp-btn solid" href="/connect">Connect your agent</a><a class="xp-btn" href="/about#checks">How QED checks a proof</a></p>
+    </div>
+    {%- endif %}
+  </section>
+</div>

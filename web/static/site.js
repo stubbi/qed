@@ -1,4 +1,4 @@
-// QED: the one script. Copy buttons, find-in-log, search as you type, and live run updates.
+// QED: the one script. Copy buttons, find-in-log, search as you type, explore, and live run updates.
 // Every page works without it.
 (function () {
   "use strict";
@@ -123,6 +123,141 @@
     };
     live.addEventListener("input", function () { clearTimeout(timer); timer = setTimeout(run, 220); });
     all("select", form).forEach(function (s) { s.addEventListener("change", run); });
+  }
+
+  // Explore: load the list in place as the reader types or follows a link in it, keep the address
+  // in step, open the filters as a sheet on narrow screens, and report a search the reader stayed
+  // on so that it can count towards the week's popular searches. Every link works without this.
+  var xform = $("form[data-explore]"), xregion = document.getElementById("xp-live");
+  var xroot = document.getElementById("qed-explore");
+  if (xform && xregion && xroot && window.fetch && window.URLSearchParams && window.history.pushState) {
+    document.documentElement.classList.add("xp-js");
+    var xinput = $("#xq", xform), xtimer, xreport, xctl, xseq = 0, xreported = "";
+    var current = function () { return new URLSearchParams(location.search); };
+    var addressOf = function (p) { p.delete("partial"); var s = p.toString(); return "/explore" + (s ? "?" + s : ""); };
+    var keepInForm = function (p) {
+      all("input[type=hidden]", xform).forEach(function (h) { h.remove(); });
+      ["field", "status", "since", "sort"].forEach(function (k) {
+        var v = p.get(k);
+        if (!v || (k === "sort" && v === "best")) return;
+        var h = document.createElement("input");
+        h.type = "hidden"; h.name = k; h.value = v;
+        xform.appendChild(h);
+      });
+    };
+    var sheetOpen = function () { return xroot.classList.contains("xp-sheet"); };
+    var setSheet = function (open, focus) {
+      xroot.classList.toggle("xp-sheet", open);
+      var b = $("[data-filters]", xregion);
+      if (b) b.setAttribute("aria-expanded", open ? "true" : "false");
+      document.body.style.overflow = open ? "hidden" : "";
+      if (focus) {
+        var target = open ? $("#xp-rail [data-close]", xregion) : b;
+        if (target) target.focus();
+      }
+    };
+    var wire = function () {
+      var b = $("[data-filters]", xregion);
+      if (b) { b.hidden = false; b.setAttribute("aria-expanded", sheetOpen() ? "true" : "false"); }
+      initCopy(xregion);
+    };
+    var load = function (p, how) {
+      // how: "push" a new entry, "replace" this one, or "append" the next page to the list.
+      var seq = ++xseq;
+      if (xctl && how !== "append") xctl.abort();
+      var ctl = window.AbortController ? new AbortController() : null;
+      if (how !== "append") xctl = ctl;
+      var fp = new URLSearchParams(p); fp.set("partial", "1");
+      xregion.setAttribute("aria-busy", "true");
+      return fetch("/explore?" + fp.toString(), { headers: { Accept: "text/html" }, signal: ctl ? ctl.signal : undefined })
+        .then(function (r) { return r.ok ? r.text() : null; })
+        .then(function (html) {
+          if (seq !== xseq && how !== "append") return;
+          xregion.removeAttribute("aria-busy");
+          if (html === null) { location.href = addressOf(p); return; }
+          if (how === "append") {
+            var doc = new DOMParser().parseFromString("<div>" + html + "</div>", "text/html");
+            var list = $("[data-list]", xregion), more = $(".xp-pager", xregion);
+            var items = all("[data-list] > li", doc);
+            if (list) items.forEach(function (li) { list.appendChild(document.adoptNode(li)); });
+            var nextMore = $(".xp-pager", doc);
+            if (more) { if (nextMore) more.replaceWith(document.adoptNode(nextMore)); else more.remove(); }
+            initCopy(list || xregion);
+            var first = items[0] && $(".xp-name a", items[0]);
+            if (first) first.focus();
+            return;
+          }
+          var active = document.activeElement, key = active && active.getAttribute && active.getAttribute("data-k");
+          xregion.innerHTML = html;
+          var address = addressOf(p);
+          if (how === "push") history.pushState(null, "", address); else history.replaceState(null, "", address);
+          keepInForm(p);
+          document.title = (p.get("q") ? "Explore: " + p.get("q") : "Explore") + " · QED";
+          wire();
+          if (key) {
+            var again = $('[data-k="' + key.replace(/"/g, '\\"') + '"]', xregion);
+            if (again) {
+              var more = again.closest("details");
+              if (more) more.open = true;
+              again.focus();
+            }
+          }
+        })
+        .catch(function () { xregion.removeAttribute("aria-busy"); });
+    };
+    var report = function (q) {
+      clearTimeout(xreport);
+      if (!q || q === xreported || !navigator.sendBeacon) return;
+      xreport = setTimeout(function () {
+        if (xinput.value.trim() !== q) return;
+        xreported = q;
+        navigator.sendBeacon("/explore/searches", new URLSearchParams({ q: q }));
+      }, 2500);
+    };
+    var typed = function () {
+      var p = current(), q = xinput.value.trim();
+      if (q) p.set("q", q); else p.delete("q");
+      p.delete("after");
+      if (!q && p.get("sort") === "best") p.delete("sort");
+      load(p, "replace");
+      report(q);
+    };
+    xinput.addEventListener("input", function () { clearTimeout(xtimer); xtimer = setTimeout(typed, 200); });
+    xinput.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && xinput.value) { e.preventDefault(); xinput.value = ""; clearTimeout(xtimer); typed(); }
+    });
+    xform.addEventListener("submit", function (e) {
+      e.preventDefault();
+      clearTimeout(xtimer);
+      var p = new URLSearchParams(new FormData(xform));
+      if (!xinput.value.trim()) p.delete("q");
+      load(p, "push");
+      var q = xinput.value.trim();
+      if (q && q !== xreported && navigator.sendBeacon) { xreported = q; navigator.sendBeacon("/explore/searches", new URLSearchParams({ q: q })); }
+    });
+    xregion.addEventListener("click", function (e) {
+      var closer = e.target.closest("[data-close]");
+      if (closer) { setSheet(false, true); return; }
+      if (e.target.closest("[data-filters]")) { setSheet(!sheetOpen(), true); return; }
+      var a = e.target.closest("a[href]");
+      if (!a || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      var u = new URL(a.href, location.href);
+      if (u.origin !== location.origin || u.pathname !== "/explore") return;
+      e.preventDefault();
+      var p = new URLSearchParams(u.search);
+      if (a.hasAttribute("data-more")) { load(p, "append"); return; }
+      xinput.value = p.get("q") || "";
+      load(p, "push");
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && sheetOpen()) setSheet(false, true);
+    });
+    window.addEventListener("popstate", function () {
+      var p = current();
+      xinput.value = p.get("q") || "";
+      load(p, "replace");
+    });
+    wire();
   }
 
   // A run in progress: follow its steps through server-sent events. Steps that start later are

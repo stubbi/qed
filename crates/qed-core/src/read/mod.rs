@@ -11,6 +11,7 @@
 //! Queries against them read rows as `jsonb` (`to_jsonb(t.*)`) and pick the fields they know, so a
 //! column added later does not break the site, and a missing table reads as "none yet".
 
+pub mod explore;
 pub mod fields;
 pub mod kernels;
 pub mod log;
@@ -232,6 +233,7 @@ mod tests {
     #[test]
     fn no_query_pages_by_offset() {
         let sources = [
+            ("explore.rs", include_str!("explore.rs")),
             ("fields.rs", include_str!("fields.rs")),
             ("kernels.rs", include_str!("kernels.rs")),
             ("log.rs", include_str!("log.rs")),

@@ -1,4 +1,4 @@
   <header class="qa-header qa-gutter">
     <a class="qa-brand" href="/" aria-label="QED home">QED<span class="qa-square" aria-hidden="true"></span></a>
-    <nav aria-label="Main"><a href="/explore">Explore</a><a href="/connect">Connect your agent</a><a href="/auth">Sign in</a></nav>
+    <nav aria-label="Main"><a href="/explore"{% if chrome.nav == "explore" %} aria-current="page"{% endif %}>Explore</a><a href="/connect">Connect your agent</a><a href="/auth">Sign in</a></nav>
   </header>

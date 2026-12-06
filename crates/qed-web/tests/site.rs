@@ -27,6 +27,7 @@ async fn the_site_the_api_and_mcp() {
     let home = a.get("/").await;
     check_head("/", &home, true);
     let mut indexable: BTreeSet<String> = [
+        "/explore",
         "/p",
         "/s",
         "/f",
@@ -67,6 +68,8 @@ async fn the_site_the_api_and_mcp() {
     // Pages that must not be indexed.
     let mut hidden: BTreeSet<String> = [
         "/search?q=prime",
+        "/explore?q=prime",
+        "/explore?field=mathematics&sort=used",
         "/status",
         "/log/1",
         "/p/mathlib?after=Nat",
@@ -525,7 +528,14 @@ async fn the_site_the_api_and_mcp() {
     );
     let r = a.get("/t/mathlib/Nat.exists_infinite_primes").await;
     assert!(r.millis < 1500, "theorem page took {} ms", r.millis);
-    for path in ["/", "/p/mathlib", "/search?q=prime", "/log"] {
+    for path in [
+        "/",
+        "/p/mathlib",
+        "/search?q=prime",
+        "/explore",
+        "/explore?q=prime",
+        "/log",
+    ] {
         let r = a.req("GET", path, &[("accept-encoding", "br")], None).await;
         assert!(r.bytes < 50_000, "{path} is {} bytes compressed", r.bytes);
     }

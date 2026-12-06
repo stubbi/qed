@@ -127,6 +127,7 @@ pub async fn run(pool: &PgPool, opts: &Options) -> anyhow::Result<Summary> {
     w.jobs_and_submissions().await?;
     w.tx.commit().await?;
     qed_core::read::stats::refresh(pool).await?;
+    qed_core::read::stats::refresh_slow(pool).await?;
     Ok(s)
 }
 

@@ -1,5 +1,6 @@
 //! Shared state of the server.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -34,7 +35,12 @@ pub struct AppState {
     counts: Mutex<Option<(Instant, Counts)>>,
     sitemap_bounds: Mutex<Option<(Instant, Arc<Vec<uuid::Uuid>>)>>,
     fixtures: AtomicBool,
+    popular: Cached<Vec<String>>,
+    field_sizes: Cached<Arc<HashMap<String, i64>>>,
 }
+
+/// A value and when it was read.
+type Cached<T> = Mutex<Option<(Instant, T)>>;
 
 pub type Shared = Arc<AppState>;
 
@@ -54,6 +60,8 @@ impl AppState {
             counts: Mutex::new(None),
             sitemap_bounds: Mutex::new(None),
             fixtures: AtomicBool::new(false),
+            popular: Mutex::new(None),
+            field_sizes: Mutex::new(None),
         }
     }
 
@@ -71,6 +79,64 @@ impl AppState {
             *guard = Some((Instant::now(), c.clone()));
         }
         Ok(c)
+    }
+
+    /// The searches `/explore` offers as popular this week, cached for ten minutes: at most four
+    /// that at least five visitors made and that still find a listed theorem. Empty when the
+    /// database does not answer, so the page falls back to its examples.
+    pub async fn popular_searches(&self) -> Vec<String> {
+        if let Ok(guard) = self.popular.lock()
+            && let Some((at, p)) = guard.as_ref()
+            && at.elapsed() < Duration::from_secs(600)
+        {
+            return p.clone();
+        }
+        let mut found = Vec::new();
+        match qed_core::read::explore::popular(&self.db, 5, 12).await {
+            Ok(candidates) => {
+                for (q, _) in candidates {
+                    let none = qed_core::read::search::Filters::default();
+                    match qed_core::read::search::search(&self.db, &q, &none, None, 1).await {
+                        Ok(r) if r.rows.iter().any(|t| t.status == "verified") => found.push(q),
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!(error = %e, "checking a popular search failed"),
+                    }
+                    if found.len() == 4 {
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "reading popular searches failed");
+                return Vec::new();
+            }
+        }
+        if let Ok(mut guard) = self.popular.lock() {
+            *guard = Some((Instant::now(), found.clone()));
+        }
+        found
+    }
+
+    /// Listed theorems per field across the registry, cached for ten minutes. `/explore` orders a
+    /// field's areas by it, so that the order does not change while the reader types.
+    pub async fn field_sizes(&self) -> Arc<HashMap<String, i64>> {
+        if let Ok(guard) = self.field_sizes.lock()
+            && let Some((at, s)) = guard.as_ref()
+            && at.elapsed() < Duration::from_secs(600)
+        {
+            return s.clone();
+        }
+        let sizes = match qed_core::read::stats::fields(&self.db).await {
+            Ok(rows) => Arc::new(rows.into_iter().collect::<HashMap<_, _>>()),
+            Err(e) => {
+                tracing::warn!(error = %e, "reading field sizes failed");
+                return Arc::new(HashMap::new());
+            }
+        };
+        if let Ok(mut guard) = self.field_sizes.lock() {
+            *guard = Some((Instant::now(), sizes.clone()));
+        }
+        sizes
     }
 
     /// The first id of each sitemap shard, cached for ten minutes so that the index and its

@@ -42,7 +42,7 @@ pub struct Found {
 }
 
 /// Does a search look like a Lean statement rather than words?
-fn looks_like_statement(q: &str) -> bool {
+pub(crate) fn looks_like_statement(q: &str) -> bool {
     let t = q.trim_start();
     t.starts_with("theorem ")
         || t.starts_with("lemma ")

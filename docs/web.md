@@ -18,6 +18,7 @@ thing, breadcrumbs say where it sits, and it links back to search.
 | `/p/{project}/feed.xml` | Atom feed of the project's verifications | |
 | `/s`, `/s/{source}` | Sources, and one source with its candidates by state | yes; a source with no listed theorem no |
 | `/f`, `/f/{field}` | Fields; mathematics by area from module paths, physics, computer science, newest first (`?after=` continues) | the first page of a field with theorems |
+| `/explore` | Search and browse in one list: fields with counts, status, first verified, orders by date and by use, popular searches | the page without a query or filter |
 | `/search` | Search by name or words; `?mode=statement` asks whether a statement has been proved already | the empty form only |
 | `/v/{id}` | A verification run, shown like a CI run | no |
 | `/v/{id}/steps/{n}/log.txt`, `/v/{id}/attestation.json`, `/v/{id}/events` | A step's log, the attestation, server-sent events while a run is in progress | no |
@@ -124,7 +125,7 @@ checks in `crates/qed-web/tests/e2e/check_site.py` run axe-core on every page ty
 
 Pages are rendered on the server from compile-time checked Askama templates in `web/templates`.
 Responses are compressed (Brotli or gzip). Assets have content-hashed names and a year's cache.
-The site test fails when the theorem, home, project, search or log page is over 50 kB compressed,
+The site test fails when the theorem, home, project, search, explore or log page is over 50 kB compressed,
 or when the theorem lookup stops using an index.
 
 ## At millions of theorems
@@ -141,6 +142,12 @@ Every list is built so that its cost does not grow with the registry.
   `qed_summary_age_seconds`.
 - Search finds at most 2,000 matches through the GIN index on `theorems.search` and the byte-order
   index on names (`web_theorems_name_c`), ranks only those, and says so when more match.
+- `/explore` reads those ranked matches once and counts, filters and orders them in memory. While
+  browsing, its counts come from `web_explore_stats` and its list from `web_theorems_listed_new`,
+  or, for "Most used" and "Rising", from the indexes of `web_usage_stats` and then each theorem by
+  name. `web_usage_stats` reads every listed declaration's uses, so it is refreshed hourly.
+- Popular searches on `/explore` are counted once per visitor and day as a salted hash
+  (design.md, "Popular searches"), and deleted after 8 days.
 - A project page lists by name from `web_theorems_project_name`, by namespace as a range of that
   index, and by module through `web_declarations_module`. It shows the 60 largest namespaces and
   the modules one level down, with a form to jump to any name.

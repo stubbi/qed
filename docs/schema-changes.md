@@ -3,6 +3,21 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0108_web_explore.sql (site, 6 Dec 2026)
+
+- New table `search_salts` (`day` primary key, `salt`): one random salt per UTC day. The site
+  deletes every salt but today's.
+- New table `search_visits` (`day`, `query_key`, `query`, `visitor`; primary key on the first
+  two and `visitor`): a search on `/explore` that found a listed theorem, once per visitor and
+  day. `visitor` is 16 bytes of SHA-256 over the day's salt, the client address and the user
+  agent. Rows older than 8 days are deleted. Writer: site.
+- New materialized view `web_usage_stats` (`name`, `used_by`, `used_recently`): listed theorems
+  whose latest declaration uses each name, and those of them first verified in the last 30 days.
+  Refreshed hourly. "Most used" and "Rising" read it.
+- New materialized view `web_explore_stats` (`field`, `status`, `age`, `theorems`): listed theorems
+  by field (`''` for all), status and age bucket (7, 30, 365 days, or 0). Refreshed with the other
+  summaries. The counts beside the filters of `/explore` read it.
+
 ## 0004_engine_project_identity.sql (engine, 2 Dec 2026)
 
 - `projects.repo_key` (text, unique when set): the repository a project is made from, as
