@@ -170,6 +170,21 @@ pub fn app(st: Shared) -> Router {
         )
         .route("/follows", post(pages::feed::post))
         .route("/auth", get(auth::get))
+        .route("/settings", get(pages::settings::get))
+        .route("/settings/name", post(pages::settings::name))
+        .route(
+            "/settings/passkeys/remove",
+            post(pages::settings::remove_passkey),
+        )
+        .route(
+            "/settings/sessions/end",
+            post(pages::settings::end_other_sessions),
+        )
+        .route("/settings/tokens", post(pages::settings::create_token))
+        .route(
+            "/settings/tokens/{id}/revoke",
+            post(pages::settings::revoke_token),
+        )
         .route("/auth/me", get(auth::me))
         .route(
             "/auth/github",

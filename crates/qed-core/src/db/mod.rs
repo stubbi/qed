@@ -17,6 +17,7 @@ pub mod native_graph;
 pub mod record;
 pub mod registry;
 pub mod runs;
+pub mod settings;
 pub mod signin;
 pub mod witness;
 

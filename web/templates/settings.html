@@ -1,0 +1,106 @@
+{% extends "layout.html" %}
+{% block body_class %}auth-page{% endblock %}
+{% block body %}
+<div id="qed-auth">
+  <a class="qa-skip" href="#main">Skip to content</a>
+  {% include "parts/document_header.html" %}
+  <main id="main" tabindex="-1" class="qa-gutter">
+    <div class="au-box st-box">
+      <h1>Settings</h1>
+      <p class="au-lead">Signed in as <a href="/@{{ handle }}">@{{ handle }}</a>.</p>
+      {%- if let Some(n) = notice %}<p class="au-note" role="status">{{ n }}</p>{% endif %}
+      {%- if let Some(e) = error %}<p class="au-error" role="alert">{{ e }}</p>{% endif %}
+      {%- if let Some(t) = new_token %}
+      <section class="st-new" aria-labelledby="st-new-token">
+        <h2 id="st-new-token">Your new access token</h2>
+        <p>Copy it now. QED keeps only its hash and cannot show it again.</p>
+        <p><code class="st-secret">{{ t }}</code></p>
+        <p class="au-small">Save it in a private file and pass the path to <code>qed --token-file</code>, or give it to your MCP client. It expires in 30 days.</p>
+      </section>
+      {%- endif %}
+
+      <section aria-labelledby="st-profile">
+        <h2 id="st-profile">Profile</h2>
+        <form method="post" action="/settings/name" class="au-form">
+          <label for="st-name">Name</label>
+          <input id="st-name" name="name" type="text" value="{{ name }}" autocomplete="name" maxlength="80">
+          <button class="au-secondary" type="submit">Save name</button>
+        </form>
+        <p class="au-small">Your handle is @{{ handle }}. Your page is at qedsquare.com/@{{ handle }}.</p>
+      </section>
+
+      <section aria-labelledby="st-methods">
+        <h2 id="st-methods">Ways to sign in</h2>
+        <p class="au-small">Keep at least two, so losing one does not lock you out.</p>
+        <ul class="st-list">
+          {%- for m in methods %}
+          <li>
+            <div><span class="st-kind">{{ m.kind }}</span> <strong>{{ m.name }}</strong><br><span class="st-meta">{{ m.meta }}</span></div>
+            {%- if let Some(id) = m.remove %}
+            <form method="post" action="/settings/passkeys/remove"><input type="hidden" name="id" value="{{ id }}"><button class="st-act" type="submit" aria-label="Remove the passkey {{ m.name }}">Remove</button></form>
+            {%- endif %}
+          </li>
+          {%- endfor %}
+        </ul>
+        {%- if only_one %}<p class="au-small">This is your only way to sign in. Add another below.</p>{% endif %}
+        <button class="au-secondary au-passkey" type="button" data-passkey="register" data-next="/settings" hidden>Add a passkey</button>
+        <p id="au-passkey-note" class="au-note" role="status" hidden></p>
+        {%- if can_link_github %}
+        <a class="au-secondary au-go" href="/auth/github">Link a GitHub account</a>
+        {%- endif %}
+        {%- if can_add_email %}
+        <form method="post" action="/auth/email" class="au-form">
+          <label for="st-email">Add an email address</label>
+          <input id="st-email" name="email" type="email" autocomplete="email" required>
+          <button class="au-secondary" type="submit">Email me a code</button>
+        </form>
+        {%- endif %}
+      </section>
+
+      <section aria-labelledby="st-sessions">
+        <h2 id="st-sessions">Sessions</h2>
+        <ul class="st-list">
+          {%- for s in sessions %}
+          <li><div>{% if s.current %}<strong>This browser</strong>{% else %}<strong>Another browser</strong>{% endif %}<br><span class="st-meta">Signed in <time datetime="{{ s.since_iso }}">{{ s.since }}</time>, ends {{ s.ends }}</span></div></li>
+          {%- endfor %}
+        </ul>
+        {%- if others > 0 %}
+        <form method="post" action="/settings/sessions/end"><button class="au-secondary" type="submit">Sign out of other sessions</button></form>
+        {%- endif %}
+      </section>
+
+      <section aria-labelledby="st-tokens">
+        <h2 id="st-tokens">Access tokens for agents and the CLI</h2>
+        <p class="au-small">A token lets the <code>qed</code> CLI or an MCP client act as you for 30 days.</p>
+        {%- if tokens.is_empty() %}
+        <p class="au-small">No active tokens.</p>
+        {%- else %}
+        <ul class="st-list">
+          {%- for t in tokens %}
+          <li>
+            <div><strong>{{ t.label }}</strong><br><span class="st-meta">Expires <time datetime="{{ t.expires_iso }}">{{ t.expires }}</time></span></div>
+            <form method="post" action="/settings/tokens/{{ t.id }}/revoke"><button class="st-act" type="submit" aria-label="Revoke the token {{ t.label }}">Revoke</button></form>
+          </li>
+          {%- endfor %}
+        </ul>
+        {%- endif %}
+        {%- if recent %}
+        <form method="post" action="/settings/tokens" class="au-form">
+          <label for="st-label">Token name</label>
+          <input id="st-label" name="label" type="text" required maxlength="80" aria-describedby="st-label-hint">
+          <p class="au-hint" id="st-label-hint">A name you will recognize, such as your laptop or agent.</p>
+          <button class="au-secondary" type="submit">Create token</button>
+        </form>
+        {%- else %}
+        <p class="au-small">To create a token, sign in again. QED asks for a sign-in from the last ten minutes, so a browser left open cannot make one.</p>
+        <a class="au-secondary au-go" href="/auth?next=settings">Sign in again</a>
+        {%- endif %}
+      </section>
+
+      <form method="post" action="/auth/sign-out"><button class="au-secondary" type="submit">Sign out</button></form>
+    </div>
+  </main>
+  {% include "parts/document_footer.html" %}
+</div>
+<script src="{{ chrome.js }}" defer></script>
+{% endblock %}

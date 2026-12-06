@@ -72,8 +72,10 @@ Following points at an identity, a field or a statement. Home reads an append-on
 
 ## Consequences
 
-The workspace's account forms move to `/auth` and `/settings`. Token management stays where it is and
-uses the same confirmation rule. Migrations add accounts, external accounts, credits, follows, events,
+The workspace's account forms move to `/auth` and `/settings`. `/settings` lists every way an account
+signs in, its passkeys, sessions and access tokens. It creates an access token only within ten
+minutes of a sign-in, and it never removes an account's last way to sign in. Workspace accounts
+with a password keep their own token page. Migrations add accounts, external accounts, credits, follows, events,
 passkeys and email codes, and the status value `open`; all are additive.
 
 Attribution becomes as correct as the sources. A source that names the wrong account shows the wrong

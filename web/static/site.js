@@ -96,7 +96,10 @@
               clientDataJSON: b64u.enc(c.response.clientDataJSON),
               attestationObject: b64u.enc(c.response.attestationObject)
             });
-          }).then(function () { say("Passkey added. Next time, sign in with it."); });
+          }).then(function () {
+            if (btn.getAttribute("data-next") === "/settings") location.assign("/settings");
+            else say("Passkey added. Next time, sign in with it.");
+          });
         }
         return navigator.credentials.get({ publicKey: o }).then(function (c) {
           return postJson("/auth/passkey/sign-in", {
@@ -105,7 +108,7 @@
             authenticatorData: b64u.enc(c.response.authenticatorData),
             signature: b64u.enc(c.response.signature)
           });
-        }).then(function (j) { if (/^\/@[a-z0-9-]+$/.test(j.url)) location.assign(j.url); });
+        }).then(function (j) { if (/^\/(@[a-z0-9-]+|settings)$/.test(j.url)) location.assign(j.url); });
       }).catch(function (e) {
         say(e && e.name === "NotAllowedError" ? "The passkey request was cancelled or timed out." : (e && e.message) || "That did not work.");
       }).then(function () { btn.disabled = false; });
@@ -124,6 +127,15 @@
         signIn.setAttribute("href", "/@" + me.handle);
         // Follow buttons say whether this account follows the page already.
         all("form[data-follow]").forEach(function (f) {
+          // On your own page, settings instead of following yourself.
+          if (f.getAttribute("data-follow") === me.handle) {
+            var s = document.createElement("a");
+            s.href = "/settings";
+            s.className = "pf-settings";
+            s.textContent = "Settings";
+            f.replaceWith(s);
+            return;
+          }
           if ((me.follows || []).indexOf(f.getAttribute("data-follow")) < 0) return;
           var b = $("button", f), v = $('input[name="follow"]', f);
           if (!b || !v) return;
