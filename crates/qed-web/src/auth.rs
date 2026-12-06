@@ -629,6 +629,24 @@ pub async fn code_post(
     }
 }
 
+/// A handle and a GitHub login share `/@name`, where QED attributes that login's repositories. So
+/// a name that is a GitHub login now goes only to the account that signed in as it, even before
+/// QED lists any of its repositories. A server without GitHub sign-in cannot ask and does not.
+async fn github_name_free(st: &AppState, handle: &str, proof: &Proof) -> Result<(), String> {
+    let own = proof
+        .login
+        .as_deref()
+        .is_some_and(|l| l.eq_ignore_ascii_case(handle));
+    let Some(gh) = st.github.as_ref().filter(|_| !own) else {
+        return Ok(());
+    };
+    match gh.login_exists(handle).await {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(signin::Error::HandleReserved.to_string()),
+        Err(_) => Err("QED could not check the name with GitHub. Try again in a minute.".into()),
+    }
+}
+
 /// The handle to suggest: the GitHub login in lower case when it is free.
 async fn suggestion(st: &AppState, proof: &Proof) -> String {
     let Some(login) = &proof.login else {
@@ -721,6 +739,9 @@ pub async fn new_post(
             signin::Error::Database(e) => failed(&st, e),
             e => again(e.to_string()),
         };
+    }
+    if let Err(msg) = github_name_free(&st, &handle, &proof).await {
+        return again(msg);
     }
     match signin::create_account(&st.db, &digest, &handle, &name).await {
         Ok(account) => signed_in(&st, &headers, &account, &format!("/@{}", account.name)).await,

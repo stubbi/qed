@@ -88,7 +88,24 @@ async fn inner(st: &Shared, handle: &str, q: &ProfileQuery, headers: &HeaderMap)
     if !owners::valid_login(handle) {
         return Err(missing());
     }
-    let account = qed_core::db::signin::profile(&st.db, handle).await?;
+    let mut account = qed_core::db::signin::profile(&st.db, handle).await?;
+    // GitHub's ownership of a repository is evidence; a handle is a name someone chose. When a
+    // GitHub account took a handle's name later and QED lists its work, the page is that owner's.
+    if let Some(a) = &account {
+        let own = a
+            .github
+            .as_deref()
+            .is_some_and(|g| g.eq_ignore_ascii_case(handle))
+            || a.claims.iter().any(|c| c.eq_ignore_ascii_case(handle));
+        if !own
+            && owners::projects(&st.db, handle)
+                .await?
+                .iter()
+                .any(|p| p.theorems > 0)
+        {
+            account = None;
+        }
+    }
     // An account shows the GitHub owners it claimed; an owner page shows its own repositories.
     let logins: Vec<String> = match &account {
         Some(a) => a.claims.clone(),

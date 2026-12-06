@@ -13,6 +13,9 @@ struct FakeGitHub {
     owner_id: Option<u64>,
 }
 
+/// Logins the fake GitHub has besides the signed-in user's.
+const GITHUB_LOGINS: [&str; 2] = ["ada", "leanprover-community"];
+
 #[async_trait]
 impl GitHub for FakeGitHub {
     fn authorize_url(&self, state: &str, redirect_uri: &str) -> String {
@@ -27,6 +30,10 @@ impl GitHub for FakeGitHub {
     }
     async fn user(&self, _: &str) -> Result<GitHubUser, ServiceError> {
         Ok(self.user.clone())
+    }
+    async fn login_exists(&self, login: &str) -> Result<bool, ServiceError> {
+        Ok(login.eq_ignore_ascii_case(&self.user.login)
+            || GITHUB_LOGINS.iter().any(|l| l.eq_ignore_ascii_case(login)))
     }
     async fn repo_owner_id(&self, _: &str, _: &str, _: &str) -> Result<Option<u64>, ServiceError> {
         Ok(self.owner_id)
@@ -317,5 +324,56 @@ async fn email_codes_sign_in_and_are_limited() {
             .status;
     }
     assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn handles_that_are_github_logins_need_that_github_account() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let mail = Arc::new(FakeMail::default());
+    let m = mail.clone();
+    let a = app_with(&db.pool, move |st| {
+        st.mailer = Some(m as Arc<dyn Mailer>);
+        st.github = Some(Arc::new(FakeGitHub {
+            user: GitHubUser {
+                id: 3003,
+                login: "unused".into(),
+                name: None,
+            },
+            owner_id: None,
+        }) as Arc<dyn GitHub>);
+    })
+    .await;
+    let sent = post(&a, "/auth/email", "email=ada%40example.org", "").await;
+    let code_cookie = cookie(&sent, "__Host-qed-code");
+    let ok = post(
+        &a,
+        "/auth/code",
+        &format!("code={}", mail.last_code()),
+        &code_cookie,
+    )
+    .await;
+    let pending = cookie(&ok, "__Host-qed-pending");
+
+    // "ada" is a GitHub account with nothing QED lists yet. Its name stays with it.
+    let taken = post(&a, "/auth/new", "handle=ada&name=Ada", &pending).await;
+    assert_eq!(taken.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(taken.body.contains("belongs to the GitHub account"));
+    let made = post(&a, "/auth/new", "handle=ada-l&name=Ada", &pending).await;
+    assert!(made.body.contains("url=/@ada-l"), "{}", made.body);
+
+    // A handle GitHub gave to someone later: the page shows the GitHub owner QED lists.
+    sqlx::query(
+        "update identities set handle = 'qed:leanprover-community' where handle = 'qed:ada-l'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let owner = get(&a, "/@leanprover-community", "").await;
+    assert_eq!(owner.status, StatusCode::OK);
+    assert!(owner.body.contains("Unclaimed"), "{}", owner.body);
     db.drop().await;
 }
