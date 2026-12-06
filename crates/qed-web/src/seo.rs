@@ -97,8 +97,8 @@ pub async fn sitemap_index(State(st): State<Shared>) -> Response {
 /// `/sitemaps/pages.xml`: home, browse pages, projects, sources, fields with theorems, docs.
 pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
     let mut urls: Vec<(String, Option<String>)> = [
-        "/", "/p", "/s", "/f", "/log", "/about", "/press", "/api", "/mcp", "/submit", "/data",
-        "/witness",
+        "/", "/explore", "/p", "/s", "/f", "/log", "/about", "/press", "/api", "/mcp", "/submit",
+        "/data", "/witness",
     ]
     .iter()
     .map(|p| (st.cfg.url(p), None))
@@ -291,6 +291,7 @@ pub async fn llms(State(st): State<Shared>) -> Response {
          ## Has this been proved already?\n\n\
          Before working on a Lean statement, ask QED: `GET {o}/api/v1/statements/find?statement=...`, or the MCP tool `find_statement`, or [the form]({o}/search?mode=statement). QED compares the statement as text with the ones it verified, so no match does not mean unproved. It also says when QED verified the statement's negation.\n\n\
          ## Use\n\n\
+         - [Explore]({o}/explore?q=prime): find theorems by Lean name or words, then filter by field, status and date, or order them by use\n\
          - [Search]({o}/search?q=prime): find theorems by {how}\n\
          - [REST API]({o}/api.md): search theorems, read statements, axioms and verifications; OpenAPI at {o}/api/openapi.json\n\
          - [MCP server]({o}/mcp.md): the same tools for agents, at {o}/mcp\n\
@@ -423,7 +424,7 @@ pub async fn indexnow_hook(
 /// `/opensearch.xml`
 pub async fn opensearch(State(st): State<Shared>) -> Response {
     let body = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<OpenSearchDescription xmlns=\"http://a9.com/-/spec/opensearch/1.1/\">\n<ShortName>QED</ShortName>\n<Description>Search Lean theorems verified by QED</Description>\n<InputEncoding>UTF-8</InputEncoding>\n<Image width=\"32\" height=\"32\" type=\"image/png\">{}/favicon.ico</Image>\n<Url type=\"text/html\" template=\"{}/search?q={{searchTerms}}\"/>\n</OpenSearchDescription>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<OpenSearchDescription xmlns=\"http://a9.com/-/spec/opensearch/1.1/\">\n<ShortName>QED</ShortName>\n<Description>Search Lean theorems verified by QED</Description>\n<InputEncoding>UTF-8</InputEncoding>\n<Image width=\"32\" height=\"32\" type=\"image/png\">{}/favicon.ico</Image>\n<Url type=\"text/html\" template=\"{}/explore?q={{searchTerms}}\"/>\n</OpenSearchDescription>\n",
         st.cfg.origin, st.cfg.origin
     );
     text(body, "application/opensearchdescription+xml", 86400)

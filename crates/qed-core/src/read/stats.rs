@@ -8,33 +8,48 @@ use uuid::Uuid;
 
 /// The summary views, in the order `refresh` recomputes them. `web_registry_stats` is last because
 /// its `refreshed_at` says when the others were computed.
-pub const VIEWS: [&str; 6] = [
+pub const VIEWS: [&str; 7] = [
     "web_project_stats",
     "web_field_stats",
     "web_namespace_stats",
     "web_module_stats",
     "web_candidate_stats",
+    "web_explore_stats",
     "web_registry_stats",
 ];
 
-/// Advisory lock key, so that one replica refreshes at a time.
-const LOCK: i64 = 0x5145_445f_7374_6174;
+/// Summaries that read every listed declaration's uses, recomputed less often than [`VIEWS`].
+pub const SLOW_VIEWS: [&str; 1] = ["web_usage_stats"];
 
-/// Recompute every summary unless another process is doing it now. Returns whether this call did.
+/// Advisory lock keys, so that one replica refreshes each set at a time.
+const LOCK: i64 = 0x5145_445f_7374_6174;
+const SLOW_LOCK: i64 = 0x5145_445f_7573_6573;
+
+/// Recompute every summary of [`VIEWS`] unless another process is doing it now. Returns whether
+/// this call did.
 ///
 /// This writes only the summary views, which are derived from the registry and hold no verdict.
 /// Each refresh is concurrent, so readers see the previous numbers until the new ones are ready.
 pub async fn refresh(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    refresh_views(pool, LOCK, &VIEWS).await
+}
+
+/// Recompute the summaries of [`SLOW_VIEWS`], as [`refresh`] does.
+pub async fn refresh_slow(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    refresh_views(pool, SLOW_LOCK, &SLOW_VIEWS).await
+}
+
+async fn refresh_views(pool: &PgPool, lock: i64, views: &[&str]) -> Result<bool, sqlx::Error> {
     let mut conn = pool.acquire().await?;
     let got: bool = sqlx::query_scalar("select pg_try_advisory_lock($1)")
-        .bind(LOCK)
+        .bind(lock)
         .fetch_one(&mut *conn)
         .await?;
     if !got {
         return Ok(false);
     }
     let mut result = Ok(true);
-    for view in VIEWS {
+    for view in views {
         let sql = format!("refresh materialized view concurrently {view}");
         if let Err(e) = sqlx::query(&sql).execute(&mut *conn).await {
             result = Err(e);
@@ -42,7 +57,7 @@ pub async fn refresh(pool: &PgPool) -> Result<bool, sqlx::Error> {
         }
     }
     sqlx::query("select pg_advisory_unlock($1)")
-        .bind(LOCK)
+        .bind(lock)
         .execute(&mut *conn)
         .await?;
     result

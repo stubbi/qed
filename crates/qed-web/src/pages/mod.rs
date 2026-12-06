@@ -4,6 +4,7 @@
 pub mod browse;
 pub mod docs;
 pub mod doi;
+pub mod explore;
 pub mod home;
 pub mod log;
 pub mod press;
@@ -482,7 +483,7 @@ impl PageError {
             next: near
                 .into_iter()
                 .chain([
-                    ("Search the registry".into(), "/search".into()),
+                    ("Search the registry".into(), "/explore".into()),
                     ("Browse by field".into(), "/f".into()),
                     ("Status".into(), "/status".into()),
                 ])

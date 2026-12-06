@@ -157,6 +157,8 @@ pub fn app(st: Shared) -> Router {
         .route("/f", get(pages::browse::fields_index))
         .route("/f/{*id}", get(pages::browse::field))
         .route("/search", get(pages::search::get))
+        .route("/explore", get(pages::explore::get))
+        .route("/explore/searches", post(pages::explore::searched))
         .route("/v/{id}", get(pages::run::get))
         .route("/v/{id}/events", get(pages::run::events))
         .route(

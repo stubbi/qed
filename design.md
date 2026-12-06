@@ -25,6 +25,7 @@ The product and engineering rules in [AGENTS.md](AGENTS.md) still apply.
 | Search examples | Approved | Whole phrases fade and drift; pause during interaction |
 | About opening | Approved | Building a foundation for science; accessible and reproducible research as the guiding belief |
 | Design beyond the hero | Open | Further iteration required |
+| Explore | Selected | One page for browsing and search; fields as tags in a left rail; order tabs; result cards; see [Explore](#explore) |
 | Production integration | Implemented | Server-rendered page, separate self-hosted decorative module; ADR 0010 |
 
 ## Character
@@ -298,6 +299,86 @@ reduced motion, a hidden page or an offscreen hero. Do not add a blinking caret.
 Typography, spacing and control treatments must be reviewed at 390 and 1280 pixels.
 Check text against the brightest moving regions and with keyboard focus visible.
 Follow WCAG 2.2 AA and the plain writing rules in [AGENTS.md](AGENTS.md).
+
+## Explore
+
+`/explore` is the page behind the header link. Browsing and search are one page: an empty query
+browses, a query searches. The hero's search and the header search of interior pages lead here.
+`/search` stays for statement search (`?mode=statement`) and for existing links. The page uses
+the About document shell: charcoal surface, warm white ink, the same header and footer, 4.8%
+gutters.
+
+### Layout
+
+| Area | Rule |
+| --- | --- |
+| Search | First element under the header, left-aligned, at most 880 px wide, 60 px tall (56 px below 760 px). The hero's field: warm light surface, 3 px radius, dark Search action. Placeholder **Theorem name or keywords**. Results load as the person types; Escape clears. |
+| Count line | Below the search. Browsing: **{count} verified Lean results**, then conditional and the number first verified in the past 7 days, then when the summaries were counted. With a query or filters: the matching count, split into verified and conditional. Conditional records are never added to a number labelled verified. |
+| Hint line | While the field is empty: **Popular this week** with the four searches the most visitors made in the past 7 days, or **Try** with fixed examples when fewer than three qualify. **Search by Lean statement** on the right. |
+| Rail | 248 to 288 px on the left: Fields, then Status, then First verified. Every option shows its count for the current query and the other filters. Not sticky. |
+| Results | Order tabs, a one-line caption that says what the order is, removable chips for the filters with **Clear all**, then the list. **Show more** appends the next 20. |
+| Below 760 px | The rail becomes a full-screen sheet opened by **Filters · n**, with **Done**, **Clear all** and **Show {n} results**. A scrolling row of the top-level fields stays above the results. Without JavaScript the rail stacks above the list. |
+
+### Fields and filters
+
+Top-level fields are rows with their count. Their areas follow as tags with a muted count, ordered
+by registry size so the order does not move while someone types. A field shows ten areas and
+**Show n more areas** behind a disclosure. Choosing a field includes all its areas; choosing an
+area replaces its field. Areas without a result are left out unless chosen. A chosen tag uses
+the search surface `#f3f0e8` with ink `#201d18`; a chosen row has a 2 px inset bar in ink.
+Status options carry a one-line explanation, and **What these mean** links the About page.
+Every option is a link, so filtering works without JavaScript; with it, the list loads in place.
+Explore has no project filter.
+
+### Order
+
+| Tab | Order | Shown |
+| --- | --- | --- |
+| Best match | Lean name matches first, then docstring and statement words | Only with a query; the default then |
+| New | Date QED first verified the result, newest first | Default without a query |
+| Most used | Number of listed theorems whose latest declaration uses it | Always |
+| Rising | Uses by theorems first verified in the past 30 days | Always |
+
+Popularity comes from verified dependencies, never from page views. An exact Lean name is pinned
+first under any order and marked **Exact name match**.
+
+### Result card
+
+Lean name (JetBrains Mono, the link), then on the right the kernel strip, status and first
+verification date, with **checked again {date}** when a later run exists. Then the author's
+docstring in STIX Two Text italic, two lines at most, labelled **author's docstring**. Then the
+Lean statement in a code block, three lines at most: hypotheses in the muted colour, the
+conclusion in full ink. Then field, module, use and **Copy name**. A disproof reads **Disproof of
+{name}**. A conditional result names its reason, such as **Uses native_decide**, in `#e6c18e`.
+Query words are marked where a word or a part of a Lean name starts. For a query, published QED
+proofs that match come first in their own box, **Published on QED**.
+
+| Token | Value | Use |
+| --- | --- | --- |
+| Page | `#10100f` | Surface |
+| Card | `#151514`, border `#2a2a27`, hover border `#45443f`, radius 3 px | Result card |
+| Statement | `#1e1e1c`, radius 2 px | Lean statement block |
+| Rule | `#343430` | Dividers, tab baseline |
+| Control border | `#45443f` | Tags, chips |
+| Body | `#c6c4bd` | Docstring, options |
+| Muted | `#a6a49c` | Counts, captions, hypotheses |
+| Match | `rgba(230,193,142,.3)` | Marked query words |
+| Conditional | `#e6c18e` | Conditional status and reason |
+
+### Empty states
+
+No match: the outlined square, the query, a fix with its count (**Search all fields**, **Remove the
+filters**) and **Search by Lean statement**. An empty registry says **No verified results yet**
+and links **Connect your agent**.
+
+### Popular searches
+
+A search counts once per visitor and UTC day, when it finds a listed theorem: a form sent, or a
+query the person typed and stayed on for 2.5 seconds. Crawlers and clicks on the suggestions do
+not count. The visitor is stored as 16 bytes of SHA-256 over the day's salt, the client address
+and the user agent. The salt is random, is deleted the next day, and is stored nowhere else.
+Counts older than 8 days are deleted. A search is offered when at least five visitors made it in
+the past 7 days and it still finds a verified result.
 
 ## Implementation reference
 

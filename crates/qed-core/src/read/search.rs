@@ -118,7 +118,7 @@ fn name_like(q: &str) -> bool {
 }
 
 /// The words of a query as `to_tsquery` terms: lower case, letters and digits only.
-pub(super) fn query_terms(q: &str) -> Vec<String> {
+pub fn query_terms(q: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for w in words(q).split_whitespace() {
         let t: String = w
@@ -144,7 +144,7 @@ pub(super) fn all_words(terms: &[String]) -> String {
 
 /// Any word, each cut to its first part so that `primes` finds `prime` and `infinitely` finds
 /// `infinite`: `'prime':* | 'infinit':*`.
-fn any_word(terms: &[String]) -> String {
+pub(super) fn any_word(terms: &[String]) -> String {
     terms
         .iter()
         .map(|t| {
@@ -209,19 +209,55 @@ async fn ranked(
     after: Option<SearchKey>,
     limit: i64,
 ) -> Result<(Vec<(Uuid, f64)>, i64, bool), sqlx::Error> {
-    let mut b: QueryBuilder<Postgres> = QueryBuilder::new("with p as materialized (");
+    let mut b: QueryBuilder<Postgres> = QueryBuilder::new("");
+    push_scored(&mut b, q, tsq, filters);
+    b.push(
+        " select s.id, s.score, c.total, c.words
+         from (select (select count(*) from m) as total, (select count(*) from w) as words) c
+         left join lateral (select id, score from scored",
+    );
+    if let Some(k) = after {
+        b.push(" where (score, id) < (")
+            .push_bind(k.score)
+            .push(", ")
+            .push_bind(k.id)
+            .push(")");
+    }
+    b.push(" order by score desc, id desc limit ")
+        .push_bind(limit + 1)
+        .push(") s on true");
+    let rows: Vec<Scored> = b.build_query_as().fetch_all(pool).await?;
+    let total = rows.first().map(|r| r.total).unwrap_or(0);
+    let capped = rows.first().is_some_and(|r| r.words >= MATCH_CAP);
+    let hits = rows
+        .into_iter()
+        .filter_map(|r| Some((r.id?, r.score?)))
+        .collect();
+    Ok((hits, total, capped))
+}
+
+/// The common table expressions of a ranked search for `tsq`: `p` the name matches, `w` at most
+/// `MATCH_CAP` word matches, `m` both once each, and `scored` every theorem of `m` with its score.
+/// The caller pushes the select that reads them.
+pub(super) fn push_scored(
+    b: &mut QueryBuilder<'_, Postgres>,
+    q: &str,
+    tsq: &str,
+    filters: &Filters,
+) {
+    b.push("with p as materialized (");
     if name_like(q) {
         b.push(format!(
             "(select t.id, t.name, t.search, {PIN_EXACT} as pin from theorems t where"
         ));
-        push_filters(&mut b, filters);
+        push_filters(b, filters);
         b.push(" and t.name collate \"C\" = ")
             .push_bind(q.to_string())
             .push(" limit 10) union all ");
         b.push(format!(
             "(select t.id, t.name, t.search, {PIN_PREFIX} from theorems t where"
         ));
-        push_filters(&mut b, filters);
+        push_filters(b, filters);
         b.push(" and t.name collate \"C\" > ")
             .push_bind(q.to_string())
             .push(" and t.name collate \"C\" < ")
@@ -231,7 +267,7 @@ async fn ranked(
             b.push(format!(
                 " union all (select t.id, t.name, t.search, {PIN_LAST_PART} from theorems t where"
             ));
-            push_filters(&mut b, filters);
+            push_filters(b, filters);
             b.push(" and t.name like ")
                 .push_bind(format!("%.{}", like_escape(q)))
                 .push(" limit 50)");
@@ -240,7 +276,7 @@ async fn ranked(
         b.push("select null::uuid as id, null::text as name, null::tsvector as search, 0 as pin where false");
     }
     b.push("), w as materialized (select t.id, t.name, t.search, 0 as pin from theorems t where");
-    push_filters(&mut b, filters);
+    push_filters(b, filters);
     if tsq.is_empty() {
         b.push(" and false");
     } else {
@@ -265,30 +301,7 @@ async fn ranked(
         .push_bind(q.to_string())
         .push(") * 2 + (case when name ilike ")
         .push_bind(format!("%{}%", like_escape(q)))
-        .push(
-            " then 1 else 0 end))::float8 as score from m)
-         select s.id, s.score, c.total, c.words
-         from (select (select count(*) from m) as total, (select count(*) from w) as words) c
-         left join lateral (select id, score from scored",
-        );
-    if let Some(k) = after {
-        b.push(" where (score, id) < (")
-            .push_bind(k.score)
-            .push(", ")
-            .push_bind(k.id)
-            .push(")");
-    }
-    b.push(" order by score desc, id desc limit ")
-        .push_bind(limit + 1)
-        .push(") s on true");
-    let rows: Vec<Scored> = b.build_query_as().fetch_all(pool).await?;
-    let total = rows.first().map(|r| r.total).unwrap_or(0);
-    let capped = rows.first().is_some_and(|r| r.words >= MATCH_CAP);
-    let hits = rows
-        .into_iter()
-        .filter_map(|r| Some((r.id?, r.score?)))
-        .collect();
-    Ok((hits, total, capped))
+        .push(" then 1 else 0 end))::float8 as score from m)");
 }
 
 /// Search listed theorems. `q` may be words, a Lean name or the start of one. Theorems that
