@@ -692,6 +692,26 @@ impl Export {
         set.into_iter().collect()
     }
 
+    /// Whether the statement of `i` has a hole: its type mentions `sorryAx`, or a constant that
+    /// rests on it, so that even an argument Lean prints hidden counts.
+    pub fn statement_rests_on_sorry(&self, i: usize) -> bool {
+        let a = self.a();
+        a.type_refs[i].iter().any(|&j| {
+            self.consts[j].name == "sorryAx"
+                || a.axioms[j]
+                    .iter()
+                    .any(|&k| self.consts[k].name == "sorryAx")
+        })
+    }
+
+    /// Whether the value of `i` mentions `sorryAx` itself: its own proof has a `sorry`, as opposed
+    /// to resting on another declaration's.
+    pub fn proof_mentions_sorry(&self, i: usize) -> bool {
+        self.a().value_refs[i]
+            .iter()
+            .any(|&j| self.consts[j].name == "sorryAx")
+    }
+
     /// Constants the type of `i` mentions directly.
     pub fn uses_in_type(&self, i: usize) -> Vec<usize> {
         self.a().type_refs[i].clone()

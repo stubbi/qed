@@ -331,3 +331,37 @@ fn reads_back(env: &Environment, listed: &[qed_verify::analysis::Listed]) {
     );
     eprintln!("{n} statements read back as the same term");
 }
+
+/// The open-statement facts come from the export's structure, so a hole in a statement counts even
+/// where the printed text shows none: `hole` prints as `sorryAx …`, `hidden` hides it in an
+/// implicit argument, `through_def` behind a definition.
+#[test]
+fn sorry_in_a_statement_is_found_in_the_export_not_the_text() {
+    let Some(path) = std::env::var_os("QED_TEST_ENV") else {
+        eprintln!("QED_TEST_ENV not set; skipped");
+        return;
+    };
+    let env = Environment::read(Path::new(&path)).expect("read QED_TEST_ENV");
+    let src =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/open_statements/Holes.lean");
+    let (x, described) = exported(&env, "Holes", &src);
+    let listed = list(&x, &described, &["Holes".to_string()], &[]).unwrap();
+    let facts = |name: &str| {
+        let d = listed
+            .iter()
+            .find(|d| d.hashes.name == name)
+            .unwrap_or_else(|| panic!("{name} is not listed"));
+        (d.sorry_in_statement, d.sorry_in_proof)
+    };
+    assert_eq!(facts("own"), (false, true));
+    assert_eq!(facts("hole"), (true, true));
+    assert_eq!(facts("through_def"), (true, true));
+    assert_eq!(facts("hidden"), (true, true));
+    assert_eq!(facts("uses_own"), (false, false));
+    let hidden = listed.iter().find(|d| d.hashes.name == "hidden").unwrap();
+    assert!(
+        !hidden.type_text.contains("sorry"),
+        "the hole is hidden in the text: {}",
+        hidden.type_text
+    );
+}

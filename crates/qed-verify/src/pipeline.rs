@@ -2024,6 +2024,9 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                 type_text: st.text,
                 doc: st.doc,
                 uses: vec![spec.target.clone()],
+                // A pair is a proof of a statement it was given: never an open statement.
+                sorry_in_statement: false,
+                sorry_in_proof: false,
             }]
         }
         None => vec![],

@@ -135,7 +135,6 @@ dependencies = [
  "password-hash",
 ]
 
-
 [[package]]
 name = "arraydeque"
 version = "0.5.1"
@@ -382,7 +381,6 @@ checksum = "46502ad458c9a52b69d4d4d32775c788b7a1b85e8bc9d482d92250fc0e3f8efe"
 dependencies = [
  "digest 0.10.7",
 ]
-
 
 [[package]]
 name = "block-buffer"
@@ -2260,7 +2258,6 @@ dependencies = [
  "rand_core 0.6.4",
  "subtle",
 ]
-
 
 [[package]]
 name = "pastey"
@@ -4978,4 +4975,3 @@ checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
 dependencies = [
  "zune-core",
 ]
-

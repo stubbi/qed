@@ -5,7 +5,8 @@
 //!   `propext`, `Classical.choice` and `Quot.sound`;
 //! - **conditional**: the same, except that it rests on other axioms, which are named. A kernel that
 //!   declined it because of those axioms counts as declined, never as accepted;
-//! - **open**: its own proof is `sorry`. It refers to `sorryAx` directly, its statement does not,
+//! - **open**: its own proof is `sorry`. Its value refers to `sorryAx` directly, its statement rests
+//!   on no `sorryAx` (by the export's structure, not the printed text),
 //!   and the kernels accepted the declaration as the listing rule requires. An open statement is
 //!   a claim nobody has proved: shown as such, never counted as verified and never indexed;
 //! - **incomplete**: it rests on `sorryAx` in any other way, such as through a lemma it uses that
@@ -86,27 +87,25 @@ impl Judgement {
 }
 
 /// Judge a declaration of a run: as [`judge`], except that one whose own proof is `sorry` is an
-/// open statement. `uses` are the constants its type and value refer to directly; `type_text` is
-/// its statement as Lean prints it.
+/// open statement. Both facts come from the export's structure: `sorry_in_statement`, that its type
+/// mentions `sorryAx` or a constant resting on it (arguments Lean prints hidden included), and
+/// `sorry_in_proof`, that its value mentions `sorryAx` itself. A statement with a hole states
+/// nothing and stays incomplete.
 pub fn judge_declaration(
     axioms: &[String],
-    uses: &[String],
-    type_text: &str,
+    sorry_in_statement: bool,
+    sorry_in_proof: bool,
     kernels: &[CountedKernel],
 ) -> Judgement {
     let mut j = judge(axioms, kernels);
-    let own_sorry = uses.iter().any(|u| u == "sorryAx") && !mentions_sorry(type_text);
-    if j.status == "incomplete" && own_sorry && enough(&j.kernels, kernels) {
+    if j.status == "incomplete"
+        && sorry_in_proof
+        && !sorry_in_statement
+        && enough(&j.kernels, kernels)
+    {
         j.status = "open";
     }
     j
-}
-
-/// Whether a printed statement contains the word `sorry`, outside a longer name.
-fn mentions_sorry(type_text: &str) -> bool {
-    type_text
-        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '\''))
-        .any(|w| w == "sorry" || w.ends_with(".sorry"))
 }
 
 /// Whether the accepting kernels meet the listing rule: the toolchain's own checker and one of
@@ -201,28 +200,32 @@ mod tests {
     #[test]
     fn a_proof_that_is_sorry_is_an_open_statement() {
         let sorry = ax(&["sorryAx"]);
-        let open = judge_declaration(
-            &sorry,
-            &ax(&["sorryAx", "Nat"]),
-            "∀ (n : Nat), n = n",
-            &six(),
-        );
+        let open = judge_declaration(&sorry, false, true, &six());
         assert_eq!(open.status, "open");
         assert!(!open.listed());
         // Resting on another declaration's sorry is not this statement's own gap.
-        let through = judge_declaration(&sorry, &ax(&["Demo.open_lemma"]), "1 = 1", &six());
-        assert_eq!(through.status, "incomplete");
-        // A statement that itself contains sorry states nothing.
-        let in_type = judge_declaration(&sorry, &ax(&["sorryAx"]), "sorry = 1", &six());
-        assert_eq!(in_type.status, "incomplete");
-        assert!(!mentions_sorry("not_sorry_lemma = 1 ∧ x.sorry_free"));
+        assert_eq!(
+            judge_declaration(&sorry, false, false, &six()).status,
+            "incomplete"
+        );
+        // A statement with a hole states nothing, whatever the proof is.
+        assert_eq!(
+            judge_declaration(&sorry, true, true, &six()).status,
+            "incomplete"
+        );
+        assert_eq!(
+            judge_declaration(&sorry, true, false, &six()).status,
+            "incomplete"
+        );
         // The kernel rule still holds.
         let own_only = vec![k("kernel:lean-default", "lean", true, false)];
-        let few = judge_declaration(&sorry, &ax(&["sorryAx"]), "1 = 1", &own_only);
-        assert_eq!(few.status, "incomplete");
+        assert_eq!(
+            judge_declaration(&sorry, false, true, &own_only).status,
+            "incomplete"
+        );
         // Without sorry, nothing changes.
         assert_eq!(
-            judge_declaration(&[], &[], "1 = 1", &six()).status,
+            judge_declaration(&[], false, false, &six()).status,
             "verified"
         );
     }
