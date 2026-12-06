@@ -193,6 +193,21 @@ The shared belief is that research depends on access and reproducibility. Keep t
 close to that conviction. The section index underlines the section in view. It follows scrolling and native fragment links.
 The links remain usable without JavaScript.
 
+### Press
+
+The [press page](web/templates/press.html) follows the About document shell: charcoal
+surface, warm white ink, IBM Plex Sans headings and 4.8% gutters. It presents the full
+wordmark on light and dark surfaces, and the compact mark for icons and avatars. SVGs
+are font-independent outlines. PNGs are 1200 px wide for wordmarks and 512 px square
+for the compact mark. Each file is downloadable, and a ZIP contains all six assets
+and guidance. The press page is linked from About and the registry footer. The home
+footer remains About and GitHub.
+
+Regenerate the assets from the selected identity and the compact favicon with
+`scripts/build-press-assets.py` (Python with fonttools 4.61.1 and `rsvg-convert`).
+The stable URLs under `/static/press/` are for external downloads. The page previews
+use the hashed asset URLs. A public contact address can be set with `QED_PRESS_EMAIL`.
+
 ### Header and footer
 
 | Position | Label | Destination |

@@ -6,6 +6,7 @@ pub mod docs;
 pub mod doi;
 pub mod home;
 pub mod log;
+pub mod press;
 pub mod run;
 pub mod search;
 pub mod submit;

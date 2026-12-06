@@ -22,17 +22,20 @@ Exit status 1 if any page fails a check. Needs Playwright for Python and Chrome.
 """
 import argparse
 from contextlib import contextmanager
+import io
 import json
 import os
 from pathlib import Path
 import re
 import secrets
 import stat
+import struct
 import sys
 from tempfile import TemporaryDirectory
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 
 from playwright.sync_api import Error as BrowserError, sync_playwright
 
@@ -177,7 +180,7 @@ def production_pages(request):
         "search": f"/search?q={proof}", "search-empty": "/search",
         "log": "/log", "log-entry": f"/log/{seq}", "submit": "/submit",
         "workspace-sign-in": "/workspace",
-        "cli": "/cli", "about": "/about", "api": "/api", "mcp": "/mcp",
+        "cli": "/cli", "about": "/about", "press": "/press", "api": "/api", "mcp": "/mcp",
         "status": "/status", "data": "/data", "witness": "/witness",
         "not-found": "/no/such/page",
     }
@@ -213,7 +216,7 @@ else:
         "field": "/f/mathematics/number-theory", "field-empty": "/f/physics", "search": "/search?q=prime",
         "search-empty": "/search", "run": run, "log": "/log", "log-entry": "/log/1", "submit": "/submit",
         "workspace-sign-in": "/workspace", "cli": "/cli",
-        "submission": "/submit/00000000-0000-4000-8000-000000000001", "about": "/about", "api": "/api",
+        "submission": "/submit/00000000-0000-4000-8000-000000000001", "about": "/about", "press": "/press", "api": "/api",
         "mcp": "/mcp", "status": "/status", "data": "/data", "witness": "/witness", "not-found": "/no/such/page",
         "project-namespace": "/p/mathlib?ns=Nat", "project-modules": "/p/mathlib?module=Mathlib",
         "theorem-pair": first("/p/open-math-agents", "/t/"),
@@ -243,7 +246,7 @@ DETAILS_VISIBLE = """(el) => {
 CHECK = """() => {
   const detailsVisible = """ + DETAILS_VISIBLE + """;
   const res = {overflow: document.documentElement.scrollWidth - window.innerWidth, small: [], h1: document.querySelectorAll('h1').length};
-  for (const el of document.querySelectorAll('button, input, select, textarea, .nav a, .pager a, summary, .btn')) {
+  for (const el of document.querySelectorAll('button, input, select, textarea, .nav a, .pager a, summary, .btn, #qed-press a[download]')) {
     const r = el.getBoundingClientRect(), s = getComputedStyle(el);
     if (s.display === 'none' || s.visibility === 'hidden' || el.hidden ||
         r.width === 0 || !detailsVisible(el)) continue;
@@ -372,6 +375,61 @@ def check_about_contents(page, label):
         }""")
 
 
+def check_press_assets(page, label, download_files):
+    for error in check_native_keyboard(page):
+        failures.append(f"{label}: {error}")
+    images = page.locator(".press-preview img")
+    if images.count() != 3 or not all(images.evaluate_all(
+        "imgs => imgs.map(img => img.complete && img.naturalWidth > 0)"
+    )):
+        failures.append(f"{label}: a logo specimen did not load")
+    if not download_files:
+        return
+    names = {
+        "qed-wordmark-on-light.svg", "qed-wordmark-on-light.png",
+        "qed-wordmark-on-dark.svg", "qed-wordmark-on-dark.png",
+        "qed-compact-mark.svg", "qed-compact-mark.png", "qed-media-kit.zip",
+    }
+    downloaded = {}
+    for link in page.locator("main a[download]").all():
+        name = link.get_attribute("href").rsplit("/", 1)[-1]
+        if name not in names:
+            failures.append(f"{label}: unexpected asset {name}")
+            continue
+        with page.expect_download() as event:
+            link.press("Enter")
+        download = event.value
+        if download.suggested_filename != name:
+            failures.append(f"{label}: unexpected filename for {name}")
+        downloaded[name] = Path(download.path()).read_bytes()
+    if set(downloaded) != names:
+        failures.append(f"{label}: incomplete media kit downloads")
+        return
+    for name, dimensions in (
+        ("qed-wordmark-on-light.png", (1200, 415)),
+        ("qed-wordmark-on-dark.png", (1200, 415)),
+        ("qed-compact-mark.png", (512, 512)),
+    ):
+        png = downloaded[name]
+        if (len(png) < 26 or png[:8] != b"\x89PNG\r\n\x1a\n"
+                or struct.unpack(">II", png[16:24]) != dimensions):
+            failures.append(f"{label}: {name} has the wrong PNG dimensions")
+        elif "wordmark" in name and png[25] != 6:
+            failures.append(f"{label}: {name} has no RGBA channel")
+    favicon = page.request.get(base + "/static/favicon.svg")
+    if not favicon.ok or favicon.body() != downloaded["qed-compact-mark.svg"]:
+        failures.append(f"{label}: compact mark differs from the site favicon")
+    try:
+        with zipfile.ZipFile(io.BytesIO(downloaded.pop("qed-media-kit.zip"))) as archive:
+            if set(archive.namelist()) != set(downloaded) | {"README.txt"}:
+                failures.append(f"{label}: media kit archive has the wrong contents")
+            for name, data in downloaded.items():
+                if archive.read(name) != data:
+                    failures.append(f"{label}: {name} differs from the archive")
+    except (zipfile.BadZipFile, KeyError):
+        failures.append(f"{label}: invalid media kit archive")
+
+
 def check_page(page, name, width, theme, *, mask=(), stretch=True):
     label = f"{name} {width} {theme}"
     page.screenshot(path=os.path.join(out, f"{name}_{width}_{theme}.png"),
@@ -410,6 +468,8 @@ def check_page(page, name, width, theme, *, mask=(), stretch=True):
         check_home_safe_areas(page, label)
     if name == "about" and width in (390, 1280):
         check_about_contents(page, label)
+    if name == "press" and width in (390, 1280):
+        check_press_assets(page, label, width == 390 and theme == "light")
     if stretch and width <= 390:
         wide = page.evaluate(STRETCH, LONG)
         if wide > 0:

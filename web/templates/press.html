@@ -1,0 +1,59 @@
+{% extends "layout.html" %}
+{% block body_class %}press-page{% endblock %}
+{% block body %}
+<div id="qed-press">
+  <a class="qa-skip" href="#main">Skip to content</a>
+  {% include "parts/document_header.html" %}
+  <main id="main" tabindex="-1">
+    <header class="press-intro qa-gutter">
+      <div>
+        <h1>Press</h1>
+        <p class="qa-lead">Official QED logos and information for publications, events and partners.</p>
+      </div>
+      <div class="press-kit">
+        <a class="press-kit-link" href="/static/press/qed-media-kit.zip" download>Download media kit <span aria-hidden="true">↓</span></a>
+        <p>ZIP · SVG, PNG and usage notes</p>
+        <a class="press-contact-link" href="#contact">Press contact</a>
+      </div>
+    </header>
+    <section class="press-section qa-gutter" aria-labelledby="logos">
+      <h2 id="logos">Logos</h2>
+      <p class="press-section-lead">Use the full wordmark where space allows. The compact mark is for icons and avatars.</p>
+      <div class="press-specimens">
+        {% for logo in logos %}
+        <figure class="press-specimen">
+          <div class="press-preview press-preview-{{ logo.surface }}"><img src="{{ logo.preview }}" alt="{{ logo.alt }}"></div>
+          <figcaption>
+            <div><h3>{{ logo.label }}</h3><p>{{ logo.detail }}</p></div>
+            <div class="press-formats">
+              <a href="{{ logo.svg }}" download aria-label="Download SVG: {{ logo.label }}">SVG <span aria-hidden="true">↓</span></a>
+              <a href="{{ logo.png }}" download aria-label="Download PNG: {{ logo.label }}">PNG <span aria-hidden="true">↓</span></a>
+            </div>
+          </figcaption>
+        </figure>
+        {% endfor %}
+      </div>
+      <div class="press-guidance">
+        <h3>Using the mark</h3>
+        <p>Write QED in capitals. Keep the lettering and the proof square together, preserve their proportions and leave at least one square's width of clear space around the mark. Choose a version that contrasts with the background. These assets identify QED. They do not indicate that QED has verified or endorsed another work.</p>
+      </div>
+    </section>
+    <section class="press-section press-info qa-gutter" aria-labelledby="description">
+      <div>
+        <h2 id="description">About QED</h2>
+        <p>{{ description }}</p>
+        <div class="press-reference"><a href="/about">How verification works <span aria-hidden="true">↗</span></a><a href="/log">Verification log <span aria-hidden="true">↗</span></a></div>
+      </div>
+      <section aria-labelledby="contact">
+        <h2 id="contact">Contact</h2>
+        {% if let Some(address) = email %}
+        <p>For press inquiries and asset requests, email <a href="mailto:{{ address }}">{{ address }}</a>.</p>
+        {% else %}
+        <p>For questions about these assets, <a href="{{ issues }}">open an issue on GitHub</a>.</p>
+        {% endif %}
+      </section>
+    </section>
+  </main>
+  {% include "parts/document_footer.html" %}
+</div>
+{% endblock %}
