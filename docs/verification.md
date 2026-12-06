@@ -378,14 +378,17 @@ declaration's own describe line, because the export shares expressions up to alp
 so can carry another declaration's binder names. It knows no library notation: such a statement is
 shown with the constants' names (`HasSum f a`, `Finset.sum s f`). The text is cut at 16 KiB.
 
-Four departures from Lean's default printing keep the text readable back as the same term:
+Five departures from Lean's default printing keep the text readable back as the same term:
 
 - a coercion names its target, `(↑n : Int)` where Lean writes `↑n`;
 - a numeral that is not a `Nat` names its type, `(1 : Fin 1) = (2 : Fin 1)` where Lean writes
   `1 = 2`, as Lean's `pp.numericTypes` does. Where nothing else fixes its type, Lean reads a
   numeral as a `Nat`, so the short form can state another proposition;
 - the variables of `∃` show their types, `∃ (x : Int), x < (0 : Int)` where Lean writes `∃ x, x < 0`;
-- field notation is not used (`List.length l`, where Lean writes `l.length`).
+- field notation is not used (`List.length l`, where Lean writes `l.length`);
+- lambdas show every binder's type, `@fun (n : Int) => …`. A hidden application argument may be
+  the only other record of its domain. Binders stay explicit and separate, and `@fun` prevents Lean
+  from inserting extra implicit binders from an expected function type.
 
 A constant that a bound variable of the same name would capture is written `_root_.id`, as Lean
 writes it. That also holds where the variable has the name's first part (`Nat` for `Nat.succ`),
@@ -405,9 +408,10 @@ instance is the only meaning there is, and instances of `Decidable` and its vari
 change a value. `statement_sha256` is computed from the export and does not change with the text.
 A statement that is a `def … : Prop` is shown by its value, which is what a proof of it proves.
 
-The statement fixtures (`crates/qed-verify/tests/statements.rs`, 57 theorems) check the printed
-text against Lean's `#check` on both toolchains, with the departures above, and then have Lean read
-every printed statement back: it must elaborate to the very term the export holds (`Expr.eqv`).
+The statement fixtures (`crates/qed-verify/tests/statements.rs`, 66 theorems) check the printed
+text against the expected core notation, with the departures above, and then have Lean read every
+printed statement back: it must elaborate to the very term the export holds (`Expr.eqv`). Set
+`QED_TEST_ENV` to run the corpus for a toolchain; without it the test does not execute the corpus.
 
 The parser (`crates/qed-verify/src/export.rs`) bounds line length and file size, requires sequential
 indices, requires every reference to point to an earlier entry, and refuses duplicate names.
