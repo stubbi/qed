@@ -111,6 +111,11 @@ pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
             ));
         }
     }
+    if let Ok(owners) = qed_core::read::owners::listed(&st.db).await {
+        for (login, _) in owners {
+            urls.push((st.cfg.url(&format!("/@{login}")), None));
+        }
+    }
     if let Ok(ss) = registry::sources(&st.db).await {
         for s in ss.into_iter().filter(|s| s.theorems > 0) {
             urls.push((

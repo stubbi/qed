@@ -125,7 +125,7 @@ pub struct Project {
     pub latest_toolchain: Option<String>,
 }
 
-const PROJECT_SELECT: &str = "
+pub(crate) const PROJECT_SELECT: &str = "
     select p.id, p.slug, p.name, p.source_id, s.name as source_name, p.repo_url, p.homepage, p.licence,
            p.description, p.fields,
            coalesce(ps.verified + ps.conditional, 0)::bigint as theorems,

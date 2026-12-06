@@ -22,6 +22,9 @@ pub struct TheoremRow {
     pub last_verified_at: Option<DateTime<Utc>>,
     pub project_slug: String,
     pub project_name: String,
+    /// The project's repository, which says who owns it ([`super::owners`]).
+    #[sqlx(default)]
+    pub project_repo_url: Option<String>,
     pub type_text: Option<String>,
     pub kind: Option<String>,
     pub module: Option<String>,
@@ -39,7 +42,7 @@ pub struct TheoremRow {
 
 pub(crate) const ROW_SELECT: &str = "
     select t.id, t.slug, t.name, t.title, t.status, t.fields, t.first_verified_at, t.last_verified_at,
-           p.slug as project_slug, p.name as project_name,
+           p.slug as project_slug, p.name as project_name, p.repo_url as project_repo_url,
            d.type_text, d.kind, d.module, d.axioms, t.polarity, d.name as declaration_name,
            case when d.kernels is not null and d.kernels <> '{}'::jsonb and d.verification_id = v.id
                 then jsonb_build_object('run', v.kernels, 'declaration', d.kernels) else v.kernels end as kernels,
@@ -123,6 +126,8 @@ impl RecentKey {
 #[derive(Debug, Clone, Default)]
 pub struct RecentFilter {
     pub project: Option<Uuid>,
+    /// Any of these projects.
+    pub projects: Option<Vec<Uuid>>,
     /// Any of these fields.
     pub fields: Option<Vec<String>>,
     pub status: Option<String>,
@@ -147,6 +152,11 @@ pub async fn recent_page(
     ));
     if let Some(p) = filter.project {
         q.push(" and t.project_id = ").push_bind(p);
+    }
+    if let Some(ps) = &filter.projects {
+        q.push(" and t.project_id = any(")
+            .push_bind(ps.clone())
+            .push(")");
     }
     if let Some(f) = &filter.fields {
         q.push(" and t.fields && ").push_bind(f.clone());

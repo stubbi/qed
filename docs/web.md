@@ -19,6 +19,7 @@ thing, breadcrumbs say where it sits, and it links back to search.
 | `/s`, `/s/{source}` | Sources, and one source with its candidates by state | yes; a source with no listed theorem no |
 | `/f`, `/f/{field}` | Fields; mathematics by area from module paths, physics, computer science, newest first (`?after=` continues) | the first page of a field with theorems |
 | `/explore` | Search and browse in one list: fields with counts, status, first verified, orders by date and by use, popular searches | the page without a query or filter |
+| `/@{login}` | An owner's page: the GitHub account that owns verified repositories, unclaimed until someone signs in as it. Its projects and newest results; `.md` for agents | the first page |
 | `/search` | Search by name or words; `?mode=statement` asks whether a statement has been proved already | the empty form only |
 | `/v/{id}` | A verification run, shown like a CI run | no |
 | `/v/{id}/steps/{n}/log.txt`, `/v/{id}/attestation.json`, `/v/{id}/events` | A step's log, the attestation, server-sent events while a run is in progress | no |

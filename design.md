@@ -389,6 +389,16 @@ statements appear only under Explore's **Open** status, with the count line **{n
 no kernel strip, because squares of accepted kernels would read as a proof. They are never
 counted as verified and never indexed. When a later run proves the statement, it becomes a
 verified result and keeps its page.
+## Owners
+
+Every result names its owner and project, as `owner / project`, in the card's last row and on the
+project page. The owner is the GitHub account that owns the repository, read from its address,
+never from a name in a file or an email address. `/@{login}` is the owner's page, in the document
+shell: **Owner**, the handle as the title, the counts, and an **Unclaimed** tag with one sentence
+that says why QED attributes the projects to this account. Then **Projects**, a ruled list with
+the repository address, and **Newest results** with Explore's cards. Other letter cases of the
+login redirect to the one its repositories use. Projects without a GitHub repository show the
+project alone.
 
 ## Implementation reference
 
