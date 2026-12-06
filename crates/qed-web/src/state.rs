@@ -41,6 +41,8 @@ pub struct AppState {
     fixtures: AtomicBool,
     popular: Cached<Vec<String>>,
     field_sizes: Cached<Arc<HashMap<String, i64>>>,
+    /// When QED last asked GitHub about a login's unclaimed work, by login.
+    claim_checks: Mutex<HashMap<String, Instant>>,
 }
 
 /// A value and when it was read.
@@ -76,7 +78,24 @@ impl AppState {
             fixtures: AtomicBool::new(false),
             popular: Mutex::new(None),
             field_sizes: Mutex::new(None),
+            claim_checks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Whether to ask GitHub about `login`'s unclaimed work now: at most once an hour per login.
+    pub fn claim_check_due(&self, login: &str) -> bool {
+        const HOUR: Duration = Duration::from_secs(3600);
+        let mut m = self.claim_checks.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if m.len() > 10_000 {
+            m.retain(|_, t| now.duration_since(*t) < HOUR);
+        }
+        let key = login.to_ascii_lowercase();
+        if m.get(&key).is_some_and(|t| now.duration_since(*t) < HOUR) {
+            return false;
+        }
+        m.insert(key, now);
+        true
     }
 
     /// Home and status counts, cached for 60 seconds.

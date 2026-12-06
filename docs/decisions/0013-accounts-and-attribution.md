@@ -42,7 +42,9 @@ over HTTPS and links the archive's credits.
 Linking an external account adds every credit against it to the account's identity. QED never links or
 attributes by email address or by name. A name-only credit stays text. A person's GitHub owner is
 claimed when they sign in with GitHub and GitHub confirms that the owner of one of its listed
-repositories has the same ID, so a renamed login cannot claim another account's work. An
+repositories has the same ID, so a renamed login cannot claim another account's work. Work QED lists
+after the sign-in is claimed when its owner's page is next read: QED asks GitHub, at most once an
+hour, whether the login still has the account's ID. An
 organization is claimed by installing the QED GitHub App on the GitHub organization, which only its
 owners can do; the installer becomes an admin. A handle and a GitHub login share `/@name`. A handle
 that is a GitHub login goes only to the account that signed in as that GitHub account: QED asks

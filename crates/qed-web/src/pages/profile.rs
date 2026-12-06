@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use super::explore::Card;
 use super::{Chrome, Meta, PageError, PageResult, html, markdown, wants_markdown};
-use crate::state::Shared;
+use crate::state::{AppState, Shared};
 use crate::util;
 
 /// Results per page.
@@ -65,6 +65,38 @@ pub struct ProfilePage {
     pub first_page: bool,
 }
 
+/// An account that signed in as the GitHub account `login` before QED listed its repositories
+/// holds no claim to them. When it does now, ask GitHub by account ID whether `login` still
+/// belongs to that account, and record the claim the sign-in would have recorded (ADR 0013). At
+/// most once an hour per login.
+async fn claim_on_sight(st: &AppState, login: &str) {
+    use qed_core::db::signin;
+    let Some(gh) = &st.github else {
+        return;
+    };
+    if !owners::valid_login(login) || !matches!(signin::claimed_by(&st.db, login).await, Ok(None)) {
+        return;
+    }
+    let Ok(Some((id, subject))) = signin::github_holder(&st.db, login).await else {
+        return;
+    };
+    let listed = owners::projects(&st.db, login)
+        .await
+        .is_ok_and(|ps| ps.iter().any(|p| p.theorems > 0));
+    if !listed || !st.claim_check_due(login) {
+        return;
+    }
+    match gh.account_id(login).await {
+        Ok(Some(n)) if n.to_string() == subject => {
+            if let Err(e) = signin::claim(&st.db, id, login, &subject).await {
+                tracing::warn!(error = %e, login, "could not record a claim");
+            }
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, login, "GitHub did not say who has a login"),
+    }
+}
+
 pub async fn get(st: Shared, handle: &str, q: ProfileQuery, headers: &HeaderMap) -> Response {
     let path = format!("/@{}", util::seg(handle));
     match inner(&st, handle, &q, headers).await {
@@ -88,7 +120,16 @@ async fn inner(st: &Shared, handle: &str, q: &ProfileQuery, headers: &HeaderMap)
     if !owners::valid_login(handle) {
         return Err(missing());
     }
+    claim_on_sight(st, handle).await;
     let mut account = qed_core::db::signin::profile(&st.db, handle).await?;
+    if let Some(g) = account
+        .as_ref()
+        .and_then(|a| a.github.clone())
+        .filter(|g| !g.eq_ignore_ascii_case(handle))
+    {
+        claim_on_sight(st, &g).await;
+        account = qed_core::db::signin::profile(&st.db, handle).await?;
+    }
     // GitHub's ownership of a repository is evidence; a handle is a name someone chose. When a
     // GitHub account took a handle's name later and QED lists its work, the page is that owner's.
     if let Some(a) = &account {

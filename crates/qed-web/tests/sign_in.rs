@@ -31,9 +31,15 @@ impl GitHub for FakeGitHub {
     async fn user(&self, _: &str) -> Result<GitHubUser, ServiceError> {
         Ok(self.user.clone())
     }
-    async fn login_exists(&self, login: &str) -> Result<bool, ServiceError> {
-        Ok(login.eq_ignore_ascii_case(&self.user.login)
-            || GITHUB_LOGINS.iter().any(|l| l.eq_ignore_ascii_case(login)))
+    async fn account_id(&self, login: &str) -> Result<Option<u64>, ServiceError> {
+        Ok(if login.eq_ignore_ascii_case(&self.user.login) {
+            Some(self.user.id)
+        } else {
+            GITHUB_LOGINS
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case(login))
+                .then_some(9)
+        })
     }
     async fn repo_owner_id(&self, _: &str, _: &str, _: &str) -> Result<Option<u64>, ServiceError> {
         Ok(self.owner_id)
@@ -460,5 +466,87 @@ async fn github_sign_in_keeps_the_address_proved_before_it() {
     )
     .await;
     assert!(ok.body.contains("url=/@ada"), "{}", ok.body);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn work_listed_after_sign_up_is_claimed_once_github_confirms_the_account() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    // GitHub does not confirm any repository at sign-up, as when QED listed none yet.
+    let a = app_with(&db.pool, |st| {
+        st.github = Some(Arc::new(FakeGitHub {
+            user: GitHubUser {
+                id: 1001,
+                login: "LeftToSolve2".into(),
+                name: None,
+            },
+            owner_id: None,
+        }) as Arc<dyn GitHub>)
+    })
+    .await;
+    let go = get(&a, "/auth/github", "").await;
+    let oauth = cookie(&go, "__Host-qed-oauth");
+    let state = oauth.split('=').nth(1).unwrap().to_string();
+    let back = get(
+        &a,
+        &format!("/auth/github/callback?code=good&state={state}"),
+        &oauth,
+    )
+    .await;
+    let pending = cookie(&back, "__Host-qed-pending");
+    let made = post(&a, "/auth/new", "handle=lefttosolve2&name=L", &pending).await;
+    assert!(made.body.contains("url=/@lefttosolve2"), "{}", made.body);
+    let claims: i64 = sqlx::query_scalar("select count(*) from owner_claims")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(claims, 0);
+
+    // A login that GitHub gives another account now claims nothing.
+    let gh = || {
+        Arc::new(FakeGitHub {
+            user: GitHubUser {
+                id: 1001,
+                login: "LeftToSolve2".into(),
+                name: None,
+            },
+            owner_id: None,
+        }) as Arc<dyn GitHub>
+    };
+    sqlx::query("update account_logins set subject = '5005'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let other = app_seeded(&db.pool, |st| st.github = Some(gh())).await;
+    let page = get(&other, "/@lefttosolve2", "").await;
+    assert!(!page.body.contains("href=\"/p/open-math-agents\""));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from owner_claims")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    sqlx::query("update account_logins set subject = '1001'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    // The page asks GitHub who has the login now; the same ID, so the work is the account's.
+    let page = get(&a, "/@lefttosolve2", "").await;
+    assert!(
+        page.body.contains("href=\"/p/open-math-agents\""),
+        "{}",
+        page.body
+    );
+    let claimed: String =
+        sqlx::query_scalar("select github_id from owner_claims where login = 'lefttosolve2'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(claimed, "1001");
     db.drop().await;
 }
