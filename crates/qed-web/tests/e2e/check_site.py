@@ -449,7 +449,7 @@ def check_suggestions(page, label):
         failures.append(f"{label}: the search field is not an expanded combobox")
     if field.get_attribute("aria-controls") != "xq-sg":
         failures.append(f"{label}: the search field does not name its list box")
-    overflow = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
+    overflow = page.evaluate(CHECK)["overflow"]
     if overflow > 0:
         failures.append(f"{label}: the open suggestions scroll sideways by {overflow} px")
     # check_page has loaded axe into the page.
