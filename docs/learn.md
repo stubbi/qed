@@ -66,8 +66,9 @@ is solved when the theorem is `verified` and has the reference theorem's exporte
 built, every kernel QED counts for the toolchain accepted it, it uses only `propext`,
 `Classical.choice` and `Quot.sound`, and its statement is the task's. The type is compared
 because text under the statement can end the proof and declare anything after it. A solution
-counts for the version of the task it solved: editing a task's preamble or statement asks for it
-again. The page reports `sorry`, other axioms, a missing theorem and Lean's first error,
+counts for the version of the task it solved: editing a task's preamble or statement, or the
+course's toolchain, asks for it again. A certificate records the toolchain its tasks were checked
+with. Course checks run at a lower priority than the registry's own work. The page reports `sorry`, other axioms, a missing theorem and Lean's first error,
 with line numbers counted from the learner's first line. Faults are retried by the worker and the
 check waits meanwhile; a draft whose every attempt faulted is queued again when someone sends it.
 Learners' proofs are never published.

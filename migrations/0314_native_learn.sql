@@ -83,6 +83,8 @@ create table certificates (
     tasks        jsonb not null,
     ai_use       text check (ai_use in ('none', 'some')),
     shown        boolean not null default true,
+    -- The Lean release every listed task was checked with.
+    toolchain    text not null,
     issued_at    timestamptz not null default now(),
     revoked_at   timestamptz,
     unique (account_id, course, part)

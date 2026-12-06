@@ -45,7 +45,7 @@
         </section>
       </div>
       <aside class="lr-rail">
-        <div class="lr-card"><h2 class="lr-h3">Checking a copy?</h2><p class="lr-p">This page is QED's record of the certificate. A printed copy or a PDF is genuine if its ID and name match what you see here.</p><p class="lr-p">Holder: <a href="/@{{ handle }}">@{{ handle }}</a></p></div>
+        <div class="lr-card"><h2 class="lr-h3">Checking a copy?</h2><p class="lr-p">This page is QED's record of the certificate. A printed copy or a PDF is genuine if its ID and its tasks match this page. The holder can correct the spelling of their name.</p><p class="lr-p">Holder: <a href="/@{{ handle }}">@{{ handle }}</a></p></div>
         {%- if owner %}
         <div class="lr-card lr-owner"><h2 class="lr-h3">Only you see this</h2>
           <form method="post" action="/certificates/{{ id }}"><input type="hidden" name="shown" value="{% if shown %}0{% else %}1{% endif %}"><button class="xp-btn" type="submit">{% if shown %}Hide the badge on my profile{% else %}Show the badge on my profile{% endif %}</button></form>

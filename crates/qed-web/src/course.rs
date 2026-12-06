@@ -29,8 +29,8 @@ pub struct Course {
     pub certificate: CertificateRule,
     pub modules: Vec<Module>,
     pub episodes: Vec<Episode>,
-    /// Each task's ID to the SHA-256 of its preamble and statement: a solution counts for that
-    /// text only, so a task changed later is solved again.
+    /// Each task's ID to the SHA-256 of the toolchain, its preamble and its statement: a solution
+    /// counts for that version only, so a task changed later is solved again.
     #[serde(skip)]
     statements: BTreeMap<String, String>,
 }
@@ -168,7 +168,13 @@ impl Course {
         c.validate()?;
         for e in &c.episodes {
             for (i, t) in e.tasks.iter().enumerate() {
-                let text = format!("{}\n{}", t.preamble.trim(), t.statement.trim());
+                // The toolchain is part of the task: a new Lean release asks for new solutions.
+                let text = format!(
+                    "{}\n{}\n{}",
+                    c.toolchain,
+                    t.preamble.trim(),
+                    t.statement.trim()
+                );
                 c.statements.insert(
                     format!("{}.{}", e.code, i + 1),
                     crate::util::sha256_hex(text.as_bytes()),

@@ -379,7 +379,8 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
         .bind(candidate)
         .execute(&db.pool)
         .await?;
-    sqlx::query("update jobs set state = 'done', attempts = 5 where idempotency_key = $1")
+    // A job ends `failed` after an error on its last attempt.
+    sqlx::query("update jobs set state = 'failed', attempts = 5 where idempotency_key = $1")
         .bind(format!("verify:{candidate}:native"))
         .execute(&db.pool)
         .await?;
@@ -398,6 +399,21 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
     .fetch_one(&db.pool)
     .await?;
     assert_eq!((state.as_str(), job.as_str()), ("queued", "queued"));
+
+    // One address makes at most 20 guests an hour, whatever cookie it sends.
+    let mut limited = false;
+    for i in 0..25 {
+        let made_up = format!("__Host-qed-learner={:064x}", i);
+        let r = post(
+            &site,
+            &format!("{COURSE}/watched"),
+            &made_up,
+            &[("episode", "1.2")],
+        )
+        .await;
+        limited |= r.status == StatusCode::TOO_MANY_REQUESTS;
+    }
+    assert!(limited, "made-up guest cookies are limited too");
 
     // Without the script, errors are pages.
     let page = site

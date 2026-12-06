@@ -116,7 +116,7 @@ pub struct ClaimPage {
 async fn claim_page(st: &AppState, headers: &HeaderMap, error: Option<String>) -> Response {
     let c = &st.course;
     let base = format!("/learn/{}", c.slug);
-    let l = match learner(st, headers, false).await {
+    let l = match learner(st, headers, None).await {
         Ok(l) => l,
         Err(e) => return PageError::Db(e).render(st, &format!("{base}/certificate")),
     };
@@ -293,7 +293,7 @@ pub async fn claim_post(
             .await;
         }
     };
-    let l = match learner(&st, &headers, false).await {
+    let l = match learner(&st, &headers, None).await {
         Ok(Some(l)) if l.account.is_some() => l,
         Ok(_) => return Redirect::to(&format!("/auth?next={path}")).into_response(),
         Err(e) => return PageError::Db(e).render(&st, &path),
@@ -330,6 +330,7 @@ pub async fn claim_post(
         .collect();
     let issue = learn::Issue {
         course: &c.slug,
+        toolchain: &c.toolchain,
         part: &part.id,
         holder: &holder,
         total: part.tasks.len() as i32,
@@ -500,7 +501,7 @@ pub async fn page(
         scope: scope(c, &cert.part),
         solved: cert.solved,
         total: cert.total,
-        lean: util::lean_version(&c.toolchain),
+        lean: util::lean_version(&cert.toolchain),
         issued: util::day(&cert.issued_at),
         issued_iso: util::rfc3339(&cert.issued_at),
         revoked: cert.revoked_at.as_ref().map(util::day),
@@ -596,7 +597,7 @@ async fn image(st: Shared, id: &str) -> Response {
         course: &course_name,
         scope: &scope(c, &cert.part),
         solved: &format!("{} of {}", cert.solved, cert.total),
-        lean: &util::lean_version(&c.toolchain),
+        lean: &util::lean_version(&cert.toolchain),
         issued: &util::day(&cert.issued_at),
         id: &display_id(&cert.id),
         revoked: cert.revoked_at.is_some(),

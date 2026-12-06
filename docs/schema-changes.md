@@ -9,11 +9,13 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
   taking the course on `/learn`. A browser that has not signed in is known by the SHA-256 of a
   random secret in its HttpOnly cookie; signing in moves its rows to the account's learner.
 - New tables `learner_episodes` (watched episodes), `learner_checks` (each proof sent, with the
-  private native draft that checks it and, once it finished, its outcome), `learner_solved` (the
+  private native draft that checks it, the task's reference draft with `sorry`, the hash of the
+  task's text and, once it finished, its outcome), `learner_solved` (the
   first solved check of each task) and `learner_quizzes` (passed module quizzes).
 - New table `certificates` (`id`, eight characters of Crockford base 32; `account_id`, `course`,
   `part`, `holder`, `solved`, `total`, `tasks` with the log entry of each check, `ai_use`, the
-  holder's own statement; `shown`, `issued_at`, `revoked_at`). One per account, course and part.
+  holder's own statement; `shown`, `toolchain`, `issued_at`, `revoked_at`). One per account,
+  course and part.
 - New identity `agent:qed-learn`: it owns the course's private drafts, so identical files share
   one verification. Nothing here writes a verdict; outcomes are read from the worker's
   verifications. Writer: site.

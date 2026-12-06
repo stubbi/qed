@@ -214,8 +214,19 @@ pub async fn submit(pool: &PgPool, learner: Uuid, s: &Submission<'_>) -> Result<
         id: owner,
         name: COURSE_OWNER.into(),
     };
-    let (candidate, _) = native::enqueue(pool, &account, s.course, s.revision).await?;
-    let (reference, _) = native::enqueue(pool, &account, s.course, s.reference).await?;
+    let (candidate, new) = native::enqueue(pool, &account, s.course, s.revision).await?;
+    let (reference, new_reference) = native::enqueue(pool, &account, s.course, s.reference).await?;
+    // Course checks wait behind the registry's own work (lower priority values run first).
+    for (c, created) in [(candidate, new), (reference, new_reference)] {
+        if created {
+            sqlx::query(
+                "update jobs set priority = 300 where idempotency_key = $1 and state = 'queued'",
+            )
+            .bind(job_key(c))
+            .execute(pool)
+            .await?;
+        }
+    }
     for c in [candidate, reference] {
         retry_fault(pool, c).await?;
     }
@@ -246,22 +257,30 @@ fn job_key(candidate: Uuid) -> String {
 /// are shared: without this, one outage would leave a common proof unchecked for everyone.
 async fn retry_fault(pool: &PgPool, candidate: Uuid) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let faulted = sqlx::query(
-        "update candidates set state = 'queued', reason = null, updated_at = now()
-         where id = $1 and state = 'fault'",
+    let faulted: bool = sqlx::query_scalar(
+        "select exists (select 1 from candidates where id = $1 and state = 'fault' for update)",
     )
     .bind(candidate)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !faulted {
+        return Ok(());
+    }
+    // The job ended `done` after its last fault, or `failed` after an error or a lost lease.
+    let requeued = sqlx::query(
+        "update jobs set state = 'queued', attempts = 0, run_after = now(), finished_at = null,
+                         locked_by = null, lease_expires_at = null, updated_at = now()
+         where idempotency_key = $1 and state in ('done', 'failed')",
+    )
+    .bind(job_key(candidate))
     .execute(&mut *tx)
     .await?
-    .rows_affected()
-        == 1;
-    if faulted {
+    .rows_affected();
+    if requeued == 1 {
         sqlx::query(
-            "update jobs set state = 'queued', attempts = 0, run_after = now(), finished_at = null,
-                             locked_by = null, lease_expires_at = null, updated_at = now()
-             where idempotency_key = $1 and state = 'done'",
+            "update candidates set state = 'queued', reason = null, updated_at = now() where id = $1",
         )
-        .bind(job_key(candidate))
+        .bind(candidate)
         .execute(&mut *tx)
         .await?;
     }
@@ -843,17 +862,20 @@ pub struct Certificate {
     pub tasks: sqlx::types::Json<Vec<Solved>>,
     pub ai_use: Option<String>,
     pub shown: bool,
+    pub toolchain: String,
     pub issued_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
 const CERT_SELECT: &str = "select c.id, c.account_id, substr(i.handle, 5) as handle, c.course,
-     c.part, c.holder, c.solved, c.total, c.tasks, c.ai_use, c.shown, c.issued_at,
+     c.part, c.holder, c.solved, c.total, c.tasks, c.ai_use, c.shown, c.toolchain, c.issued_at,
      c.revoked_at from certificates c join identities i on i.id = c.account_id";
 
 /// What a new certificate says.
 pub struct Issue<'a> {
     pub course: &'a str,
+    /// The Lean release every listed task was checked with.
+    pub toolchain: &'a str,
     pub part: &'a str,
     pub holder: &'a str,
     pub total: i32,
@@ -880,8 +902,8 @@ pub async fn issue(pool: &PgPool, account: Uuid, i: &Issue<'_>) -> Result<String
         let id = new_id();
         let done = sqlx::query(
             "insert into certificates
-                (id, account_id, course, part, holder, solved, total, tasks, ai_use, shown)
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                (id, account_id, course, part, holder, solved, total, tasks, ai_use, shown, toolchain)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
              on conflict do nothing",
         )
         .bind(&id)
@@ -894,6 +916,7 @@ pub async fn issue(pool: &PgPool, account: Uuid, i: &Issue<'_>) -> Result<String
         .bind(sqlx::types::Json(i.tasks))
         .bind(i.ai_use)
         .bind(i.shown)
+        .bind(i.toolchain)
         .execute(pool)
         .await?;
         if done.rows_affected() == 1 {

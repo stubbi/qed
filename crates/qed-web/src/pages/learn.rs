@@ -96,11 +96,13 @@ pub(crate) struct Learner {
 }
 
 /// The learner of this request. Someone who signed in with progress in this browser has it
-/// moved to their account here, whichever way they signed in.
+/// moved to their account here, whichever way they signed in. With `create`, the address of the
+/// request, a browser without a known guest becomes one, within [`GUESTS`] for that address;
+/// `None` then means the limit was reached.
 pub(crate) async fn learner(
     st: &AppState,
     headers: &HeaderMap,
-    create: bool,
+    create: Option<&str>,
 ) -> Result<Option<Learner>, sqlx::Error> {
     if let Some(a) = crate::auth::current(st, headers).await {
         let merged = match guest_digest(st, headers) {
@@ -116,7 +118,7 @@ pub(crate) async fn learner(
         }));
     }
     if let Some(digest) = guest_digest(st, headers)
-        && let Some(id) = learn::for_guest(&st.db, &digest, create).await?
+        && let Some(id) = learn::for_guest(&st.db, &digest, false).await?
     {
         return Ok(Some(Learner {
             id,
@@ -125,7 +127,15 @@ pub(crate) async fn learner(
             merged: None,
         }));
     }
-    if !create {
+    // A cookie QED does not know is replaced, never taken as a new guest's name.
+    let Some(ip) = create else {
+        return Ok(None);
+    };
+    if !st
+        .limiter
+        .hit(GUESTS, &format!("learn-guests:{ip}"))
+        .allowed
+    {
         return Ok(None);
     }
     let Some(secret) = random_hex() else {
@@ -221,24 +231,12 @@ fn fail(
     message_page(st, status, message, next, vec![])
 }
 
-/// Guests made from one address in an hour. A browser with a guest or session cookie makes none.
+/// Guests made from one address in an hour.
 const GUESTS: ratelimit::Limit = ratelimit::Limit {
     name: "learn-guests",
     limit: 20,
     window: 3600,
 };
-
-/// Whether this request may make a new guest.
-fn may_add_guest(st: &AppState, headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> bool {
-    if guest_secret(st, headers).is_some() || crate::workspace::cookie_digest(st, headers).is_some()
-    {
-        return true;
-    }
-    let ip = client_ip(headers, peer, st.cfg.trust_proxy);
-    st.limiter
-        .hit(GUESTS, &format!("learn-guests:{ip}"))
-        .allowed
-}
 
 fn too_many_guests(st: &AppState, headers: &HeaderMap) -> Response {
     fail(
@@ -735,7 +733,7 @@ pub async fn progress(
             "Use /learn/lean-4-from-scratch.",
         );
     }
-    let l = match learner(&st, &headers, false).await {
+    let l = match learner(&st, &headers, None).await {
         Ok(l) => l,
         Err(e) => return db_error(&st, &headers, e),
     };
@@ -811,11 +809,10 @@ pub async fn watched(
         );
     }
     let on = f.watched != "0";
-    if on && !may_add_guest(&st, &headers, peer) {
-        return too_many_guests(&st, &headers);
-    }
-    let l = match learner(&st, &headers, on).await {
+    let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
+    let l = match learner(&st, &headers, on.then_some(ip.as_str())).await {
         Ok(Some(l)) => l,
+        Ok(None) if on => return too_many_guests(&st, &headers),
         Ok(None) => return private(StatusCode::NO_CONTENT.into_response()),
         Err(e) => return db_error(&st, &headers, e),
     };
@@ -889,21 +886,9 @@ pub async fn submit(
             "Try again later, or use the Lean playground meanwhile.",
         );
     }
-    if !may_add_guest(&st, &headers, peer) {
-        return too_many_guests(&st, &headers);
-    }
-    let l = match learner(&st, &headers, true).await {
+    let l = match learner(&st, &headers, Some(&ip)).await {
         Ok(Some(l)) => l,
-        Ok(None) => {
-            return fail(
-                &st,
-                &headers,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "QED could not keep track of this browser.",
-                "Allow cookies for qedsquare.com, or sign in.",
-            );
-        }
+        Ok(None) => return too_many_guests(&st, &headers),
         Err(err) => return db_error(&st, &headers, err),
     };
     let source = c.source(e, n, task, &proof);
@@ -1030,7 +1015,7 @@ pub async fn check(
     Path((slug, id)): Path<(String, Uuid)>,
     headers: HeaderMap,
 ) -> Response {
-    let l = match learner(&st, &headers, false).await {
+    let l = match learner(&st, &headers, None).await {
         Ok(Some(l)) if slug == st.course.slug => l,
         Ok(_) => {
             return fail(
@@ -1138,10 +1123,9 @@ pub async fn quiz(
         .map(|(i, q)| answers.get(i).copied().flatten() == Some(q.answer))
         .collect();
     let passed = right.iter().all(|r| *r);
-    if passed && !may_add_guest(&st, &headers, peer) {
-        return too_many_guests(&st, &headers);
-    }
-    let l = match learner(&st, &headers, passed).await {
+    let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
+    let l = match learner(&st, &headers, passed.then_some(ip.as_str())).await {
+        Ok(None) if passed => return too_many_guests(&st, &headers),
         Ok(l) => l,
         Err(e) => return db_error(&st, &headers, e),
     };
