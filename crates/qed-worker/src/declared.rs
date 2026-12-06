@@ -1,0 +1,135 @@
+//! Repositories QED verifies at pinned commits, declared in configuration (`QED_PROJECTS`), so
+//! that what production checks is written in git. At start the worker stores each one as a
+//! candidate of the source `repositories` and queues a run for those that are new or changed;
+//! storing is idempotent, so a restart queues nothing twice.
+//!
+//! One project per line: `<https repository URL> <commit> <environment> [<cost class>]`. Blank
+//! lines and lines starting with `#` are skipped.
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+
+use crate::app::App;
+use crate::ingest::{self, Discovery, Found, SourceAdapter, SourceInfo};
+
+/// One declared project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Declared {
+    pub repo: String,
+    pub commit: String,
+    pub environment: String,
+    pub cost_class: &'static str,
+}
+
+/// Read `QED_PROJECTS`. A malformed line is an error: a typo must not silently drop a project.
+pub fn parse(text: &str) -> anyhow::Result<Vec<Declared>> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        anyhow::ensure!(
+            (3..=4).contains(&parts.len()),
+            "QED_PROJECTS line {}: expected `<repository> <commit> <environment> [<cost class>]`",
+            i + 1
+        );
+        anyhow::ensure!(
+            parts[1].len() == 40 && parts[1].bytes().all(|b| b.is_ascii_hexdigit()),
+            "QED_PROJECTS line {}: the commit must be a full 40-character SHA-1",
+            i + 1
+        );
+        let cost_class = match parts.get(3).copied().unwrap_or("M") {
+            "S" => "S",
+            "M" => "M",
+            "L" => "L",
+            "XL" => "XL",
+            other => anyhow::bail!("QED_PROJECTS line {}: unknown cost class {other:?}", i + 1),
+        };
+        out.push(Declared {
+            repo: parts[0].to_string(),
+            commit: parts[1].to_ascii_lowercase(),
+            environment: parts[2].to_string(),
+            cost_class,
+        });
+    }
+    Ok(out)
+}
+
+struct Repositories(Vec<Found>);
+
+#[async_trait]
+impl SourceAdapter for Repositories {
+    fn info(&self) -> SourceInfo {
+        SourceInfo {
+            id: "repositories".into(),
+            name: "Repositories".into(),
+            kind: "repository".into(),
+            url: None,
+            licence: None,
+        }
+    }
+    async fn discover(&self, _: &Value, _: Option<usize>) -> anyhow::Result<Discovery> {
+        Ok(Discovery {
+            project: None,
+            candidates: self.0.clone(),
+            catalogue: vec![],
+            cursor: json!({}),
+            refused: vec![],
+        })
+    }
+}
+
+/// Store the declared projects and queue runs for the new or changed ones. Returns how many runs
+/// were queued.
+pub async fn enqueue(app: &App, projects: &[Declared]) -> anyhow::Result<usize> {
+    if projects.is_empty() {
+        return Ok(0);
+    }
+    let mut found = Vec::new();
+    for p in projects {
+        let provenance = json!({"repository": p.repo, "commit": p.commit, "declared": true});
+        let mut f = ingest::git_repo::project_candidate_at(
+            "repositories",
+            &p.repo,
+            &p.commit,
+            None,
+            &[],
+            provenance,
+        )?;
+        f.environment = Some(p.environment.clone());
+        f.cost_class = Some(p.cost_class);
+        found.push(f);
+    }
+    let adapter = Repositories(found);
+    let cursor = qed_core::db::registry::cursor(&app.pool, "repositories").await?;
+    let d = adapter.discover(&cursor, None).await?;
+    ingest::store_and_enqueue(&app.pool, &adapter, &cursor, &d, false).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declared_projects_are_read_strictly() {
+        let text = "# Batteries at Lean v4.36.0\nhttps://github.com/leanprover-community/batteries b4b25a3886a16daacaf6615c2eea7170a6e8f458 v4.36.0-core L\n\nhttps://github.com/stubbi/qed-examples 2780df6f72170ef028b5887e067034f0bc9409ef v4.36.0-core\n";
+        let p = parse(text).unwrap();
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].cost_class, "L");
+        assert_eq!(p[1].cost_class, "M");
+        assert_eq!(p[1].environment, "v4.36.0-core");
+        assert!(
+            parse("https://github.com/a/b main v4.36.0-core").is_err(),
+            "a branch is not a commit"
+        );
+        assert!(parse("https://github.com/a/b").is_err());
+        assert!(
+            parse(
+                "https://github.com/a/b b4b25a3886a16daacaf6615c2eea7170a6e8f458 v4.36.0-core XXL"
+            )
+            .is_err()
+        );
+    }
+}

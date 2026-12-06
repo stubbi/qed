@@ -24,6 +24,8 @@ pub struct Config {
     pub worker_id: String,
     pub environments_dir: PathBuf,
     pub default_environment: Option<String>,
+    /// Repositories QED verifies at pinned commits (`QED_PROJECTS`, crate::declared).
+    pub projects: Vec<crate::declared::Declared>,
     /// Seconds between re-verification samples (`QED_SWEEP_SAMPLE_SECS`, a day by default).
     pub sweep_sample_secs: u64,
     /// Candidates per sample (`QED_SWEEP_SAMPLE_SIZE`, 20 by default).
@@ -110,6 +112,7 @@ impl Config {
                 var("QED_ENVIRONMENTS").unwrap_or_else(|| "/opt/qed/environments".into()),
             ),
             default_environment: var("QED_DEFAULT_ENVIRONMENT"),
+            projects: crate::declared::parse(&var("QED_PROJECTS").unwrap_or_default())?,
             sweep_sample_secs: var("QED_SWEEP_SAMPLE_SECS")
                 .map(|s| s.parse())
                 .transpose()?

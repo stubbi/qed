@@ -30,6 +30,18 @@ pub async fn run(config: config::Config, serve: bool) -> anyhow::Result<()> {
         result = startup => result?,
     };
 
+    // The repositories declared in configuration: new or changed ones get a run.
+    if serve {
+        match qed_worker::declared::enqueue(&app, &app.config.projects).await {
+            Ok(n) => tracing::info!(
+                declared = app.config.projects.len(),
+                queued = n,
+                "declared projects stored"
+            ),
+            Err(error) => tracing::error!(%error, "storing the declared projects failed"),
+        }
+    }
+
     let (stop, stopped) = watch::channel(false);
     let mut background = JoinSet::new();
     if let Some(addr) = app.config.metrics_addr.clone() {
