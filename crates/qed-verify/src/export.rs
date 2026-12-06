@@ -671,6 +671,45 @@ impl Export {
         (lines, declarations)
     }
 
+    /// The lines of the unsafe and the partial declarations, with how many of each. No kernel
+    /// checks them: Lean's checker and lean4lean skip them on replay, nanoda panics on them, and
+    /// con-leche and con-ron decline them. Lean adds a partial `f._unsafe_rec` for every recursive
+    /// definition, so almost every project has some. Lean's kernel refuses a safe declaration that
+    /// mentions one, so leaving them out leaves a closed export; that is checked here, not assumed,
+    /// and an export where a kept declaration mentions one is an error.
+    pub fn unchecked(&self) -> Result<(BTreeSet<u64>, usize, usize), String> {
+        let a = self.a();
+        let out = |c: &Const| c.is_unsafe || c.safety == "partial";
+        let (mut lines, mut unsafe_, mut partial) = (BTreeSet::new(), 0, 0);
+        for c in self.consts.iter().filter(|c| out(c)) {
+            lines.insert(c.line);
+            if c.is_unsafe {
+                unsafe_ += 1;
+            } else {
+                partial += 1;
+            }
+        }
+        for (i, c) in self.consts.iter().enumerate().filter(|(_, c)| !out(c)) {
+            if let Some(&j) = a.type_refs[i]
+                .iter()
+                .chain(&a.value_refs[i])
+                .find(|&&j| out(&self.consts[j]))
+            {
+                return Err(format!(
+                    "{} is safe but mentions {}, which is {}; Lean's kernel refuses that",
+                    c.name,
+                    self.consts[j].name,
+                    if self.consts[j].is_unsafe {
+                        "unsafe"
+                    } else {
+                        "partial"
+                    }
+                ));
+            }
+        }
+        Ok((lines, unsafe_, partial))
+    }
+
     /// The axioms declaration `i` depends on, sorted by name.
     pub fn axioms(&self, i: usize) -> Vec<String> {
         let mut v: Vec<String> = self.a().axioms[i]
@@ -1360,6 +1399,60 @@ mod tests {
         assert_eq!(e.uses(t), vec!["P".to_string(), "p".to_string()]);
         assert_eq!(e.meta.lean_version, "4.33.1");
         assert_eq!(e.sha256, hex::encode(Sha256::digest(SMALL.as_bytes())));
+    }
+
+    /// A safe definition `f`, its partial twin `f._unsafe_rec` as Lean adds for a recursive
+    /// definition, an unsafe `g` that uses the twin, and a theorem.
+    const WITH_UNSAFE: &str = r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.36.0"}}}
+{"in":1,"str":{"pre":0,"str":"T"}}
+{"in":2,"str":{"pre":0,"str":"f"}}
+{"in":3,"str":{"pre":2,"str":"_unsafe_rec"}}
+{"in":4,"str":{"pre":0,"str":"g"}}
+{"in":5,"str":{"pre":0,"str":"t"}}
+{"ie":0,"sort":0}
+{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}
+{"ie":1,"const":{"name":1,"us":[]}}
+{"def":{"name":2,"levelParams":[],"type":0,"value":1,"hints":"opaque","safety":"safe","all":[2]}}
+{"def":{"name":3,"levelParams":[],"type":0,"value":1,"hints":"opaque","safety":"partial","all":[3]}}
+{"ie":2,"const":{"name":3,"us":[]}}
+{"def":{"name":4,"levelParams":[],"type":0,"value":2,"hints":"opaque","safety":"unsafe","all":[4]}}
+{"thm":{"name":5,"levelParams":[],"type":1,"value":1,"all":[5]}}
+"#;
+
+    #[test]
+    fn unsafe_and_partial_declarations_are_left_out_and_the_rest_stays_closed() {
+        let e = Export::parse(WITH_UNSAFE.as_bytes(), Limits::default()).unwrap();
+        let (lines, unsafe_, partial) = e.unchecked().unwrap();
+        assert_eq!((unsafe_, partial), (1, 1));
+        let mut bytes = Vec::new();
+        copy_without_lines(
+            WITH_UNSAFE.as_bytes(),
+            &mut bytes,
+            &lines,
+            Limits::default(),
+        )
+        .unwrap();
+        let r = Export::parse(bytes.as_slice(), Limits::default()).unwrap();
+        let names: Vec<&str> = r.consts.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["T", "f", "t"]);
+        assert_eq!(r.unchecked().unwrap(), (BTreeSet::new(), 0, 0));
+    }
+
+    #[test]
+    fn a_safe_declaration_that_mentions_a_partial_one_is_refused() {
+        // Lean's kernel never writes this; a crafted export can. Leaving the partial declaration
+        // out would leave `h` pointing at nothing, so the export is refused instead.
+        let crafted = format!(
+            "{WITH_UNSAFE}{}\n{}\n",
+            r#"{"in":6,"str":{"pre":0,"str":"h"}}"#,
+            r#"{"def":{"name":6,"levelParams":[],"type":0,"value":2,"hints":"opaque","safety":"safe","all":[6]}}"#
+        );
+        let e = Export::parse(crafted.as_bytes(), Limits::default()).unwrap();
+        let err = e.unchecked().unwrap_err();
+        assert!(
+            err.contains("h is safe but mentions f._unsafe_rec, which is partial"),
+            "{err}"
+        );
     }
 
     #[test]

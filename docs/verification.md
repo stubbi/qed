@@ -499,6 +499,16 @@ environment file), and the step records how many it left out (`left_out`) and th
 checked. A verified theorem is accepted by all six; a conditional one by four, and the two con
 kernels are recorded as declined for it (see [Listing](#listing)).
 
+Unsafe and partial declarations, measured on the first project run: no kernel checks them. Lean's
+checker and `lean4lean` skip them on replay, `nanoda` panics on them (an assertion in its parser),
+and `con-leche` and `con-ron` decline them. Lean adds a partial `f._unsafe_rec` for every recursive
+definition, so almost every project has some. Every export kernel therefore checks the export
+without them. Lean's kernel refuses a safe declaration that mentions one, so what remains is
+closed; QED checks that before writing the file, and an export where a kept declaration mentions
+one is refused. The step records how many it left out (`left_out_unsafe`, `left_out_partial`) and
+the SHA-256 of what it checked (`checked_export_sha256`). None of them is listed. A `partial def`
+is listed by the safe opaque constant Lean makes for it, which the kernels do check.
+
 ### Lean v4.33.1 (the catalogue's environment): `v4.33-module-replay+v4.36-advisory`
 
 The v4.36 kernels cannot give a sound verdict on a v4.33.1 export, measured on the full v4.33.1
