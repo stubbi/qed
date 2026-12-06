@@ -8,7 +8,8 @@ the engine.
 
 | Binary | Where it runs | What it does |
 | --- | --- | --- |
-| `qed-worker` | Deployment in namespace `qed` | Ingest, the job queue, run orchestration, head signing, Rekor anchoring, sweeps, metrics |
+| `qed-worker serve` | Deployment `qed-worker` in namespace `qed` | Ingest, the job queue, run orchestration, sweeps, metrics. In production it holds no signing key |
+| `qed-worker sign` | Deployment `qed-signer` in namespace `qed` | Head signing and Rekor anchoring, every `QED_HEAD_INTERVAL_SECS`. The only process with the signing key; it reaches only the database and Rekor |
 | `qed-verify` | Step pods, and on a witness's own machine | The pipeline steps, the measuring shim, references, witness runs |
 | `qed-export` | Step pods (verify image) | Writes NDJSON exports; one build per toolchain |
 
@@ -19,6 +20,8 @@ qed-worker migrate                       apply migrations
 qed-worker serve                         apply migrations, then job loops, housekeeping, DOIs and
                                          reviews when enabled, /healthz and /metrics
 qed-worker drain                         run jobs until the queue is empty, then stop
+qed-worker sign                          sign and anchor the head every QED_HEAD_INTERVAL_SECS until stopped;
+                                         refuses to start without a key
 qed-worker keygen                        new log signing key (prints the seed once)
 qed-worker sign-head                     sign the head now and anchor it
 qed-worker verify-log                    re-check every link, every stored attestation, the latest head
@@ -160,7 +163,7 @@ the bytes read from its recorded object version.
   the named git and package hosts. `collect` can reach the named storage host. `build` and
   `replay` have no egress.
 - **Secrets** (1Password items, as stubbi/cloud names them): the database URL from CloudNativePG
-  (`qed-db-app`), `qed-log-signing` (worker only), `qed-object-storage` (the S3 keys of the
+  (`qed-db-app`), `qed-log-signing` (`qed-signer` only), `qed-object-storage` (the S3 keys of the
   artifacts bucket), `qed-app` (`QED_SECRET`); with DOIs or reviews on, `qed-datacite`,
   `qed-anthropic` and `qed-openai` (worker only).
 - **Buckets.** One for blobs (logs, attestations, exports), versioned; one public bucket for the log
