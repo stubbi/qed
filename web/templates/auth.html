@@ -61,7 +61,8 @@
     {%- when Step::In with { handle } %}
       <h1>You are signed in</h1>
       <p class="au-lead">As <a href="/@{{ handle }}">@{{ handle }}</a>.</p>
-      <a class="au-primary au-go" href="/settings">Settings</a>
+      <a class="au-primary au-go" href="/workspace">New proof</a>
+      <a class="au-secondary au-go" href="/settings">Settings</a>
       {%- if github %}
       <a class="au-secondary au-go" href="/auth/github">Link a GitHub account</a>
       {%- endif %}

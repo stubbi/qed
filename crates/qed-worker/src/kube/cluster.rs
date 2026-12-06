@@ -83,6 +83,27 @@ impl KubeCluster {
         ))
     }
 
+    /// What holds the Job's pod back, from the pod and its events.
+    async fn not_started(&self, job: &str) -> String {
+        let Ok(Some(pod)) = self.the_pod(job).await else {
+            return match self.create_failure(job).await {
+                Some(why) => format!("no pod was created: {why}"),
+                None => "no pod was created".into(),
+            };
+        };
+        let name = pod.metadata.name.clone().unwrap_or_default();
+        let lp = ListParams::default().fields(&format!(
+            "involvedObject.kind=Pod,involvedObject.name={name}"
+        ));
+        let events = self
+            .events
+            .list(&lp)
+            .await
+            .map(|l| l.items)
+            .unwrap_or_default();
+        held_by(&pod, &events)
+    }
+
     async fn the_pod(&self, job: &str) -> anyhow::Result<Option<Pod>> {
         let lp = ListParams::default().labels(&format!("batch.kubernetes.io/job-name={job}"));
         Ok(self.pods.list(&lp).await?.items.into_iter().next())
@@ -99,10 +120,15 @@ impl KubeCluster {
         // Waiting for a pod that runs (or already ended).
         let pod_name = loop {
             if Instant::now() > deadline {
+                // The step never ran, so this is the cluster's fault: say what held it.
+                let why = self.not_started(name).await;
                 return Ok(Outcome {
-                    timed_out: true,
                     log_incomplete: true,
                     log_transport_interrupted: true,
+                    sandbox_error: Some(format!(
+                        "its pod did not start within {}: {why}",
+                        minutes(wait)
+                    )),
                     wall_ms: started.elapsed().as_millis() as u64,
                     ..Default::default()
                 });
@@ -144,13 +170,20 @@ impl KubeCluster {
                     }
                 }
             }
+            // The pod has not run, so the step did not either.
             if let Some((timed_out, why)) = job_failure {
+                let error = if timed_out {
+                    format!(
+                        "its pod did not start before the Job's deadline: {}",
+                        self.not_started(name).await
+                    )
+                } else {
+                    format!("the Job failed before its step ran: {why}")
+                };
                 return Ok(Outcome {
-                    timed_out,
                     log_incomplete: true,
                     log_transport_interrupted: true,
-                    sandbox_error: (!timed_out)
-                        .then_some(format!("the Job failed before its step ran: {why}")),
+                    sandbox_error: Some(error),
                     wall_ms: started.elapsed().as_millis() as u64,
                     ..Default::default()
                 });
@@ -218,6 +251,67 @@ async fn follow_pod_logs(stream: impl AsyncRead, log: &Sender<Vec<u8>>) -> bool 
             Err(_) => return false,
         }
     }
+}
+
+fn minutes(d: Duration) -> String {
+    match d.as_secs().div_ceil(60) {
+        1 => "1 minute".into(),
+        n => format!("{n} minutes"),
+    }
+}
+
+/// Why a pod that should have started has not: its scheduling condition, its container's waiting
+/// reason and its newest warning, for the run page. At most 600 characters.
+fn held_by(p: &Pod, events: &[Event]) -> String {
+    let clip = |s: &str, n: usize| -> String {
+        let s = s.trim();
+        match s.char_indices().nth(n) {
+            Some((i, _)) => format!("{}…", &s[..i]),
+            None => s.to_string(),
+        }
+    };
+    let mut parts = Vec::new();
+    let status = p.status.as_ref();
+    if let Some(c) = status.and_then(|s| s.conditions.as_ref()).and_then(|c| {
+        c.iter()
+            .find(|c| c.type_ == "PodScheduled" && c.status == "False")
+    }) {
+        parts.push(format!(
+            "not scheduled ({}): {}",
+            c.reason.as_deref().unwrap_or("no reason"),
+            clip(c.message.as_deref().unwrap_or(""), 240)
+        ));
+    }
+    if let Some(w) = status
+        .and_then(|s| s.container_statuses.as_ref())
+        .and_then(|c| c.first())
+        .and_then(|c| c.state.as_ref())
+        .and_then(|s| s.waiting.as_ref())
+    {
+        let reason = w.reason.as_deref().unwrap_or("Waiting");
+        match w.message.as_deref().filter(|m| !m.trim().is_empty()) {
+            Some(m) => parts.push(format!("container {reason}: {}", clip(m, 160))),
+            None => parts.push(format!("container {reason}")),
+        }
+    }
+    let newest = events
+        .iter()
+        .filter(|e| e.type_.as_deref() == Some("Warning"))
+        .max_by_key(|e| e.last_timestamp.as_ref().map(|t| t.0));
+    if let Some(e) = newest {
+        parts.push(format!(
+            "{}: {}",
+            e.reason.as_deref().unwrap_or("Warning"),
+            clip(e.message.as_deref().unwrap_or(""), 240)
+        ));
+    }
+    if parts.is_empty() {
+        let phase = status.and_then(|s| s.phase.as_deref()).unwrap_or("Pending");
+        parts.push(format!(
+            "the pod stayed {phase} and the cluster gave no reason"
+        ));
+    }
+    clip(&parts.join("; "), 600)
 }
 
 /// A container that cannot start, as its waiting reason says. Image pulls are given time.
@@ -453,6 +547,113 @@ mod tests {
         assert!(outcome.log_incomplete);
         assert!(!outcome.log_transport_interrupted);
         assert_eq!(messages.try_recv().unwrap(), diagnostic.as_bytes());
+    }
+
+    #[test]
+    fn a_pod_that_waits_says_what_holds_it() {
+        let pod: Pod = serde_json::from_value(json!({
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"},
+            "status": {"phase": "Pending", "conditions": [{
+                "type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+                "message": "0/5 nodes are available: 5 node(s) had untolerated taint."
+            }]}
+        }))
+        .unwrap();
+        let events: Vec<Event> = serde_json::from_value(json!([
+            {"metadata": {"name": "a"}, "involvedObject": {}, "type": "Warning",
+             "reason": "FailedScheduling", "message": "old", "lastTimestamp": "2026-12-06T18:00:00Z"},
+            {"metadata": {"name": "b"}, "involvedObject": {}, "type": "Normal",
+             "reason": "TriggeredScaleUp", "message": "pod triggered scale-up",
+             "lastTimestamp": "2026-12-06T18:20:00Z"},
+            {"metadata": {"name": "c"}, "involvedObject": {}, "type": "Warning",
+             "reason": "NotTriggerScaleUp", "message": "pod didn't trigger scale-up: max node group size reached",
+             "lastTimestamp": "2026-12-06T18:10:00Z"}
+        ]))
+        .unwrap();
+        let why = held_by(&pod, &events);
+        assert!(
+            why.starts_with("not scheduled (Unschedulable): 0/5 nodes"),
+            "{why}"
+        );
+        assert!(
+            why.ends_with(
+                "NotTriggerScaleUp: pod didn't trigger scale-up: max node group size reached"
+            ),
+            "{why}"
+        );
+
+        let pulling: Pod = serde_json::from_value(json!({
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"},
+            "status": {"phase": "Pending", "containerStatuses": [{
+                "name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "",
+                "state": {"waiting": {"reason": "ImagePullBackOff", "message": "Back-off pulling image"}}
+            }]}
+        }))
+        .unwrap();
+        assert_eq!(
+            held_by(&pulling, &[]),
+            "container ImagePullBackOff: Back-off pulling image"
+        );
+        let quiet: Pod = serde_json::from_value(json!({
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"}, "status": {"phase": "Pending"}
+        }))
+        .unwrap();
+        assert_eq!(
+            held_by(&quiet, &[]),
+            "the pod stayed Pending and the cluster gave no reason"
+        );
+        let long = "x".repeat(2000);
+        let noisy: Vec<Event> = serde_json::from_value(json!([
+            {"metadata": {"name": "a"}, "involvedObject": {}, "type": "Warning", "reason": "R", "message": long}
+        ]))
+        .unwrap();
+        assert!(held_by(&pod, &noisy).chars().count() <= 601);
+    }
+
+    #[tokio::test]
+    async fn a_step_whose_pod_never_starts_is_a_fault_that_says_why() {
+        use axum::{Json, Router, routing::get};
+        let api = Router::new()
+            .route(
+                "/apis/batch/v1/namespaces/test/jobs/step",
+                get(|| async {
+                    Json(json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "step"}, "status": {}}))
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/test/pods",
+                get(|| async {
+                    Json(json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": [{
+                        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "step-x"},
+                        "status": {"phase": "Pending", "conditions": [{
+                            "type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+                            "message": "0/3 nodes are available"
+                        }]}
+                    }]}))
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/test/events",
+                get(|| async {
+                    Json(json!({"apiVersion": "v1", "kind": "EventList", "metadata": {}, "items": [
+                        {"metadata": {"name": "e"}, "involvedObject": {}, "type": "Warning",
+                         "reason": "FailedScheduling", "message": "0/3 nodes are available"}
+                    ]}))
+                }),
+            );
+        let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
+        let (log, _messages) = tokio::sync::mpsc::channel(2);
+        let outcome = cluster
+            .wait("step", Duration::from_secs(1), &log)
+            .await
+            .unwrap();
+        assert!(!outcome.timed_out);
+        let why = outcome.sandbox_error.expect("a fault");
+        assert!(
+            why.starts_with("its pod did not start within 1 minute: not scheduled (Unschedulable)"),
+            "{why}"
+        );
+        assert!(why.contains("FailedScheduling"), "{why}");
     }
 
     #[tokio::test]

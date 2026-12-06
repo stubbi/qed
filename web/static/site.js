@@ -125,6 +125,8 @@
         if (!me || !/^[a-z0-9-]{2,39}$/.test(me.handle)) return;
         signIn.textContent = "@" + me.handle;
         signIn.setAttribute("href", "/@" + me.handle);
+        var newProof = $("header nav a[data-new-proof]");
+        if (newProof) newProof.hidden = false;
         // Follow buttons say whether this account follows the page already.
         all("form[data-follow]").forEach(function (f) {
           // On your own page, settings instead of following yourself.
