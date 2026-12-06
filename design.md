@@ -380,6 +380,15 @@ and the user agent. The salt is random, is deleted the next day, and is stored n
 Counts older than 8 days are deleted. A search is offered when at least five visitors made it in
 the past 7 days and it still finds a verified result.
 
+## Open statements
+
+A theorem whose own proof is `sorry` is an open statement: Lean's kernels accept its statement,
+and nothing proves it. One that rests on another declaration's `sorry` stays unlisted. Open
+statements appear only under Explore's **Open** status, with the count line **{n} open statements
+· each proof is sorry**. Their card reads **Open statement** where others show the status, and has
+no kernel strip, because squares of accepted kernels would read as a proof. They are never
+counted as verified and never indexed. When a later run proves the statement, it becomes a
+verified result and keeps its page.
 ## Owners
 
 Every result names its owner and project, as `owner / project`, in the card's last row and on the

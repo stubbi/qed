@@ -269,7 +269,7 @@ pub struct TheoremRecord {
     pub slug: String,
     pub url: String,
     pub api_url: String,
-    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked"]))]
+    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked", "open"]))]
     pub status: String,
     /// The declaration as Lean checked it. For a disproof, the solution's theorem, which states
     /// the negation of `name`'s statement.
@@ -567,7 +567,7 @@ pub struct SubmissionRun {
 pub struct CheckedTheorem {
     #[serde(flatten)]
     pub theorem: TheoremRef,
-    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked"]))]
+    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked", "open"]))]
     pub status: String,
     /// Why it is not listed; null when it is.
     pub reason: Option<&'static str>,

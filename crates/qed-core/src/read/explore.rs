@@ -24,7 +24,8 @@ pub const AGES: [i32; 3] = [7, 30, 365];
 pub struct Filters {
     /// Any of these fields, areas or top-level fields. None means every field.
     pub fields: Vec<String>,
-    /// `verified` or `conditional`. None means both.
+    /// `verified`, `conditional` or `open`. None means verified and conditional: open statements
+    /// are listed only when asked for.
     pub status: Option<String>,
     /// First verified within this many days, one of [`AGES`].
     pub since: Option<i32>,
@@ -106,6 +107,8 @@ pub struct Facets {
     pub fields: HashMap<String, i64>,
     pub verified: i64,
     pub conditional: i64,
+    /// Open statements that match the query and the fields: their own proof is `sorry`.
+    pub open: i64,
     /// Any time, then within 7, 30 and 365 days.
     pub since: [i64; 4],
 }
@@ -144,11 +147,102 @@ pub async fn page(
     limit: i64,
 ) -> Result<Page, sqlx::Error> {
     let q = q.trim();
-    if q.is_empty() {
-        browse(pool, filters, order, after, limit).await
-    } else {
-        find(pool, q, filters, order, after, limit).await
+    if filters.status.as_deref() == Some("open") {
+        return open_page(pool, q, filters, after, limit).await;
     }
+    let mut page = if q.is_empty() {
+        browse(pool, filters, order, after, limit).await?
+    } else {
+        find(pool, q, filters, order, after, limit).await?
+    };
+    page.facets.open = open_count(pool, q, &filters.field_ids()).await?;
+    Ok(page)
+}
+
+/// The words of `q` as a `to_tsquery` expression, or `None` when it has none.
+fn open_words(q: &str) -> Option<String> {
+    let terms = search::query_terms(q);
+    (!terms.is_empty()).then(|| search::all_words(&terms))
+}
+
+/// Push the conditions every open statement in a list meets.
+fn push_open(b: &mut QueryBuilder<'_, Postgres>, q: &str, field_ids: &[String]) {
+    b.push(
+        " from theorems t join projects p on p.id = t.project_id and p.visibility = 'public'
+          where t.status = 'open' and t.visibility = 'public'",
+    );
+    if !field_ids.is_empty() {
+        b.push(" and t.fields && ").push_bind(field_ids.to_vec());
+    }
+    if let Some(tsq) = open_words(q) {
+        b.push(" and (t.search @@ to_tsquery('simple', ")
+            .push_bind(tsq)
+            .push(") or t.name = ")
+            .push_bind(q.to_string())
+            .push(")");
+    }
+}
+
+/// How many open statements match `q` and the fields.
+async fn open_count(pool: &PgPool, q: &str, field_ids: &[String]) -> Result<i64, sqlx::Error> {
+    let mut b: QueryBuilder<Postgres> = QueryBuilder::new("select count(*)");
+    push_open(&mut b, q, field_ids);
+    b.build_query_scalar().fetch_one(pool).await
+}
+
+/// Open statements, newest run first. Their counts stand in for the verified ones.
+async fn open_page(
+    pool: &PgPool,
+    q: &str,
+    filters: &Filters,
+    after: Option<&str>,
+    limit: i64,
+) -> Result<Page, sqlx::Error> {
+    let ids = filters.field_ids();
+    let total = open_count(pool, q, &ids).await?;
+    let mut b: QueryBuilder<Postgres> = QueryBuilder::new(format!(
+        "select * from ({ROW_SELECT} where t.status = 'open' and t.visibility = 'public') x where x.id in (select t.id"
+    ));
+    push_open(&mut b, q, &ids);
+    b.push(")");
+    if let Some(k) = after.and_then(RecentKey::decode) {
+        b.push(" and (x.last_verified_at, x.id) < (")
+            .push_bind(k.at)
+            .push(", ")
+            .push_bind(k.id)
+            .push(")");
+    }
+    b.push(" order by x.last_verified_at desc nulls last, x.id desc limit ")
+        .push_bind(limit + 1);
+    let mut rows: Vec<TheoremRow> = b.build_query_as().fetch_all(pool).await?;
+    let more = rows.len() as i64 > limit;
+    rows.truncate(limit as usize);
+    let next = if more {
+        rows.last()
+            .and_then(|r| RecentKey::of(r, Sort::LastVerified))
+            .map(|k| k.encode())
+    } else {
+        None
+    };
+    let mut facets = Facets {
+        open: total,
+        ..Default::default()
+    };
+    // Each field's count leaves the field filter out, as the other groups do.
+    let mut b: QueryBuilder<Postgres> = QueryBuilder::new("select t.fields");
+    push_open(&mut b, q, &[]);
+    let by_field: Vec<(Vec<String>,)> = b.build_query_as().fetch_all(pool).await?;
+    for (fs,) in &by_field {
+        for f in field_keys(fs) {
+            *facets.fields.entry(f).or_default() += 1;
+        }
+    }
+    Ok(Page {
+        rows: rows.into_iter().map(|r| (r, Usage::default())).collect(),
+        next,
+        facets,
+        ..Default::default()
+    })
 }
 
 /// A ranked match with what the counts and orders need.
