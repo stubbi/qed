@@ -387,7 +387,7 @@ mod tests {
         }
         /// `(clientDataJSON, attestationObject)` for a registration.
         fn create(&mut self, challenge: &[u8], origin: &str, rp: &str) -> (Vec<u8>, Vec<u8>) {
-            let point = self.key.verifying_key().to_encoded_point(false);
+            let point = self.key.verifying_key().to_sec1_point(false);
             let mut cose = head(5, 5);
             for (k, v) in [(int(1), int(2)), (int(3), int(ES256)), (int(-1), int(1))] {
                 cose.extend(k);

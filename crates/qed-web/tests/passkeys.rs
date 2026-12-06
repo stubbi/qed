@@ -69,7 +69,7 @@ impl Authenticator {
         d
     }
     fn create(&mut self, challenge: &str) -> Value {
-        let p = self.key.verifying_key().to_encoded_point(false);
+        let p = self.key.verifying_key().to_sec1_point(false);
         let mut cose = head(5, 5);
         for (k, v) in [
             (int(1), int(2)),
