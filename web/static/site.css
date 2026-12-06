@@ -684,6 +684,8 @@ body.about-page, body.press-page, body.explore-page, body.profile-page, body.aut
 #qed-auth .au-secondary:hover { background:var(--qa-surface); }
 #qed-auth button:focus-visible { outline:2px solid var(--qa-focus); outline-offset:3px; }
 #qed-auth .au-form button { margin-top:8px; }
+#qed-auth a.au-go { display:flex; align-items:center; justify-content:center; width:100%; min-height:48px; margin:0 0 12px; padding:0 18px; border-radius:2px; font:600 15px/1 var(--body); text-decoration:none; }
+#qed-auth a.au-go:focus-visible { outline:2px solid var(--qa-focus); outline-offset:3px; }
 #qed-auth .au-passkey { margin:0 0 12px; }
 #qed-auth button:disabled { opacity:.6; cursor:progress; }
 #qed-auth .au-note, #qed-auth .au-hint, #qed-auth .au-small { margin:6px 0 0; color:var(--qa-muted); font-size:13px; }
