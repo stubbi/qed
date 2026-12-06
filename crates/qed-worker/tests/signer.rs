@@ -75,7 +75,7 @@ async fn heads(pool: &PgPool) -> (i64, i64) {
 }
 
 #[tokio::test]
-async fn sign_signs_and_anchors_each_new_head_and_stops_on_sigterm() {
+async fn sign_signs_and_anchors_each_new_head_refuses_a_forged_one_and_stops_on_sigterm() {
     let Ok(url) = std::env::var("DATABASE_URL") else {
         eprintln!("DATABASE_URL not set; skipped");
         return;
@@ -94,7 +94,7 @@ async fn sign_signs_and_anchors_each_new_head_and_stops_on_sigterm() {
     append(&pool, 0, 2).await;
 
     let key = LogSigner::generate().seed_base64();
-    let mut child = sign(&url, Some(&key));
+    let child = sign(&url, Some(&key));
     // The latest signed sequence and the number of anchored heads.
     let wait_for = |want: (i64, i64)| {
         let pool = pool.clone();
@@ -113,14 +113,32 @@ async fn sign_signs_and_anchors_each_new_head_and_stops_on_sigterm() {
     append(&pool, 2, 3).await;
     wait_for((3, 2)).await;
 
+    // Anyone who can write the database can store a head. The signer neither anchors one that is
+    // not an entry of the chain nor signs past it.
+    sqlx::query(
+        "insert into log_heads (seq, head, key_id, signature) values (4, $1, 'ed25519:0', 'AA==')",
+    )
+    .bind("f".repeat(64))
+    .execute(&pool)
+    .await
+    .unwrap();
+    append(&pool, 3, 4).await;
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(heads(&pool).await, (4, 2));
+
     let pid = child.id().unwrap() as libc::pid_t;
     // SAFETY: the child is ours and has not been reaped.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
-    let status = timeout(WAIT, child.wait())
+    let out = timeout(WAIT, child.wait_with_output())
         .await
         .expect("sign did not stop on SIGTERM")
         .unwrap();
-    assert!(status.success(), "{status}");
+    assert!(out.status.success(), "{}", out.status);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("the last signed head (seq 4) is not an entry of the chain"),
+        "{stderr}"
+    );
 
     pool.close().await;
     sqlx::query(&format!("drop schema {schema} cascade"))

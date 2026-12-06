@@ -2,13 +2,15 @@
 //!
 //! In production this runs as `qed-worker sign`, a process of its own that holds the signing key
 //! and reaches only the database and Rekor. The worker, which runs verifications and parses what
-//! they return, then holds no key: a fault in that code cannot sign a head.
+//! they return, then holds no key. The worker can still write the database, so the signer trusts
+//! no stored head: it signs only a chain that verifies and extends the last head signed, and
+//! anchors only heads that name an entry of that chain and carry its own signature.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use qed_core::db::{log as dblog, record};
-use qed_core::log::{LogSigner, publish_key, verify_chain};
+use qed_core::log::{LogSigner, names_entry, publish_key, verify_chain, verify_head};
 use qed_core::rekor::{TransparencyLog, check_entry, hashedrekord_for_head};
 use qed_core::shutdown::Shutdown;
 use sqlx::PgPool;
@@ -26,7 +28,9 @@ pub async fn sign_and_anchor(app: &App) -> anyhow::Result<Option<u64>> {
 }
 
 /// Sign the current head if it moved, then anchor every head not yet anchored. The chain is
-/// re-checked in full before a head is signed: QED never signs a chain that does not verify.
+/// re-checked in full first. Nothing is signed or anchored when the chain does not verify, when
+/// the last signed head is not an entry of it, or when a head to anchor is not an entry of it or
+/// lacks this key's signature.
 pub async fn sign_and_anchor_with(
     pool: &PgPool,
     signer: &LogSigner,
@@ -40,6 +44,14 @@ pub async fn sign_and_anchor_with(
         return Ok(None);
     };
     let latest = dblog::latest_head(pool).await?;
+    if let Some(l) = &latest {
+        anyhow::ensure!(
+            names_entry(&entries, l.seq, &l.head),
+            "the last signed head (seq {}) is not an entry of the chain: the chain was rewritten \
+             or the head was not signed by QED; nothing is signed until this is resolved",
+            l.seq
+        );
+    }
     let mut signed = None;
     if latest.as_ref().map(|h| h.seq) != Some(head.seq) {
         let h = signer.sign_head(head.seq, &head.entry_sha256);
@@ -49,7 +61,15 @@ pub async fn sign_and_anchor_with(
         }
     }
     if let Some(rekor) = rekor {
+        let key = signer.verifying_key();
         for h in dblog::unanchored_heads(pool).await? {
+            anyhow::ensure!(
+                names_entry(&entries, h.seq, &h.head) && verify_head(&key, &h),
+                "the head at seq {} is not an entry of the chain signed with key {}; it is not \
+                 anchored",
+                h.seq,
+                signer.key_id()
+            );
             let proposed = hashedrekord_for_head(signer, &h)?;
             let entry =
                 tokio::time::timeout(Duration::from_secs(60), rekor.submit(&proposed)).await??;
@@ -62,8 +82,9 @@ pub async fn sign_and_anchor_with(
 }
 
 /// `qed-worker sign`: sign and anchor the head every `QED_HEAD_INTERVAL_SECS` until stopped. It
-/// needs the database, the key and, to anchor, `QED_REKOR_URL`; it builds no executor, reads no
-/// environment and takes no job.
+/// needs the database, the key and, to anchor, `QED_REKOR_URL`; it builds no executor, loads no Lean
+/// environment and takes no job. An iteration runs to its end before a signal stops the loop, so a
+/// head anchored in Rekor is recorded as anchored.
 pub async fn serve(config: Config) -> anyhow::Result<()> {
     let signer = crate::app::log_signer(&config)?.ok_or_else(|| {
         anyhow::anyhow!(

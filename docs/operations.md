@@ -20,10 +20,11 @@ qed-worker migrate                       apply migrations
 qed-worker serve                         apply migrations, then job loops, housekeeping, DOIs and
                                          reviews when enabled, /healthz and /metrics
 qed-worker drain                         run jobs until the queue is empty, then stop
-qed-worker sign                          sign and anchor the head every QED_HEAD_INTERVAL_SECS until stopped;
-                                         refuses to start without a key
+qed-worker sign                          sign and anchor the head every QED_HEAD_INTERVAL_SECS
+                                         until stopped; refuses to start without a key
 qed-worker keygen                        new log signing key (prints the seed once)
-qed-worker sign-head                     sign the head now and anchor it
+qed-worker sign-head                     sign the head now and anchor it (needs the key: in
+                                         production, run it in the qed-signer pod)
 qed-worker verify-log                    re-check every link, every stored attestation, the latest head
 qed-worker archive-native-release <release-id> --retain-until <RFC 3339 timestamp>
 qed-worker ingest-catalogue --repo … --feed … --source-id … --environment … --layout …
@@ -182,6 +183,7 @@ the bytes read from its recorded object version.
 | `qed_log_head_seq` | gauge | |
 | `qed_log_head_signed_timestamp_seconds` | gauge | |
 | `qed_log_oldest_unsigned_timestamp_seconds` | gauge | |
+| `qed_log_oldest_unanchored_timestamp_seconds` | gauge | 0 when every signed head is anchored in Rekor |
 
 Queue metrics cover cost classes with a positive `QED_CLASSES` slot count. The oldest queued
 job's age starts when it becomes eligible to run. The age is zero when no jobs are ready.
