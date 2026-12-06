@@ -568,28 +568,28 @@ pub fn is_auxiliary(name: &str, kind: Kind) -> bool {
     let last = name.rsplit('.').next().unwrap_or(name);
     name.split('.').any(|p| {
         p.starts_with('_') || p.starts_with("«_") || (p.starts_with('«') && kind != Kind::Thm)
-    }) || last.starts_with("eq_")
-        || last.starts_with("match_")
-        || last.starts_with("proof_")
-        || matches!(
-            last,
-            "rec"
-                | "recOn"
-                | "casesOn"
-                | "below"
-                | "brecOn"
-                | "binductionOn"
-                | "ibelow"
-                | "noConfusion"
-                | "noConfusionType"
-                | "injEq"
-                | "inj"
-                | "sizeOf_spec"
-                | "eq_def"
-                | "eq_unfold"
-                | "ind"
-                | "mk"
-        )
+    }) || ["eq_", "match_", "proof_"].iter().any(|prefix| {
+        last.strip_prefix(prefix)
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+    }) || matches!(
+        last,
+        "rec"
+            | "recOn"
+            | "casesOn"
+            | "below"
+            | "brecOn"
+            | "binductionOn"
+            | "ibelow"
+            | "noConfusion"
+            | "noConfusionType"
+            | "injEq"
+            | "inj"
+            | "sizeOf_spec"
+            | "eq_def"
+            | "eq_unfold"
+            | "ind"
+            | "mk"
+    )
 }
 
 /// The declarations a project run lists: the own declarations the export step named (its describe
@@ -814,8 +814,14 @@ mod tests {
     fn auxiliary_names() {
         for aux in [
             "Foo.match_1",
+            "Foo.match_12",
+            "Foo.proof_1",
+            "Foo.proof_123",
             "_private.A.0.x",
             "Foo.eq_1",
+            "Foo.eq_123",
+            "Foo.eq_def",
+            "Foo.eq_unfold",
             "Nat.rec",
             "T.casesOn",
             "f._proof_1",
@@ -837,6 +843,59 @@ mod tests {
             "Edge.native._native.native_decide.ax_1_1",
             Kind::Axiom
         ));
+    }
+
+    #[test]
+    fn auxiliary_prefixes_preserve_authored_names() {
+        for name in [
+            "eq_comm",
+            "eq_self_iff_true",
+            "eq_of_sub_eq_zero",
+            "Nat.eq_zero_of_le_zero",
+            "Set.eq_empty_iff_forall_not_mem",
+            "Foo.match_left",
+            "Foo.proof_irrel",
+            "Foo.eq_",
+            "Foo.match_",
+            "Foo.proof_",
+            "Foo.eq_1_more",
+            "Foo.match_1x",
+            "Foo.proof_2a",
+            "Foo.eq_١",
+            "Foo.match_１",
+            "Foo.proof_²",
+        ] {
+            assert!(!is_auxiliary(name, Kind::Thm), "{name}");
+        }
+        for name in ["Foo.eq_1", "Foo.match_12", "Foo.proof_123"] {
+            assert!(!is_auxiliary(name, Kind::Axiom), "{name}");
+        }
+    }
+
+    #[test]
+    fn listing_preserves_theorems_with_auxiliary_prefixes() {
+        for (name, listed) in [
+            ("eq_comm", true),
+            ("eq_self_iff_true", true),
+            ("eq_of_sub_eq_zero", true),
+            ("match_left", true),
+            ("proof_irrel", true),
+            ("eq_1", false),
+            ("match_12", false),
+            ("proof_123", false),
+        ] {
+            let text = TINY.replace(r#""str":"t""#, &format!(r#""str":"{name}""#));
+            let export = Export::parse(text.as_bytes(), crate::export::Limits::default()).unwrap();
+            let described = [Described {
+                parts: vec![serde_json::json!(name)],
+                module: "Proj".into(),
+                ..Default::default()
+            }];
+            let actual = list(&export, &described, &["Proj".into()], &[]).unwrap();
+            let names: Vec<_> = actual.iter().map(|d| d.hashes.name.as_str()).collect();
+            let expected = if listed { vec![name] } else { vec![] };
+            assert_eq!(names, expected, "{name}");
+        }
     }
 
     #[test]
