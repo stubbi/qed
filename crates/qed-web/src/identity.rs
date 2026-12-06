@@ -35,8 +35,13 @@ pub trait GitHub: Send + Sync {
     async fn exchange(&self, code: &str, redirect_uri: &str) -> Result<String, ServiceError>;
     /// The account a user access token belongs to.
     async fn user(&self, token: &str) -> Result<GitHubUser, ServiceError>;
-    /// Whether a GitHub user or organization has `login` now. Public data: no user token.
-    async fn login_exists(&self, login: &str) -> Result<bool, ServiceError>;
+    /// The numeric ID of the GitHub user or organization that has `login` now, if one does.
+    /// Public data: no user token.
+    async fn account_id(&self, login: &str) -> Result<Option<u64>, ServiceError>;
+    /// Whether a GitHub user or organization has `login` now.
+    async fn login_exists(&self, login: &str) -> Result<bool, ServiceError> {
+        Ok(self.account_id(login).await?.is_some())
+    }
     /// The numeric ID of the account that owns `owner/repo`, as GitHub sees it now.
     async fn repo_owner_id(
         &self,
@@ -134,7 +139,11 @@ impl GitHub for GitHubApp {
             .map_err(|_| ServiceError::Unavailable("GitHub"))
     }
 
-    async fn login_exists(&self, login: &str) -> Result<bool, ServiceError> {
+    async fn account_id(&self, login: &str) -> Result<Option<u64>, ServiceError> {
+        #[derive(Deserialize)]
+        struct Account {
+            id: u64,
+        }
         let url = format!("https://api.github.com/users/{login}");
         let ask = |app: bool| {
             let r = self
@@ -158,11 +167,16 @@ impl GitHub for GitHubApp {
                 .await
                 .map_err(|_| ServiceError::Unavailable("GitHub"))?;
         }
-        match r.status() {
-            s if s.is_success() => Ok(true),
-            reqwest::StatusCode::NOT_FOUND => Ok(false),
-            _ => Err(ServiceError::Unavailable("GitHub")),
+        if r.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
         }
+        let account: Account = r
+            .error_for_status()
+            .map_err(|_| ServiceError::Unavailable("GitHub"))?
+            .json()
+            .await
+            .map_err(|_| ServiceError::Unavailable("GitHub"))?;
+        Ok(Some(account.id))
     }
 
     async fn repo_owner_id(

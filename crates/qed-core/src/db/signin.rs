@@ -386,6 +386,22 @@ pub async fn profile(pool: &PgPool, handle: &str) -> Result<Option<Profile>, sql
 }
 
 /// The account that claimed the GitHub owner `login`, if any.
+/// The account that signs in as the GitHub login `login`, as GitHub last wrote it, with GitHub's
+/// ID for that account.
+pub async fn github_holder(
+    pool: &PgPool,
+    login: &str,
+) -> Result<Option<(Uuid, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "select identity_id, subject from account_logins
+         where provider = 'github' and lower(login) = lower($1)
+         order by seen_at desc limit 1",
+    )
+    .bind(login)
+    .fetch_optional(pool)
+    .await
+}
+
 pub async fn claimed_by(pool: &PgPool, login: &str) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
         "select substr(i.handle, 5) from owner_claims c join identities i on i.id = c.identity_id
