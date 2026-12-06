@@ -635,7 +635,9 @@ pub fn list(
             ));
         }
         let c = &export.consts[i];
-        if is_auxiliary(&name, c.kind) || !seen.insert(name) {
+        // No kernel checks an unsafe or partial declaration (`Export::unchecked`), so none is
+        // listed. A `partial def` is listed by its safe opaque constant; its twin is left out.
+        if export.is_unchecked(i) || is_auxiliary(&name, c.kind) || !seen.insert(name) {
             continue;
         }
         let binders = d.own_binders();
