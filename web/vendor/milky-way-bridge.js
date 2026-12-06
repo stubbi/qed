@@ -113,6 +113,11 @@ function qedSmokeMounted(state){
   state.scene.traverse(object=>{if(object.material?.uniforms?.uTime)mounted=true;});
   return mounted;
 }
+// Held or hidden: the next easing frame starts a new interval. A background tab or the
+// back/forward cache may run no frame in between, so this cannot wait for one.
+function qedStartupSuspend(){
+  qedStartup.last=0;
+}
 function qedStartupSchedule(){
   if(!qedStartup.frame)qedStartup.frame=requestAnimationFrame(qedStartupTick);
 }
@@ -170,6 +175,7 @@ window.addEventListener('message',event=>{
   const colourChanged=Object.hasOwn(qedMilkyPalettes,event.data.palette)&&event.data.palette!==qedMilkyPalette;
   if(colourChanged)qedMilkyPalette=event.data.palette;
   if(typeof event.data.paused==='boolean')qedMilkyPaused=event.data.paused;
+  if(qedMilkyPaused)qedStartupSuspend();
   qedMilkySettingsSeen=true;
   if(colourChanged)qedRenderMilky();
   qedApplyMilkyPause();
@@ -196,6 +202,7 @@ window.addEventListener('resize',()=>{
 });
 window.addEventListener('pagehide',event=>{
   qedMilkyPageHidden=true;
+  qedStartupSuspend();
   if(event.persisted)qedApplyMilkyPause();else qedMilkyRoot.unmount();
 });
 window.addEventListener('pageshow',()=>{qedMilkyPageHidden=false;qedApplyMilkyPause();qedStartupNext();});

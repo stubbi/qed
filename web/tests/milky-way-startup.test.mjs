@@ -62,13 +62,15 @@ function mount({still=true,width=1440,height=800,source='/static/milky-way-wide-
   context.qedCaptureMilkyState(state);
   function message(paused){settings.paused=paused;handlers.get('message')({source:window,data:{type:'qed-milky-settings',palette:'original',paused}});}
   // One display frame: the bridge's frame callbacks, then the R3F loop when it runs on its own.
+  // Wall time that passes with no frames: a background tab or the back/forward cache.
+  function wait(ms){now+=ms;}
   function frame(ms=16){
     now+=ms;
     for(const [key,timer] of [...timers])if(timer.at<=now){timers.delete(key);timer.fn();}
     const queued=[...frames.values()];frames.clear();for(const fn of queued)fn(now);
     if(state.frameloop==='always'||state.internal.frames>0)run(now,state);
   }
-  return {state,scene,smoke,effect,element,frame,message,evaluate,handlers,settings,context};
+  return {state,scene,smoke,effect,element,frame,wait,message,evaluate,handlers,settings,context};
 }
 
 // A slow device: a second of wall time between warm-up frames must not move the scene.
@@ -123,6 +125,21 @@ hero.message(false);
 for(let i=0;i<3;i++)hero.frame(16);
 const resumed=hero.scene.deltas.slice(paused.frames);
 assert(resumed.every(delta=>delta>=0&&delta<.017),'Resume continues the ease from where it stopped');
+
+// Suspended without a paused frame: neither a background tab nor the back/forward cache may
+// count the hidden interval when the ease resumes.
+for(const suspend of [
+  ()=>{hero.message(true);hero.wait(30000);hero.message(false);},
+  ()=>{hero.handlers.get('pagehide')({persisted:true});hero.wait(30000);hero.handlers.get('pageshow')({persisted:true});}
+]){
+  const before={time:hero.state.clock.elapsedTime,elapsed:hero.evaluate('qedStartup.elapsed'),frames:hero.scene.deltas.length};
+  suspend();
+  hero.frame(16);
+  assert(hero.evaluate('qedStartup.elapsed')-before.elapsed<1e-9,'The first resumed frame does not count suspended time');
+  assert(hero.scene.deltas.slice(before.frames).every(delta=>delta<1e-9),'The scene does not step over suspended time');
+  hero.frame(16);
+  assert(Math.abs(hero.evaluate('qedStartup.elapsed')-before.elapsed-.016)<1e-9,'The ease continues at the frame rate');
+}
 
 for(let i=0;i<200&&hero.state.frameloop!=='always';i++)hero.frame(16);
 assert.equal(hero.state.frameloop,'always','After the ease the original frame loop runs');
