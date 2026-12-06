@@ -50,6 +50,20 @@
   initCopy(document);
   initFind(document);
 
+  // The header says who is signed in. Pages are cached for everyone, so it asks; without the
+  // script the link still leads to /auth, which says the same.
+  var signIn = $('header nav a[href="/auth"]');
+  if (signIn && window.fetch) {
+    fetch("/auth/me", { credentials: "same-origin", headers: { Accept: "application/json" } })
+      .then(function (r) { return r.status === 200 ? r.json() : null; })
+      .then(function (me) {
+        if (!me || !/^[a-z0-9-]{2,39}$/.test(me.handle)) return;
+        signIn.textContent = "@" + me.handle;
+        signIn.setAttribute("href", "/@" + me.handle);
+      })
+      .catch(function () {});
+  }
+
   // Keep the section index in step with reading position. Native links work without this.
   var index = $("[data-section-index]");
   if (index) {

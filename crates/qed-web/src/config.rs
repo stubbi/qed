@@ -53,6 +53,13 @@ pub struct Config {
     pub press_email: Option<String>,
     /// Where finished step logs are.
     pub blobs: Option<Blobs>,
+    /// The GitHub App's client ID and secret (`QED_GITHUB_CLIENT_ID`, `_SECRET`): sign-in with
+    /// GitHub. Both or neither.
+    pub github_app: Option<(String, String)>,
+    /// Resend's API key (`QED_RESEND_API_KEY`): sign-in with an email code.
+    pub resend_key: Option<String>,
+    /// The sender of sign-in codes (`QED_MAIL_FROM`).
+    pub mail_from: String,
 }
 
 /// The blob store the worker writes logs, exports and attestations to.
@@ -168,6 +175,10 @@ impl Config {
             ip_salt: ip_salt.unwrap_or_else(|| "qed-dev-salt".into()),
             repo_url: var("QED_REPO_URL").unwrap_or_else(|| "https://github.com/stubbi/qed".into()),
             press_email: var("QED_PRESS_EMAIL"),
+            github_app: var("QED_GITHUB_CLIENT_ID").zip(var("QED_GITHUB_CLIENT_SECRET")),
+            resend_key: var("QED_RESEND_API_KEY"),
+            mail_from: var("QED_MAIL_FROM")
+                .unwrap_or_else(|| "QED <sign-in@mail.qedsquare.com>".into()),
             blobs: match var("QED_ARTIFACTS_BUCKET") {
                 Some(bucket) => Some(Blobs::S3 {
                     bucket,
@@ -204,6 +215,9 @@ impl Config {
             repo_url: "https://github.com/stubbi/qed".into(),
             press_email: None,
             blobs: None,
+            github_app: None,
+            resend_key: None,
+            mail_from: "QED <sign-in@mail.qedsquare.com>".into(),
         }
     }
 

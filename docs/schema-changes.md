@@ -3,6 +3,18 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0310_native_sign_in.sql (native, 6 Dec 2026)
+
+- New table `account_logins` (`provider`, `subject`, `identity_id`, `login`): a GitHub account that
+  signs in to a QED account, keyed by GitHub's numeric ID. `login` is the last login seen.
+- New table `account_emails` (`email`, `identity_id`, `verified_at`): an address proved with a code.
+- New table `sign_in_codes` (`id`, `email`, `code_sha256`, `attempts`, `expires_at`, `used_at`): a
+  salted hash of each six-digit code; ten minutes, five tries. Rows older than a day are deleted.
+- New table `sign_in_pending` (`token_sha256`, what the sign-in proved, `claim_login`,
+  `expires_at`): a sign-in waiting for its person to choose a handle; one hour.
+- New table `owner_claims` (`login`, `identity_id`, `github_id`): a GitHub owner claimed by the
+  account that signed in as it, after GitHub confirmed the ID. Writer of all five: site.
+
 ## 0108_web_explore.sql (site, 6 Dec 2026)
 
 - New table `search_salts` (`day` primary key, `salt`): one random salt per UTC day. The site
