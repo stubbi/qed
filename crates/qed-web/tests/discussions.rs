@@ -80,6 +80,42 @@ async fn signed_in_accounts_discuss_results_and_fork_statements() {
     assert!(page.body.contains("A shorter proof?"));
     assert!(page.body.contains("2 comments"));
 
+    // Past a page of comments, the newest stay reachable: a reply lands on the last page.
+    let thread_id: i64 = at.trim_start_matches("/d/").parse().unwrap();
+    // Another account wrote them, so the reply below is within its author's hourly limit.
+    let crowd: uuid::Uuid = sqlx::query_scalar(
+        "insert into identities (kind, handle, display_name) values ('person', 'qed:crowd', 'C') returning id",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into discussion_comments (discussion_id, author_id, body)
+         select $1, $2, 'Comment ' || g from generate_series(1, 500) g",
+    )
+    .bind(thread_id)
+    .bind(crowd)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let r = post(&a, &at, "body=The+five+hundred+and+third.", &me).await;
+    assert_eq!(r.headers[header::LOCATION], format!("{at}?last=1#end"));
+    let last = a.get(&format!("{at}?last=1")).await;
+    assert!(last.body.contains("The five hundred and third."));
+    assert!(last.body.contains("Earlier comments"));
+    assert!(!last.body.contains("Later comments"));
+    let first = a.get(&at).await;
+    assert!(!first.body.contains("The five hundred and third."));
+    let later = first
+        .body
+        .split("<p class=\"pf-next\"><a href=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("a link to later comments")
+        .replace("&amp;", "&");
+    assert!(later.contains("?after="), "{later}");
+    assert!(a.get(&later).await.body.contains("Comment 99"));
+
     assert_eq!(a.get("/d/999999").await.status, StatusCode::NOT_FOUND);
     assert_eq!(a.get("/d/abc").await.status, StatusCode::NOT_FOUND);
 

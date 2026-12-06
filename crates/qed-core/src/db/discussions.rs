@@ -50,14 +50,62 @@ pub async fn thread(pool: &PgPool, id: i64) -> Result<Option<Thread>, sqlx::Erro
         .await
 }
 
-pub async fn comments(pool: &PgPool, id: i64) -> Result<Vec<Comment>, sqlx::Error> {
-    sqlx::query_as(
+/// Which comments of a discussion to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Window {
+    /// The first ones.
+    First,
+    /// Those after this comment.
+    After(i64),
+    /// Those before this comment.
+    Before(i64),
+    /// The newest ones.
+    Last,
+}
+
+/// At most `limit` comments of a discussion in `window`, oldest first, and whether there are
+/// earlier and later ones.
+pub async fn comments(
+    pool: &PgPool,
+    id: i64,
+    window: Window,
+    limit: i64,
+) -> Result<(Vec<Comment>, bool, bool), sqlx::Error> {
+    let (cond, newest_first, at) = match window {
+        Window::First => ("true", false, 0),
+        Window::After(c) => ("c.id > $3", false, c),
+        Window::Before(c) => ("c.id < $3", true, c),
+        Window::Last => ("true", true, 0),
+    };
+    let sql = format!(
         "select c.id, substr(i.handle, 5) as author, c.body, c.created_at from discussion_comments c
-         join identities i on i.id = c.author_id where c.discussion_id = $1 order by c.id limit 500",
+         join identities i on i.id = c.author_id where c.discussion_id = $1 and {cond}
+         order by c.id {} limit $2",
+        if newest_first { "desc" } else { "asc" }
+    );
+    let mut q = sqlx::query_as::<_, Comment>(&sql).bind(id).bind(limit + 1);
+    if cond != "true" {
+        q = q.bind(at);
+    }
+    let mut rows = q.fetch_all(pool).await?;
+    rows.truncate(limit as usize);
+    if newest_first {
+        rows.reverse();
+    }
+    let (first, last) = match (rows.first(), rows.last()) {
+        (Some(f), Some(l)) => (f.id, l.id),
+        _ => return Ok((rows, false, false)),
+    };
+    let (earlier, later): (bool, bool) = sqlx::query_as(
+        "select exists (select 1 from discussion_comments where discussion_id = $1 and id < $2),
+                exists (select 1 from discussion_comments where discussion_id = $1 and id > $3)",
     )
     .bind(id)
-    .fetch_all(pool)
-    .await
+    .bind(first)
+    .bind(last)
+    .fetch_one(pool)
+    .await?;
+    Ok((rows, earlier, later))
 }
 
 /// Comments `author` posted in the past hour.

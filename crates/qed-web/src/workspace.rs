@@ -218,6 +218,30 @@ pub(crate) struct Resume {
     pub(crate) fork: Option<String>,
 }
 
+/// The name of a fork's theorem, as Lean must read it, and its words for a project name. The last
+/// part of a Lean name is a plain identifier or a quoted one (`«two words»`, which may hold dots);
+/// a quoted one stays quoted. Anything else gets a fixed name.
+fn proof_name(name: &str) -> (String, String) {
+    let last = match name
+        .strip_suffix('»')
+        .and_then(|n| n.rfind('«').map(|i| &n[i + '«'.len_utf8()..]))
+    {
+        Some(inner) if !inner.is_empty() && !inner.contains(['«', '»', '\n']) => {
+            return (format!("«{inner}_proof»"), inner.to_string());
+        }
+        Some(_) => return ("forked_proof".into(), "forked".into()),
+        None => name.rsplit('.').next().unwrap_or(name),
+    };
+    let mut chars = last.chars();
+    let plain = chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '\'' || c == '!' || c == '?');
+    if plain {
+        (format!("{last}_proof"), last.to_string())
+    } else {
+        ("forked_proof".into(), "forked".into())
+    }
+}
+
 /// A draft that restates a listed result's statement with `sorry`, for proving it again. A
 /// verified proof of the same statement joins the result's other proofs.
 async fn fork_form(state: &AppState, slug: &str) -> Option<SourceForm> {
@@ -235,8 +259,8 @@ async fn fork_form(state: &AppState, slug: &str) -> Option<SourceForm> {
     .ok()??;
     let (name, statement, toolchain) = row;
     let statement = crate::pages::list_statement(statement.as_deref()?).to_string();
-    let last = name.rsplit('.').next().unwrap_or(&name);
-    let mut project: String = last
+    let (theorem, plain) = proof_name(&name);
+    let mut project: String = plain
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() {
@@ -256,9 +280,8 @@ async fn fork_form(state: &AppState, slug: &str) -> Option<SourceForm> {
         project,
         toolchain: toolchain.unwrap_or_default(),
         lean: format!(
-            "-- Forked from {}/t/{slug}.\n-- Add the imports the statement needs, then replace sorry with a proof.\n\ntheorem {}_proof : {statement} := by\n  sorry\n",
+            "-- Forked from {}/t/{slug}.\n-- Add the imports the statement needs, then replace sorry with a proof.\n\ntheorem {theorem} : {statement} := by\n  sorry\n",
             state.cfg.origin,
-            last.replace(['«', '»'], "")
         ),
         ..SourceForm::default()
     })
@@ -574,5 +597,26 @@ pub(crate) async fn publish(
             Ok(response) => response,
             Err(error) => browser_error(&state, &path, error),
         },
+    }
+}
+
+#[cfg(test)]
+mod fork_tests {
+    use super::proof_name;
+
+    #[test]
+    fn fork_names_stay_valid_lean_identifiers() {
+        assert_eq!(
+            proof_name("Nat.exists_infinite_primes").0,
+            "exists_infinite_primes_proof"
+        );
+        assert_eq!(proof_name("Foo.«two words»").0, "«two words_proof»");
+        assert_eq!(proof_name("Foo.«a.b»").0, "«a.b_proof»");
+        assert_eq!(
+            proof_name("«théorème de l'addition»").0,
+            "«théorème de l'addition_proof»"
+        );
+        assert_eq!(proof_name("Foo.1bad").0, "forked_proof");
+        assert_eq!(proof_name("Foo.«»").0, "forked_proof");
     }
 }

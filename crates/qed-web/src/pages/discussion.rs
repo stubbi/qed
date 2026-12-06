@@ -4,7 +4,7 @@
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use qed_core::db::discussions;
@@ -53,9 +53,26 @@ pub struct DiscussionPage {
     pub title: String,
     pub theorem: (String, String),
     pub comments: Vec<CommentView>,
+    /// Links to the earlier and the later comments, when there are any.
+    pub earlier: Option<String>,
+    pub later: Option<String>,
 }
 
-pub async fn get(State(st): State<Shared>, Path(id): Path<String>) -> Response {
+/// Comments on one page of a discussion.
+const PER_PAGE: i64 = 100;
+
+#[derive(Deserialize, Default)]
+pub struct Paging {
+    after: Option<i64>,
+    before: Option<i64>,
+    last: Option<String>,
+}
+
+pub async fn get(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Query(p): Query<Paging>,
+) -> Response {
     let r: PageResult = async {
         let missing = || {
             PageError::not_found(
@@ -73,8 +90,20 @@ pub async fn get(State(st): State<Shared>, Path(id): Path<String>) -> Response {
         .fetch_optional(&st.db)
         .await?;
         let (name, slug) = theorem.ok_or_else(missing)?;
-        let comments = discussions::comments(&st.db, id)
-            .await?
+        let window = match (p.after, p.before, p.last.is_some()) {
+            (Some(a), _, _) => discussions::Window::After(a),
+            (None, Some(b), _) => discussions::Window::Before(b),
+            (None, None, true) => discussions::Window::Last,
+            _ => discussions::Window::First,
+        };
+        let (rows, earlier, later) = discussions::comments(&st.db, id, window, PER_PAGE).await?;
+        let earlier = earlier
+            .then(|| rows.first().map(|c| format!("/d/{id}?before={}", c.id)))
+            .flatten();
+        let later = later
+            .then(|| rows.last().map(|c| format!("/d/{id}?after={}", c.id)))
+            .flatten();
+        let comments = rows
             .into_iter()
             .map(|c| CommentView {
                 id: c.id,
@@ -103,6 +132,8 @@ pub async fn get(State(st): State<Shared>, Path(id): Path<String>) -> Response {
             title: t.title,
             theorem: (name, util::slug_path(&slug)),
             comments,
+            earlier,
+            later,
         };
         Ok(html(&page, Some("noindex")))
     }
@@ -202,7 +233,7 @@ pub async fn reply(
     };
     match discussions::thread(&st.db, id).await {
         Ok(Some(_)) => match discussions::reply(&st.db, id, account.id, &body).await {
-            Ok(()) => private(Redirect::to(&format!("{back}#end")).into_response()),
+            Ok(()) => private(Redirect::to(&format!("{back}?last=1#end")).into_response()),
             Err(e) => PageError::from(e).render(&st, &back),
         },
         Ok(None) => PageError::not_found(
