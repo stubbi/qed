@@ -1,7 +1,8 @@
 //! Re-verification sweeps: when an environment changes (a new Lean or Mathlib release, a new kernel
-//! profile), and a random sample every day, candidates are verified again. A sweep enqueues verify
-//! jobs; their runs are new verifications beside the old ones, and nothing earlier is changed.
-//! Housekeeping schedules them ([`schedule`]).
+//! profile), and a random sample every day, candidates are verified again. Candidates whose last
+//! run ended in a fault, which is no verdict, are tried again every six hours. A sweep enqueues
+//! verify jobs; their runs are new verifications beside the old ones, and nothing earlier is
+//! changed. Housekeeping schedules them ([`schedule`]).
 
 use qed_core::db::jobs::{self, NewJob};
 use qed_core::db::registry::CandidateInput;
@@ -34,29 +35,7 @@ pub async fn enqueue_verify(
         else {
             continue;
         };
-        let class: String = row.try_get("cost_class")?;
-        let generation: i64 = row.try_get("input_generation")?;
-        let input = CandidateInput { id: *c, generation };
-        let mut body = json!({"candidate": c.to_string(), "input_generation": generation});
-        if let Some(e) = environment {
-            body["environment"] = json!(e);
-        }
-        let mut j = NewJob::new("verify", body);
-        j.idempotency_key = Some(if generation == 0 {
-            // Keep the existing idempotency key for candidates whose inputs predate generations.
-            let payload: serde_json::Value = row.try_get("payload")?;
-            let digest = qed_core::sha256_hex(payload.to_string().as_bytes());
-            format!("verify:{c}:{sweep}:{}", &digest[..12])
-        } else {
-            format!("verify:{c}:{sweep}:generation-{generation}")
-        });
-        j.priority = priority;
-        j.cost_class = match class.as_str() {
-            "S" => "S",
-            "L" => "L",
-            "XL" => "XL",
-            _ => "M",
-        };
+        let (j, input) = verify_job(&row, *c, sweep, priority, environment)?;
         let (_, new) = jobs::enqueue_new(pool, j).await?;
         if !new {
             continue;
@@ -72,9 +51,118 @@ pub async fn enqueue_verify(
         sqlx::query("update candidates set state = 'queued', updated_at = now()
                      where id = $1 and input_generation = $2 and state in ('new', 'verified', 'failed', 'fault')")
             .bind(c)
-            .bind(generation)
+            .bind(input.generation)
             .execute(pool)
             .await?;
+    }
+    Ok(n)
+}
+
+/// The verify job a sweep queues for a candidate row (`cost_class`, `payload`,
+/// `input_generation`). The idempotency key holds the sweep and the input generation.
+fn verify_job(
+    row: &sqlx::postgres::PgRow,
+    c: uuid::Uuid,
+    sweep: &str,
+    priority: i32,
+    environment: Option<&str>,
+) -> anyhow::Result<(NewJob<'static>, CandidateInput)> {
+    let class: String = row.try_get("cost_class")?;
+    let generation: i64 = row.try_get("input_generation")?;
+    let input = CandidateInput { id: c, generation };
+    let mut body = json!({"candidate": c.to_string(), "input_generation": generation});
+    if let Some(e) = environment {
+        body["environment"] = json!(e);
+    }
+    let mut j = NewJob::new("verify", body);
+    j.idempotency_key = Some(if generation == 0 {
+        // Keep the existing idempotency key for candidates whose inputs predate generations.
+        let payload: serde_json::Value = row.try_get("payload")?;
+        let digest = qed_core::sha256_hex(payload.to_string().as_bytes());
+        format!("verify:{c}:{sweep}:{}", &digest[..12])
+    } else {
+        format!("verify:{c}:{sweep}:generation-{generation}")
+    });
+    j.priority = priority;
+    j.cost_class = match class.as_str() {
+        "S" => "S",
+        "L" => "L",
+        "XL" => "XL",
+        _ => "M",
+    };
+    Ok((j, input))
+}
+
+/// How often candidates whose run ended in a fault are tried again.
+pub const FAULT_RETRY_SECS: i64 = 6 * 3600;
+
+/// Queue one more attempt for each candidate whose last run ended in a fault and that no verify
+/// job is still working on, at most `limit`, the longest waiting first. A fault says the
+/// infrastructure failed, so once it is fixed the candidate gets its verdict without anyone
+/// asking. One attempt per sweep, so a fault that persists costs one run every six hours. Returns
+/// how many were queued.
+pub async fn retry_faults(pool: &sqlx::PgPool, sweep: &str, limit: i64) -> anyhow::Result<usize> {
+    let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "select id from candidates where state = 'fault' order by updated_at limit $1",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    let mut n = 0;
+    for c in ids {
+        let mut tx = pool.begin().await?;
+        // Under the candidate's lock, which `learn::retry_fault` also takes, so a learner's
+        // resubmission and this sweep never both queue a run.
+        let Some(row) = sqlx::query(
+            "select cost_class, payload, input_generation from candidates
+             where id = $1 and state = 'fault' for update",
+        )
+        .bind(c)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            continue;
+        };
+        // The job that faulted may still be waiting out its backoff.
+        let busy: bool = sqlx::query_scalar(
+            "select exists (select 1 from jobs where kind = 'verify'
+                and state in ('queued', 'running') and payload->>'candidate' = $1)",
+        )
+        .bind(c.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        if busy {
+            continue;
+        }
+        let (mut j, input) = verify_job(&row, c, sweep, 150, None)?;
+        j.max_attempts = 1;
+        let queued = sqlx::query(
+            "insert into jobs (kind, payload, priority, idempotency_key, max_attempts, cost_class)
+             values ($1, $2, $3, $4, $5, $6)
+             on conflict (idempotency_key) where idempotency_key is not null do nothing",
+        )
+        .bind(j.kind)
+        .bind(&j.payload)
+        .bind(j.priority)
+        .bind(&j.idempotency_key)
+        .bind(j.max_attempts)
+        .bind(j.cost_class)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if queued == 0 {
+            continue;
+        }
+        sqlx::query(
+            "update candidates set state = 'queued', updated_at = now()
+             where id = $1 and input_generation = $2",
+        )
+        .bind(c)
+        .bind(input.generation)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        n += 1;
     }
     Ok(n)
 }
@@ -86,6 +174,12 @@ pub async fn enqueue_verify(
 pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     let reason = job.payload["reason"].as_str().unwrap_or("sample");
     let env = job.payload["environment"].as_str();
+    if reason == "faults" {
+        let n = retry_faults(&app.pool, &format!("sweep-{}", job.id), 200).await?;
+        tracing::info!(reason, enqueued = n, "sweep");
+        jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+        return Ok(());
+    }
     let ids: Vec<uuid::Uuid> = match (reason, env) {
         ("environment", Some(env)) => {
             let Some((e, _, _)) = app.environments.by_id.get(env) else {
@@ -147,6 +241,12 @@ pub async fn schedule(app: &App) -> anyhow::Result<usize> {
         json!({"reason": "sample", "size": app.config.sweep_sample_size}),
     );
     j.idempotency_key = Some(format!("sweep:sample:{every}:{slot}"));
+    j.cost_class = "S";
+    j.priority = 300;
+    n += usize::from(jobs::enqueue_new(&app.pool, j).await?.1);
+    let slot = chrono::Utc::now().timestamp() / FAULT_RETRY_SECS;
+    let mut j = NewJob::new("sweep", json!({"reason": "faults"}));
+    j.idempotency_key = Some(format!("sweep:faults:{slot}"));
     j.cost_class = "S";
     j.priority = 300;
     n += usize::from(jobs::enqueue_new(&app.pool, j).await?.1);

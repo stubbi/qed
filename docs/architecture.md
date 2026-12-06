@@ -65,8 +65,8 @@ image digests of every component.
 
 - `qed-web`: SSR pages, `/api/v1`, `/mcp`, sitemaps, Atom feeds, SVG badges, Open Graph images.
 - `qed-worker`: ingest adapters on schedules, the job queue in Postgres (`FOR UPDATE SKIP LOCKED`),
-  verification orchestration, re-verification sweeps (once per new environment, and a daily
-  sample), signing the log head every hour.
+  verification orchestration, re-verification sweeps (once per new environment, a daily sample,
+  and a retry of faulted runs every six hours), signing the log head every hour.
 - `qed-verify` Jobs run each command in its own gVisor pod on the `qed-lean` nodes.
   The pod is the step's sandbox (ADR 0006). Its containers receive neither a service account
   token nor a Secret. The verifier image is public and pinned by digest (ADR 0007).
