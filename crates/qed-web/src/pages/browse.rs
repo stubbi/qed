@@ -126,6 +126,8 @@ pub struct ProjectPage {
     pub source: String,
     pub source_href: String,
     pub repo_url: Option<String>,
+    /// The repository's owner and its profile.
+    pub owner: Option<(String, String)>,
     pub homepage: Option<String>,
     pub licence: String,
     pub count: String,
@@ -369,6 +371,7 @@ pub async fn project(
             description: p.description.clone(),
             source: p.source_name.clone(),
             source_href: format!("/s/{}", util::seg(&p.source_id)),
+            owner: qed_core::read::owners::of(p.repo_url.as_deref()),
             repo_url: p.repo_url.clone(),
             homepage: p.homepage.clone(),
             licence: p.licence.clone().unwrap_or_else(|| "not stated".into()),

@@ -9,6 +9,7 @@
     <dt>Verified theorems</dt><dd>{{ count }}{% if conditional > 0 %}, of which {{ conditional }} conditional{% endif %}{% if !counted_at.is_empty() %} <span class="dim">(counted {{ counted_at }})</span>{% endif %}</dd>
     <dt>First and last run</dt><dd>{{ first }} to {{ last }}</dd>
     <dt>Licence</dt><dd>{{ licence }}</dd>
+    {%- if let Some(o) = owner %}<dt>Owner</dt><dd><a href="{{ o.1 }}">@{{ o.0 }}</a></dd>{% endif %}
     {%- if let Some(r) = repo_url %}<dt>Repository</dt><dd><a href="{{ r }}">{{ r }}</a></dd>{% endif %}
     {%- if let Some(h) = homepage %}<dt>Homepage</dt><dd><a href="{{ h }}">{{ h }}</a></dd>{% endif %}
     <dt>Feed</dt><dd><a href="{{ feed }}">Atom feed of this project's verifications</a></dd>

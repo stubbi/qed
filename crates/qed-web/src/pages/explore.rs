@@ -205,6 +205,10 @@ pub struct Card {
     pub hypotheses_html: Option<String>,
     pub claim_html: String,
     pub field: Option<(String, String)>,
+    /// The repository's owner and its profile, when the repository is on GitHub.
+    pub owner: Option<(String, String)>,
+    /// The project's name and page.
+    pub project: (String, String),
     pub module: Option<String>,
     pub used: Option<String>,
     pub used_em: bool,
@@ -365,6 +369,11 @@ fn condition(axioms: &[String]) -> Option<String> {
 }
 
 impl Card {
+    /// A result as Explore shows it outside a search: newest first, nothing marked.
+    pub(crate) fn plain(r: &TheoremRow) -> Card {
+        Card::from(r, Usage::default(), &[], Order::New, false, &Ask::default())
+    }
+
     fn from(
         r: &TheoremRow,
         usage: Usage,
@@ -401,6 +410,11 @@ impl Card {
         };
         let conditional = r.status == "conditional";
         Card {
+            owner: qed_core::read::owners::of(r.project_repo_url.as_deref()),
+            project: (
+                r.project_name.clone(),
+                format!("/p/{}", util::seg(&r.project_slug)),
+            ),
             href: util::slug_path(&r.slug),
             copy_id: format!("xn-{}", r.id.simple()),
             name_html: marked(&r.name, terms, true),

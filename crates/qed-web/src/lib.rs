@@ -37,8 +37,8 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path, Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
@@ -265,7 +265,15 @@ async fn version() -> Response {
 
 /// Pages at the root with one segment that are not routes of their own: markdown copies of the
 /// docs pages (`/about.md`), app icons (`/icon-192.png`) and the IndexNow key file (`/{key}.txt`).
-async fn root_file(State(st): State<Shared>, Path(page): Path<String>) -> Response {
+async fn root_file(
+    State(st): State<Shared>,
+    Path(page): Path<String>,
+    Query(q): Query<pages::profile::ProfileQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(handle) = page.strip_prefix('@') {
+        return pages::profile::get(st, handle, q, &headers).await;
+    }
     if page.ends_with(".md") {
         return pages::docs::page_markdown(State(st), Path(page)).await;
     }

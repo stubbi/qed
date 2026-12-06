@@ -1,0 +1,81 @@
+//! `/@{login}`: an owner's page, built from the GitHub accounts that own verified repositories.
+mod common;
+
+use axum::http::{StatusCode, header};
+use common::*;
+
+#[tokio::test]
+async fn owners_have_pages_and_every_result_names_its_owner() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let a = app(&db.pool).await;
+
+    let p = a.get("/@leanprover-community").await;
+    check_head("/@leanprover-community", &p, true);
+    assert_eq!(
+        attr(&p.body, "<link rel=\"canonical\" href=\""),
+        Some("https://qedsquare.com/@leanprover-community")
+    );
+    assert!(p.body.contains("<h1>@leanprover-community</h1>"));
+    assert!(p.body.contains("Unclaimed"));
+    assert!(p.body.contains("href=\"/p/mathlib\""));
+    assert!(
+        p.body
+            .contains("href=\"https://github.com/leanprover-community\"")
+    );
+    assert!(p.body.contains("class=\"xp-card\""));
+    assert!(p.body.contains("\"@type\":\"ProfilePage\""));
+    assert!(
+        !p.body.contains("href=\"/p/cslib\""),
+        "cslib belongs to leanprover"
+    );
+    assert!(
+        p.bytes < 60_000,
+        "/@leanprover-community weighs {} bytes",
+        p.bytes
+    );
+
+    // The next page of results is reachable and not indexed.
+    let next = attr(&p.body, "<p class=\"pf-next\"><a href=\"")
+        .expect("a second page")
+        .replace("&amp;", "&");
+    let p2 = a.get(&next).await;
+    check_head(&next, &p2, false);
+    assert!(p2.body.contains("class=\"xp-card\""));
+
+    // One address per owner, in the letter case its repositories use.
+    let moved = a.get("/@LeanProver-Community").await;
+    assert_eq!(moved.status, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(moved.headers[header::LOCATION], "/@leanprover-community");
+
+    for missing in ["/@nobody-here", "/@a--b", "/@%3Cscript%3E", "/@"] {
+        let r = a.get(missing).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{missing}");
+        assert!(!r.body.contains("<script>"), "{missing}");
+    }
+
+    let md = a.get("/@lefttosolve2.md").await;
+    assert_eq!(md.status, StatusCode::OK);
+    assert!(md.body.starts_with("# @lefttosolve2"));
+    assert!(
+        md.body
+            .contains("(https://qedsquare.com/p/open-math-agents)")
+    );
+
+    // Explore and the project page link each result to its owner.
+    let explore = a.get("/explore").await;
+    assert!(explore.body.contains("href=\"/@lefttosolve2\""));
+    let project = a.get("/p/mathlib").await;
+    assert!(
+        project
+            .body
+            .contains("<a href=\"/@leanprover-community\">@leanprover-community</a>")
+    );
+
+    let sitemap = a.get("/sitemaps/pages.xml").await.body;
+    assert!(sitemap.contains("<loc>https://qedsquare.com/@leanprover-community</loc>"));
+    assert!(sitemap.contains("<loc>https://qedsquare.com/@lefttosolve2</loc>"));
+    db.drop().await;
+}

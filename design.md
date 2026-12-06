@@ -380,6 +380,17 @@ and the user agent. The salt is random, is deleted the next day, and is stored n
 Counts older than 8 days are deleted. A search is offered when at least five visitors made it in
 the past 7 days and it still finds a verified result.
 
+## Owners
+
+Every result names its owner and project, as `owner / project`, in the card's last row and on the
+project page. The owner is the GitHub account that owns the repository, read from its address,
+never from a name in a file or an email address. `/@{login}` is the owner's page, in the document
+shell: **Owner**, the handle as the title, the counts, and an **Unclaimed** tag with one sentence
+that says why QED attributes the projects to this account. Then **Projects**, a ruled list with
+the repository address, and **Newest results** with Explore's cards. Other letter cases of the
+login redirect to the one its repositories use. Projects without a GitHub repository show the
+project alone.
+
 ## Implementation reference
 
 The original preview is pinned in

@@ -1,0 +1,49 @@
+{% extends "layout.html" %}
+{% block body_class %}profile-page{% endblock %}
+{% block body %}
+<div id="qed-profile">
+  <a class="qa-skip" href="#main">Skip to content</a>
+  {%- if chrome.fixtures %}
+  <p class="pf-fixture qa-gutter" role="note"><b>Development data.</b> The verdicts on this server are fixtures written by the seed tool. They are not verifications.</p>
+  {%- endif %}
+  {% include "parts/document_header.html" %}
+  <main id="main" tabindex="-1">
+    <header class="pf-intro qa-gutter">
+      <p class="pf-label">Owner</p>
+      <h1>@{{ login }}</h1>
+      <p class="pf-summary">{{ summary }}</p>
+      <p class="pf-claim"><span class="pf-unclaimed">Unclaimed</span> QED attributes these projects to the GitHub account <a href="{{ github }}" rel="nofollow">{{ login }}</a> because it owns their repositories. Nobody has signed in as this account yet.</p>
+    </header>
+    <div class="pf-body qa-gutter">
+      {%- if first_page %}
+      <section class="pf-section" aria-labelledby="pf-projects">
+        <h2 id="pf-projects">Projects</h2>
+        <ul class="pf-projects">
+          {%- for p in projects %}
+          <li>
+            <div class="pf-ptop"><a class="pf-pname" href="{{ p.href }}">{{ p.name }}</a><span class="pf-pcount">{{ p.count }}{% if !p.last.is_empty() %} · last verified <time datetime="{{ p.last_iso }}">{{ p.last }}</time>{% endif %}</span></div>
+            {%- if let Some(d) = p.description %}<p>{{ d }}</p>{% endif %}
+            {%- if !p.repo.is_empty() %}<a class="pf-repo" href="{{ p.repo }}" rel="nofollow">{{ p.repo }}</a>{% endif %}
+          </li>
+          {%- endfor %}
+        </ul>
+      </section>
+      {%- endif %}
+      <section class="pf-section" aria-labelledby="pf-results">
+        <h2 id="pf-results">Newest results</h2>
+        <p class="pf-caption">Newest first, by the date QED first verified each result.</p>
+        <ol class="xp-list">
+          {%- for c in cards %}
+          {% include "parts/explore_card.html" %}
+          {%- endfor %}
+        </ol>
+        {%- if let Some(href) = next %}
+        <p class="pf-next"><a href="{{ href }}" rel="next">More results <span aria-hidden="true">→</span></a></p>
+        {%- endif %}
+      </section>
+    </div>
+  </main>
+  {% include "parts/document_footer.html" %}
+</div>
+<script src="{{ chrome.js }}" defer></script>
+{% endblock %}
