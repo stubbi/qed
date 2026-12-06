@@ -335,7 +335,7 @@ pub(crate) fn test_settings(work_root: &Path) -> JobSettings {
         image: "ghcr.io/stubbi/qed-verify@sha256:00".into(),
         runtime_class: "gvisor-qed".into(),
         pool: ("sciencehub.sh/pool".into(), "qed-lean".into()),
-        priority_class: Some("qed".into()),
+        priority_class: Some(crate::kube::DEFAULT_PRIORITY_CLASS.into()),
         work_root: work_root.to_path_buf(),
         volume_size: "20Gi".into(),
         storage_class: None,
@@ -422,6 +422,9 @@ mod tests {
         let p = &j["spec"]["template"]["spec"];
         let c = &p["containers"][0];
         assert_eq!(p["runtimeClassName"], "gvisor-qed");
+        // The default class, the one stubbi/cloud defines at -1. Below the autoscaler's expendable
+        // cutoff no QED Lean node would ever start.
+        assert_eq!(p["priorityClassName"], "qed-verify");
         assert_eq!(p["automountServiceAccountToken"], false);
         assert_eq!(p["nodeSelector"]["sciencehub.sh/pool"], "qed-lean");
         assert_eq!(

@@ -33,6 +33,11 @@ pub use staging::{S3Staging, Staging};
 
 use crate::config::{Blobs, Config};
 
+/// The PriorityClass of verification pods unless `QED_VERIFY_PRIORITY_CLASS` names another. It
+/// must be at or above the cluster autoscaler's expendable cutoff (-10 by default): a pod below it
+/// never makes the autoscaler start a node, and the QED Lean pool starts at zero.
+pub(crate) const DEFAULT_PRIORITY_CLASS: &str = "qed-verify";
+
 /// What the executor knows of one run's volume.
 struct RunVolume {
     /// The run's id, as `qed.so/run` labels it.
@@ -79,7 +84,9 @@ impl KubeExecutor {
             image: config.verify_image.clone(),
             runtime_class: config.runtime_class.clone(),
             pool: (k.into(), v.into()),
-            priority_class: Some(var("QED_VERIFY_PRIORITY_CLASS").unwrap_or_else(|| "qed".into())),
+            priority_class: Some(
+                var("QED_VERIFY_PRIORITY_CLASS").unwrap_or_else(|| DEFAULT_PRIORITY_CLASS.into()),
+            ),
             work_root: config.work_root.clone(),
             volume_size: var("QED_VERIFY_VOLUME_SIZE").unwrap_or_else(|| "20Gi".into()),
             storage_class: var("QED_VERIFY_STORAGE_CLASS"),

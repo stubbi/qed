@@ -297,7 +297,9 @@ step whose standard output goes to a file writes it to its own directory on the 
 directory must be one of its mounts.
 
 **Every Job.** RuntimeClass `gvisor-qed`; the QED Lean pool's node selector and toleration
-(`sciencehub.sh/pool=qed-lean`, `QED_VERIFY_POOL`) and priority class `qed`. The pod mounts the
+(`sciencehub.sh/pool=qed-lean`, `QED_VERIFY_POOL`) and priority class `qed-verify`. The pool starts
+with no node, and the cluster autoscaler starts one only for a pod at or above its expendable
+priority cutoff (-10 by default), so the class must be at least that. The pod mounts the
 run's claim and an `emptyDir` at `/tmp`. `QED_VERIFY_IMAGE` pins the public verifier image by
 digest. If `QED_VERIFY_PULL_SECRET` is set, only the kubelet uses that Secret (ADR 0007).
 Containers receive neither a service account token nor a Secret. They run as uid and gid 65534
