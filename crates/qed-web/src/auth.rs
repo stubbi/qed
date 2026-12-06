@@ -41,6 +41,8 @@ pub enum Step {
         name: String,
         github: Option<String>,
         email: Option<String>,
+        /// A handle that is a GitHub login this sign-in did not prove: GitHub sign-in can.
+        reserved: Option<String>,
     },
     /// Already signed in.
     In { handle: String },
@@ -401,11 +403,19 @@ pub async fn github_callback(
             signed_in(&st, &headers, &account, &format!("/@{}", account.name)).await
         }
         Ok(None) => {
+            // An address this browser proved a moment ago, before its handle turned out to be
+            // this GitHub login, stays with the new account.
+            let carried = match current(&st, &headers).await {
+                Some(_) => None,
+                None => pending(&st, &headers)
+                    .await
+                    .and_then(|(_, p)| p.login.is_none().then_some(p.email).flatten()),
+            };
             let proof = Proof {
                 provider: Some("github".into()),
                 subject: Some(subject),
                 login: Some(user.login.clone()),
-                email: None,
+                email: carried,
                 name: user.name.clone().filter(|n| !n.trim().is_empty()),
                 claim_login: claim,
             };
@@ -632,7 +642,11 @@ pub async fn code_post(
 /// A handle and a GitHub login share `/@name`, where QED attributes that login's repositories. So
 /// a name that is a GitHub login now goes only to the account that signed in as it, even before
 /// QED lists any of its repositories. A server without GitHub sign-in cannot ask and does not.
-async fn github_name_free(st: &AppState, handle: &str, proof: &Proof) -> Result<(), String> {
+async fn github_name_free(
+    st: &AppState,
+    handle: &str,
+    proof: &Proof,
+) -> Result<(), (String, bool)> {
     let own = proof
         .login
         .as_deref()
@@ -642,8 +656,11 @@ async fn github_name_free(st: &AppState, handle: &str, proof: &Proof) -> Result<
     };
     match gh.login_exists(handle).await {
         Ok(false) => Ok(()),
-        Ok(true) => Err(signin::Error::HandleReserved.to_string()),
-        Err(_) => Err("QED could not check the name with GitHub. Try again in a minute.".into()),
+        Ok(true) => Err((signin::Error::HandleReserved.to_string(), true)),
+        Err(_) => Err((
+            "QED could not check the name with GitHub. Try again in a minute.".into(),
+            false,
+        )),
     }
 }
 
@@ -672,6 +689,7 @@ fn new_step(proof: &Proof, handle: String, name: String) -> Step {
         name,
         github: proof.login.clone(),
         email: proof.email.clone(),
+        reserved: None,
     }
 }
 
@@ -726,27 +744,31 @@ pub async fn new_post(
     } else {
         name
     };
-    let again = |msg: String| {
-        page(
-            &st,
-            new_step(&proof, handle.clone(), name.clone()),
-            Some(msg),
-            StatusCode::UNPROCESSABLE_ENTITY,
-        )
+    let again = |msg: String, reserved: bool| {
+        let mut step = new_step(&proof, handle.clone(), name.clone());
+        if let Step::New { reserved: r, .. } = &mut step
+            && reserved
+            && proof.login.is_none()
+            && st.github.is_some()
+        {
+            *r = Some(handle.clone());
+        }
+        page(&st, step, Some(msg), StatusCode::UNPROCESSABLE_ENTITY)
     };
     if let Err(e) = signin::handle_free(&st.db, &handle, &proof).await {
         return match e {
             signin::Error::Database(e) => failed(&st, e),
-            e => again(e.to_string()),
+            e @ signin::Error::HandleReserved => again(e.to_string(), true),
+            e => again(e.to_string(), false),
         };
     }
-    if let Err(msg) = github_name_free(&st, &handle, &proof).await {
-        return again(msg);
+    if let Err((msg, reserved)) = github_name_free(&st, &handle, &proof).await {
+        return again(msg, reserved);
     }
     match signin::create_account(&st.db, &digest, &handle, &name).await {
         Ok(account) => signed_in(&st, &headers, &account, &format!("/@{}", account.name)).await,
         Err(signin::Error::Database(e)) => failed(&st, e),
-        Err(e) => again(e.to_string()),
+        Err(e) => again(e.to_string(), matches!(e, signin::Error::HandleReserved)),
     }
 }
 

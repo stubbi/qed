@@ -362,6 +362,17 @@ async fn handles_that_are_github_logins_need_that_github_account() {
     let taken = post(&a, "/auth/new", "handle=ada&name=Ada", &pending).await;
     assert_eq!(taken.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(taken.body.contains("belongs to the GitHub account"));
+    // The page offers GitHub sign-in as that account, and keeps the address.
+    assert!(
+        taken
+            .body
+            .contains("href=\"/auth/github\">Continue with GitHub as ada</a>")
+    );
+    assert!(
+        taken
+            .body
+            .contains("QED keeps ada@example.org on the account.")
+    );
     let made = post(&a, "/auth/new", "handle=ada-l&name=Ada", &pending).await;
     assert!(made.body.contains("url=/@ada-l"), "{}", made.body);
 
@@ -375,5 +386,74 @@ async fn handles_that_are_github_logins_need_that_github_account() {
     let owner = get(&a, "/@leanprover-community", "").await;
     assert_eq!(owner.status, StatusCode::OK);
     assert!(owner.body.contains("Unclaimed"), "{}", owner.body);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn github_sign_in_keeps_the_address_proved_before_it() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let mail = Arc::new(FakeMail::default());
+    let m = mail.clone();
+    let a = app_with(&db.pool, move |st| {
+        st.mailer = Some(m as Arc<dyn Mailer>);
+        st.github = Some(Arc::new(FakeGitHub {
+            user: GitHubUser {
+                id: 4004,
+                login: "Ada".into(),
+                name: Some("Ada Lovelace".into()),
+            },
+            owner_id: None,
+        }) as Arc<dyn GitHub>);
+    })
+    .await;
+    let sent = post(&a, "/auth/email", "email=ada%40example.org", "").await;
+    let code_cookie = cookie(&sent, "__Host-qed-code");
+    let ok = post(
+        &a,
+        "/auth/code",
+        &format!("code={}", mail.last_code()),
+        &code_cookie,
+    )
+    .await;
+    let pending = cookie(&ok, "__Host-qed-pending");
+    let taken = post(&a, "/auth/new", "handle=ada&name=Ada", &pending).await;
+    assert!(taken.body.contains("Continue with GitHub as ada"));
+
+    // GitHub sign-in from that page, in the same browser.
+    let go = get(&a, "/auth/github", &pending).await;
+    assert_eq!(go.status, StatusCode::SEE_OTHER, "{}", go.body);
+    let oauth = cookie(&go, "__Host-qed-oauth");
+    let state = oauth.split('=').nth(1).unwrap().to_string();
+    let back = get(
+        &a,
+        &format!("/auth/github/callback?code=good&state={state}"),
+        &format!("{oauth}; {pending}"),
+    )
+    .await;
+    let pending = cookie(&back, "__Host-qed-pending");
+    let new = get(&a, "/auth/new", &pending).await;
+    assert!(new.body.contains("value=\"ada\""), "the login is suggested");
+    assert!(
+        new.body
+            .contains("You signed in with the GitHub account Ada.")
+    );
+    assert!(new.body.contains("You signed in with ada@example.org."));
+    let made = post(&a, "/auth/new", "handle=ada&name=Ada+Lovelace", &pending).await;
+    assert!(made.body.contains("url=/@ada"), "{}", made.body);
+
+    // The address now signs in to the same account.
+    let sent = post(&a, "/auth/email", "email=ada%40example.org", "").await;
+    let code_cookie = cookie(&sent, "__Host-qed-code");
+    let ok = post(
+        &a,
+        "/auth/code",
+        &format!("code={}", mail.last_code()),
+        &code_cookie,
+    )
+    .await;
+    assert!(ok.body.contains("url=/@ada"), "{}", ok.body);
     db.drop().await;
 }
