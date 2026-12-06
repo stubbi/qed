@@ -87,11 +87,10 @@ async fn what_the_first_review_found() {
         names.contains(&"Nat.Prime.two_le"),
         "a name's last part should find it: {names:?}"
     );
-    let r = a.get("/search?q=Nat.Prime.two_le").await;
-    assert_eq!(r.status, StatusCode::SEE_OTHER, "one exact hit redirects");
-    assert_eq!(
-        r.headers["location"], "/t/mathlib/Nat.Prime.two_le",
-        "redirect target"
+    let r = a.get("/explore?q=Nat.Prime.two_le").await;
+    assert!(
+        r.body.contains("Exact name match"),
+        "an exact name comes first"
     );
     let v = tool(
         &a,
@@ -131,15 +130,14 @@ async fn what_the_first_review_found() {
     assert!(v["items"][0]["last_verified_at"].is_string());
     let since: String = sqlx::query_scalar(
         "select to_char(max(t.first_verified_at) at time zone 'UTC', 'YYYY-MM-DD') from theorems t
-         join projects p on p.id = t.project_id
-         where t.status in ('verified', 'conditional') and p.slug = 'mathlib'",
+         where t.status in ('verified', 'conditional') and t.visibility = 'public'",
     )
     .fetch_one(&db.pool)
     .await
     .expect("latest day");
     let v = json(
         &a.get(&format!(
-            "/api/v1/theorems?project=mathlib&first_verified_after={since}&limit=100"
+            "/api/v1/theorems?first_verified_after={since}&limit=100"
         ))
         .await,
     );
@@ -169,9 +167,9 @@ async fn what_the_first_review_found() {
     );
 
     // AX-5: project ids in any case; a near miss is named.
-    let v = json(&a.get("/api/v1/theorems?project=Mathlib&limit=1").await);
-    assert_eq!(v["items"][0]["project"], "mathlib");
-    let r = a.get("/api/v1/theorems?project=mathlb").await;
+    let v = json(&a.get("/api/v1/theorems/Mathlib/Nat.Prime.two_le").await);
+    assert_eq!(v["project"], "mathlib");
+    let r = a.get("/api/v1/theorems/mathlb/Nat.Prime.two_le").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     assert!(r.body.contains("Did you mean mathlib?"), "{}", r.body);
     assert_eq!(json(&r)["error"]["did_you_mean"][0], "mathlib");
@@ -272,7 +270,7 @@ async fn what_the_first_review_found() {
         );
     }
     let names: BTreeSet<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    for want in ["get_submission", "list_project_theorems", "get_step_log"] {
+    for want in ["get_verification", "get_step_log"] {
         assert!(names.contains(want), "no {want} tool");
     }
 
@@ -296,24 +294,7 @@ async fn what_the_first_review_found() {
         v["note"]
     );
 
-    // AX-2: an agent follows its submission and reads a step's log over MCP.
-    let sub = tool(
-        &a,
-        "get_submission",
-        serde_json::json!({"id": "00000000-0000-4000-8000-000000000001"}),
-    )
-    .await;
-    let sc = &sub["structuredContent"];
-    assert!(
-        sc["state"].is_string() && sc["finished"].is_boolean(),
-        "{sub}"
-    );
-    assert!(
-        sc["listed"].as_array().is_some_and(|l| l
-            .iter()
-            .all(|x| x["status"] == "verified" || x["status"] == "conditional")),
-        "AX-10: {sc}"
-    );
+    // AX-2: an agent reads a step's log over MCP.
     let vid = rest["items"][0]["verification"]["id"]
         .as_str()
         .expect("verification id")
@@ -342,8 +323,8 @@ async fn what_the_first_review_found() {
     }
     let pl = tool(
         &a,
-        "list_project_theorems",
-        serde_json::json!({"project": "mathlib", "first_verified_after": since}),
+        "search_theorems",
+        serde_json::json!({"first_verified_after": since}),
     )
     .await;
     assert!(
@@ -353,23 +334,8 @@ async fn what_the_first_review_found() {
         "{pl}"
     );
 
-    // AX-4: results by meaning keep the filters.
-    let v = tool(
-        &a,
-        "search_theorems",
-        serde_json::json!({"query": "prime numbers", "project": "qed-dev-examples"}),
-    )
-    .await;
-    for i in v["structuredContent"]["similar_in_meaning"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
-        assert_eq!(i["project"], "qed-dev-examples", "{i}");
-    }
-
     // UX-12: no email is asked for until QED sends email.
-    for path in ["/submit", "/workspace"] {
+    for path in ["/workspace"] {
         assert!(!a.get(path).await.body.contains("type=\"email\""));
     }
 
@@ -457,9 +423,6 @@ async fn what_the_first_review_found() {
         !run.body.contains("<a href=\"#step-")
             || run.body.contains("tabindex=\"-1\" aria-label=\"Line")
     );
-    let s = a.get("/search?q=prime").await;
-    assert!(s.body.contains("id=\"results-status\" role=\"status\""));
-    assert!(!s.body.contains("id=\"results\" aria-live"));
 
     // UX-3: a pair links its statement and proof files at the commit.
     let pair: String = sqlx::query_scalar(
@@ -504,7 +467,10 @@ async fn what_the_first_review_found() {
         !c.body
             .contains("QED lists a theorem only when every kernel accepted it.")
     );
-    assert!(c.body.contains("Verified by QED, conditional</b> on <time"));
+    assert!(
+        c.body
+            .contains("<span class=\"rc-status cond\">Conditional</span>")
+    );
     assert!(
         c.body
             .contains("Verified by QED on 2 Dec 2026, conditional on "),
@@ -517,30 +483,6 @@ async fn what_the_first_review_found() {
         "badge"
     );
 
-    // UX-7, UX-8: project lists land on the list; unknown namespaces and modules are 404s with
-    // suggestions; empty lists name their filters.
-    let p = a.get("/p/mathlib").await;
-    assert!(p.body.contains("action=\"/p/mathlib#theorems\""));
-    assert!(
-        p.body.contains("#theorems\" rel=\"next\""),
-        "the pager lands on the list"
-    );
-    let r = a.get("/p/mathlib?ns=Nta").await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
-    assert!(
-        r.body.contains("?ns=Nat"),
-        "suggests Nat: {}",
-        &r.body[..r.body.len().min(400)]
-    );
-    let r = a.get("/p/mathlib?module=Mathlib.NoSuchThing").await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
-    let r = a.get("/p/mathlib?ns=Nat&status=conditional").await;
-    if links(&r.body, "/t/").is_empty() {
-        assert!(
-            r.body.contains("with status conditional")
-                && r.body.contains("Show every theorem of Mathlib")
-        );
-    }
     let r = a.get("/t/mathlib/Nat.Prime.two_lee").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     assert!(
@@ -554,32 +496,27 @@ async fn what_the_first_review_found() {
         llms.find("Has this been proved already?")
             .is_some_and(|i| i < llms.find("## Use").unwrap_or(usize::MAX))
     );
-    let api = a.get("/api").await.body;
+    let connect = a.get("/connect").await.body;
     for want in [
         "/api/v1/statements/find",
         "/api/v1/verifications/{id}/files/{name}",
         "/api/v1/log/entries/{seq}",
     ] {
-        assert!(api.contains(want), "/api lacks {want}");
+        assert!(connect.contains(want), "/connect lacks {want}");
     }
-    let mcp_doc = a.get("/mcp").await.body;
     for t in tools {
         let n = t["name"].as_str().unwrap_or("");
         assert!(
-            mcp_doc.contains(&format!("<code>{n}</code>")),
-            "/mcp lacks {n}"
+            connect.contains(&format!("<code>{n}</code>")),
+            "/connect lacks {n}"
         );
     }
 
-    // UX-13: the published log check reads the whole log in one pass.
-    let log = a.get("/log").await.body;
-    assert!(log.contains("/data/log.jsonl") && !log.contains("limit=1000"));
-
-    // UX-14, UX-23: the unlisted heading is not small text; theorem pages link their module.
+    // UX-14: the unlisted heading is not small text; theorem pages name their module.
     let unlisted = a.get("/t/qed-dev-broken/QedBroken.lt_double").await;
-    assert!(unlisted.body.contains("<h1 class=\"mono\">"));
+    assert!(unlisted.body.contains("<h1 class=\"rc-name\">"));
     let t = a.get("/t/mathlib/Nat.Prime.two_le").await;
-    assert!(t.body.contains("/p/mathlib?ns=Nat.Prime"), "namespace link");
+    assert!(t.body.contains("<dt>Module</dt>"), "module");
 
     db.drop().await;
 }

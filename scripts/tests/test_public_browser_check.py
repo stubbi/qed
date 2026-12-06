@@ -30,10 +30,7 @@ class ProductionBrowserTest(unittest.TestCase):
                 {"name": "Smoke.é'x", "status": "verified"},
             ],
         }
-        log_reply = MagicMock()
-        log_reply.status = 200
-        log_reply.json.return_value = {"entries": [{"seq": 71}]}
-        request.get.side_effect = [reply, log_reply]
+        request.get.side_effect = [reply]
         browser = playwright.chromium.launch.return_value
         context = browser.new_context.return_value
         page = context.new_page.return_value
@@ -139,7 +136,7 @@ class ProductionBrowserTest(unittest.TestCase):
         code, output, visited, playwright = self.run_check(options=("--chrome-executable", executable))
         self.assertEqual(code, 0)
         self.assertEqual(visited.count(f"/r/{RELEASE}/theorems/Smoke.%C3%A9%27x"), 4)
-        self.assertEqual(visited.count("/search?q=Smoke.%C3%A9%27x"), 4)
+        self.assertEqual(visited.count("/explore?q=Smoke.%C3%A9%27x"), 4)
         page = playwright.chromium.launch.return_value.new_context.return_value.new_page.return_value
         self.assertEqual(page.locator.call_args_list.count(
             call(f'main a[href="/r/{RELEASE}/theorems/Smoke.%C3%A9%27x"]')
@@ -147,13 +144,12 @@ class ProductionBrowserTest(unittest.TestCase):
         self.assertEqual(visited.count("/press"), 4)
         self.assertEqual(page.expect_download.call_count, 7)
         self.assertEqual(visited.count("/no/such/page"), 4)
-        self.assertEqual(visited.count("/log/71"), 4)
+        self.assertEqual(visited.count("/connect"), 4)
         self.assertIn("0 problems", output)
         self.assertNotIn("Private", output)
         self.assertFalse(any(path.startswith("/p/mathlib") for path in visited))
         self.assertEqual(playwright.request.new_context.return_value.get.call_args_list, [
             call(f"{ORIGIN}/api/v1/native/releases/{RELEASE}", max_redirects=0, timeout=15000),
-            call(f"{ORIGIN}/api/v1/log/entries?limit=1", max_redirects=0, timeout=15000),
         ])
         self.assertEqual(playwright.chromium.launch.call_args.kwargs["executable_path"], Path(executable))
         context_calls = playwright.chromium.launch.return_value.new_context.call_args_list

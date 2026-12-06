@@ -1,10 +1,6 @@
 {% extends "layout.html" %}
-{% block body_class %}press-page{% endblock %}
-{% block body %}
-<div id="qed-press" class="qa-doc">
-  <a class="qa-skip" href="#main">Skip to content</a>
-  {% include "parts/document_header.html" %}
-  <main id="main" tabindex="-1">
+{% block root %}qed-press{% endblock %}
+{% block main %}
     <header class="press-intro qa-gutter">
       <div>
         <h1>Press</h1>
@@ -42,7 +38,7 @@
       <div>
         <h2 id="description">About QED</h2>
         <p>{{ description }}</p>
-        <div class="press-reference"><a href="/about">How verification works <span aria-hidden="true">↗</span></a><a href="/log">Verification log <span aria-hidden="true">↗</span></a></div>
+        <div class="press-reference"><a href="/about">How verification works <span aria-hidden="true">↗</span></a></div>
       </div>
       <section aria-labelledby="contact">
         <h2 id="contact">Contact</h2>
@@ -53,7 +49,4 @@
         {% endif %}
       </section>
     </section>
-  </main>
-  {% include "parts/document_footer.html" %}
-</div>
 {% endblock %}

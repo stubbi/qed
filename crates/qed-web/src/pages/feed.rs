@@ -28,12 +28,14 @@ const SHOWN: usize = 3;
 /// The results one project gained on one day.
 pub struct Group {
     pub owner: Option<(String, String)>,
-    pub project: (String, String),
+    /// The repository's name and address.
+    pub repo: (String, Option<String>),
     pub day: String,
     pub day_iso: String,
     pub count: String,
     pub cards: Vec<Card>,
-    pub more: Option<String>,
+    /// The owner's name and page, when the group shows only some of its results.
+    pub more: Option<(String, String)>,
 }
 
 pub struct Suggestion {
@@ -72,7 +74,7 @@ pub async fn get(State(st): State<Shared>, headers: HeaderMap) -> Response {
             .filter(|h| !selves.contains(h))
             .collect();
         let rows = follows::feed(&st.db, account.id, DAYS, READ).await?;
-        // Group by project and day, keeping the newest first.
+        // Group by repository and day, keeping the newest first.
         let mut order: Vec<(String, String)> = Vec::new();
         let mut by: BTreeMap<(String, String), Vec<&qed_core::read::theorems::TheoremRow>> =
             BTreeMap::new();
@@ -91,10 +93,7 @@ pub async fn get(State(st): State<Shared>, headers: HeaderMap) -> Response {
                 let n = rs.len();
                 Some(Group {
                     owner: owners::of(first.project_repo_url.as_deref()),
-                    project: (
-                        first.project_name.clone(),
-                        format!("/p/{}", util::seg(&first.project_slug)),
-                    ),
+                    repo: super::repository(&first.project_name, first.project_repo_url.as_deref()),
                     day: key.1.clone(),
                     day_iso: first
                         .first_verified_at
@@ -103,7 +102,9 @@ pub async fn get(State(st): State<Shared>, headers: HeaderMap) -> Response {
                         .unwrap_or_default(),
                     count: util::plural(n as i64, "new result", "new results"),
                     cards: rs.iter().take(SHOWN).map(|&r| Card::plain(r)).collect(),
-                    more: (n > SHOWN).then(|| format!("/p/{}", util::seg(&first.project_slug))),
+                    more: (n > SHOWN)
+                        .then(|| owners::of(first.project_repo_url.as_deref()))
+                        .flatten(),
                 })
             })
             .collect::<Vec<_>>();
@@ -129,10 +130,10 @@ pub async fn get(State(st): State<Shared>, headers: HeaderMap) -> Response {
                 &st,
                 "/home",
                 "Home",
-                "What the people and projects you follow verified lately.",
+                "What the people you follow verified lately.",
             )
             .noindex(),
-            chrome: Chrome::new(&st, "home", vec![]),
+            chrome: Chrome::new(&st, "home"),
             handle: account.name.clone(),
             following,
             groups,

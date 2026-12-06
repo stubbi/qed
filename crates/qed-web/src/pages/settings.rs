@@ -185,7 +185,7 @@ async fn render(
             });
         let page = SettingsPage {
             meta: Meta::new(st, PATH, "Settings", "Your QED account.").noindex(),
-            chrome: Chrome::new(st, "settings", vec![]),
+            chrome: Chrome::new(st, "settings"),
             handle: account.name.clone(),
             name: profile
                 .map(|p| p.name)

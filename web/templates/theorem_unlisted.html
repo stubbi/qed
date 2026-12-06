@@ -1,15 +1,11 @@
 {% extends "layout.html" %}
+{% block root %}qed-theorem{% endblock %}
 {% block main %}
-<div class="prose stack">
-  <p class="eyebrow">Not listed</p>
-  <h1 class="mono">{{ name }}</h1>
-  <p>{{ name }} in <a href="{{ project_href }}">{{ project }}</a> is not in the registry. {{ status }}</p>
-  {%- if let Some(r) = reason %}
-  <p class="note bad">Reason recorded by the run: {{ r }}</p>
-  {%- endif %}
-  {%- if let Some(r) = run_href %}
-  <p>The record of {% if let Some(d) = run_date %}the run of {{ d }}{% else %}that run{% endif %} is at <a href="{{ r }}">{{ r }}</a>. It shows every step and its log.</p>
-  {%- endif %}
-  <p class="dim">QED lists a theorem only after a run passed: a sandboxed build, an export, a replay through the kernels that count for its Lean version and an axiom check. Search engines are asked not to index this page.</p>
-</div>
+    <header class="rc-head qa-gutter">
+      <p class="qa-label rc-where">{% if let Some(o) = owner %}<a href="{{ o.1 }}">{{ o.0 }}</a><span aria-hidden="true"> / </span>{% endif %}{% if let Some(u) = repo.1 %}<a href="{{ u }}">{{ repo.0 }}</a>{% else %}{{ repo.0 }}{% endif %} · Not listed</p>
+      <h1 class="rc-name">{{ name }}</h1>
+      <p class="qa-lead">{{ status }}</p>
+      {%- if let Some(r) = reason %}<p class="rc-note">The run recorded: {{ r }}</p>{% endif %}
+      {%- if let Some(r) = run_href %}<p class="rc-ev"><a href="{{ r }}">The run{% if let Some(d) = run_date %} of {{ d }}{% endif %}</a></p>{% endif %}
+    </header>
 {% endblock %}

@@ -436,8 +436,7 @@ async fn statements_as_people_write_them_find_candidates_never_claims() {
         .await;
     assert_eq!(page.status, StatusCode::OK);
     assert!(
-        page.body
-            .contains("Verified theorems that read as the negation of your statement"),
+        page.body.contains("id=\"h-negations\">Negations</h3>"),
         "site list"
     );
     assert!(
@@ -455,10 +454,7 @@ async fn statements_as_people_write_them_find_candidates_never_claims() {
         ("∃ x : Fin 2, x > 5", 1),
         ("∃ n : ℕ, n < 0", 8),
     ] {
-        for path in [
-            format!("/search?mode=statement&statement={}", enc(q)),
-            format!("/search?q={}", enc(q)),
-        ] {
+        for path in [format!("/search?mode=statement&statement={}", enc(q))] {
             let page = a.get(&path).await;
             assert_eq!(page.status, StatusCode::OK);
             assert!(

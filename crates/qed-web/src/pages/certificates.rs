@@ -200,7 +200,7 @@ async fn claim_page(st: &AppState, headers: &HeaderMap, error: Option<String>) -
             "",
         )
         .noindex(),
-        chrome: Chrome::new(st, "learn", vec![]),
+        chrome: Chrome::new(st, "learn"),
         base,
         title: c.title.clone(),
         open: c.certificate.open,
@@ -490,7 +490,7 @@ pub async fn page(
     );
     let page = CertificatePage {
         meta,
-        chrome: Chrome::new(&st, "learn", vec![]),
+        chrome: Chrome::new(&st, "learn"),
         id: display_id(&cert.id),
         raw_id: cert.id.clone(),
         url: url.clone(),

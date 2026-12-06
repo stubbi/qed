@@ -394,32 +394,6 @@ pub async fn rows_in_order(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<TheoremRow
     Ok(rows)
 }
 
-/// Listed theorems with exactly these names, any project, in the order given.
-pub async fn by_exact_names(
-    pool: &PgPool,
-    names: &[String],
-) -> Result<Vec<TheoremRow>, sqlx::Error> {
-    if names.is_empty() {
-        return Ok(vec![]);
-    }
-    let sql = format!(
-        "{ROW_SELECT} where t.name = any($1) and t.status = any($2) and t.visibility = 'public'"
-    );
-    let listed: Vec<String> = LISTED.iter().map(|s| s.to_string()).collect();
-    let mut rows: Vec<TheoremRow> = sqlx::query_as(&sql)
-        .bind(names)
-        .bind(listed)
-        .fetch_all(pool)
-        .await?;
-    rows.sort_by_key(|r| {
-        names
-            .iter()
-            .position(|n| *n == r.name)
-            .unwrap_or(usize::MAX)
-    });
-    Ok(rows)
-}
-
 #[cfg(test)]
 mod tests {
 

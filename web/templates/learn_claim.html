@@ -1,10 +1,7 @@
 {% extends "layout.html" %}
-{% block body_class %}learn-page{% endblock %}
-{% block body %}
-<div id="qed-learn" class="qa-doc">
-  <a class="qa-skip" href="#main">Skip to content</a>
-  {% include "parts/document_header.html" %}
-  <main id="main" tabindex="-1" class="qa-gutter lr-narrow">
+{% block root %}qed-learn{% endblock %}
+{% block main_class %} class="qa-gutter lr-narrow"{% endblock %}
+{% block main %}
     <p class="lr-label"><a href="{{ base }}">{{ title }}</a></p>
     <h1>Your certificate</h1>
     {%- if let Some(e) = error %}<p class="lr-error" role="alert">{{ e }}</p>{% endif %}
@@ -43,7 +40,4 @@
       {%- endif %}
     </section>
     {%- endfor %}
-  </main>
-  {% include "parts/document_footer.html" %}
-</div>
 {% endblock %}

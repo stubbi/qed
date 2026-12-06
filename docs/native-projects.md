@@ -19,21 +19,9 @@ kernel verdicts, axioms and attestation. Publication selects an exact revision a
 results with QED verification evidence. Publication and later re-verification use the same
 visibility checks for pages, APIs, feeds, search, source downloads and graph edges.
 
-## Collections and releases
+## Releases
 
-A collection groups work across QED projects. A collection release is a named, immutable
-manifest of exact project revisions or theorem records. It carries a date, release notes,
-source citations and a stable URL. An organization can publish a collection with projects
-on different Lean versions. A lab can group results that live in one Lean library or across
-several projects. Each entry shows its own verification status and evidence. An unformalized
-manuscript can appear as a linked research artifact with its own explicit status.
-
-Open **Publish a collection** from the workspace to enter its title, version, notes and
-up to 100 public revision links. The links retain their order on the collection release. The API accepts
-the same fields as a manifest and returns the exact public URL. A new version keeps all
-earlier versions available. A revision later withdrawn shows that status in each collection.
-
-A project release names a single revision for reproducible reuse. Projects can resolve a
+A release names a single revision for reproducible reuse. Projects can resolve a
 dependency to a released QED revision, and retain its resolved digest in the lockfile.
 A paper citation or a reference to another theorem records a relationship independently
 of the build dependency lock.
@@ -45,7 +33,6 @@ of the build dependency lock.
 | Project dependencies | Requires and is required by | The resolved dependency lock for an exact revision |
 | Theorem dependencies | Uses and is used by | Declaration references extracted from verified Lean artifacts |
 | Project lineage | Derived from an earlier project revision | The source identity saved when a contributor creates the derived project |
-| Collection contents | Included in a research release | The collection release manifest |
 
 The published theorem page links to the other published theorems it uses and the results
 that use it in the same verification. QED saves those connections with the release from
@@ -86,11 +73,6 @@ result alongside the evidence, with the source, environment and run logs one ste
 A paper citation explains the origin. Any review of how faithfully the Lean statement
 reflects the cited result has its own label and status.
 
-On a collection release, show the release version and date before the list of results.
-Each entry links to the exact revision or theorem and its evidence. Counts describe
-the entries by status and readers can filter the list without losing the release URL.
-A new release preserves the earlier list and its links.
-
 Open a dependency graph around the selected theorem or project revision. Label arrows
 with their relationship, and let readers expand either direction. Show the same nodes,
 versions and links in a keyboard-accessible list. Keep the selected item shareable
@@ -101,9 +83,8 @@ and preserve the current selection after switching between graph and list.
 - Complete the first-publication workflow through the browser and CLI with a standalone
   proof and a paper citation. Check validation errors, a failed Lean build, a retry,
   duplicate submission, publication, and download of the exact published input.
-- Check the new-project form, run, theorem, collection release, and dependency views against
-  WCAG 2.2 AA. Test keyboard-only at 390 and 1280 px, in light and dark themes, and
-  verify status messages with a screen reader.
+- Check the workspace, run, theorem, release and dependency views against WCAG 2.2 AA.
+  Test keyboard-only at 390 and 1280 px, and verify status messages with a screen reader.
 - Verify that unpublished titles, relationships and artifacts stay private when someone
   follows or shares a graph, result or run link. Lists and graphs use the same visibility rules.
 - Check the terminal on an interactive shell and through a pipe. Help shows working
@@ -111,11 +92,11 @@ and preserve the current selection after switching between graph and list.
 
 ## Hosted commands
 
-[Download the QED CLI](https://qedsquare.com/cli) for Linux, macOS or Windows. Downloading and
+[Download the QED CLI](https://qedsquare.com/connect#cli) for Linux, macOS or Windows. Downloading and
 running it needs no Git installation, checkout or GitHub account. `qed import` uses
 local Git and `qed check` uses local Elan.
 
-Create a QED access token on the **Account access** page and save it in a private file.
+Create a QED access token in **Settings** and save it in a private file.
 Tokens expire after 30 days. The CLI reads the token from `--token-file` or `QED_TOKEN`.
 
 ```sh
@@ -132,41 +113,15 @@ The source download can be restored and checked using the same revision digest.
 
 ## Browser workspace
 
-Open `/workspace` and create an account with a name and a password. Save the recovery
-code shown after registration. Sign in with your password to upload and publish work.
-The **Account access** page creates named CLI and MCP access tokens after password
-confirmation. Tokens expire after 30 days and can be revoked from the same page.
-Managing credentials requires a browser session created with your password. A token
-session links to password sign-in before showing those controls. Public sign-in attempts
-and credential confirmations have independent limits across web replicas.
-Browser sessions expire after eight hours. Recovery replaces a lost password and ends
-existing sessions and access tokens. You can replace a lost recovery code after signing in.
+Sign in at `/auth` with GitHub, an email code or a passkey, then open `/workspace`. **Write a
+proof** takes a name, the Lean version, the source or a file, and optionally a paper URL and
+the result's place in it. **Verify privately** saves a private draft and queues its run. The
+draft page keeps a private link across reloads and shows each verification step and its
+diagnostic. A passing draft previews the theorem results before publication. The public link
+opens the frozen release and its source download.
 
-Existing token-only accounts can sign in with a QED access token and set a password
-from **Account access** using a separate one-use setup code. An operator issues that
-code with `qed-worker issue-native-enrollment --account alice --out alice-setup`.
-The code expires after 24 hours and grants password setup for that account once.
-Access tokens alone cannot establish a password or recovery credential. QED exchanges the token for a
-short-lived browser session. Paste Lean source or load a local file, choose the toolchain,
-and optionally enter a paper URL and result locator. The draft page preserves a private
-link across reloads and shows each verification step and its diagnostic.
-
-A passing draft previews the theorem results before publication. The public link opens
-the frozen release and source download. Signing out ends the browser session. Revoking
-the original access token also ends access through sessions that used it.
-
-## Account browser checks
-
-On a held deployment, run the Chrome checker with `--account-flow` and a private
-screenshot directory. This opt-in creates one disposable QED account, checks the
-account screens at 390 and 1280 px in both themes, and revokes the token it issues.
-The test account remains on the held deployment. Passwords and recovery codes stay in
-memory and credential fields are masked in screenshots. Use `--native-only` separately
-to inspect existing native records with a test access token.
-
-```sh
-python3 -I crates/qed-web/tests/e2e/check_site.py "$QED_HELD_ORIGIN" "$PRIVATE_SCREENSHOTS" "$AXE_JS" --account-flow
-```
+**Settings** creates named access tokens for the CLI and MCP. They expire after 30 days and can
+be revoked there. Signing out ends the browser session.
 
 ## Delivery order
 
@@ -178,8 +133,8 @@ python3 -I crates/qed-web/tests/e2e/check_site.py "$QED_HELD_ORIGIN" "$PRIVATE_S
 3. Publish the verified revision from the browser, API and CLI. Replace repository URL
    submission in the same rollout. Keep existing run and theorem URLs valid and keep
    scheduled ingestion on its existing adapters.
-4. Versioned collection releases, reusable project releases and dependency views. Add
-   project lineage after creation from a pinned source revision works end to end.
+4. Reusable releases and dependency views. Add lineage after creation from a pinned source
+   revision works end to end.
 
 The release smoke test starts from a fresh directory with one Lean file, a versioned paper
 citation and a supported toolchain. It pushes a draft, checks that a second account cannot

@@ -81,7 +81,11 @@ async fn a_disproof_says_so_everywhere_and_advisory_kernels_do_not_count() {
     // The page.
     let page = a.get(&tpath).await;
     assert_eq!(page.status, StatusCode::OK);
-    assert!(page.body.contains("Disproof verified by QED"), "lead");
+    assert!(
+        page.body
+            .contains("<span class=\"rc-status\">Disproof verified</span>"),
+        "lead"
+    );
     assert!(page.body.contains(&format!("<title>{label} · ")), "title");
     assert!(page.body.contains("theorem Cat.disproof"), "statement");
     assert!(page.body.contains("¬∀ (n : Nat), n = 0"), "statement");
@@ -98,16 +102,6 @@ async fn a_disproof_says_so_everywhere_and_advisory_kernels_do_not_count() {
         page.body.contains("<b>Lean default 4.36</b>"),
         "v4.36's Lean kernel has its own verdict on the page"
     );
-    // SEO3-8: the namespace shown is the disproof's own, `Cat`, not the refuted name's.
-    assert!(page.body.contains("?ns=Cat\""), "the disproof's namespace");
-    if let Some((ns, _)) = name.rsplit_once('.') {
-        assert!(
-            !page
-                .body
-                .contains(&format!("namespace <a href=\"/p/{project}?ns={ns}\"")),
-            "the refuted name's namespace"
-        );
-    }
     assert!(page.body.contains("class=\"k acc adv\""), "advisory marks");
 
     // The API and MCP.
@@ -162,7 +156,7 @@ async fn a_disproof_says_so_everywhere_and_advisory_kernels_do_not_count() {
     let list = a
         .req(
             "GET",
-            &format!("/api/v1/theorems?project={project}&limit=100"),
+            &format!("/api/v1/theorems?q={}&limit=100", qed_web::util::q(&name)),
             &[],
             None,
         )
@@ -192,19 +186,6 @@ async fn a_disproof_says_so_everywhere_and_advisory_kernels_do_not_count() {
         !page.body.contains("alt=\"QED: verified\""),
         "never verified under the refuted name"
     );
-    assert!(
-        page.body
-            .contains("<dt>Status</dt><dd>Disproof verified</dd>"),
-        "rail status"
-    );
-    let pmd = a.get(&format!("/p/{project}.md")).await;
-    let line = pmd
-        .body
-        .lines()
-        .find(|l| l.contains(&format!("/{})", qed_web::util::seg(&name))))
-        .unwrap_or_else(|| panic!("{}", pmd.body));
-    assert!(line.starts_with(&format!("- [{label}](")), "{line}");
-    assert!(line.contains(summary), "{line}");
     let res = mcp_call(&a, "resources/list", serde_json::json!({})).await;
     let resource = res["result"]["resources"]
         .as_array()
@@ -281,16 +262,6 @@ async fn a_disproof_says_so_everywhere_and_advisory_kernels_do_not_count() {
             .is_some_and(|s| s.contains(&format!("conditional on {}", axioms.join(", ")))),
         "{ci}"
     );
-    let cmd = a
-        .get(&format!("/p/{}.md", ci["project"].as_str().unwrap()))
-        .await;
-    assert!(
-        cmd.body
-            .contains(&format!("conditional on {}", axioms.join(", "))),
-        "{}",
-        cmd.body
-    );
-
     // Badge, feed, markdown, export.
     let badge = a
         .get(&format!(
@@ -404,9 +375,9 @@ async fn related_lists_name_a_disproof_with_its_status_and_date() {
     assert_eq!(page.status, StatusCode::OK);
     let related = page
         .body
-        .split("aria-labelledby=\"h-related\"")
+        .split("Related: same module")
         .nth(1)
-        .and_then(|s| s.split("</section>").next())
+        .and_then(|s| s.split("</details>").next())
         .expect("a related list");
     let b_html = b.2.replace('.', ".<wbr>").replace('_', "_<wbr>");
     let item = related

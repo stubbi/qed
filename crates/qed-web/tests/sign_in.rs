@@ -218,7 +218,7 @@ async fn github_sign_in_creates_an_account_and_claims_verified_repositories() {
     let profile = get(&a, "/@lefttosolve2", "").await;
     assert_eq!(profile.status, StatusCode::OK);
     assert!(profile.body.contains("Joined"));
-    assert!(profile.body.contains("href=\"/p/open-math-agents\""));
+    assert!(profile.body.contains("href=\"/t/open-math-agents/"));
     assert!(profile.body.contains("class=\"xp-card\""));
 
     // Signing in again finds the account by GitHub's ID, whatever the login is now.
@@ -312,7 +312,7 @@ async fn email_codes_sign_in_and_are_limited() {
     assert!(made.body.contains("url=/@ada"), "{}", made.body);
     let profile = get(&a, "/@ada", "").await;
     assert!(profile.body.contains("Ada Lovelace"));
-    assert!(profile.body.contains("No verified projects yet"));
+    assert!(profile.body.contains("None yet. Results appear here"));
 
     // The address now signs in to its account directly.
     let sent = post(&a, "/auth/email", "email=ada%40example.org", "").await;
@@ -522,7 +522,7 @@ async fn work_listed_after_sign_up_is_claimed_once_github_confirms_the_account()
         .unwrap();
     let other = app_seeded(&db.pool, |st| st.github = Some(gh())).await;
     let page = get(&other, "/@lefttosolve2", "").await;
-    assert!(!page.body.contains("href=\"/p/open-math-agents\""));
+    assert!(!page.body.contains("href=\"/t/open-math-agents/"));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("select count(*) from owner_claims")
             .fetch_one(&db.pool)
@@ -538,7 +538,7 @@ async fn work_listed_after_sign_up_is_claimed_once_github_confirms_the_account()
     // The page asks GitHub who has the login now; the same ID, so the work is the account's.
     let page = get(&a, "/@lefttosolve2", "").await;
     assert!(
-        page.body.contains("href=\"/p/open-math-agents\""),
+        page.body.contains("href=\"/t/open-math-agents/"),
         "{}",
         page.body
     );

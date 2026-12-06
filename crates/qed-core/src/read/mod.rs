@@ -24,13 +24,10 @@ pub mod search;
 pub mod shapes;
 pub mod statement;
 pub mod stats;
-pub mod submissions;
 pub mod suggest;
 pub mod theorems;
 pub mod trust;
 pub mod verifications;
-
-use sqlx::PgPool;
 
 /// Statuses that may be listed, linked from lists and indexed by search engines.
 pub const LISTED: &[&str] = &["verified", "conditional"];
@@ -179,26 +176,6 @@ pub fn like_escape(s: &str) -> String {
     out
 }
 
-/// Whether a table exists in the current schema. Used for tables the engine adds later.
-pub async fn table_exists(pool: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
-    let found: Option<String> = sqlx::query_scalar("select to_regclass($1)::text")
-        .bind(name)
-        .fetch_one(pool)
-        .await?;
-    Ok(found.is_some())
-}
-
-/// The names of the columns of a table, for tables whose shape is still moving.
-pub async fn table_columns(pool: &PgPool, name: &str) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(
-        "select column_name::text from information_schema.columns
-         where table_schema = current_schema() and table_name = $1 order by ordinal_position",
-    )
-    .bind(name)
-    .fetch_all(pool)
-    .await
-}
-
 /// A JSON string field, or `None`.
 pub(crate) fn jstr(v: &serde_json::Value, key: &str) -> Option<String> {
     match v.get(key) {
@@ -245,7 +222,6 @@ mod tests {
             ("search.rs", include_str!("search.rs")),
             ("statement.rs", include_str!("statement.rs")),
             ("stats.rs", include_str!("stats.rs")),
-            ("submissions.rs", include_str!("submissions.rs")),
             ("theorems.rs", include_str!("theorems.rs")),
             ("trust.rs", include_str!("trust.rs")),
             ("verifications.rs", include_str!("verifications.rs")),

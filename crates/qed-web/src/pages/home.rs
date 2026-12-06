@@ -145,7 +145,7 @@ async fn inner(st: &Shared, headers: &HeaderMap) -> PageResult {
         let latest = theorems::latest(&st.db, 12).await?;
         return Ok(home_markdown(st, &latest, listed).await);
     }
-    let mut chrome = Chrome::new(st, "home", vec![]);
+    let mut chrome = Chrome::new(st, "home");
     chrome.preload.push(st.assets.url("fonts/plex-600.woff2"));
     let verified = registry::verified_results(&st.db, &c).await?;
     let page = Home {
@@ -180,14 +180,10 @@ async fn home_markdown(st: &Shared, latest: &[theorems::TheoremRow], listed: i64
          environment, a replay through the kernels that count for its Lean version and an axiom check. {} theorems are listed.\n\n\
          QED checks the Lean statement shown on each page. It does not check whether a statement means what its \
          authors say about it in prose.\n\n\
-         - Search: {}/search?q=...\n- REST API: {}/api (OpenAPI at {}/api/openapi.json)\n- MCP server: {}/mcp\n\
-         - The log and its signed head: {}/log\n\n## Newly verified\n\n",
+         - Search: {o}/explore?q=...\n- REST API: {o}/api/v1 (OpenAPI at {o}/api/openapi.json)\n\
+         - MCP server: {o}/mcp\n- How to connect an agent: {o}/connect\n\n## Newly verified\n\n",
         util::n(listed),
-        st.cfg.origin,
-        st.cfg.origin,
-        st.cfg.origin,
-        st.cfg.origin,
-        st.cfg.origin
+        o = st.cfg.origin,
     );
     for r in latest {
         md.push_str(&format!(

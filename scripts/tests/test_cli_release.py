@@ -71,7 +71,7 @@ class CliRelease(unittest.TestCase):
         targets = {entry["target"] for entry in matrix}
         self.assertEqual(len(matrix), len(targets))
         self.assertEqual(targets, set(PACKAGING["TARGETS"]))
-        template = (ROOT / "web" / "templates" / "cli.html").read_text()
+        template = (ROOT / "web" / "templates" / "connect.html").read_text()
         for target in targets:
             name = PACKAGING["archive_name"]("{{ release.version }}", target)
             self.assertIn(f'href="{{{{ release.assets }}}}/{name}"', template)

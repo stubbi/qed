@@ -1,61 +1,52 @@
 {% extends "layout.html" %}
+{% block root %}qed-workspace{% endblock %}
+{% block main_class %} class="qa-gutter"{% endblock %}
 {% block main %}
-<div class="stack-l">
-<header class="stack">
-  <p class="small dim">Private draft</p>
-  <h1>{{ draft.project }}</h1>
-  <dl class="kv small">
-    <dt>Revision</dt><dd><code>{{ draft.revision }}</code></dd>
-    <dt>Verification</dt><dd>{{ draft.state }}</dd>
-  </dl>
-  {% if let Some(reason) = draft.reason %}
-  <p class="note bad">{{ reason }}</p>
-  {% endif %}
-  <p><a href="/workspace/drafts/{{ draft.id }}">Refresh status</a></p>
-</header>
-{% if let Some(message) = error %}
-<p class="note bad" role="alert">{{ message }}</p>
-{% endif %}
-<section class="section" aria-labelledby="steps">
-  <header><h2 id="steps">Verification steps</h2></header>
-  {% if steps.is_empty() %}
-    <p>The worker has yet to record a step.</p>
-  {% else %}
-    <ol class="stack">
-    {% for step in steps %}
-      <li><strong>{{ step.name }}</strong> <span class="small">{{ step.status.label() }}</span>
-        {% if let Some(reason) = step.reason %}<p>{{ reason }}</p>{% endif %}
-      </li>
-    {% endfor %}
-    </ol>
-  {% endif %}
-</section>
-{% if let Some(release) = draft.release_id %}
-<section class="section" aria-labelledby="published">
-  <header><h2 id="published">Published release</h2></header>
-  <a href="/r/{{ release }}">Open the public release</a>
-</section>
-{% else if draft.state == "verified" %}
-{% if let Some(verification) = draft.verification_id %}
-<section class="section" aria-labelledby="publish">
-  <header><h2 id="publish">Publish revision</h2></header>
-  <p>The release will make this revision's source, attestation and listed theorems public. This draft and its run stay private.</p>
-  {% if theorems.is_empty() %}
-  <p>QED found no theorem it can list. Update the source and verify a new revision.</p>
-  {% else %}
-  <ul class="stack">
-    {% for theorem in theorems %}
-    <li><code>{{ theorem.name }}</code> <span class="small">{{ theorem.status }}</span></li>
-    {% endfor %}
-  </ul>
-  <form action="/workspace/drafts/{{ draft.id }}/publish" method="post" class="stack">
-    <input type="hidden" name="verification_id" value="{{ verification }}">
-    <p class="small">Verification <code>{{ verification }}</code></p>
-    <p><button type="submit">Publish this revision</button></p>
-  </form>
-  {% endif %}
-</section>
-{% endif %}
-{% endif %}
-</div>
+    <header class="ws-intro">
+      <p class="qa-label"><a href="/workspace">Workspace</a> · Private draft</p>
+      <h1 class="ws-name">@{{ handle }} / {{ draft.project }}</h1>
+      <p class="ws-state ws-{{ draft.state }}" role="status">{{ draft.state }}{% if let Some(reason) = draft.reason %}: {{ reason }}{% endif %}</p>
+      <p class="ws-hint">Revision <code>{{ draft.revision }}</code> · <a href="/workspace/drafts/{{ draft.id }}">Refresh</a></p>
+    </header>
+    {%- if let Some(message) = error %}
+    <p class="ws-error" role="alert">{{ message }}</p>
+    {%- endif %}
+    <section class="ws-section" aria-labelledby="steps">
+      <h2 id="steps">Steps</h2>
+      {%- if steps.is_empty() %}
+      <p class="ws-hint">Waiting for a worker.</p>
+      {%- else %}
+      <ol class="ws-steps">
+      {%- for step in steps %}
+        <li class="{{ step.status.class() }}"><span class="ws-step-name">{{ step.name }}</span><span class="ws-step-status">{{ step.status.label() }}</span></li>
+      {%- endfor %}
+      </ol>
+      {%- endif %}
+    </section>
+    {%- if let Some(release) = draft.release_id %}
+    <section class="ws-section" aria-labelledby="published">
+      <h2 id="published">Published</h2>
+      <p><a class="ws-go" href="/r/{{ release }}">Open the release</a></p>
+    </section>
+    {%- else if draft.state == "verified" %}
+    {%- if let Some(verification) = draft.verification_id %}
+    <section class="ws-section" aria-labelledby="publish">
+      <h2 id="publish">Publish</h2>
+      {%- if theorems.is_empty() %}
+      <p class="ws-hint">QED found no theorem it can list. Change the source and verify a new revision.</p>
+      {%- else %}
+      <p class="ws-hint">Publishing makes the source, its record and these theorems public. This draft stays private.</p>
+      <ul class="ws-theorems">
+        {%- for theorem in theorems %}
+        <li><code>{{ theorem.name }}</code><span>{{ theorem.status }}</span></li>
+        {%- endfor %}
+      </ul>
+      <form action="/workspace/drafts/{{ draft.id }}/publish" method="post">
+        <input type="hidden" name="verification_id" value="{{ verification }}">
+        <button type="submit">Publish this revision</button>
+      </form>
+      {%- endif %}
+    </section>
+    {%- endif %}
+    {%- endif %}
 {% endblock %}

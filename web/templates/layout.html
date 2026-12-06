@@ -21,11 +21,7 @@
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="apple-touch-icon" href="{{ chrome.touch_icon }}">
 <link rel="manifest" href="/site.webmanifest">
-{% if chrome.nav == "home" %}<meta name="theme-color" content="#000000">{% else if chrome.nav == "about" || chrome.nav == "press" || chrome.nav == "explore" %}<meta name="theme-color" content="#10100f">
-{% else %}
-<meta name="theme-color" content="#f3f4ef" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0f1318" media="(prefers-color-scheme: dark)">
-{% endif %}
+<meta name="theme-color" content="{% if chrome.nav == "home" %}#000000{% else %}#10100f{% endif %}">
 <link rel="search" type="application/opensearchdescription+xml" title="QED" href="/opensearch.xml">
 <link rel="alternate" type="application/atom+xml" title="QED: newly verified theorems" href="/feed.xml">
 {%- if let Some(feed) = meta.feed %}
@@ -51,65 +47,19 @@
 </head>
 <body class="{% block body_class %}{% endblock %}">
 {% block body %}
-<a class="skip" href="#main">Skip to content</a>
-{%- if chrome.fixtures %}
-<div class="fixture" role="note"><div class="wrap"><b>Development data.</b> The verdicts on this server are fixtures written by the seed tool. They are not verifications.</div></div>
-{%- endif %}
-<header class="top">
-  <div class="wrap">
-    <a class="brand" href="/" aria-label="QED, home">QED<span class="sq" aria-hidden="true"></span></a>
-    <nav class="nav" aria-label="Main">
-      <a href="/f"{% if chrome.nav == "fields" %} aria-current="page"{% endif %}>Fields</a>
-      <a href="/p"{% if chrome.nav == "projects" %} aria-current="page"{% endif %}>Projects</a>
-      <a href="/s"{% if chrome.nav == "sources" %} aria-current="page"{% endif %}>Sources</a>
-      <a href="/log"{% if chrome.nav == "log" %} aria-current="page"{% endif %}>Log</a>
-      <a href="/submit"{% if chrome.nav == "submit" %} aria-current="page"{% endif %}>Submit</a>
-      <a href="/api"{% if chrome.nav == "api" %} aria-current="page"{% endif %}>API</a>
-      <a href="/about"{% if chrome.nav == "about" %} aria-current="page"{% endif %}>About</a>
-    </nav>
-    {%- if chrome.nav != "home" && chrome.nav != "search" %}
-    <form class="hsearch" role="search" action="/explore" method="get">
-      <label class="sr-only" for="hq">Search verified theorems</label>
-      <input id="hq" type="search" name="q" placeholder="Search theorems" autocomplete="off">
-      <button type="submit">Search</button>
-    </form>
-    {%- endif %}
-  </div>
-</header>
-<main id="main" tabindex="-1">
-<div class="wrap">
-{%- if !chrome.crumbs.is_empty() %}
-<nav class="crumbs" aria-label="Breadcrumb"><ol>
-{%- for c in chrome.crumbs %}
-{%- if loop.last %}<li><span aria-current="page">{{ c.0 }}</span></li>{% else %}<li><a href="{{ c.1 }}">{{ c.0 }}</a></li>{% endif %}
-{%- endfor %}
-</ol></nav>
-{%- endif %}
+<div id="{% block root %}qed-doc{% endblock %}" class="qd"{% block root_attrs %}{% endblock %}>
+  <a class="qa-skip" href="#{% block skip_to %}main{% endblock %}">{% block skip_label %}Skip to content{% endblock %}</a>
+  {%- if chrome.fixtures %}
+  <p class="qd-fixture qa-gutter" role="note"><b>Development data.</b> The verdicts on this server are fixtures written by the seed tool. They are not verifications.</p>
+  {%- endif %}
+  {% include "parts/document_header.html" %}
+  <main id="main" tabindex="-1"{% block main_class %}{% endblock %}>
 {% block main %}{% endblock %}
+  </main>
+  {% include "parts/document_footer.html" %}
 </div>
-</main>
-<footer class="foot">
-  <div class="wrap cols">
-    <div class="stack">
-      <p><b>QED</b> lists Lean theorems that QED verified itself: a sandboxed build, an export of the compiled environment, a replay through the kernels that count for its Lean version, and an axiom check. Each run is sealed in a hash-chained log with a signed head.</p>
-      <p class="small">QED checks the Lean statement shown on each page. It does not check whether a statement means what its authors say about it in prose.</p>
-    </div>
-    <nav aria-label="Site">
-      <a href="/about">About</a>
-      <a href="/press">Press</a>
-      <a href="/search">Search</a>
-      <a href="/log">Log</a>
-      <a href="/status">Status</a>
-      <a href="/witness">Run a witness</a>
-      <a href="/api">REST API</a>
-      <a href="/mcp">MCP server</a>
-      <a href="/feed.xml">Atom feed</a>
-      <a href="/llms.txt">llms.txt</a>
-      <a href="{{ chrome.repo_url }}">Source code</a>
-    </nav>
-  </div>
-</footer>
 <script src="{{ chrome.js }}" defer></script>
+{% block scripts %}{% endblock %}
 {% endblock %}
 </body>
 </html>

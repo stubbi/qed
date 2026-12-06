@@ -26,7 +26,6 @@ pub struct RunRow {
     pub result_class: &'static str,
     pub env: String,
     pub strip: String,
-    pub seq: Option<i64>,
     pub note: String,
     pub is_latest: bool,
 }
@@ -89,10 +88,10 @@ pub struct TheoremPage {
     /// Kernels that declined an axiom they do not support.
     pub declined: usize,
     pub fixture: bool,
-    pub project: String,
-    pub project_href: String,
-    pub source: String,
-    pub source_href: String,
+    /// The repository's owner and their page, when the repository is on GitHub.
+    pub owner: Option<(String, String)>,
+    /// The repository's name and address.
+    pub repo: (String, Option<String>),
     pub verified_on: String,
     pub verified_iso: String,
     pub first_verified: String,
@@ -109,19 +108,14 @@ pub struct TheoremPage {
     pub other_axioms: Vec<String>,
     pub axiom_views: Vec<AxiomView>,
     pub toolchain: String,
-    pub environment_id: String,
-    pub image_digest: Option<String>,
     pub verifier_version: String,
     pub packages: Vec<Pkg>,
     pub commit: Option<String>,
     pub commit_short: String,
     pub commit_href: Option<String>,
     pub run_href: Option<String>,
-    pub log_seq: Option<i64>,
     pub runs: Vec<RunRow>,
     pub module: Option<String>,
-    /// The namespace the name sits in, `Nat.Prime` for `Nat.Prime.two_le`.
-    pub namespace: Option<String>,
     pub module_field: Option<(String, String)>,
     pub source_link: Option<String>,
     pub file_line: Option<String>,
@@ -135,8 +129,7 @@ pub struct TheoremPage {
     pub dependents: Vec<LinkView>,
     pub dependents_total: i64,
     pub related: Vec<LinkView>,
-    pub project_licence: String,
-    pub repo_url: Option<String>,
+    pub licence: String,
     /// Who the repository credits, as it records it.
     pub credit: Option<String>,
     /// The record's DOI, once registered.
@@ -153,7 +146,6 @@ pub struct TheoremPage {
     pub check: String,
     pub api_href: String,
     pub md_href: String,
-    pub pair: bool,
 }
 
 #[derive(Template)]
@@ -162,8 +154,8 @@ pub struct UnlistedPage {
     pub meta: Meta,
     pub chrome: Chrome,
     pub name: String,
-    pub project: String,
-    pub project_href: String,
+    pub owner: Option<(String, String)>,
+    pub repo: (String, Option<String>),
     pub status: String,
     pub run_href: Option<String>,
     pub run_date: Option<String>,
@@ -206,7 +198,7 @@ async fn inner(st: &Shared, project: &str, name: &str, headers: &HeaderMap) -> P
             .collect();
         links.push((
             format!("Search for {name}"),
-            format!("/search?q={}", util::q(name)),
+            format!("/explore?q={}", util::q(name)),
         ));
         return Err(PageError::not_found_near(
             format!("QED has no theorem {name} in {project}"),
@@ -257,21 +249,10 @@ fn unlisted(st: &Shared, t: &TheoremDetail) -> Response {
     .noindex();
     let page = UnlistedPage {
         meta,
-        chrome: Chrome::new(
-            st,
-            "",
-            vec![
-                ("QED".into(), "/".into()),
-                (
-                    t.project_name.clone(),
-                    format!("/p/{}", util::seg(&t.project_slug)),
-                ),
-                (t.name.clone(), path.clone()),
-            ],
-        ),
+        chrome: Chrome::new(st, "explore"),
         name: t.name.clone(),
-        project: t.project_name.clone(),
-        project_href: format!("/p/{}", util::seg(&t.project_slug)),
+        owner: qed_core::read::owners::of(t.project_repo_url.as_deref()),
+        repo: super::repository(&t.project_name, t.project_repo_url.as_deref()),
         status,
         run_href: t.verification_id.map(|v| format!("/v/{v}")),
         run_date: t.finished_at.as_ref().map(util::when),
@@ -383,7 +364,6 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
                     .map(util::lean_version)
                     .unwrap_or_else(|| r.environment_id.clone().unwrap_or_default()),
                 strip: strip_html(&rm, false),
-                seq: r.log_seq,
                 note,
                 is_latest: Some(r.verification_id) == t.verification_id,
             }
@@ -549,7 +529,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         .and_then(fields::field_for_module)
         .or_else(|| t.fields.first().map(|s| s.as_str()))
         .and_then(fields::field)
-        .map(|f| (f.name.to_string(), format!("/f/{}", f.id)));
+        .map(|f| (f.name.to_string(), format!("/explore?field={}", f.id)));
     let verified_on = util::day_opt(&t.last_verified_at);
     let url = st.cfg.url(&path);
     let year = t
@@ -584,7 +564,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         .map(|d| format!("  doi          = {{{d}}},\n"))
         .unwrap_or_default();
     let bibtex = format!(
-        "@misc{{{key},\n  title        = {{{{{}}}}},\n  author       = {{{{{} contributors}}}},\n  howpublished = {{Lean 4 theorem in {}, {}, commit {}}},\n  note         = {{Verified by QED on {}{}, verification {}{}. QED checked the Lean statement only.}},\n  year         = {{{year}}},\n{doi_line}  url          = {{{url}}}\n}}",
+        "@misc{{{key},\n  title        = {{{{{}}}}},\n  author       = {{{{{} contributors}}}},\n  howpublished = {{Lean 4 theorem in {}, {}, commit {}}},\n  note         = {{Verified by QED on {}{}, verification {}. QED checked the Lean statement only.}},\n  year         = {{{year}}},\n{doi_line}  url          = {{{url}}}\n}}",
         render::tex(&heading),
         render::tex(&t.project_name),
         render::tex(&t.project_name),
@@ -596,9 +576,6 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             .unwrap_or_default(),
         render::tex(&condition),
         t.verification_id.map(|v| v.to_string()).unwrap_or_default(),
-        t.log_seq
-            .map(|s| format!(", log entry {s}"))
-            .unwrap_or_default(),
     );
     let plain_cite = format!(
         "{}. Lean 4 theorem in {} ({}, commit {}). Verified by QED on {}{condition}. {}",
@@ -626,12 +603,14 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         .title
         .clone()
         .or_else(|| t.docstring.as_deref().map(first_sentence));
+    // The full docstring is shown below the statement only when it says more than the head's line.
+    let doc_adds = t.docstring.as_deref().is_some_and(|d| {
+        let plain = d.replace('\n', " ").replace("**", "").replace('`', "");
+        !d.trim().is_empty() && title_text.as_deref() != Some(plain.trim())
+    });
     let crumbs = vec![
         ("QED".to_string(), "/".to_string()),
-        (
-            t.project_name.clone(),
-            format!("/p/{}", util::seg(&t.project_slug)),
-        ),
+        ("Explore".to_string(), "/explore".to_string()),
         (heading.clone(), path.clone()),
     ];
     let mut description = format!(
@@ -670,7 +649,6 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
                 "programmingLanguage": {"@type": "ComputerLanguage", "name": "Lean 4", "url": "https://lean-lang.org"},
                 "text": statement_text,
                 "codeRepository": repo,
-                "isPartOf": {"@type": "SoftwareSourceCode", "name": t.project_name, "url": st.cfg.url(&format!("/p/{}", util::seg(&t.project_slug))), "codeRepository": t.repository()},
                 "license": t.project_licence.as_ref().map(|l| format!("https://spdx.org/licenses/{l}.html")),
                 "dateModified": t.last_verified_at.as_ref().map(util::rfc3339),
                 "datePublished": t.first_verified_at.as_ref().map(util::rfc3339),
@@ -704,7 +682,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         slug: format!("{}/{}", t.project_slug, t.name),
         discussions,
         meta,
-        chrome: Chrome::new(st, "", crumbs),
+        chrome: Chrome::new(st, "explore"),
         name: t.name.clone(),
         name_html: if disproof {
             format!("Disproof of {}", super::name_html(&t.name))
@@ -715,10 +693,8 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         conditional,
         declined,
         fixture: t.fixture.unwrap_or(false),
-        project: t.project_name.clone(),
-        project_href: format!("/p/{}", util::seg(&t.project_slug)),
-        source: t.source_name.clone(),
-        source_href: format!("/s/{}", util::seg(&t.source_id)),
+        owner: qed_core::read::owners::of(t.project_repo_url.as_deref()),
+        repo: super::repository(&t.project_name, t.project_repo_url.as_deref()),
         verified_on,
         verified_iso: t
             .last_verified_at
@@ -731,7 +707,7 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         doc_html: t
             .docstring
             .as_deref()
-            .filter(|d| !d.trim().is_empty())
+            .filter(|_| doc_adds)
             .map(render::docstring),
         kernels_sentence: tally.sentence(),
         disproof,
@@ -741,8 +717,6 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         other_axioms,
         axiom_views,
         toolchain,
-        environment_id: t.environment_id.clone().unwrap_or_default(),
-        image_digest: t.image_digest.clone(),
         verifier_version: t.verifier_version.clone().unwrap_or_default(),
         packages,
         commit_href: match (&repo, &commit) {
@@ -755,16 +729,8 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             .unwrap_or_default(),
         commit,
         run_href: t.verification_id.map(|v| format!("/v/{v}")),
-        log_seq: t.log_seq,
         runs: run_rows,
         module: t.module.clone(),
-        // The namespace of the declaration Lean checked: a disproof's is its own, not the name's.
-        namespace: t
-            .declaration_name
-            .as_deref()
-            .unwrap_or(&t.name)
-            .rsplit_once('.')
-            .map(|(ns, _)| ns.to_string()),
         module_field,
         source_link,
         file_line,
@@ -776,12 +742,11 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         dependents: dependents.iter().map(link_view).collect(),
         dependents_total,
         related: related.iter().map(link_view).collect(),
-        project_licence: t
+        licence: t
             .project_licence
             .clone()
             .or_else(|| t.source_licence.clone())
             .unwrap_or_else(|| "not stated".into()),
-        repo_url: repo,
         credit: t.candidate_credit.as_ref().and_then(credit_text),
         doi,
         reviews,
@@ -799,7 +764,6 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             util::seg(&t.name)
         ),
         md_href: format!("{path}.md"),
-        pair,
     })
 }
 
@@ -1007,7 +971,7 @@ fn theorem_markdown(st: &Shared, t: &TheoremDetail, p: &TheoremPage) -> String {
         render::record_title(&t.name, t.polarity.as_deref())
     );
     md.push_str(&format!(
-        "Status: {}. Verified by QED on {}. Project: {} ({}{}).\n\n",
+        "Status: {}. Verified by QED on {}. Repository: {}{}.\n\n",
         if p.disproof {
             "verified disproof. The statement below is the negation of this name's statement"
         } else if p.conditional {
@@ -1016,8 +980,7 @@ fn theorem_markdown(st: &Shared, t: &TheoremDetail, p: &TheoremPage) -> String {
             "verified"
         },
         p.verified_on,
-        t.project_name,
-        st.cfg.url(&p.project_href),
+        t.repository().unwrap_or_else(|| t.project_name.clone()),
         p.commit
             .as_deref()
             .map(|c| format!(", commit {c}"))
@@ -1060,12 +1023,6 @@ fn theorem_markdown(st: &Shared, t: &TheoremDetail, p: &TheoremPage) -> String {
         md.push_str(&format!(
             "\n## Verification\n\n- Record: {}\n",
             st.cfg.url(r)
-        ));
-    }
-    if let Some(s) = p.log_seq {
-        md.push_str(&format!(
-            "- Log entry: {}\n",
-            st.cfg.url(&format!("/log/{s}"))
         ));
     }
     if !p.deps.is_empty() {

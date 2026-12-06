@@ -140,16 +140,7 @@ pub async fn seed(pool: &PgPool) {
 
 /// The app on an already seeded database, with its state changed by `f`.
 pub async fn app_seeded(pool: &PgPool, f: impl FnOnce(&mut AppState)) -> App {
-    let names: Vec<(String, String)> =
-        sqlx::query_as("select name, '' from theorems where status in ('verified','conditional')")
-            .fetch_all(pool)
-            .await
-            .expect("names");
-    let mut st = AppState::new(
-        pool.clone(),
-        Config::for_tests("unused"),
-        Arc::new(fake_pisa::FakePisa::new(names)),
-    );
+    let mut st = AppState::new(pool.clone(), Config::for_tests("unused"));
     f(&mut st);
     let st = Arc::new(st);
     st.set_fixtures(true);
@@ -245,9 +236,3 @@ pub fn check_head(path: &str, r: &Resp, indexable: bool) {
         "{path} has an inline style, which the CSP forbids"
     );
 }
-
-// The fake PISA that only tests may use; it names these types as `super::…`.
-#[allow(unused_imports)]
-pub use qed_web::pisa::{CheckRequest, Pisa, PisaError, PisaHealth, SearchHit};
-#[path = "../../src/fake_pisa.rs"]
-pub mod fake_pisa;

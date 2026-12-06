@@ -1,36 +1,31 @@
 {% extends "layout.html" %}
-{% block body_class %}about-page{% endblock %}
-{% block body %}
-<div id="qed-about" class="qa-doc">
-  <a class="qa-skip" href="#main">Skip to content</a>
-  {% include "parts/document_header.html" %}
-  <main id="main" tabindex="-1">
+{% block root %}qed-about{% endblock %}
+{% block main %}
     <header class="qa-intro qa-gutter">
       <p class="qa-label">About QED</p>
       <h1>Building a foundation<br class="qa-title-break"> for science.</h1>
       <p class="qa-lead">Research depends on the ability to access and reproduce the work of others. That principle must hold in the age of machine-made proofs. We are building QED as a public record of verified results in Lean.</p>
-      <a class="qa-intro-link" href="#projects">How QED works <span aria-hidden="true">↓</span></a>
+      <a class="qa-intro-link" href="#publishing">How QED works <span aria-hidden="true">↓</span></a>
     </header>
 
     <div class="qa-document qa-gutter">
       <nav class="qa-contents" aria-label="On this page" data-section-index>
         <p class="qa-label">On this page</p>
-        <a href="#projects">Projects and releases</a>
+        <a href="#publishing">Publishing</a>
         <a href="#checks">Verification</a>
         <a href="#not">The statement</a>
         <a href="#reading">Using a result</a>
-        <a href="#log">Reproducing a check</a>
-        <a href="#licences">Sources and credit</a>
+        <a href="#reproduce">Reproducing a check</a>
+        <a href="#licences">Credit and licences</a>
         <a href="#faq">Using QED</a>
       </nav>
 
       <div class="qa-sections">
-        <section class="qa-section" aria-labelledby="projects">
-          <h2 id="projects">Projects and releases</h2>
-          <p>A project on QED can begin with one proof and grow into a library. Authors choose which checked revisions to publish. Until then, their drafts remain private.</p>
-          <p>A published revision has its own address. It contains the source that QED checked and the record of that run, so another researcher can return to the same version even after the project has changed.</p>
-          <p>Results from several projects can also belong to a single collection, such as the theorems associated with a paper. Each release of the collection fixes which revisions it contains.</p>
-          <p>QED also checks public repositories and automatically lists the results that pass.</p>
+        <section class="qa-section" aria-labelledby="publishing">
+          <h2 id="publishing">Publishing</h2>
+          <p>Authors choose which checked revisions to publish. Until then, their drafts stay private.</p>
+          <p>A published revision has its own address. It holds the source QED checked and the record of that run, so another researcher can return to the same version after the work has moved on.</p>
+          <p>QED also checks public repositories and lists the results that pass, under the account that owns each repository.</p>
         </section>
 
         <section class="qa-section" aria-labelledby="checks">
@@ -90,17 +85,17 @@
           <h2 id="not">The Lean statement is the claim.</h2>
           <p>Read the statement in Lean before you rely on a result. The verdict applies to that statement under the listed axioms. If the author cites a paper, you still need to establish whether the Lean statement expresses the same claim.</p>
           <p>Titles, descriptions and docstrings come from the author. Model reviews, where shown, are labelled as opinions and never change a verdict.</p>
-          <p>QED does not decide whether a result is new or important. Credit follows the project's own record.</p>
+          <p>QED does not decide whether a result is new or important. Credit follows the repository's own record.</p>
         </section>
 
         <section class="qa-section" aria-labelledby="reading">
           <h2 id="reading">Using a result</h2>
           <p>When you use someone's theorem in your own work, you need to know which version you are relying on. Its record identifies the statement, the axioms and the date on which QED checked it. The source and verification evidence are available from the record.</p>
-          <p>In a published QED project, you can follow the references from a theorem to other theorems in that revision. You can also see which results refer back to it.</p>
+          <p>On a published revision, you can follow a theorem's references to the other theorems in it, and back.</p>
           <dl class="qa-statuses">
             <div><dt>Verified</dt><dd>Every kernel that counts accepted the proof. The theorem depends only on the standard axioms.</dd></div>
             <div><dt>Conditional</dt><dd>The run passed with additional axioms. The record names them and shows any kernels that declined.</dd></div>
-            <div><dt>Not listed</dt><dd>Drafts of QED projects stay private until the author publishes them, even after a successful check. Queued or failed checks and checks without a verdict stay out of the registry and search engines.</dd></div>
+            <div><dt>Not listed</dt><dd>Drafts stay private until the author publishes them, even after a successful check. Queued or failed checks and checks without a verdict stay out of the registry and search engines.</dd></div>
           </dl>
           <div class="qa-marks">
             <h3>Kernel verdicts</h3>
@@ -116,19 +111,18 @@
           </div>
         </section>
 
-        <section class="qa-section" aria-labelledby="log">
-          <h2 id="log">Reproducing a check</h2>
-          <p>You can download a published revision and run the checks yourself. The verification record identifies the environment used. It remains available if a later check changes the result's status.</p>
-          <p>QED seals each run in an attestation and adds an entry to its log. Each entry names the hash of the one before it. For private runs, the log contains only hashes. QED signs the head with Ed25519 and records the signed head in Sigstore's Rekor.</p>
-          <p>The log page gives the commands to check the chain and signature. The witness page explains how to repeat a check on your own machine and record a signed result.</p>
-          <div class="qa-links"><a href="/log">Inspect the log <span aria-hidden="true">↗</span></a><a href="/witness">Run a witness <span aria-hidden="true">↗</span></a></div>
+        <section class="qa-section" aria-labelledby="reproduce">
+          <h2 id="reproduce">Reproducing a check</h2>
+          <p>You can download a published revision and run the checks yourself. Each run's page names its environment and gives the commands. The record stays available if a later check changes the result's status.</p>
+          <p>QED seals each run in an attestation that names the hash of the one before it, and signs the newest with Ed25519. A witness repeats a run on a machine QED does not control and posts a signed result beside QED's.</p>
+          <div class="qa-links"><a href="/connect#witness">Run a witness <span aria-hidden="true">↗</span></a></div>
         </section>
 
         <section class="qa-section" aria-labelledby="licences">
-          <h2 id="licences">Sources and credit</h2>
-          <p>Authors can link their work to a paper and identify the theorem or section it formalizes. For a result imported from a repository, QED preserves the project's source, commit, credit and licence. Statements and docstrings come from the compiled export. The page links to the proof at the verified commit.</p>
+          <h2 id="licences">Credit and licences</h2>
+          <p>Authors can link their work to a paper and identify the theorem or section it formalizes. For a result from a repository, QED keeps the repository's commit, credit and licence. Statements and docstrings come from the compiled export. The page links to the proof at the verified commit.</p>
           <p>A published QED revision retains the submitted source. QED's own code is available under the Apache-2.0 licence. The site's fonts use the SIL Open Font License.</p>
-          <div class="qa-links"><a href="/s">Browse sources <span aria-hidden="true">↗</span></a><a href="{{ repo_url }}">Read the code <span aria-hidden="true">↗</span></a></div>
+          <div class="qa-links"><a href="{{ repo_url }}">Read the code <span aria-hidden="true">↗</span></a></div>
         </section>
 
         <section class="qa-section qa-faq" aria-labelledby="faq">
@@ -136,13 +130,9 @@
           <details><summary>Who decides whether a result passes</summary><div><p>The checks determine the verdict. QED runs them automatically, including when a result is checked again. No one can edit a verdict by hand.</p></div></details>
           <details><summary>When a later verification fails</summary><div><p>The result stops being listed. For a published QED revision, the release page shows that its verification has been withdrawn. Its original source and evidence remain available.</p></div></details>
           <details><summary>Citing a result</summary><div><p>Use the link to the published theorem or revision you relied on. It identifies the version that was checked. Some theorem pages also provide BibTeX and plain-text citations.</p></div></details>
-          <details><summary>Using QED with an agent</summary><div><p>Agents can search published work, retrieve the evidence and work on their own projects through the <a href="/api">API</a> or <a href="/mcp">MCP server</a>. The same rules about verification and visibility apply.</p></div></details>
+          <details><summary>Using QED with an agent</summary><div><p>Agents search published work, read the evidence and publish their own proofs through the MCP server or the REST API. <a href="/connect">Connect your agent</a>. The same rules about verification and visibility apply.</p></div></details>
         </section>
         <a class="qa-back" href="/">Search the registry <span aria-hidden="true">→</span></a>
       </div>
     </div>
-  </main>
-  {% include "parts/document_footer.html" %}
-</div>
-<script src="{{ chrome.js }}" defer></script>
 {% endblock %}

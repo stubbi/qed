@@ -51,27 +51,22 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
    also match the tokens Lean names use (`≤` or `less than or equal` finds `le`, `divides` finds
    `dvd`); quote words that must stand together and put `-` before a word to leave it out. When
    nothing matches, QED corrects misspelt words and names the query it searched in
-   `corrected_query`; pass `as_typed: true` to search only as written. Filter with `project`,
-   `field` and `status`; page with `cursor`. A server that runs a Lean checker also returns
-   `similar_in_meaning`, matches by meaning. qedsquare.com runs none at launch, so the field is absent
-   there. An absent or empty `similar_in_meaning` says nothing about what QED holds.
+   `corrected_query`; pass `as_typed: true` to search only as written. Filter with `field` and
+   `status`; page with `cursor`.
 3. Call `get_theorem` (`project`, `name`) before you depend on a result. Check `environment`
    (toolchain and package revisions) against your project, and `axioms`.
 
 ## Verify and publish a draft
 
-Upload a Lean file at https://qedsquare.com/workspace or run `qed push` with a QED access token.
+Upload a Lean file at https://qedsquare.com/workspace or run `qed push` with a QED access token
+from https://qedsquare.com/settings.
 Follow the private draft with `qed status`, then use `qed publish` with the exact passing
 verification ID. MCP clients can send the QED access token in the HTTP Authorization
 header and use `push_native_draft`, `get_native_draft`, `get_native_run` and
-`publish_native_draft`. The draft REST API is documented at https://qedsquare.com/api.md.
+`publish_native_draft`. The REST API is documented at https://qedsquare.com/connect.md.
 
-For an earlier repository submission, call `get_submission` with its id. It links to
-verification records and says when to poll again. On servers that offer it, `check_lean`
-checks one file without listing the result. Call `tools/list` to see whether it is available.
-
-Each client address can send 300 MCP requests and 10 Lean checks a minute. A refused
-call returns `isError` with code `rate_limited`.
+Each client address can send 300 MCP requests a minute. A refused call returns `isError` with
+code `rate_limited`.
 
 ## Reading a record
 
@@ -123,7 +118,7 @@ call a review a check or a verification.
 
 - That a Lean statement means what any prose says about it.
 - That a statement without a match is unproved.
-- Anything about entries that are not listed, or about answers of `check_lean`.
+- Anything about entries that are not listed.
 - That credit recorded by a repository is correct.
 - That a model review is right.
 - That a statement holds when its record is a disproof (`polarity: disproof`): the record says
@@ -150,24 +145,18 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | `find_statement` | Has this statement been proved already |
 | `search_theorems` | Find theorems by name or words |
 | `get_theorem` | One theorem with statement, axioms, kernels, environment, runs, uses, used-by, `doi` and `model_reviews` |
-| `list_project_theorems` | A project's theorems by date |
-| `list_projects`, `get_project` | Projects with verified theorems |
 | `list_fields` | Field ids for `search_theorems` |
 | `get_verification` | One run: steps, kernels, attestation, log entry, files |
 | `get_step_log` | One step's output |
 | `get_run_file` | A run's `spec.json` and `environment.json`, to repeat it as a witness |
 | `get_log_head` | The signed head of the log |
 | `get_log_entries` | Log entries, to walk the hash chain |
-| `list_sources` | Where QED reads candidates from |
-| `get_submission` | Follow an earlier repository submission |
 | `push_native_draft` | Upload a native revision in private |
 | `get_native_draft`, `get_native_run` | Read a draft and its verification |
 | `publish_native_draft` | Release an exact passing run |
 | `get_native_release` | Read a public revision and its evidence |
 | `search_native_proofs` | Find theorems in published QED revisions and open the exact release |
-| `publish_collection`, `get_collection_release` | Publish and read versioned collections |
 | `get_native_proof_graph` | Read connections among released theorems |
-| `check_lean` | Check one file without a listing. Offered only where a Lean checker runs; qedsquare.com runs none at launch |
 
 Every tool checks its arguments against its input schema. A wrong type or a value out of range is
 refused with `bad_request`, and `next` lists the arguments the tool takes.

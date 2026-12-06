@@ -90,10 +90,6 @@ async fn answers_match_the_generated_schemas() {
     .fetch_optional(&db.pool)
     .await
     .expect("query");
-    let submission: String = sqlx::query_scalar("select id::text from submissions limit 1")
-        .fetch_one(&db.pool)
-        .await
-        .expect("a submission");
     let theorem: String = sqlx::query_scalar(
         "select slug from theorems where status = 'conditional' and visibility = 'public' limit 1",
     )
@@ -114,7 +110,7 @@ async fn answers_match_the_generated_schemas() {
         get("/api/v1/theorems?q=prime"),
         get("/api/v1/native/search?q=proof"),
         get("/api/v1/theorems?q=Nat.Prime&limit=3"),
-        get("/api/v1/theorems?project=mathlib&sort=last_verified"),
+        get("/api/v1/theorems?sort=last_verified"),
         get("/api/v1/theorems?limit=500"),
         get("/api/v1/theorems?nope=1"),
         get("/api/v1/theorems/mathlib/Nat.exists_infinite_primes"),
@@ -130,12 +126,6 @@ async fn answers_match_the_generated_schemas() {
         get("/api/v1/log/entries?limit=5000"),
         get("/api/v1/log/entries/1"),
         get("/api/v1/log/entries/999999"),
-        get("/api/v1/sources"),
-        get("/api/v1/sources/mathlib"),
-        get("/api/v1/sources/nope"),
-        get("/api/v1/projects"),
-        get("/api/v1/projects/mathlib"),
-        get("/api/v1/projects/nope"),
         get("/api/v1/fields"),
         get("/api/v1/suggest?q=quadratic%20re"),
         get("/api/v1/suggest?q=Nat.Prime.tw"),
@@ -143,8 +133,6 @@ async fn answers_match_the_generated_schemas() {
         get("/api/v1/suggest?nope=1"),
         get("/api/v1/theorems?q=quadratc%20reciprocity"),
         get("/api/v1/theorems?q=prime&as_typed=true"),
-        get(&format!("/api/v1/submissions/{submission}")),
-        get("/api/v1/submissions/00000000-0000-4000-8000-00000000ffff"),
         get("/api/v1/statements/find?statement=theorem+t+(n+:+%E2%84%95)+:+n+%2B+0+%3D+n"),
         get("/api/v1/statements/find?statement=hello"),
         get("/api/v1/statements/find?statement=theorem+t+:+True&limit=500"),
@@ -153,12 +141,6 @@ async fn answers_match_the_generated_schemas() {
             json!({"statement": "theorem t (p : ℕ) (hp : p.Prime) : 2 ≤ p"}),
         ),
         post("/api/v1/statements/find", json!({})),
-        post("/api/v1/submissions", json!({})),
-        post(
-            "/api/v1/check",
-            json!({"code": "theorem t : 1 + 1 = 2 := by sorry"}),
-        ),
-        post("/api/v1/check", json!({"code": ""})),
         post("/api/v1/witness-runs", json!({"nonsense": true})),
         get("/api/v1/status"),
         get("/api/v1/version"),
@@ -204,11 +186,6 @@ async fn answers_match_the_generated_schemas() {
         ("post", "/api/v1/native/drafts/{id}/publish"),
         ("get", "/api/v1/native/releases/{id}"),
         ("get", "/api/v1/native/releases/{id}/theorems/{name}"),
-        ("post", "/api/v1/native/collections"),
-        (
-            "get",
-            "/api/v1/native/collections/{account}/{slug}/{version}",
-        ),
     ]
     .iter()
     .map(|(m, p)| (m.to_string(), p.to_string()))
@@ -222,10 +199,14 @@ async fn answers_match_the_generated_schemas() {
     }
 
     // Project slugs are found in any letter case, and a near miss is named (AGT-14).
-    let r = a.get("/api/v1/projects/MATHLIB").await;
+    let r = a
+        .get("/api/v1/theorems/MATHLIB/Nat.exists_infinite_primes")
+        .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert!(r.body.contains("\"slug\":\"mathlib\""));
-    let r = a.get("/api/v1/projects/mathlb").await;
+    assert!(r.body.contains("\"project\":\"mathlib\""));
+    let r = a
+        .get("/api/v1/theorems/mathlb/Nat.exists_infinite_primes")
+        .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
     assert!(r.body.contains("did_you_mean"), "{}", r.body);
 
@@ -277,12 +258,6 @@ async fn answers_match_the_generated_schemas() {
             json!({"statement": "theorem t (p : ℕ) (hp : p.Prime) : 2 ≤ p"}),
         ),
         ("get_theorem", json!({"project": project, "name": name})),
-        (
-            "list_project_theorems",
-            json!({"project": "mathlib", "limit": 2}),
-        ),
-        ("list_projects", json!({})),
-        ("get_project", json!({"project": "MATHLIB"})),
         ("list_fields", json!({})),
         ("get_verification", json!({"id": vid})),
         (
@@ -292,8 +267,6 @@ async fn answers_match_the_generated_schemas() {
         ("get_run_file", json!({"id": vid, "name": "spec.json"})),
         ("get_log_head", json!({})),
         ("get_log_entries", json!({"after": 0, "limit": 3})),
-        ("list_sources", json!({})),
-        ("get_submission", json!({"id": submission})),
         ("push_native_draft", json!({})),
         ("get_native_draft", json!({})),
         ("get_native_run", json!({})),
@@ -302,16 +275,10 @@ async fn answers_match_the_generated_schemas() {
             "get_native_release",
             json!({"id": "00000000-0000-4000-8000-00000000ffff"}),
         ),
-        ("publish_collection", json!({})),
-        (
-            "get_collection_release",
-            json!({"account": "missing", "slug": "research", "version": "v1.0"}),
-        ),
         (
             "get_native_proof_graph",
             json!({"release_id": "00000000-0000-4000-8000-00000000ffff", "name": "sample"}),
         ),
-        ("check_lean", json!({"code": "theorem t : True := trivial"})),
     ];
     let called: BTreeSet<&str> = calls.iter().map(|(n, _)| *n).collect();
     for t in &tools {
@@ -354,8 +321,8 @@ async fn answers_match_the_generated_schemas() {
     for (tool, args, says) in [
         (
             "search_theorems",
-            json!({"project": 123}),
-            "project must be a string or null; it was a number (123).",
+            json!({"field": 123}),
+            "field must be a string or null; it was a number (123).",
         ),
         (
             "search_theorems",
@@ -373,8 +340,8 @@ async fn answers_match_the_generated_schemas() {
             "limit must be from 1 to 50; it was 500.",
         ),
         (
-            "list_project_theorems",
-            json!({"project": "mathlib", "limit": "5"}),
+            "search_theorems",
+            json!({"limit": "5"}),
             "limit must be an integer or null; it was a string (\"5\").",
         ),
         (
@@ -464,17 +431,14 @@ async fn the_docs_agents_read_match_the_code() {
     let api_md = include_str!("../../../docs/api.md");
     let mcp_md = include_str!("../../../docs/mcp.md");
     let skill = include_str!("../../../skill/qed/SKILL.md");
-    let site_api = a.get("/api").await.body;
-    let site_api_md = a.get("/api.md").await.body;
-    let site_mcp = a.get("/mcp").await.body;
-    let site_mcp_md = a.get("/mcp.md").await.body;
-    let submit_md = a.get("/submit.md").await.body;
+    let connect = a.get("/connect").await.body;
+    let connect_md = a.get("/connect.md").await.body;
     let llms = a.get("/llms.txt").await.body;
     for (_, path) in qed_web::openapi::PATHS {
         for (doc, text) in [
             ("docs/api.md", api_md),
-            ("/api", site_api.as_str()),
-            ("/api.md", site_api_md.as_str()),
+            ("/connect", connect.as_str()),
+            ("/connect.md", connect_md.as_str()),
         ] {
             assert!(text.contains(path), "{doc} does not name {path}");
         }
@@ -483,8 +447,8 @@ async fn the_docs_agents_read_match_the_code() {
         for (doc, text) in [
             ("docs/mcp.md", mcp_md),
             ("skill/qed/SKILL.md", skill),
-            ("/mcp", site_mcp.as_str()),
-            ("/mcp.md", site_mcp_md.as_str()),
+            ("/connect", connect.as_str()),
+            ("/connect.md", connect_md.as_str()),
         ] {
             assert!(
                 text.contains(t.name.as_ref()),
@@ -496,9 +460,8 @@ async fn the_docs_agents_read_match_the_code() {
     // Nothing the agents read offers a pair pasted as text, or claims six kernels for every run.
     for (doc, text) in [
         ("llms.txt", llms.as_str()),
-        ("/submit.md", submit_md.as_str()),
-        ("/api.md", site_api_md.as_str()),
-        ("/api", site_api.as_str()),
+        ("/connect.md", connect_md.as_str()),
+        ("/connect", connect.as_str()),
         ("docs/api.md", api_md),
     ] {
         assert!(
@@ -636,218 +599,4 @@ async fn example_failures(md: &str, base: &str, prelude: &str) -> Vec<String> {
         }
     }
     failures
-}
-
-#[tokio::test]
-async fn published_collections_render_and_match_openapi() -> anyhow::Result<()> {
-    let Some(db) = fresh_db().await else {
-        eprintln!("DATABASE_URL is not set: skipping the database tests");
-        return Ok(());
-    };
-    let a = app(&db.pool).await;
-    let (verification, candidate, name, statement): (uuid::Uuid, uuid::Uuid, String, String) =
-        sqlx::query_as(
-            "select v.id, v.candidate_id, d.name, d.type_text
-             from verifications v join declarations d on d.verification_id = v.id
-             where v.result = 'pass' and v.candidate_id is not null and d.kind = 'theorem'
-             limit 1",
-        )
-        .fetch_one(&db.pool)
-        .await?;
-    let revision = qed_source::Revision::new(
-        TOOLCHAIN.into(),
-        "theorem sample : True := trivial".into(),
-        None,
-    )?;
-    let revision_id: uuid::Uuid = sqlx::query_scalar(
-        "insert into native_releases (candidate_id, verification_id, account, project, revision, results)
-         values ($1, $2, 'example', 'sample', $3, $4) returning id",
-    )
-    .bind(candidate)
-    .bind(verification)
-    .bind(json!(&revision))
-    .bind(json!([{"name": name, "statement": statement, "axioms": [], "status": "verified"}]))
-    .fetch_one(&db.pool)
-    .await?;
-    let token = format!("qed_{}", "e".repeat(64));
-    qed_core::db::native::issue_token(
-        &db.pool,
-        "collector",
-        &qed_core::sha256_hex(token.as_bytes()),
-    )
-    .await?;
-    let login = a
-        .req(
-            "POST",
-            "/workspace/sign-in",
-            &[
-                ("content-type", "application/x-www-form-urlencoded"),
-                ("origin", "https://qedsquare.com"),
-            ],
-            Some(&format!("token={token}")),
-        )
-        .await;
-    assert_eq!(login.status, StatusCode::SEE_OTHER);
-    let cookie = login.headers[axum::http::header::SET_COOKIE]
-        .to_str()?
-        .split(';')
-        .next()
-        .expect("session cookie");
-    let form = a
-        .req(
-            "GET",
-            "/workspace/collections/new",
-            &[("cookie", cookie)],
-            None,
-        )
-        .await;
-    assert_eq!(form.status, StatusCode::OK);
-    assert_eq!(
-        form.headers[axum::http::header::CACHE_CONTROL],
-        "private, no-store"
-    );
-
-    let form_data = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("slug", "research")
-        .append_pair("version", "v1.0")
-        .append_pair("title", "Research proofs")
-        .append_pair("notes", "The first set.")
-        .append_pair("links", &format!("https://qedsquare.com/r/{revision_id}"))
-        .finish();
-    let publication = a
-        .req(
-            "POST",
-            "/workspace/collections/new",
-            &[
-                ("content-type", "application/x-www-form-urlencoded"),
-                ("cookie", cookie),
-                ("origin", "https://qedsquare.com"),
-            ],
-            Some(&form_data),
-        )
-        .await;
-    assert_eq!(
-        publication.status,
-        StatusCode::SEE_OTHER,
-        "{}",
-        publication.body
-    );
-    let path = publication.headers[axum::http::header::LOCATION].to_str()?;
-    assert_eq!(path, "/c/collector/research/v1.0");
-    let page = a.get(path).await;
-    assert_eq!(page.status, StatusCode::OK);
-    assert!(page.body.contains("Research proofs"));
-    assert!(page.body.contains(&format!("/r/{revision_id}")));
-    assert!(page.body.contains(&revision.id()[..12]));
-    assert!(
-        a.get(&format!("/r/{revision_id}"))
-            .await
-            .body
-            .contains(path)
-    );
-
-    let doc: Value = serde_json::from_str(&a.get("/api/openapi.json").await.body)?;
-    let theorem = qed_web::util::seg(&name);
-    let theorem_page = format!("/r/{revision_id}/theorems/{theorem}");
-    let graph = a.get(&theorem_page).await;
-    assert_eq!(graph.status, StatusCode::OK);
-    assert!(graph.body.contains("Theorem connections"));
-    let theorem_api = format!("/api/v1/native/releases/{revision_id}/theorems/{theorem}");
-    let read_graph = a.get(&theorem_api).await;
-    assert_eq!(read_graph.status, StatusCode::OK);
-    let problems = violations(&doc, "get", &theorem_api, 200, &read_graph.body);
-    assert!(problems.is_empty(), "{problems:?}");
-
-    let read_path = "/api/v1/native/collections/collector/research/v1.0";
-    let read = a.get(read_path).await;
-    assert_eq!(read.status, StatusCode::OK);
-    let problems = violations(&doc, "get", read_path, 200, &read.body);
-    assert!(problems.is_empty(), "{problems:?}");
-    let manifest = json!({
-        "slug": "research",
-        "version": "v1.0",
-        "title": "Research proofs",
-        "notes": "The first set.",
-        "releases": [revision_id],
-    });
-    let write_path = "/api/v1/native/collections";
-    let write = a
-        .req(
-            "POST",
-            write_path,
-            &[
-                ("content-type", "application/json"),
-                ("authorization", &format!("Bearer {token}")),
-            ],
-            Some(&manifest.to_string()),
-        )
-        .await;
-    assert_eq!(write.status, StatusCode::OK, "{}", write.body);
-    let problems = violations(&doc, "post", write_path, 200, &write.body);
-    assert!(problems.is_empty(), "{problems:?}");
-
-    let released = a
-        .get(&format!("/api/v1/native/releases/{revision_id}"))
-        .await;
-    assert_eq!(released.status, StatusCode::OK);
-    let public = [
-        ("content-type", "application/json"),
-        ("accept", "application/json, text/event-stream"),
-    ];
-    let auth = format!("Bearer {token}");
-    let authorized = [public[0], public[1], ("authorization", auth.as_str())];
-    let tool_list = a
-        .req(
-            "POST",
-            "/mcp",
-            &public,
-            Some(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#),
-        )
-        .await;
-    let tool_list: Value = serde_json::from_str(&tool_list.body)?;
-    let tools = tool_list["result"]["tools"].as_array().expect("tools");
-    for (name, args, expected, headers) in [
-        (
-            "get_native_release",
-            json!({"id": revision_id}),
-            released.body.as_str(),
-            public.as_slice(),
-        ),
-        (
-            "get_native_proof_graph",
-            json!({"release_id": revision_id, "name": name}),
-            read_graph.body.as_str(),
-            public.as_slice(),
-        ),
-        (
-            "get_collection_release",
-            json!({"account": "collector", "slug": "research", "version": "v1.0"}),
-            read.body.as_str(),
-            public.as_slice(),
-        ),
-        (
-            "publish_collection",
-            manifest,
-            write.body.as_str(),
-            authorized.as_slice(),
-        ),
-    ] {
-        let body = json!({
-            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {"name": name, "arguments": args},
-        })
-        .to_string();
-        let reply = a.req("POST", "/mcp", headers, Some(&body)).await;
-        let reply: Value = serde_json::from_str(&reply.body)?;
-        let result = &reply["result"];
-        assert_ne!(result["isError"], true, "{name}: {result}");
-        let value = &result["structuredContent"];
-        assert_eq!(value, &serde_json::from_str::<Value>(expected)?);
-        let tool = tools.iter().find(|tool| tool["name"] == name).expect(name);
-        let schema = &tool["outputSchema"];
-        let problems = check(value, schema, schema, Mode::Strict);
-        assert!(problems.is_empty(), "{name}: {problems:?}");
-    }
-    db.drop().await;
-    Ok(())
 }

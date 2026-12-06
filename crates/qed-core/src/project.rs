@@ -222,7 +222,7 @@ impl RepoId {
         &self.key
     }
 
-    /// The name of its pages, `/p/{slug}`, when no other project has it.
+    /// The project's slug, which its theorem addresses use (`/t/{slug}/…`), when no other project has it.
     pub fn slug(&self) -> &str {
         &self.slug
     }

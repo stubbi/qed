@@ -22,13 +22,7 @@ pub const READ: Limit = Limit {
     limit: 600,
     window: 60,
 };
-/// Lean checks through PISA (`POST /api/v1/check`, MCP `check_lean`).
-pub const CHECK: Limit = Limit {
-    name: "check",
-    limit: 10,
-    window: 60,
-};
-/// Draft uploads per account and workspace sign-in attempts per client.
+/// Draft uploads per account and sign-in attempts per client.
 pub const SUBMIT: Limit = Limit {
     name: "submit",
     limit: 20,

@@ -1,10 +1,7 @@
 {% extends "layout.html" %}
-{% block body_class %}learn-page{% endblock %}
-{% block body %}
-<div id="qed-learn" class="qa-doc">
-  <a class="qa-skip" href="#main">Skip to content</a>
-  {% include "parts/document_header.html" %}
-  <main id="main" tabindex="-1" class="qa-gutter lr-narrow">
+{% block root %}qed-learn{% endblock %}
+{% block main_class %} class="qa-gutter lr-narrow"{% endblock %}
+{% block main %}
     <h1>{{ title }}</h1>
     <p class="lr-lead">{{ message }}</p>
     {%- if !items.is_empty() %}
@@ -15,7 +12,4 @@
     </ol>
     {%- endif %}
     <p class="lr-cta"><a class="xp-btn" href="{{ back.0 }}">Back to {{ back.1 }}</a></p>
-  </main>
-  {% include "parts/document_footer.html" %}
-</div>
 {% endblock %}

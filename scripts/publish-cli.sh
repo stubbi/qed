@@ -48,7 +48,7 @@ gh api --method POST "repos/$repo/git/refs" -f "ref=refs/tags/$tag" -f "sha=$com
 assert_tag_commit
 gh release create "$tag" packages/* --repo "$repo" --verify-tag --draft \
   --title "QED CLI $version" \
-  --notes "Install and verify these archives at https://qedsquare.com/cli. Built from $commit."
+  --notes "Install and verify these archives at https://qedsquare.com/connect#cli. Built from $commit."
 assert_tag_commit
 gh release edit "$tag" --repo "$repo" --draft=false
 assert_tag_commit

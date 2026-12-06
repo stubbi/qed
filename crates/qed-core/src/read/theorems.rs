@@ -222,41 +222,6 @@ pub struct ProjectFilter {
     pub after: Option<String>,
 }
 
-/// A project's listed theorems by name (byte order), filtered. Reads `web_theorems_project_name`,
-/// or `web_declarations_module` for one module.
-pub async fn by_project(
-    pool: &PgPool,
-    project_id: Uuid,
-    filter: &ProjectFilter,
-    limit: i64,
-) -> Result<Vec<TheoremRow>, sqlx::Error> {
-    let mut q: QueryBuilder<Postgres> = QueryBuilder::new(format!(
-        "{ROW_SELECT} where t.status in {LISTED_SQL} and t.visibility = 'public' and t.project_id = "
-    ));
-    q.push_bind(project_id);
-    if let Some(s) = &filter.status {
-        q.push(" and t.status = ").push_bind(s.clone());
-    }
-    if let Some(ns) = &filter.namespace {
-        q.push(" and t.name collate \"C\" > ")
-            .push_bind(format!("{ns}."))
-            .push(" and t.name collate \"C\" < ")
-            .push_bind(format!("{ns}/"));
-    }
-    if let Some(m) = &filter.module {
-        q.push(" and d.module = ").push_bind(m.clone());
-    }
-    if let Some(f) = &filter.from {
-        q.push(" and t.name collate \"C\" >= ").push_bind(f.clone());
-    }
-    if let Some(a) = &filter.after {
-        q.push(" and t.name collate \"C\" > ").push_bind(a.clone());
-    }
-    q.push(" order by t.name collate \"C\" limit ")
-        .push_bind(limit);
-    q.build_query_as().fetch_all(pool).await
-}
-
 /// Every listed theorem's slug and date, for sitemaps.
 #[derive(Debug, Clone, FromRow)]
 pub struct SitemapRow {

@@ -156,11 +156,7 @@ fn assert_absent(what: &str, body: &str, p: &Private, ids: bool) {
 
 /// Lists must not link to the private theorems or project.
 fn assert_unlinked(what: &str, body: &str) {
-    for needle in [
-        "/t/hidden-lab/",
-        "/p/hidden-lab",
-        "/t/mathlib/Nat.hidden_private_lemma",
-    ] {
+    for needle in ["/t/hidden-lab/", "/t/mathlib/Nat.hidden_private_lemma"] {
         assert!(!body.contains(needle), "{what} links to {needle}");
     }
 }
@@ -196,13 +192,11 @@ async fn private_records_appear_nowhere() {
     for path in [
         format!("/t/{PRIVATE_PROJECT}/{IN_PRIVATE_PROJECT}"),
         format!("/t/mathlib/{PRIVATE_IN_PUBLIC}"),
-        format!("/p/{PRIVATE_PROJECT}"),
         format!("/v/{}", p.verifications[0]),
         format!("/v/{}", p.verifications[1]),
         format!("/v/{}/attestation.json", p.verifications[0]),
         format!("/api/v1/theorems/{PRIVATE_PROJECT}/{IN_PRIVATE_PROJECT}"),
         format!("/api/v1/theorems/mathlib/{PRIVATE_IN_PUBLIC}"),
-        format!("/api/v1/projects/{PRIVATE_PROJECT}"),
         format!("/api/v1/verifications/{}", p.verifications[1]),
         format!("/doi/{}", p.doi),
     ] {
@@ -218,41 +212,28 @@ async fn private_records_appear_nowhere() {
 
     let mut pages = vec![
         "/".to_string(),
-        "/p".into(),
-        "/p/mathlib".into(),
-        "/p/mathlib?ns=Nat".into(),
-        "/s/submissions".into(),
-        "/f/mathematics".into(),
-        "/f/mathematics/number-theory".into(),
         "/@leanprover-community".into(),
         "/@leanprover-community.md".into(),
-        "/search?q=secret".into(),
-        format!("/search?q={IN_PRIVATE_PROJECT}"),
-        format!("/search?q={PRIVATE_IN_PUBLIC}"),
         "/explore".into(),
         "/explore?q=secret".into(),
         "/explore?sort=used".into(),
         format!("/explore?q={IN_PRIVATE_PROJECT}"),
         format!("/explore?q={PRIVATE_IN_PUBLIC}&partial=1"),
         "/search?mode=statement&statement=%E2%88%80+%28n+%3A+%E2%84%95%29%2C+n+%2B+0+%3D+n".into(),
-        "/log".into(),
-        "/status".into(),
         "/feed.xml".into(),
-        "/p/mathlib/feed.xml".into(),
         "/data/theorems.jsonl".into(),
         "/data/log.jsonl".into(),
         "/llms.txt".into(),
         "/api/v1/theorems".into(),
         "/api/v1/theorems?q=secret".into(),
         format!("/api/v1/theorems?q={PRIVATE_IN_PUBLIC}"),
-        "/api/v1/projects".into(),
-        "/api/v1/sources/submissions".into(),
+        "/api/v1/status".into(),
+        "/connect".into(),
         "/api/v1/statements/find?statement=%E2%88%80+%28n+%3A+%E2%84%95%29%2C+n+%2B+0+%3D+n".into(),
         "/api/v1/log/entries".into(),
         "/sitemap.xml".into(),
     ];
     for seq in &p.seqs {
-        pages.push(format!("/log/{seq}"));
         pages.push(format!("/api/v1/log/entries/{seq}"));
     }
     let index = a.get("/sitemap.xml").await;
@@ -315,11 +296,7 @@ async fn private_records_appear_nowhere() {
             "get_verification",
             serde_json::json!({"id": p.verifications[0].to_string()}),
         ),
-        ("list_sources", serde_json::json!({})),
-        (
-            "list_project_theorems",
-            serde_json::json!({"project": "mathlib", "limit": 50}),
-        ),
+        ("search_theorems", serde_json::json!({"limit": 50})),
     ] {
         let body = mcp_call(&a, tool, args.clone()).await;
         let ids = tool != "get_verification";

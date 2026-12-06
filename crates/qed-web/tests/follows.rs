@@ -104,7 +104,7 @@ async fn following_fills_home_and_the_mark_leads_there() {
     );
     assert!(home.body.contains("new results"));
     assert!(home.body.contains("class=\"xp-card\""));
-    assert!(home.body.contains("All of Mathlib"));
+    assert!(home.body.contains("All from @leanprover-community"));
 
     let who = get(&a, "/auth/me", &me).await;
     assert!(

@@ -33,8 +33,6 @@ pub struct Config {
     pub metrics_bind: Option<SocketAddr>,
     pub database_url: String,
     pub production: bool,
-    /// The PISA server inside the cluster; `None` uses the built-in fake.
-    pub pisa_url: Option<String>,
     /// Public keys that sign log heads, as `(key_id, 32-byte public key)`.
     pub log_keys: Vec<(String, [u8; 32])>,
     pub indexnow_key: Option<String>,
@@ -161,7 +159,6 @@ impl Config {
             metrics_bind,
             database_url,
             production,
-            pisa_url: var("QED_PISA_URL"),
             log_keys,
             indexnow_key: var("QED_INDEXNOW_KEY"),
             indexnow_enabled: var("QED_INDEXNOW_ENABLED")
@@ -201,7 +198,6 @@ impl Config {
             metrics_bind: None,
             database_url: database_url.into(),
             production: false,
-            pisa_url: None,
             log_keys: vec![(DEV_LOG_KEY_ID.into(), dev.verifying_key().to_bytes())],
             indexnow_key: Some("0123456789abcdef0123456789abcdef".into()),
             indexnow_enabled: false,

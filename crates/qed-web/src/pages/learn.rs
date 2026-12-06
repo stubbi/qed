@@ -200,7 +200,7 @@ fn message_page(
 ) -> Response {
     let page = MessagePage {
         meta: Meta::new(st, &base(st), title, message).noindex(),
-        chrome: Chrome::new(st, "learn", vec![]),
+        chrome: Chrome::new(st, "learn"),
         title: title.to_string(),
         message: message.to_string(),
         back: (base(st), st.course.title.clone()),
@@ -382,7 +382,7 @@ pub async fn course(State(st): State<Shared>, Path(slug): Path<String>) -> Respo
         }));
     let page = CoursePage {
         meta,
-        chrome: Chrome::new(&st, "learn", vec![]),
+        chrome: Chrome::new(&st, "learn"),
         slug: c.slug.clone(),
         title: c.title.clone(),
         summary: c.summary.clone(),
@@ -590,7 +590,7 @@ pub async fn episode(
     let robots = meta.robots;
     let page = EpisodePage {
         meta,
-        chrome: Chrome::new(&st, "learn", vec![]),
+        chrome: Chrome::new(&st, "learn"),
         slug: c.slug.clone(),
         course_title: c.title.clone(),
         base: base(&st),
@@ -984,7 +984,7 @@ fn check_json(st: &AppState, c: &Check) -> serde_json::Value {
     json!({
         "id": c.id, "task": c.task, "state": c.state, "outcome": c.outcome,
         "detail": c.detail, "step": c.step, "steps": c.steps,
-        "log": c.log_seq.map(|s| json!({"seq": s, "url": format!("/log/{s}")})),
+        "log": c.log_seq.map(|s| json!({"seq": s, "url": format!("/api/v1/log/entries/{s}")})),
         "created_at": util::rfc3339(&c.created_at),
         "checked": c.settled_at.as_ref().map(util::day),
         "lean": util::lean_version(&st.course.toolchain),
@@ -1052,7 +1052,7 @@ pub async fn check(
     };
     let page = CheckPage {
         meta: Meta::new(&st, &format!("{}/checks/{id}", base(&st)), "Your check", "").noindex(),
-        chrome: Chrome::new(&st, "learn", vec![]),
+        chrome: Chrome::new(&st, "learn"),
         task: c.task.clone(),
         title,
         back: format!(

@@ -1,4 +1,4 @@
-//! Sources, projects, builds, counts and the health of the queue.
+//! Counts of the registry, the repositories behind owners' pages, and the health of the queue.
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -10,8 +10,6 @@ use uuid::Uuid;
 pub struct Counts {
     pub verified: i64,
     pub conditional: i64,
-    pub projects: i64,
-    pub sources: i64,
     pub verifications: i64,
     pub log_entries: i64,
     pub pending_candidates: i64,
@@ -21,15 +19,13 @@ pub struct Counts {
     pub counted_at: Option<DateTime<Utc>>,
 }
 
-/// The counts the home page and `/status` show. Listed theorems, projects, sources, verifications
+/// The counts the home page and the status JSON show. Listed theorems, verifications
 /// and candidates come from the summary views; the log size is read live.
 pub async fn counts(pool: &PgPool) -> Result<Counts, sqlx::Error> {
     sqlx::query_as(
         "select
             coalesce((select sum(verified) from web_project_stats), 0)::bigint as verified,
             coalesce((select sum(conditional) from web_project_stats), 0)::bigint as conditional,
-            (select count(*) from web_project_stats) as projects,
-            (select count(distinct p.source_id) from web_project_stats s join projects p on p.id = s.project_id) as sources,
             coalesce((select verifications from web_registry_stats), 0) as verifications,
             coalesce((select max(seq) from log_entries), 0) as log_entries,
             coalesce((select sum(candidates) from web_candidate_stats where state in ('new', 'queued', 'running')), 0)::bigint
@@ -58,53 +54,7 @@ pub async fn verified_results(pool: &PgPool, counts: &Counts) -> Result<i64, sql
     .await
 }
 
-/// A source with its listed theorems and its candidates by state.
-#[derive(Debug, Clone, FromRow, Serialize)]
-pub struct Source {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub url: Option<String>,
-    pub licence: Option<String>,
-    pub description: Option<String>,
-    pub theorems: i64,
-    pub projects: i64,
-    pub candidates: i64,
-    pub candidates_pending: i64,
-    pub candidates_verified: i64,
-    pub candidates_failed: i64,
-    pub last_verified_at: Option<DateTime<Utc>>,
-}
-
-const SOURCE_SELECT: &str = "
-    select s.id, s.name, s.kind, s.url, s.licence, s.description,
-      coalesce((select sum(ps.verified + ps.conditional) from web_project_stats ps
-                join projects p on p.id = ps.project_id where p.source_id = s.id), 0)::bigint as theorems,
-      (select count(*) from projects p where p.source_id = s.id and p.visibility = 'public') as projects,
-      coalesce((select sum(c.candidates) from web_candidate_stats c where c.source_id = s.id), 0)::bigint as candidates,
-      coalesce((select sum(c.candidates) from web_candidate_stats c
-                where c.source_id = s.id and c.state in ('new', 'queued', 'running')), 0)::bigint as candidates_pending,
-      coalesce((select sum(c.candidates) from web_candidate_stats c
-                where c.source_id = s.id and c.state = 'verified'), 0)::bigint as candidates_verified,
-      coalesce((select sum(c.candidates) from web_candidate_stats c
-                where c.source_id = s.id and c.state in ('failed', 'fault')), 0)::bigint as candidates_failed,
-      (select max(ps.last_verified_at) from web_project_stats ps
-        join projects p on p.id = ps.project_id where p.source_id = s.id) as last_verified_at
-    from sources s";
-
-/// Every source, those with listed theorems first.
-pub async fn sources(pool: &PgPool) -> Result<Vec<Source>, sqlx::Error> {
-    let sql = format!("select * from ({SOURCE_SELECT}) x order by theorems desc, name");
-    sqlx::query_as(&sql).fetch_all(pool).await
-}
-
-/// One source.
-pub async fn source(pool: &PgPool, id: &str) -> Result<Option<Source>, sqlx::Error> {
-    let sql = format!("{SOURCE_SELECT} where s.id = $1");
-    sqlx::query_as(&sql).bind(id).fetch_optional(pool).await
-}
-
-/// A project with its listed theorems and latest build.
+/// A project with its listed theorems and latest build, as an owner's page counts them.
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct Project {
     pub id: Uuid,
@@ -136,36 +86,15 @@ pub(crate) const PROJECT_SELECT: &str = "
     from projects p join sources s on s.id = p.source_id and p.visibility = 'public'
     left join web_project_stats ps on ps.project_id = p.id";
 
-/// Projects with at least one listed theorem, largest first, optionally of one source.
-pub async fn projects(pool: &PgPool, source: Option<&str>) -> Result<Vec<Project>, sqlx::Error> {
-    let sql = format!(
-        "select * from ({PROJECT_SELECT} where ($1::text is null or p.source_id = $1)) x
-         where theorems > 0 order by theorems desc, name"
-    );
-    sqlx::query_as(&sql).bind(source).fetch_all(pool).await
-}
-
-/// One project by slug, whether or not it has listed theorems.
-pub async fn project(pool: &PgPool, slug: &str) -> Result<Option<Project>, sqlx::Error> {
-    let sql = format!("{PROJECT_SELECT} where p.slug = $1");
-    sqlx::query_as(&sql).bind(slug).fetch_optional(pool).await
-}
-
-/// A project by slug in any letter case, so that `Mathlib` finds `mathlib`.
-pub async fn project_any_case(pool: &PgPool, slug: &str) -> Result<Option<Project>, sqlx::Error> {
-    if let Some(p) = project(pool, slug).await? {
-        return Ok(Some(p));
-    }
-    let exact: Option<String> = sqlx::query_scalar(
-        "select slug from projects where lower(slug) = lower($1) and visibility = 'public' limit 1",
+/// The public project slug that `slug` names in any letter case, so that `Mathlib` finds `mathlib`.
+pub async fn project_any_case(pool: &PgPool, slug: &str) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select slug from projects where lower(slug) = lower($1) and visibility = 'public'
+         order by slug = $1 desc limit 1",
     )
     .bind(slug)
     .fetch_optional(pool)
-    .await?;
-    match exact {
-        Some(s) => project(pool, &s).await,
-        None => Ok(None),
-    }
+    .await
 }
 
 /// Up to `n` project slugs that look like `slug`, closest first.
@@ -187,88 +116,12 @@ pub async fn project_suggestions(
     .await
 }
 
-/// A build of a project at one commit, with its verifications.
-#[derive(Debug, Clone, FromRow, Serialize)]
-pub struct Build {
-    pub id: Uuid,
-    pub commit: String,
-    pub toolchain: String,
-    pub environment_id: Option<String>,
-    pub manifest_sha256: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub packages: Option<serde_json::Value>,
-    pub image_digest: Option<String>,
-}
-
-/// The builds of a project, newest first.
-pub async fn builds(
-    pool: &PgPool,
-    project_id: Uuid,
-    limit: i64,
-) -> Result<Vec<Build>, sqlx::Error> {
-    sqlx::query_as(
-        "select b.id, b.commit, b.toolchain, b.environment_id, b.manifest_sha256, b.created_at, e.packages, e.image_digest
-         from builds b left join environments e on e.id = b.environment_id
-         where b.project_id = $1 and b.visibility = 'public' order by b.created_at desc limit $2",
-    )
-    .bind(project_id)
-    .bind(limit)
-    .fetch_all(pool)
-    .await
-}
-
-/// A build by commit (or a prefix of at least 7 hex digits).
-pub async fn build(
-    pool: &PgPool,
-    project_id: Uuid,
-    commit: &str,
-) -> Result<Option<Build>, sqlx::Error> {
-    sqlx::query_as(
-        "select b.id, b.commit, b.toolchain, b.environment_id, b.manifest_sha256, b.created_at, e.packages, e.image_digest
-         from builds b left join environments e on e.id = b.environment_id
-         where b.project_id = $1 and b.visibility = 'public'
-           and (b.commit = $2 or (length($2) >= 7 and b.commit like $2 || '%'))
-         order by b.created_at desc limit 1",
-    )
-    .bind(project_id)
-    .bind(commit)
-    .fetch_optional(pool)
-    .await
-}
-
-/// Verifications of a build.
-#[derive(Debug, Clone, FromRow, Serialize)]
-pub struct BuildRun {
-    pub id: Uuid,
-    pub result: String,
-    pub reason: Option<String>,
-    pub started_at: DateTime<Utc>,
-    pub finished_at: DateTime<Utc>,
-    pub kernels: serde_json::Value,
-    pub declarations: i64,
-    pub log_seq: Option<i64>,
-}
-
-/// The runs of one build, newest first.
-pub async fn build_runs(pool: &PgPool, build_id: Uuid) -> Result<Vec<BuildRun>, sqlx::Error> {
-    sqlx::query_as(
-        "select v.id, v.result, v.reason, v.started_at, v.finished_at, v.kernels,
-                (select count(*) from declarations d where d.verification_id = v.id) as declarations,
-                le.seq as log_seq
-         from verifications v left join log_entries le on le.verification_id = v.id
-         where v.build_id = $1 and v.visibility = 'public' order by v.finished_at desc",
-    )
-    .bind(build_id)
-    .fetch_all(pool)
-    .await
-}
-
-/// Listed theorems per field and top-level field, for the field index.
+/// Listed theorems per field and top-level field, for `/api/v1/fields`.
 pub async fn field_counts(pool: &PgPool) -> Result<Vec<(String, i64)>, sqlx::Error> {
     super::stats::fields(pool).await
 }
 
-/// The queue and the workers, for `/status`.
+/// The queue and the workers, for `/api/v1/status`.
 #[derive(Debug, Clone, Serialize)]
 pub struct QueueHealth {
     pub jobs: Vec<(String, String, i64)>,

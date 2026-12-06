@@ -76,13 +76,17 @@ Following points at an identity, a field or a statement. Home reads an append-on
 
 The workspace's account forms move to `/auth` and `/settings`. `/settings` lists every way an account
 signs in, its passkeys, sessions and access tokens. It creates an access token only within ten
-minutes of a sign-in, and it never removes an account's last way to sign in. Workspace accounts
-with a password keep their own token page. Migrations add accounts, external accounts, credits, follows, events,
+minutes of a sign-in, and it never removes an account's last way to sign in. Migrations add accounts, external accounts, credits, follows, events,
 passkeys and email codes, and the status value `open`; all are additive.
 
 Attribution becomes as correct as the sources. A source that names the wrong account shows the wrong
 owner until the source changes; **Report attribution** re-reads it. Organizations that never install the
 app stay unclaimed, which their pages say plainly.
+
+Amended 6 Dec 2026: the workspace's own password sign-in, recovery codes and token page are
+removed, so `/auth` is the only way into a browser session. A workspace account made with a
+password keeps its access tokens for the CLI and MCP until they expire. Its person signs in again
+through `/auth`. The password tables stay, unread, because migrations are additive.
 
 AGENTS.md says that nothing unverified is indexable. Open statement pages follow that rule until a
 separate decision says otherwise.

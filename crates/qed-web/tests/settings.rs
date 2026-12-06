@@ -113,7 +113,7 @@ async fn settings_change_name_sign_in_methods_sessions_and_tokens() {
     assert!(signed.body.contains("href=\"/settings\">Settings</a>"));
     assert!(signed.body.contains("data-new-proof hidden>New proof</a>"));
     assert!(
-        get(&a, "/cli", "")
+        get(&a, "/connect", "")
             .await
             .body
             .contains("href=\"/settings#st-tokens\"")

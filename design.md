@@ -24,7 +24,7 @@ The product and engineering rules in [AGENTS.md](AGENTS.md) still apply.
 | Result counter | Approved | Exact grouped count below search; label verified Lean results |
 | Search examples | Approved | Whole phrases fade and drift; pause during interaction |
 | About opening | Approved | Building a foundation for science; accessible and reproducible research as the guiding belief |
-| Design beyond the hero | Open | Further iteration required |
+| Interior pages | Selected | One document shell for every page; record pages with a rail; see [Pages](#pages) |
 | Explore | Selected | One page for browsing and search; fields as tags in a left rail; order tabs; result cards; see [Explore](#explore) |
 | Production integration | Implemented | Server-rendered page, separate self-hosted decorative module; ADR 0010 |
 | Learn | Implemented | The course at `/learn/lean-4-from-scratch`, linked from the footer, not the header; see [Learn](#learn) |
@@ -234,8 +234,7 @@ use the hashed asset URLs. A public contact address can be set with `QED_PRESS_E
 | Footer | Learn | `/learn`, which leads to the course |
 | Footer | GitHub | The configured QED repository URL |
 
-Use plain text links. Keep the header quiet and aligned with the mark. The three new destinations
-may return 404 until their pages are built. Do not substitute existing pages for these routes.
+Use plain text links. Keep the header quiet and aligned with the mark.
 The home footer contains About, Learn and GitHub; the document footer adds Press. Keep it within the same viewport as the hero, aligned
 to the side gutter. The lower corner pause action is an accessibility control, separate from
 footer navigation.
@@ -305,8 +304,8 @@ Follow WCAG 2.2 AA and the plain writing rules in [AGENTS.md](AGENTS.md).
 ## Explore
 
 `/explore` is the page behind the header link. Browsing and search are one page: an empty query
-browses, a query searches. The hero's search and the header search of interior pages lead here.
-`/search` stays for statement search (`?mode=statement`) and for existing links. The page uses
+browses, a query searches. The hero's search and the browser's site search lead here.
+`/search` is statement search (`?mode=statement`); its old keyword links lead here. The page uses
 the About document shell: charcoal surface, warm white ink, the same header and footer, 4.8%
 gutters.
 
@@ -428,14 +427,13 @@ counted as verified and never indexed. When a later run proves the statement, it
 verified result and keeps its page.
 ## Owners
 
-Every result names its owner and project, as `owner / project`, in the card's last row and on the
-project page. The owner is the GitHub account that owns the repository, read from its address,
-never from a name in a file or an email address. `/@{login}` is the owner's page, in the document
-shell: **Owner**, the handle as the title, the counts, and an **Unclaimed** tag with one sentence
-that says why QED attributes the projects to this account. Then **Projects**, a ruled list with
-the repository address, and **Newest results** with Explore's cards. Other letter cases of the
-login redirect to the one its repositories use. Projects without a GitHub repository show the
-project alone.
+Every result names its owner and repository, as `owner / repository`, in the card's last row and
+at the top of its page. The owner is the GitHub account that owns the repository, read from its
+address, never from a name in a file or an email address. `/@{login}` is the owner's page, in the
+document shell: **Owner**, the handle as the title, the counts, and an **Unclaimed** tag with one
+sentence that says why QED attributes these results to this account. Then **Results** with
+Explore's cards. Other letter cases of the login redirect to the one its repositories use. A
+result without a GitHub repository shows the repository name alone. QED has no project pages.
 
 ## Sign in
 
@@ -507,6 +505,34 @@ manifest that drives both is `web/courses/lean-4-from-scratch.json` (docs/learn.
   **Share on LinkedIn**, **Copy link**, **Print or save as PDF**. Certificate pages are not indexed.
 - **Badge.** On the holder's profile, under the intro: a 68 px square tile with **L4** and the
   square, a strip of one small square per module, and the name and date beside it.
+
+## Pages
+
+Every page uses the document shell: header, one `main`, footer. A page leads with a small label,
+one title and at most one short paragraph. Long explanations live on About, and a page links
+there instead of repeating them.
+
+**Record pages.** A theorem, a run and a published proof share one layout. The head holds the
+owner and repository as a label, the name in JetBrains Mono as the title, and one evidence line:
+kernel strip, status, date and a short count. Sections follow under ruled `h2`s in the order a
+reader checks a result: the Lean statement, the kernels, the axioms, what it uses and what uses
+it, the runs, how to check it yourself, how to cite it. Secondary material is folded under
+`details` with a plus sign. The rail on the right holds the record's facts as a two-column list
+and the JSON and Markdown forms; below 1000 px it follows the main column.
+
+**Statement search.** `/search?mode=statement` has one field, **Lean statement, without the
+proof**, and one button. Results use Explore's cards, each with one line that says how it matched.
+
+**Workspace.** **Write a proof**: name, Lean version, source or file, an optional paper, and
+**Verify privately**. Signed out, it shows **Sign in to write a proof**.
+
+**Connect your agent.** One page for the MCP server, the REST API, the CLI, the data exports and
+witnesses, with an index like About's and the Claude Code command first.
+
+**Errors.** The status as a label, one sentence, and **Search the registry**.
+
+QED has no pages for projects, sources, the log, submissions, collections or the queue. The
+attestation chain stays public through `/api/v1/log/*`, `/data/log.jsonl` and `/log/key.pem`.
 
 ## Implementation reference
 

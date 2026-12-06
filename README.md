@@ -3,7 +3,7 @@
 [QED](https://qedsquare.com) is a registry of proofs verified in Lean.
 Find a theorem and see its exact statement, the axioms it uses and the run that checked it.
 
-[Search the registry](https://qedsquare.com/search) · [Submit a project](https://qedsquare.com/submit) · [Verification log](https://qedsquare.com/log)
+[Explore the registry](https://qedsquare.com/explore) · [Write a proof](https://qedsquare.com/workspace) · [Connect your agent](https://qedsquare.com/connect)
 
 ## What QED verifies
 
@@ -14,7 +14,7 @@ axioms each theorem depends on. QED puts attestations in an append-only log and 
 The checked claim is the Lean statement on the record. When you cite a result, use the theorem
 record and its source revision. Use the verification link to cite the specific run.
 
-See [how verification works](docs/verification.md) and [how to repeat a run](https://qedsquare.com/witness).
+See [how verification works](docs/verification.md) and [how to repeat a run](https://qedsquare.com/connect#witness).
 
 ## Use QED from code
 
@@ -26,10 +26,10 @@ curl -fsS 'https://qedsquare.com/api/v1/theorems?q=prime&limit=5'
 
 | Interface | Reference |
 | --- | --- |
-| CLI | [Download and submit a proof](https://qedsquare.com/cli) |
-| REST API | [API guide](https://qedsquare.com/api) · [OpenAPI schema](https://qedsquare.com/api/openapi.json) |
-| MCP | [Connection instructions](https://qedsquare.com/mcp) |
-| Bulk downloads | [Theorems and verification log](https://qedsquare.com/data) |
+| MCP | [Connection instructions](https://qedsquare.com/connect#mcp) |
+| REST API | [API guide](https://qedsquare.com/connect#api) · [OpenAPI schema](https://qedsquare.com/api/openapi.json) |
+| CLI | [Download and publish a proof](https://qedsquare.com/connect#cli) |
+| Bulk downloads | [Theorems and the attestation chain](https://qedsquare.com/connect#data) |
 
 ## Work on QED
 

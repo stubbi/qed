@@ -565,50 +565,6 @@ pub async fn release(pool: &PgPool, id: Uuid) -> Result<Option<Release>, Error> 
     .map_err(Error::from)
 }
 
-pub async fn start_browser_session(
-    pool: &PgPool,
-    token: &str,
-    session_sha256: &str,
-    previous: Option<&str>,
-    ttl_secs: i64,
-) -> Result<bool, Error> {
-    if !token.strip_prefix("qed_").is_some_and(|secret| {
-        secret.len() == 64 && secret.bytes().all(|digit| digit.is_ascii_hexdigit())
-    }) {
-        return Ok(false);
-    }
-    let mut tx = pool.begin().await?;
-    let done = sqlx::query(
-        "insert into native_sessions (session_sha256, token_id, expires_at)
-         select $2, id, least(expires_at, now() + make_interval(secs => $3::double precision))
-         from native_tokens where not browser_only and token_sha256 = $1 and revoked_at is null and expires_at > now()",
-    )
-    .bind(crate::sha256_hex(token.as_bytes()))
-    .bind(session_sha256)
-    .bind(ttl_secs as f64)
-    .execute(&mut *tx)
-    .await?;
-    if done.rows_affected() != 1 {
-        return Ok(false);
-    }
-    if let Some(previous) = previous {
-        sqlx::query("delete from native_sessions where session_sha256 = $1")
-            .bind(previous)
-            .execute(&mut *tx)
-            .await?;
-    }
-    sqlx::query(
-        "delete from native_sessions where session_sha256 in (
-            select session_sha256 from native_sessions where expires_at <= now()
-            order by expires_at limit 100 for update skip locked
-         )",
-    )
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(true)
-}
-
 pub async fn browser_account(
     pool: &PgPool,
     session_sha256: &str,
@@ -626,20 +582,12 @@ pub async fn browser_account(
     .map_err(Error::from)
 }
 
-pub async fn end_browser_session(pool: &PgPool, session_sha256: &str) -> Result<(), Error> {
-    sqlx::query("delete from native_sessions where session_sha256 = $1")
-        .bind(session_sha256)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::attestation::{InputFile, SourceSubject};
+    use crate::db::native_graph;
     use crate::db::record::{self, DeclarationRow};
-    use crate::db::{collections, native_graph};
     use crate::run::StepVerdict;
 
     #[tokio::test]
@@ -945,56 +893,6 @@ mod tests {
         );
         assert!(native_graph::get(&pool, id, "True").await?.is_none());
 
-        let mut manifest = collections::Manifest {
-            slug: "research".into(),
-            version: "v1.0".into(),
-            title: "Research proofs".into(),
-            notes: String::new(),
-            releases: vec![candidate],
-        };
-        assert!(matches!(
-            collections::publish(&pool, &alice, &manifest).await,
-            Err(collections::Error::UnavailableMember)
-        ));
-        assert!(
-            collections::release(&pool, "alice", "research", "v1.0")
-                .await?
-                .is_none()
-        );
-        manifest.releases = vec![id];
-        let (collection, created) = collections::publish(&pool, &alice, &manifest).await?;
-        assert!(created);
-        assert_eq!(
-            collections::publish(&pool, &alice, &manifest).await?,
-            (collection, false)
-        );
-        let record = collections::release(&pool, "alice", "research", "v1.0")
-            .await?
-            .expect("published collection");
-        assert_eq!(record.id, collection);
-        assert_eq!(record.title, "Research proofs");
-        let members = collections::members(&pool, collection).await?;
-        assert_eq!(members.len(), 1);
-        assert_eq!(members[0].id, id);
-        assert_eq!(members[0].toolchain, revision.toolchain());
-        assert!(!members[0].withdrawn && !members[0].conditional);
-        assert_eq!(members[0].theorems, 2);
-
-        manifest.notes = "A changed collection release".into();
-        assert!(matches!(
-            collections::publish(&pool, &alice, &manifest).await,
-            Err(collections::Error::VersionExists)
-        ));
-        manifest.version = "v2.0".into();
-        assert!(collections::publish(&pool, &alice, &manifest).await?.1);
-        assert_eq!(
-            collections::versions(&pool, "alice", "research")
-                .await?
-                .len(),
-            2
-        );
-        assert_eq!(collections::containing(&pool, id).await?.len(), 2);
-
         for (result, finished, withdrawn) in [
             (crate::run::RunResult::Fail, "2026-12-02T10:01:01Z", true),
             (crate::run::RunResult::Pass, "2026-12-02T10:01:02Z", false),
@@ -1042,10 +940,6 @@ mod tests {
                 withdrawn,
             );
             assert_eq!(graph.uses[0].name, "logic.proof");
-            assert_eq!(
-                collections::members(&pool, collection).await?[0].withdrawn,
-                withdrawn
-            );
         }
         assert_eq!(
             sqlx::query_scalar::<_, String>("select visibility from runs where id = $1")

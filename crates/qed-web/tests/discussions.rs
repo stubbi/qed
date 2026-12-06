@@ -44,7 +44,7 @@ async fn signed_in_accounts_discuss_results_and_fork_statements() {
     let me = format!("__Host-qed-workspace={secret}");
     let slug = "mathlib/Nat.exists_infinite_primes";
     let page = a.get(&format!("/t/{slug}")).await;
-    assert!(page.body.contains("Nobody has started a discussion"));
+    assert!(page.body.contains("Start a discussion") && !page.body.contains("href=\"/d/"));
     assert!(
         page.body
             .contains("/workspace?fork=mathlib/Nat.exists_infinite_primes")

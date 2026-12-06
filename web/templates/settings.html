@@ -1,10 +1,7 @@
 {% extends "layout.html" %}
-{% block body_class %}auth-page{% endblock %}
-{% block body %}
-<div id="qed-auth">
-  <a class="qa-skip" href="#main">Skip to content</a>
-  {% include "parts/document_header.html" %}
-  <main id="main" tabindex="-1" class="qa-gutter">
+{% block root %}qed-auth{% endblock %}
+{% block main_class %} class="qa-gutter"{% endblock %}
+{% block main %}
     <div class="au-box st-box">
       <h1>Settings</h1>
       <p class="au-lead">Signed in as <a href="/@{{ handle }}">@{{ handle }}</a>.</p>
@@ -99,8 +96,4 @@
 
       <form method="post" action="/auth/sign-out"><button class="au-secondary" type="submit">Sign out</button></form>
     </div>
-  </main>
-  {% include "parts/document_footer.html" %}
-</div>
-<script src="{{ chrome.js }}" defer></script>
 {% endblock %}

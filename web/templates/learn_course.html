@@ -1,10 +1,8 @@
 {% extends "layout.html" %}
-{% block body_class %}learn-page{% endblock %}
-{% block body %}
-<div id="qed-learn" class="qa-doc" data-course="{{ slug }}">
-  <a class="qa-skip" href="#main">Skip to content</a>
-  {% include "parts/document_header.html" %}
-  <main id="main" tabindex="-1" class="qa-gutter">
+{% block root %}qed-learn{% endblock %}
+{% block root_attrs %} data-course="{{ slug }}"{% endblock %}
+{% block main_class %} class="qa-gutter"{% endblock %}
+{% block main %}
     <p class="lr-note lr-claimed" role="status" hidden data-claimed><span class="lr-sq done" aria-hidden="true"></span><span>Your progress is in your account now. It counts on every device you sign in on.</span></p>
     <section class="lr-hero" aria-labelledby="lr-title">
       <p class="lr-label">Free video course by QED</p>
@@ -74,9 +72,5 @@
       <details><summary>Who sees my proofs?</summary><p>Only you. QED checks them privately and does not list them in its registry. A certificate shows which tasks you solved and when, not your proofs.</p></details>
       <details><summary>Does this page load anything from YouTube?</summary><p>No. An episode loads its video from YouTube's privacy-enhanced domain when you press play, not before.</p></details>
     </section>
-  </main>
-  {% include "parts/document_footer.html" %}
-</div>
-<script src="{{ chrome.js }}" defer></script>
-<script src="{{ learn_js }}" defer></script>
 {% endblock %}
+{% block scripts %}<script src="{{ learn_js }}" defer></script>{% endblock %}

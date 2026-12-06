@@ -1,4 +1,4 @@
-//! The field taxonomy behind the `/f/{field}` portals, and the mapping from Lean module paths to
+//! The field taxonomy behind Explore's field filter, and the mapping from Lean module paths to
 //! fields. Field ids are lower-case paths: `mathematics/number-theory`, `physics/quantum-mechanics`.
 
 /// One field or area of the taxonomy.

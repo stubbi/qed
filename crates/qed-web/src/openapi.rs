@@ -8,7 +8,6 @@ use schemars::{JsonSchema, SchemaGenerator};
 use serde_json::{Value, json};
 
 use crate::api::FindBody;
-use crate::pisa::CheckRequest;
 use crate::responses as r;
 
 /// The paths the document describes, as `(method, path)`, for the route test and the docs.
@@ -21,15 +20,8 @@ pub const PATHS: &[(&str, &str)] = &[
     ("get", "/api/v1/log/head"),
     ("get", "/api/v1/log/entries"),
     ("get", "/api/v1/log/entries/{seq}"),
-    ("get", "/api/v1/sources"),
-    ("get", "/api/v1/sources/{id}"),
-    ("get", "/api/v1/projects"),
-    ("get", "/api/v1/projects/{slug}"),
     ("get", "/api/v1/fields"),
     ("get", "/api/v1/suggest"),
-    ("post", "/api/v1/submissions"),
-    ("get", "/api/v1/submissions/{id}"),
-    ("post", "/api/v1/check"),
     ("get", "/api/v1/statements/find"),
     ("post", "/api/v1/statements/find"),
     ("post", "/api/v1/witness-runs"),
@@ -42,11 +34,6 @@ pub const PATHS: &[(&str, &str)] = &[
     ("get", "/api/v1/native/search"),
     ("get", "/api/v1/native/releases/{id}"),
     ("get", "/api/v1/native/releases/{id}/theorems/{name}"),
-    ("post", "/api/v1/native/collections"),
-    (
-        "get",
-        "/api/v1/native/collections/{account}/{slug}/{version}",
-    ),
 ];
 
 fn generator(contract: Contract) -> SchemaGenerator {
@@ -135,7 +122,7 @@ pub fn document(origin: &str) -> Value {
     let common = json!({
         "400": err("The request is malformed; the message says how."),
         "429": err("Rate limited. Retry-After says when to send again."),
-        "503": err("The database or PISA did not answer. Retry later.")
+        "503": err("The database did not answer. Retry later.")
     });
     let with = |mut extra: Value| {
         if let (Some(e), Some(c)) = (extra.as_object_mut(), common.as_object()) {
@@ -151,20 +138,13 @@ pub fn document(origin: &str) -> Value {
     let head = s.out::<r::LogHead>();
     let entries = s.out::<r::LogEntryPage>();
     let entry = s.out::<r::LogEntry>();
-    let sources = s.out::<r::SourceList>();
-    let source = s.out::<r::Source>();
-    let projects = s.out::<r::ProjectList>();
-    let project = s.out::<r::Project>();
     let fields = s.out::<r::FieldList>();
     let suggestions = s.out::<r::Suggestions>();
-    let submission = s.out::<r::Submission>();
     let matches = s.out::<r::StatementMatches>();
-    let checked = s.out::<r::CheckAnswer>();
     let witness = s.out::<r::WitnessPosted>();
     let status = s.out::<r::Status>();
     let version = s.out::<r::Version>();
     let find_body = s.inp::<FindBody>();
-    let check_body = s.inp::<CheckRequest>();
     let hash = json!({"type": "string", "pattern": "^[0-9a-fA-F]{64}$"});
     let native_revision = s.inp::<qed_source::Revision>();
     let native_draft = s.out::<crate::native::DraftReply>();
@@ -174,9 +154,6 @@ pub fn document(origin: &str) -> Value {
     let native_release = s.out::<qed_core::db::native::Release>();
     let native_search = s.out::<crate::native_discovery::Page>();
     let native_proof_graph = s.out::<qed_core::db::native_graph::Graph>();
-    let collection_manifest = s.inp::<qed_core::db::collections::Manifest>();
-    let collection_publication = s.out::<crate::collections::Publication>();
-    let collection_record = s.out::<crate::collections::Record>();
     let paths = json!({
         "/api/v1/theorems": {"get": {
             "tags": ["theorems"], "operationId": "listTheorems", "summary": "Search or list verified theorems",
@@ -184,7 +161,6 @@ pub fn document(origin: &str) -> Value {
             "parameters": [
                 query("q", "Words, a Lean name or part of one", json!({"type": "string", "maxLength": 300})),
                 query("as_typed", "true searches q only as written, without correcting a misspelt word", json!({"type": "boolean", "default": false})),
-                query("project", "A project slug, such as mathlib", json!({"type": "string"})),
                 query("field", "A field id from /api/v1/fields, such as mathematics/number-theory", json!({"type": "string"})),
                 query("status", "verified or conditional", json!({"type": "string", "enum": ["verified", "conditional"]})),
                 query("limit", "At most 100", json!({"type": "integer", "minimum": 1, "maximum": 100, "default": 20})),
@@ -211,7 +187,7 @@ pub fn document(origin: &str) -> Value {
             "responses": with(json!({"200": text_body("The log. X-QED-Log-Truncated says whether QED kept all of it."), "404": err("No such step, or the step kept no log")}))
         }},
         "/api/v1/verifications/{id}/files/{name}": {"get": {
-            "tags": ["verifications"], "operationId": "getRunFile", "summary": "A file of a run: spec.json and environment.json for a witness, or a submitted pair's sources",
+            "tags": ["verifications"], "operationId": "getRunFile", "summary": "A file of a run: spec.json and environment.json for a witness, or a pair's sources",
             "parameters": [path_param("id", "Verification id"), path_param("name", "A name from the run's files: spec.json, environment.json, Challenge.lean or Solution.lean")],
             "responses": with(json!({"200": {"description": "The file: JSON for spec.json and environment.json, else text", "content": {"application/json": {"schema": {"type": "object"}}, "text/plain": {"schema": {"type": "string"}}}}, "404": err("No such file; the message lists the run's files")}))
         }},
@@ -229,27 +205,12 @@ pub fn document(origin: &str) -> Value {
             "parameters": [{"name": "seq", "in": "path", "required": true, "schema": {"type": "integer", "minimum": 1}}],
             "responses": with(json!({"200": ok("The entry", entry), "404": err("No such entry")}))
         }},
-        "/api/v1/sources": {"get": {"tags": ["registry"], "operationId": "listSources", "summary": "Every source", "responses": with(json!({"200": ok("Sources", sources)}))}},
-        "/api/v1/sources/{id}": {"get": {"tags": ["registry"], "operationId": "getSource", "summary": "One source", "parameters": [path_param("id", "Source id, such as mathlib")], "responses": with(json!({"200": ok("The source", source), "404": err("No such source")}))}},
-        "/api/v1/projects": {"get": {"tags": ["registry"], "operationId": "listProjects", "summary": "Projects with verified theorems", "responses": with(json!({"200": ok("Projects", projects)}))}},
-        "/api/v1/projects/{slug}": {"get": {"tags": ["registry"], "operationId": "getProject", "summary": "One project", "parameters": [path_param("slug", "Project slug")], "responses": with(json!({"200": ok("The project", project), "404": err("No such project")}))}},
         "/api/v1/fields": {"get": {"tags": ["registry"], "operationId": "listFields", "summary": "Fields and areas with counts", "responses": with(json!({"200": ok("Fields", fields)}))}},
         "/api/v1/suggest": {"get": {
             "tags": ["theorems"], "operationId": "suggest", "summary": "Suggestions while someone types a search",
             "description": "Searches that complete q, theorems whose Lean name matches it, fields whose names match it, and statement search when q reads as a Lean statement. Each part reads a bounded number of rows, so it is fast enough for every key press.",
             "parameters": [query("q", "What has been typed so far", json!({"type": "string", "maxLength": 120}))],
             "responses": with(json!({"200": ok("Suggestions", suggestions)}))
-        }},
-        "/api/v1/submissions": {"post": {
-            "tags": ["submissions"], "operationId": "createSubmission", "summary": "Retired repository submission",
-            "description": "Upload Lean source with the native draft endpoint or use the browser workspace.",
-            "deprecated": true,
-            "responses": with(json!({"410": err("Repository submissions have ended (code submission_retired)")}))
-        }},
-        "/api/v1/submissions/{id}": {"get": {
-            "tags": ["submissions"], "operationId": "getSubmission", "summary": "Where a submission stands",
-            "parameters": [path_param("id", "submission_id")],
-            "responses": with(json!({"200": ok("The submission", submission), "404": err("No such submission")}))
         }},
         "/api/v1/statements/find": {
             "get": {
@@ -264,12 +225,6 @@ pub fn document(origin: &str) -> Value {
                 "responses": with(json!({"200": ok("Exact matches and the closest verified statements", matches)}))
             }
         },
-        "/api/v1/check": {"post": {
-            "tags": ["checks"], "operationId": "checkLean", "summary": "Check one Lean file through PISA",
-            "description": "A quick check by PISA. QED does not list or log the result. The result is PISA's check result with a note added. A server with no Lean checker configured answers 503 not_available; GET /api/v1/status says so in pisa.status.",
-            "requestBody": request(check_body),
-            "responses": with(json!({"200": json_body("PISA's check result", checked)}))
-        }},
         "/api/v1/witness-runs": {"post": {
             "tags": ["verifications"], "operationId": "postWitnessRun", "summary": "Post a signed witness run",
             "description": "The qed.witness-run/v1 file qed-verify writes, unchanged. QED verifies its signature against a registered key and compares it with its latest run of the same subject.",
@@ -277,7 +232,7 @@ pub fn document(origin: &str) -> Value {
             "responses": with(json!({"201": json_body("Stored, with the agreement", witness), "409": err("This run was received before (code duplicate)."), "422": err("The key is not registered (unknown_witness; next says how to register it) or the signature or seal does not hold (refused).")}))
         }},
         "/api/v1/native/projects/{project}/drafts": {"post": {
-            "tags": ["native projects"], "operationId": "pushNativeDraft",
+            "tags": ["drafts"], "operationId": "pushNativeDraft",
             "summary": "Queue verification of a private QED revision",
             "security": [{"qedAccessToken": []}],
             "parameters": [path_param("project", "slug")],
@@ -288,28 +243,28 @@ pub fn document(origin: &str) -> Value {
                                       "422": err("Unsupported toolchain or invalid revision")}))
         }},
         "/api/v1/native/drafts/{id}": {"get": {
-            "tags": ["native projects"], "operationId": "getNativeDraft",
+            "tags": ["drafts"], "operationId": "getNativeDraft",
             "summary": "Read the status of a QED draft you own",
             "security": [{"qedAccessToken": []}],
-            "parameters": [path_param("id", "submission_id")],
+            "parameters": [path_param("id", "Draft id")],
             "responses": with(json!({"200": json_body("Private draft status", native_draft),
                                       "401": err("A current QED access token is required"),
                                       "404": err("Draft not found")}))
         }},
         "/api/v1/native/drafts/{id}/runs/{run}": {"get": {
-            "tags": ["native projects"], "operationId": "getNativeRun",
+            "tags": ["drafts"], "operationId": "getNativeRun",
             "summary": "Read a private run and its steps",
             "security": [{"qedAccessToken": []}],
-            "parameters": [path_param("id", "submission_id"), path_param("run", "verification_id")],
+            "parameters": [path_param("id", "Draft id"), path_param("run", "verification_id")],
             "responses": with(json!({"200": json_body("Private run", native_run),
                                       "401": err("A current QED access token is required"),
                                       "404": err("Run not found")}))
         }},
         "/api/v1/native/drafts/{id}/publish": {"post": {
-            "tags": ["native projects"], "operationId": "publishNativeDraft",
+            "tags": ["drafts"], "operationId": "publishNativeDraft",
             "summary": "Publish an exact passing verification",
             "security": [{"qedAccessToken": []}],
-            "parameters": [path_param("id", "submission_id")],
+            "parameters": [path_param("id", "Draft id")],
             "requestBody": request(publish_request),
             "responses": with(json!({"200": json_body("Published revision and link", native_publication),
                                       "401": err("A current QED access token is required"),
@@ -318,7 +273,7 @@ pub fn document(origin: &str) -> Value {
                                       "422": err("This verification had no theorem QED can list")}))
         }},
         "/api/v1/native/search": {"get": {
-            "tags": ["native projects"], "operationId": "searchNativeProofs",
+            "tags": ["drafts"], "operationId": "searchNativeProofs",
             "summary": "Search theorems in published QED releases",
             "parameters": [
                 {"name": "q", "in": "query", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 300}},
@@ -330,38 +285,20 @@ pub fn document(origin: &str) -> Value {
                                       "400": err("Invalid search parameters")}))
         }},
         "/api/v1/native/releases/{id}": {"get": {
-            "tags": ["native projects"], "operationId": "getNativeRelease",
+            "tags": ["drafts"], "operationId": "getNativeRelease",
             "summary": "Download a published native revision and its attestation",
-            "parameters": [path_param("id", "submission_id")],
+            "parameters": [path_param("id", "Draft id")],
             "responses": with(json!({"200": ok("Published revision", native_release),
                                       "404": err("Release not found")}))
         }},
         "/api/v1/native/releases/{id}/theorems/{name}": {"get": {
-            "tags": ["native projects"], "operationId": "getNativeProofGraph",
+            "tags": ["drafts"], "operationId": "getNativeProofGraph",
             "summary": "Read a theorem and its connections in an exact release",
             "parameters": [path_param("id", "Release UUID"), path_param("name", "Exact Lean name")],
             "responses": with(json!({"200": ok("Published theorem and its connections", native_proof_graph),
                                       "404": err("Theorem not found in the release")}))
         }},
-        "/api/v1/native/collections": {"post": {
-            "tags": ["native projects"], "operationId": "publishCollection",
-            "summary": "Publish an ordered collection of public QED revisions",
-            "security": [{"qedAccessToken": []}],
-            "requestBody": request(collection_manifest),
-            "responses": with(json!({"200": json_body("Identical collection release", collection_publication.clone()),
-                                      "201": json_body("New collection release", collection_publication),
-                                      "401": err("A current QED access token is required"),
-                                      "409": err("The version already exists with different contents"),
-                                      "422": err("One or more revisions are unavailable")}))
-        }},
-        "/api/v1/native/collections/{account}/{slug}/{version}": {"get": {
-            "tags": ["native projects"], "operationId": "getCollectionRelease",
-            "summary": "Read a collection release and the status of its exact revisions",
-            "parameters": [path_param("account", "QED account"), path_param("slug", "Collection name"), path_param("version", "Collection version")],
-            "responses": with(json!({"200": ok("The collection release", collection_record),
-                                      "404": err("Collection release not found")}))
-        }},
-        "/api/v1/status": {"get": {"tags": ["registry"], "operationId": "getStatus", "summary": "Queue, workers, PISA and the log", "responses": with(json!({"200": ok("Status", status)}))}},
+        "/api/v1/status": {"get": {"tags": ["registry"], "operationId": "getStatus", "summary": "Queue, workers and the attestation chain", "responses": with(json!({"200": ok("Status", status)}))}},
         "/api/v1/version": {"get": {"tags": ["registry"], "operationId": "getVersion", "summary": "What this server was built from", "responses": {"200": json_body("The version", version)}}}
     });
     json!({
@@ -370,7 +307,7 @@ pub fn document(origin: &str) -> Value {
             "title": "QED REST API",
             "version": "1.0.0",
             "summary": "Lean theorems verified by QED: statements, kernel verdicts, runs and the signed log.",
-            "description": "Every theorem listed by QED was verified by QED: a sandboxed build, an export of the compiled environment, a replay through the kernels of its Lean version, and an axiom check. The kernels that count differ by Lean version: each theorem's kernel_verdicts says which counted and which were advisory. QED checks the Lean statement and nothing about its informal meaning. Reads need no key. Errors are {\"error\": {\"code\", \"message\", \"next\"}}. Lists page with next_cursor. Each client address can send 600 reads and 10 Lean checks a minute. Each account can upload 20 drafts an hour.",
+            "description": "Every theorem listed by QED was verified by QED: a sandboxed build, an export of the compiled environment, a replay through the kernels of its Lean version, and an axiom check. The kernels that count differ by Lean version: each theorem's kernel_verdicts says which counted and which were advisory. QED checks the Lean statement and nothing about its informal meaning. Reads need no key. Errors are {\"error\": {\"code\", \"message\", \"next\"}}. Lists page with next_cursor. Each client address can send 600 reads a minute. Each account can upload 20 drafts an hour.",
             "license": {"name": "Apache-2.0", "identifier": "Apache-2.0"}
         },
         "servers": [{"url": origin}],

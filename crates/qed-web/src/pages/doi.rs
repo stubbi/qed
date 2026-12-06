@@ -9,7 +9,7 @@ use qed_doi::{DoiStore, EntryKind, PgDoiStore};
 use super::PageError;
 use crate::api::ApiError;
 use crate::state::Shared;
-use crate::util::{seg, slug_path};
+use crate::util::slug_path;
 
 /// The page a DOI names, if QED still shows it publicly.
 pub async fn target(st: &Shared, doi: &str) -> Result<Option<String>, PageError> {
@@ -56,13 +56,19 @@ pub async fn target(st: &Shared, doi: &str) -> Result<Option<String>, PageError>
                 None => None,
             }
         }
-        EntryKind::ProjectVersion => sqlx::query_scalar::<_, String>(
-            "select slug from projects where id = $1 and visibility = 'public'",
+        // A repository at a commit: the newest run of that build.
+        EntryKind::ProjectVersion => sqlx::query_scalar::<_, uuid::Uuid>(
+            "select v.id from verifications v
+             join builds b on b.id = v.build_id
+             join projects p on p.id = b.project_id and p.visibility = 'public'
+             where p.id = $1 and b.commit = $2
+             order by v.finished_at desc limit 1",
         )
         .bind(row.entry.id)
+        .bind(&row.entry.subject)
         .fetch_optional(&st.db)
         .await?
-        .map(|slug| format!("/p/{}/b/{}", seg(&slug), seg(&row.entry.subject))),
+        .map(|v| format!("/v/{v}")),
     };
     Ok(path)
 }

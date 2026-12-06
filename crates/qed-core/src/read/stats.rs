@@ -1,18 +1,17 @@
-//! Summaries of the registry: listed theorems per project, field, namespace and module, and
-//! candidates per source. They live in materialized views (`migrations/0103_web_scale.sql`) so that
-//! lists and counts stay fast at millions of theorems; `refresh` recomputes them.
+//! Summaries of the registry: listed theorems per repository and per field, candidates by state,
+//! Explore's filters and the registry totals. They live in materialized views
+//! (`migrations/0103_web_scale.sql` and later) so that counts stay fast at millions of theorems;
+//! `refresh` recomputes them. The namespace and module views of `0105` have no reader and are no
+//! longer refreshed.
 
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
-use uuid::Uuid;
 
 /// The summary views, in the order `refresh` recomputes them. `web_registry_stats` is last because
 /// its `refreshed_at` says when the others were computed.
-pub const VIEWS: [&str; 7] = [
+pub const VIEWS: [&str; 5] = [
     "web_project_stats",
     "web_field_stats",
-    "web_namespace_stats",
-    "web_module_stats",
     "web_candidate_stats",
     "web_explore_stats",
     "web_registry_stats",
@@ -104,80 +103,6 @@ pub struct Namespace {
     pub theorems: i64,
 }
 
-/// The namespaces one level below `parent` (or the top level), largest first, and how many
-/// there are in all.
-pub async fn namespaces(
-    pool: &PgPool,
-    project_id: Uuid,
-    parent: Option<&str>,
-    limit: i64,
-) -> Result<(Vec<Namespace>, i64), sqlx::Error> {
-    let depth = parent.map(|p| p.split('.').count() as i32 + 1).unwrap_or(1);
-    if depth > 4 {
-        return Ok((vec![], 0));
-    }
-    let filter = "project_id = $1 and depth = $2
-          and ($3::text is null or (namespace collate \"C\" > $3 || '.' and namespace collate \"C\" < $3 || '/'))";
-    let rows = sqlx::query_as(&format!(
-        "select namespace, theorems from web_namespace_stats where {filter}
-         order by theorems desc, namespace limit $4"
-    ))
-    .bind(project_id)
-    .bind(depth)
-    .bind(parent)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
-    let total: i64 = sqlx::query_scalar(&format!(
-        "select count(*) from web_namespace_stats where {filter}"
-    ))
-    .bind(project_id)
-    .bind(depth)
-    .bind(parent)
-    .fetch_one(pool)
-    .await?;
-    Ok((rows, total))
-}
-
-/// Listed theorems in one namespace of a project, at any depth up to 4.
-pub async fn namespace_count(
-    pool: &PgPool,
-    project_id: Uuid,
-    namespace: &str,
-) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar(
-        "select theorems from web_namespace_stats where project_id = $1 and namespace = $2",
-    )
-    .bind(project_id)
-    .bind(namespace)
-    .fetch_optional(pool)
-    .await
-}
-
-/// Up to `n` namespaces or modules of a project that look like `name`, closest first.
-pub async fn near(
-    pool: &PgPool,
-    project_id: Uuid,
-    name: &str,
-    modules: bool,
-    n: i64,
-) -> Result<Vec<String>, sqlx::Error> {
-    let (table, col) = if modules {
-        ("web_module_stats", "module")
-    } else {
-        ("web_namespace_stats", "namespace")
-    };
-    sqlx::query_scalar(&format!(
-        "select {col} from {table} where project_id = $1 and similarity({col}, $2) > 0.1
-         order by similarity({col}, $2) desc, theorems desc limit $3"
-    ))
-    .bind(project_id)
-    .bind(name)
-    .bind(n)
-    .fetch_all(pool)
-    .await
-}
-
 /// One level of a module tree: the next segment after a prefix, with the theorems below it,
 /// whether that exact module exists and whether it has modules below it.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow, serde::Serialize)]
@@ -186,43 +111,4 @@ pub struct ModuleGroup {
     pub theorems: i64,
     pub is_module: bool,
     pub children: bool,
-}
-
-/// A project's modules one segment below `prefix` (or the top level), in byte order.
-pub async fn module_groups(
-    pool: &PgPool,
-    project_id: Uuid,
-    prefix: Option<&str>,
-) -> Result<Vec<ModuleGroup>, sqlx::Error> {
-    sqlx::query_as(
-        "select g.module, sum(g.theorems)::bigint as theorems,
-                bool_or(g.leaf) as is_module, bool_or(not g.leaf) as children
-         from (
-           select case when $2::text is null then split_part(module, '.', 1)
-                       else $2 || '.' || split_part(substr(module, length($2) + 2), '.', 1) end as module,
-                  theorems,
-                  position('.' in case when $2::text is null then module
-                                       else substr(module, length($2) + 2) end) = 0 as leaf
-           from web_module_stats
-           where project_id = $1
-             and ($2::text is null or (module collate \"C\" > $2 || '.' and module collate \"C\" < $2 || '/'))
-         ) g
-         group by g.module
-         order by g.module collate \"C\"",
-    )
-    .bind(project_id)
-    .bind(prefix)
-    .fetch_all(pool)
-    .await
-}
-
-/// Whether `module` is a module of the project with listed theorems.
-pub async fn is_module(pool: &PgPool, project_id: Uuid, module: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "select exists (select 1 from web_module_stats where project_id = $1 and module = $2)",
-    )
-    .bind(project_id)
-    .bind(module)
-    .fetch_one(pool)
-    .await
 }

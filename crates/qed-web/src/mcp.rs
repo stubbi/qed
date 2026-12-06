@@ -24,11 +24,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::{self, ApiError};
-use crate::collections;
 use crate::native;
 use crate::net::client_ip;
 use crate::openapi;
-use crate::pisa::CheckRequest;
 use crate::proof_graph;
 use crate::ratelimit;
 use crate::responses as r;
@@ -93,8 +91,6 @@ fn output<T: JsonSchema>() -> Arc<serde_json::Map<String, Value>> {
 pub struct SearchArgs {
     /// Words, a Lean name or part of one, such as "Nat.Prime.two_le" or "infinitely many primes".
     pub query: Option<String>,
-    /// A project slug, such as mathlib. list_projects names them.
-    pub project: Option<String>,
     /// A field id, such as mathematics/number-theory. list_fields names them.
     pub field: Option<String>,
     #[schemars(extend("enum" = ["verified", "conditional"]))]
@@ -142,28 +138,6 @@ pub struct TheoremArgs {
     pub name: String,
 }
 
-/// Arguments of `list_project_theorems`.
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ProjectTheoremsArgs {
-    /// Project slug, such as mathlib, in any letter case. list_projects names them.
-    pub project: String,
-    #[schemars(description = "A day, 2026-12-01, or a time in RFC 3339")]
-    pub first_verified_after: Option<String>,
-    #[schemars(description = "A day, 2026-12-01, or a time in RFC 3339")]
-    pub verified_after: Option<String>,
-    #[schemars(extend("enum" = ["verified", "conditional"]))]
-    pub status: Option<String>,
-    /// New results first (the default) or latest runs first.
-    #[schemars(extend("enum" = ["first_verified", "last_verified"]))]
-    pub sort: Option<String>,
-    /// Results per page: 1 to 100, 20 by default.
-    #[schemars(range(min = 1, max = 100))]
-    pub limit: Option<i64>,
-    /// next_cursor from a previous call with the same arguments.
-    pub cursor: Option<String>,
-}
-
 /// A record by id.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -197,14 +171,6 @@ pub struct RunFileArgs {
     pub id: String,
     /// A name from the run's files, as get_verification lists them: spec.json, environment.json, or a submitted pair's Challenge.lean and Solution.lean.
     pub name: String,
-}
-
-/// Arguments of `get_project`.
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ProjectArgs {
-    /// Project slug, such as mathlib, in any letter case.
-    pub project: String,
 }
 
 /// Arguments of `get_log_entries`.
@@ -248,14 +214,6 @@ struct NativePublishArgs {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct NativeCollectionArgs {
-    account: String,
-    slug: String,
-    version: String,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 struct NativeProofArgs {
     release_id: Uuid,
     name: String,
@@ -267,16 +225,6 @@ struct NativeProofArgs {
 pub struct NoArgs {}
 
 /// The tools, in the order clients show them.
-/// The tools this server offers: every tool but `check_lean` when no Lean checker is configured.
-pub fn offered_tools(st: &crate::state::AppState) -> Vec<Tool> {
-    let checker = st.pisa.configured();
-    tools()
-        .into_iter()
-        .filter(|t| checker || t.name != "check_lean")
-        .collect()
-}
-
-/// Every tool QED has, configured or not.
 pub fn tools() -> Vec<Tool> {
     vec![
         Tool::new(
@@ -289,7 +237,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Search verified theorems")),
         Tool::new(
             "search_native_proofs",
-            "Search theorems in published QED releases by Lean name or words in the statement, account or project. Each result links to the exact release and includes the theorem's verification status and date. When capped is true, narrow the query to find other matches.",
+            "Search theorems in published QED releases by Lean name or by words in the statement or the account. Each result links to the exact release and includes the theorem's verification status and date. When capped is true, narrow the query to find other matches.",
             input::<crate::native_discovery::Request>(),
         )
         .with_title("Search published QED proofs")
@@ -312,30 +260,6 @@ pub fn tools() -> Vec<Tool> {
         .with_raw_output_schema(output::<r::TheoremRecord>())
         .with_annotations(read_only("Get a theorem")),
         Tool::new(
-            "list_project_theorems",
-            "A project's verified theorems by date: new results first, or latest runs first. Use first_verified_after for what a project proved since a day.",
-            input::<ProjectTheoremsArgs>(),
-        )
-        .with_title("List a project's theorems")
-        .with_raw_output_schema(output::<r::TheoremList>())
-        .with_annotations(read_only("List a project's theorems")),
-        Tool::new(
-            "list_projects",
-            "Every project with verified theorems: its slug, repository, licence, latest verified commit and toolchain, and its counts.",
-            input::<NoArgs>(),
-        )
-        .with_title("List projects")
-        .with_raw_output_schema(output::<r::ProjectList>())
-        .with_annotations(read_only("List projects")),
-        Tool::new(
-            "get_project",
-            "One project: its repository, licence, source, latest verified commit and toolchain, and how many of its theorems are listed.",
-            input::<ProjectArgs>(),
-        )
-        .with_title("Get a project")
-        .with_raw_output_schema(output::<r::Project>())
-        .with_annotations(read_only("Get a project")),
-        Tool::new(
             "list_fields",
             "The fields and areas QED files theorems under, with their ids and counts. search_theorems takes a field id.",
             input::<NoArgs>(),
@@ -345,7 +269,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("List fields")),
         Tool::new(
             "get_verification",
-            "One verification run: result, each step with its status, exit code and duration, the kernels' verdicts, the sealed attestation, its log entry, the signed head that covers it, witness runs, and the files a witness needs to repeat it. get_step_log returns a step's output and get_run_file a file. A run under way (get_submission's running.id) answers with result running, sealed false and its steps so far.",
+            "One verification run: result, each step with its status, exit code and duration, the kernels' verdicts, the sealed attestation, its log entry, the signed head that covers it, witness runs, and the files a witness needs to repeat it. get_step_log returns a step's output and get_run_file a file. A run under way answers with result running, sealed false and its steps so far.",
             input::<IdArgs>(),
         )
         .with_title("Get a verification run")
@@ -361,7 +285,7 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Get a step's log")),
         Tool::new(
             "get_run_file",
-            "A file of a verification run: spec.json (what the run checked) and environment.json (the toolchain, packages and kernels it used), which a witness needs to repeat the run, or a submitted pair's sources.",
+            "A file of a verification run: spec.json (what the run checked) and environment.json (the toolchain, packages and kernels it used), which a witness needs to repeat the run, or a pair's sources.",
             input::<RunFileArgs>(),
         )
         .with_title("Get a run's file")
@@ -383,22 +307,6 @@ pub fn tools() -> Vec<Tool> {
         .with_title("Get log entries")
         .with_raw_output_schema(output::<r::LogEntryPage>())
         .with_annotations(read_only("Get log entries")),
-        Tool::new(
-            "list_sources",
-            "Every source QED reads candidates from (libraries, repositories, direct submissions), with its verified theorems, its number of projects and its candidates by state. list_projects names the projects.",
-            input::<NoArgs>(),
-        )
-        .with_title("List sources")
-        .with_raw_output_schema(output::<r::SourceList>())
-        .with_annotations(read_only("List sources")),
-        Tool::new(
-            "get_submission",
-            "Where an earlier repository submission stands: its state, its place in the queue, its runs, the run under way (running, which get_verification and get_step_log read as it happens), the theorems it got listed, and the theorems a run checked but did not list, each with the reason. When finished is false, call again after poll_after_seconds.",
-            input::<IdArgs>(),
-        )
-        .with_title("Get a submission")
-        .with_raw_output_schema(output::<r::Submission>())
-        .with_annotations(read_only("Get a submission")),
         Tool::new(
             "push_native_draft",
             "Queue a private verification of a QED source revision. Requires a QED access token in the HTTP Authorization header. Repeating the same upload returns its draft id.",
@@ -440,22 +348,6 @@ pub fn tools() -> Vec<Tool> {
         .with_raw_output_schema(output::<qed_core::db::native::Release>())
         .with_annotations(read_only("Read a public QED release")),
         Tool::new(
-            "publish_collection",
-            "Publish a named version of an ordered collection of exact public revisions. Requires a QED access token in the HTTP Authorization header.",
-            input::<qed_core::db::collections::Manifest>(),
-        )
-        .with_title("Publish a collection release")
-        .with_raw_output_schema(output::<collections::Publication>())
-        .with_annotations(writes("Publish a collection release")),
-        Tool::new(
-            "get_collection_release",
-            "Read a public collection release by account, name and version, with the current verification status of its pinned revisions.",
-            input::<NativeCollectionArgs>(),
-        )
-        .with_title("Read a collection release")
-        .with_raw_output_schema(output::<collections::Record>())
-        .with_annotations(read_only("Read a collection release")),
-        Tool::new(
             "get_native_proof_graph",
             "Read the exact Lean theorem, proof connections in its published revision, and withdrawal status.",
             input::<NativeProofArgs>(),
@@ -463,14 +355,6 @@ pub fn tools() -> Vec<Tool> {
         .with_title("Read a theorem's proof connections")
         .with_raw_output_schema(output::<qed_core::db::native_graph::Graph>())
         .with_annotations(read_only("Read a theorem's proof connections")),
-        Tool::new(
-            "check_lean",
-            "Check one Lean file with PISA and return its check result (ok, messages, sorries, axioms per declaration). PISA checks the file once; QED does not list or log the answer. 10 checks a minute per client.",
-            input::<CheckRequest>(),
-        )
-        .with_title("Check a Lean file")
-        .with_raw_output_schema(output::<r::CheckAnswer>())
-        .with_annotations(ToolAnnotations::with_title("Check a Lean file").read_only(true).destructive(false).idempotent(true).open_world(true)),
     ]
 }
 
@@ -620,7 +504,6 @@ impl QedMcp {
                 let a: SearchArgs = read_args(name, args)?;
                 let req = api::ListRequest {
                     q: a.query,
-                    project: a.project,
                     field: a.field,
                     status: a.status,
                     sort: a.sort,
@@ -632,11 +515,6 @@ impl QedMcp {
                 };
                 let page = api::theorem_page(st, &req, 10).await?;
                 let mut out = api::page_json(st, &page);
-                let q = req.q.clone().unwrap_or_default();
-                if req.cursor.is_none() && q.trim().len() >= 3 && st.pisa.configured() {
-                    out.similar_in_meaning =
-                        Some(api::similar_in_meaning(st, &q, &req, &page.rows).await?);
-                }
                 out.note = Some(
                     "Only theorems QED verified are listed. QED checked each Lean statement and nothing about its informal meaning.",
                 );
@@ -659,30 +537,6 @@ impl QedMcp {
             "get_theorem" => {
                 let a: TheoremArgs = read_args(name, args)?;
                 done(api::theorem_json(st, &a.project, &a.name).await?)
-            }
-            "list_project_theorems" => {
-                let a: ProjectTheoremsArgs = read_args(name, args)?;
-                let req = api::ListRequest {
-                    project: Some(a.project),
-                    status: a.status,
-                    sort: Some(a.sort.unwrap_or_else(|| "first_verified".into())),
-                    first_verified_after: a.first_verified_after,
-                    verified_after: a.verified_after,
-                    limit: a.limit,
-                    cursor: a.cursor,
-                    ..Default::default()
-                };
-                let page = api::theorem_page(st, &req, 20).await?;
-                done(api::page_json(st, &page))
-            }
-            "list_projects" => {
-                let _: NoArgs = read_args(name, args)?;
-                done(api::projects_json(st).await?)
-            }
-            "get_project" => {
-                let a: ProjectArgs = read_args(name, args)?;
-                let p = api::resolve_project(st, &a.project).await?;
-                done(api::project_json(st, &p))
             }
             "list_fields" => {
                 let _: NoArgs = read_args(name, args)?;
@@ -717,10 +571,6 @@ impl QedMcp {
                     text,
                 })
             }
-            "get_submission" => {
-                let a: IdArgs = read_args(name, args)?;
-                done(api::submission_json(st, &a.id).await?)
-            }
             "get_verification" => {
                 let a: IdArgs = read_args(name, args)?;
                 done(api::verification_json(st, &a.id).await?)
@@ -739,11 +589,6 @@ impl QedMcp {
                 let a: EntriesArgs = read_args(name, args)?;
                 done(api::entries_json(st, a.after.unwrap_or(0), a.limit.unwrap_or(100)).await?)
             }
-            "list_sources" => {
-                let _: NoArgs = read_args(name, args)?;
-                done(api::sources_json(st).await?)
-            }
-            "submit_repository" | "submit_pair" => Err(api::retired_submission()),
             "push_native_draft" => {
                 let owner = native::authenticate(st, headers, ip).await?;
                 let args: NativeDraftArgs = read_args(name, args)?;
@@ -770,28 +615,15 @@ impl QedMcp {
                 let args: NativeIdArgs = read_args(name, args)?;
                 done(native::public_release(st, args.id).await?)
             }
-            "publish_collection" => {
-                let owner = native::authenticate(st, headers, ip).await?;
-                let manifest: qed_core::db::collections::Manifest = read_args(name, args)?;
-                done(collections::publication(st, &owner, &manifest).await?.0)
-            }
-            "get_collection_release" => {
-                let args: NativeCollectionArgs = read_args(name, args)?;
-                done(collections::record(st, &args.account, &args.slug, &args.version).await?)
-            }
             "get_native_proof_graph" => {
                 let args: NativeProofArgs = read_args(name, args)?;
                 done(proof_graph::load(st, args.release_id, &args.name).await?)
-            }
-            "check_lean" => {
-                let req: CheckRequest = read_args(name, args)?;
-                done(api::check(st, ip, req).await?.0)
             }
             other => Err(ApiError::not_found(
                 format!("There is no tool {other}."),
                 format!(
                     "Call tools/list. The tools are: {}.",
-                    offered_tools(st)
+                    tools()
                         .iter()
                         .map(|t| t.name.to_string())
                         .collect::<Vec<_>>()
@@ -824,7 +656,7 @@ impl ServerHandler for QedMcp {
         _r: Option<PaginatedRequestParams>,
         _c: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(offered_tools(&self.st)))
+        Ok(ListToolsResult::with_all_items(tools()))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {

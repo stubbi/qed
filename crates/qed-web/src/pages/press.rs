@@ -78,7 +78,7 @@ pub async fn get(State(st): State<Shared>) -> Response {
         png: format!("/static/press/{stem}.png"),
     })
     .collect();
-    let mut chrome = Chrome::new(&st, "press", vec![]);
+    let mut chrome = Chrome::new(&st, "press");
     chrome.preload.push(st.assets.url("fonts/plex-600.woff2"));
     html(
         &Press {

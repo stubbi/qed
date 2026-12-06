@@ -138,21 +138,14 @@ async fn a_witness_finds_its_files_and_how_to_register() {
         r.body
     );
 
-    // The witness page names the form and does not contradict itself.
-    let w = a.get("/witness").await;
+    // The Connect page names the form.
+    let w = a.get("/connect").await;
     assert!(
         w.body
             .contains(&format!("href=\"{}\"", register.replace('&', "&amp;"))),
         "the form"
     );
-    assert!(!w.body.contains("Anyone can be one"));
-    assert!(!w.body.contains("QED does not choose or approve witnesses"));
-    assert!(
-        w.body
-            .contains("for now QED&#39;s operators register the keys")
-            || w.body.contains("for now QED's operators register the keys")
-    );
-    let md = a.get("/witness.md").await;
+    let md = a.get("/connect.md").await;
     assert!(md.body.contains(register), "{}", md.body);
 
     // A run signed by a key QED does not know is refused, with the way to register it.

@@ -1,6 +1,5 @@
-//! The kernel marks keep the 3:1 contrast WCAG 2.2 asks of graphics (1.4.11) against the page, in
-//! the light and the dark theme, advisory marks included (UX2-3). The colours are read from the
-//! stylesheet the site serves.
+//! The kernel marks keep the 3:1 contrast WCAG 2.2 asks of graphics (1.4.11) against the page,
+//! advisory marks included (UX2-3). The colours are read from the stylesheet the site serves.
 
 const CSS: &str = include_str!("../../../web/static/site.css");
 
@@ -42,16 +41,13 @@ fn contrast(a: &str, b: &str) -> f64 {
 }
 
 #[test]
-fn kernel_marks_keep_three_to_one_in_both_themes() {
-    let light = tokens(":root {");
-    let dark = tokens("@media (prefers-color-scheme: dark) {\n  :root {");
-    for (theme, t) in [("light", &light), ("dark", &dark)] {
-        let paper = get(t, "--paper");
-        // acc: --ink; nr and dec: --ink-3; rej: --bad; nov: --warn.
-        for token in ["--ink", "--ink-3", "--bad", "--warn"] {
-            let c = contrast(get(t, token), paper);
-            assert!(c >= 3.0, "{theme} {token} on --paper: {c:.2}");
-        }
+fn kernel_marks_keep_three_to_one() {
+    let t = tokens(":root {");
+    let paper = get(&t, "--paper");
+    // acc: --ink; nr and dec: --ink-3; rej: --bad; nov: --warn.
+    for token in ["--ink", "--ink-3", "--bad", "--warn"] {
+        let c = contrast(get(&t, token), paper);
+        assert!(c >= 3.0, "{token} on --paper: {c:.2}");
     }
     // Advisory marks are drawn at those colours: no rule may fade a mark.
     for rule in CSS.split('}') {

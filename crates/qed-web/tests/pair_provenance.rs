@@ -115,9 +115,9 @@ async fn a_catalogue_pair_cites_its_commit_and_proof_file() {
         );
         assert!(page.contains(&repo), "{name}: repository");
         let source = page
-            .split("id=\"h-source\"")
+            .split("<dt>Source</dt>")
             .nth(1)
-            .and_then(|s| s.split("</section>").next())
+            .and_then(|s| s.split("</dd>").next())
             .expect("proof source");
         assert!(
             source.contains(&proof),
@@ -126,8 +126,7 @@ async fn a_catalogue_pair_cites_its_commit_and_proof_file() {
         assert_eq!(v["commit"], commit.as_str(), "{v}");
         assert_eq!(v["pair_files"]["proof"]["path"], proof.as_str(), "{v}");
         assert!(
-            v["project_info"]["repository"].is_string()
-                || v["pair_files"]["proof"]["url"].is_string(),
+            v["repository"]["url"].is_string() || v["pair_files"]["proof"]["url"].is_string(),
             "{v}"
         );
         if k == 1 {
