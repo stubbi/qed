@@ -15,6 +15,7 @@ pub mod native_graph;
 pub mod record;
 pub mod registry;
 pub mod runs;
+pub mod signin;
 pub mod witness;
 
 use sqlx::postgres::{PgPool, PgPoolOptions};

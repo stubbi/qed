@@ -1,0 +1,65 @@
+{% extends "layout.html" %}
+{% block body_class %}auth-page{% endblock %}
+{% block body %}
+<div id="qed-auth">
+  <a class="qa-skip" href="#main">Skip to content</a>
+  {% include "parts/document_header.html" %}
+  <main id="main" tabindex="-1" class="qa-gutter">
+    <div class="au-box">
+    {%- match step %}
+    {%- when Step::Start %}
+      <h1>Sign in to QED</h1>
+      <p class="au-lead">Follow people and projects, claim the work QED attributes to your GitHub account, and publish proofs of your own.</p>
+      {%- if let Some(e) = error %}<p class="au-error" role="alert">{{ e }}</p>{% endif %}
+      {%- if github %}
+      <form method="post" action="/auth/github">
+        <button class="au-primary" type="submit">Continue with GitHub</button>
+      </form>
+      <p class="au-note">QED reads your GitHub ID, login and name. It never posts to GitHub.</p>
+      {%- endif %}
+      {%- if github && email %}<p class="au-or"><span>or</span></p>{% endif %}
+      {%- if email %}
+      <form method="post" action="/auth/email" class="au-form">
+        <label for="au-email">Email address</label>
+        <input id="au-email" name="email" type="email" autocomplete="email" inputmode="email" required spellcheck="false">
+        <button class="au-secondary" type="submit">Email me a code</button>
+      </form>
+      {%- endif %}
+      {%- if !github && !email %}<p>Sign-in is not set up on this server.</p>{% endif %}
+      <p class="au-small">Signed up with a password for the workspace? <a href="/workspace">Use the workspace sign-in</a>.</p>
+    {%- when Step::Code %}
+      <h1>Enter your code</h1>
+      <p class="au-lead">QED emailed you a six-digit code. It works for ten minutes.</p>
+      {%- if let Some(e) = error %}<p class="au-error" role="alert">{{ e }}</p>{% endif %}
+      <form method="post" action="/auth/code" class="au-form">
+        <label for="au-code">Code</label>
+        <input id="au-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" maxlength="7" required autofocus>
+        <button class="au-primary" type="submit">Sign in</button>
+      </form>
+      <p class="au-small">No email? Check your spam folder, or <a href="/auth">ask for a new code</a>.</p>
+    {%- when Step::New with { handle, name, github: gh, email: em } %}
+      <h1>Choose your handle</h1>
+      <p class="au-lead">Your page will be at qedsquare.com/@handle. {% if let Some(l) = gh %}You signed in with the GitHub account {{ l }}.{% endif %}{% if let Some(m) = em %}You signed in with {{ m }}.{% endif %}</p>
+      {%- if let Some(e) = error %}<p class="au-error" role="alert">{{ e }}</p>{% endif %}
+      <form method="post" action="/auth/new" class="au-form">
+        <label for="au-handle">Handle</label>
+        <input id="au-handle" name="handle" type="text" value="{{ handle }}" autocomplete="username" autocapitalize="off" spellcheck="false" pattern="[a-z0-9](?:-?[a-z0-9])+" minlength="2" maxlength="39" required aria-describedby="au-handle-hint">
+        <p class="au-hint" id="au-handle-hint">2 to 39 lowercase letters, numbers or single hyphens.</p>
+        <label for="au-name">Name</label>
+        <input id="au-name" name="name" type="text" value="{{ name }}" autocomplete="name" maxlength="80">
+        <button class="au-primary" type="submit">Create account</button>
+      </form>
+    {%- when Step::In with { handle } %}
+      <h1>You are signed in</h1>
+      <p class="au-lead">As <a href="/@{{ handle }}">@{{ handle }}</a>.</p>
+      {%- if github %}
+      <form method="post" action="/auth/github"><button class="au-secondary" type="submit">Link a GitHub account</button></form>
+      {%- endif %}
+      <form method="post" action="/auth/sign-out"><button class="au-secondary" type="submit">Sign out</button></form>
+    {%- endmatch %}
+    </div>
+  </main>
+  {% include "parts/document_footer.html" %}
+</div>
+<script src="{{ chrome.js }}" defer></script>
+{% endblock %}

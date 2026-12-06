@@ -30,6 +30,10 @@ pub struct AppState {
     pub blobs: Option<Arc<dyn BlobStore>>,
     /// How often a page that follows a live run asks for its steps.
     pub live_poll: Duration,
+    /// Sign-in with GitHub, when the App's credentials are configured.
+    pub github: Option<Arc<dyn crate::identity::GitHub>>,
+    /// Sign-in with an email code, when a mail service is configured.
+    pub mailer: Option<Arc<dyn crate::identity::Mailer>>,
     /// The log signing keys the worker published in `signing_keys`.
     published_keys: Mutex<Vec<(String, [u8; 32])>>,
     counts: Mutex<Option<(Instant, Counts)>>,
@@ -46,7 +50,17 @@ pub type Shared = Arc<AppState>;
 
 impl AppState {
     pub fn new(db: PgPool, cfg: Config, pisa: Arc<dyn Pisa>) -> AppState {
+        let github = cfg.github_app.clone().map(|(id, secret)| {
+            Arc::new(crate::identity::GitHubApp::new(id, secret))
+                as Arc<dyn crate::identity::GitHub>
+        });
+        let mailer = cfg.resend_key.clone().map(|key| {
+            Arc::new(crate::identity::Resend::new(key, cfg.mail_from.clone()))
+                as Arc<dyn crate::identity::Mailer>
+        });
         AppState {
+            github,
+            mailer,
             db,
             cfg,
             assets: Assets::load(),
