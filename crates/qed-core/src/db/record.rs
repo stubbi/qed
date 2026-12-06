@@ -24,6 +24,10 @@ pub struct DeclarationRow {
     pub axioms: Vec<String>,
     pub docstring: Option<String>,
     pub uses: Vec<String>,
+    /// Its statement rests on `sorryAx` (the export's structure, never the printed text).
+    pub sorry_in_statement: bool,
+    /// Its own proof mentions `sorryAx`.
+    pub sorry_in_proof: bool,
 }
 
 pub struct Recorded {
@@ -270,8 +274,14 @@ pub async fn record(
     let judgements: Vec<Option<listing::Judgement>> = declarations
         .iter()
         .map(|d| {
-            (a.claim.result == RunResult::Pass)
-                .then(|| listing::judge_declaration(&d.axioms, &d.uses, &d.type_text, &counted))
+            (a.claim.result == RunResult::Pass).then(|| {
+                listing::judge_declaration(
+                    &d.axioms,
+                    d.sorry_in_statement,
+                    d.sorry_in_proof,
+                    &counted,
+                )
+            })
         })
         .collect();
     let ids = insert_declarations(tx, vid, declarations, &judgements).await?;
@@ -577,6 +587,8 @@ mod tests {
                 axioms: vec!["propext".into()],
                 docstring: None,
                 uses: vec!["True".into()],
+                sorry_in_statement: false,
+                sorry_in_proof: false,
             })
             .collect();
         let judgements = vec![None; rows.len()];
@@ -641,6 +653,8 @@ mod tests {
             axioms: vec![],
             docstring: None,
             uses: vec![],
+            sorry_in_statement: false,
+            sorry_in_proof: false,
         };
         let mut tx = pool.begin().await.unwrap();
         let did = insert_declarations(&mut tx, vid, std::slice::from_ref(&row), &[None])
@@ -744,6 +758,8 @@ mod tests {
             axioms: vec![],
             docstring: None,
             uses: vec![],
+            sorry_in_statement: false,
+            sorry_in_proof: false,
         }];
         let r = record(&mut tx, run, None, None, &a, &rows, &[])
             .await
@@ -842,6 +858,8 @@ mod tests {
             axioms: vec![],
             docstring: doc.map(String::from),
             uses: vec![],
+            sorry_in_statement: false,
+            sorry_in_proof: false,
         }
     }
 

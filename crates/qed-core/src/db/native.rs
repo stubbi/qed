@@ -812,11 +812,15 @@ mod tests {
             axioms: vec![],
             docstring: None,
             uses: vec![],
+            sorry_in_statement: false,
+            sorry_in_proof: false,
         };
         let dependent = DeclarationRow {
             name: "logic.dependent".into(),
             line: Some(2),
             uses: vec!["logic.proof".into(), "True".into()],
+            sorry_in_statement: false,
+            sorry_in_proof: false,
             ..theorem.clone()
         };
         let declarations = [theorem, dependent];

@@ -554,6 +554,12 @@ pub struct Listed {
     pub type_text: String,
     pub doc: Option<String>,
     pub uses: Vec<String>,
+    /// Its statement rests on `sorryAx`, through its type or a constant the type mentions.
+    #[serde(default)]
+    pub sorry_in_statement: bool,
+    /// Its own proof mentions `sorryAx`.
+    #[serde(default)]
+    pub sorry_in_proof: bool,
 }
 
 /// Names Lean generates for its own bookkeeping, which are checked but not listed. A part quoted
@@ -647,6 +653,8 @@ pub fn list(
             type_text: crate::pretty::type_text(export, i, binders.as_deref(), &run),
             doc: d.doc.clone(),
             uses: export.uses(i),
+            sorry_in_statement: export.statement_rests_on_sorry(i),
+            sorry_in_proof: export.proof_mentions_sorry(i),
         });
     }
     out.sort_by(|a, b| a.hashes.name.cmp(&b.hashes.name));
