@@ -51,19 +51,15 @@ async fn get_json(site: &App, path: &str, cookies: &str) -> (Resp, Value) {
     (r, v)
 }
 
-/// What QED's worker writes when a learner's file passes: a private verification whose
-/// attestation counts two kernels of different families, and the theorem with its axioms.
-async fn pass(
+/// What QED's worker writes when a file passes: a private verification whose attestation counts
+/// two kernels of different families, and the theorem with its axioms and exported type.
+async fn verify(
     pool: &sqlx::PgPool,
-    check: Uuid,
+    candidate: Uuid,
     theorem: &str,
     axioms: &[&str],
+    ty: &str,
 ) -> anyhow::Result<()> {
-    let candidate: Uuid =
-        sqlx::query_scalar("select candidate_id from learner_checks where id = $1")
-            .bind(check)
-            .fetch_one(pool)
-            .await?;
     let step = |idx: u32, name: &str, own: bool| {
         json!({
             "idx": idx, "name": format!("kernel:{name}"), "kind": "kernel", "command": [name],
@@ -74,7 +70,7 @@ async fn pass(
             "outputs": {"family": name, "own": own}
         })
     };
-    let digest = qed_core::sha256_hex(check.as_bytes());
+    let digest = qed_core::sha256_hex(candidate.as_bytes());
     let attestation = json!({
         "schema": qed_core::attestation::SCHEMA,
         "subject": {"kind": "source", "revision_sha256": digest, "toolchain": common::TOOLCHAIN,
@@ -106,10 +102,11 @@ async fn pass(
     .await?;
     sqlx::query(
         "insert into declarations (verification_id, name, kind, type_text, type_sha256, axioms)
-         values ($1, $2, 'theorem', '', '', $3)",
+         values ($1, $2, 'theorem', '', $3, $4)",
     )
     .bind(verification)
     .bind(theorem)
+    .bind(ty)
     .bind(axioms.iter().map(|a| a.to_string()).collect::<Vec<_>>())
     .execute(pool)
     .await?;
@@ -118,6 +115,53 @@ async fn pass(
         .execute(pool)
         .await?;
     Ok(())
+}
+
+async fn verified(pool: &sqlx::PgPool, candidate: Uuid) -> anyhow::Result<bool> {
+    let state: String = sqlx::query_scalar("select state from candidates where id = $1")
+        .bind(candidate)
+        .fetch_one(pool)
+        .await?;
+    Ok(state == "verified")
+}
+
+/// The worker verifies a check's file and the task's reference file (the statement with
+/// `sorry`). The learner's theorem has exported type `ty`; the reference's is `T`.
+async fn pass_as(
+    pool: &sqlx::PgPool,
+    check: Uuid,
+    theorem: &str,
+    axioms: &[&str],
+    ty: &str,
+) -> anyhow::Result<()> {
+    let (candidate, reference): (Uuid, Uuid) =
+        sqlx::query_as("select candidate_id, reference_id from learner_checks where id = $1")
+            .bind(check)
+            .fetch_one(pool)
+            .await?;
+    if reference != candidate && !verified(pool, reference).await? {
+        verify(pool, reference, theorem, &["sorryAx"], "T").await?;
+    }
+    if !verified(pool, candidate).await? {
+        verify(pool, candidate, theorem, axioms, ty).await?;
+    }
+    Ok(())
+}
+
+async fn pass(
+    pool: &sqlx::PgPool,
+    check: Uuid,
+    theorem: &str,
+    axioms: &[&str],
+) -> anyhow::Result<()> {
+    pass_as(pool, check, theorem, axioms, "T").await
+}
+
+fn id_of(r: &Resp) -> anyhow::Result<Uuid> {
+    Ok(serde_json::from_str::<Value>(&r.body)?["id"]
+        .as_str()
+        .unwrap_or("")
+        .parse()?)
 }
 
 /// A signed-in session for a new account, as the workspace's token sign-in gives one.
@@ -258,10 +302,7 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
     let guest = cookie(&sent, "__Host-qed-learner").expect("a guest cookie");
     let set = sent.headers[header::SET_COOKIE].to_str()?;
     assert!(set.contains("HttpOnly") && set.contains("Secure") && set.contains("SameSite=Lax"));
-    let id: Uuid = serde_json::from_str::<Value>(&sent.body)?["id"]
-        .as_str()
-        .unwrap_or("")
-        .parse()?;
+    let id = id_of(&sent)?;
 
     // The file QED checks has the course's statement with the proof under it.
     let source: String = sqlx::query_scalar(
@@ -296,13 +337,83 @@ async fn a_guest_checks_proofs_and_keeps_them_after_signing_in() -> anyhow::Resu
         &[("task", "1.2.2"), ("proof", "  sorry")],
     )
     .await;
-    let sorry_id: Uuid = serde_json::from_str::<Value>(&sorry.body)?["id"]
-        .as_str()
-        .unwrap_or("")
-        .parse()?;
+    let sorry_id = id_of(&sorry)?;
     pass(&db.pool, sorry_id, "add_zero'", &["sorryAx"]).await?;
     let (_, s) = get_json(&site, &format!("{COURSE}/checks/{sorry_id}"), &guest).await;
     assert_eq!(s["outcome"], "sorry", "{s}");
+
+    // A file that declares the theorem with another statement does not count, even when it
+    // builds and passes every kernel.
+    let escape = "  exact sorry\ntheorem other : True := trivial";
+    let changed = post(
+        &site,
+        &format!("{COURSE}/checks"),
+        &guest,
+        &[("task", "1.2.3"), ("proof", escape)],
+    )
+    .await;
+    let changed_id = id_of(&changed)?;
+    let (_, waiting) = get_json(&site, &format!("{COURSE}/checks/{changed_id}"), &guest).await;
+    assert_ne!(
+        waiting["state"], "done",
+        "the check waits for the task's reference"
+    );
+    pass_as(&db.pool, changed_id, "succ_add'", &[], "U").await?;
+    let (_, c) = get_json(&site, &format!("{COURSE}/checks/{changed_id}"), &guest).await;
+    assert_eq!(c["outcome"], "changed", "{c}");
+
+    // A draft whose every attempt faulted is queued again when someone sends it.
+    let again = post(
+        &site,
+        &format!("{COURSE}/checks"),
+        &guest,
+        &[("task", "1.2.3"), ("proof", "  omega")],
+    )
+    .await;
+    let candidate: Uuid =
+        sqlx::query_scalar("select candidate_id from learner_checks where id = $1")
+            .bind(id_of(&again)?)
+            .fetch_one(&db.pool)
+            .await?;
+    sqlx::query("update candidates set state = 'fault' where id = $1")
+        .bind(candidate)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("update jobs set state = 'done', attempts = 5 where idempotency_key = $1")
+        .bind(format!("verify:{candidate}:native"))
+        .execute(&db.pool)
+        .await?;
+    post(
+        &site,
+        &format!("{COURSE}/checks"),
+        &guest,
+        &[("task", "1.2.3"), ("proof", "  omega")],
+    )
+    .await;
+    let (state, job): (String, String) = sqlx::query_as(
+        "select c.state, j.state from candidates c, jobs j
+         where c.id = $1 and j.idempotency_key = 'verify:' || $1 || ':native'",
+    )
+    .bind(candidate)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!((state.as_str(), job.as_str()), ("queued", "queued"));
+
+    // Without the script, errors are pages.
+    let page = site
+        .req(
+            "POST",
+            &format!("{COURSE}/checks"),
+            &[FORM, ("origin", "https://example.test")],
+            Some("task=1.2.1&proof=rfl"),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::FORBIDDEN);
+    assert!(
+        page.headers[header::CONTENT_TYPE]
+            .to_str()?
+            .starts_with("text/html")
+    );
 
     let watched = post(
         &site,
@@ -414,11 +525,7 @@ async fn a_finished_course_gives_a_certificate_and_a_badge() -> anyhow::Result<(
         &[("task", "0.1.1"), ("proof", "  rfl")],
     )
     .await;
-    let id: Uuid = serde_json::from_str::<Value>(&sent.body)?["id"]
-        .as_str()
-        .unwrap_or("")
-        .parse()?;
-    pass(&db.pool, id, "two_add_two", &[]).await?;
+    pass(&db.pool, id_of(&sent)?, "two_add_two", &[]).await?;
 
     // The quiz still stands between the tasks and the certificate.
     let wrong = post(
@@ -428,7 +535,23 @@ async fn a_finished_course_gives_a_certificate_and_a_badge() -> anyhow::Result<(
         &[("module", "0"), ("answers", "1")],
     )
     .await;
-    assert_eq!(serde_json::from_str::<Value>(&wrong.body)?["passed"], false);
+    let wrong: Value = serde_json::from_str(&wrong.body)?;
+    assert_eq!(wrong["passed"], false);
+    assert!(
+        wrong["results"][0].get("answer").is_none(),
+        "a wrong try does not give the answer away"
+    );
+    assert_eq!(wrong["results"][0]["explanation"], "");
+    let form = site
+        .req(
+            "POST",
+            &format!("{COURSE}/quiz"),
+            &[FORM, ORIGIN, ("cookie", &session)],
+            Some("module=0&q1=1"),
+        )
+        .await;
+    assert_eq!(form.status, StatusCode::OK);
+    assert!(form.body.contains("Not passed yet"));
     let not_yet = post(
         &site,
         &format!("{COURSE}/certificate"),
@@ -534,6 +657,14 @@ async fn a_finished_course_gives_a_certificate_and_a_badge() -> anyhow::Result<(
             .starts_with("/auth?next=")
     );
 
+    // A task whose statement changed is solved again.
+    let edited = SMALL.replace("2 + 2 = 4 := by", "2 + 2 = 4 ∧ True := by");
+    let site2 = common::app_seeded(&db.pool, |st| {
+        st.course = Arc::new(qed_web::course::Course::parse(&edited).expect("the edited course"));
+    })
+    .await;
+    let (_, p) = get_json(&site2, &format!("{COURSE}/progress"), &session).await;
+    assert_eq!(p["solved"], json!([]), "{p}");
     db.drop().await;
     Ok(())
 }

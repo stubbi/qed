@@ -8,7 +8,8 @@
     <p class="lr-label">Task {{ task }}</p>
     <h1>{{ title }}</h1>
     {%- if state != "done" %}
-    <p class="lr-lead" role="status"><span class="lr-ld" aria-hidden="true"></span> QED is checking your proof{% if !step.is_empty() %}: {{ step }}{% endif %}. This page reloads every few seconds.</p>
+    <p class="lr-lead" role="status"><span class="lr-ld" aria-hidden="true"></span> QED is checking your proof{% if !step.is_empty() %}: {{ step }}{% endif %}. A check takes a minute or two.</p>
+    <p class="lr-cta"><a class="xp-btn solid" href="{{ again }}">Look again</a></p>
     {%- else if outcome == "solved" %}
     <p class="lr-lead lr-ok" role="status"><span class="lr-sq done" aria-hidden="true"></span> Solved. {{ detail }}</p>
     {%- else %}

@@ -61,12 +61,18 @@ Put `qedsquare.com/learn/1.2` in a video's description and on its end screen; th
 ## What counts as solved
 
 QED checks the file as a private native draft (docs/native-projects.md) owned by
-`agent:qed-learn`. A task is solved when the theorem is `verified`: the file built, every kernel
-QED counts for the toolchain accepted it, and it uses only `propext`, `Classical.choice` and
-`Quot.sound`. The page reports `sorry`, other axioms, a missing theorem and Lean's first error,
-with line numbers counted from the learner's first line. Faults are retried by the worker; the
-check waits meanwhile. Learners' proofs are never published.
+`agent:qed-learn`, and once per task the reference file: the same statement with `sorry`. A task
+is solved when the theorem is `verified` and has the reference theorem's exported type: the file
+built, every kernel QED counts for the toolchain accepted it, it uses only `propext`,
+`Classical.choice` and `Quot.sound`, and its statement is the task's. The type is compared
+because text under the statement can end the proof and declare anything after it. A solution
+counts for the version of the task it solved: editing a task's preamble or statement asks for it
+again. The page reports `sorry`, other axioms, a missing theorem and Lean's first error,
+with line numbers counted from the learner's first line. Faults are retried by the worker and the
+check waits meanwhile; a draft whose every attempt faulted is queued again when someone sends it.
+Learners' proofs are never published.
 
 ## Limits
 
-60 checks an hour per address; proofs up to 16 kB. A guest's cookie lasts 400 days.
+60 checks an hour per address, and 20 new guests; proofs up to 16 kB. A guest's cookie lasts
+400 days. Every form works without the script: errors and quiz results come back as pages.

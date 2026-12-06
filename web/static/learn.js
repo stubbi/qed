@@ -298,7 +298,7 @@
           var why = $("[data-why]", sets[i]);
           why.hidden = false;
           why.className = "lr-small " + (r.right ? "lr-ok" : "lr-bad");
-          why.textContent = (r.right ? "Right. " : "Not quite. ") + r.explanation;
+          why.textContent = r.right ? "Right. " + r.explanation : "Not right yet. Try another answer.";
         });
         $("[data-quiz-result]", form).textContent = j.passed ? "Passed. Every answer is right." : "Not passed yet. Change your answers and check again.";
         if (j.passed && progress.quizzes.indexOf(j.module) < 0) progress.quizzes.push(j.module);

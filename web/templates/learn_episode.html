@@ -61,6 +61,7 @@
           <h2 id="lr-quiz">Quiz for module {{ quiz_module }}</h2>
           <p class="lr-p">Answer every question correctly to pass. You can try as often as you like.</p>
           <form method="post" action="{{ base }}/quiz" data-quiz="{{ quiz_module }}">
+            <input type="hidden" name="module" value="{{ quiz_module }}">
             {%- for q in quiz %}
             <fieldset data-q="{{ q.n }}"><legend>{{ q.n }}. {{ q.prompt }}</legend>
               {%- if !q.code.is_empty() %}<pre>{{ q.code }}</pre>{% endif %}
@@ -72,7 +73,6 @@
             {%- endfor %}
             <button class="xp-btn solid" type="submit">Check answers</button>
             <p role="status" data-quiz-result></p>
-            <noscript><p class="lr-small">The quiz needs JavaScript.</p></noscript>
           </form>
         </section>
         {%- endif %}

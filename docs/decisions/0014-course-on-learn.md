@@ -20,7 +20,9 @@ used for single files, is not used (AGENTS.md, Checking).
 statement into one Lean file and queues it with `native::enqueue`, owned by the identity
 `agent:qed-learn`. The worker verifies it like any draft: a sandboxed build, the export, every
 counted kernel and the axiom check. The site reads the outcome from the private verification and
-the declarations it recorded. A task is solved only when the theorem's judgement is `verified`;
+the declarations it recorded. With each check it also queues the task's reference file, the
+statement with `sorry`, which identical requests share. A task is solved only when the theorem has
+the reference theorem's exported type and its judgement is `verified`;
 `sorry`, an extra axiom, a missing theorem, a failed build and a fault are reported as such.
 Identical files share one draft, so a common proof is checked once. Learners' proofs are not
 published to the registry. The site writes no verdict: it reads them.

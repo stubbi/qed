@@ -7,6 +7,8 @@
 //! revision. Everyone takes the core modules and the final project, which earn the certificate;
 //! optional modules earn badges of their own.
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 
 /// The course definition QED serves.
@@ -27,6 +29,10 @@ pub struct Course {
     pub certificate: CertificateRule,
     pub modules: Vec<Module>,
     pub episodes: Vec<Episode>,
+    /// Each task's ID to the SHA-256 of its preamble and statement: a solution counts for that
+    /// text only, so a task changed later is solved again.
+    #[serde(skip)]
+    statements: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -158,9 +164,23 @@ impl Course {
     }
 
     pub fn parse(json: &str) -> Result<Course, Invalid> {
-        let c: Course = serde_json::from_str(json).map_err(|e| Invalid(e.to_string()))?;
+        let mut c: Course = serde_json::from_str(json).map_err(|e| Invalid(e.to_string()))?;
         c.validate()?;
+        for e in &c.episodes {
+            for (i, t) in e.tasks.iter().enumerate() {
+                let text = format!("{}\n{}", t.preamble.trim(), t.statement.trim());
+                c.statements.insert(
+                    format!("{}.{}", e.code, i + 1),
+                    crate::util::sha256_hex(text.as_bytes()),
+                );
+            }
+        }
         Ok(c)
+    }
+
+    /// Each task's ID to the SHA-256 of its current preamble and statement.
+    pub fn statements(&self) -> &BTreeMap<String, String> {
+        &self.statements
     }
 
     fn validate(&self) -> Result<(), Invalid> {
@@ -325,6 +345,12 @@ impl Course {
 
     pub fn part(&self, id: &str) -> Option<Part> {
         self.parts().into_iter().find(|p| p.id == id)
+    }
+
+    /// The file QED checks first for every task: the statement with `sorry`, whose theorem has
+    /// the type a learner's must have.
+    pub fn reference(&self, e: &Episode, n: usize, task: &Task) -> String {
+        self.source(e, n, task, "  sorry")
     }
 
     /// The Lean file QED checks for a learner's `proof` of `task`.

@@ -169,13 +169,85 @@ fn wants_json(headers: &HeaderMap) -> bool {
         .is_some_and(|a| a.contains("application/json"))
 }
 
-fn json_error(status: StatusCode, code: &str, message: &str, next: &str) -> Response {
-    private(
-        (
-            status,
-            axum::Json(json!({"error": code, "message": message, "next": next})),
-        )
-            .into_response(),
+#[derive(Template)]
+#[template(path = "learn_message.html")]
+pub struct MessagePage {
+    pub meta: Meta,
+    pub chrome: Chrome,
+    pub title: String,
+    pub message: String,
+    pub back: (String, String),
+    /// For a quiz: each question, whether the answer was right, and why when it was.
+    pub items: Vec<(String, bool, String)>,
+}
+
+fn message_page(
+    st: &AppState,
+    status: StatusCode,
+    title: &str,
+    message: &str,
+    items: Vec<(String, bool, String)>,
+) -> Response {
+    let page = MessagePage {
+        meta: Meta::new(st, &base(st), title, message).noindex(),
+        chrome: Chrome::new(st, "learn", vec![]),
+        title: title.to_string(),
+        message: message.to_string(),
+        back: (base(st), st.course.title.clone()),
+        items,
+    };
+    private(html_status(&page, Some("noindex"), status))
+}
+
+/// An error as the caller wants it: JSON with a code, a message and what to do next for the
+/// script, a page saying the same for a form sent without it.
+fn fail(
+    st: &AppState,
+    headers: &HeaderMap,
+    status: StatusCode,
+    code: &str,
+    message: &str,
+    next: &str,
+) -> Response {
+    if wants_json(headers) {
+        return private(
+            (
+                status,
+                axum::Json(json!({"error": code, "message": message, "next": next})),
+            )
+                .into_response(),
+        );
+    }
+    message_page(st, status, message, next, vec![])
+}
+
+/// Guests made from one address in an hour. A browser with a guest or session cookie makes none.
+const GUESTS: ratelimit::Limit = ratelimit::Limit {
+    name: "learn-guests",
+    limit: 20,
+    window: 3600,
+};
+
+/// Whether this request may make a new guest.
+fn may_add_guest(st: &AppState, headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> bool {
+    if guest_secret(st, headers).is_some() || crate::workspace::cookie_digest(st, headers).is_some()
+    {
+        return true;
+    }
+    let ip = client_ip(headers, peer, st.cfg.trust_proxy);
+    st.limiter
+        .hit(GUESTS, &format!("learn-guests:{ip}"))
+        .allowed
+}
+
+fn too_many_guests(st: &AppState, headers: &HeaderMap) -> Response {
+    fail(
+        st,
+        headers,
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited",
+        "Too many new visitors from this address in the past hour.",
+        "Try again later, or sign in.",
     )
 }
 
@@ -654,7 +726,9 @@ pub async fn progress(
     headers: HeaderMap,
 ) -> Response {
     if slug != st.course.slug {
-        return json_error(
+        return fail(
+            &st,
+            &headers,
             StatusCode::NOT_FOUND,
             "not_found",
             "No such course.",
@@ -663,13 +737,21 @@ pub async fn progress(
     }
     let l = match learner(&st, &headers, false).await {
         Ok(l) => l,
-        Err(e) => return db_error(e),
+        Err(e) => return db_error(&st, &headers, e),
     };
     let p = match &l {
         Some(l) => {
-            match learn::progress(&st.db, st.blobs.as_deref(), l.id, &st.course.slug).await {
+            match learn::progress(
+                &st.db,
+                st.blobs.as_deref(),
+                l.id,
+                &st.course.slug,
+                st.course.statements(),
+            )
+            .await
+            {
                 Ok(p) => p,
-                Err(e) => return db_error(e),
+                Err(e) => return db_error(&st, &headers, e),
             }
         }
         None => Progress::default(),
@@ -681,9 +763,11 @@ pub async fn progress(
     }
 }
 
-fn db_error(e: sqlx::Error) -> Response {
+fn db_error(st: &AppState, headers: &HeaderMap, e: sqlx::Error) -> Response {
     tracing::warn!(error = %e, "learn: database error");
-    json_error(
+    fail(
+        st,
+        headers,
         StatusCode::SERVICE_UNAVAILABLE,
         "unavailable",
         "QED could not reach its database.",
@@ -702,11 +786,14 @@ pub struct WatchedForm {
 pub async fn watched(
     State(st): State<Shared>,
     Path(slug): Path<String>,
+    Peer(peer): Peer,
     headers: HeaderMap,
     Form(f): Form<WatchedForm>,
 ) -> Response {
     if verify_origin(&st, &headers).is_err() {
-        return json_error(
+        return fail(
+            &st,
+            &headers,
             StatusCode::FORBIDDEN,
             "invalid_origin",
             "This form did not come from qedsquare.com.",
@@ -714,7 +801,9 @@ pub async fn watched(
         );
     }
     if slug != st.course.slug || st.course.episode(&f.episode).is_none() {
-        return json_error(
+        return fail(
+            &st,
+            &headers,
             StatusCode::NOT_FOUND,
             "not_found",
             "No such episode.",
@@ -722,13 +811,16 @@ pub async fn watched(
         );
     }
     let on = f.watched != "0";
+    if on && !may_add_guest(&st, &headers, peer) {
+        return too_many_guests(&st, &headers);
+    }
     let l = match learner(&st, &headers, on).await {
         Ok(Some(l)) => l,
         Ok(None) => return private(StatusCode::NO_CONTENT.into_response()),
-        Err(e) => return db_error(e),
+        Err(e) => return db_error(&st, &headers, e),
     };
     if let Err(e) = learn::set_watched(&st.db, l.id, &st.course.slug, &f.episode, on).await {
-        return db_error(e);
+        return db_error(&st, &headers, e);
     }
     let r = if wants_json(&headers) {
         axum::Json(json!({"episode": f.episode, "watched": on})).into_response()
@@ -753,7 +845,9 @@ pub async fn submit(
     Form(f): Form<CheckForm>,
 ) -> Response {
     if verify_origin(&st, &headers).is_err() {
-        return json_error(
+        return fail(
+            &st,
+            &headers,
             StatusCode::FORBIDDEN,
             "invalid_origin",
             "This form did not come from qedsquare.com.",
@@ -762,7 +856,9 @@ pub async fn submit(
     }
     let c = &st.course;
     let Some((e, n, task)) = (slug == c.slug).then(|| c.task(&f.task)).flatten() else {
-        return json_error(
+        return fail(
+            &st,
+            &headers,
             StatusCode::NOT_FOUND,
             "not_found",
             "No such task.",
@@ -773,7 +869,9 @@ pub async fn submit(
         .filter(|_| f.proof.contains(&format!("theorem {} ", task.theorem)))
         .unwrap_or_else(|| f.proof.clone());
     if proof.trim().is_empty() || proof.len() > course::MAX_PROOF || proof.contains('\0') {
-        return json_error(
+        return fail(
+            &st,
+            &headers,
             StatusCode::BAD_REQUEST,
             "bad_proof",
             "The proof is empty or longer than 16 kB.",
@@ -782,30 +880,39 @@ pub async fn submit(
     }
     let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
     if !st.limiter.hit(CHECKS, &format!("learn:{ip}")).allowed {
-        return json_error(
+        return fail(
+            &st,
+            &headers,
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
             "That's 60 checks from here in the past hour.",
             "Try again later, or use the Lean playground meanwhile.",
         );
     }
+    if !may_add_guest(&st, &headers, peer) {
+        return too_many_guests(&st, &headers);
+    }
     let l = match learner(&st, &headers, true).await {
         Ok(Some(l)) => l,
         Ok(None) => {
-            return json_error(
+            return fail(
+                &st,
+                &headers,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
                 "QED could not keep track of this browser.",
                 "Allow cookies for qedsquare.com, or sign in.",
             );
         }
-        Err(err) => return db_error(err),
+        Err(err) => return db_error(&st, &headers, err),
     };
     let source = c.source(e, n, task, &proof);
     let revision = match qed_source::Revision::new(c.toolchain.clone(), source, None) {
         Ok(r) => r,
         Err(err) => {
-            return json_error(
+            return fail(
+                &st,
+                &headers,
                 StatusCode::BAD_REQUEST,
                 "bad_proof",
                 &format!("QED could not take this proof: {err}."),
@@ -813,17 +920,50 @@ pub async fn submit(
             );
         }
     };
+    let reference = match qed_source::Revision::new(
+        c.toolchain.clone(),
+        c.reference(e, n, task),
+        None,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::error!(error = %err, task = %f.task, "learn: the task's own file is not a revision");
+            return fail(
+                &st,
+                &headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "QED cannot check this task right now.",
+                "Try another task, or come back later.",
+            );
+        }
+    };
+    let Some(statement) = c.statements().get(&f.task) else {
+        return fail(
+            &st,
+            &headers,
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "No such task.",
+            "Open the episode's page and pick a task there.",
+        );
+    };
     let submission = learn::Submission {
         course: &c.slug,
         task: &f.task,
         theorem: &task.theorem,
+        statement_sha256: statement,
         revision: &revision,
+        reference: &reference,
         proof_line: c.proof_line(e, n, task),
     };
     let id = match learn::submit(&st.db, l.id, &submission).await {
         Ok(id) => id,
         Err(learn::Error::Native(qed_core::db::native::Error::UnsupportedToolchain)) => {
-            return json_error(
+            tracing::error!(toolchain = %c.toolchain, "learn: QED has no environment for the course's toolchain");
+            return fail(
+                &st,
+                &headers,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
                 "QED cannot check this course's Lean version right now.",
@@ -831,8 +971,10 @@ pub async fn submit(
             );
         }
         Err(err) => {
-            tracing::warn!(error = %err, "learn: could not queue a check");
-            return json_error(
+            tracing::error!(error = %err, "learn: could not queue a check");
+            return fail(
+                &st,
+                &headers,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
                 "QED could not queue the check.",
@@ -877,6 +1019,8 @@ pub struct CheckPage {
     pub detail: String,
     pub step: String,
     pub log: Option<i64>,
+    /// This page, to look again while the check runs.
+    pub again: String,
 }
 
 /// `GET /learn/{course}/checks/{id}`: a check, as JSON for the script or as a page that reloads
@@ -889,26 +1033,30 @@ pub async fn check(
     let l = match learner(&st, &headers, false).await {
         Ok(Some(l)) if slug == st.course.slug => l,
         Ok(_) => {
-            return json_error(
+            return fail(
+                &st,
+                &headers,
                 StatusCode::NOT_FOUND,
                 "not_found",
                 "This browser has no such check.",
                 "Checks belong to the browser or account that sent them.",
             );
         }
-        Err(e) => return db_error(e),
+        Err(e) => return db_error(&st, &headers, e),
     };
     let c = match learn::check(&st.db, st.blobs.as_deref(), l.id, id).await {
         Ok(Some(c)) => c,
         Ok(None) => {
-            return json_error(
+            return fail(
+                &st,
+                &headers,
                 StatusCode::NOT_FOUND,
                 "not_found",
                 "This browser has no such check.",
                 "Checks belong to the browser or account that sent them.",
             );
         }
-        Err(e) => return db_error(e),
+        Err(e) => return db_error(&st, &headers, e),
     };
     if wants_json(&headers) {
         return with_guest(&st, axum::Json(check_json(&st, &c)).into_response(), &l);
@@ -932,76 +1080,109 @@ pub async fn check(
         detail: c.detail.clone().unwrap_or_default(),
         step: c.step.clone().unwrap_or_default(),
         log: c.log_seq,
+        again: format!("{}/checks/{id}", base(&st)),
     };
-    let mut r = private(html_status(&page, Some("noindex"), StatusCode::OK));
-    if c.state != "done" {
-        r.headers_mut()
-            .insert("refresh", HeaderValue::from_static("5"));
-    }
-    r
+    private(html_status(&page, Some("noindex"), StatusCode::OK))
 }
 
-#[derive(Deserialize)]
-pub struct QuizForm {
-    module: String,
-    /// The chosen option of each question, in order, as `0,2,1`.
-    answers: String,
-}
-
-/// `POST /learn/{course}/quiz`: answer a module's quiz. Every answer must be right to pass.
+/// `POST /learn/{course}/quiz`: answer a module's quiz, from the script as `module` and
+/// `answers` (`0,2,1`) or from the form as `module` and `q1`, `q2`, …. Every answer must be
+/// right to pass. A wrong answer is marked wrong without saying which option is right.
 pub async fn quiz(
     State(st): State<Shared>,
     Path(slug): Path<String>,
+    Peer(peer): Peer,
     headers: HeaderMap,
-    Form(f): Form<QuizForm>,
+    Form(fields): Form<Vec<(String, String)>>,
 ) -> Response {
     if verify_origin(&st, &headers).is_err() {
-        return json_error(
+        return fail(
+            &st,
+            &headers,
             StatusCode::FORBIDDEN,
             "invalid_origin",
             "This form did not come from qedsquare.com.",
             "Open the episode's page and try again.",
         );
     }
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
     let Some(m) = (slug == st.course.slug)
-        .then(|| st.course.module(&f.module))
+        .then(|| st.course.module(field("module").unwrap_or("")))
         .flatten()
         .filter(|m| !m.quiz.is_empty())
     else {
-        return json_error(
+        return fail(
+            &st,
+            &headers,
             StatusCode::NOT_FOUND,
             "not_found",
             "No such quiz.",
             "Quizzes close each module.",
         );
     };
-    let answers: Vec<Option<usize>> = f
-        .answers
-        .split(',')
-        .map(|a| a.trim().parse().ok())
-        .collect();
-    let results: Vec<serde_json::Value> = m
+    let answers: Vec<Option<usize>> = match field("answers") {
+        Some(a) => a.split(',').map(|a| a.trim().parse().ok()).collect(),
+        None => (1..=m.quiz.len())
+            .map(|n| field(&format!("q{n}")).and_then(|a| a.trim().parse().ok()))
+            .collect(),
+    };
+    let right: Vec<bool> = m
         .quiz
         .iter()
         .enumerate()
-        .map(|(i, q)| {
-            let right = answers.get(i).copied().flatten() == Some(q.answer);
-            json!({"right": right, "answer": q.answer, "explanation": q.explanation})
-        })
+        .map(|(i, q)| answers.get(i).copied().flatten() == Some(q.answer))
         .collect();
-    let passed = results.iter().all(|r| r["right"] == true);
+    let passed = right.iter().all(|r| *r);
+    if passed && !may_add_guest(&st, &headers, peer) {
+        return too_many_guests(&st, &headers);
+    }
     let l = match learner(&st, &headers, passed).await {
         Ok(l) => l,
-        Err(e) => return db_error(e),
+        Err(e) => return db_error(&st, &headers, e),
     };
     if passed
         && let Some(l) = &l
         && let Err(e) = learn::pass_quiz(&st.db, l.id, &st.course.slug, &m.id).await
     {
-        return db_error(e);
+        return db_error(&st, &headers, e);
     }
-    let r =
-        axum::Json(json!({"module": m.id, "passed": passed, "results": results})).into_response();
+    let why = |i: usize| -> String {
+        if right[i] {
+            m.quiz[i].explanation.clone()
+        } else {
+            String::new()
+        }
+    };
+    let r = if wants_json(&headers) {
+        let results: Vec<serde_json::Value> = (0..m.quiz.len())
+            .map(|i| json!({"right": right[i], "explanation": why(i)}))
+            .collect();
+        axum::Json(json!({"module": m.id, "passed": passed, "results": results})).into_response()
+    } else {
+        let items = m
+            .quiz
+            .iter()
+            .enumerate()
+            .map(|(i, q)| (q.prompt.clone(), right[i], why(i)))
+            .collect();
+        let (title, message) = if passed {
+            (
+                "Quiz passed",
+                "Every answer is right. It counts toward the certificate.",
+            )
+        } else {
+            (
+                "Not passed yet",
+                "Go back, change the answers marked wrong and send the quiz again.",
+            )
+        };
+        message_page(&st, StatusCode::OK, title, message, items)
+    };
     match &l {
         Some(l) => with_guest(&st, r, l),
         None => private(r),

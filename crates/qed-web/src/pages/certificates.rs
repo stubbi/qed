@@ -121,9 +121,13 @@ async fn claim_page(st: &AppState, headers: &HeaderMap, error: Option<String>) -
         Err(e) => return PageError::Db(e).render(st, &format!("{base}/certificate")),
     };
     let progress = match &l {
-        Some(l) => learn::progress(&st.db, st.blobs.as_deref(), l.id, &c.slug)
-            .await
-            .unwrap_or_default(),
+        Some(l) => {
+            match learn::progress(&st.db, st.blobs.as_deref(), l.id, &c.slug, c.statements()).await
+            {
+                Ok(p) => p,
+                Err(e) => return PageError::Db(e).render(st, &format!("{base}/certificate")),
+            }
+        }
         None => Default::default(),
     };
     let account = l.as_ref().and_then(|l| l.account.as_ref());
@@ -297,10 +301,11 @@ pub async fn claim_post(
     let Some(account) = l.account.as_ref() else {
         return Redirect::to(&format!("/auth?next={path}")).into_response();
     };
-    let progress = match learn::progress(&st.db, st.blobs.as_deref(), l.id, &c.slug).await {
-        Ok(p) => p,
-        Err(e) => return PageError::Db(e).render(&st, &path),
-    };
+    let progress =
+        match learn::progress(&st.db, st.blobs.as_deref(), l.id, &c.slug, c.statements()).await {
+            Ok(p) => p,
+            Err(e) => return PageError::Db(e).render(&st, &path),
+        };
     let complete = part.tasks.iter().all(|t| progress.solved.contains_key(t))
         && part.quizzes.iter().all(|q| progress.quizzes.contains(q))
         && !part.tasks.is_empty();
@@ -315,7 +320,7 @@ pub async fn claim_post(
         )
         .await;
     }
-    let solved = match learn::solved(&st.db, l.id, &c.slug).await {
+    let solved = match learn::solved(&st.db, l.id, &c.slug, c.statements()).await {
         Ok(s) => s,
         Err(e) => return PageError::Db(e).render(&st, &path),
     };
@@ -586,15 +591,16 @@ async fn image(st: Shared, id: &str) -> Response {
         cert.holder,
         cert.revoked_at.is_some()
     );
-    let svg = crate::og::certificate_svg(
-        &cert.holder,
-        &course_name,
-        &scope(c, &cert.part),
-        &format!("{} of {}", cert.solved, cert.total),
-        &util::lean_version(&c.toolchain),
-        &util::day(&cert.issued_at),
-        &display_id(&cert.id),
-    );
+    let svg = crate::og::certificate_svg(&crate::og::CertCard {
+        holder: &cert.holder,
+        course: &course_name,
+        scope: &scope(c, &cert.part),
+        solved: &format!("{} of {}", cert.solved, cert.total),
+        lean: &util::lean_version(&c.toolchain),
+        issued: &util::day(&cert.issued_at),
+        id: &display_id(&cert.id),
+        revoked: cert.revoked_at.is_some(),
+    });
     crate::og::cached_png(&st, &key, &svg, 3600)
 }
 

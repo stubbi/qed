@@ -268,16 +268,31 @@ pub fn episode_svg(course: &str, code: &str, title: &str, outcome: &str) -> Stri
     ))
 }
 
+/// What a certificate's card shows.
+pub struct CertCard<'a> {
+    pub holder: &'a str,
+    pub course: &'a str,
+    pub scope: &'a str,
+    /// Such as `41 of 41`.
+    pub solved: &'a str,
+    pub lean: &'a str,
+    pub issued: &'a str,
+    pub id: &'a str,
+    pub revoked: bool,
+}
+
 /// A certificate's card, laid out like the certificate itself.
-pub fn certificate_svg(
-    holder: &str,
-    course: &str,
-    scope: &str,
-    solved: &str,
-    lean: &str,
-    issued: &str,
-    id: &str,
-) -> String {
+pub fn certificate_svg(card: &CertCard<'_>) -> String {
+    let CertCard {
+        holder,
+        course,
+        scope,
+        solved,
+        lean,
+        issued,
+        id,
+        revoked,
+    } = *card;
     let size = match holder.chars().count() {
         0..=22 => 84.0,
         23..=32 => 62.0,
@@ -306,6 +321,16 @@ pub fn certificate_svg(
         d = cell(600.0, "ISSUED", issued),
         e = cell(860.0, "CHECK IT AT", "qedsquare.com"),
     ))
+    .replace(
+        "</svg>",
+        &if revoked {
+            format!(
+                r#"<text x="1120" y="232" text-anchor="end" font-family="IBM Plex Sans" font-weight="600" font-size="30" fill="{BAD}" letter-spacing="3">REVOKED</text></svg>"#
+            )
+        } else {
+            "</svg>".to_string()
+        },
+    )
 }
 
 /// A PNG of `svg` from the cache, rendered once per key.
@@ -500,16 +525,18 @@ mod tests {
         );
         assert!(e.contains("EPISODE 1.2"));
         assert!(render(&e, 1200, 630).is_some());
-        let c = certificate_svg(
-            "Noor Haddad",
-            "Lean 4 from Scratch",
-            "Modules 0 to 5",
-            "41 of 41",
-            "Lean 4.36.0",
-            "6 Dec 2026",
-            "C7K3-M9P2",
-        );
+        let c = certificate_svg(&CertCard {
+            holder: "Noor Haddad",
+            course: "Lean 4 from Scratch",
+            scope: "Modules 0 to 5",
+            solved: "41 of 41",
+            lean: "Lean 4.36.0",
+            issued: "6 Dec 2026",
+            id: "C7K3-M9P2",
+            revoked: false,
+        });
         assert!(c.contains("C7K3-M9P2") && c.contains("Noor Haddad"));
+        assert!(!c.contains("REVOKED"));
         assert!(render(&c, 1200, 630).is_some());
     }
 
