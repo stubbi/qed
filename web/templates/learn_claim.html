@@ -1,0 +1,49 @@
+{% extends "layout.html" %}
+{% block body_class %}learn-page{% endblock %}
+{% block body %}
+<div id="qed-learn" class="qa-doc">
+  <a class="qa-skip" href="#main">Skip to content</a>
+  {% include "parts/document_header.html" %}
+  <main id="main" tabindex="-1" class="qa-gutter lr-narrow">
+    <p class="lr-label"><a href="{{ base }}">{{ title }}</a></p>
+    <h1>Your certificate</h1>
+    {%- if let Some(e) = error %}<p class="lr-error" role="alert">{{ e }}</p>{% endif %}
+    {%- if !open %}
+    <p class="lr-lead">Certificates open when every episode of the course is out. Tasks you solve now count toward yours.</p>
+    {%- else if !signed_in %}
+    <p class="lr-lead">A certificate belongs to a QED account, so that it has a page of its own and can show on your profile. Sign in to see what you have left and to claim it. Progress saved in this browser moves to your account.</p>
+    <p class="lr-cta"><a class="xp-btn solid" href="/auth?next={{ base }}/certificate">Sign in to claim it</a></p>
+    {%- else %}
+    <p class="lr-lead">Signed in as @{{ handle }}. A certificate lists the tasks you solved and links to QED's record of each check.</p>
+    {%- endif %}
+
+    {%- for p in parts %}
+    <section class="lr-card lr-part" aria-labelledby="lr-p-{{ p.id }}">
+      <h2 id="lr-p-{{ p.id }}">{{ p.name }}</h2>
+      <p class="lr-small">{{ p.scope }}</p>
+      <p class="lr-count"><b>{{ p.solved }} of {{ p.tasks }}</b> tasks solved{% if !p.quizzes_left.is_empty() %} · quizzes left: {% for q in p.quizzes_left %}{% if !loop.first %}, {% endif %}module {{ q }}{% endfor %}{% endif %}</p>
+      {%- if let Some(href) = p.issued %}
+      <p><a class="xp-btn" href="{{ href }}">View your certificate</a></p>
+      {%- else if p.complete && open && signed_in %}
+      <form method="post" action="{{ base }}/certificate" class="lr-claim">
+        <input type="hidden" name="part" value="{{ p.id }}">
+        <label for="lr-h-{{ p.id }}">Name on the certificate</label>
+        <input id="lr-h-{{ p.id }}" name="holder" value="{{ holder }}" maxlength="120" required autocomplete="name">
+        <fieldset><legend>How you did the work</legend>
+          <label><input type="radio" name="ai_use" value="none" required> I wrote these proofs without AI tools.</label>
+          <label><input type="radio" name="ai_use" value="some"> I used AI tools for some of these proofs.</label>
+          <p class="lr-small">The certificate shows your answer as your own statement. QED checks the proofs, not how you wrote them.</p>
+        </fieldset>
+        <label class="lr-check"><input type="checkbox" name="shown" value="1" checked> Show the badge on my QED profile</label>
+        <button class="xp-btn solid" type="submit">Claim the certificate</button>
+      </form>
+      {%- else if !p.missing.is_empty() %}
+      <p class="lr-small">Next to solve:</p>
+      <ul class="lr-missing">{% for m in p.missing %}<li><a href="{{ m.1 }}">Task {{ m.0 }}</a></li>{% endfor %}</ul>
+      {%- endif %}
+    </section>
+    {%- endfor %}
+  </main>
+  {% include "parts/document_footer.html" %}
+</div>
+{% endblock %}

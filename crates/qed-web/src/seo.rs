@@ -103,6 +103,16 @@ pub async fn sitemap_pages(State(st): State<Shared>) -> Response {
     .iter()
     .map(|p| (st.cfg.url(p), None))
     .collect();
+    // The course, and the episodes whose video is out; the others are placeholders.
+    let course = &st.course;
+    urls.push((st.cfg.url(&format!("/learn/{}", course.slug)), None));
+    for e in course.episodes.iter().filter(|e| e.released()) {
+        urls.push((
+            st.cfg
+                .url(&format!("/learn/{}/{}", course.slug, util::seg(&e.code))),
+            e.published.clone(),
+        ));
+    }
     if let Ok(ps) = registry::projects(&st.db, None).await {
         for p in ps {
             urls.push((

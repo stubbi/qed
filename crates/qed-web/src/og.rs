@@ -227,6 +227,105 @@ pub fn project_svg(name: &str, count: &str, commit: &str) -> String {
     ))
 }
 
+/// Break prose into lines of at most `max` characters, at spaces.
+fn words(text: &str, max: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for w in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(l) if l.chars().count() + 1 + w.chars().count() <= max => {
+                l.push(' ');
+                l.push_str(w);
+            }
+            _ => lines.push(w.to_string()),
+        }
+    }
+    lines
+}
+
+/// An episode's card: the course, the episode's number and title, and what it teaches.
+pub fn episode_svg(course: &str, code: &str, title: &str, outcome: &str) -> String {
+    let mut lines = words(title, 26);
+    let size = if lines.len() > 2 { 52.0 } else { 64.0 };
+    if lines.len() > 2 {
+        lines = words(title, 34);
+    }
+    lines.truncate(3);
+    let mut y = 250.0;
+    let mut t = String::new();
+    for l in &lines {
+        t.push_str(&format!(r#"<text x="80" y="{y}" font-family="IBM Plex Sans" font-weight="600" font-size="{size}" fill="{INK}">{}</text>"#, esc(l)));
+        y += size * 1.15;
+    }
+    let mut o = String::new();
+    for (i, l) in words(outcome, 58).iter().take(2).enumerate() {
+        o.push_str(&format!(r#"<text x="80" y="{oy}" font-family="IBM Plex Sans" font-size="30" fill="{GREY}">{}</text>"#, esc(l), oy = y + 20.0 + i as f32 * 40.0));
+    }
+    frame(&format!(
+        r#"{wm}<text x="80" y="150" font-family="IBM Plex Sans" font-weight="600" font-size="24" fill="{GREY}" letter-spacing="2">{c} · EPISODE {code}</text>{t}{o}<text x="80" y="600" font-family="IBM Plex Sans" font-size="26" fill="{GREY}">Free video course with exercises QED checks</text><text x="1120" y="600" text-anchor="end" font-family="IBM Plex Sans" font-size="26" fill="{GREY}">qedsquare.com/learn</text>"#,
+        wm = wordmark(80.0, 92.0, 48.0),
+        c = esc(&course.to_uppercase()),
+        code = esc(code),
+    ))
+}
+
+/// A certificate's card, laid out like the certificate itself.
+pub fn certificate_svg(
+    holder: &str,
+    course: &str,
+    scope: &str,
+    solved: &str,
+    lean: &str,
+    issued: &str,
+    id: &str,
+) -> String {
+    let size = match holder.chars().count() {
+        0..=22 => 84.0,
+        23..=32 => 62.0,
+        _ => 46.0,
+    };
+    let holder = util::clip(holder, 48);
+    let cell = |x: f32, label: &str, value: &str| {
+        format!(
+            r#"<text x="{x}" y="532" font-family="IBM Plex Sans" font-weight="600" font-size="17" fill="{GREY}" letter-spacing="2">{}</text><text x="{x}" y="568" font-family="IBM Plex Sans" font-weight="600" font-size="26" fill="{INK}">{}</text>"#,
+            esc(label),
+            esc(value)
+        )
+    };
+    let course_w = course.chars().count() as f32 * 21.0;
+    frame(&format!(
+        r#"{wm}<text x="1120" y="88" text-anchor="end" font-family="IBM Plex Sans" font-weight="600" font-size="17" fill="{GREY}" letter-spacing="2">CERTIFICATE</text><text x="1120" y="120" text-anchor="end" font-family="JetBrains Mono" font-size="24" fill="{INK}">{id}</text><rect x="80" y="152" width="1040" height="1.5" fill="{LINE}"/><text x="80" y="{hy}" font-family="STIX Two Text" font-size="{size}" fill="{INK}">{h}</text><text x="80" y="372" font-family="STIX Two Text" font-size="44" fill="{INK}">{c}</text><rect x="{sx}" y="355" width="16" height="16" fill="{INK}"/><text x="80" y="416" font-family="IBM Plex Sans" font-size="24" fill="{GREY}">{scope}</text><rect x="80" y="490" width="1040" height="1.5" fill="{LINE}"/>{a}{b}{d}{e}"#,
+        wm = wordmark(80.0, 104.0, 44.0),
+        id = esc(id),
+        hy = 280.0,
+        h = esc(&holder),
+        c = esc(course),
+        sx = 80.0 + course_w.min(980.0) + 14.0,
+        scope = esc(scope),
+        a = cell(80.0, "TASKS SOLVED", solved),
+        b = cell(340.0, "CHECKED WITH", lean),
+        d = cell(600.0, "ISSUED", issued),
+        e = cell(860.0, "CHECK IT AT", "qedsquare.com"),
+    ))
+}
+
+/// A PNG of `svg` from the cache, rendered once per key.
+pub fn cached_png(st: &crate::state::AppState, key: &str, svg: &str, max_age: u32) -> Response {
+    match st.og.get_or(key, || render(svg, 1200, 630)) {
+        Some(b) => png(b, max_age),
+        None => (StatusCode::INTERNAL_SERVER_ERROR, "could not render").into_response(),
+    }
+}
+
+/// `/og/learn/{episode}.png`
+pub async fn episode(State(st): State<Shared>, Path(file): Path<String>) -> Response {
+    let code = file.strip_suffix(".png").unwrap_or(&file);
+    let Some(e) = st.course.episode(code) else {
+        return site(State(st)).await;
+    };
+    let svg = episode_svg(&st.course.title, &e.code, &e.title, &e.outcome);
+    cached_png(&st, &format!("learn:{}:{}", e.code, e.title), &svg, 86400)
+}
+
 /// The app icon uses the same compact artwork as the SVG favicon.
 pub fn icon_svg() -> String {
     include_str!("../../../web/static/favicon.svg").to_owned()
@@ -389,6 +488,29 @@ mod tests {
             l.concat(),
             "EuclideanGeometry.dist_sq_eq_dist_sq_add_dist_sq_iff_angle_eq_pi_div_two"
         );
+    }
+
+    #[test]
+    fn course_cards_render() {
+        let e = episode_svg(
+            "Lean 4 from Scratch",
+            "1.2",
+            "Your first proof by induction",
+            "Prove 0 + n = n by induction",
+        );
+        assert!(e.contains("EPISODE 1.2"));
+        assert!(render(&e, 1200, 630).is_some());
+        let c = certificate_svg(
+            "Noor Haddad",
+            "Lean 4 from Scratch",
+            "Modules 0 to 5",
+            "41 of 41",
+            "Lean 4.36.0",
+            "6 Dec 2026",
+            "C7K3-M9P2",
+        );
+        assert!(c.contains("C7K3-M9P2") && c.contains("Noor Haddad"));
+        assert!(render(&c, 1200, 630).is_some());
     }
 
     #[test]

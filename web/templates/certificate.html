@@ -1,0 +1,63 @@
+{% extends "layout.html" %}
+{% block body_class %}learn-page{% endblock %}
+{% block body %}
+<div id="qed-learn" class="qa-doc">
+  <a class="qa-skip" href="#main">Skip to content</a>
+  {% include "parts/document_header.html" %}
+  <main id="main" tabindex="-1" class="qa-gutter">
+    <h1 class="sr-only">Certificate {{ id }}: {{ holder }}, {{ course }}</h1>
+    {%- if let Some(r) = revoked %}<p class="lr-error" role="alert">QED revoked this certificate on {{ r }}.</p>{% endif %}
+    <div class="lr-certwrap">
+      <article class="lr-cert" aria-label="Certificate {{ id }}. {{ holder }} completed {{ course }} and solved {{ solved }} of {{ total }} tasks. Issued by QED on {{ issued }}.">
+        <div class="lr-ctop"><p class="lr-cmark">QED<span aria-hidden="true"></span></p><p class="lr-cid"><span>Certificate</span>{{ id }}</p></div>
+        <div class="lr-cmid">
+          <p class="lr-holder">{{ holder }}</p>
+          <p class="lr-course">{{ course }}<span aria-hidden="true"></span></p>
+          <p class="lr-scope">{{ scope }}</p>
+        </div>
+        <dl class="lr-cfoot">
+          <div><dt>Tasks solved</dt><dd>{{ solved }} of {{ total }}</dd></div>
+          <div><dt>Checked with</dt><dd>{{ lean }}</dd></div>
+          <div><dt>Issued</dt><dd><time datetime="{{ issued_iso }}">{{ issued }}</time></dd></div>
+          <div><dt>Check it at</dt><dd>qedsquare.com/<wbr>certificates/{{ id }}</dd></div>
+        </dl>
+      </article>
+    </div>
+
+    <div class="lr-ep lr-after">
+      <div class="lr-main">
+        <div class="lr-acts lr-share">
+          <a class="xp-btn solid" href="{{ linkedin_add }}" target="_blank" rel="noopener">Add to LinkedIn</a>
+          <a class="xp-btn" href="{{ linkedin_share }}" target="_blank" rel="noopener">Share on LinkedIn</a>
+          <button class="xp-btn" type="button" data-copy="{{ url }}" hidden>Copy link</button>
+          <button class="xp-btn" type="button" data-print hidden>Print or save as PDF</button>
+        </div>
+        {%- if let Some(s) = statement %}
+        <section aria-labelledby="lr-stmt"><h2 id="lr-stmt" class="lr-h3">The holder's statement</h2><blockquote class="lr-quote">{{ s }}</blockquote><p class="lr-small">@{{ handle }} made this statement when claiming the certificate. QED checked the proofs; it cannot check how they were written.</p></section>
+        {%- endif %}
+        <section aria-labelledby="lr-checks"><h2 id="lr-checks" class="lr-h3">What QED checked</h2>
+          <p class="lr-p">Each task below was solved with a proof that QED built with {{ lean }}, replayed through its kernels and checked for axioms. Each check has an entry in QED's signed log.</p>
+          <ol class="lr-tasklist">
+            {%- for t in tasks %}
+            <li><span class="lr-code">{{ t.task }}</span> <a href="{{ t.href }}">{{ t.title }}</a><span class="lr-small"> · solved {{ t.day }}{% if let Some(seq) = t.log %} · <a href="/log/{{ seq }}">log entry {{ seq }}</a>{% endif %}</span></li>
+            {%- endfor %}
+          </ol>
+        </section>
+      </div>
+      <aside class="lr-rail">
+        <div class="lr-card"><h2 class="lr-h3">Checking a copy?</h2><p class="lr-p">This page is QED's record of the certificate. A printed copy or a PDF is genuine if its ID and name match what you see here.</p><p class="lr-p">Holder: <a href="/@{{ handle }}">@{{ handle }}</a></p></div>
+        {%- if owner %}
+        <div class="lr-card lr-owner"><h2 class="lr-h3">Only you see this</h2>
+          <form method="post" action="/certificates/{{ id }}"><input type="hidden" name="shown" value="{% if shown %}0{% else %}1{% endif %}"><button class="xp-btn" type="submit">{% if shown %}Hide the badge on my profile{% else %}Show the badge on my profile{% endif %}</button></form>
+          <form method="post" action="/certificates/{{ id }}"><label for="lr-rename">Correct the name</label><input id="lr-rename" name="holder" value="{{ holder }}" maxlength="120" required autocomplete="name"><button class="xp-btn" type="submit">Save the name</button></form>
+        </div>
+        {%- endif %}
+        <p class="lr-small"><a href="{{ course_href }}">About the course</a></p>
+      </aside>
+    </div>
+  </main>
+  {% include "parts/document_footer.html" %}
+</div>
+<script src="{{ chrome.js }}" defer></script>
+<script src="{{ learn_js }}" defer></script>
+{% endblock %}

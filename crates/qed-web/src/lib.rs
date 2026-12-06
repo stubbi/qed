@@ -14,6 +14,7 @@ mod auth;
 mod auth_passkey;
 mod collections;
 pub mod config;
+pub mod course;
 pub mod identity;
 pub mod mcp;
 pub mod metrics;
@@ -198,6 +199,24 @@ pub fn app(st: Shared) -> Router {
         .route("/auth/passkey/options", post(auth_passkey::options))
         .route("/auth/passkey/register", post(auth_passkey::register))
         .route("/auth/passkey/sign-in", post(auth_passkey::sign_in))
+        .route("/learn", get(pages::learn::index))
+        .route("/learn/{slug}", get(pages::learn::course))
+        .route("/learn/{slug}/progress", get(pages::learn::progress))
+        .route("/learn/{slug}/watched", post(pages::learn::watched))
+        .route("/learn/{slug}/checks", post(pages::learn::submit))
+        .route("/learn/{slug}/checks/{id}", get(pages::learn::check))
+        .route("/learn/{slug}/quiz", post(pages::learn::quiz))
+        .route(
+            "/learn/{slug}/certificate",
+            get(pages::certificates::claim_get).post(pages::certificates::claim_post),
+        )
+        .route("/learn/{slug}/{code}", get(pages::learn::episode))
+        .route("/learn/{slug}/{code}/{rest}", get(pages::learn::task_link))
+        .route(
+            "/certificates/{id}",
+            get(pages::certificates::page).post(pages::certificates::update),
+        )
+        .route("/og/learn/{file}", get(og::episode))
         .route("/explore", get(pages::explore::get))
         .route("/explore/searches", post(pages::explore::searched))
         .route("/v/{id}", get(pages::run::get))
@@ -476,6 +495,8 @@ async fn canonical_host(State(st): State<Shared>, req: Request, next: Next) -> R
 
 async fn security_headers(req: Request, next: Next) -> Response {
     let is_mcp = req.uri().path() == "/mcp";
+    // Episodes play their video from YouTube's privacy-enhanced domain, and nothing else frames.
+    let frames = req.uri().path().starts_with("/learn/");
     let mut r = next.run(req).await;
     let h = r.headers_mut();
     h.insert(
@@ -494,9 +515,11 @@ async fn security_headers(req: Request, next: Next) -> Response {
     if !is_mcp {
         h.insert(
             "content-security-policy",
-            HeaderValue::from_static(
-                "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
-            ),
+            HeaderValue::from_static(if frames {
+                "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-src https://www.youtube-nocookie.com; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+            } else {
+                "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+            }),
         );
     }
     h.insert(

@@ -1,0 +1,8 @@
+<section class="lr-module" aria-labelledby="lr-m-{{ m.id }}">
+        <div class="lr-mh"><span></span><span class="lr-code">{{ m.id }}</span><h3 id="lr-m-{{ m.id }}"><span class="sr-only">{{ m.label }}: </span>{{ m.name }}</h3><span class="lr-st">{{ m.meta }}</span></div>
+        <ol>
+        {%- for e in m.episodes %}
+          <li>{% if let Some(href) = e.href %}<a class="lr-row" href="{{ href }}" data-ep="{{ e.code }}" data-tasks="{{ e.tasks }}"><span class="lr-sq" aria-hidden="true"></span>{% else %}<span class="lr-row off"><span class="lr-sq soon" aria-hidden="true"></span>{% endif %}<span class="lr-code">{{ e.code }}</span><span class="lr-t">{{ e.title }}<span class="lr-out">{{ e.outcome }}</span></span><span class="lr-st" data-st>{{ e.status }}</span>{% if e.href.is_some() %}</a>{% else %}</span>{% endif %}</li>
+        {%- endfor %}
+        </ol>
+      </section>

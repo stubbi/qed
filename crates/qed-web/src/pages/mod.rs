@@ -2,12 +2,14 @@
 //! Askama template from `web/templates`.
 
 pub mod browse;
+pub mod certificates;
 pub mod discussion;
 pub mod docs;
 pub mod doi;
 pub mod explore;
 pub mod feed;
 pub mod home;
+pub mod learn;
 pub mod log;
 pub mod press;
 pub mod profile;

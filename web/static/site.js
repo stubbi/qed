@@ -108,7 +108,7 @@
             authenticatorData: b64u.enc(c.response.authenticatorData),
             signature: b64u.enc(c.response.signature)
           });
-        }).then(function (j) { if (/^\/(@[a-z0-9-]+|settings)$/.test(j.url)) location.assign(j.url); });
+        }).then(function (j) { if (/^\/(?!\/)[A-Za-z0-9\/._@~-]*$/.test(j.url)) location.assign(j.url); });
       }).catch(function (e) {
         say(e && e.name === "NotAllowedError" ? "The passkey request was cancelled or timed out." : (e && e.message) || "That did not work.");
       }).then(function () { btn.disabled = false; });
