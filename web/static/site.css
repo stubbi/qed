@@ -519,6 +519,7 @@ body.about-page, body.press-page, body.explore-page, body.profile-page, body.aut
 :is(#qed-about,#qed-press,#qed-explore,#qed-profile,#qed-auth) .qa-header nav, :is(#qed-about,#qed-press,#qed-explore,#qed-profile,#qed-auth) .qa-footer nav { display:flex; gap:26px; font-size:13px; }
 :is(#qed-about,#qed-press,#qed-explore,#qed-profile,#qed-auth) .qa-header nav a, :is(#qed-about,#qed-press,#qed-explore,#qed-profile,#qed-auth) .qa-footer a { display:inline-flex; align-items:center; min-height:44px; text-decoration:none; }
 :is(#qed-about,#qed-press,#qed-explore,#qed-profile,#qed-auth) .qa-header nav a:hover, :is(#qed-about,#qed-press,#qed-explore,#qed-profile,#qed-auth) .qa-footer a:hover { text-decoration:underline; }
+:is(#qed-about,#qed-press,#qed-explore,#qed-profile,#qed-auth) [hidden] { display:none !important; }
 :is(#qed-about,#qed-press,#qed-explore,#qed-profile,#qed-auth) .qa-skip { position:absolute; z-index:10; top:12px; left:4.8%; padding:12px 16px; background:var(--qa-paper); border:1px solid var(--qa-focus); clip-path:inset(50%); width:1px; height:1px; overflow:hidden; white-space:nowrap; }
 :is(#qed-about,#qed-press,#qed-explore,#qed-profile,#qed-auth) .qa-skip:focus { clip-path:none; width:auto; height:auto; }
 :is(#qed-about,#qed-press,#qed-explore,#qed-profile,#qed-auth) main { padding:0; min-height:0; }
@@ -816,7 +817,6 @@ body.about-page, body.press-page, body.explore-page, body.profile-page, body.aut
 #qed-explore .xp-row:hover { background:#1c1c1a; color:var(--qa-ink); }
 #qed-explore .xp-row.xp-top { color:var(--qa-ink); font-weight:600; }
 #qed-explore .xp-row.xp-top .n { font-weight:400; }
-#qed-explore [hidden] { display:none !important; }
 #qed-explore .xp-row.on { background:#262622; color:var(--qa-ink); box-shadow:inset 2px 0 0 var(--qa-ink); }
 #qed-explore .xp-field { margin-top:12px; }
 #qed-explore .xp-tags { display:flex; flex-wrap:wrap; gap:6px; margin:6px 0 2px; }
