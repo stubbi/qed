@@ -909,7 +909,7 @@ struct Checked {
     sha256: String,
     left_out_unsafe: usize,
     left_out_partial: usize,
-    /// Declarations left out for their axioms, beyond the unsafe and partial ones.
+    /// Declarations, not lines, left out for their axioms beyond the unsafe and partial ones.
     left_out_axioms: usize,
 }
 
@@ -927,9 +927,13 @@ fn restrict(
     let mut left_out_axioms = 0;
     if standard_axioms_only {
         let (axiom_lines, _) = parsed.resting_outside(&STANDARD_AXIOMS);
-        for line in axiom_lines {
-            left_out_axioms += usize::from(lines.insert(line));
-        }
+        // Declarations, not lines: an inductive block is one line with several.
+        left_out_axioms = parsed
+            .consts
+            .iter()
+            .filter(|c| axiom_lines.contains(&c.line) && !lines.contains(&c.line))
+            .count();
+        lines.extend(axiom_lines);
     }
     let parsed_sha256 = parsed.sha256.clone();
     drop(parsed);

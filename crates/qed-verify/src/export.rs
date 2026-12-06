@@ -679,7 +679,17 @@ impl Export {
     /// and an export where a kept declaration mentions one is an error.
     pub fn unchecked(&self) -> Result<(BTreeSet<u64>, usize, usize), String> {
         let a = self.a();
-        let out = |c: &Const| c.is_unsafe || c.safety == "partial";
+        // An inductive block is one line and goes as a whole; Lean marks all its members alike.
+        for block in &self.blocks {
+            let flagged = |i: &&usize| Self::flagged(&self.consts[**i]);
+            if block.iter().any(|i| flagged(&i)) && !block.iter().all(|i| flagged(&i)) {
+                return Err(format!(
+                    "the inductive block of {} marks some members unsafe and not others",
+                    self.consts[block[0]].name
+                ));
+            }
+        }
+        let out = |c: &Const| Self::flagged(c);
         let (mut lines, mut unsafe_, mut partial) = (BTreeSet::new(), 0, 0);
         for c in self.consts.iter().filter(|c| out(c)) {
             lines.insert(c.line);
@@ -708,6 +718,23 @@ impl Export {
             }
         }
         Ok((lines, unsafe_, partial))
+    }
+
+    /// True for a declaration no kernel checks: one marked unsafe or partial, or a member of an
+    /// inductive block with such a member. [`Export::unchecked`] leaves these out of what the
+    /// kernels see, and the analysis never lists them.
+    pub fn is_unchecked(&self, i: usize) -> bool {
+        let c = &self.consts[i];
+        Self::flagged(c)
+            || c.block.is_some_and(|b| {
+                self.blocks[b]
+                    .iter()
+                    .any(|&j| Self::flagged(&self.consts[j]))
+            })
+    }
+
+    fn flagged(c: &Const) -> bool {
+        c.is_unsafe || c.safety == "partial"
     }
 
     /// The axioms declaration `i` depends on, sorted by name.
@@ -1436,6 +1463,29 @@ mod tests {
         let names: Vec<&str> = r.consts.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["T", "f", "t"]);
         assert_eq!(r.unchecked().unwrap(), (BTreeSet::new(), 0, 0));
+    }
+
+    /// Lean marks every member of an inductive block alike. A crafted block that marks only its
+    /// constructor unsafe would be left out whole while its type looked safe, so it is refused, and
+    /// its type is never listed.
+    #[test]
+    fn an_inductive_block_with_mixed_safety_is_refused_and_never_listed() {
+        let crafted = r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.36.0"}}}
+{"in":1,"str":{"pre":0,"str":"A"}}
+{"in":2,"str":{"pre":1,"str":"mk"}}
+{"il":1,"succ":0}
+{"ie":0,"sort":1}
+{"ie":1,"const":{"name":1,"us":[]}}
+{"inductive":{"types":[{"name":1,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"numNested":0,"isRec":false,"isReflexive":false,"isUnsafe":false,"ctors":[2]}],"ctors":[{"name":2,"levelParams":[],"type":1,"induct":1,"cidx":0,"numParams":0,"numFields":0,"isUnsafe":true}],"recs":[]}}
+"#;
+        let e = Export::parse(crafted.as_bytes(), Limits::default()).unwrap();
+        let a = e.index_of("A").unwrap();
+        assert!(e.is_unchecked(a));
+        let err = e.unchecked().unwrap_err();
+        assert!(
+            err.contains("block of A marks some members unsafe"),
+            "{err}"
+        );
     }
 
     #[test]
