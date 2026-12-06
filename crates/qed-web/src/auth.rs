@@ -404,12 +404,24 @@ pub async fn github_callback(
             StatusCode::OK,
         );
     }
-    let expected = read_cookie(&st, &headers, STATE_COOKIE);
-    let (Some(code), Some(state), Some(expected)) = (q.code, q.state, expected) else {
+    let (Some(code), Some(state)) = (q.code, q.state) else {
         return page(
             &st,
             Step::Start,
-            Some("This sign-in link is incomplete or expired. Start again.".into()),
+            Some("This sign-in link is incomplete. Start again.".into()),
+            StatusCode::BAD_REQUEST,
+        );
+    };
+    // The state cookie lasts ten minutes: GitHub's page left open longer comes back without it.
+    let Some(expected) = read_cookie(&st, &headers, STATE_COOKIE) else {
+        return page(
+            &st,
+            Step::Start,
+            Some(
+                "This sign-in started more than ten minutes ago, or in another browser. \
+                 Continue with GitHub again: GitHub will not ask a second time."
+                    .into(),
+            ),
             StatusCode::BAD_REQUEST,
         );
     };

@@ -166,6 +166,11 @@ async fn github_sign_in_creates_an_account_and_claims_verified_repositories() {
     let oauth = cookie(&go, "__Host-qed-oauth");
     let state = oauth.split('=').nth(1).unwrap().to_string();
 
+    // A sign-in that outlived its cookie says so.
+    let late = get(&a, "/auth/github/callback?code=good&state=late", "").await;
+    assert_eq!(late.status, StatusCode::BAD_REQUEST);
+    assert!(late.body.contains("more than ten minutes ago"));
+
     // A state from another browser is refused.
     let forged = get(&a, "/auth/github/callback?code=good&state=other", &oauth).await;
     assert_eq!(forged.status, StatusCode::BAD_REQUEST);
