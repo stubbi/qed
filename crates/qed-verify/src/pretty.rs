@@ -7,9 +7,10 @@
 //! `→`, `∀`, `∃`, `fun`, `if … then … else`, numerals), hides implicit and instance arguments, and
 //! writes everything else as an application of the constant's full name. Notation a library or
 //! project defines is not applied: its constants appear by name, so the text never shows what the
-//! export does not contain. Two departures from Lean's defaults make the text read back as the
-//! same term in Lean (`tests/statements.rs` checks that for every fixture): a coercion shows its
-//! target, `(↑n : Int)`, and field notation (`l.length`) is not used.
+//! export does not contain. To preserve the term when Lean reads it back (`tests/statements.rs`
+//! checks every fixture), binders retain their types, a coercion shows its target, `(↑n : Int)`,
+//! field notation (`l.length`) is not used, and `@fun` keeps Lean from inserting implicit binders
+//! that the export already contains.
 //!
 //! A hidden instance argument can change what notation means: with a project's
 //! `instance : OfNat Nat 2 := ⟨1⟩`, Lean prints `1 = 2` for a true statement. So an application
@@ -902,8 +903,13 @@ impl Printer<'_> {
                 } = *self.x.expr(cur.0)
                 {
                     let (base, _, _) = self.binder_at(cur.1, name, bi);
+                    // A hidden application argument may be the only other record of this domain.
+                    // Print it before adding the binder, so dependent types use the outer scope.
+                    let t = self.at((ty, cur.1 + 1), scope, 0, true);
                     let n = self.fresh(base, scope);
-                    names.push(n.clone());
+                    // Keep the existing explicit lambda syntax: applications already print
+                    // every argument, including those implicit in the exported lambda.
+                    names.push(format!("({n} : {t})"));
                     scope.push(Var {
                         name: n,
                         ty: Some(ty),
@@ -912,7 +918,9 @@ impl Printer<'_> {
                     cur = self.strip((body, next));
                 }
                 let b = self.at(cur, scope, 0, true);
-                format!("fun {} => {b}", names.join(" "))
+                // Disable Lean's expected-type-driven implicit lambda insertion. The export
+                // already contains every binder, and applications print every lambda argument.
+                format!("@fun {} => {b}", names.join(" "))
             }
             Expr::Binder {
                 lam: false,
@@ -1173,5 +1181,62 @@ fn level(x: &Export, l: u32) -> String {
         base
     } else {
         format!("{base} + {k}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The domain is an implicit argument in many applications (for example Summable). Retain
+    // it even when the body never mentions the bound variable.
+    #[test]
+    fn lambda_binders_keep_their_domains_and_scope() {
+        let text = r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"x","version":"4.33.1"}}}
+{"in":1,"str":{"pre":0,"str":"Nat"}}
+{"in":2,"str":{"pre":0,"str":"Int"}}
+{"in":3,"str":{"pre":0,"str":"n"}}
+{"in":4,"str":{"pre":0,"str":"True"}}
+{"in":5,"str":{"pre":0,"str":"nat_fn"}}
+{"in":6,"str":{"pre":0,"str":"int_fn"}}
+{"in":7,"str":{"pre":0,"str":"dep_fn"}}
+{"in":8,"str":{"pre":0,"str":"A"}}
+{"in":9,"str":{"pre":0,"str":"kind_fn"}}
+{"il":1,"succ":0}
+{"ie":0,"sort":0}
+{"ie":1,"sort":1}
+{"axiom":{"name":1,"levelParams":[],"type":1,"isUnsafe":false}}
+{"axiom":{"name":2,"levelParams":[],"type":1,"isUnsafe":false}}
+{"axiom":{"name":4,"levelParams":[],"type":0,"isUnsafe":false}}
+{"ie":2,"const":{"name":1,"us":[]}}
+{"ie":3,"const":{"name":2,"us":[]}}
+{"ie":4,"const":{"name":4,"us":[]}}
+{"ie":5,"lam":{"name":3,"type":2,"body":4,"binderInfo":"default"}}
+{"ie":6,"lam":{"name":3,"type":3,"body":4,"binderInfo":"default"}}
+{"ie":7,"forallE":{"name":3,"type":2,"body":0,"binderInfo":"default"}}
+{"ie":8,"forallE":{"name":3,"type":3,"body":0,"binderInfo":"default"}}
+{"def":{"name":5,"levelParams":[],"type":7,"value":5,"safety":"safe"}}
+{"def":{"name":6,"levelParams":[],"type":8,"value":6,"safety":"safe"}}
+{"ie":9,"bvar":0}
+{"ie":10,"lam":{"name":8,"type":9,"body":9,"binderInfo":"default"}}
+{"ie":11,"lam":{"name":8,"type":1,"body":10,"binderInfo":"implicit"}}
+{"def":{"name":7,"levelParams":[],"type":1,"value":11,"safety":"safe"}}
+{"ie":12,"lam":{"name":3,"type":2,"body":4,"binderInfo":"instImplicit"}}
+{"ie":13,"lam":{"name":3,"type":2,"body":12,"binderInfo":"strictImplicit"}}
+{"def":{"name":9,"levelParams":[],"type":1,"value":13,"safety":"safe"}}
+"#;
+        let x = Export::parse(text.as_bytes(), crate::export::Limits::default()).unwrap();
+        for (name, want) in [
+            ("nat_fn", "@fun (n : Nat) => True"),
+            ("int_fn", "@fun (n : Int) => True"),
+            ("dep_fn", "@fun (A : Type) (A_1 : A) => A_1"),
+            ("kind_fn", "@fun (n : Nat) (n_1 : Nat) => True"),
+        ] {
+            assert_eq!(
+                value_text(&x, x.index_of(name).unwrap(), &HashSet::new()).as_deref(),
+                Some(want),
+                "{name}"
+            );
+        }
     }
 }

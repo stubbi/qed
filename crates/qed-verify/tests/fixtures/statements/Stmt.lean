@@ -67,3 +67,22 @@ theorem Stmt.v_ite (a b : Stmt.V) : (if a = b then 1 else 0) ≤ 1 := sorry
 -- Local, so that a file importing this one reads `2` as Lean's own numeral.
 local instance (priority := high) Stmt.two : OfNat Nat 2 := ⟨1⟩
 theorem Stmt.one_eq_two : (1 : Nat) = 2 := rfl
+
+-- QED #97: the hidden domain of a constant lambda cannot be recovered from its body.
+def Stmt.allZero {α : Type} (f : α → Nat) : Prop := ∀ a, f a = 0
+theorem Stmt.lambda_nat : Stmt.allZero (fun _ : Nat => 0) := by intro; rfl
+theorem Stmt.lambda_int : Stmt.allZero (fun _ : Int => 0) := by intro; rfl
+-- Keep dependent domains even for lambdas whose source binders are implicit.
+theorem Stmt.lambda_dep : (fun (α : Type) (a : α) => a) Nat 0 = 0 := rfl
+theorem Stmt.lambda_implicit : (fun {α : Type} (a : α) => a) 0 = 0 := rfl
+theorem Stmt.lambda_strict : (fun ⦃α : Type⦄ (a : α) => a) 0 = 0 := rfl
+theorem Stmt.lambda_instance : (fun [i : Inhabited Nat] (n : Nat) => n) =
+    (fun [i : Inhabited Nat] (n : Nat) => n) := rfl
+
+-- Lambda types are printed before their names enter scope, and keep separate binders.
+abbrev A := Type
+theorem Stmt.lambda_shadow : (fun (A : A) (b : A) => b) Nat 0 = 0 := rfl
+theorem Stmt.lambda_wrapped :
+    (if True then fun (n : Nat) => n else fun (n : Nat) => n) 0 = 0 := by simp
+theorem Stmt.lambda_expected (P : ({α : Type} → α → α) → Prop)
+    (h : P (fun {α : Type} (a : α) => a)) : P (fun {α : Type} (a : α) => a) := h
