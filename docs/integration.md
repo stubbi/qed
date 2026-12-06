@@ -161,8 +161,8 @@ Where cloud's manifests and the app disagree and cloud's choice is the one to ch
      `emptyDir`, and the run's mounts must not sit inside it. `QED_EXECUTOR=kube` is the default
      in a cluster. Optional, with these defaults: `QED_VERIFY_POOL=sciencehub.sh/pool=qed-lean`,
      `QED_VERIFY_PRIORITY_CLASS=qed-verify`, `QED_VERIFY_VOLUME_SIZE=20Gi`,
-     `QED_VERIFY_STORAGE_CLASS` (the cluster's default class when unset), `QED_STEP_MEMORY=14Gi` (the LimitRange allows
-     16Gi), `QED_STEP_CPU=1`, `QED_VERIFY_MAX_OUTPUT_BYTES=4294967296`.
+     `QED_VERIFY_STORAGE_CLASS` (the cluster's default class when unset), `QED_STEP_MEMORY=14Gi`
+     (the LimitRange allows 16Gi), `QED_STEP_CPU=1`, `QED_VERIFY_MAX_OUTPUT_BYTES=4294967296`.
    - `QED_VERIFY_IMAGE` and the ConfigMap `qed-verify-image`: `ghcr.io/stubbi/qed-verify` by
      digest, from this repository's `deploy/verify/Dockerfile` (`/usr/local/bin/qed-verify` with
      `collect`, and `/bin/sh` for steps that write their standard output to a file). It is not
