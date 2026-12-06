@@ -65,7 +65,12 @@ pub async fn get(State(st): State<Shared>, headers: HeaderMap) -> Response {
         return private(Redirect::to("/auth").into_response());
     };
     let r: PageResult = async {
-        let following = follows::following(&st.db, account.id).await?;
+        let selves = follows::selves(&st.db, account.id).await?;
+        let following: Vec<String> = follows::following(&st.db, account.id)
+            .await?
+            .into_iter()
+            .filter(|h| !selves.contains(h))
+            .collect();
         let rows = follows::feed(&st.db, account.id, DAYS, READ).await?;
         // Group by project and day, keeping the newest first.
         let mut order: Vec<(String, String)> = Vec::new();
@@ -106,7 +111,10 @@ pub async fn get(State(st): State<Shared>, headers: HeaderMap) -> Response {
             owners::listed(&st.db)
                 .await?
                 .into_iter()
-                .filter(|(l, _)| !following.contains(&l.to_ascii_lowercase()))
+                .filter(|(l, _)| {
+                    let l = l.to_ascii_lowercase();
+                    !following.contains(&l) && !selves.contains(&l)
+                })
                 .take(8)
                 .map(|(handle, n)| Suggestion {
                     handle,

@@ -10,10 +10,29 @@ use crate::read::{LISTED_SQL, owners};
 /// Most handles one account follows.
 pub const MAX_FOLLOWS: i64 = 1000;
 
-/// Follow `handle`. Returns false when the account follows too many already.
+/// The names that are the account itself, in lower case: its handle, the GitHub login it signs
+/// in with, and the GitHub owners it claimed.
+pub async fn selves(pool: &PgPool, id: Uuid) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select substr(handle, 5) from identities where id = $1 and handle like 'qed:%'
+         union select lower(login) from account_logins where identity_id = $1
+         union select login from owner_claims where identity_id = $1",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Follow `handle`. Returns false when the account follows too many already, or when `handle` is
+/// the account itself.
 pub async fn follow(pool: &PgPool, follower: Uuid, handle: &str) -> Result<bool, sqlx::Error> {
     let handle = handle.to_ascii_lowercase();
     if !owners::valid_login(&handle) {
+        return Ok(false);
+    }
+    if selves(pool, follower).await?.contains(&handle) {
+        // A follow of itself from before this rule goes too.
+        unfollow(pool, follower, &handle).await?;
         return Ok(false);
     }
     let done = sqlx::query(
@@ -48,7 +67,11 @@ pub async fn following(pool: &PgPool, follower: Uuid) -> Result<Vec<String>, sql
 
 /// How many accounts follow `handle`.
 pub async fn followers(pool: &PgPool, handle: &str) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("select count(*) from follows where handle = $1")
+    // Not the account itself, should it have followed its own page before that was refused.
+    sqlx::query_scalar(
+        "select count(*) from follows f where f.handle = $1
+         and not exists (select 1 from identities i where i.id = f.follower_id and i.handle = 'qed:' || $1)",
+    )
         .bind(handle.to_ascii_lowercase())
         .fetch_one(pool)
         .await
@@ -70,6 +93,10 @@ pub async fn feed(
              join identities i on i.handle = 'qed:' || f.handle
              join owner_claims c on c.identity_id = i.id
              where f.follower_id = $1
+             except
+             select login from owner_claims where identity_id = $1
+             except
+             select lower(login) from account_logins where identity_id = $1
          )
          {ROW_SELECT}
          where t.status in {LISTED_SQL} and t.visibility = 'public'

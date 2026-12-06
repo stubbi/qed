@@ -70,6 +70,24 @@ async fn following_fills_home_and_the_mark_leads_there() {
     assert_eq!(get(&a, "/", &me).await.headers[header::LOCATION], "/home");
     assert_eq!(get(&a, "/", "").await.status, StatusCode::OK);
 
+    // An account cannot follow itself, by its handle or by an owner it claimed.
+    sqlx::query(
+        "insert into owner_claims (login, identity_id, github_id) values ('readers-org', $1, '77')",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for me_too in ["reader", "Readers-Org"] {
+        post(&a, "/follows", &format!("handle={me_too}&follow=1"), &me).await;
+    }
+    let mine: i64 = sqlx::query_scalar("select count(*) from follows where follower_id = $1")
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(mine, 0);
+
     let followed = post(
         &a,
         "/follows",
