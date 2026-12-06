@@ -4,7 +4,8 @@ use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool, Row};
 use uuid::Uuid;
 
-use super::search::{MATCH_CAP, SearchKey, all_words, query_terms};
+use super::query::Parsed;
+use super::search::{MATCH_CAP, SearchKey};
 
 #[derive(FromRow)]
 pub struct Proof {
@@ -40,7 +41,7 @@ pub async fn search(
             capped: false,
         });
     }
-    let terms = query_terms(&query.replace('-', " "));
+    let parsed = Parsed::parse(&query.replace('-', " "));
     // Use the same eligibility query for both lanes. The name index finds exact matches even
     // for symbolic names or when the word search reaches its cap. Read details from the
     // frozen release only after selecting the page.
@@ -78,7 +79,7 @@ pub async fn search(
          left join native_public_releases r on r.id = p.release_id
          order by p.score desc, p.id",
     )
-    .bind(all_words(&terms))
+    .bind(parsed.all())
     .bind(query)
     .bind(status)
     .bind(MATCH_CAP)

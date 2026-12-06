@@ -433,6 +433,43 @@ def check_press_assets(page, label, download_files):
         failures.append(f"{label}: invalid media kit archive")
 
 
+def check_suggestions(page, label):
+    """The suggestions under Explore's search field: a combobox list box that the arrow keys move
+    through, that copies a search into the field, and that Escape closes, restoring the text."""
+    field = page.locator("#xq")
+    field.fill("")
+    field.focus()
+    page.keyboard.type("prim", delay=40)
+    try:
+        page.wait_for_selector("#xq-sg:not([hidden]) [role=option]", timeout=5000)
+    except BrowserError:
+        failures.append(f"{label}: no suggestions for prim")
+        return
+    if field.get_attribute("role") != "combobox" or field.get_attribute("aria-expanded") != "true":
+        failures.append(f"{label}: the search field is not an expanded combobox")
+    if field.get_attribute("aria-controls") != "xq-sg":
+        failures.append(f"{label}: the search field does not name its list box")
+    overflow = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
+    if overflow > 0:
+        failures.append(f"{label}: the open suggestions scroll sideways by {overflow} px")
+    # check_page has loaded axe into the page.
+    open_violations = page.evaluate("""async () => (await axe.run(document, {runOnly: {type: 'tag',
+        values: ['wcag2a','wcag2aa','wcag21a','wcag21aa','wcag22aa']}})).violations.map(v => v.id)""")
+    for v in open_violations:
+        failures.append(f"{label}: axe with suggestions open: {v}")
+    page.keyboard.press("ArrowDown")
+    active = field.get_attribute("aria-activedescendant")
+    first = page.locator("#xq-sg [role=option]").first
+    if not active or first.get_attribute("id") != active or first.get_attribute("aria-selected") != "true":
+        failures.append(f"{label}: ArrowDown did not make the first suggestion active")
+    if first.get_attribute("data-kind") == "q" and field.input_value() != first.get_attribute("data-value"):
+        failures.append(f"{label}: the active search was not copied into the field")
+    page.keyboard.press("Escape")
+    if field.input_value() != "prim" or field.get_attribute("aria-expanded") != "false":
+        failures.append(f"{label}: Escape did not close the suggestions and restore the text")
+    field.fill("")
+
+
 def check_page(page, name, width, theme, *, mask=(), stretch=True):
     label = f"{name} {width} {theme}"
     page.screenshot(path=os.path.join(out, f"{name}_{width}_{theme}.png"),
@@ -473,6 +510,8 @@ def check_page(page, name, width, theme, *, mask=(), stretch=True):
         check_about_contents(page, label)
     if name == "press" and width in (390, 1280):
         check_press_assets(page, label, width == 390 and theme == "light")
+    if name == "explore" and width in (390, 1280):
+        check_suggestions(page, label)
     if stretch and width <= 390:
         wide = page.evaluate(STRETCH, LONG)
         if wide > 0:

@@ -119,9 +119,17 @@ async fn explore_lists_counts_and_orders() {
     }
 
     // Most used follows the use counts, from the theorem the most results use.
-    let page = explore::page(&db.pool, "", &Filters::default(), Order::Used, None, 10)
-        .await
-        .expect("by use");
+    let page = explore::page(
+        &db.pool,
+        "",
+        &Filters::default(),
+        Order::Used,
+        None,
+        10,
+        true,
+    )
+    .await
+    .expect("by use");
     assert!(!page.rows.is_empty(), "the fixtures use some theorems");
     let used: Vec<i64> = page.rows.iter().map(|(_, u)| u.used_by).collect();
     assert!(used.windows(2).all(|w| w[0] >= w[1]), "{used:?}");
@@ -140,6 +148,7 @@ async fn explore_lists_counts_and_orders() {
         Order::Used,
         page.next.as_deref(),
         10,
+        true,
     )
     .await
     .expect("page two");

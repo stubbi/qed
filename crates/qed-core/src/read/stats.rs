@@ -18,8 +18,9 @@ pub const VIEWS: [&str; 7] = [
     "web_registry_stats",
 ];
 
-/// Summaries that read every listed declaration's uses, recomputed less often than [`VIEWS`].
-pub const SLOW_VIEWS: [&str; 1] = ["web_usage_stats"];
+/// Summaries that read every listed declaration's uses or search vector, recomputed less often
+/// than [`VIEWS`].
+pub const SLOW_VIEWS: [&str; 2] = ["web_usage_stats", "web_search_words"];
 
 /// Advisory lock keys, so that one replica refreshes each set at a time.
 const LOCK: i64 = 0x5145_445f_7374_6174;

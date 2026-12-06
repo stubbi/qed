@@ -26,6 +26,7 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/sources` | Sources with candidates by state |
 | `GET /api/v1/sources/{id}` | One source |
 | `GET /api/v1/fields` | Field and area ids with counts |
+| `GET /api/v1/suggest?q=` | What to offer while someone types: searches that complete `q`, theorems whose Lean name matches, fields, and statement search when `q` reads as a Lean statement. Fast enough for every key press |
 | `POST /api/v1/submissions` | Retired repository upload. Returns `410 submission_retired` with the native upload path |
 | `GET /api/v1/submissions/{id}` | Where a submission stands, its runs, what it listed, and what a run checked but did not list, with the reason |
 | `POST /api/v1/check` | One Lean file checked by PISA, on a server that runs a Lean checker. QED does not list or log the result. qedsquare.com runs none at launch: it answers 503 `not_available` (see PISA below) |
@@ -58,7 +59,15 @@ header. Published revisions have a public source download and evidence link.
 ```console
 $ curl -s 'http://127.0.0.1:8791/api/v1/theorems?q=infinitely+many+primes&limit=2' \
     | jq -c '{total, matched, next_cursor, items: [.items[] | {name, project, status, kernels_accepted, verification: .verification.id}]}'
-{"total":44,"matched":"some words","next_cursor":"czoxLjU3Mjg0MzQ3NzEyOTkzNjJfMDMwM2Y5OTEtZGU2Yy00M2ZkLWFjY2EtYWMwNmM1ODRjNWQx","items":[{"name":"Nat.exists_infinite_primes","project":"mathlib","status":"verified","kernels_accepted":6,"verification":"52817ea8-2f97-4fb7-a263-4d0211ee0a0a"},{"name":"Nat.not_bddAbove_setOf_prime","project":"mathlib","status":"verified","kernels_accepted":6,"verification":"52817ea8-2f97-4fb7-a263-4d0211ee0a0a"}]}
+{"total":3,"matched":"every word","next_cursor":"czozLjEzNjIwODM3MDA0MjI1MTRfMmFlZGY0MjMtNTBiOS00OWYwLWI2ZDAtYTI1ZDFiODdiOTQ2","items":[{"name":"Nat.exists_infinite_primes","project":"mathlib","status":"verified","kernels_accepted":6,"verification":"52d8d982-74f9-4294-bc01-b56434898ce4"},{"name":"Nat.not_bddAbove_setOfPred_prime","project":"mathlib","status":"verified","kernels_accepted":6,"verification":"52d8d982-74f9-4294-bc01-b56434898ce4"}]}
+
+$ curl -s 'http://127.0.0.1:8791/api/v1/theorems?q=quadratc+reciprocity&limit=1' \
+    | jq -c '{total, matched, corrected_query, items: [.items[] | .name]}'
+{"total":2,"matched":"every word","corrected_query":"quadratic reciprocity","items":["legendreSym.quadratic_reciprocity"]}
+
+$ curl -s 'http://127.0.0.1:8791/api/v1/suggest?q=quadratic+re' \
+    | jq -c '{completions: [.completions[].q], theorems: [.theorems[].name]}'
+{"completions":["quadratic reciprocity"],"theorems":["legendreSym.quadratic_reciprocity","legendreSym.quadratic_reciprocity_one_mod_four"]}
 
 $ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_primes \
     | jq '{name, status, statement, axioms, kernels: [.kernel_verdicts[] | "\(.name): \(.verdict)\(if .counts then "" else " (advisory)" end)"], last_verified_at}'
@@ -82,6 +91,15 @@ $ curl -s http://127.0.0.1:8791/api/v1/theorems/mathlib/Nat.exists_infinite_prim
   "last_verified_at": "2026-12-01T22:40:00Z"
 }
 ```
+
+`q` matches the start of a Lean name and the words of names, docstrings and statements. Symbols
+and plain words also match the tokens Lean names use for them: `≤`, `<=` and `less than or equal`
+find `le`; `∣` and `divides` find `dvd`; `square root` finds `sqrt`. A word also matches its plain
+stem (`primes`, `prime`). In a query of several words, filler such as `the` and `of` is not
+required. `"Quoted words"` must stand next to each other, and `-word` leaves out theorems with the
+word. When no theorem matches every word, QED searches again with misspelt words corrected to
+words the registry uses and names that query in `corrected_query`; `as_typed=true` turns this
+off. Then `matched` says whether the theorems found match every word or only some.
 
 `kernel_verdicts` has one item per kernel of the run, with `counts: false` for an advisory kernel.
 Which kernels count depends on the Lean version: all six on Lean 4.36 and later; Lean 4.33.1's own

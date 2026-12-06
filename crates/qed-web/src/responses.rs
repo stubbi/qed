@@ -56,6 +56,9 @@ pub struct TheoremList {
     /// `some words` when no theorem matched every word of the query; null without a query.
     #[schemars(extend("enum" = ["every word", "some words", null]))]
     pub matched: Option<&'static str>,
+    /// When no theorem matched `q` as written: the query QED searched instead, with misspelt
+    /// words corrected to words the registry uses. Null otherwise. `as_typed=true` turns this off.
+    pub corrected_query: Option<String>,
     /// Pass back as `cursor`, with the same query and filters, for the next page. A cursor is a
     /// keyset position and stays valid as theorems are added.
     pub next_cursor: Option<String>,
@@ -67,6 +70,50 @@ pub struct TheoremList {
     /// MCP only: what the listing means.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<&'static str>,
+}
+
+/// What to offer while someone types a search.
+#[derive(Serialize, JsonSchema)]
+pub struct Suggestions {
+    /// The text the suggestions are for, trimmed.
+    pub q: String,
+    /// Whole searches that complete q, best first: the week's popular searches, then words the
+    /// registry uses, chosen so that each finds something.
+    pub completions: Vec<Completion>,
+    /// Theorems whose Lean name matches q: an exact name first, then names that start with q, then
+    /// the most used. At most four.
+    pub theorems: Vec<NameSuggestion>,
+    /// Fields and areas whose names match q. At most two.
+    pub fields: Vec<FieldSuggestion>,
+    /// When q reads as a Lean statement: statement search for it.
+    pub statement_search: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct Completion {
+    pub q: String,
+    /// The search on the site.
+    pub url: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct NameSuggestion {
+    pub project: String,
+    pub name: String,
+    #[schemars(extend("enum" = ["verified", "conditional"]))]
+    pub status: String,
+    /// Listed theorems whose latest declaration uses it.
+    pub used_by: i64,
+    /// The theorem's page.
+    pub url: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct FieldSuggestion {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// The field's results on the site.
+    pub url: String,
 }
 
 /// A theorem that matched a statement or a query, and how.

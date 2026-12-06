@@ -371,7 +371,7 @@ pub async fn page_markdown(
                 }
             }
             md.push_str(&format!(
-                "\nThe theorem list takes q, project, field, status, sort, first_verified_after, verified_after, limit (1 to 100) and cursor. Before proving a statement, ask GET {o}/api/v1/statements/find?statement=... whether QED has verified it.\n\nErrors: {{\"error\": {{\"code\", \"message\", \"next\"}}}}. Codes: bad_request 400, not_found 404, submission_retired 410, invalid 422 (with fields), not_supported 422, rate_limited 429, unavailable 503, internal 500. Per address: 600 reads and 10 checks a minute. Each account can upload 20 drafts an hour.\n"
+                "\nThe theorem list takes q, as_typed, project, field, status, sort, first_verified_after, verified_after, limit (1 to 100) and cursor. When nothing matches q, it corrects misspelt words and names the query it searched in corrected_query; as_typed=true turns that off. GET {o}/api/v1/suggest?q=... completes a search while someone types. Before proving a statement, ask GET {o}/api/v1/statements/find?statement=... whether QED has verified it.\n\nErrors: {{\"error\": {{\"code\", \"message\", \"next\"}}}}. Codes: bad_request 400, not_found 404, submission_retired 410, invalid 422 (with fields), not_supported 422, rate_limited 429, unavailable 503, internal 500. Per address: 600 reads and 10 checks a minute. Each account can upload 20 drafts an hour.\n"
             ));
             md
         }

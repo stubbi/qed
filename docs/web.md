@@ -18,7 +18,7 @@ thing, breadcrumbs say where it sits, and it links back to search.
 | `/p/{project}/feed.xml` | Atom feed of the project's verifications | |
 | `/s`, `/s/{source}` | Sources, and one source with its candidates by state | yes; a source with no listed theorem no |
 | `/f`, `/f/{field}` | Fields; mathematics by area from module paths, physics, computer science, newest first (`?after=` continues) | the first page of a field with theorems |
-| `/explore` | Search and browse in one list: fields with counts, status, first verified, orders by date and by use, popular searches | the page without a query or filter |
+| `/explore` | Search and browse in one list: fields with counts, status, first verified, orders by date and by use, popular searches, suggestions while typing | the page without a query or filter |
 | `/@{handle}` | A QED account, or a GitHub owner QED attributes verified repositories to: its projects and newest results. An owner is unclaimed until the person who signs in as it claims it; `.md` for agents | the first page |
 | `/auth`, `/auth/code`, `/auth/new` | Sign in with GitHub, an email code or a passkey; choose a handle for a new account. `/auth/me` says who is signed in, for the header; `/auth/passkey/*` answers the browser's WebAuthn calls | no |
 | `/home` | Signed in: the results first verified in the past 30 days in the repositories of the accounts and owners one follows, grouped by project and day. `/` leads here when signed in. `POST /follows` follows and unfollows | no |
@@ -152,6 +152,17 @@ Every list is built so that its cost does not grow with the registry.
   name. `web_usage_stats` reads every listed declaration's uses, so it is refreshed hourly.
 - Popular searches on `/explore` are counted once per visitor and day as a salted hash
   (design.md, "Popular searches"), and deleted after 8 days.
+- A query is read by `read::query` (design.md, "Queries"): stems, Mathlib tokens for symbols and
+  words, quoted phrases and left-out words, all as one `to_tsquery` expression on the same GIN
+  index. A query that matches nothing is tried once more with misspelt words corrected through a
+  trigram (GiST) index on `web_search_words`, the vocabulary of names, titles and docstrings, which
+  is refreshed hourly with `web_usage_stats`. The use count adds `0.15 × ln(1 + uses)` to a
+  match's score.
+- `GET /api/v1/suggest` serves the suggestions under the search fields (design.md,
+  "Suggestions"). A word is completed from a range of `web_search_words`; after other words, from
+  the words of at most 500 theorems that match them. Names come from at most 300 rows of each of
+  `web_theorems_name_lower` (a prefix in any letter case), the 20,000 most used names, and the
+  name words of the search index. At 400,000 theorems it answers in 1 to 40 ms.
 - A project page lists by name from `web_theorems_project_name`, by namespace as a range of that
   index, and by module through `web_declarations_module`. It shows the 60 largest namespaces and
   the modules one level down, with a form to jump to any name.
