@@ -7,7 +7,7 @@ use axum::response::Response;
 use super::{Chrome, Meta, html};
 use crate::state::Shared;
 
-const DESCRIPTION: &str = "QED is a public registry of research results verified in Lean 4. Each listed result has passed QED's verification process. Its record identifies the formal statement, the assumptions it uses and the verification evidence. QED checks the formal statement and does not assess its meaning in prose.";
+const DESCRIPTION: &str = "QED is a public registry of research results verified in Lean 4. Each listed result has passed QED's verification process. Its record identifies the formal statement, the assumptions it uses and the verification evidence.";
 
 struct Logo {
     label: &'static str,

@@ -17,7 +17,6 @@ indicate that QED has verified or endorsed another work.
 QED is a public registry of research results verified in Lean 4. Each
 listed result has passed QED's verification process. Its record identifies
 the formal statement, the assumptions it uses and the verification evidence.
-QED checks the formal statement and does not assess its meaning in prose.
 
 For the verification process, see https://qedsquare.com/about.
 For contact and the latest assets, see https://qedsquare.com/press.

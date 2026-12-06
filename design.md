@@ -204,7 +204,7 @@ and guidance. The press page is linked from About and the registry footer. The h
 footer remains About and GitHub.
 
 Regenerate the assets from the selected identity and the compact favicon with
-`scripts/build-press-assets.py` (Python with fonttools 4.61.1 and `rsvg-convert`).
+`web/tools/build-press-assets.py` (Python with fonttools 4.61.1 and `rsvg-convert`).
 The stable URLs under `/static/press/` are for external downloads. The page previews
 use the hashed asset URLs. A public contact address can be set with `QED_PRESS_EMAIL`.
 
