@@ -2,7 +2,7 @@
 
 QED serves the Model Context Protocol at `https://qedsquare.com/mcp` over streamable HTTP, built on the
 official Rust SDK (`rmcp` 3.12). Public reads need no key. Draft and publish tools require a QED
-access token. A browser that asks `/mcp` for HTML gets the docs page.
+access token. A browser that asks `/mcp` for HTML is sent to `/connect#mcp`.
 
 ## Connect
 
@@ -37,30 +37,22 @@ verdicts are fixtures. Each request sent `Content-Type: application/json`,
 
 | Tool | Title | `readOnlyHint` | What it does |
 | --- | --- | --- | --- |
-| `search_theorems` | Search verified theorems | true | A name (whole, its start or its last part) or words, and on a server with a Lean checker, PISA's search by meaning in `similar_in_meaning`; without `query`, newest first. `project`, `field`, `status`, `first_verified_after`, `verified_after`, `sort`, `limit` (1 to 50), `cursor`. At most 2,000 matches by words are ranked (`total_is_lower_bound`) |
+| `search_theorems` | Search verified theorems | true | A name (whole, its start or its last part) or words; without `query`, newest first. `field`, `status`, `first_verified_after`, `verified_after`, `sort`, `limit` (1 to 50), `cursor`. At most 2,000 matches by words are ranked (`total_is_lower_bound`) |
 | `find_statement` | Has this been proved already? | true | A Lean statement, a statement hash or a type hash. `exact` holds hash matches only. From text, candidates: `similar` (`match: same_shape` once the name, bound variable names and notation are set aside, binder types included; `similar_statement` with a score from 0 to 1) and `negations` (`match: negated_shape`, statements that read as its negation). A candidate can state something else; read it before relying on it. `parsed: false` says the text does not read as Lean |
 | `get_theorem` | Get a theorem | true | The search item and the statement, hashes, author's docstring, each kernel's verdict and whether it counted, axioms, environment, runs, the constants it uses and the listed theorems that use it |
-| `list_project_theorems` | List a project's theorems | true | A project's theorems by first verification or last run, with the date filters |
-| `list_projects` | List projects | true | Every project with verified theorems: slug, repository, licence, latest commit and toolchain, counts |
-| `get_project` | Get a project | true | One project, by slug in any letter case |
 | `list_fields` | List fields | true | Field and area ids with counts, for `search_theorems`'s `field` |
 | `get_verification` | Get a verification run | true | Steps with status, exit code and duration; kernels; attestation; log entry; signed head; witnesses; the run's files. A run under way answers with `result: running`, `sealed: false` and its steps so far |
 | `get_step_log` | Get a step's log | true | One step's output, `max_lines` lines from `start_line`, and whether more follow |
-| `get_run_file` | Get a run's file | true | `spec.json` and `environment.json`, which a witness needs to repeat the run, or a submitted pair's sources |
+| `get_run_file` | Get a run's file | true | `spec.json` and `environment.json`, which a witness needs to repeat the run, or a pair's sources |
 | `get_log_head` | Get the log head | true | Position, hash, signature, whether it checks out, Rekor entry |
 | `get_log_entries` | Get log entries | true | Log entries after a position, oldest first, with how to check each entry's hash and its link to the one before |
-| `list_sources` | List sources | true | Sources with verified theorems, projects and candidates by state |
-| `get_submission` | Get a submission | true | State, queue position, runs, the run under way (`running`), listed theorems, theorems a run checked and did not list with the reason, and `poll_after_seconds` while it runs |
 | `push_native_draft` | Upload a private Lean draft | false | Queue the exact revision for an account |
 | `get_native_draft` | Read a private draft | true | Check the status of a draft you own |
 | `get_native_run` | Read a private verification | true | Get the steps of one run on a draft you own |
 | `publish_native_draft` | Publish a verified revision | false | Release the exact passing verification of a draft you own |
 | `get_native_release` | Read a public QED release | true | Get the source, results and attestation |
-| `search_native_proofs` | Search published QED proofs | true | Search by Lean name or words in the statement, account or project. Use `q`, optional `status`, `limit` and `cursor`. Narrow the query if `capped` is true |
-| `publish_collection` | Publish a collection release | false | Save a versioned collection of exact revisions |
-| `get_collection_release` | Read a collection release | true | Get its members and verification status |
+| `search_native_proofs` | Search published QED proofs | true | Search by Lean name or words in the statement or the account. Use `q`, optional `status`, `limit` and `cursor`. Narrow the query if `capped` is true |
 | `get_native_proof_graph` | Read a theorem's proof connections | true | Follow direct references among released theorems |
-| `check_lean` | Check a Lean file | true | PISA's check of one file. QED does not list or log the answer. Listed only on a server with a Lean checker; qedsquare.com runs none at launch, and a call answers `not_available` |
 
 Every tool checks its arguments against its `inputSchema` before it runs: an argument of the wrong
 type, outside its range, not in its list of values, missing, or unknown is refused with code
@@ -89,30 +81,19 @@ $ curl -s -X POST http://127.0.0.1:8791/mcp $HEADERS -d '{"jsonrpc":"2.0","id":2
 search_theorems	true	Search verified theorems
 find_statement	true	Has this been proved already?
 get_theorem	true	Get a theorem
-list_project_theorems	true	List a project's theorems
-list_projects	true	List projects
-get_project	true	Get a project
 list_fields	true	List fields
 get_verification	true	Get a verification run
 get_step_log	true	Get a step's log
 get_run_file	true	Get a run's file
 get_log_head	true	Get the log head
 get_log_entries	true	Get log entries
-list_sources	true	List sources
-get_submission	true	Get a submission
 push_native_draft	false	Upload a private Lean draft
 get_native_draft	true	Read a private draft
 get_native_run	true	Read a private verification
 publish_native_draft	false	Publish a verified revision
 get_native_release	true	Read a public QED release
-publish_collection	false	Publish a collection release
-get_collection_release	true	Read a collection release
 get_native_proof_graph	true	Read a theorem's proof connections
-check_lean	true	Check a Lean file
 ```
-
-The list above is from a server with a Lean checker configured. Without one, `check_lean` is not
-listed.
 
 A tool answers with `structuredContent` (the same JSON as the REST API) and the same JSON as text:
 
@@ -148,7 +129,7 @@ $ curl -s -X POST http://127.0.0.1:8791/mcp $HEADERS -d '{"jsonrpc":"2.0","id":5
     "params":{"uri":"http://127.0.0.1:8791/t/mathlib/Nat.Prime.two_le"}}' | jq -r '.result.contents[0].text' | head -12
 # Nat.Prime.two_le
 
-Status: verified. Verified by QED on 1 Dec 2026. Project: Mathlib (http://127.0.0.1:8791/p/mathlib, commit fc4f59e577feb1a4956671bc04ac18aaaf8cd842).
+Status: verified. Verified by QED on 1 Dec 2026. Repository: https://github.com/leanprover-community/mathlib4, commit fc4f59e577feb1a4956671bc04ac18aaaf8cd842.
 
 QED checked this Lean statement. It did not check whether the statement means what its authors or any informal text say.
 

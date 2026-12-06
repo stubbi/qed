@@ -7,38 +7,37 @@ indexing, the design, and how to run it. The REST API is in [api.md](api.md), th
 ## Addresses
 
 Every page makes sense on its own for someone who arrives from a search engine: its title names the
-thing, breadcrumbs say where it sits, and it links back to search.
+thing, and the header leads to Explore. Every page uses the document shell of
+[design.md](../design.md): the header with Explore, Connect your agent and Sign in, and the footer
+with About, Press and GitHub.
 
 | Address | Page | Indexed |
 | --- | --- | --- |
-| `/` | The proof registry: native search, the verified-only database count, copper Milky Way, and header/footer links | yes |
-| `/t/{project}/{Lean.Name}` | A theorem. `.md` or `Accept: text/markdown` gives markdown | listed theorems only |
-| `/p`, `/p/{project}` | Projects; one project with its namespaces, modules and theorems by name. `?ns=Nat.Prime` or `?module=Mathlib.Data.Nat` narrows it, `?status=` filters, `?from=` jumps to a name, `?after=` continues | the project, a namespace and a module yes; `?status=`, `?from=`, `?after=` and module groups no |
-| `/p/{project}/b/{commit}` | One build of a project and its runs | no |
-| `/p/{project}/feed.xml` | Atom feed of the project's verifications | |
-| `/s`, `/s/{source}` | Sources, and one source with its candidates by state | yes; a source with no listed theorem no |
-| `/f`, `/f/{field}` | Fields; mathematics by area from module paths, physics, computer science, newest first (`?after=` continues) | the first page of a field with theorems |
-| `/explore` | Search and browse in one list: fields with counts, status, first verified, orders by date and by use, popular searches, suggestions while typing | the page without a query or filter |
-| `/@{handle}` | A QED account, or a GitHub owner QED attributes verified repositories to: its projects and newest results. An owner is unclaimed until the person who signs in as it claims it; `.md` for agents | the first page |
-| `/auth`, `/auth/code`, `/auth/new` | Sign in with GitHub, an email code or a passkey; choose a handle for a new account. `/auth/me` says who is signed in, for the header; `/auth/passkey/*` answers the browser's WebAuthn calls | no |
-| `/home` | Signed in: the results first verified in the past 30 days in the repositories of the accounts and owners one follows, grouped by project and day. `/` leads here when signed in. `POST /follows` follows and unfollows | no |
-| `/d/{id}` | A discussion on a result; `POST /d` starts one from the result's page, `POST /d/{id}` replies. Signed-in accounts post; a discussion never changes a verdict | no |
-| `/search` | Search by name or words; `?mode=statement` asks whether a statement has been proved already | the empty form only |
+| `/` | The proof registry: search, the verified-only count, the copper Milky Way | yes |
+| `/explore` | Search and browse in one list: fields with counts, status, first verified, orders by date and by use, popular searches, suggestions while typing. `?proofs=all` lists every published proof that matches the query | the page without a query or filter |
+| `/t/{project}/{Lean.Name}` | A theorem. `.md` or `Accept: text/markdown` gives Markdown. `{project}` is the internal key of the repository the theorem came from | listed theorems only |
 | `/v/{id}` | A verification run, shown like a CI run | no |
-| `/v/{id}/steps/{n}/log.txt`, `/v/{id}/attestation.json`, `/v/{id}/events` | A step's log, the attestation, server-sent events while a run is in progress | no |
-| `/log`, `/log/{seq}` | The log with its signed head and how to check it; one entry | `/log` yes, entries no |
-| `/log/key.pem` | The public keys that sign heads | |
-| `/submit`, `/submit/{id}` | Proof upload guide and earlier repository submission status | guide yes, status no |
-| `/workspace` | Sign in, upload Lean source and follow private verification | no |
-| `/about`, `/api`, `/mcp`, `/data`, `/witness` | What QED checks and what it does not; the API; the MCP server (MCP clients get the server at the same address); the export; how to run a witness | yes |
-| `/status` | Queue, workers, PISA and the log, read live | no |
+| `/v/{id}/steps/{n}/log.txt`, `/v/{id}/attestation.json`, `/v/{id}/events` | A step's output, the attestation, server-sent events while a run is in progress | no |
+| `/search?mode=statement` | Asks whether a Lean statement has been proved already. `/search?q=` and the old filters lead to Explore | the empty form only |
+| `/@{handle}` | A QED account, or a GitHub owner QED attributes verified repositories to, with its newest results. An owner is unclaimed until the person who signs in as it claims it; `.md` for agents | the first page |
+| `/auth`, `/auth/code`, `/auth/new` | Sign in with GitHub, an email code or a passkey; choose a handle for a new account. `/auth/me` says who is signed in, for the header; `/auth/passkey/*` answers the browser's WebAuthn calls | no |
+| `/home` | Signed in: the results first verified in the past 30 days in the repositories of the accounts and owners one follows. `/` leads here when signed in. `POST /follows` follows and unfollows | no |
+| `/d/{id}` | A discussion on a result; `POST /d` starts one from the result's page, `POST /d/{id}` replies | no |
+| `/settings` | Signed in: the account's name, passkeys, sessions and access tokens for the CLI and MCP | no |
+| `/workspace` | Signed in: write a Lean proof, verify it privately and publish it | no |
+| `/@{handle}/{name}/{release}` | A published proof, and its theorems' proof connections | yes |
+| `/connect` | How agents and people use QED by machine: the MCP server, the REST API, the CLI, the data exports and witnesses. `/api`, `/cli`, `/data` and `/witness` lead to its sections; an MCP client at `/mcp` gets the server | yes |
+| `/about`, `/press` | What QED checks and what it does not; press material | yes |
+| `/learn/{course}`, `/learn/{course}/{episode}` | The free Lean course and its episodes, with tasks QED checks; a certificate is claimed at `/learn/{course}/certificate` and shown at `/certificates/{id}` ([learn.md](learn.md)) | the course and released episodes |
+| `/data/theorems.jsonl`, `/data/log.jsonl` | Every listed theorem; the attestation chain | |
+| `/log/key.pem`, `/log/keys/{file}` | The public keys that sign the chain's heads | |
+
+Addresses of pages QED no longer has answer 404: projects (`/p`), sources (`/s`), the log pages
+(`/log`), submissions (`/submit`), the status page (`/status`) and collections (`/c`). Field pages
+(`/f/{field}`) lead to Explore with that field chosen.
 
 Lean names are one path segment. Everything but letters, digits, `.`, `_`, `-` and `~` is
 percent-encoded, so `Nat.succ_le'` is `/t/mathlib/Nat.succ_le%27`.
-
-Room is left for what comes after launch ([product.md](product.md)): a project page will carry a
-live map and a follow button above its theorem list, and a theorem page's "Used by" section will
-grow into who uses the theorem. Neither changes an address.
 
 ## Statuses
 
@@ -56,67 +55,50 @@ header. Robots.txt allows everything, so that crawlers can read the `noindex`.
 
 ## The theorem page
 
-The page a mathematician lands on from a search. In order:
+The page a mathematician lands on from a search. The head holds the owner and repository, the
+Lean name as the `h1`, the docstring's first paragraph labelled as the author's, and one line of
+evidence: the kernel strip, the status, the date and how many kernels accepted. Then, in order:
 
-1. Breadcrumbs, the Lean name as the `h1`, the first paragraph of the docstring, labelled "(from
-   the author's docstring)" here and in every list row.
-2. The six squares of the kernel strip with one sentence: verified (or conditional) on a date,
-   how many kernels accepted, and a link to the run.
-3. The exact Lean statement, copyable. Constants that have their own pages are links.
-4. One line that QED checked this Lean statement and nothing about its informal meaning.
-5. The author's docstring, labelled.
-6. Kernel verdicts with versions and times; axioms, with any beyond the standard three explained.
-7. Verification runs, newest first, like a commit's checks: result, kernels, date, environment, log
-   entry. A run whose statement differed from today's says so.
-8. Proof source at the verified commit; "Uses" (listed theorems first); "Used by"; related
-   statements.
-9. Check it yourself: commands that need only Lean's tools, ending with the attestation's hash.
-10. Citation (BibTeX and plain text) and the badge.
+1. **Lean statement**, copyable, with **Fork to prove it yourself**. Constants that have their own
+   pages are links. One line says QED checked this statement and nothing about its prose.
+2. **Kernels**, each with its version and time; **Axioms**, with any beyond the standard three
+   explained.
+3. **Model reviews**, when there are any, apart from the verdict (ADR 0001).
+4. **Uses** and **Used by**; the other constants and related statements are folded.
+5. **Discussion**, **Runs** newest first, **Check it yourself** and **Cite** with the badge folded.
 
-The rail holds the record (status, last and first run, log entry), the project with its credit and
-licence, the environment (toolchain, package revisions, image digest, verifier), and links to the
-JSON and markdown forms.
+The rail holds the record: first verified, last run, DOI, source files, commit, module, licence,
+credit, Lean and package revisions, and the verifier, then the JSON and Markdown forms. Below
+1000 px it follows the main column.
 
 ## The run page
 
-`/v/{id}` reads like a CI run: a header with the result, duration, trigger, subject and environment;
-the ordered steps (fetch, resolve, build, export, one step per kernel, axiom check, comparator for
-pairs, seal), each with a status square, duration, exit code, image digest and its full log. A log
-has line numbers that are links (`#step-4-L120`), ANSI colours, find, copy and download, and says
-when QED kept only part of it. Failed steps open by themselves. While a run is in progress the page
-follows it through server-sent events, and pages without JavaScript reload every ten seconds.
+`/v/{id}` reads like a CI run: the result, duration and subject at the top; the ordered steps
+(fetch, resolve, build, export, one step per kernel, axiom check, comparator for pairs, seal),
+each folded with its status square, duration, exit code and full output. Output has line numbers
+that are links (`#step-4-L120`), find, copy and download, and says when QED kept only part of it.
+Failed steps open by themselves. While a run is in progress the page follows it through
+server-sent events, and pages without JavaScript reload every ten seconds. The rail holds the
+hashes, the environment and the sealed attestation; below the steps come the kernels, witness runs
+compared step by step, the commands to reproduce the run, and the theorems it produced.
 
-Below the steps: the artifacts (export and attestation hashes, the attestation as stored, its log
-entry), the signed head that covers it with its Rekor entry, independent witness runs compared step
-by step and hash by hash, the commands to reproduce the run, and the theorems it produced.
-
-Steps and logs are read from the engine's tables when they exist and from the attestation until
+Steps and output are read from the engine's tables when they exist and from the attestation until
 then (`qed_core::read::runs`), so the page works on either.
 
 ## Design
 
-The identity is one shape: the square at the end of a proof. It follows the wordmark, ends the
-theorem-style lead paragraphs, makes the six-square kernel strip (filled: accepted; outlined: not
-run; struck: rejected; barred: no verdict), marks empty states, the favicon, the app icons, the
-badge and the Open Graph images.
+[design.md](../design.md) is the reference. Every page uses one document shell: a charcoal surface
+with warm white ink, IBM Plex Sans for text and JetBrains Mono for Lean and hashes, 4.8% gutters.
+The identity is one shape, the square at the end of a proof: the wordmark, the kernel strip
+(filled: accepted; outlined: not run; struck: rejected; half filled: declined an axiom; barred: no
+verdict), empty states, the favicon, the badge and the Open Graph images.
 
-- Type: STIX Two Text for headings and lead paragraphs, IBM Plex Sans for text, JetBrains Mono for
-  Lean and hashes. Subset to Latin, Greek and the mathematical symbols Lean uses, served from the
-  site as WOFF2 (about 140 kB for the five files, cached for a year). No third-party request.
-- Colour: paper and ink with one blue for links and focus; green, amber and red only for results.
-  Light and dark follow the system setting. Every text pair passes 4.5:1.
-- Layout: a reference work. Tables are ledgers with a heavy rule on top; sections open with a 2 px
-  rule. One column on phones, a 330 px rail beside the theorem from 1040 px, 1320 px wide from
-  1500 px.
-- One stylesheet (`web/static/site.css`) and one script (`web/static/site.js`, under 4 kB): copy
-  buttons, find in a log, search as you type, live runs. Every page works without it.
+- One stylesheet (`web/static/site.css`) and one script (`web/static/site.js`): copy buttons, find
+  in a log, search as you type, live runs. Every page works without it.
 - No inline styles or scripts: the Content-Security-Policy forbids them.
-
-The approved home page follows [design.md](../design.md). It uses the same stylesheet and a small
-landing controller, with the exact copper Milky Way loaded as a separate decorative module.
-[ADR 0010](decisions/0010-hero-renderer.md) records this limited exception to the framework rule.
-Its title, native search, database count and links work without JavaScript. The home test measures
-the HTML, stylesheet, controller and compressed renderer separately.
+- The home page loads the copper Milky Way as a separate decorative module.
+  [ADR 0010](decisions/0010-hero-renderer.md) records this limited exception. Its title, search,
+  count and links work without JavaScript.
 
 ## Accessibility
 
@@ -129,8 +111,8 @@ checks in `crates/qed-web/tests/e2e/check_site.py` run axe-core on every page ty
 
 Pages are rendered on the server from compile-time checked Askama templates in `web/templates`.
 Responses are compressed (Brotli or gzip). Assets have content-hashed names and a year's cache.
-The site test fails when the theorem, home, project, search, explore or log page is over 50 kB compressed,
-or when the theorem lookup stops using an index.
+The site test fails when the theorem, home, Explore, an Explore search or the Connect page is over
+50 kB compressed, or when the theorem lookup stops using an index.
 
 ## At millions of theorems
 
@@ -139,8 +121,8 @@ Every list is built so that its cost does not grow with the registry.
 - Lists page by keyset: a page continues after the last row's sort key (a name, a date and id, a
   search score and id), never by `OFFSET`. `no_query_pages_by_offset` in
   `crates/qed-core/src/read/mod.rs` fails on an `OFFSET` in any read query.
-- Counts come from summary views in `migrations/0103_web_scale.sql`: theorems per project, field,
-  namespace (to depth 4) and module, candidates per source and state, and registry totals. qed-web
+- Counts come from summary views in `migrations/0103_web_scale.sql` and later migrations: theorems
+  per field and registry totals. qed-web
   refreshes them concurrently at start and every `QED_STATS_REFRESH_SECS` (300); an advisory lock
   lets one replica do it. Pages say when they were counted, and `/metrics` exports
   `qed_summary_age_seconds`.
@@ -163,9 +145,6 @@ Every list is built so that its cost does not grow with the registry.
   the words of at most 500 theorems that match them. Names come from at most 300 rows of each of
   `web_theorems_name_lower` (a prefix in any letter case), the 20,000 most used names, and the
   name words of the search index. At 400,000 theorems it answers in 1 to 40 ms.
-- A project page lists by name from `web_theorems_project_name`, by namespace as a range of that
-  index, and by module through `web_declarations_module`. It shows the 60 largest namespaces and
-  the modules one level down, with a form to jump to any name.
 - Sitemap shards are id ranges of 45,000 listed theorems, cut from `web_theorems_listed_id` and
   cached for ten minutes.
 - "Used by" counts up to 1,000. "Has this been proved already?" finds exact text through

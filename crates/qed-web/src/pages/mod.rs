@@ -1,7 +1,6 @@
 //! Server-rendered pages. Each page builds a view model from `qed_core::read` and renders an
 //! Askama template from `web/templates`.
 
-pub mod browse;
 pub mod certificates;
 pub mod discussion;
 pub mod docs;
@@ -9,21 +8,19 @@ pub mod doi;
 pub mod explore;
 pub mod feed;
 pub mod home;
+pub mod keys;
 pub mod learn;
-pub mod log;
 pub mod press;
 pub mod profile;
 pub mod run;
 pub mod search;
 pub mod settings;
-pub mod submit;
 pub mod theorem;
 
 use askama::Template;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use qed_core::read::kernels::{self, KernelResult};
-use qed_core::read::theorems::TheoremRow;
 
 use crate::state::AppState;
 use crate::util::{self, esc};
@@ -119,12 +116,11 @@ pub struct Chrome {
     pub preload: Vec<String>,
     pub nav: &'static str,
     pub fixtures: bool,
-    pub crumbs: Vec<(String, String)>,
     pub repo_url: String,
 }
 
 impl Chrome {
-    pub fn new(st: &AppState, nav: &'static str, crumbs: Vec<(String, String)>) -> Chrome {
+    pub fn new(st: &AppState, nav: &'static str) -> Chrome {
         Chrome {
             css: st.assets.url("site.css"),
             js: st.assets.url("site.js"),
@@ -136,7 +132,6 @@ impl Chrome {
             ],
             nav,
             fixtures: st.has_fixtures(),
-            crumbs,
             repo_url: st.cfg.repo_url.clone(),
         }
     }
@@ -247,24 +242,22 @@ pub fn strip_html(marks: &[Mark], large: bool) -> String {
     s
 }
 
-/// A theorem in a list.
-pub struct Row {
-    pub href: String,
-    pub name_html: String,
-    pub name: String,
-    pub title: Option<String>,
-    pub statement: String,
-    pub project: String,
-    pub project_href: String,
-    /// When QED first verified it.
-    pub date: String,
-    pub date_iso: String,
-    /// The latest run, when it was on a later day.
-    pub rerun: Option<(String, String)>,
-    /// One more fact for this list, such as a similarity score.
-    pub extra: Option<String>,
-    pub conditional: bool,
-    pub strip: String,
+/// A repository as result cards name it, after its owner: the rest of a GitHub address
+/// (`mathlib4`), or the project's own name for a repository elsewhere; with the address.
+pub fn repository(name: &str, repo_url: Option<&str>) -> (String, Option<String>) {
+    let short = repo_url.and_then(|u| {
+        let owner = qed_core::read::owners::github_owner(u)?;
+        let (_, rest) = u.split_once(&format!("github.com/{owner}/"))?;
+        Some(
+            rest.trim_end_matches('/')
+                .trim_end_matches(".git")
+                .to_string(),
+        )
+    });
+    (
+        short.unwrap_or_else(|| name.to_string()),
+        repo_url.map(String::from),
+    )
 }
 
 /// A statement as lists show it: without universe parameters or a leading colon.
@@ -281,49 +274,6 @@ pub fn list_statement(t: &str) -> &str {
 /// Break a Lean name after its dots so long names wrap at sensible places.
 pub fn name_html(name: &str) -> String {
     esc(name).replace('.', ".<wbr>").replace('_', "_<wbr>")
-}
-
-impl Row {
-    pub fn from(r: &TheoremRow) -> Row {
-        let marks = marks(r.kernels.as_ref().unwrap_or(&serde_json::Value::Null));
-        Row {
-            href: util::slug_path(&r.slug),
-            name_html: if qed_core::read::is_disproof(r.polarity.as_deref()) {
-                format!("Disproof of {}", name_html(&r.name))
-            } else {
-                name_html(&r.name)
-            },
-            name: r.name.clone(),
-            title: r.title.clone(),
-            statement: util::clip(list_statement(r.type_text.as_deref().unwrap_or("")), 220),
-            project: r.project_name.clone(),
-            project_href: format!("/p/{}", util::seg(&r.project_slug)),
-            date: util::day_opt(&r.first_verified_at.or(r.last_verified_at)),
-            date_iso: r
-                .first_verified_at
-                .or(r.last_verified_at)
-                .as_ref()
-                .map(util::rfc3339)
-                .unwrap_or_default(),
-            rerun: match (r.first_verified_at, r.last_verified_at) {
-                (Some(f), Some(l)) if util::day(&f) != util::day(&l) => {
-                    Some((util::day(&l), util::rfc3339(&l)))
-                }
-                _ => None,
-            },
-            conditional: r.status == "conditional",
-            extra: None,
-            strip: strip_html(&marks, false),
-        }
-    }
-
-    /// As [`Row::from`], with the whole statement: a list of candidates is read statement by
-    /// statement.
-    pub fn with_whole_statement(r: &TheoremRow) -> Row {
-        let mut row = Row::from(r);
-        row.statement = list_statement(r.type_text.as_deref().unwrap_or("")).to_string();
-        row
-    }
 }
 
 /// Render a template into an HTML response with the site's headers.
@@ -413,6 +363,8 @@ pub fn wants_markdown(headers: &HeaderMap) -> bool {
 pub struct ErrorPage {
     pub meta: Meta,
     pub chrome: Chrome,
+    /// The status code, as the page's label shows it: `404`.
+    pub status: u16,
     pub heading: String,
     pub message: String,
     pub next: Vec<(String, String)>,
@@ -475,24 +427,20 @@ impl PageError {
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
                     "The registry database did not answer".into(),
-                    "Try again in a minute. The status page says whether the database is up."
-                        .into(),
+                    "Try again in a minute.".into(),
                 )
             }
         };
         let meta = Meta::new(st, path, &heading, &message).noindex();
         let page = ErrorPage {
             meta,
-            chrome: Chrome::new(st, "", vec![]),
+            chrome: Chrome::new(st, ""),
+            status: status.as_u16(),
             heading,
             message,
             next: near
                 .into_iter()
-                .chain([
-                    ("Search the registry".into(), "/explore".into()),
-                    ("Browse by field".into(), "/f".into()),
-                    ("Status".into(), "/status".into()),
-                ])
+                .chain([("Search the registry".into(), "/explore".into())])
                 .collect(),
         };
         html_status(&page, Some("noindex, follow"), status)

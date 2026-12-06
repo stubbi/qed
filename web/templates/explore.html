@@ -1,13 +1,9 @@
 {% extends "layout.html" %}
-{% block body_class %}explore-page{% endblock %}
-{% block body %}
-<div id="qed-explore" class="qa-doc">
-  <a class="qa-skip" href="#results">Skip to results</a>
-  {%- if chrome.fixtures %}
-  <p class="xp-fixture qa-gutter" role="note"><b>Development data.</b> The verdicts on this server are fixtures written by the seed tool. They are not verifications.</p>
-  {%- endif %}
-  {% include "parts/document_header.html" %}
-  <main id="main" tabindex="-1" class="qa-gutter">
+{% block root %}qed-explore{% endblock %}
+{% block skip_to %}results{% endblock %}
+{% block skip_label %}Skip to results{% endblock %}
+{% block main_class %} class="qa-gutter"{% endblock %}
+{% block main %}
     <h1 class="sr-only">Explore verified Lean results</h1>
     <form class="xp-search" role="search" action="/explore" method="get" data-explore>
       <div class="xp-box">
@@ -20,8 +16,4 @@
       </div>
     </form>
     <div id="xp-live">{{ body|safe }}</div>
-  </main>
-  {% include "parts/document_footer.html" %}
-</div>
-<script src="{{ chrome.js }}" defer></script>
 {% endblock %}

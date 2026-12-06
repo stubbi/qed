@@ -7,12 +7,10 @@ pub const VERSION: &str = env!("QED_VERSION");
 #[cfg(test)]
 mod build_version;
 
-mod accounts;
 pub mod api;
 pub mod assets;
 mod auth;
 mod auth_passkey;
-mod collections;
 pub mod config;
 pub mod course;
 pub mod identity;
@@ -25,7 +23,6 @@ pub mod og;
 pub mod openapi;
 pub mod pages;
 pub mod passkey;
-pub mod pisa;
 mod proof_graph;
 pub mod ratelimit;
 pub mod render;
@@ -65,15 +62,8 @@ pub fn app(st: Shared) -> Router {
         .route("/log/head", get(api::log_head))
         .route("/log/entries", get(api::log_entries))
         .route("/log/entries/{seq}", get(api::log_entry))
-        .route("/sources", get(api::list_sources))
-        .route("/sources/{id}", get(api::get_source))
-        .route("/projects", get(api::list_projects))
-        .route("/projects/{slug}", get(api::get_project))
         .route("/fields", get(api::list_fields))
         .route("/suggest", get(api::suggest))
-        .route("/submissions", post(api::post_submission))
-        .route("/submissions/{id}", get(api::get_submission))
-        .route("/check", post(api::post_check))
         .route(
             "/statements/find",
             get(api::get_find_statement).post(api::post_find_statement),
@@ -89,11 +79,6 @@ pub fn app(st: Shared) -> Router {
         .route(
             "/native/releases/{id}/theorems/{*name}",
             get(proof_graph::get_api),
-        )
-        .route("/native/collections", post(collections::post_api))
-        .route(
-            "/native/collections/{account}/{slug}/{version}",
-            get(collections::get_api),
         )
         .route_layer(middleware::from_fn(api::known_params))
         .fallback(api::not_found)
@@ -112,35 +97,6 @@ pub fn app(st: Shared) -> Router {
 
     let workspace_router = Router::new()
         .route("/workspace", get(workspace::get))
-        .route("/workspace/sign-in", post(workspace::sign_in))
-        .route(
-            "/workspace/password",
-            get(workspace::password_page).post(accounts::login),
-        )
-        .route(
-            "/workspace/register",
-            get(accounts::register_page).post(accounts::register),
-        )
-        .route(
-            "/workspace/recover",
-            get(accounts::recover_page).post(accounts::recover),
-        )
-        .route("/workspace/account", get(accounts::settings))
-        .route("/workspace/account/password", post(accounts::enroll))
-        .route("/workspace/account/tokens", post(accounts::create_token))
-        .route(
-            "/workspace/account/recovery",
-            post(accounts::replace_recovery),
-        )
-        .route(
-            "/workspace/account/tokens/{id}/revoke",
-            post(accounts::revoke_token),
-        )
-        .route("/workspace/sign-out", post(workspace::sign_out))
-        .route(
-            "/workspace/collections/new",
-            get(collections::new_page).post(collections::post_form),
-        )
         .route("/workspace/drafts", post(workspace::push))
         .route("/workspace/drafts/{id}", get(workspace::draft))
         .route("/workspace/drafts/{id}/publish", post(workspace::publish))
@@ -153,15 +109,13 @@ pub fn app(st: Shared) -> Router {
         .route("/r/{id}", get(native::page))
         .route("/r/{id}/source.json", get(native::download))
         .route("/r/{id}/theorems/{*name}", get(proof_graph::page))
-        .route("/c/{account}/{slug}/{version}", get(collections::page))
-        .route("/p", get(pages::browse::projects))
-        .route("/p/{slug}", get(pages::browse::project))
-        .route("/p/{slug}/feed.xml", get(seo::project_feed))
-        .route("/p/{slug}/b/{commit}", get(pages::browse::build))
-        .route("/s", get(pages::browse::sources))
-        .route("/s/{id}", get(pages::browse::source))
-        .route("/f", get(pages::browse::fields_index))
-        .route("/f/{*id}", get(pages::browse::field))
+        .route("/f", get(|| async { moved("/explore") }))
+        .route(
+            "/f/{*id}",
+            get(|Path(id): Path<String>| async move {
+                moved(&format!("/explore?field={}", util::q(&id)))
+            }),
+        )
         .route("/search", get(pages::search::get))
         .route("/home", get(pages::feed::get))
         .route("/d", post(pages::discussion::start))
@@ -226,21 +180,17 @@ pub fn app(st: Shared) -> Router {
             get(pages::run::attestation_json),
         )
         .route("/v/{id}/steps/{n}/log.txt", get(pages::run::step_log_txt))
-        .route("/log", get(pages::log::index))
-        .route("/log/key.pem", get(pages::log::key_pem))
-        .route("/log/keys/{file}", get(pages::log::one_key_pem))
-        .route("/log/{seq}", get(pages::log::entry))
-        .route("/submit", get(pages::submit::get).post(pages::submit::post))
-        .route("/submit/{id}", get(pages::submit::status))
-        .route("/cli", get(pages::docs::cli))
+        .route("/log/key.pem", get(pages::keys::key_pem))
+        .route("/log/keys/{file}", get(pages::keys::one_key_pem))
+        .route("/connect", get(pages::docs::connect))
+        .route("/cli", get(|| async { moved("/connect#cli") }))
         .route("/about", get(pages::docs::about))
         .route("/press", get(pages::press::get))
-        .route("/api", get(pages::docs::api))
-        .route("/data", get(pages::docs::data))
+        .route("/api", get(|| async { moved("/connect#api") }))
+        .route("/data", get(|| async { moved("/connect#data") }))
         .route("/data/theorems.jsonl", get(seo::export_theorems))
         .route("/data/log.jsonl", get(seo::export_log))
-        .route("/witness", get(pages::docs::witness))
-        .route("/status", get(pages::docs::status))
+        .route("/witness", get(|| async { moved("/connect#witness") }))
         .route("/{page}", get(root_file))
         .route("/mcp", any(mcp_dispatch))
         .route("/robots.txt", get(seo::robots))
@@ -259,7 +209,6 @@ pub fn app(st: Shared) -> Router {
         .route("/favicon.ico", get(og::favicon_ico))
         .route("/og/site.png", get(og::site))
         .route("/og/t/{project}/{file}", get(og::theorem))
-        .route("/og/p/{file}", get(og::project))
         .route("/badge/{project}/{*name}", get(badge))
         .route("/static/{*path}", get(static_file))
         .route("/healthz", get(healthz))
@@ -363,7 +312,7 @@ async fn mcp_dispatch(State(st): State<Shared>, mut req: Request) -> Response {
             .map(|a| a.contains("text/html") && !a.contains("text/event-stream"))
             .unwrap_or(false);
     if wants_html {
-        return pages::docs::mcp_page(&st).await;
+        return moved("/connect#mcp");
     }
     let peer = req
         .extensions()
@@ -439,6 +388,15 @@ async fn static_file(State(st): State<Shared>, Path(path): Path<String>) -> Resp
         }
         None => (StatusCode::NOT_FOUND, "no such file").into_response(),
     }
+}
+
+/// A page that moved for good: browsers and crawlers follow it and keep the method.
+fn moved(to: &str) -> Response {
+    let mut r = StatusCode::PERMANENT_REDIRECT.into_response();
+    if let Ok(v) = HeaderValue::from_str(to) {
+        r.headers_mut().insert(header::LOCATION, v);
+    }
+    r
 }
 
 async fn fallback(State(st): State<Shared>, uri: Uri) -> Response {
@@ -543,7 +501,7 @@ mod canonical_host_tests {
         cfg.origin = "https://qedsquare.com".into();
         cfg.host = "qedsquare.com".into();
         cfg.redirect_hosts.push("qed.so".into());
-        let st = Arc::new(state::AppState::new(pool, cfg, pisa::from_config(None)));
+        let st = Arc::new(state::AppState::new(pool, cfg));
         let router = Router::new()
             .fallback(any(|request: Request| async {
                 let method = request.method().clone();

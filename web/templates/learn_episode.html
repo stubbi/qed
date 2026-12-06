@@ -1,10 +1,8 @@
 {% extends "layout.html" %}
-{% block body_class %}learn-page{% endblock %}
-{% block body %}
-<div id="qed-learn" class="qa-doc" data-course="{{ slug }}" data-episode="{{ code }}" data-tasks="{{ tasks.len() }}">
-  <a class="qa-skip" href="#main">Skip to content</a>
-  {% include "parts/document_header.html" %}
-  <main id="main" tabindex="-1" class="qa-gutter">
+{% block root %}qed-learn{% endblock %}
+{% block root_attrs %} data-course="{{ slug }}" data-episode="{{ code }}" data-tasks="{{ tasks.len() }}"{% endblock %}
+{% block main_class %} class="qa-gutter"{% endblock %}
+{% block main %}
     <nav class="lr-crumbs" aria-label="Breadcrumb"><ol><li><a href="{{ base }}">{{ course_title }}</a></li><li>{{ module_label }}: {{ module_name }}</li></ol></nav>
     <div class="lr-ep">
       <div class="lr-main">
@@ -94,9 +92,5 @@
         {%- endfor %}
       </nav>
     </div>
-  </main>
-  {% include "parts/document_footer.html" %}
-</div>
-<script src="{{ chrome.js }}" defer></script>
-<script src="{{ learn_js }}" defer></script>
 {% endblock %}
+{% block scripts %}<script src="{{ learn_js }}" defer></script>{% endblock %}

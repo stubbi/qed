@@ -15,13 +15,13 @@ use uuid::Uuid;
 
 use crate::api::ApiError;
 use crate::native::api_error;
-use crate::net::{Peer, client_ip};
 use crate::pages::{Chrome, Meta, PageError, html_status};
 use crate::ratelimit;
 use crate::state::{AppState, Shared};
 
 const PATH: &str = "/workspace";
-const SESSION_SECONDS: i64 = 8 * 60 * 60;
+/// Sign-in, then back to the workspace.
+const SIGN_IN: &str = "/auth?next=/workspace";
 
 fn secret_cookie(state: &AppState) -> &'static str {
     if state.cfg.origin.starts_with("https://") {
@@ -127,7 +127,7 @@ pub(crate) fn browser_error(state: &AppState, path: &str, error: ApiError) -> Re
     }
     let page = ErrorView {
         meta: Meta::new(state, path, "QED workspace", "Open your QED workspace.").noindex(),
-        chrome: Chrome::new(state, "submit", vec![]),
+        chrome: Chrome::new(state, "workspace"),
         message: error.message.clone(),
         next: error.next.clone(),
     };
@@ -167,8 +167,8 @@ struct Workspace {
     toolchains: Vec<String>,
     error: Option<String>,
     file_helper: String,
-    resume: Option<Uuid>,
-    auth_name: String,
+    /// The page that sends someone to sign in and back here.
+    sign_in: String,
 }
 
 async fn workspace(
@@ -176,8 +176,6 @@ async fn workspace(
     account: Option<Account>,
     form: SourceForm,
     error: Option<ApiError>,
-    resume: Option<Uuid>,
-    auth_name: String,
 ) -> Response {
     let toolchains = if account.is_some() {
         match native::supported_toolchains(&state.db).await {
@@ -196,14 +194,13 @@ async fn workspace(
             "Upload Lean source and follow private verification.",
         )
         .noindex(),
-        chrome: Chrome::new(state, "submit", vec![]),
+        chrome: Chrome::new(state, "workspace"),
         account: account.map(|a| a.name),
         form,
         toolchains,
         error: error.as_ref().map(|e| format!("{} {}", e.message, e.next)),
         file_helper: state.assets.url("workspace.js"),
-        resume,
-        auth_name,
+        sign_in: SIGN_IN.into(),
     };
     error_headers(
         private(html_status(&page, Some("noindex, follow"), status)),
@@ -301,119 +298,14 @@ pub(crate) async fn get(
                 Some(slug) => fork_form(&state, slug).await.unwrap_or_default(),
                 None => SourceForm::default(),
             };
-            workspace(&state, owner, form, None, resume.draft, String::new()).await
+            workspace(&state, owner, form, None).await
         }
         Err(error) => browser_error(&state, PATH, error),
     }
 }
 
-pub(crate) async fn password_error(
-    state: &AppState,
-    name: String,
-    draft: Option<Uuid>,
-    error: ApiError,
-) -> Response {
-    workspace(state, None, SourceForm::default(), Some(error), draft, name).await
-}
-
-pub(crate) async fn password_page(State(state): State<Shared>, headers: HeaderMap) -> Response {
-    let name = match account(&state, &headers).await {
-        Ok(owner) => owner.map_or_else(String::new, |owner| owner.name),
-        Err(error) => return browser_error(&state, PATH, error),
-    };
-    workspace(&state, None, SourceForm::default(), None, None, name).await
-}
-
 fn draft_path(id: Uuid) -> String {
     format!("{PATH}/drafts/{id}")
-}
-
-fn sign_in_path(id: Uuid) -> String {
-    format!("{PATH}?draft={id}")
-}
-
-#[derive(Deserialize)]
-pub(crate) struct SignIn {
-    token: String,
-    draft: Option<Uuid>,
-}
-
-pub(crate) async fn sign_in(
-    State(state): State<Shared>,
-    Peer(peer): Peer,
-    headers: HeaderMap,
-    Form(form): Form<SignIn>,
-) -> Response {
-    if let Err(error) = verify_origin(&state, &headers) {
-        return browser_error(&state, PATH, error);
-    }
-    let ip = client_ip(&headers, peer, state.cfg.trust_proxy);
-    let limit = state
-        .limiter
-        .hit(ratelimit::SUBMIT, &format!("workspace:{ip}"));
-    if !limit.allowed {
-        return browser_error(
-            &state,
-            PATH,
-            ApiError::limited(&limit, "sign-in attempts an hour"),
-        );
-    }
-    let mut secret = [0; 32];
-    if getrandom::fill(&mut secret).is_err() {
-        return browser_error(
-            &state,
-            PATH,
-            ApiError::unavailable("QED could not start a session.", "Try again in a minute."),
-        );
-    }
-    let secret = hex::encode(secret);
-    let digest = qed_core::sha256_hex(secret.as_bytes());
-    let previous = cookie_digest(&state, &headers);
-    match native::start_browser_session(
-        &state.db,
-        form.token.trim(),
-        &digest,
-        previous.as_deref(),
-        SESSION_SECONDS,
-    )
-    .await
-    {
-        Ok(true) => cookie_response(
-            &state,
-            Redirect::to(&form.draft.map_or_else(|| PATH.into(), draft_path)).into_response(),
-            &secret,
-            SESSION_SECONDS,
-        ),
-        Ok(false) => {
-            workspace(
-                &state,
-                None,
-                SourceForm::default(),
-                Some(ApiError::new(
-                    StatusCode::UNAUTHORIZED,
-                    "invalid_token",
-                    "QED could not sign you in.",
-                    "Check that your QED access token is current.",
-                )),
-                form.draft,
-                String::new(),
-            )
-            .await
-        }
-        Err(error) => browser_error(&state, PATH, api_error(error)),
-    }
-}
-
-pub(crate) async fn sign_out(State(state): State<Shared>, headers: HeaderMap) -> Response {
-    if let Err(error) = verify_origin(&state, &headers) {
-        return browser_error(&state, PATH, error);
-    }
-    if let Some(digest) = cookie_digest(&state, &headers)
-        && let Err(error) = native::end_browser_session(&state.db, &digest).await
-    {
-        return browser_error(&state, PATH, api_error(error));
-    }
-    cookie_response(&state, Redirect::to(PATH).into_response(), "", 0)
 }
 
 pub(crate) async fn push(
@@ -436,8 +328,6 @@ pub(crate) async fn push(
             Some(owner),
             form,
             Some(ApiError::limited(&limit, "draft uploads an hour")),
-            None,
-            String::new(),
         )
         .await;
     }
@@ -449,7 +339,7 @@ pub(crate) async fn push(
     };
     match result {
         Ok((draft, _)) => private(Redirect::to(&format!("{PATH}/drafts/{draft}")).into_response()),
-        Err(error) => workspace(&state, Some(owner), form, Some(error), None, String::new()).await,
+        Err(error) => workspace(&state, Some(owner), form, Some(error)).await,
     }
 }
 
@@ -507,6 +397,7 @@ fn normalize_lines(source: &str) -> String {
 struct DraftView {
     meta: Meta,
     chrome: Chrome,
+    handle: String,
     draft: native::Draft,
     steps: Vec<Step>,
     theorems: Vec<native::ReleasedTheorem>,
@@ -520,7 +411,7 @@ async fn draft_view(
     error: Option<ApiError>,
 ) -> Result<Response, ApiError> {
     let Some(owner) = account(state, headers).await? else {
-        return Ok(private(Redirect::to(&sign_in_path(id)).into_response()));
+        return Ok(private(Redirect::to(SIGN_IN).into_response()));
     };
     let draft = native::draft(&state.db, owner.id, id)
         .await
@@ -550,7 +441,8 @@ async fn draft_view(
             "Follow verification of a private revision.",
         )
         .noindex(),
-        chrome: Chrome::new(state, "submit", vec![(PATH.into(), "Workspace".into())]),
+        chrome: Chrome::new(state, "workspace"),
+        handle: owner.name.clone(),
         draft,
         steps,
         theorems,
@@ -588,7 +480,7 @@ pub(crate) async fn publish(
     }
     let owner = match account(&state, &headers).await {
         Ok(Some(owner)) => owner,
-        Ok(None) => return private(Redirect::to(&sign_in_path(id)).into_response()),
+        Ok(None) => return private(Redirect::to(SIGN_IN).into_response()),
         Err(error) => return browser_error(&state, &path, error),
     };
     match native::publish(&state.db, owner.id, id, form.verification_id).await {

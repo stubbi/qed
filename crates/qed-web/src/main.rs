@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use qed_web::{config::Config, pisa, state::AppState};
+use qed_web::{config::Config, state::AppState};
 use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::{Layer, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
@@ -48,12 +48,6 @@ async fn main() -> anyhow::Result<()> {
             "refusing to start: QED_ENV is production and the database holds development fixtures written by qed-seed"
         );
     }
-    if cfg.pisa_url.is_none() {
-        tracing::warn!(
-            "QED_PISA_URL is not set: /api/v1/check and check_lean answer not_available"
-        );
-    }
-    let pisa = pisa::from_config(cfg.pisa_url.as_deref());
     let bind = cfg.bind;
     let metrics_bind = cfg.metrics_bind;
     let blobs: Option<Arc<dyn qed_core::blob::BlobStore>> = match &cfg.blobs {
@@ -73,7 +67,7 @@ async fn main() -> anyhow::Result<()> {
         }
         None => None,
     };
-    let mut state = AppState::new(db, cfg, pisa);
+    let mut state = AppState::new(db, cfg);
     if let Some(b) = blobs {
         state = state.with_blobs(b);
     }

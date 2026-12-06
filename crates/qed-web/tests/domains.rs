@@ -9,16 +9,13 @@ use qed_web::{config::Config, state::AppState};
 
 fn site_with(change: impl FnOnce(&mut Config)) -> App {
     let pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(100))
         .connect_lazy("postgres://nobody@127.0.0.1:9/none")
         .expect("a lazy pool");
     let mut config = Config::for_tests("unused");
     change(&mut config);
     App {
-        router: qed_web::app(Arc::new(AppState::new(
-            pool,
-            config,
-            qed_web::pisa::from_config(None),
-        ))),
+        router: qed_web::app(Arc::new(AppState::new(pool, config))),
     }
 }
 
@@ -112,18 +109,14 @@ async fn legacy_api_posts_and_mcp_initialization_are_served_directly() {
     let response = site
         .req(
             "POST",
-            "/api/v1/check",
+            "/api/v1/statements/find",
             &[("host", "qed.so"), ("content-type", "application/json")],
-            Some(r#"{"code":"theorem sample : True := trivial"}"#),
+            Some(r#"{"statement":"theorem sample : True"}"#),
         )
         .await;
-    assert_eq!(
-        response.status,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "{}",
-        response.body
-    );
-    assert!(response.body.contains("not_available"), "{}", response.body);
+    // The API answers itself, with no redirect to the new host.
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    assert!(response.body.contains("\"parsed\""), "{}", response.body);
     assert!(!response.headers.contains_key(header::LOCATION));
     let response = site.req("POST", "/mcp", &[
         ("host", "qed.so"), ("content-type", "application/json"),

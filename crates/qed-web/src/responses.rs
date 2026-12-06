@@ -62,11 +62,6 @@ pub struct TheoremList {
     /// Pass back as `cursor`, with the same query and filters, for the next page. A cursor is a
     /// keyset position and stays valid as theorems are added.
     pub next_cursor: Option<String>,
-    /// With a query, on the first page, on a server that runs a Lean checker: theorems found by
-    /// meaning, with the same filters. Left out when the server has none (`GET /api/v1/status`,
-    /// `pisa.status` "not configured").
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub similar_in_meaning: Option<Vec<MatchedItem>>,
     /// MCP only: what the listing means.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<&'static str>,
@@ -122,12 +117,11 @@ pub struct MatchedItem {
     #[serde(flatten)]
     pub item: TheoremItem,
     /// How it matched. `statement_sha256` and `type_sha256` are exact. The others are candidates
-    /// from the text or from PISA: `same_shape` (the same text once names and notation are set
-    /// aside), `similar_statement` (with `score`), `similar_in_meaning` (PISA's search) and
-    /// `negated_shape` (it reads as the negation of the statement given, or that statement as its
+    /// from the text: `same_shape` (the same text once names and notation are set aside),
+    /// `similar_statement` (with `score`) and `negated_shape` (it reads as the negation of the statement given, or that statement as its
     /// negation). A candidate can state something else.
     #[serde(rename = "match")]
-    #[schemars(extend("enum" = ["statement_sha256", "type_sha256", "same_shape", "similar_statement", "similar_in_meaning", "negated_shape"]))]
+    #[schemars(extend("enum" = ["statement_sha256", "type_sha256", "same_shape", "similar_statement", "negated_shape"]))]
     pub how: &'static str,
     /// Text similarity from 0 to 1, for `similar_statement`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -242,23 +236,15 @@ pub struct Credit {
     pub note: &'static str,
 }
 
-/// The project a theorem belongs to.
+/// The repository QED built the theorem from: provenance, the same for every entry.
 #[derive(Serialize, JsonSchema)]
-pub struct ProjectInfo {
-    pub slug: String,
-    pub name: String,
-    pub repository: Option<String>,
-    pub homepage: Option<String>,
-    pub licence: Option<String>,
-    pub url: String,
-}
-
-/// The source a project comes from.
-#[derive(Serialize, JsonSchema)]
-pub struct SourceInfo {
-    pub id: String,
+pub struct Repository {
+    /// `owner/name` as the repository's address gives it.
     pub name: String,
     pub url: Option<String>,
+    /// The owner's page on QED, for a repository on GitHub.
+    pub owner_url: Option<String>,
+    pub homepage: Option<String>,
     pub licence: Option<String>,
 }
 
@@ -369,8 +355,7 @@ pub struct TheoremRecord {
     pub commit: Option<String>,
     pub pair_files: Option<PairFiles>,
     pub credit: Option<Credit>,
-    pub project_info: ProjectInfo,
-    pub source: SourceInfo,
+    pub repository: Repository,
     /// Every constant the statement and proof use.
     pub uses: Vec<String>,
     pub uses_listed: Vec<TheoremRef>,
@@ -529,62 +514,6 @@ pub struct LogEntryPage {
     pub hash: &'static str,
 }
 
-/// Candidates of a source by state.
-#[derive(Serialize, JsonSchema)]
-pub struct CandidateCounts {
-    pub total: i64,
-    pub waiting: i64,
-    pub verified: i64,
-    pub not_passed: i64,
-}
-
-/// A source QED reads candidates from.
-#[derive(Serialize, JsonSchema)]
-pub struct Source {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub url: Option<String>,
-    pub licence: Option<String>,
-    pub description: Option<String>,
-    pub verified_theorems: i64,
-    pub projects: i64,
-    pub candidates: CandidateCounts,
-    pub last_verified_at: Option<String>,
-    pub page: String,
-}
-
-#[derive(Serialize, JsonSchema)]
-pub struct SourceList {
-    pub items: Vec<Source>,
-}
-
-/// A project with verified theorems.
-#[derive(Serialize, JsonSchema)]
-pub struct Project {
-    pub slug: String,
-    pub name: String,
-    /// The id of its source.
-    pub source: String,
-    pub repository: Option<String>,
-    pub homepage: Option<String>,
-    pub licence: Option<String>,
-    pub description: Option<String>,
-    pub verified_theorems: i64,
-    pub conditional: i64,
-    pub latest_commit: Option<String>,
-    pub latest_toolchain: Option<String>,
-    pub last_verified_at: Option<String>,
-    pub page: String,
-    /// Its theorems over the API.
-    pub theorems_url: String,
-}
-
-#[derive(Serialize, JsonSchema)]
-pub struct ProjectList {
-    pub items: Vec<Project>,
-}
-
 /// A field or an area within one.
 #[derive(Serialize, JsonSchema)]
 pub struct Field {
@@ -598,61 +527,6 @@ pub struct Field {
 #[derive(Serialize, JsonSchema)]
 pub struct FieldList {
     pub items: Vec<Field>,
-}
-
-/// A run of a submission.
-#[derive(Serialize, JsonSchema)]
-pub struct SubmissionRun {
-    pub verification: VerificationRef,
-    pub result: String,
-    pub reason: Option<String>,
-    pub finished_at: String,
-}
-
-/// A theorem a submission's run checked, with its status.
-#[derive(Serialize, JsonSchema)]
-pub struct CheckedTheorem {
-    #[serde(flatten)]
-    pub theorem: TheoremRef,
-    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked", "open"]))]
-    pub status: String,
-    /// Why it is not listed; null when it is.
-    pub reason: Option<&'static str>,
-}
-
-/// Where a submission stands.
-#[derive(Serialize, JsonSchema)]
-pub struct Submission {
-    #[schemars(with = "String", extend("format" = "uuid"))]
-    pub id: Uuid,
-    pub via: String,
-    pub created_at: String,
-    pub kind: Option<String>,
-    pub state: Option<String>,
-    pub reason: Option<String>,
-    /// True once QED has a result; stop polling then. A run that ends in a fault is tried again,
-    /// up to five attempts: `state` is `fault` and `finished` stays false until the last one.
-    pub finished: bool,
-    /// Its place in the queue while it waits, also for a fault QED tries again.
-    pub queue_position: Option<i64>,
-    /// When not finished: ask again after this many seconds.
-    pub poll_after_seconds: Option<i64>,
-    /// Finished runs, newest first.
-    pub runs: Vec<SubmissionRun>,
-    /// The run under way, while there is one. `get_verification` (or its `api_url`) gives its
-    /// steps so far with `sealed: false`, and `get_step_log` each step's output.
-    pub running: Option<VerificationRef>,
-    pub listed: Vec<CheckedTheorem>,
-    pub not_listed: Vec<CheckedTheorem>,
-    pub status_url: String,
-}
-
-/// PISA's check result, with QED's note.
-#[derive(Serialize, JsonSchema)]
-pub struct CheckAnswer {
-    #[serde(flatten)]
-    pub result: serde_json::Map<String, Value>,
-    pub note: &'static str,
 }
 
 /// A witness run QED stored and compared.
@@ -695,8 +569,6 @@ pub struct RunFileText {
 pub struct Counts {
     pub verified: i64,
     pub conditional: i64,
-    pub projects: i64,
-    pub sources: i64,
     pub verifications: i64,
     pub log_entries: i64,
     pub pending_candidates: i64,
@@ -731,11 +603,10 @@ pub struct StateCount {
     pub count: i64,
 }
 
-/// The state of the database, PISA, the queue and the log.
+/// The state of the database, the queue and the attestation chain.
 #[derive(Serialize, JsonSchema)]
 pub struct Status {
     pub database: &'static str,
-    pub pisa: crate::pisa::PisaHealth,
     #[schemars(with = "Counts")]
     pub counts: qed_core::read::registry::Counts,
     pub queue: Queue,
@@ -759,7 +630,7 @@ pub struct FieldError {
 /// An error.
 #[derive(Serialize, JsonSchema)]
 pub struct ErrorDetail {
-    #[schemars(extend("enum" = ["bad_request", "not_found", "invalid", "not_supported", "rate_limited", "unavailable", "internal", "unknown_witness", "refused", "duplicate", "not_available", "submission_retired", "version_exists", "unavailable_release", "authentication_required", "invalid_body", "verification_changed", "unsupported_toolchain", "no_listable_theorems"]))]
+    #[schemars(extend("enum" = ["bad_request", "not_found", "invalid", "not_supported", "rate_limited", "unavailable", "internal", "unknown_witness", "refused", "duplicate", "version_exists", "unavailable_release", "authentication_required", "invalid_body", "verification_changed", "unsupported_toolchain", "no_listable_theorems"]))]
     pub code: String,
     /// What went wrong.
     pub message: String,

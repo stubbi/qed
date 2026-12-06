@@ -45,6 +45,8 @@ pub struct ExploreQuery {
     pub since: Option<String>,
     pub sort: Option<String>,
     pub after: Option<String>,
+    /// `all`, or a cursor: the full list of published proofs for the query, a page at a time.
+    pub proofs: Option<String>,
     /// `1` returns only the part of the page below the search box, for `site.js`.
     pub partial: Option<String>,
     /// `1` searches the query as typed, without correcting its spelling.
@@ -216,8 +218,10 @@ pub struct Card {
     pub field: Option<(String, String)>,
     /// The repository's owner and its profile, when the repository is on GitHub.
     pub owner: Option<(String, String)>,
-    /// The project's name and page.
-    pub project: (String, String),
+    /// The repository's name and address.
+    pub repo: (String, Option<String>),
+    /// Show the whole statement instead of its first lines.
+    pub full: bool,
     pub module: Option<String>,
     pub used: Option<String>,
     pub used_em: bool,
@@ -279,7 +283,7 @@ pub struct Body {
     pub corrected: Option<Corrected>,
     pub partial_note: Option<String>,
     pub native: Vec<NativeCard>,
-    pub native_more: Option<String>,
+    pub native_more: Option<(String, &'static str)>,
     pub cards: Vec<Card>,
     pub more: Option<String>,
     pub empty_registry: bool,
@@ -396,6 +400,17 @@ impl Card {
         Card::from(r, Usage::default(), &[], Order::New, false, &Ask::default())
     }
 
+    /// As [`Card::plain`], with the whole statement.
+    pub(crate) fn whole(r: &TheoremRow) -> Card {
+        let mut c = Card::plain(r);
+        let statement = list_statement(r.type_text.as_deref().unwrap_or(""));
+        let (hypotheses, claim) = split_statement(statement);
+        c.hypotheses_html = hypotheses.map(|h| marked(h, &[], false));
+        c.claim_html = marked(claim, &[], false);
+        c.full = true;
+        c
+    }
+
     fn from(
         r: &TheoremRow,
         usage: Usage,
@@ -434,10 +449,8 @@ impl Card {
         let open = r.status == "open";
         Card {
             owner: qed_core::read::owners::of(r.project_repo_url.as_deref()),
-            project: (
-                r.project_name.clone(),
-                format!("/p/{}", util::seg(&r.project_slug)),
-            ),
+            repo: super::repository(&r.project_name, r.project_repo_url.as_deref()),
+            full: false,
             href: util::slug_path(&r.slug),
             copy_id: format!("xn-{}", r.id.simple()),
             name_html: marked(&r.name, terms, true),
@@ -515,6 +528,7 @@ async fn body(
     st: &Shared,
     ask: &Ask,
     after: Option<&str>,
+    proofs: Option<&str>,
 ) -> Result<(Body, explore::Page), sqlx::Error> {
     let order = ask.order();
     let page = explore::page(
@@ -809,10 +823,22 @@ async fn body(
 
     let (native, native_more) =
         if !ask.q.is_empty() && after.is_none() && f.fields.is_empty() && !open_list {
+            let all = proofs.is_some();
+            let from = proofs.and_then(search::SearchKey::decode);
+            let limit = if all { PAGE } else { NATIVE };
             let found =
-                native_search::search(&st.db, &ask.q, f.status.as_deref(), None, NATIVE).await?;
-            let more = (found.capped || found.next.is_some())
-                .then(|| format!("/search?q={}", util::q(&ask.q)));
+                native_search::search(&st.db, &ask.q, f.status.as_deref(), from, limit).await?;
+            let more = match (&found.next, all) {
+                (Some(key), true) => Some((
+                    format!("{}&proofs={}", ask.href(), util::q(&key.encode())),
+                    "More published proofs",
+                )),
+                (_, false) if found.capped || found.next.is_some() => Some((
+                    format!("{}&proofs=all", ask.href()),
+                    "All published proofs for this search",
+                )),
+                _ => None,
+            };
             (
                 found
                     .proofs
@@ -986,7 +1012,8 @@ pub async fn get(
     let r: PageResult = async {
         let ask = Ask::from(&p);
         let after = p.after.as_deref().filter(|a| !a.is_empty());
-        let (body, page) = body(&st, &ask, after).await?;
+        let proofs = p.proofs.as_deref().filter(|a| !a.is_empty());
+        let (body, page) = body(&st, &ask, after, proofs).await?;
         if p.partial.as_deref() == Some("1") {
             let html = body.render().unwrap_or_default();
             return Ok((
@@ -1038,7 +1065,7 @@ pub async fn get(
         }
         let page_view = ExplorePage {
             meta,
-            chrome: Chrome::new(&st, "explore", vec![]),
+            chrome: Chrome::new(&st, "explore"),
             q: ask.q.clone(),
             keep,
             body: body.render().unwrap_or_default(),

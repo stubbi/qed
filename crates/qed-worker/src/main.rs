@@ -31,13 +31,6 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Issue a one-use setup code for an existing QED account.
-    IssueNativeEnrollment {
-        #[arg(long)]
-        account: String,
-        #[arg(long)]
-        out: PathBuf,
-    },
     /// Revoke a QED account access token by its public identifier.
     RevokeNativeToken { id: uuid::Uuid },
     /// Run the job loops, housekeeping and the metrics endpoint until stopped.
@@ -339,11 +332,7 @@ async fn main() -> anyhow::Result<()> {
     let config = config::Config::from_env()?;
     match &cli.cmd {
         Cmd::IssueNativeToken { account, out } => {
-            issue_native_token(&config.database_url, account, out, false).await?;
-            return Ok(());
-        }
-        Cmd::IssueNativeEnrollment { account, out } => {
-            issue_native_token(&config.database_url, account, out, true).await?;
+            issue_native_token(&config.database_url, account, out).await?;
             return Ok(());
         }
         Cmd::RevokeNativeToken { id } => {
@@ -650,7 +639,6 @@ async fn main() -> anyhow::Result<()> {
         | Cmd::Keygen
         | Cmd::IssueNativeToken { .. }
         | Cmd::RevokeNativeToken { .. }
-        | Cmd::IssueNativeEnrollment { .. }
         | Cmd::ArchiveNativeRelease { .. }
         | Cmd::ArchivePendingNativeReleases { .. } => {}
     }
@@ -711,7 +699,6 @@ async fn issue_native_token(
     database_url: &str,
     account: &str,
     out: &std::path::Path,
-    enrollment: bool,
 ) -> anyhow::Result<()> {
     use anyhow::Context;
     use rand::RngCore;
@@ -720,8 +707,7 @@ async fn issue_native_token(
 
     let mut bytes = [0; 32];
     rand::rngs::OsRng.try_fill_bytes(&mut bytes)?;
-    let prefix = if enrollment { "qed_enroll_" } else { "qed_" };
-    let token = format!("{prefix}{}", hex::encode(bytes));
+    let token = format!("qed_{}", hex::encode(bytes));
     let digest = qed_core::sha256_hex(token.as_bytes());
     let pool = qed_core::db::connect(database_url, 2, 10_000).await?;
     let mut file = std::fs::OpenOptions::new()
@@ -730,15 +716,9 @@ async fn issue_native_token(
         .mode(0o600)
         .open(out)
         .with_context(|| format!("create token file {}", out.display()))?;
-    let issued: anyhow::Result<_> = if enrollment {
-        qed_core::db::accounts::issue_enrollment(&pool, account, &digest)
-            .await
-            .map_err(Into::into)
-    } else {
-        qed_core::db::native::issue_token(&pool, account, &digest)
-            .await
-            .map_err(Into::into)
-    };
+    let issued: anyhow::Result<_> = qed_core::db::native::issue_token(&pool, account, &digest)
+        .await
+        .map_err(Into::into);
     let (id, expires) = match issued {
         Ok(value) => value,
         Err(error) => {
@@ -747,11 +727,7 @@ async fn issue_native_token(
         }
     };
     if let Err(error) = writeln!(file, "{token}").and_then(|()| file.sync_all()) {
-        if enrollment {
-            qed_core::db::accounts::revoke_enrollment(&pool, id).await?;
-        } else {
-            qed_core::db::native::revoke_token(&pool, id).await?;
-        }
+        qed_core::db::native::revoke_token(&pool, id).await?;
         return Err(error).with_context(|| format!("write token file {}", out.display()));
     }
     eprintln!(

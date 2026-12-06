@@ -8,8 +8,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use qed_core::read::{
-    self, fields, kernels, log as qlog, registry, runs, search, stats, submissions, suggest,
-    theorems, verifications,
+    self, fields, kernels, log as qlog, registry, runs, search, stats, suggest, theorems,
+    verifications,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,6 @@ use uuid::Uuid;
 
 use crate::net::{Peer, client_ip};
 use crate::pages::run::head_valid;
-use crate::pisa::CheckRequest;
 use crate::ratelimit::{self, Decision};
 use crate::responses as r;
 use crate::state::{AppState, Shared};
@@ -291,7 +290,7 @@ pub(crate) fn cursor_decode(c: Option<&str>, kind: char) -> Result<Option<String
 pub struct TheoremPage {
     pub rows: Vec<theorems::TheoremRow>,
     /// How many match, when QED can say cheaply: up to `search::MATCH_CAP` for a search, the
-    /// project's or the field's count for a list.
+    /// field's count for a list.
     pub total: Option<i64>,
     /// True when more theorems match the words than QED ranked.
     pub capped: bool,
@@ -307,7 +306,6 @@ pub struct TheoremPage {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ListRequest {
     pub q: Option<String>,
-    pub project: Option<String>,
     pub field: Option<String>,
     pub status: Option<String>,
     pub sort: Option<String>,
@@ -323,7 +321,6 @@ pub struct ListRequest {
 pub const LIST_PARAMS: &[&str] = &[
     "q",
     "as_typed",
-    "project",
     "field",
     "status",
     "sort",
@@ -353,8 +350,8 @@ pub fn parse_date(name: &str, v: &str) -> Result<chrono::DateTime<chrono::Utc>, 
     ))
 }
 
-/// The project a caller named, in any letter case, or a 404 that suggests near slugs.
-pub async fn resolve_project(st: &AppState, slug: &str) -> Result<registry::Project, ApiError> {
+/// The project slug a caller named, in any letter case, or a 404 that suggests near slugs.
+pub async fn resolve_project(st: &AppState, slug: &str) -> Result<String, ApiError> {
     if let Some(p) = registry::project_any_case(&st.db, slug).await? {
         return Ok(p);
     }
@@ -365,10 +362,10 @@ pub async fn resolve_project(st: &AppState, slug: &str) -> Result<registry::Proj
     };
     Err(ApiError::not_found(
         format!("QED has no project {slug}."),
-        format!("{hint}GET /api/v1/projects lists every project with verified theorems."),
+        format!("{hint}Search for the theorem with GET /api/v1/theorems?q=."),
     )
     .mcp(format!(
-        "{hint}Call list_projects for every project, or search_theorems without a project."
+        "{hint}Call search_theorems with the theorem's name."
     ))
     .suggest(near.into_iter().map(Value::String).collect()))
 }
@@ -387,7 +384,7 @@ pub async fn theorem_page(
     {
         return Err(ApiError::bad_request(
             format!("status {s} is not listed."),
-            "Use verified or conditional. Theorems that are pending or failed are not listed; a submission's status is at GET /api/v1/submissions/{id}.",
+            "Use verified or conditional. Pending and failed theorems are not listed.",
         ));
     }
     let field = some(&req.field);
@@ -414,18 +411,14 @@ pub async fn theorem_page(
     let verified_after = some(&req.verified_after)
         .map(|v| parse_date("verified_after", v))
         .transpose()?;
-    let project = match some(&req.project) {
-        Some(slug) => Some(resolve_project(st, slug).await?),
-        None => None,
-    };
     let cursor = some(&req.cursor);
     if !q.is_empty() && sort.is_none() {
         let filters = search::Filters {
-            project: project.as_ref().map(|p| p.slug.clone()),
             field: field.map(fields::matching_ids),
             status: some(&req.status).map(String::from),
             first_verified_after,
             verified_after,
+            ..Default::default()
         };
         let after = match cursor_decode(cursor, 's')? {
             Some(k) => Some(search::SearchKey::decode(&k).ok_or_else(bad_cursor)?),
@@ -468,7 +461,6 @@ pub async fn theorem_page(
         None => None,
     };
     let filter = theorems::RecentFilter {
-        project: project.as_ref().map(|p| p.id),
         fields: field.map(fields::matching_ids),
         status: some(&req.status).map(String::from),
         first_verified_after,
@@ -479,10 +471,9 @@ pub async fn theorem_page(
     let more = rows.len() as i64 > limit;
     let rows: Vec<_> = rows.into_iter().take(limit as usize).collect();
     let dated = first_verified_after.is_some() || verified_after.is_some();
-    let total = match (&project, field, some(&req.status), dated) {
-        (Some(p), None, None, false) => Some(p.theorems),
-        (None, Some(f), None, false) => Some(stats::field(&st.db, f).await?),
-        (None, None, None, false) => st.counts().await.ok().map(|c| c.verified + c.conditional),
+    let total = match (field, some(&req.status), dated) {
+        (Some(f), None, false) => Some(stats::field(&st.db, f).await?),
+        (None, None, false) => st.counts().await.ok().map(|c| c.verified + c.conditional),
         _ => None,
     };
     Ok(TheoremPage {
@@ -526,7 +517,6 @@ pub fn page_json(st: &AppState, page: &TheoremPage) -> r::TheoremList {
         }),
         corrected_query: page.corrected.clone(),
         next_cursor: page.next_cursor.clone(),
-        similar_in_meaning: None,
         note: None,
     }
 }
@@ -756,53 +746,7 @@ pub async fn list_theorems(
     ApiQuery(q): ApiQuery<ListRequest>,
 ) -> ApiResult {
     let page = theorem_page(&st, &q, 20).await?;
-    let mut out = page_json(&st, &page);
-    let text = q.q.clone().unwrap_or_default();
-    if q.cursor.is_none() && text.trim().len() >= 3 && st.pisa.configured() {
-        out.similar_in_meaning = Some(similar_in_meaning(&st, &text, &q, &page.rows).await?);
-    }
-    ok(out)
-}
-
-/// Theorems PISA's search by meaning finds for `q` that the ranked page does not already hold,
-/// with the same project, field and status filters. Empty when PISA does not answer.
-pub async fn similar_in_meaning(
-    st: &AppState,
-    q: &str,
-    req: &ListRequest,
-    shown: &[theorems::TheoremRow],
-) -> Result<Vec<r::MatchedItem>, ApiError> {
-    let Ok(hits) = st.pisa.search(q, 10).await else {
-        return Ok(vec![]);
-    };
-    let names: Vec<String> = hits
-        .into_iter()
-        .map(|h| h.name)
-        .filter(|n| !shown.iter().any(|x| &x.name == n))
-        .collect();
-    let project = match some(&req.project) {
-        Some(p) => Some(resolve_project(st, p).await?.slug),
-        None => None,
-    };
-    let fields = some(&req.field).map(fields::matching_ids);
-    let status = some(&req.status);
-    Ok(search::by_exact_names(&st.db, &names)
-        .await?
-        .iter()
-        .filter(|r| project.as_ref().is_none_or(|p| &r.project_slug == p))
-        .filter(|r| {
-            fields
-                .as_ref()
-                .is_none_or(|f| r.fields.iter().any(|x| f.contains(x)))
-        })
-        .filter(|r| status.is_none_or(|s| r.status == s))
-        .take(5)
-        .map(|x| r::MatchedItem {
-            item: item(st, x),
-            how: "similar_in_meaning",
-            score: None,
-        })
-        .collect())
+    ok(page_json(&st, &page))
 }
 
 /// The full JSON of a theorem, shared with MCP.
@@ -812,14 +756,14 @@ pub async fn theorem_json(
     name: &str,
 ) -> Result<r::TheoremRecord, ApiError> {
     let p = resolve_project(st, project).await?;
-    let Some(t) = theorems::detail(&st.db, &format!("{}/{name}", p.slug)).await? else {
-        let near = nearby(st, Some(&p.slug), name).await?;
+    let Some(t) = theorems::detail(&st.db, &format!("{p}/{name}")).await? else {
+        let near = nearby(st, Some(&p), name).await?;
         let hint = match near.first() {
             Some(n) => format!("Did you mean {}? ", n["name"].as_str().unwrap_or("")),
             None => String::new(),
         };
         return Err(ApiError::not_found(
-            format!("QED has no theorem {name} in {}.", p.slug),
+            format!("QED has no theorem {name} in {p}."),
             format!(
                 "{hint}Search with GET /api/v1/theorems?q={}. QED keeps a record of every theorem it has run, listed or not.",
                 util::q(name)
@@ -977,19 +921,13 @@ pub async fn theorem_json(
             as_recorded_by_repository: c.clone(),
             note: "The repository's own record. QED did not check it.",
         }),
-        project_info: r::ProjectInfo {
-            slug: t.project_slug.clone(),
+        repository: r::Repository {
             name: t.project_name.clone(),
-            repository: t.repository(),
+            url: t.repository(),
+            owner_url: qed_core::read::owners::of(t.project_repo_url.as_deref())
+                .map(|(_, path)| st.cfg.url(&path)),
             homepage: t.project_homepage.clone(),
             licence: t.project_licence.clone(),
-            url: st.cfg.url(&format!("/p/{}", util::seg(&t.project_slug))),
-        },
-        source: r::SourceInfo {
-            id: t.source_id.clone(),
-            name: t.source_name.clone(),
-            url: t.source_url.clone(),
-            licence: t.source_licence.clone(),
         },
         uses_listed: deps
             .iter()
@@ -1334,7 +1272,7 @@ pub fn head_json(st: &AppState, h: &qlog::Head) -> r::LogHead {
                 format!("https://search.sigstore.dev/?logIndex={}", x.log_index)
             }),
         }),
-        public_key_url: st.cfg.url(&crate::pages::log::key_path(&h.key_id)),
+        public_key_url: st.cfg.url(&crate::pages::keys::key_path(&h.key_id)),
     }
 }
 
@@ -1519,92 +1457,6 @@ pub async fn log_entry(State(st): State<Shared>, Path(seq): Path<i64>) -> ApiRes
     }
 }
 
-/// `GET /api/v1/sources`
-pub async fn list_sources(State(st): State<Shared>) -> ApiResult {
-    ok(sources_json(&st).await?)
-}
-
-pub async fn sources_json(st: &AppState) -> Result<r::SourceList, ApiError> {
-    Ok(r::SourceList {
-        items: registry::sources(&st.db)
-            .await?
-            .iter()
-            .map(|s| source_json(st, s))
-            .collect(),
-    })
-}
-
-fn source_json(st: &AppState, s: &registry::Source) -> r::Source {
-    r::Source {
-        id: s.id.clone(),
-        name: s.name.clone(),
-        kind: s.kind.clone(),
-        url: s.url.clone(),
-        licence: s.licence.clone(),
-        description: s.description.clone(),
-        verified_theorems: s.theorems,
-        projects: s.projects,
-        candidates: r::CandidateCounts {
-            total: s.candidates,
-            waiting: s.candidates_pending,
-            verified: s.candidates_verified,
-            not_passed: s.candidates_failed,
-        },
-        last_verified_at: s.last_verified_at.as_ref().map(util::rfc3339),
-        page: st.cfg.url(&format!("/s/{}", util::seg(&s.id))),
-    }
-}
-
-/// `GET /api/v1/sources/{id}`
-pub async fn get_source(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult {
-    match registry::source(&st.db, &id).await? {
-        Some(s) => ok(source_json(&st, &s)),
-        None => Err(ApiError::not_found(
-            format!("QED has no source {id}."),
-            "GET /api/v1/sources lists them.",
-        )),
-    }
-}
-
-pub fn project_json(st: &AppState, p: &registry::Project) -> r::Project {
-    r::Project {
-        slug: p.slug.clone(),
-        name: p.name.clone(),
-        source: p.source_id.clone(),
-        repository: p.repo_url.clone(),
-        homepage: p.homepage.clone(),
-        licence: p.licence.clone(),
-        description: p.description.clone(),
-        verified_theorems: p.theorems,
-        conditional: p.conditional,
-        latest_commit: p.latest_commit.clone(),
-        latest_toolchain: p.latest_toolchain.clone(),
-        last_verified_at: p.last_verified_at.as_ref().map(util::rfc3339),
-        page: st.cfg.url(&format!("/p/{}", util::seg(&p.slug))),
-        theorems_url: st
-            .cfg
-            .url(&format!("/api/v1/theorems?project={}", util::q(&p.slug))),
-    }
-}
-
-/// Every project with verified theorems. Shared with MCP.
-pub async fn projects_json(st: &AppState) -> Result<r::ProjectList, ApiError> {
-    let ps = registry::projects(&st.db, None).await?;
-    Ok(r::ProjectList {
-        items: ps.iter().map(|p| project_json(st, p)).collect(),
-    })
-}
-
-/// `GET /api/v1/projects`
-pub async fn list_projects(State(st): State<Shared>) -> ApiResult {
-    ok(projects_json(&st).await?)
-}
-
-/// `GET /api/v1/projects/{slug}`
-pub async fn get_project(State(st): State<Shared>, Path(slug): Path<String>) -> ApiResult {
-    ok(project_json(&st, &resolve_project(&st, &slug).await?))
-}
-
 /// Every field and area with its count. Shared with MCP.
 pub async fn fields_json(st: &AppState) -> Result<r::FieldList, ApiError> {
     let fc = registry::field_counts(&st.db).await?;
@@ -1617,7 +1469,7 @@ pub async fn fields_json(st: &AppState) -> Result<r::FieldList, ApiError> {
                 name: f.name,
                 parent: if f.is_top() { None } else { Some(f.top()) },
                 verified_theorems: count(f.id),
-                page: st.cfg.url(&format!("/f/{}", f.id)),
+                page: st.cfg.url(&format!("/explore?field={}", f.id)),
             })
             .collect(),
     })
@@ -1626,224 +1478,6 @@ pub async fn fields_json(st: &AppState) -> Result<r::FieldList, ApiError> {
 /// `GET /api/v1/fields`
 pub async fn list_fields(State(st): State<Shared>) -> ApiResult {
     ok(fields_json(&st).await?)
-}
-
-pub(crate) fn retired_submission() -> ApiError {
-    ApiError::new(
-        StatusCode::GONE,
-        "submission_retired",
-        "Repository URL submissions have ended.",
-        "Upload a Lean file at /workspace or run `qed push` with a QED access token.",
-    )
-}
-
-/// `POST /api/v1/submissions`
-pub async fn post_submission() -> ApiError {
-    retired_submission()
-}
-
-/// Why a theorem a run checked is not listed, in one sentence; `None` when it is listed.
-pub fn not_listed_reason(status: &str) -> Option<&'static str> {
-    match status {
-        "verified" | "conditional" => None,
-        "failed" => Some("A kernel rejected it, or a step of the run failed. The run says which."),
-        "open" => Some("An open statement: its proof is sorry."),
-        "incomplete" => Some("The proof uses sorry."),
-        "unchecked" => Some(
-            "Fewer kernels accepted it than QED's listing rule needs. The run shows each kernel's verdict.",
-        ),
-        _ => Some("QED has not finished a run that judges it."),
-    }
-}
-
-/// Where a submission stands. Shared with MCP and the submission page.
-pub async fn submission_json(st: &AppState, id: &str) -> Result<r::Submission, ApiError> {
-    let uuid = Uuid::parse_str(id).map_err(|_| {
-        ApiError::bad_request(
-            format!("{id} is not a submission id."),
-            "Use the submission_id QED returned.",
-        )
-        .mcp("Pass the id of an earlier repository submission.")
-    })?;
-    let Some(s) = submissions::get(&st.db, uuid).await? else {
-        return Err(ApiError::not_found(
-            format!("QED has no submission {id}."),
-            "Use the submission_id QED returned when you submitted.",
-        )
-        .mcp("Pass the id of an earlier repository submission."));
-    };
-    let runs = match s.candidate_id {
-        Some(c) => submissions::runs(&st.db, c).await?,
-        None => vec![],
-    };
-    let theorems = match s.candidate_id {
-        Some(c) => submissions::listed_theorems(&st.db, c).await?,
-        None => vec![],
-    };
-    let position = submissions::queue_position(&st.db, s.candidate_id.unwrap_or_default()).await?;
-    let running = match s.candidate_id {
-        Some(c) => runs::running_for_candidate(&st.db, c).await?,
-        None => None,
-    };
-    let retry_in = match (s.state.as_deref(), s.candidate_id) {
-        (Some("fault"), Some(c)) => submissions::next_attempt_in(&st.db, c).await?,
-        _ => None,
-    };
-    let finished = retry_in.is_none()
-        && matches!(
-            s.state.as_deref(),
-            Some("verified" | "failed" | "fault" | "skipped")
-        );
-    let checked = |(slug, name, status): &(String, String, String)| {
-        let project = slug.split_once('/').map(|(p, _)| p).unwrap_or("");
-        r::CheckedTheorem {
-            theorem: theorem_ref(st, project, name),
-            status: status.clone(),
-            reason: not_listed_reason(status),
-        }
-    };
-    let (listed, not_listed): (Vec<_>, Vec<_>) = theorems
-        .iter()
-        .map(checked)
-        .partition(|t| t.reason.is_none());
-    Ok(r::Submission {
-        id: s.id,
-        via: s.via.clone(),
-        created_at: util::rfc3339(&s.created_at),
-        kind: s.kind.clone(),
-        state: s.state.clone(),
-        reason: s.reason.clone(),
-        finished,
-        queue_position: position.filter(|_| !finished),
-        poll_after_seconds: (!finished).then(|| retry_in.unwrap_or(0).clamp(30, 3600)),
-        runs: runs
-            .iter()
-            .map(|x| r::SubmissionRun {
-                verification: verification_ref(st, x.id),
-                result: x.result.clone(),
-                reason: x.reason.clone(),
-                finished_at: util::rfc3339(&x.finished_at),
-            })
-            .collect(),
-        running: running.map(|id| verification_ref(st, id)),
-        listed,
-        not_listed,
-        status_url: st.cfg.url(&format!("/submit/{}", s.id)),
-    })
-}
-
-/// `GET /api/v1/submissions/{id}`
-pub async fn get_submission(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult {
-    let mut r = Json(submission_json(&st, &id).await?).into_response();
-    r.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(r)
-}
-
-const MAX_CHECK_FILE: usize = 256 * 1024;
-
-/// Check one Lean file through PISA, with the check limit. Shared with MCP.
-pub async fn check(
-    st: &AppState,
-    ip: &str,
-    req: CheckRequest,
-) -> Result<(r::CheckAnswer, Decision), ApiError> {
-    let d = st.limiter.hit(ratelimit::CHECK, ip);
-    if !d.allowed {
-        return Err(ApiError::limited(&d, "Lean checks a minute"));
-    }
-    if req.code.trim().is_empty() {
-        return Err(ApiError::bad_request(
-            "code is empty.",
-            "Send the Lean file to check in code.",
-        ));
-    }
-    if req.code.len() > MAX_CHECK_FILE {
-        return Err(ApiError::bad_request(
-            format!(
-                "code is {} kB; the limit is {} kB.",
-                req.code.len() / 1024,
-                MAX_CHECK_FILE / 1024
-            ),
-            "Check a smaller file.",
-        ));
-    }
-    if req.timeout.is_some_and(|t| !(1..=300).contains(&t)) {
-        return Err(ApiError::bad_request(
-            "timeout must be from 1 to 300 seconds.",
-            "Leave timeout out to use PISA's default of 60.",
-        ));
-    }
-    match st.pisa.check(req).await {
-        Ok(v) => {
-            let mut result = match v {
-                Value::Object(o) => o,
-                other => serde_json::Map::from_iter([("result".to_string(), other)]),
-            };
-            result.remove("note");
-            Ok((
-                r::CheckAnswer {
-                    result,
-                    note: "PISA checked this file. QED does not list or log the result.",
-                },
-                d,
-            ))
-        }
-        Err(e) => {
-            let mut a = match e.kind.as_str() {
-                "not_available" => ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "not_available",
-                    format!("{} QED did not check this file.", e.message),
-                    "To have QED verify Lean code, submit a Lean file at /workspace or run qed push.",
-                ),
-                "capacity" => ApiError::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "rate_limited",
-                    format!("PISA has no free worker: {}", e.message),
-                    "Send the check again in a minute.",
-                ),
-                "bad_request" | "policy" | "lean" => ApiError::bad_request(
-                    format!("PISA refused the code: {}", e.message),
-                    "Fix the code and send it again.",
-                ),
-                _ => ApiError::unavailable(
-                    format!("PISA did not answer: {}", e.message),
-                    "Send the check again in a minute.",
-                ),
-            };
-            if let Some(r) = e.retry_after {
-                a.header("retry-after", r.to_string());
-            }
-            Err(a)
-        }
-    }
-}
-
-/// `POST /api/v1/check`
-pub async fn post_check(
-    State(st): State<Shared>,
-    Peer(peer): Peer,
-    headers: HeaderMap,
-    body: Result<Json<CheckRequest>, axum::extract::rejection::JsonRejection>,
-) -> ApiResult {
-    let Json(req) = body.map_err(|e| {
-        ApiError::bad_request(
-            format!("The body is not the JSON QED expects: {}", e.body_text()),
-            "Send {\"code\": \"<Lean file>\"} with Content-Type: application/json.",
-        )
-    })?;
-    let ip = client_ip(&headers, peer, st.cfg.trust_proxy);
-    let (v, d) = check(&st, &ip, req).await?;
-    let mut resp = Json(v).into_response();
-    for (k, val) in d.headers() {
-        if let Ok(val) = HeaderValue::from_str(&val) {
-            resp.headers_mut().insert(k, val);
-        }
-    }
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(resp)
 }
 
 /// `POST /api/v1/witness-runs`: accepted only once the engine's table exists.
@@ -1920,11 +1554,9 @@ pub async fn post_witness(
 pub async fn status(State(st): State<Shared>) -> ApiResult {
     let q = registry::queue(&st.db).await?;
     let c = st.counts().await?;
-    let pisa = st.pisa.health().await;
     let head = qlog::latest_head(&st.db).await?;
     let mut resp = Json(r::Status {
         database: "ok",
-        pisa,
         counts: c,
         queue: r::Queue {
             jobs: q

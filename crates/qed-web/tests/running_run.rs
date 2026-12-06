@@ -1,6 +1,5 @@
-//! An agent follows a run while it happens, as a person does on the run page: the submission
-//! names the run, and REST and MCP read its steps and logs before it is sealed (AGT2-5). Needs
-//! `DATABASE_URL`.
+//! An agent follows a run while it happens, as a person does on the run page: REST and MCP read
+//! its steps and logs before it is sealed (AGT2-5). Needs `DATABASE_URL`.
 
 mod common;
 
@@ -130,24 +129,6 @@ async fn a_running_run_reads_over_rest_and_mcp() {
             .expect("log")
     );
 
-    // The submission names the run under way.
-    let r = a
-        .req(
-            "GET",
-            &format!("/api/v1/submissions/{submission}"),
-            &[],
-            None,
-        )
-        .await;
-    let v: Value = serde_json::from_str(&r.body).expect("json");
-    assert_eq!(v["running"]["id"], run.to_string(), "{v}");
-    let m = tool(&a, "get_submission", json!({ "id": submission })).await;
-    assert_eq!(
-        m["structuredContent"]["running"]["id"],
-        run.to_string(),
-        "{m}"
-    );
-
     // Its steps so far, over REST and MCP.
     let r = a
         .req("GET", &format!("/api/v1/verifications/{run}"), &[], None)
@@ -182,8 +163,8 @@ async fn a_running_run_reads_over_rest_and_mcp() {
         !page.body.contains("class=\"strip"),
         "a strip of kernels not run yet"
     );
-    assert!(page.body.contains("QED kept only part of this log."));
-    assert!(!page.body.contains("The full log was"));
+    assert!(page.body.contains("QED kept only part of this output."));
+    assert!(!page.body.contains("It was "));
     let log = a
         .req(
             "GET",

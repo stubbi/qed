@@ -1,12 +1,16 @@
 {% extends "layout.html" %}
+{% block main_class %} class="qa-gutter"{% endblock %}
 {% block main %}
-<div class="prose stack">
-  <h1>{{ heading }}</h1>
-  <p>{{ message }}</p>
-  <ul>
-  {%- for n in next %}
-    <li><a href="{{ n.1 }}">{{ n.0 }}</a></li>
-  {%- endfor %}
-  </ul>
-</div>
+    <header class="er-intro">
+      <p class="qa-label"><span class="er-sq" aria-hidden="true"></span>{{ status }}</p>
+      <h1>{{ heading }}</h1>
+      <p class="qa-lead">{{ message }}</p>
+      {%- if !next.is_empty() %}
+      <ul class="er-next">
+      {%- for n in next %}
+        <li><a href="{{ n.1 }}">{{ n.0 }}</a></li>
+      {%- endfor %}
+      </ul>
+      {%- endif %}
+    </header>
 {% endblock %}

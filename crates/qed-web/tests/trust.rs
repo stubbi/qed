@@ -291,7 +291,7 @@ async fn the_authors_docstring_is_not_in_qeds_structured_data() {
         .await;
     assert_eq!(page.status, StatusCode::OK);
     assert!(
-        page.body.contains("(from the author's docstring)"),
+        page.body.contains("author's docstring"),
         "the page labels it"
     );
     let ld = page
@@ -310,15 +310,12 @@ async fn the_authors_docstring_is_not_in_qeds_structured_data() {
     // The start of the name lists it; the whole name would open its page.
     let rows = a
         .get(&format!(
-            "/search?q={}",
+            "/explore?q={}",
             qed_web::util::seg(&name[..name.len() - 2])
         ))
         .await;
     assert!(rows.body.contains(claim), "the search lists it");
-    assert!(
-        rows.body.contains("(from the author's docstring)"),
-        "the row's label"
-    );
+    assert!(rows.body.contains("author's docstring"), "the row's label");
     assert!(!rows.body.contains("the author's title"), "the row's label");
     db.drop().await;
 }

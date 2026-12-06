@@ -95,7 +95,7 @@
         </li>
         {%- endfor %}
       </ul>
-      {%- if let Some(m) = native_more %}<a class="xp-clear" href="{{ m }}">All published proofs for this search</a>{% endif %}
+      {%- if let Some(m) = native_more %}<a class="xp-clear" href="{{ m.0 }}">{{ m.1 }}</a>{% endif %}
     </section>
     {%- endif %}
     {%- if !cards.is_empty() %}

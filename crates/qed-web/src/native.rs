@@ -323,7 +323,6 @@ struct ReleasePage {
     download: String,
     api: String,
     theorems: Vec<native::ReleasedTheorem>,
-    collections: Vec<crate::collections::CollectionLink>,
     withdrawn: bool,
 }
 
@@ -369,16 +368,9 @@ pub(crate) async fn page(State(state): State<Shared>, Path(id): Path<Uuid>) -> R
     if release.withdrawn {
         meta = meta.noindex();
     }
-    let collections = match qed_core::db::collections::containing(&state.db, id).await {
-        Ok(rows) => rows
-            .into_iter()
-            .map(crate::collections::CollectionLink::from)
-            .collect(),
-        Err(error) => return PageError::Db(error).render(&state, &path),
-    };
     let page = ReleasePage {
         meta,
-        chrome: Chrome::new(&state, "", vec![]),
+        chrome: Chrome::new(&state, ""),
         id,
         account: release.account,
         project: release.project,
@@ -390,7 +382,6 @@ pub(crate) async fn page(State(state): State<Shared>, Path(id): Path<Uuid>) -> R
         download: format!("{path}/source.json"),
         api: format!("/api/v1/native/releases/{id}"),
         theorems: release.results,
-        collections,
         withdrawn: release.withdrawn,
     };
     html(&page, release.withdrawn.then_some("noindex, follow"))

@@ -105,7 +105,7 @@ fn page(st: &AppState, step: Step, error: Option<String>, status: StatusCode) ->
             "Sign in to QED with GitHub or an email code.",
         )
         .noindex(),
-        chrome: Chrome::new(st, "auth", vec![]),
+        chrome: Chrome::new(st, "auth"),
         step,
         github: st.github.is_some(),
         email: st.mailer.is_some(),
@@ -302,7 +302,7 @@ pub async fn get(
     if q.next.as_deref() == Some("settings") {
         let page = AuthPage {
             meta: Meta::new(&st, PATH, "Sign in again", "Sign in to QED again.").noindex(),
-            chrome: Chrome::new(&st, "auth", vec![]),
+            chrome: Chrome::new(&st, "auth"),
             step: Step::Start,
             github: st.github.is_some(),
             email: st.mailer.is_some(),

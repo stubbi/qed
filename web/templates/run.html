@@ -1,174 +1,136 @@
 {% extends "layout.html" %}
+{% block root %}qed-run{% endblock %}
 {% block main %}
-<article class="stack-l" aria-labelledby="h-run"{% if live %} data-live-run="/v/{{ id }}/events"{% endif %}>
-<header class="runhead">
-  <p class="eyebrow">Verification run <code>{{ id }}</code></p>
-  <h1 id="h-run">{{ subject }}</h1>
-  <div class="row">
-    <span class="result {{ result_class }}" id="run-result">{% if result_class == "pass" %}<span class="sq" aria-hidden="true"></span>{% endif %}{{ result }}</span>
-    {{ strip|safe }}
-    <span class="small dim" id="run-steps">{{ steps_passed }} of {{ steps.len() }} steps passed</span>
-    {%- if fixture %}<span class="tag fix">Development fixture</span>{% endif %}
-  </div>
-  {%- if let Some(r) = reason %}<p class="note bad">{{ r }}</p>{% endif %}
-  {%- if live %}
-  <p class="small" id="run-live" role="status">This run is in progress. <a href="/v/{{ id }}">Reload the page</a> to see how far it has got.</p>
-  {%- endif %}
-  <div class="facts">
-    <div><span>Started</span><b><time datetime="{{ started_iso }}">{{ started }}</time></b></div>
-    <div><span>Duration</span><b>{{ duration }}</b></div>
-    <div><span>Trigger</span><b>{{ trigger }}</b></div>
-    <div><span>Subject</span>{% if let Some(h) = subject_href %}<a href="{{ h }}">{{ subject }}</a>{% else %}<b>{{ subject }}</b>{% endif %}</div>
-    <div><span>Environment</span><code>{{ environment }}</code></div>
-    <div><span>Toolchain</span><code>{{ toolchain }}</code></div>
-    <div><span>Verifier</span><b>{{ verifier }}</b></div>
-    <div><span>Log entry</span>{% if let Some(s) = log_seq %}<a href="/log/{{ s }}">{{ s }}</a>{% else %}<b>not logged</b>{% endif %}</div>
-  </div>
-</header>
+    <article class="rc" aria-labelledby="h-run"{% if live %} data-live-run="/v/{{ id }}/events"{% endif %}>
+    <header class="rc-head qa-gutter">
+      <p class="qa-label">Run <code>{{ short_id }}</code></p>
+      <h1 id="h-run" class="rc-name">{% if let Some(h) = subject_href %}<a href="{{ h }}">{{ subject }}</a>{% else %}{{ subject }}{% endif %}</h1>
+      <p class="rc-ev"><span class="rc-result {{ result_class }}" id="run-result">{{ result }}</span>{{ strip|safe }}<span id="run-steps">{{ steps_passed }} of {{ steps.len() }} steps passed</span><span class="rc-muted"><time datetime="{{ started_iso }}">{{ started }}</time> · {{ duration }}</span>{% if fixture %}<span class="rc-fixture">Development fixture</span>{% endif %}</p>
+      {%- if let Some(r) = reason %}<p class="rc-note">{{ r }}</p>{% endif %}
+      {%- if live %}<p class="rc-caption" id="run-live" role="status">In progress. <a href="/v/{{ id }}">Reload</a> to see how far it has got.</p>{% endif %}
+    </header>
 
-<section class="section" aria-labelledby="h-steps">
-  <header><h2 id="h-steps">Steps</h2><span class="aside">Open a step to read its log.</span></header>
-  {%- if steps.is_empty() %}
-  {%- if live %}
-  <p class="empty" id="steps-empty"><span class="sq" aria-hidden="true"></span>No step has started yet.</p>
-  {%- else %}
-  <p class="empty"><span class="sq" aria-hidden="true"></span>This record has no step data. Runs written before steps were recorded show only the kernels' verdicts.</p>
-  {%- endif %}
-  {%- endif %}
-  <ol class="steps">
-  {%- for s in steps %}
-    <li id="{{ s.anchor }}">
-      <details{% if s.open %} open{% endif %}>
-        <summary>
-          <i class="k {{ s.class }}" aria-hidden="true"></i>
-          <span class="sname">{{ s.index }}. {{ s.name }}</span>
-          <span class="sdur">{{ s.duration }}</span>
-          <span class="smeta"><span class="sstatus">{{ s.status }}</span>{% if let Some(c) = s.exit_code %}<span>exit code {{ c }}</span>{% endif %}{% if !s.resources.is_empty() %}<span>{{ s.resources }}</span>{% endif %}</span>
-        </summary>
-        <div class="stepbody stack">
-          <dl class="kv small">
-            {%- if let Some(c) = s.command %}<dt>Command</dt><dd><code>{{ c }}</code></dd>{% endif %}
-            {%- if let Some(d) = s.image_digest %}<dt>Image</dt><dd><code>{{ d }}</code></dd>{% endif %}
-            {%- if let Some(t) = s.started %}<dt>Started</dt><dd>{{ t }}</dd>{% endif %}
-            {%- for o in s.outputs %}<dt>{{ o.0 }}</dt><dd><code>{{ o.1 }}</code></dd>{% endfor %}
-            {%- if let Some(h) = s.log_sha256 %}<dt>Log sha256</dt><dd><code>{{ h }}</code></dd>{% endif %}
-          </dl>
-          {%- if let Some(log) = s.log_html %}
-          <div>
-            <div class="logbar">
-              <label class="sr-only" for="find-{{ s.index }}">Find in the log of step {{ s.index }}</label>
-              <input id="find-{{ s.index }}" type="search" placeholder="Find in log" data-find="log-{{ s.index }}" hidden>
-              <button class="small copy" type="button" data-copy="log-{{ s.index }}" aria-label="Copy the log of step {{ s.index }}" hidden>Copy</button>
-              <a class="btn small" href="{{ s.download }}" download>Download</a>
-              <span class="small muted">{{ s.log_lines }} line{% if s.log_lines != 1 %}s{% endif %}{% if let Some(b) = s.full_bytes %}, {{ b }}{% endif %}</span>
-            </div>
-            <pre class="log" id="log-{{ s.index }}" tabindex="0" aria-label="Log of step {{ s.index }}">{{ log|safe }}</pre>
-            {%- if s.page_cut %}<p class="truncated">This page shows the first 4,000 lines. The download has every line QED kept.</p>{% endif %}
-            {%- if s.truncated %}<p class="truncated">QED kept only part of this log.{% if let Some(b) = s.full_bytes %} The full log was {{ b }}.{% endif %}</p>{% endif %}
-          </div>
-          {%- else %}
-          <p class="small muted">This step kept no log.</p>
-          {%- endif %}
+    <div class="rc-body qa-gutter">
+    <div class="rc-main">
+      <section class="rc-sec" aria-labelledby="h-steps">
+        <h2 id="h-steps">Steps</h2>
+        {%- if steps.is_empty() %}
+        {%- if live %}
+        <p class="rc-muted" id="steps-empty">No step has started yet.</p>
+        {%- else %}
+        <p class="rc-muted">This record has no step data, only the kernels' verdicts.</p>
+        {%- endif %}
+        {%- endif %}
+        <ol class="steps">
+        {%- for s in steps %}
+          <li id="{{ s.anchor }}">
+            <details{% if s.open %} open{% endif %}>
+              <summary>
+                <i class="k {{ s.class }}" aria-hidden="true"></i>
+                <span class="sname">{{ s.index }}. {{ s.name }}</span>
+                <span class="sdur">{{ s.duration }}</span>
+                <span class="smeta"><span class="sstatus">{{ s.status }}</span>{% if let Some(c) = s.exit_code %}<span>exit {{ c }}</span>{% endif %}{% if !s.resources.is_empty() %}<span>{{ s.resources }}</span>{% endif %}</span>
+              </summary>
+              <div class="stepbody">
+                <dl class="rc-facts rc-facts-inline">
+                  {%- if let Some(c) = s.command %}<dt>Command</dt><dd><code>{{ c }}</code></dd>{% endif %}
+                  {%- if let Some(d) = s.image_digest %}<dt>Image</dt><dd><code>{{ d }}</code></dd>{% endif %}
+                  {%- if let Some(t) = s.started %}<dt>Started</dt><dd>{{ t }}</dd>{% endif %}
+                  {%- for o in s.outputs %}<dt>{{ o.0 }}</dt><dd><code>{{ o.1 }}</code></dd>{% endfor %}
+                  {%- if let Some(h) = s.log_sha256 %}<dt>Output sha256</dt><dd><code>{{ h }}</code></dd>{% endif %}
+                </dl>
+                {%- if let Some(log) = s.log_html %}
+                <div class="logbar">
+                  <label class="sr-only" for="find-{{ s.index }}">Find in the output of step {{ s.index }}</label>
+                  <input id="find-{{ s.index }}" type="search" placeholder="Find" data-find="log-{{ s.index }}" hidden>
+                  <button type="button" data-copy="log-{{ s.index }}" aria-label="Copy the output of step {{ s.index }}" hidden>Copy</button>
+                  <a href="{{ s.download }}" download>Download</a>
+                  <span class="rc-muted">{{ s.log_lines }} line{% if s.log_lines != 1 %}s{% endif %}{% if let Some(b) = s.full_bytes %}, {{ b }}{% endif %}</span>
+                </div>
+                <pre class="log" id="log-{{ s.index }}" tabindex="0" aria-label="Output of step {{ s.index }}">{{ log|safe }}</pre>
+                {%- if s.page_cut %}<p class="rc-caption">The first 4,000 lines. The download has every line QED kept.</p>{% endif %}
+                {%- if s.truncated %}<p class="rc-caption">QED kept only part of this output.{% if let Some(b) = s.full_bytes %} It was {{ b }}.{% endif %}</p>{% endif %}
+                {%- else %}
+                <p class="rc-muted">No output.</p>
+                {%- endif %}
+              </div>
+            </details>
+          </li>
+        {%- endfor %}
+        </ol>
+      </section>
+
+      <section class="rc-sec" aria-labelledby="h-kernels">
+        <h2 id="h-kernels">Kernels</h2>
+        {%- if sealed %}
+        <ul class="rc-kernels">
+        {%- for m in marks %}
+          <li><i class="k {{ m.class }}" aria-hidden="true"></i><b>{{ m.name }}</b><span>{{ m.verdict }}{% if !m.detail.is_empty() %} · {{ m.detail }}{% endif %}</span></li>
+        {%- endfor %}
+        </ul>
+        {%- else %}
+        <p class="rc-muted">Recorded when QED seals the run. The kernel steps above show how far each has got.</p>
+        {%- endif %}
+      </section>
+
+      <section class="rc-sec" aria-labelledby="h-thm">
+        <h2 id="h-thm">Theorems <span class="rc-count">{{ declarations }}</span></h2>
+        {%- if theorems.is_empty() %}
+        <p class="rc-muted">None recorded.</p>
+        {%- else %}
+        <ul class="rc-rows">{% for t in theorems %}<li>{% if let Some(h) = t.1 %}<a href="{{ h }}"><code>{{ t.0 }}</code></a>{% else %}<code>{{ t.0 }}</code>{% endif %}<span class="rc-muted">{{ t.2 }}</span></li>{% endfor %}</ul>
+        {%- if theorems_more > 0 %}<p class="rc-caption">And {{ theorems_more }} more in the JSON.</p>{% endif %}
+        {%- endif %}
+      </section>
+
+      <section class="rc-sec" aria-labelledby="h-wit">
+        <h2 id="h-wit">Independent runs</h2>
+        {%- if witnesses.is_empty() %}
+        <p class="rc-muted">No witness has repeated this run yet. <a href="/connect#witness">Run a witness</a></p>
+        {%- endif %}
+        {%- for w in witnesses %}
+        <div class="rc-witness">
+          <h3>{{ w.name }}{% if w.qed_operated %} <span class="rc-tag">QED-operated</span>{% endif %} <span class="rc-tag {{ w.signature_class }}">{{ w.signature }}</span> <span class="rc-tag {% if w.agrees %}ok{% else %}bad{% endif %}">{% if w.agrees %}agrees{% else %}differs{% endif %}</span></h3>
+          <p class="rc-caption">Key <code>{{ w.fingerprint }}</code>{% if !w.runner.is_empty() %} · {{ w.runner }}{% endif %}{% if !w.when.is_empty() %} · {{ w.when }}{% endif %}</p>
+          <div class="rc-scroll"><table class="rc-cmp">
+            <thead><tr><th>Step or hash</th><th>QED</th><th>{{ w.name }}</th></tr></thead>
+            <tbody>
+            {%- for s in w.steps %}<tr class="{% if s.3 %}same{% else %}diff{% endif %}"><td>{{ s.0 }}</td><td>{{ s.1 }}</td><td>{{ s.2 }}</td></tr>{% endfor %}
+            {%- for h in w.hashes %}<tr class="{% if h.3 %}same{% else %}diff{% endif %}"><td>{{ h.0 }}</td><td><code>{{ h.1 }}</code></td><td><code>{{ h.2 }}</code></td></tr>{% endfor %}
+            </tbody>
+          </table></div>
         </div>
+        {%- endfor %}
+        {%- if !files.is_empty() %}
+        <p class="rc-caption">To repeat it: {% for f in files %}<a href="{{ f.1 }}" download title="{{ f.2 }}">{{ f.0 }}</a>{% if !loop.last %}, {% endif %}{% endfor %}.</p>
+        {%- endif %}
+      </section>
+
+      <section class="rc-sec" aria-labelledby="h-repro">
+        <div class="rc-bar"><h2 id="h-repro">Reproduce</h2><span class="rc-tools"><button type="button" data-copy="repro" aria-label="Copy the commands that repeat this run" hidden>Copy</button></span></div>
+        <pre class="rc-code" tabindex="0" id="repro">{{ reproduce }}</pre>
+      </section>
+    </div>
+
+    <aside class="rc-rail" aria-label="Record">
+      <dl class="rc-facts">
+        <dt>Run</dt><dd><code>{{ id }}</code></dd>
+        {%- if !subject_detail.is_empty() %}<dt>Commit</dt><dd><code>{{ subject_detail }}</code></dd>{% endif %}
+        <dt>Lean</dt><dd><code>{{ toolchain }}</code></dd>
+        <dt>Environment</dt><dd><code>{{ environment }}</code></dd>
+        <dt>Verifier</dt><dd>{{ verifier }}</dd>
+        {%- for a in artifacts %}
+        <dt>{{ a.0 }}</dt><dd><code>{{ a.1 }}</code>{% if let Some(h) = a.2 %} <a href="{{ h }}">JSON</a>{% endif %}</dd>
+        {%- endfor %}
+      </dl>
+      {%- if sealed %}
+      <details class="rc-more"><summary>The sealed attestation</summary>
+        <p class="rc-caption">Its SHA-256, over sorted keys without whitespace and without <code>attestation_sha256</code>, is the hash above.</p>
+        <pre class="rc-code" id="att" tabindex="0">{{ attestation_json }}</pre>
       </details>
-    </li>
-  {%- endfor %}
-  </ol>
-</section>
-
-<section class="section" aria-labelledby="h-kernels">
-  <header><h2 id="h-kernels">Kernel verdicts</h2></header>
-  {%- if sealed %}
-  <ul class="kernels">
-  {%- for m in marks %}
-    <li><i class="k {{ m.class }}" aria-hidden="true"></i><b>{{ m.name }}</b><span>{{ m.verdict }}</span>{% if !m.detail.is_empty() %}<span>{{ m.detail }}</span>{% endif %}</li>
-  {%- endfor %}
-  </ul>
-  {%- else %}
-  <p class="dim">QED records each kernel's verdict when it seals the run. Until then, the kernel steps above show how far each kernel has got.</p>
-  {%- endif %}
-</section>
-
-<section class="section stack" aria-labelledby="h-art">
-  <header><h2 id="h-art">Artifacts</h2></header>
-  <div class="artifacts">
-  {%- for a in artifacts %}
-    <div><span>{{ a.0 }}</span><code>{{ a.1 }}</code>{% if let Some(h) = a.2 %}<a class="small" href="{{ h }}">Download</a>{% endif %}</div>
-  {%- endfor %}
-  {%- if let Some(s) = log_seq %}
-    <div><span>Log entry</span><span><a href="/log/{{ s }}">Entry {{ s }}</a>{% if let Some(e) = entry_sha256 %}, <code>{{ e }}</code>{% endif %}</span></div>
-  {%- endif %}
-  {%- if let Some(p) = prev %}
-    <div><span>Previous entry</span><code>{{ p }}</code></div>
-  {%- endif %}
-  </div>
-  <details class="more"><summary>The attestation as stored</summary>
-    <div class="copyrow mt"><span class="small dim">SHA-256 over this JSON with sorted keys, no whitespace and no <code>attestation_sha256</code> field gives <code>{{ attestation_sha256 }}</code>.</span><button class="small copy" type="button" data-copy="att" aria-label="Copy the attestation" hidden>Copy</button></div>
-    <pre class="json" id="att" tabindex="0">{{ attestation_json }}</pre>
-  </details>
-</section>
-
-<section class="section stack" aria-labelledby="h-head">
-  <header><h2 id="h-head">Signed head and transparency log</h2></header>
-  {%- if let Some(h) = head %}
-  <p>Entry {% if let Some(s) = log_seq %}{{ s }}{% endif %} is covered by the head signed at entry {{ h.seq }}. Any later head that is honest builds on it, so this record cannot be changed without every later head changing too.</p>
-  <dl class="kv small">
-    <dt>Head</dt><dd><code>{{ h.head }}</code></dd>
-    <dt>Signing key</dt><dd><code>{{ h.key_id }}</code></dd>
-    <dt>Signature</dt><dd><code>{{ h.signature }}</code></dd>
-    <dt>Check</dt><dd>{% match h.valid %}{% when Some(true) %}<span class="tag ok">signature checks out</span>{% when Some(false) %}<span class="tag bad">signature does not check out</span>{% when None %}<span class="tag">key not known to this server</span>{% endmatch %}</dd>
-  </dl>
-  {%- if let Some(ix) = h.rekor_index %}
-  <p>The head is also recorded in Sigstore's public transparency log, Rekor, at log index <a href="{{ h.rekor_url.as_deref().unwrap_or_default() }}">{{ ix }}</a>{% if let Some(u) = h.rekor_uuid %} (entry <code>{{ u }}</code>){% endif %}. Rekor publishes a signed tree head and an inclusion proof for each entry, so anyone can check that QED did not sign a different head later.</p>
-  {%- if let Some(c) = h.rekor_cmd %}<pre class="cmd" tabindex="0">{{ h.message_cmd }}
-{{ c }}</pre>{% endif %}
-  {%- else %}
-  <p class="dim">This head has no Rekor entry yet. Heads are posted to Rekor when they are signed; the <a href="/log">log page</a> shows how to check one that has.</p>
-  {%- endif %}
-  {%- else %}
-  <p class="dim">No signed head covers this run yet. Heads are signed every hour; until then the run is in the log but its entry is not yet signed.</p>
-  {%- endif %}
-</section>
-
-<section class="section stack" aria-labelledby="h-wit">
-  <header><h2 id="h-wit">Independent runs</h2><a class="aside" href="/witness">Run a witness</a></header>
-  <p>A witness repeats this run with <code>qed-verify</code> on a machine QED does not control and posts a signed result. QED compares it step by step and hash by hash with its own run.</p>
-  {%- if !files.is_empty() %}
-  <p>To repeat this run, start from these files. <a href="/witness">Run a witness</a> says what to do with them.</p>
-  <ul class="links">{% for f in files %}<li><a href="{{ f.1 }}" download>{{ f.0 }}</a><span class="ts">{{ f.2 }}</span></li>{% endfor %}</ul>
-  {%- endif %}
-  {%- if witnesses.is_empty() %}
-  <p class="empty"><span class="sq" aria-hidden="true"></span>No witness has posted a run for this verification yet.</p>
-  {%- endif %}
-  {%- for w in witnesses %}
-  <div class="stack">
-    <h3>{{ w.name }}{% if w.qed_operated %} <span class="tag">QED-operated</span>{% endif %} <span class="tag {{ w.signature_class }}">{{ w.signature }}</span> {% if w.agrees %}<span class="tag ok">agrees with QED's run</span>{% else %}<span class="tag bad">differs from QED's run</span>{% endif %}</h3>
-    <p class="small dim">Key fingerprint <code>{{ w.fingerprint }}</code>{% if !w.runner.is_empty() %}. Runner: {{ w.runner }}{% endif %}{% if !w.when.is_empty() %}. Posted {{ w.when }}{% endif %}.</p>
-    <div class="tablewrap"><table class="stackable cmpgrid">
-      <thead><tr><th>Step or hash</th><th>QED</th><th>{{ w.name }}</th><th>Same</th></tr></thead>
-      <tbody>
-      {%- for s in w.steps %}<tr><td>{{ s.0 }}</td><td data-l="QED">{{ s.1 }}</td><td data-l="Witness">{{ s.2 }}</td><td class="{% if s.3 %}same{% else %}diff{% endif %}" data-l="Same">{% if s.3 %}same{% else %}different{% endif %}</td></tr>{% endfor %}
-      {%- for h in w.hashes %}<tr><td>{{ h.0 }}</td><td data-l="QED"><code>{{ h.1 }}</code></td><td data-l="Witness"><code>{{ h.2 }}</code></td><td class="{% if h.3 %}same{% else %}diff{% endif %}" data-l="Same">{% if h.3 %}same{% else %}different{% endif %}</td></tr>{% endfor %}
-      </tbody>
-    </table></div>
-  </div>
-  {%- endfor %}
-</section>
-
-<section class="section stack" aria-labelledby="h-repro">
-  <header><h2 id="h-repro">Reproduce this run</h2></header>
-  <div><div class="copyrow"><h3>Commands</h3><button class="small copy" type="button" data-copy="repro" aria-label="Copy the commands that repeat this run" hidden>Copy</button></div>
-  <pre class="cmd" tabindex="0" id="repro">{{ reproduce }}</pre></div>
-</section>
-
-<section class="section" aria-labelledby="h-thm">
-  <header><h2 id="h-thm">Theorems in this run</h2><span class="aside">{{ declarations }} declaration{% if declarations != 1 %}s{% endif %} recorded</span></header>
-  {%- if theorems.is_empty() %}
-  <p class="dim">This run recorded no declarations.</p>
-  {%- else %}
-  <ul class="links cols2">{% for t in theorems %}<li>{% if let Some(h) = t.1 %}<a href="{{ h }}">{{ t.0 }}</a>{% else %}{{ t.0 }}{% endif %}<span class="ts">{{ t.2 }}</span></li>{% endfor %}</ul>
-  {%- if theorems_more > 0 %}<p class="small muted mt">And {{ theorems_more }} more. The REST API lists them all.</p>{% endif %}
-  {%- endif %}
-</section>
-</article>
+      {%- endif %}
+      <p class="rc-agents"><a href="/api/v1/verifications/{{ id }}">JSON</a></p>
+    </aside>
+    </div>
+    </article>
 {% endblock %}

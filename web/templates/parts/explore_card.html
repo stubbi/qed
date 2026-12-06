@@ -7,9 +7,9 @@
         {%- if let Some(d) = c.doc_html %}
         <p class="xp-doc">{{ d|safe }} <span class="xp-by">author's docstring</span></p>
         {%- endif %}
-        <p class="xp-stmt"><code>{% if let Some(h) = c.hypotheses_html %}<span class="xp-hyp">{{ h|safe }}</span> : {% endif %}<span class="xp-claim">{{ c.claim_html|safe }}</span></code></p>
+        <p class="xp-stmt{% if c.full %} full{% endif %}"><code>{% if let Some(h) = c.hypotheses_html %}<span class="xp-hyp">{{ h|safe }}</span> : {% endif %}<span class="xp-claim">{{ c.claim_html|safe }}</span></code></p>
         <div class="xp-meta">
-          <span class="xp-where"><span class="xp-proj">{% if let Some(o) = c.owner %}<a href="{{ o.1 }}">{{ o.0 }}</a><span aria-hidden="true">/</span>{% endif %}<a href="{{ c.project.1 }}">{{ c.project.0 }}</a></span>{% if let Some(f) = c.field %}<a href="{{ f.1 }}">{{ f.0 }}</a>{% endif %}{% if let Some(m) = c.module %}<span class="xp-mod">{{ m }}</span>{% endif %}{% if let Some(n) = c.note %}<span class="cond">{{ n }}</span>{% endif %}</span>
+          <span class="xp-where"><span class="xp-proj">{% if let Some(o) = c.owner %}<a href="{{ o.1 }}">{{ o.0 }}</a><span aria-hidden="true">/</span>{% endif %}{% if let Some(u) = c.repo.1 %}<a href="{{ u }}">{{ c.repo.0 }}</a>{% else %}<span>{{ c.repo.0 }}</span>{% endif %}</span>{% if let Some(f) = c.field %}<a href="{{ f.1 }}">{{ f.0 }}</a>{% endif %}{% if let Some(m) = c.module %}<span class="xp-mod">{{ m }}</span>{% endif %}{% if let Some(n) = c.note %}<span class="cond">{{ n }}</span>{% endif %}</span>
           <span class="xp-use">{% if let Some(u) = c.used %}<span{% if c.used_em %} class="em"{% endif %}>{{ u }}</span>{% endif %}<button type="button" class="xp-copy" data-copy="{{ c.copy_id }}" hidden>Copy name</button></span>
         </div>
       </li>

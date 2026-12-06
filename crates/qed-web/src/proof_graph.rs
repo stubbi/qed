@@ -68,7 +68,9 @@ struct ProofPage {
     release_path: String,
     source_path: String,
     evidence_path: String,
-    project: String,
+    account: String,
+    /// The published proof's name, after the account.
+    release: String,
     name: String,
     statement: String,
     axioms: Vec<String>,
@@ -93,7 +95,6 @@ pub(crate) async fn page(
         Err(error) => return error.into_response(),
     };
     let release_path = format!("/r/{release}");
-    let project = format!("{} / {}", graph.account, graph.project);
     let mut meta = Meta::new(
         &state,
         &canonical,
@@ -112,11 +113,12 @@ pub(crate) async fn page(
     html(
         &ProofPage {
             meta,
-            chrome: Chrome::new(&state, "", vec![]),
+            chrome: Chrome::new(&state, ""),
             source_path: format!("{release_path}/source.json"),
             evidence_path: format!("/api/v1/native/releases/{release}"),
             release_path,
-            project,
+            account: graph.account,
+            release: graph.project,
             name: graph.theorem.name,
             statement: graph.theorem.statement,
             axioms: graph.theorem.axioms,

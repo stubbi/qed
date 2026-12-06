@@ -20,7 +20,10 @@ async fn owners_have_pages_and_every_result_names_its_owner() {
     );
     assert!(p.body.contains("<h1>@leanprover-community</h1>"));
     assert!(p.body.contains("Unclaimed"));
-    assert!(p.body.contains("href=\"/p/mathlib\""));
+    assert!(
+        p.body
+            .contains("href=\"https://github.com/leanprover-community/mathlib4\"")
+    );
     assert!(
         p.body
             .contains("href=\"https://github.com/leanprover-community\"")
@@ -28,7 +31,7 @@ async fn owners_have_pages_and_every_result_names_its_owner() {
     assert!(p.body.contains("class=\"xp-card\""));
     assert!(p.body.contains("\"@type\":\"ProfilePage\""));
     assert!(
-        !p.body.contains("href=\"/p/cslib\""),
+        !p.body.contains("github.com/leanprover/cslib"),
         "cslib belongs to leanprover"
     );
     assert!(
@@ -59,19 +62,20 @@ async fn owners_have_pages_and_every_result_names_its_owner() {
     let md = a.get("/@lefttosolve2.md").await;
     assert_eq!(md.status, StatusCode::OK);
     assert!(md.body.starts_with("# @lefttosolve2"));
+    assert!(md.body.contains("## Newest results"));
     assert!(
         md.body
-            .contains("(https://qedsquare.com/p/open-math-agents)")
+            .contains("(https://qedsquare.com/t/open-math-agents/")
     );
 
-    // Explore and the project page link each result to its owner.
+    // Explore and the theorem page link each result to its owner.
     let explore = a.get("/explore").await;
     assert!(explore.body.contains("href=\"/@lefttosolve2\""));
-    let project = a.get("/p/mathlib").await;
+    let theorem = a.get("/t/mathlib/Nat.exists_infinite_primes").await;
     assert!(
-        project
+        theorem
             .body
-            .contains("<a href=\"/@leanprover-community\">@leanprover-community</a>")
+            .contains("<a href=\"/@leanprover-community\">leanprover-community</a>")
     );
 
     let sitemap = a.get("/sitemaps/pages.xml").await.body;

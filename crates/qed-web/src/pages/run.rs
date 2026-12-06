@@ -10,12 +10,11 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::stream::{self, Stream};
-use qed_core::read::log::{self as qlog, Head};
+use qed_core::read::log::Head;
 use qed_core::read::runs::{self, Step, StepStatus};
 use qed_core::read::verifications::{self, Verification};
 use uuid::Uuid;
 
-use super::browse::result_word;
 use super::{Chrome, Mark, Meta, PageError, PageResult, html, marks, strip_html};
 use crate::render;
 use crate::state::{AppState, Shared};
@@ -61,19 +60,6 @@ pub struct WitnessView {
     pub agrees: bool,
 }
 
-pub struct HeadView {
-    pub seq: i64,
-    pub head: String,
-    pub key_id: String,
-    pub signature: String,
-    pub valid: Option<bool>,
-    pub message_cmd: String,
-    pub rekor_index: Option<i64>,
-    pub rekor_uuid: Option<String>,
-    pub rekor_url: Option<String>,
-    pub rekor_cmd: Option<String>,
-}
-
 #[derive(Template)]
 #[template(path = "run.html")]
 pub struct RunPage {
@@ -87,7 +73,6 @@ pub struct RunPage {
     pub subject: String,
     pub subject_href: Option<String>,
     pub subject_detail: String,
-    pub trigger: String,
     pub environment: String,
     pub toolchain: String,
     pub started: String,
@@ -105,10 +90,6 @@ pub struct RunPage {
     pub artifacts: Vec<(String, String, Option<String>)>,
     pub attestation_sha256: String,
     pub attestation_json: String,
-    pub log_seq: Option<i64>,
-    pub entry_sha256: Option<String>,
-    pub prev: Option<String>,
-    pub head: Option<HeadView>,
     pub reproduce: String,
     pub witnesses: Vec<WitnessView>,
     pub theorems: Vec<(String, Option<String>, String)>,
@@ -154,7 +135,7 @@ async fn load(st: &AppState, id: &str) -> Result<Verification, PageError> {
         .ok_or_else(|| {
             PageError::not_found(
                 "QED has no verification with this id",
-                "The id may be mistyped. The log lists every verification QED has sealed.",
+                "The id may be mistyped. Theorem pages link to their runs.",
             )
         })
 }
@@ -178,31 +159,6 @@ pub fn head_valid(st: &AppState, h: &Head) -> Option<bool> {
     let vk = ed25519_dalek::VerifyingKey::from_bytes(key).ok()?;
     let sig = ed25519_dalek::Signature::from_bytes(&signature_bytes(&h.signature)?);
     Some(vk.verify_strict(h.message().as_bytes(), &sig).is_ok())
-}
-
-pub fn head_view(st: &AppState, h: &Head) -> HeadView {
-    let rekor = h.rekor.clone();
-    HeadView {
-        seq: h.seq,
-        head: h.head.clone(),
-        key_id: h.key_id.clone(),
-        signature: h.signature.clone(),
-        valid: head_valid(st, h),
-        message_cmd: format!(
-            "printf 'qed-log-head/v1\\n%s\\n%s' {} {} > head.txt",
-            h.seq,
-            crate::shell::quote(&h.head)
-        ),
-        rekor_index: rekor.as_ref().map(|r| r.log_index),
-        rekor_uuid: rekor.as_ref().and_then(|r| r.uuid.clone()),
-        rekor_url: rekor.as_ref().map(|r| r.url.clone().unwrap_or_else(|| format!("https://search.sigstore.dev/?logIndex={}", r.log_index))),
-        rekor_cmd: rekor.as_ref().map(|r| {
-            format!(
-                "# The entry's data hash must equal the SHA-256 of the signed head\nsha256sum head.txt\nrekor-cli get --log-index {} --format json | jq '.Body'\n# Check the entry's inclusion proof against Rekor's signed tree head\nrekor-cli verify --log-index {} --artifact head.txt --signature head.sig --public-key qed-log-key.pem --pki-format=x509",
-                r.log_index, r.log_index
-            )
-        }),
-    }
 }
 
 fn step_view(s: &Step, log: Option<runs::StepLog>, vid: &Uuid) -> StepView {
@@ -260,21 +216,6 @@ fn step_view(s: &Step, log: Option<runs::StepLog>, vid: &Uuid) -> StepView {
     }
 }
 
-fn trigger(v: &Verification) -> String {
-    match (v.source_id.as_deref(), v.candidate_kind.as_deref()) {
-        (Some("submissions"), _) => "Direct submission".into(),
-        (Some(src), Some("pair")) => format!(
-            "Pair from {}",
-            v.source_name.clone().unwrap_or_else(|| src.into())
-        ),
-        (Some(_), _) if v.build_id.is_some() => format!(
-            "Scheduled run of a {} release",
-            v.source_name.clone().unwrap_or_default()
-        ),
-        _ => "Scheduled run".into(),
-    }
-}
-
 pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError> {
     let steps = runs::steps(&st.db, v.id, &v.attestation).await?;
     let mut views = Vec::new();
@@ -284,10 +225,6 @@ pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError
     }
     let (result, result_class) = result_word(&v.result);
     let mk = marks(&v.kernels);
-    let head = match v.log_seq {
-        Some(seq) => qlog::head_covering(&st.db, seq).await?,
-        None => None,
-    };
     let hashes = runs::run_hashes(&v.attestation, &steps);
     let witness_rows = runs::witnesses(&st.db, v.id).await?;
     let witnesses = witness_rows
@@ -393,19 +330,17 @@ pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError
         .collect();
     let subject = match (&v.project_name, &v.commit) {
         (Some(p), Some(c)) => format!("{p} at {}", util::short(c, 12)),
-        (Some(p), None) => format!(
-            "{p}, {}",
-            v.candidate_external_id.clone().unwrap_or_default()
-        ),
+        (Some(p), None) => p.clone(),
         (None, _) => v
             .candidate_external_id
             .clone()
             .unwrap_or_else(|| "a candidate".into()),
     };
-    let subject_href = v.project_slug.as_ref().map(|p| match &v.commit {
-        Some(c) => format!("/p/{}/b/{c}", util::seg(p)),
-        None => format!("/p/{}", util::seg(p)),
-    });
+    let subject_href = match (&v.project_repo_url, &v.commit) {
+        (Some(r), Some(c)) => util::commit_url(r, c),
+        (Some(r), None) => Some(r.clone()),
+        _ => None,
+    };
     let duration = (v.finished_at - v.started_at).num_milliseconds() as f64 / 1000.0;
     let short_id = util::short(&v.id.to_string(), 8);
     let attestation_json = serde_json::to_string_pretty(&v.attestation).unwrap_or_default();
@@ -426,14 +361,9 @@ pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError
     )
     .noindex();
     meta.og_type = "article";
-    let crumbs = vec![
-        ("QED".to_string(), "/".to_string()),
-        ("Log".to_string(), "/log".to_string()),
-        (format!("Run {short_id}"), path.clone()),
-    ];
     Ok(RunPage {
         meta,
-        chrome: Chrome::new(st, "log", crumbs),
+        chrome: Chrome::new(st, "explore"),
         id: v.id.to_string(),
         short_id,
         result,
@@ -442,7 +372,6 @@ pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError
         subject,
         subject_href,
         subject_detail: v.commit.clone().unwrap_or_default(),
-        trigger: trigger(v),
         environment: v.environment_id.clone().unwrap_or_default(),
         toolchain: v.toolchain.clone().unwrap_or_default(),
         started: util::when(&v.started_at),
@@ -463,10 +392,6 @@ pub async fn build(st: &AppState, v: &Verification) -> Result<RunPage, PageError
         artifacts,
         attestation_sha256: v.attestation_sha256.clone(),
         attestation_json,
-        log_seq: v.log_seq,
-        entry_sha256: v.entry_sha256.clone(),
-        prev: v.prev.clone(),
-        head: head.as_ref().map(|h| head_view(st, h)),
         reproduce,
         witnesses,
         theorems_more: (v.declarations - theorems.len() as i64).max(0),
@@ -512,7 +437,7 @@ fn reproduce(st: &AppState, v: &Verification) -> String {
         }
         _ => format!(
             "curl -s {origin}/api/v1/verifications/{id} | jq '.subject, .steps[] | {{name, status, exit_code}}'\n\
-             # The run used {tc}. Witnesses run the same steps with qed-verify; see {origin}/witness",
+             # The run used {tc}. Witnesses run the same steps with qed-verify; see {origin}/connect#witness",
             origin = st.cfg.origin
         ),
     }
@@ -669,4 +594,16 @@ fn event_stream(st: Shared, id: Uuid) -> impl Stream<Item = Result<Event, Infall
             }
         }
     })
+}
+
+/// A run's result in words, with the class its mark takes.
+pub fn result_word(r: &str) -> (&'static str, &'static str) {
+    match r {
+        "pass" => ("Passed", "pass"),
+        "fail" => ("Failed", "fail"),
+        "running" => ("Running", "run"),
+        "queued" => ("Queued", "run"),
+        "private" => ("Private run", ""),
+        _ => ("No verdict", "fault"),
+    }
 }

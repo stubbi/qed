@@ -308,20 +308,6 @@ pub async fn run(pool: &PgPool, id: Uuid) -> Result<Option<Run>, sqlx::Error> {
     .await
 }
 
-/// The latest public run of a candidate that is still running.
-pub async fn running_for_candidate(
-    pool: &PgPool,
-    candidate: Uuid,
-) -> Result<Option<Uuid>, sqlx::Error> {
-    sqlx::query_scalar(
-        "select id from runs where candidate_id = $1 and state = 'running' and visibility = 'public'
-         order by started_at desc limit 1",
-    )
-    .bind(candidate)
-    .fetch_optional(pool)
-    .await
-}
-
 /// The steps of an engine run, in order.
 pub async fn run_steps(pool: &PgPool, run: Uuid) -> Result<Vec<Step>, sqlx::Error> {
     let rows: Vec<serde_json::Value> = sqlx::query_scalar(

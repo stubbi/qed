@@ -127,7 +127,7 @@ pub async fn get(
                 &format!("A discussion on {name}. Discussions never change QED's verdicts."),
             )
             .noindex(),
-            chrome: Chrome::new(&st, "discussion", vec![]),
+            chrome: Chrome::new(&st, "discussion"),
             id,
             title: t.title,
             theorem: (name, util::slug_path(&slug)),

@@ -1,50 +1,41 @@
 {% extends "layout.html" %}
+{% block root %}qed-theorem{% endblock %}
 {% block main %}
-<div class="stack-l">
-<header class="stack">
-  <h1>{{ account }} / {{ project }}</h1>
-  <p>Published <time datetime="{{ published_at }}">{{ published_date }}</time></p>
-  {% if withdrawn %}<p class="note bad">Verification withdrawn after a later check. The original source and evidence remain available.</p>{% endif %}
-  <dl class="kv small">
-    <dt>Lean</dt><dd><code>{{ toolchain }}</code></dd>
-    <dt>Revision</dt><dd><code>{{ digest }}</code></dd>
-    {% if let Some(citation) = citation %}
-    <dt>Research source</dt><dd><a href="{{ citation.url }}">{{ citation.locator }}</a></dd>
-    {% endif %}
-  </dl>
-  <p class="row"><a href="{{ download }}">Download revision</a><a href="{{ api }}">View verification evidence (JSON)</a></p>
-</header>
-
-<section class="section" aria-labelledby="results">
-  <header><h2 id="results">Theorems</h2></header>
-  {% for theorem in theorems %}
-  <article class="stack">
-    <h3><a href="{{ self.theorem_path(theorem.name.as_str()) }}"><code>{{ theorem.name }}</code></a></h3>
-    <p class="row">
-      {% if withdrawn %}<span class="result">Original verdict: {{ theorem.status }}</span>
-      {% else if theorem.status == "verified" %}
-      <span class="result pass"><span class="sq" aria-hidden="true"></span>Verified</span>
-      {% else %}
-      <span class="result">Conditional</span>
-      {% endif %}
-    </p>
-    <pre class="lean" tabindex="0" aria-label="Lean statement"><code>{{ theorem.statement }}</code></pre>
-    {% if !theorem.axioms.is_empty() %}
-      <p class="small">Axioms {% for axiom in theorem.axioms %}<code>{{ axiom }}</code>{% if !loop.last %}, {% endif %}{% endfor %}</p>
-    {% endif %}
-  </article>
-  {% endfor %}
-</section>
-
-{% if !collections.is_empty() %}
-<section class="section" aria-labelledby="collections">
-  <header><h2 id="collections">Collections</h2></header>
-  <ul class="links">
-    {% for collection in collections %}
-    <li><a href="{{ collection.href }}">{{ collection.title }} <code>{{ collection.version }}</code></a></li>
-    {% endfor %}
-  </ul>
-</section>
-{% endif %}
-</div>
+    <article class="rc" aria-labelledby="h-name">
+    <header class="rc-head qa-gutter">
+      <p class="qa-label rc-where">Published proof</p>
+      <h1 id="h-name" class="rc-name"><a href="/@{{ account }}">@{{ account }}</a> / {{ project }}</h1>
+      <p class="rc-ev"><span>Published <time datetime="{{ published_at }}">{{ published_date }}</time></span><span class="rc-muted">{{ theorems.len() }} theorem{% if theorems.len() != 1 %}s{% endif %}</span></p>
+      {%- if withdrawn %}<p class="rc-note">A later verification rejected this revision. Its source and evidence stay available.</p>{% endif %}
+    </header>
+    <div class="rc-body qa-gutter">
+    <div class="rc-main">
+      <section class="rc-sec" aria-labelledby="h-theorems">
+        <h2 id="h-theorems">Theorems</h2>
+        <ol class="xp-list">
+        {%- for theorem in theorems %}
+          <li class="xp-card">
+            <div class="xp-head">
+              <h3 class="xp-name"><a href="{{ self.theorem_path(theorem.name.as_str()) }}">{{ theorem.name }}</a></h3>
+              <p class="xp-ev"><span{% if withdrawn || theorem.status != "verified" %} class="cond"{% endif %}>{% if withdrawn %}Withdrawn, was {{ theorem.status }}{% else if theorem.status == "verified" %}Verified{% else %}Conditional{% endif %}</span></p>
+            </div>
+            <p class="xp-stmt full"><code>{{ theorem.statement }}</code></p>
+            {%- if !theorem.axioms.is_empty() %}
+            <div class="xp-meta"><span class="xp-where">{% for axiom in theorem.axioms %}<span class="xp-mod">{{ axiom }}</span>{% endfor %}</span></div>
+            {%- endif %}
+          </li>
+        {%- endfor %}
+        </ol>
+      </section>
+    </div>
+    <aside class="rc-rail" aria-label="Record">
+      <dl class="rc-facts">
+        <dt>Lean</dt><dd><code>{{ toolchain }}</code></dd>
+        <dt>Revision</dt><dd><code>{{ digest }}</code></dd>
+        {%- if let Some(citation) = citation %}<dt>Formalizes</dt><dd><a href="{{ citation.url }}">{{ citation.locator }}</a></dd>{% endif %}
+      </dl>
+      <p class="rc-agents"><a href="{{ download }}">Download the revision</a><a href="{{ api }}">JSON</a></p>
+    </aside>
+    </div>
+    </article>
 {% endblock %}

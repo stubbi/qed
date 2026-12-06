@@ -1,5 +1,5 @@
-//! `/@{login}`: an owner's page. Until sign-in exists, an owner is a GitHub account that owns
-//! repositories QED verified, shown as unclaimed: its projects and its newest results.
+//! `/@{login}`: an account's page, or the page of a GitHub owner whose repositories QED verified,
+//! unclaimed until someone signs in as that owner: who it is and its newest results.
 
 use askama::Template;
 use axum::http::HeaderMap;
@@ -36,16 +36,6 @@ pub enum Standing {
     },
 }
 
-pub struct ProjectRow {
-    pub name: String,
-    pub href: String,
-    pub repo: String,
-    pub description: Option<String>,
-    pub count: String,
-    pub last: String,
-    pub last_iso: String,
-}
-
 #[derive(Template)]
 #[template(path = "profile.html")]
 pub struct ProfilePage {
@@ -59,10 +49,8 @@ pub struct ProfilePage {
     /// How many accounts follow the page, or nothing when none do.
     pub followers: String,
     pub summary: String,
-    pub projects: Vec<ProjectRow>,
     pub cards: Vec<Card>,
     pub next: Option<String>,
-    pub first_page: bool,
     /// Course certificates the account shows.
     pub badges: Vec<super::certificates::Badge>,
 }
@@ -227,15 +215,11 @@ async fn inner(st: &Shared, handle: &str, q: &ProfileQuery, headers: &HeaderMap)
     if conditional > 0 {
         summary.push_str(&format!(" · {} conditional", util::n(conditional)));
     }
-    summary.push_str(&format!(
-        " · {}",
-        util::plural(projects.len() as i64, "project", "projects")
-    ));
 
     if as_md {
         let about = match &standing {
             Standing::Unclaimed => format!(
-                "Unclaimed. QED attributes these projects to the GitHub account {login} because it owns their repositories."
+                "Unclaimed. QED attributes these results to the GitHub account {login} because it owns their repositories."
             ),
             Standing::ClaimedBy(h) => {
                 format!("Claimed by @{h}, who signed in as the GitHub account {login}.")
@@ -247,16 +231,7 @@ async fn inner(st: &Shared, handle: &str, q: &ProfileQuery, headers: &HeaderMap)
             }
             Standing::Account { .. } => "A QED account.".to_string(),
         };
-        let mut md = format!("# @{login}\n\n{about}\n\n{summary}.\n\n## Projects\n\n");
-        for p in &projects {
-            md.push_str(&format!(
-                "- [{}]({}) · {}\n",
-                p.name,
-                st.cfg.url(&format!("/p/{}", util::seg(&p.slug))),
-                util::plural(p.theorems, "theorem", "theorems")
-            ));
-        }
-        md.push_str("\n## Newest results\n\n");
+        let mut md = format!("# @{login}\n\n{about}\n\n{summary}.\n\n## Newest results\n\n");
         for r in &rows {
             md.push_str(&format!(
                 "- [{}]({}) · {} · first verified {}\n",
@@ -292,7 +267,7 @@ async fn inner(st: &Shared, handle: &str, q: &ProfileQuery, headers: &HeaderMap)
     let page = ProfilePage {
         badges,
         meta,
-        chrome: Chrome::new(st, "profile", vec![]),
+        chrome: Chrome::new(st, "profile"),
         github: format!("https://github.com/{login}"),
         name,
         standing,
@@ -301,25 +276,8 @@ async fn inner(st: &Shared, handle: &str, q: &ProfileQuery, headers: &HeaderMap)
             n => util::plural(n, "follower", "followers"),
         },
         summary,
-        projects: projects
-            .iter()
-            .map(|p| ProjectRow {
-                name: p.name.clone(),
-                href: format!("/p/{}", util::seg(&p.slug)),
-                repo: p.repo_url.clone().unwrap_or_default(),
-                description: p.description.clone().filter(|d| !d.trim().is_empty()),
-                count: util::plural(p.theorems, "theorem", "theorems"),
-                last: util::day_opt(&p.last_verified_at),
-                last_iso: p
-                    .last_verified_at
-                    .as_ref()
-                    .map(util::rfc3339)
-                    .unwrap_or_default(),
-            })
-            .collect(),
         cards: rows.iter().map(Card::plain).collect(),
         next,
-        first_page: q.after.is_none(),
         login,
     };
     Ok(html(&page, robots))

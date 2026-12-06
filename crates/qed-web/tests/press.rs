@@ -41,7 +41,7 @@ async fn press_page_and_assets_are_public() {
         assert_eq!(response.headers[header::CONTENT_TYPE], mime, "{path}");
         assert!(response.bytes > 100, "{path} is empty");
     }
-    for path in ["/about", "/api"] {
+    for path in ["/about", "/connect"] {
         assert!(a.get(path).await.body.contains("href=\"/press\""), "{path}");
     }
     assert!(

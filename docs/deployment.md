@@ -87,7 +87,7 @@ the deployed pins when checking a rollout.
 
 ## CLI releases
 
-The public [CLI download page](https://qedsquare.com/cli) links to an independently selected,
+The public [CLI download section](https://qedsquare.com/connect#cli) links to an independently selected,
 published CLI version. The archives install without a Git checkout, Rust or Lean. They
 contain a native executable and licence notices for Linux (x86-64 and ARM64, glibc
 2.35 or later), macOS (Intel and Apple silicon) and Windows (x86-64).
@@ -125,14 +125,14 @@ unpublished tag for a retry.
 After the workflow passes, check anonymous downloads and signature verification.
 Run `scripts/smoke-native-release.sh` against qed.so with `QED_BIN` pointing to
 the verified binary. Then update `PUBLISHED_CLI_VERSION` in
-`crates/qed-web/src/pages/docs.rs` to direct `/cli` to that release. The page
+`crates/qed-web/src/pages/docs.rs` to direct `/connect#cli` to that release. The page
 keeps serving the previous release across Cargo version changes. While the pin
-is empty, the page directs researchers to browser submission. The downloadable
+is empty, the page directs researchers to the workspace. The downloadable
 archive signature proves its origin and integrity and is separate from OS
 publisher signing.
 
 The development fixture shows the full download and install page before assets
-exist. The browser check visits `/cli` at 390 and 1280 pixels in light and dark
+exist. The browser check visits `/connect` at 390 and 1280 pixels in light and dark
 mode. Run it on the held deployment again with the real release pin before
 announcing availability.
 

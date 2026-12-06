@@ -1,10 +1,7 @@
 {% extends "layout.html" %}
-{% block body_class %}learn-page{% endblock %}
-{% block body %}
-<div id="qed-learn" class="qa-doc">
-  <a class="qa-skip" href="#main">Skip to content</a>
-  {% include "parts/document_header.html" %}
-  <main id="main" tabindex="-1" class="qa-gutter">
+{% block root %}qed-learn{% endblock %}
+{% block main_class %} class="qa-gutter"{% endblock %}
+{% block main %}
     <h1 class="sr-only">Certificate {{ id }}: {{ holder }}, {{ course }}</h1>
     {%- if let Some(r) = revoked %}<p class="lr-error" role="alert">QED revoked this certificate on {{ r }}.</p>{% endif %}
     <div class="lr-certwrap">
@@ -39,7 +36,7 @@
           <p class="lr-p">Each task below was solved with a proof that QED built with {{ lean }}, replayed through its kernels and checked for axioms. Each check has an entry in QED's signed log.</p>
           <ol class="lr-tasklist">
             {%- for t in tasks %}
-            <li><span class="lr-code">{{ t.task }}</span> <a href="{{ t.href }}">{{ t.title }}</a><span class="lr-small"> · solved {{ t.day }}{% if let Some(seq) = t.log %} · <a href="/log/{{ seq }}">log entry {{ seq }}</a>{% endif %}</span></li>
+            <li><span class="lr-code">{{ t.task }}</span> <a href="{{ t.href }}">{{ t.title }}</a><span class="lr-small"> · solved {{ t.day }}{% if let Some(seq) = t.log %} · <a href="/api/v1/log/entries/{{ seq }}">log entry {{ seq }}</a>{% endif %}</span></li>
             {%- endfor %}
           </ol>
         </section>
@@ -55,9 +52,5 @@
         <p class="lr-small"><a href="{{ course_href }}">About the course</a></p>
       </aside>
     </div>
-  </main>
-  {% include "parts/document_footer.html" %}
-</div>
-<script src="{{ chrome.js }}" defer></script>
-<script src="{{ learn_js }}" defer></script>
 {% endblock %}
+{% block scripts %}<script src="{{ learn_js }}" defer></script>{% endblock %}

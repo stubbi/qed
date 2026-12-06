@@ -12,12 +12,13 @@ use resvg::{tiny_skia, usvg};
 use crate::state::Shared;
 use crate::util::{self, esc};
 
-const INK: &str = "#141920";
-const PAPER: &str = "#f3f4ef";
-const GREY: &str = "#5c6470";
-const LINE: &str = "#8a929c";
-const BAD: &str = "#b0241d";
-const WARN: &str = "#8a5700";
+// The document shell's palette (design.md): warm white ink on charcoal.
+const INK: &str = "#f5f3ed";
+const PAPER: &str = "#10100f";
+const GREY: &str = "#a6a49c";
+const LINE: &str = "#6f6d66";
+const BAD: &str = "#f1b5a9";
+const WARN: &str = "#e6c18e";
 
 /// Rendered PNGs by key, at most 2,000 of them.
 #[derive(Default)]
@@ -160,7 +161,7 @@ pub fn name_lines(name: &str, max: usize) -> Vec<String> {
 
 fn frame(body: &str) -> String {
     format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630"><rect width="1200" height="630" fill="{PAPER}"/><rect x="0" y="0" width="1200" height="10" fill="{INK}"/>{body}</svg>"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630"><rect width="1200" height="630" fill="{PAPER}"/>{body}</svg>"#
     )
 }
 
@@ -206,24 +207,13 @@ pub fn theorem_svg(
         "Verified by QED"
     };
     frame(&format!(
-        r#"{wm}<text x="80" y="150" font-family="IBM Plex Sans" font-weight="600" font-size="24" fill="{GREY}" letter-spacing="2">THEOREM IN {proj}</text>{name_svg}<text x="80" y="{sy}" font-family="JetBrains Mono" font-size="24" fill="{GREY}">{st}</text>{strip}<text x="80" y="600" font-family="IBM Plex Sans" font-weight="600" font-size="26" fill="{INK}">{status} on {date}</text><text x="1120" y="600" text-anchor="end" font-family="IBM Plex Sans" font-size="26" fill="{GREY}">qedsquare.com</text>"#,
+        r#"{wm}<text x="80" y="150" font-family="IBM Plex Sans" font-weight="600" font-size="24" fill="{GREY}">{proj}</text>{name_svg}<text x="80" y="{sy}" font-family="JetBrains Mono" font-size="24" fill="{GREY}">{st}</text>{strip}<text x="80" y="600" font-family="IBM Plex Sans" font-weight="600" font-size="26" fill="{INK}">{status} on {date}</text><text x="1120" y="600" text-anchor="end" font-family="IBM Plex Sans" font-size="26" fill="{GREY}">qedsquare.com</text>"#,
         wm = wordmark(80.0, 92.0, 48.0),
-        proj = esc(&project.to_uppercase()),
+        proj = esc(project),
         sy = y + 8.0,
         st = esc(&st_line),
         strip = strip(80.0, 440.0, marks),
         date = esc(date),
-    ))
-}
-
-/// A project's card.
-pub fn project_svg(name: &str, count: &str, commit: &str) -> String {
-    frame(&format!(
-        r#"{wm}<text x="80" y="290" font-family="STIX Two Text" font-weight="600" font-size="80" fill="{INK}">{n}</text><text x="80" y="370" font-family="IBM Plex Sans" font-size="34" fill="{INK}">{c} verified theorems</text><text x="80" y="420" font-family="IBM Plex Sans" font-size="26" fill="{GREY}">{commit}</text><text x="80" y="600" font-family="IBM Plex Sans" font-size="26" fill="{GREY}">Each replayed through independent kernels by QED · qedsquare.com</text>"#,
-        wm = wordmark(80.0, 130.0, 60.0),
-        n = esc(name),
-        c = esc(count),
-        commit = esc(commit),
     ))
 }
 
@@ -395,9 +385,17 @@ pub async fn theorem(
             .into_iter()
             .map(|m| (m.name, m.class, m.counts))
             .collect();
+    let (owner, repo) = (
+        qed_core::read::owners::of(t.project_repo_url.as_deref()),
+        crate::pages::repository(&t.project_name, t.project_repo_url.as_deref()).0,
+    );
+    let place = match owner {
+        Some((login, _)) => format!("{login} / {repo}"),
+        None => repo,
+    };
     let svg = theorem_svg(
         &t.name,
-        &t.project_name,
+        &place,
         &util::day_opt(&t.last_verified_at),
         t.type_text.as_deref().unwrap_or(""),
         &marks,
@@ -406,29 +404,6 @@ pub async fn theorem(
     );
     match st.og.get_or(&key, || render(&svg, 1200, 630)) {
         Some(b) => png(b, 86400),
-        None => (StatusCode::INTERNAL_SERVER_ERROR, "could not render").into_response(),
-    }
-}
-
-pub async fn project(State(st): State<Shared>, Path(file): Path<String>) -> Response {
-    let slug = file.strip_suffix(".png").unwrap_or(&file).to_string();
-    let Ok(Some(p)) = qed_core::read::registry::project(&st.db, &slug).await else {
-        return site(State(st)).await;
-    };
-    let key = format!(
-        "p:{}:{}:{}",
-        p.slug,
-        p.theorems,
-        p.last_verified_at.map(|d| d.timestamp()).unwrap_or(0)
-    );
-    let commit = p
-        .latest_commit
-        .as_deref()
-        .map(|c| format!("Latest build at commit {}", util::short(c, 12)))
-        .unwrap_or_default();
-    let svg = project_svg(&p.name, &util::n(p.theorems), &commit);
-    match st.og.get_or(&key, || render(&svg, 1200, 630)) {
-        Some(b) => png(b, 3600),
         None => (StatusCode::INTERNAL_SERVER_ERROR, "could not render").into_response(),
     }
 }

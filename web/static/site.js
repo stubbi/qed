@@ -199,31 +199,6 @@
     if (el) el.scrollIntoView({ block: "center" });
   }
 
-  // Search as you type on /search: replaces the results region, keeps the address in step.
-  var live = $("input[data-live]");
-  if (live && window.fetch) {
-    var region = document.getElementById(live.getAttribute("data-live"));
-    var form = live.form, timer, last = live.value;
-    var run = function () {
-      var params = new URLSearchParams(new FormData(form));
-      var qs = params.toString();
-      if (qs === last) return;
-      last = qs;
-      fetch("/search?" + qs + "&partial=1", { headers: { Accept: "text/html" } })
-        .then(function (r) { return r.ok ? r.text() : null; })
-        .then(function (html) {
-          if (html === null) return;
-          region.innerHTML = html;
-          history.replaceState(null, "", "/search?" + qs);
-          var count = $(".count", region), status = document.getElementById("results-status");
-          if (status) status.textContent = count ? count.textContent : "";
-        })
-        .catch(function () {});
-    };
-    live.addEventListener("input", function () { clearTimeout(timer); timer = setTimeout(run, 220); });
-    all("select", form).forEach(function (s) { s.addEventListener("change", run); });
-  }
-
   // Suggestions under a search field, in the ARIA combobox pattern: searches that complete what
   // was typed, theorems by Lean name, fields, and statement search. Arrow keys move through them
   // and copy a search into the field, Enter picks, Escape closes and restores what was typed.
@@ -384,11 +359,6 @@
     });
     form.addEventListener("submit", function () { open(false); });
   };
-
-  // The header search of every other page: a pick opens the theorem, the field or the search.
-  initSuggest($("#hq"), function (kind, value, url) {
-    location.href = kind === "q" ? "/explore?q=" + encodeURIComponent(value) : url;
-  });
 
   // Explore: load the list in place as the reader types or follows a link in it, keep the address
   // in step, open the filters as a sheet on narrow screens, and report a search the reader stayed

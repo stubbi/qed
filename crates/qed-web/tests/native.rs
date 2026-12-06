@@ -150,18 +150,12 @@ async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
     .await?;
     let proof_path = format!("/r/{release}/theorems/Discovery.fixtureProof");
 
-    let result = site.get(&format!("/search?{query}&partial=1")).await;
-    assert_eq!(result.status, StatusCode::OK);
-    assert!(result.body.contains("Published QED proofs"));
-    assert!(result.body.contains(&proof_path));
-    assert!(result.body.contains("published QED proofs on this page."));
-    assert!(result.body.contains("Add a word to narrow the results."));
-    let end = site
-        .get(&format!("/search?{query}&native_after=-1_{}", Uuid::nil()))
+    let result = site
+        .get("/explore?q=Discovery.fixtureProof&partial=1")
         .await;
-    assert_eq!(end.status, StatusCode::OK);
-    assert!(end.body.contains("No more ranked proofs on this page."));
-    assert!(end.body.contains("Add a word to narrow the results."));
+    assert_eq!(result.status, StatusCode::OK);
+    assert!(result.body.contains("Published on QED"));
+    assert!(result.body.contains(&proof_path));
 
     let response = site.get(&api).await;
     assert_eq!(response.status, StatusCode::OK);
@@ -183,55 +177,43 @@ async fn search_links_to_the_exact_published_proof() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn browser_sign_in_and_draft_submission_stay_on_the_qed_origin() -> anyhow::Result<()> {
+async fn the_workspace_uses_the_sign_in_session_and_stays_on_the_qed_origin() -> anyhow::Result<()>
+{
     let Some(db) = fresh_db().await else {
         eprintln!("DATABASE_URL is required for the browser workspace test");
         return Ok(());
     };
     let site = app(&db.pool).await;
-    let token = format!("qed_{}", "d".repeat(64));
-    let (token_id, _) =
-        native::issue_token(&db.pool, "alice", &qed_core::sha256_hex(token.as_bytes())).await?;
-    let login = format!("token={token}");
-    let wrong = site
-        .req(
-            "POST",
-            "/workspace/sign-in",
-            &[
-                ("content-type", "application/x-www-form-urlencoded"),
-                ("origin", "https://example.test"),
-            ],
-            Some(&login),
-        )
-        .await;
-    assert_eq!(wrong.status, StatusCode::FORBIDDEN);
-    assert!(!wrong.headers.contains_key(header::SET_COOKIE));
 
-    let same = [
-        ("content-type", "application/x-www-form-urlencoded"),
-        ("origin", "https://qedsquare.com"),
-    ];
-    let signed = site
-        .req("POST", "/workspace/sign-in", &same, Some(&login))
-        .await;
-    assert_eq!(signed.status, StatusCode::SEE_OTHER, "{}", signed.body);
-    let set_cookie = signed.headers[header::SET_COOKIE].to_str()?;
-    assert!(
-        set_cookie.starts_with("__Host-qed-workspace="),
-        "{set_cookie}"
-    );
-    assert!(
-        set_cookie.contains("HttpOnly")
-            && set_cookie.contains("Secure")
-            && set_cookie.contains("SameSite=Strict")
-    );
-    assert!(!set_cookie.contains(&token));
-    let cookie = set_cookie.split(';').next().unwrap();
+    // Signed out, the workspace sends people to sign in and back.
+    let anon = site.get("/workspace").await;
+    assert_eq!(anon.status, StatusCode::OK);
+    assert!(anon.body.contains("href=\"/auth?next=/workspace\""));
+    let auth = site.get("/auth?next=/workspace").await;
+    let next = auth.headers[header::SET_COOKIE].to_str()?;
+    assert!(next.starts_with("__Host-qed-next=/workspace"), "{next}");
+
+    let alice: uuid::Uuid = sqlx::query_scalar(
+        "insert into identities (kind, handle, display_name) values ('person', 'qed:alice', 'Alice') returning id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let secret = "ab".repeat(32);
+    let session = qed_core::sha256_hex(secret.as_bytes());
+    qed_core::db::signin::start_session(
+        &db.pool,
+        alice,
+        &qed_core::sha256_hex(b"x"),
+        &session,
+        None,
+    )
+    .await?;
+    let cookie = format!("__Host-qed-workspace={secret}");
     let workspace = site
-        .req("GET", "/workspace", &[("cookie", cookie)], None)
+        .req("GET", "/workspace", &[("cookie", &cookie)], None)
         .await;
     assert_eq!(workspace.status, StatusCode::OK);
-    assert!(workspace.body.contains("Add Lean source"));
+    assert!(workspace.body.contains("Published as @alice / name"));
     assert_eq!(
         workspace.headers[header::CACHE_CONTROL],
         "private, no-store"
@@ -247,7 +229,24 @@ async fn browser_sign_in_and_draft_submission_stay_on_the_qed_origin() -> anyhow
         .append_pair("paper", "")
         .append_pair("locator", "")
         .finish();
-    let headers = [same[0], same[1], ("cookie", cookie)];
+    let wrong = site
+        .req(
+            "POST",
+            "/workspace/drafts",
+            &[
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("origin", "https://example.test"),
+                ("cookie", &cookie),
+            ],
+            Some(&body),
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN);
+    let headers = [
+        ("content-type", "application/x-www-form-urlencoded"),
+        ("origin", "https://qedsquare.com"),
+        ("cookie", cookie.as_str()),
+    ];
     let pushed = site
         .req("POST", "/workspace/drafts", &headers, Some(&body))
         .await;
@@ -258,24 +257,14 @@ async fn browser_sign_in_and_draft_submission_stay_on_the_qed_origin() -> anyhow
     assert_eq!(signed_out.status, StatusCode::SEE_OTHER);
     assert_eq!(
         signed_out.headers[header::LOCATION].to_str()?,
-        format!(
-            "/workspace?draft={}",
-            draft.trim_start_matches("/workspace/drafts/")
-        )
+        "/auth?next=/workspace"
     );
-    let private = site.req("GET", draft, &[("cookie", cookie)], None).await;
+    let private = site.req("GET", draft, &[("cookie", &cookie)], None).await;
     assert_eq!(private.status, StatusCode::OK);
     assert!(private.body.contains("Private draft"));
+    assert!(private.body.contains("@alice / research"));
     assert!(private.body.contains(revision.id()));
     assert!(!private.body.contains("Publish this revision"));
-
-    assert!(native::revoke_token(&db.pool, token_id).await?);
-    assert_eq!(
-        site.req("GET", draft, &[("cookie", cookie)], None)
-            .await
-            .status,
-        StatusCode::SEE_OTHER
-    );
     db.drop().await;
     Ok(())
 }

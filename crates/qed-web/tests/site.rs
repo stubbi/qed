@@ -26,40 +26,13 @@ async fn the_site_the_api_and_mcp() {
     // Indexable pages.
     let home = a.get("/").await;
     check_head("/", &home, true);
-    let mut indexable: BTreeSet<String> = [
-        "/explore",
-        "/p",
-        "/s",
-        "/f",
-        "/f/mathematics",
-        "/f/mathematics/number-theory",
-        "/log",
-        "/about",
-        "/api",
-        "/mcp",
-        "/submit",
-        "/data",
-        "/witness",
-        "/p/mathlib",
-        "/s/mathlib",
-        "/s/open-math-agents",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
+    let mut indexable: BTreeSet<String> = ["/explore", "/about", "/press", "/connect"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     indexable.extend(links(&home.body, "/t/"));
-    let module: String = sqlx::query_scalar(
-        "select module from web_module_stats s join projects p on p.id = s.project_id
-         where p.slug = 'mathlib' order by theorems desc, module limit 1",
-    )
-    .fetch_one(&db.pool)
-    .await
-    .expect("a Mathlib module in the summary");
-    let module_page = format!("/p/mathlib?module={}", qed_web::util::q(&module));
-    indexable.insert("/p/mathlib?ns=Nat".into());
-    indexable.insert(module_page.clone());
-    let p = a.get("/p/mathlib").await;
-    indexable.extend(links(&p.body, "/t/").into_iter().take(15));
+    let explore = a.get("/explore").await;
+    indexable.extend(links(&explore.body, "/t/").into_iter().take(15));
     for path in &indexable {
         let r = a.get(path).await;
         check_head(path, &r, true);
@@ -67,26 +40,18 @@ async fn the_site_the_api_and_mcp() {
 
     // Pages that must not be indexed.
     let mut hidden: BTreeSet<String> = [
-        "/search?q=prime",
         "/explore?q=prime",
         "/explore?field=mathematics&sort=used",
-        "/status",
-        "/log/1",
-        "/p/mathlib?after=Nat",
-        "/p/mathlib?from=Nat",
-        "/p/mathlib?status=conditional",
-        "/p/mathlib?module=Mathlib",
+        "/search?mode=statement&statement=theorem+t+%3A+1+%3D+1",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
-    let log = a.get("/log").await;
-    hidden.extend(links(&log.body, "/v/"));
-    let submissions: Vec<uuid::Uuid> = sqlx::query_scalar("select id from submissions")
+    let runs: Vec<uuid::Uuid> = sqlx::query_scalar("select id from verifications limit 5")
         .fetch_all(&db.pool)
         .await
-        .expect("submissions");
-    hidden.extend(submissions.iter().map(|s| format!("/submit/{s}")));
+        .expect("verifications");
+    hidden.extend(runs.iter().map(|v| format!("/v/{v}")));
     let unlisted: Vec<String> = sqlx::query_scalar(
         "select slug from theorems where status not in ('verified','conditional')",
     )
@@ -98,8 +63,6 @@ async fn the_site_the_api_and_mcp() {
         "the fixtures should include unlisted theorems"
     );
     hidden.extend(unlisted.iter().map(|s| qed_web::util::slug_path(s)));
-    let builds = links(&p.body, "/p/mathlib/b/");
-    hidden.extend(builds);
     for path in &hidden {
         let r = a.get(path).await;
         check_head(path, &r, false);
@@ -123,6 +86,38 @@ async fn the_site_the_api_and_mcp() {
     let r = a.get("/no/such/page").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 
+    // Retired pages are gone, or moved for good where something replaces them.
+    for path in [
+        "/p",
+        "/p/mathlib",
+        "/s",
+        "/s/mathlib",
+        "/log",
+        "/log/1",
+        "/submit",
+        "/status",
+    ] {
+        assert_eq!(a.get(path).await.status, StatusCode::NOT_FOUND, "{path}");
+    }
+    for (from, to) in [
+        ("/f", "/explore"),
+        (
+            "/f/mathematics/number-theory",
+            "/explore?field=mathematics%2Fnumber-theory",
+        ),
+        ("/api", "/connect#api"),
+        ("/cli", "/connect#cli"),
+        ("/data", "/connect#data"),
+        ("/witness", "/connect#witness"),
+        ("/search?q=prime", "/explore?q=prime"),
+        ("/search", "/explore"),
+    ] {
+        let r = a.get(from).await;
+        assert_eq!(r.status, StatusCode::PERMANENT_REDIRECT, "{from}");
+        assert_eq!(r.headers[header::LOCATION], to, "{from}");
+    }
+    let r = a.req("GET", "/mcp", &[("accept", "text/html")], None).await;
+    assert_eq!(r.headers[header::LOCATION], "/connect#mcp");
     // Markdown forms.
     let r = a
         .req(
@@ -141,16 +136,7 @@ async fn the_site_the_api_and_mcp() {
     assert!(r.body.starts_with("# Nat.exists_infinite_primes"));
     let r = a.get("/t/mathlib/Nat.exists_infinite_primes.md").await;
     assert!(r.body.contains("```lean"));
-    for md in [
-        "/index.md",
-        "/about.md",
-        "/api.md",
-        "/mcp.md",
-        "/submit.md",
-        "/log.md",
-        "/s.md",
-        "/witness.md",
-    ] {
+    for md in ["/index.md", "/about.md", "/connect.md"] {
         let r = a.get(md).await;
         assert_eq!(r.status, StatusCode::OK, "{md}");
         assert!(r.body.starts_with("# "), "{md} is not markdown");
@@ -180,7 +166,6 @@ async fn the_site_the_api_and_mcp() {
     }
     for path in [
         "/feed.xml",
-        "/p/mathlib/feed.xml",
         "/llms.txt",
         "/sitemaps/pages.xml",
         "/opensearch.xml",
@@ -193,7 +178,6 @@ async fn the_site_the_api_and_mcp() {
         "/icon-192.png",
         "/og/site.png",
         "/og/t/mathlib/Nat.exists_infinite_primes.png",
-        "/og/p/mathlib.png",
         "/badge/mathlib/Nat.exists_infinite_primes.svg",
         "/0123456789abcdef0123456789abcdef.txt",
         "/healthz",
@@ -232,7 +216,6 @@ async fn the_site_the_api_and_mcp() {
     for first in [
         "/api/v1/theorems?q=prime&limit=3",
         "/api/v1/theorems?limit=40",
-        "/api/v1/theorems?project=mathlib&limit=50",
         "/api/v1/theorems?field=mathematics&limit=50",
     ] {
         let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -277,59 +260,6 @@ async fn the_site_the_api_and_mcp() {
         StatusCode::BAD_REQUEST
     );
 
-    // A project's list: by namespace, by module, by page, from a name.
-    let r = a.get("/p/mathlib?ns=Nat").await;
-    let names = links(&r.body, "/t/mathlib/");
-    assert!(
-        !names.is_empty() && names.iter().all(|n| n.starts_with("/t/mathlib/Nat.")),
-        "{names:?}"
-    );
-    let r = a.get(&module_page).await;
-    assert!(
-        !links(&r.body, "/t/mathlib/").is_empty(),
-        "{module_page} lists no theorem"
-    );
-    let r = a.get("/p/mathlib?module=Mathlib").await;
-    assert!(
-        r.body.contains("is a group of modules"),
-        "a module group should browse, not list"
-    );
-    assert!(
-        r.body.contains("?module=Mathlib."),
-        "a module group links its modules"
-    );
-    let page1 = a.get("/p/mathlib").await;
-    let first = links(&page1.body, "/t/mathlib/");
-    let next = links(&page1.body, "/p/mathlib?after=");
-    assert_eq!(next.len(), 1, "/p/mathlib should link one next page");
-    let next = next.into_iter().next().unwrap_or_default();
-    let second = links(&a.get(&next).await.body, "/t/mathlib/");
-    assert!(
-        !second.is_empty() && second.is_disjoint(&first),
-        "{next} repeats the first page"
-    );
-    let r = a.get("/p/mathlib?from=Nat.Prime").await;
-    let from = links(&r.body, "/t/mathlib/");
-    assert!(
-        from.iter().all(|n| n.as_str() >= "/t/mathlib/Nat.Prime"),
-        "{from:?}"
-    );
-    let field1 = a.get("/f/mathematics").await;
-    let fnext = links(&field1.body, "/f/mathematics?after=");
-    if let Some(n) = fnext.iter().next() {
-        let more = links(&a.get(n).await.body, "/t/");
-        assert!(
-            more.is_disjoint(&links(&field1.body, "/t/")),
-            "{n} repeats the first page"
-        );
-        check_head(n, &a.get(n).await, false);
-    }
-    let s1 = a.get("/search?q=prime").await;
-    if let Some(n) = links(&s1.body, "/search?q=prime&after=").iter().next() {
-        let r = a.get(n).await;
-        assert_eq!(r.status, StatusCode::OK);
-        assert!(!links(&r.body, "/t/").is_empty(), "{n} is empty");
-    }
     let r = a
         .req(
             "GET",
@@ -387,16 +317,6 @@ async fn the_site_the_api_and_mcp() {
             "{path}: error without message or next"
         );
     }
-    let r = a
-        .req(
-            "POST",
-            "/api/v1/check",
-            &[("content-type", "application/json")],
-            Some(r#"{"code":"theorem t : 1 = 1 := by sorry"}"#),
-        )
-        .await;
-    let v: serde_json::Value = serde_json::from_str(&r.body).expect("json");
-    assert_eq!(v["ok"], false);
 
     // The OpenAPI document and the router agree.
     let doc: serde_json::Value =
@@ -479,10 +399,16 @@ async fn the_site_the_api_and_mcp() {
         "get_theorem",
         "get_verification",
         "get_log_head",
-        "list_sources",
-        "check_lean",
     ] {
         assert!(names.contains(n), "tool {n} missing");
+    }
+    for n in [
+        "list_sources",
+        "list_projects",
+        "get_submission",
+        "check_lean",
+    ] {
+        assert!(!names.contains(n), "retired tool {n} is still offered");
     }
     for t in tools {
         assert!(t["title"].is_string(), "tool without a title");
@@ -509,8 +435,6 @@ async fn the_site_the_api_and_mcp() {
         "{}",
         r.body
     );
-    let r = a.get("/mcp").await;
-    check_head("/mcp", &r, true);
 
     // Budgets: the theorem page under 50 kB compressed and fast, its query on an index.
     let r = a
@@ -528,14 +452,7 @@ async fn the_site_the_api_and_mcp() {
     );
     let r = a.get("/t/mathlib/Nat.exists_infinite_primes").await;
     assert!(r.millis < 1500, "theorem page took {} ms", r.millis);
-    for path in [
-        "/",
-        "/p/mathlib",
-        "/search?q=prime",
-        "/explore",
-        "/explore?q=prime",
-        "/log",
-    ] {
+    for path in ["/", "/explore", "/explore?q=prime", "/connect"] {
         let r = a.req("GET", path, &[("accept-encoding", "br")], None).await;
         assert!(r.bytes < 50_000, "{path} is {} bytes compressed", r.bytes);
     }

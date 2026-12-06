@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use axum::http::{StatusCode, header};
 use common::{App, Resp, app, app_with, check_head, fresh_db};
-use qed_core::db::native;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -164,20 +163,20 @@ fn id_of(r: &Resp) -> anyhow::Result<Uuid> {
         .parse()?)
 }
 
-/// A signed-in session for a new account, as the workspace's token sign-in gives one.
-async fn sign_in(site: &App, pool: &sqlx::PgPool, name: &str) -> anyhow::Result<String> {
-    let token = format!("qed_{}", "e".repeat(64));
-    native::issue_token(pool, name, &qed_core::sha256_hex(token.as_bytes())).await?;
-    let r = site
-        .req(
-            "POST",
-            "/workspace/sign-in",
-            &[FORM, ORIGIN],
-            Some(&form(&[("token", &token)])),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
-    Ok(cookie(&r, "__Host-qed-workspace").expect("a session cookie"))
+/// A signed-in session for a new account, as `/auth` gives one.
+async fn sign_in(_site: &App, pool: &sqlx::PgPool, name: &str) -> anyhow::Result<String> {
+    let id: Uuid = sqlx::query_scalar(
+        "insert into identities (kind, handle, display_name) values ('person', $1, $2) returning id",
+    )
+    .bind(format!("qed:{name}"))
+    .bind(name)
+    .fetch_one(pool)
+    .await?;
+    let secret = format!("{:0>64}", name.len());
+    let session = qed_core::sha256_hex(secret.as_bytes());
+    qed_core::db::signin::start_session(pool, id, &qed_core::sha256_hex(b"x"), &session, None)
+        .await?;
+    Ok(format!("__Host-qed-workspace={secret}"))
 }
 
 #[tokio::test]

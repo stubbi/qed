@@ -12,7 +12,7 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 
 | Request | Returns |
 | --- | --- |
-| `GET /api/v1/theorems` | Listed theorems. `q` searches names and words; `project`, `field`, `status` filter; `sort`, `first_verified_after` and `verified_after` order and narrow a list; `limit` (1 to 100) and `cursor` page |
+| `GET /api/v1/theorems` | Listed theorems. `q` searches names and words; `field` and `status` filter; `sort`, `first_verified_after` and `verified_after` order and narrow a list; `limit` (1 to 100) and `cursor` page |
 | `GET /api/v1/theorems/{project}/{name}` | One theorem: statement, type and statement hashes, docstring (the author's), axioms, each kernel's verdict and whether it counted, environment, runs, dependencies |
 | `GET /api/v1/statements/find`, `POST /api/v1/statements/find` | Whether a statement has been proved already: exact matches by statement hash and type hash. From a statement's text, candidates only: theorems with the same shape once the name, bound variable names and notation are set aside, close statements with a score from 0 to 1, and statements that read as its negation. QED compares text and does not elaborate. `limit` is 1 to 50 |
 | `GET /api/v1/verifications/{id}` | One run: subject, environment, kernels, steps, attestation, log entry, signed head, witnesses, and its `files` |
@@ -21,26 +21,20 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/log/head` | The newest signed head, the signed message, whether the signature checks out, the Rekor entry |
 | `GET /api/v1/log/entries` | Entries after `after`, oldest first, up to 1,000 at a time |
 | `GET /api/v1/log/entries/{seq}` | One entry with its attestation hash and the hash of the entry before it |
-| `GET /api/v1/projects` | Projects with listed theorems |
-| `GET /api/v1/projects/{slug}` | One project |
-| `GET /api/v1/sources` | Sources with candidates by state |
-| `GET /api/v1/sources/{id}` | One source |
 | `GET /api/v1/fields` | Field and area ids with counts |
 | `GET /api/v1/suggest?q=` | What to offer while someone types: searches that complete `q`, theorems whose Lean name matches, fields, and statement search when `q` reads as a Lean statement. Fast enough for every key press |
-| `POST /api/v1/submissions` | Retired repository upload. Returns `410 submission_retired` with the native upload path |
-| `GET /api/v1/submissions/{id}` | Where a submission stands, its runs, what it listed, and what a run checked but did not list, with the reason |
-| `POST /api/v1/check` | One Lean file checked by PISA, on a server that runs a Lean checker. QED does not list or log the result. qedsquare.com runs none at launch: it answers 503 `not_available` (see PISA below) |
 | `POST /api/v1/witness-runs` | A signed witness run (`qed.witness-run/v1`). `201` with the agreement; `422 unknown_witness` (the error's `next` says how to register a key) or `refused`; `409 duplicate` |
-| `GET /api/v1/status` | Database, PISA, queue, workers, candidates and the log head |
+| `GET /api/v1/status` | Database, queue, workers, candidates and the newest signed head |
 | `GET /api/v1/version` | The version and commit the server was built from, and the images the deployment runs |
 
-Theorem pages and project pages also come as markdown: add `.md`, or send `Accept: text/markdown`.
-The whole registry is at `/data/theorems.jsonl` and the log at `/data/log.jsonl`.
+Theorem pages also come as markdown: add `.md`, or send `Accept: text/markdown`. The whole
+registry is at `/data/theorems.jsonl` and the attestation chain at `/data/log.jsonl`.
+`https://qedsquare.com/connect` lists all of this for people.
 
-## Native projects
+## Drafts and published revisions
 
-Draft endpoints and collection publication use a QED access token in the Authorization
-header. Published revisions have a public source download and evidence link.
+Draft endpoints use a QED access token, made in `/settings`, in the Authorization header.
+Published revisions have a public source download and evidence link.
 
 | Endpoint | Result |
 | --- | --- |
@@ -48,11 +42,9 @@ header. Published revisions have a public source download and evidence link.
 | `GET /api/v1/native/drafts/{id}` | Read your draft status and its current verification. |
 | `GET /api/v1/native/drafts/{id}/runs/{run}` | Read the steps of an exact run. |
 | `POST /api/v1/native/drafts/{id}/publish` | Publish the passing verification selected by `verification_id`. |
-| `GET /api/v1/native/search?q=proof` | Search published theorems by Lean name or words in the statement, account or project. Each result links to its exact release. If `capped` is true, narrow the query to find other matches. |
+| `GET /api/v1/native/search?q=proof` | Search published theorems by Lean name or words in the statement or the account. Each result links to its exact release. If `capped` is true, narrow the query to find other matches. |
 | `GET /api/v1/native/releases/{id}` | Read the published source, theorem results and attestation. |
 | `GET /api/v1/native/releases/{id}/theorems/{name}` | Explore the exact Lean statement and the other published theorems in that revision that it uses or is used by. |
-| `POST /api/v1/native/collections` | Publish an ordered list of public revision IDs as a named collection version. A matching retry returns the earlier release |
-| `GET /api/v1/native/collections/{account}/{slug}/{version}` | Read the frozen release and the current verification status of its revisions |
 
 ## Search and read
 
@@ -167,7 +159,7 @@ and the MCP tool is `find_statement`.
 one as `verification.id`.
 
 ```console
-$ ID=$(curl -s 'http://127.0.0.1:8791/api/v1/theorems?project=qed-dev-examples&limit=1' | jq -r '.items[0].verification.id')
+$ ID=$(curl -s 'http://127.0.0.1:8791/api/v1/theorems/qed-dev-examples/QedExamples.add_comm%27' | jq -r '.verification.id')
 $ curl -s http://127.0.0.1:8791/api/v1/verifications/$ID \
     | jq -c '{result, steps: [.steps[] | {index, name, status, exit_code, seconds}][4:7]}'
 {"result":"pass","steps":[{"index":5,"name":"Kernel: Lean default","status":"passed","exit_code":0,"seconds":0.696},{"index":6,"name":"Kernel: Lean paranoid","status":"passed","exit_code":0,"seconds":104.527},{"index":7,"name":"Kernel: nanoda","status":"passed","exit_code":0,"seconds":64.786}]}
@@ -203,24 +195,18 @@ $ curl -s http://127.0.0.1:8791/api/v1/log/head | jq '{seq, key_id, signature_va
 }
 ```
 
-`/log` gives the full check with `openssl`, which prints `Signature Verified Successfully` against
-the development data, and a loop that recomputes every entry's hash and link. An entry's hash is
-SHA-256 of `{"attestation_sha256":…,"prev":…,"seq":…}` with sorted keys and no whitespace.
+`GET /api/v1/log/head` gives the newest signed head and `/log/key.pem` the keys that sign it.
+An entry's hash is SHA-256 of `{"attestation_sha256":…,"prev":…,"seq":…}` with sorted keys and no
+whitespace, so anyone can walk `GET /api/v1/log/entries` and recompute every link.
 
 The theorem connections response preserves the original theorem and link statuses.
 When `withdrawn` is true, a later check in the same environment withdrew the revision.
 The original graph and verification date remain available for reference.
 
-## Earlier repository submissions
-
-Follow an earlier submission with `GET /api/v1/submissions/{id}` or `get_submission` over
-MCP. The response includes the runs, listed theorems and any theorem that was checked
-but could not be listed. Poll at `poll_after_seconds` while `finished` is false.
-
 ## Errors
 
 Every error is JSON with a code, a message and what to do next. The status matches the code:
-`bad_request` 400, `not_found` 404, `submission_retired` 410, `invalid` 422, `not_supported` 422, `rate_limited` 429,
+`bad_request` 400, `not_found` 404, `invalid` 422, `not_supported` 422, `rate_limited` 429,
 `unavailable` 503, `internal` 500. The first example below shows only the status line and the rate limit headers.
 
 ```console
@@ -239,34 +225,13 @@ ratelimit-reset: 51
   back as `cursor` with the same `q` and filters. A cursor is a keyset position (a search score and
   id, or a date and id), so it stays valid while theorems are added and a deep page costs the same
   as the first. With `q`, QED ranks at most 2,000 matches; `total_is_lower_bound` is true when more
-  match. Without `q`, theorems come newest first and `total` is the project's, the field's or the
-  registry's count when only one of those applies, else `null`. The log uses `after` and
-  `next_after`.
+  match. Without `q`, theorems come newest first and `total` is the field's or the registry's count
+  when only one of those applies, else `null`. The log uses `after` and `next_after`.
 - Each list item carries `verification` (its `id`, `url` and `api_url`) and `nonstandard_axioms`,
   so that one search call says what is proved, under which axioms, and where the evidence is.
-- Each client address can send 600 reads and 10 Lean checks a minute and 120 witness runs an
-  hour. Each account can upload 20 drafts an hour. Rate-limited responses carry `RateLimit-Limit`,
-  `RateLimit-Remaining` and `RateLimit-Reset`. A 429 adds `Retry-After`. Each server process counts
+- Each client address can send 600 reads a minute and 120 witness runs an hour. Each account can
+  upload 20 drafts an hour. Rate-limited responses carry `RateLimit-Limit`, `RateLimit-Remaining`
+  and `RateLimit-Reset`. A 429 adds `Retry-After`. Each server process counts
   on its own, so with two replicas a client can get up to twice a limit.
 - GET answers any origin (`Access-Control-Allow-Origin: *`). POST carries no CORS headers.
 
-## PISA
-
-`POST /api/v1/check` and search by meaning call a Lean checker, the PISA server at `QED_PISA_URL`,
-through the `Pisa` trait in `crates/qed-web/src/pisa.rs`. Without that variable the server has no
-checker, and nothing offers what it would do:
-
-- `POST /api/v1/check` answers 503 `not_available`, and MCP `check_lean` the same error;
-- MCP `tools/list` does not list `check_lean`, and `/mcp` and `/mcp.md` do not name it;
-- search answers leave `similar_in_meaning` out, and the search page and `/llms.txt` offer search
-  by names and words only;
-- `/api.md` marks `POST /api/v1/check` as not available;
-- `GET /api/v1/status` says `"pisa": {"status": "not configured"}`.
-
-qedsquare.com runs no Lean checker at launch (ADR 0003: `qed-verify` is the only path to a verdict).
-
-```console
-$ curl -s -X POST http://127.0.0.1:8791/api/v1/check -H 'content-type: application/json' \
-    -d '{"code": "theorem t : 1 + 1 = 2 := by sorry"}' | jq -c '.error | {code, message}'
-{"code":"not_available","message":"This server has no Lean checker configured, so it cannot check a file."}
-```

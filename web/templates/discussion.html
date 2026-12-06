@@ -1,10 +1,6 @@
 {% extends "layout.html" %}
-{% block body_class %}profile-page{% endblock %}
-{% block body %}
-<div id="qed-profile" class="qa-doc">
-  <a class="qa-skip" href="#main">Skip to content</a>
-  {% include "parts/document_header.html" %}
-  <main id="main" tabindex="-1">
+{% block root %}qed-profile{% endblock %}
+{% block main %}
     <header class="pf-intro qa-gutter">
       <p class="pf-label">Discussion on <a href="{{ theorem.1 }}">{{ theorem.0 }}</a></p>
       <h1 class="ds-title">{{ title }}</h1>
@@ -28,8 +24,4 @@
         <button type="submit">Reply</button>
       </form>
     </div>
-  </main>
-  {% include "parts/document_footer.html" %}
-</div>
-<script src="{{ chrome.js }}" defer></script>
 {% endblock %}

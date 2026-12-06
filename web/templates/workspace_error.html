@@ -1,8 +1,11 @@
 {% extends "layout.html" %}
+{% block root %}qed-workspace{% endblock %}
+{% block main_class %} class="qa-gutter"{% endblock %}
 {% block main %}
-<header class="stack">
-  <h1>{{ message }}</h1>
-  <p>{{ next }}</p>
-  <p><a href="/workspace">Back to the workspace</a></p>
-</header>
+    <header class="ws-intro">
+      <p class="qa-label">Workspace</p>
+      <h1>{{ message }}</h1>
+      <p class="qa-lead">{{ next }}</p>
+      <p><a class="ws-go" href="/workspace">Back to the workspace</a></p>
+    </header>
 {% endblock %}

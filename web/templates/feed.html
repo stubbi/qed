@@ -1,13 +1,6 @@
 {% extends "layout.html" %}
-{% block body_class %}profile-page{% endblock %}
-{% block body %}
-<div id="qed-profile" class="qa-doc">
-  <a class="qa-skip" href="#main">Skip to content</a>
-  {%- if chrome.fixtures %}
-  <p class="pf-fixture qa-gutter" role="note"><b>Development data.</b> The verdicts on this server are fixtures written by the seed tool. They are not verifications.</p>
-  {%- endif %}
-  {% include "parts/document_header.html" %}
-  <main id="main" tabindex="-1">
+{% block root %}qed-profile{% endblock %}
+{% block main %}
     <header class="pf-intro qa-gutter">
       <p class="pf-label">Home</p>
       <h1>New from what you follow</h1>
@@ -19,31 +12,27 @@
         <h2 id="fd-empty">Nothing new in the past 30 days</h2>
         <p class="pf-caption">Home shows the results QED first verified lately in the repositories of the people and owners you follow.{% if !suggestions.is_empty() %} Owners with the most verified results:{% endif %}</p>
         {%- if !suggestions.is_empty() %}
-        <ul class="pf-projects">
+        <ul class="pf-list">
           {%- for s in suggestions %}
           <li><div class="pf-ptop"><a class="pf-pname" href="/@{{ s.handle }}">@{{ s.handle }}</a><span class="pf-pcount">{{ s.count }}</span></div>
             <form method="post" action="/follows" class="fd-follow"><input type="hidden" name="handle" value="{{ s.handle }}"><input type="hidden" name="follow" value="1"><input type="hidden" name="back" value="/home"><button type="submit">Follow</button></form></li>
           {%- endfor %}
         </ul>
         {%- else %}
-        <p class="pf-caption"><a href="/explore">Explore</a> to find people and projects to follow.</p>
+        <p class="pf-caption"><a href="/explore">Explore</a> to find people to follow.</p>
         {%- endif %}
       </section>
       {%- endif %}
       {%- for g in groups %}
-      <section class="pf-section fd-group" aria-label="{{ g.project.0 }}, {{ g.day }}">
-        <h2 class="fd-head"><span class="xp-proj">{% if let Some(o) = g.owner %}<a href="{{ o.1 }}">{{ o.0 }}</a><span aria-hidden="true">/</span>{% endif %}<a href="{{ g.project.1 }}">{{ g.project.0 }}</a></span> <span class="fd-what">{{ g.count }} · <time datetime="{{ g.day_iso }}">{{ g.day }}</time></span></h2>
+      <section class="pf-section fd-group" aria-label="{{ g.repo.0 }}, {{ g.day }}">
+        <h2 class="fd-head"><span class="xp-proj">{% if let Some(o) = g.owner %}<a href="{{ o.1 }}">{{ o.0 }}</a><span aria-hidden="true">/</span>{% endif %}{% if let Some(u) = g.repo.1 %}<a href="{{ u }}">{{ g.repo.0 }}</a>{% else %}<span>{{ g.repo.0 }}</span>{% endif %}</span> <span class="fd-what">{{ g.count }} · <time datetime="{{ g.day_iso }}">{{ g.day }}</time></span></h2>
         <ol class="xp-list">
           {%- for c in g.cards %}
           {% include "parts/explore_card.html" %}
           {%- endfor %}
         </ol>
-        {%- if let Some(m) = g.more %}<p class="pf-next"><a href="{{ m }}">All of {{ g.project.0 }} <span aria-hidden="true">→</span></a></p>{% endif %}
+        {%- if let Some(m) = g.more %}<p class="pf-next"><a href="{{ m.1 }}">All from @{{ m.0 }} <span aria-hidden="true">→</span></a></p>{% endif %}
       </section>
       {%- endfor %}
     </div>
-  </main>
-  {% include "parts/document_footer.html" %}
-</div>
-<script src="{{ chrome.js }}" defer></script>
 {% endblock %}

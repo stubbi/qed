@@ -13,7 +13,6 @@ use crate::assets::Assets;
 use crate::config::Config;
 use crate::metrics::Metrics;
 use crate::og::OgCache;
-use crate::pisa::Pisa;
 use crate::ratelimit::RateLimiter;
 
 /// Everything a handler needs.
@@ -21,7 +20,6 @@ pub struct AppState {
     pub db: PgPool,
     pub cfg: Config,
     pub assets: Assets,
-    pub pisa: Arc<dyn Pisa>,
     pub limiter: RateLimiter,
     pub og: OgCache,
     pub metrics: Metrics,
@@ -53,7 +51,7 @@ type Cached<T> = Mutex<Option<(Instant, T)>>;
 pub type Shared = Arc<AppState>;
 
 impl AppState {
-    pub fn new(db: PgPool, cfg: Config, pisa: Arc<dyn Pisa>) -> AppState {
+    pub fn new(db: PgPool, cfg: Config) -> AppState {
         let github = cfg.github_app.clone().map(|(id, secret)| {
             Arc::new(crate::identity::GitHubApp::new(id, secret))
                 as Arc<dyn crate::identity::GitHub>
@@ -68,7 +66,6 @@ impl AppState {
             db,
             cfg,
             assets: Assets::load(),
-            pisa,
             limiter: RateLimiter::default(),
             og: OgCache::default(),
             metrics: Metrics::default(),
