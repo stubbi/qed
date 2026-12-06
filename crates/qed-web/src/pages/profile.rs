@@ -63,6 +63,8 @@ pub struct ProfilePage {
     pub cards: Vec<Card>,
     pub next: Option<String>,
     pub first_page: bool,
+    /// Course certificates the account shows.
+    pub badges: Vec<super::certificates::Badge>,
 }
 
 /// An account that signed in as the GitHub account `login` before QED listed its repositories
@@ -283,7 +285,12 @@ async fn inner(st: &Shared, handle: &str, q: &ProfileQuery, headers: &HeaderMap)
         meta = meta.noindex();
     }
     let robots = meta.robots;
+    let badges = match &account {
+        Some(a) if q.after.is_none() => super::certificates::badges(st, a.id).await,
+        _ => Vec::new(),
+    };
     let page = ProfilePage {
+        badges,
         meta,
         chrome: Chrome::new(st, "profile", vec![]),
         github: format!("https://github.com/{login}"),

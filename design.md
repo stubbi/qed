@@ -27,6 +27,7 @@ The product and engineering rules in [AGENTS.md](AGENTS.md) still apply.
 | Design beyond the hero | Open | Further iteration required |
 | Explore | Selected | One page for browsing and search; fields as tags in a left rail; order tabs; result cards; see [Explore](#explore) |
 | Production integration | Implemented | Server-rendered page, separate self-hosted decorative module; ADR 0010 |
+| Learn | Implemented | The course at `/learn/lean-4-from-scratch`, linked from the footer, not the header; see [Learn](#learn) |
 
 ## Character
 
@@ -230,11 +231,12 @@ use the hashed asset URLs. A public contact address can be set with `QED_PRESS_E
 | Header | Connect your agent | `/connect` |
 | Header | Sign in | `/auth` |
 | Footer | About | `/about` |
+| Footer | Learn | `/learn`, which leads to the course |
 | Footer | GitHub | The configured QED repository URL |
 
 Use plain text links. Keep the header quiet and aligned with the mark. The three new destinations
 may return 404 until their pages are built. Do not substitute existing pages for these routes.
-The footer contains only About and GitHub. Keep it within the same viewport as the hero, aligned
+The home footer contains About, Learn and GitHub; the document footer adds Press. Keep it within the same viewport as the hero, aligned
 to the side gutter. The lower corner pause action is an accessibility control, separate from
 footer navigation.
 
@@ -468,6 +470,43 @@ QED's verdict, lists the comments, and ends with **Reply**. Discussion pages are
 **Fork to prove it yourself**, beside the Lean statement, opens the workspace with a new draft that
 restates the statement with `sorry` and names its source. A verified proof of the same statement
 joins the result's other proofs.
+
+## Learn
+
+`/learn/lean-4-from-scratch` is the free video course, in the document shell. The header keeps
+Explore, Connect your agent and Sign in; the course is linked from the footer as **Learn**.
+The videos live on YouTube; each episode's page plays its video and holds its tasks, and the
+manifest that drives both is `web/courses/lean-4-from-scratch.json` (docs/learn.md).
+
+- **Course page.** Label, title, one-paragraph summary, pills (episodes, Lean version, exercises
+  checked by QED), **Start with episode 0.1**. Then the reason the course exists (a proof Lean
+  accepts that proves nothing), how it works, the episode map, the certificate and questions.
+  With progress, a **Continue** card replaces the start buttons.
+- **Episode map.** One table-like list per module with fixed columns: square, number, title with
+  outcome, status. Status says the length once the video is out, **Video soon** when only the
+  tasks are, and **Not out yet** otherwise; an episode that is not out has no link. The optional
+  modules follow under their own rule, side by side on wide screens.
+- **Progress squares.** The square marks a learner's progress: filled when an episode is done
+  (every task solved, or watched when it has none), an inner square when started, outlined when
+  not started, dashed when not out yet. It is the only place the square shows progress, and the
+  legend above the map says so.
+- **Episode page.** Video, or a placeholder of the same size that says it is not out yet. Title,
+  number and length, **By the end of this episode you can …**, **Mark as watched**, chapters.
+  Each task: stars and time, the statement, a field for the proof with **Check with QED** and
+  **Open in the Lean playground**, the hint folded. The rail lists every episode. A quiz closes a
+  module when it has one.
+- **Guests.** Nothing needs an account. The first thing a visitor records makes them a guest with
+  an HttpOnly cookie; a quiet line says the progress is in this browser only, with **Sign in**.
+  Signing in from a course page returns to it, and the progress moves to the account.
+- **Video.** The page shows QED's own preview card with a play button; YouTube loads from
+  `youtube-nocookie.com` on the first press, never before. Watching to the end marks the episode.
+- **Certificate.** A4 on its side (297 by 210 mm), light paper: the mark and the ID, a rule, the holder's name in
+  STIX, the course with the square, its scope, then tasks solved, Lean version, date and where to
+  check it. No signature and no seal: the evidence is the list of checks under it, each with its
+  log entry. The holder's statement about AI tools is shown as theirs. **Add to LinkedIn**,
+  **Share on LinkedIn**, **Copy link**, **Print or save as PDF**. Certificate pages are not indexed.
+- **Badge.** On the holder's profile, under the intro: a 68 px square tile with **L4** and the
+  square, a strip of one small square per module, and the name and date beside it.
 
 ## Implementation reference
 

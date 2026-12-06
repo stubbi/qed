@@ -10,6 +10,7 @@ pub mod collections;
 pub mod discussions;
 pub mod follows;
 pub mod jobs;
+pub mod learn;
 pub mod log;
 pub mod lookup;
 pub mod native;

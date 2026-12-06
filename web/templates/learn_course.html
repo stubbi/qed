@@ -1,0 +1,82 @@
+{% extends "layout.html" %}
+{% block body_class %}learn-page{% endblock %}
+{% block body %}
+<div id="qed-learn" class="qa-doc" data-course="{{ slug }}">
+  <a class="qa-skip" href="#main">Skip to content</a>
+  {% include "parts/document_header.html" %}
+  <main id="main" tabindex="-1" class="qa-gutter">
+    <p class="lr-note lr-claimed" role="status" hidden data-claimed><span class="lr-sq done" aria-hidden="true"></span><span>Your progress is in your account now. It counts on every device you sign in on.</span></p>
+    <section class="lr-hero" aria-labelledby="lr-title">
+      <p class="lr-label">Free video course by QED</p>
+      <h1 id="lr-title">{{ title }}</h1>
+      <p class="lr-lead">{{ summary }}</p>
+      <ul class="lr-pills"><li>{{ episodes }} episodes</li><li>{{ lean }}</li><li>Exercises checked by QED</li>{% if cert_open %}<li>Free certificate</li>{% endif %}</ul>
+      {%- if let Some((code, href)) = start %}
+      <div class="lr-cta" data-start><a class="xp-btn solid" href="{{ href }}">Start with episode {{ code }}</a><a class="xp-btn" href="#episodes">See all episodes</a></div>
+      <p class="lr-small" data-start>No account needed. Your progress stays in this browser until you sign in.</p>
+      {%- endif %}
+      <div class="lr-card lr-continue" hidden data-continue>
+        <div><p class="lr-label">Continue</p><p class="lr-next"><span class="lr-code" data-continue-code></span> <span data-continue-title></span></p></div>
+        <div><p data-continue-count></p><p class="lr-small" data-continue-note></p></div>
+        <a class="xp-btn solid" href="#" data-continue-link>Continue</a>
+      </div>
+      <p class="lr-small" hidden data-guest>Saved in this browser only. <a href="/auth?next=/learn/{{ slug }}">Sign in</a> to keep it and pick up on another device.</p>
+    </section>
+
+    <section class="lr-sec lr-two" aria-labelledby="lr-hook">
+      <div>
+        <h2 id="lr-hook">Reading a proof you didn't write</h2>
+        <p>An AI wrote the proof on the right, and Lean accepts it. No number equals itself plus one, so the hypothesis <code>h</code> never holds, and the theorem says nothing about <code>n</code>. Module 4 is about catching this in statements, hypotheses and axioms.</p>
+        <p>Before that you learn to write proofs yourself: rewriting, induction, logic, and finding lemmas in Mathlib.</p>
+      </div>
+      <div><pre>theorem t (n : Nat) (h : n = n + 1) :
+    n = 5 := by
+  omega</pre><p class="lr-small lr-ok">No goals</p></div>
+    </section>
+
+    <section class="lr-sec" aria-labelledby="lr-how">
+      <h2 id="lr-how">How it works</h2>
+      <p>Watch an episode here or on YouTube. Most end with a few tasks, from ★ (about five minutes) to ★★★ (half an hour or more). Solve them in the Lean playground or in your own editor, then paste the proof on the episode's page.</p>
+      <p>QED builds your proof with {{ lean }}, replays it through the kernels it uses for its registry and checks its axioms. A proof with <code>sorry</code>, or one that adds an axiom, does not count.</p>
+    </section>
+
+    <section id="episodes" class="lr-sec lr-map" aria-labelledby="lr-all">
+      <div class="lr-maphead"><h2 id="lr-all">All episodes</h2>
+        <ul class="lr-legend"><li><span class="lr-sq done" aria-hidden="true"></span>Done</li><li><span class="lr-sq part" aria-hidden="true"></span>Started</li><li><span class="lr-sq" aria-hidden="true"></span>Not started</li><li><span class="lr-sq soon" aria-hidden="true"></span>Not out yet</li></ul></div>
+      <p>Everyone takes modules 0 to 5 and the final project: {{ path }} episodes. The two optional modules come after, in either order.</p>
+      {%- for m in core %}
+      {% include "parts/learn_module.html" %}
+      {%- endfor %}
+      <h3 class="lr-then">Optional modules</h3>
+      <div class="lr-tracks">
+      {%- for m in optional %}
+      {% include "parts/learn_module.html" %}
+      {%- endfor %}
+      </div>
+    </section>
+
+    <section class="lr-sec" aria-labelledby="lr-cert">
+      <h2 id="lr-cert">The certificate</h2>
+      {%- if cert_open %}
+      <p>Solve every task in modules 0 to 5 and the final project, and pass each module's quiz. Then sign in and claim it. It lists what you solved and links to QED's record of every check, so anyone can confirm it. You can add it to LinkedIn and show it on your QED profile.</p>
+      <p><a class="xp-btn" href="/learn/{{ slug }}/certificate">Claim the certificate</a></p>
+      {%- else %}
+      <p>The certificate opens when every episode is out. Tasks you solve now count toward it.</p>
+      <p>It will list what you solved and link to QED's record of every check, so anyone can confirm it. You will be able to add it to LinkedIn and show it on your QED profile.</p>
+      {%- endif %}
+    </section>
+
+    <section class="lr-sec lr-faq" aria-labelledby="lr-faq">
+      <h2 id="lr-faq">Questions</h2>
+      <details><summary>Do I need an account?</summary><p>No. QED keeps your progress for this browser. Sign in when you want to keep it on every device, and to claim the certificate. Your progress moves to your account when you sign in.</p></details>
+      <details><summary>What counts as solved?</summary><p>A proof that QED built with {{ lean }}, that every kernel QED counts for that version accepted, and that uses no axiom beyond Lean's standard three. A proof with <code>sorry</code> does not count.</p></details>
+      <details><summary>Can I use an AI assistant?</summary><p>You can. When you claim the certificate, you say whether you wrote the proofs without AI tools, and the certificate shows what you said.</p></details>
+      <details><summary>Who sees my proofs?</summary><p>Only you. QED checks them privately and does not list them in its registry. A certificate shows which tasks you solved and when, not your proofs.</p></details>
+      <details><summary>Does this page load anything from YouTube?</summary><p>No. An episode loads its video from YouTube's privacy-enhanced domain when you press play, not before.</p></details>
+    </section>
+  </main>
+  {% include "parts/document_footer.html" %}
+</div>
+<script src="{{ chrome.js }}" defer></script>
+<script src="{{ learn_js }}" defer></script>
+{% endblock %}

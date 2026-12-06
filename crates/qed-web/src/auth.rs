@@ -26,13 +26,28 @@ const PATH: &str = "/auth";
 const STATE_COOKIE: (&str, &str) = ("__Host-qed-oauth", "qed-dev-oauth");
 const PENDING_COOKIE: (&str, &str) = ("__Host-qed-pending", "qed-dev-pending");
 const CODE_COOKIE: (&str, &str) = ("__Host-qed-code", "qed-dev-code");
-/// Where to go after a sign-in that settings asked for. Its only value is `settings`.
+/// Where to go after a sign-in: `settings` when settings asked for a fresh one, or a path on this
+/// site that a page asked to return to, such as a course episode.
 const NEXT_COOKIE: (&str, &str) = ("__Host-qed-next", "qed-dev-next");
 
-/// The page a sign-in returns to when settings asked for it, instead of `fallback`.
+/// A path on this site to return to after signing in: plain characters only, no scheme, host,
+/// query or fragment, so it cannot lead anywhere else.
+pub(crate) fn safe_next(next: &str) -> Option<&str> {
+    let ok = (2..=80).contains(&next.len())
+        && next.starts_with('/')
+        && !next.starts_with("//")
+        && next
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-@~".contains(&b));
+    ok.then_some(next)
+}
+
+/// The page a sign-in returns to when settings or another page asked for it, instead of
+/// `fallback`.
 pub(crate) fn after_sign_in(st: &AppState, headers: &HeaderMap, fallback: String) -> String {
     match read_cookie(st, headers, NEXT_COOKIE).as_deref() {
         Some("settings") => "/settings".into(),
+        Some(path) if safe_next(path).is_some() => path.into(),
         _ => fallback,
     }
 }
@@ -298,9 +313,18 @@ pub async fn get(
         set_cookie(&st, &mut r, NEXT_COOKIE, "settings", 600);
         return r;
     }
+    // `/auth?next=/learn/…` comes back to that page once signed in.
+    let next = q.next.as_deref().and_then(safe_next);
     match current(&st, &headers).await {
+        Some(_) if next.is_some() => private(Redirect::to(next.unwrap_or("/")).into_response()),
         Some(a) => page(&st, Step::In { handle: a.name }, None, StatusCode::OK),
-        None => page(&st, Step::Start, None, StatusCode::OK),
+        None => {
+            let mut r = page(&st, Step::Start, None, StatusCode::OK);
+            if let Some(n) = next {
+                set_cookie(&st, &mut r, NEXT_COOKIE, n, 1800);
+            }
+            r
+        }
     }
 }
 

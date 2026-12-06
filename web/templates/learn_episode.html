@@ -1,0 +1,102 @@
+{% extends "layout.html" %}
+{% block body_class %}learn-page{% endblock %}
+{% block body %}
+<div id="qed-learn" class="qa-doc" data-course="{{ slug }}" data-episode="{{ code }}" data-tasks="{{ tasks.len() }}">
+  <a class="qa-skip" href="#main">Skip to content</a>
+  {% include "parts/document_header.html" %}
+  <main id="main" tabindex="-1" class="qa-gutter">
+    <nav class="lr-crumbs" aria-label="Breadcrumb"><ol><li><a href="{{ base }}">{{ course_title }}</a></li><li>{{ module_label }}: {{ module_name }}</li></ol></nav>
+    <div class="lr-ep">
+      <div class="lr-main">
+        {%- if let Some(id) = youtube %}
+        <div class="lr-video" data-yt="{{ id }}" data-title="{{ code }} {{ title }}">
+          <a href="https://www.youtube.com/watch?v={{ id }}" aria-label="Play episode {{ code }}, {{ title }}{% if let Some(m) = minutes %}, {{ m }} minutes{% endif %}"><img src="{{ poster }}" alt="" width="1200" height="630"><span class="lr-play" aria-hidden="true"><svg width="20" height="22" viewBox="0 0 20 22"><path d="M2 1.5v19l16-9.5z" fill="#fff"/></svg></span></a>
+        </div>
+        <p class="lr-small">The video loads from YouTube when you press play. <a href="https://www.youtube.com/watch?v={{ id }}">Watch on YouTube</a></p>
+        {%- else %}
+        <div class="lr-video lr-soon"><p class="lr-soontitle">The video for episode {{ code }} is not out yet.</p><p>{% if !tasks.is_empty() %}The tasks below are ready.{% else %}This page fills in when it is.{% endif %}</p></div>
+        {%- endif %}
+        <h1>{{ title }}</h1>
+        <p class="lr-meta"><span class="lr-code">{{ code }}</span>{% if let Some(m) = minutes %} · {{ m }} min{% endif %}{% if !tasks.is_empty() %} · {{ tasks.len() }} tasks{% endif %}</p>
+        <p class="lr-lead">By the end of this episode you can {{ outcome }}.</p>
+        <form class="lr-watched" method="post" action="{{ base }}/watched" data-watched>
+          <input type="hidden" name="episode" value="{{ code }}"><input type="hidden" name="watched" value="1">
+          <button class="xp-btn" type="submit" aria-pressed="false">Mark as watched</button>
+        </form>
+        {%- if !chapters.is_empty() %}
+        <section aria-labelledby="lr-ch"><h2 id="lr-ch" class="lr-h3">Chapters</h2>
+          <ol class="lr-chapters">{% for c in chapters %}<li>{% if let Some(id) = youtube %}<a href="https://www.youtube.com/watch?v={{ id }}&amp;t={{ c.1 }}s" data-t="{{ c.1 }}">{{ c.0 }}</a>{% else %}{{ c.0 }}{% endif %} {{ c.2 }}</li>{% endfor %}</ol>
+        </section>
+        {%- endif %}
+
+        {%- if !tasks.is_empty() %}
+        <section class="lr-tasks" aria-labelledby="lr-tasks">
+          <h2 id="lr-tasks">Tasks</h2>
+          <p class="lr-p">Write each proof in the Lean playground or your own editor, then paste it here. QED checks it with {{ lean }}. <a href="{{ base }}/{{ code }}/assignment.lean" download>Download all {{ tasks.len() }} as one file</a>.</p>
+          {%- for t in tasks %}
+          <section id="task-{{ t.n }}" class="lr-task" aria-labelledby="lr-t{{ t.n }}" data-task="{{ t.id }}" data-theorem="{{ t.theorem }}">
+            <h3 id="lr-t{{ t.n }}"><span class="lr-sq" aria-hidden="true" data-mark></span>Task {{ t.n }}. {{ t.title }}</h3>
+            <p class="lr-meta"><span aria-label="{{ t.stars_label }}">{{ t.stars }}</span> · {{ t.minutes }}<span data-solved hidden> · Solved</span></p>
+            <pre>{{ t.statement }}</pre>
+            <form method="post" action="{{ base }}/checks" data-check>
+              <input type="hidden" name="task" value="{{ t.id }}">
+              <label class="sr-only" for="lr-p{{ t.n }}">Your proof of task {{ t.n }}</label>
+              <textarea id="lr-p{{ t.n }}" name="proof" rows="{{ t.rows }}" spellcheck="false" autocapitalize="off" autocomplete="off" data-header="{{ t.header }}">{{ t.starter }}</textarea>
+              <div class="lr-acts">
+                <button class="xp-btn solid" type="submit">Check with QED</button>
+                <a href="{{ t.playground }}" target="_blank" rel="noopener" data-playground>Open in the Lean playground</a>
+              </div>
+              <p class="lr-small">Paste the lines after <code>:= by</code>, a whole file, or a playground link.</p>
+              <div class="lr-result" role="status" aria-live="polite" data-result></div>
+            </form>
+            <details class="lr-hint"><summary>Hint</summary><p>{{ t.hint }}</p></details>
+          </section>
+          {%- endfor %}
+          <p class="lr-small" hidden data-guest>Saved in this browser only. <a href="/auth?next={{ base }}/{{ code }}">Sign in</a> to keep your progress and continue on another device.</p>
+        </section>
+        {%- endif %}
+
+        {%- if !quiz.is_empty() %}
+        <section id="quiz" class="lr-quiz" aria-labelledby="lr-quiz">
+          <h2 id="lr-quiz">Quiz for module {{ quiz_module }}</h2>
+          <p class="lr-p">Answer every question correctly to pass. You can try as often as you like.</p>
+          <form method="post" action="{{ base }}/quiz" data-quiz="{{ quiz_module }}">
+            <input type="hidden" name="module" value="{{ quiz_module }}">
+            {%- for q in quiz %}
+            <fieldset data-q="{{ q.n }}"><legend>{{ q.n }}. {{ q.prompt }}</legend>
+              {%- if !q.code.is_empty() %}<pre>{{ q.code }}</pre>{% endif %}
+              {%- for o in q.options %}
+              <label><input type="radio" name="q{{ q.n }}" value="{{ o.0 }}" required> {{ o.1 }}</label>
+              {%- endfor %}
+              <p class="lr-small" data-why hidden></p>
+            </fieldset>
+            {%- endfor %}
+            <button class="xp-btn solid" type="submit">Check answers</button>
+            <p role="status" data-quiz-result></p>
+          </form>
+        </section>
+        {%- endif %}
+
+        <nav class="lr-pn" aria-label="Episodes">
+          {%- if let Some((c, t, href)) = previous %}<a href="{{ href }}" rel="prev"><span class="lr-small">Previous</span><span><span class="lr-code">{{ c }}</span> {{ t }}</span></a>{% else %}<span></span>{% endif %}
+          {%- if let Some((c, t, href)) = next %}<a href="{{ href }}" rel="next" class="lr-nextlink"><span class="lr-small">Next</span><span><span class="lr-code">{{ c }}</span> {{ t }}</span></a>{% else %}<a href="{{ base }}" class="lr-nextlink"><span class="lr-small">Back to</span><span>All episodes</span></a>{% endif %}
+        </nav>
+      </div>
+
+      <nav class="lr-rail" aria-label="All episodes">
+        {%- for m in rail %}
+        <h2>{{ m.id }} · {{ m.name }}</h2>
+        <ol>
+          {%- for e in m.episodes %}
+          <li>{% if let Some(href) = e.2 %}<a href="{{ href }}" data-ep="{{ e.0 }}" data-tasks="{{ e.4 }}"{% if e.3 %} aria-current="page"{% endif %}><span class="lr-sq" aria-hidden="true"></span><span class="lr-code">{{ e.0 }}</span> {{ e.1 }}</a>{% else %}<span class="off"><span class="lr-sq soon" aria-hidden="true"></span><span class="lr-code">{{ e.0 }}</span> {{ e.1 }}</span>{% endif %}</li>
+          {%- endfor %}
+        </ol>
+        {%- endfor %}
+      </nav>
+    </div>
+  </main>
+  {% include "parts/document_footer.html" %}
+</div>
+<script src="{{ chrome.js }}" defer></script>
+<script src="{{ learn_js }}" defer></script>
+{% endblock %}

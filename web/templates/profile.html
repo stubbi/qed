@@ -1,7 +1,7 @@
 {% extends "layout.html" %}
 {% block body_class %}profile-page{% endblock %}
 {% block body %}
-<div id="qed-profile">
+<div id="qed-profile" class="qa-doc">
   <a class="qa-skip" href="#main">Skip to content</a>
   {%- if chrome.fixtures %}
   <p class="pf-fixture qa-gutter" role="note"><b>Development data.</b> The verdicts on this server are fixtures written by the seed tool. They are not verifications.</p>
@@ -31,6 +31,12 @@
         <input type="hidden" name="handle" value="{{ login }}"><input type="hidden" name="follow" value="1">
         <button type="submit" aria-pressed="false">Follow</button>{% if !followers.is_empty() %}<span>{{ followers }}</span>{% endif %}
       </form>
+      {%- if !badges.is_empty() %}
+      <section class="pf-badges" aria-labelledby="pf-certs">
+        <h2 id="pf-certs">Certificates</h2>
+        <ul>{% for b in badges %}<li><a href="{{ b.href }}" aria-label="{{ b.label }}"><span class="pf-badge" aria-hidden="true"><span class="pf-bmark">L4<i></i></span><span class="pf-bstrip">{% for _ in 0..b.squares %}<i></i>{% endfor %}</span></span><span class="pf-btext"><span class="pf-bname">{{ b.name }}</span><span class="pf-bdetail">{{ b.detail }}</span></span></a></li>{% endfor %}</ul>
+      </section>
+      {%- endif %}
     </header>
     <div class="pf-body qa-gutter">
       {%- if first_page %}

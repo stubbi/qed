@@ -1,0 +1,685 @@
+{
+ "slug": "lean-4-from-scratch",
+ "title": "Lean 4 from Scratch",
+ "season": "Season 1",
+ "toolchain": "leanprover/lean4:v4.36.0",
+ "summary": "A free video course on Lean 4. You write a proof in the first episode, and by the end you can read a proof someone else wrote, or an AI did, and tell whether it proves what it claims.",
+ "certificate": {
+  "open": false
+ },
+ "modules": [
+  {
+   "id": "0",
+   "name": "Getting started",
+   "kind": "core",
+   "quiz": []
+  },
+  {
+   "id": "1",
+   "name": "Equations and induction",
+   "kind": "core",
+   "quiz": []
+  },
+  {
+   "id": "2",
+   "name": "Logic",
+   "kind": "core",
+   "quiz": []
+  },
+  {
+   "id": "3",
+   "name": "Finding your way",
+   "kind": "core",
+   "quiz": []
+  },
+  {
+   "id": "4",
+   "name": "Checking proofs",
+   "kind": "core",
+   "quiz": []
+  },
+  {
+   "id": "5",
+   "name": "Mathlib and verified code",
+   "kind": "core",
+   "quiz": []
+  },
+  {
+   "id": "C",
+   "name": "Final project",
+   "kind": "project",
+   "quiz": []
+  },
+  {
+   "id": "M",
+   "name": "Mathematics",
+   "kind": "optional",
+   "quiz": []
+  },
+  {
+   "id": "P",
+   "name": "Verified programs",
+   "kind": "optional",
+   "quiz": []
+  }
+ ],
+ "episodes": [
+  {
+   "code": "0.1",
+   "module": "0",
+   "title": "What Lean checks, and what it doesn't",
+   "outcome": "Explain what a checked proof guarantees, and how the course works",
+   "assignment": "Natural Number Game tutorial world; spot the empty theorem",
+   "stars": 1,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "Let Lean check a computation",
+     "theorem": "two_add_two",
+     "statement": "theorem two_add_two : 2 + 2 = 4 := by",
+     "starter": "  sorry",
+     "hint": "Both sides compute to the same number, so rfl or decide closes the goal."
+    },
+    {
+     "stars": 2,
+     "title": "Prove the empty theorem from the video",
+     "theorem": "t",
+     "statement": "theorem t (n : Nat) (h : n = n + 1) : n = 5 := by",
+     "starter": "  sorry",
+     "hint": "Lean accepts a proof. Before you write one, decide what the theorem tells you about n. omega finishes it."
+    }
+   ]
+  },
+  {
+   "code": "0.2",
+   "module": "0",
+   "title": "Install Lean (or use it in your browser)",
+   "outcome": "Run Lean locally or in the browser",
+   "assignment": "Run #eval 2 ^ 10 and #eval 7 / 2, and explain the surprise",
+   "stars": 1,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "A bigger computation",
+     "theorem": "two_pow_ten",
+     "statement": "theorem two_pow_ten : 2 ^ 10 = 1024 := by",
+     "starter": "  sorry",
+     "hint": "Run #eval 2 ^ 10 first. Then decide or rfl closes the goal."
+    },
+    {
+     "stars": 1,
+     "title": "The surprise",
+     "theorem": "seven_div_two",
+     "statement": "theorem seven_div_two : 7 / 2 = 3 := by",
+     "starter": "  sorry",
+     "hint": "Run #eval 7 / 2. Division of natural numbers rounds down, so rfl or decide proves it."
+    }
+   ]
+  },
+  {
+   "code": "0.3",
+   "module": "0",
+   "title": "The editor and the goal panel",
+   "outcome": "Read goals, errors and sorry warnings",
+   "assignment": "Fix three broken files",
+   "stars": 1,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "Fix a typo",
+     "theorem": "fix_one",
+     "statement": "theorem fix_one (n : Nat) : n + 0 = n := by",
+     "starter": "  rlf",
+     "hint": "Read the error under the red line. Lean does not know the word you typed."
+    },
+    {
+     "stars": 2,
+     "title": "Use the hypothesis the goal panel shows",
+     "theorem": "fix_two",
+     "statement": "theorem fix_two (m n : Nat) (h : m = n) : n = m := by",
+     "starter": "  sorry",
+     "hint": "The goal panel lists h : m = n above the goal. Rewrite with it, or use h.symm."
+    },
+    {
+     "stars": 3,
+     "title": "Repair a proof that does too much",
+     "theorem": "fix_three",
+     "statement": "theorem fix_three (x y : Nat) (h : x = y) : x + 1 = y + 1 := by",
+     "starter": "  rw [h]\n  exact h",
+     "hint": "After rw [h] the goal panel says No goals. What does Lean say about the line after that?"
+    }
+   ]
+  },
+  {
+   "code": "1.1",
+   "module": "1",
+   "title": "Rewriting: rfl and rw",
+   "outcome": "Prove equations step by step",
+   "assignment": "Five rewriting proofs",
+   "stars": 1,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "1.2",
+   "module": "1",
+   "title": "Your first proof by induction",
+   "outcome": "Prove 0 + n = n by induction",
+   "assignment": "n + 0 = n and succ_add",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": [
+    {
+     "stars": 1,
+     "title": "Repeat the proof from the video",
+     "theorem": "zero_add'",
+     "statement": "theorem zero_add' (n : Nat) : 0 + n = n := by",
+     "starter": "  sorry",
+     "hint": "Start with induction n with. The zero case closes with rfl. In the successor case the goal is 0 + (k + 1) = k + 1, and rw [← Nat.add_assoc, ih] finishes it."
+    },
+    {
+     "stars": 1,
+     "title": "The other side",
+     "theorem": "add_zero'",
+     "statement": "theorem add_zero' (n : Nat) : n + 0 = n := by",
+     "starter": "  sorry",
+     "hint": "Addition recurses on its second argument, so n + 0 reduces to n by definition. rfl is enough."
+    },
+    {
+     "stars": 2,
+     "title": "Move the successor out of a sum",
+     "theorem": "succ_add'",
+     "statement": "theorem succ_add' (m n : Nat) : (m + 1) + n = (m + n) + 1 := by",
+     "starter": "  sorry",
+     "hint": "Induct on n, the argument addition recurses on. Both cases close by rewriting."
+    }
+   ]
+  },
+  {
+   "code": "1.3",
+   "module": "1",
+   "title": "Addition is commutative",
+   "outcome": "Combine induction with earlier lemmas",
+   "assignment": "Associativity",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "1.4",
+   "module": "1",
+   "title": "Chains of equalities with calc",
+   "outcome": "Write a proof that reads like paper",
+   "assignment": "Three proofs as calc blocks",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "1.5",
+   "module": "1",
+   "title": "Letting Lean compute: decide, norm_num, omega, simp",
+   "outcome": "Know when automation should finish the job",
+   "assignment": "Match goals to tactics",
+   "stars": 1,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "2.1",
+   "module": "2",
+   "title": "If-then: intro, exact, apply",
+   "outcome": "Prove implications",
+   "assignment": "Eight short logic proofs",
+   "stars": 1,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "2.2",
+   "module": "2",
+   "title": "And, or: constructor, rcases",
+   "outcome": "Build and take apart compound statements",
+   "assignment": "The distributive laws",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "2.3",
+   "module": "2",
+   "title": "Not, and proof by contradiction",
+   "outcome": "Use by_contra and exfalso",
+   "assignment": "De Morgan's laws",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "2.4",
+   "module": "2",
+   "title": "For all, there exists: use, obtain",
+   "outcome": "Work with quantifiers",
+   "assignment": "Facts about even numbers",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "2.5",
+   "module": "2",
+   "title": "Splitting into cases: by_cases",
+   "outcome": "Prove statements by case analysis",
+   "assignment": "max and absolute value",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "3.1",
+   "module": "3",
+   "title": "Finding lemmas: exact?, Loogle and the docs",
+   "outcome": "Find a lemma from the shape of a goal",
+   "assignment": "Find and use five lemmas",
+   "stars": 1,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "3.2",
+   "module": "3",
+   "title": "Reading error messages",
+   "outcome": "Turn the most common errors into fixes",
+   "assignment": "Repair five failing proofs",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "3.3",
+   "module": "3",
+   "title": "Getting help: minimal examples and the Lean Zulip",
+   "outcome": "Ask a question others can answer quickly",
+   "assignment": "Turn a messy file into a minimal example",
+   "stars": 1,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "4.1",
+   "module": "4",
+   "title": "Does the statement say what you think?",
+   "outcome": "Catch a formal statement that misses its meaning",
+   "assignment": "Find the flaw in four statements",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "4.2",
+   "module": "4",
+   "title": "Assumptions and axioms",
+   "outcome": "Use #print axioms to spot sorry and extra axioms",
+   "assignment": "Audit three proofs",
+   "stars": 1,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "4.3",
+   "module": "4",
+   "title": "Traps that look like proofs",
+   "outcome": "Recognize empty hypotheses and proofs that lean on extra axioms",
+   "assignment": "Sort five proofs into real and fake",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "4.4",
+   "module": "4",
+   "title": "Checking a proof you didn't write",
+   "outcome": "Review an AI-written proof from statement to axioms",
+   "assignment": "Review two machine-made proofs",
+   "stars": 3,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "4.5",
+   "module": "4",
+   "title": "Finding verified results",
+   "outcome": "Search Mathlib, Loogle and QED",
+   "assignment": "Trace one result to its evidence",
+   "stars": 1,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "5.1",
+   "module": "5",
+   "title": "A Mathlib project and the library map",
+   "outcome": "Set up Mathlib and find your way around it",
+   "assignment": "Locate five topics you know",
+   "stars": 1,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "5.2",
+   "module": "5",
+   "title": "The square root of 2 is irrational",
+   "outcome": "Read and finish a classic proof from Mathlib",
+   "assignment": "Irrationality of another square root",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "5.3",
+   "module": "5",
+   "title": "Proving facts about your own code",
+   "outcome": "Write a small function and prove what it does",
+   "assignment": "length (xs ++ ys)",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "5.4",
+   "module": "5",
+   "title": "How the Riemann Hypothesis proof was checked",
+   "outcome": "Follow a real certification from statement to kernels",
+   "assignment": "Check one QED entry's statement, axioms and run",
+   "stars": 1,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "C.1",
+   "module": "C",
+   "title": "Choosing your final project",
+   "outcome": "Pick a theorem, a program or a proof to review, sized to a few weeks",
+   "assignment": "A one-page plan",
+   "stars": 1,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "C.2",
+   "module": "C",
+   "title": "Building it with sorry placeholders",
+   "outcome": "Work from an outline to a complete proof",
+   "assignment": "Your project",
+   "stars": 3,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "C.3",
+   "module": "C",
+   "title": "Checking and submitting it on QED",
+   "outcome": "Run every check and earn the certificate",
+   "assignment": "Submit for the certificate",
+   "stars": 1,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "M.1",
+   "module": "M",
+   "title": "Sets and functions",
+   "outcome": "Prove facts about images and preimages",
+   "assignment": "Injectivity and surjectivity",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "M.2",
+   "module": "M",
+   "title": "Inequalities: linarith, positivity, nlinarith",
+   "outcome": "Prove inequalities over the reals",
+   "assignment": "Six inequalities",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "M.3",
+   "module": "M",
+   "title": "Number theory: infinitely many primes",
+   "outcome": "Read and rebuild a classic Mathlib proof",
+   "assignment": "A guided proof with gaps",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "M.4",
+   "module": "M",
+   "title": "Algebraic structures",
+   "outcome": "Use groups and rings as Mathlib defines them",
+   "assignment": "Group lemmas from the axioms",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "M.5",
+   "module": "M",
+   "title": "Limits from the definition",
+   "outcome": "Write an epsilon-delta proof",
+   "assignment": "Two limits",
+   "stars": 3,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "M.6",
+   "module": "M",
+   "title": "Automation: grind, simp?, try?",
+   "outcome": "Let automation suggest steps, and judge the result",
+   "assignment": "Manual versus automated proofs",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "M.7",
+   "module": "M",
+   "title": "Contributing to Mathlib",
+   "outcome": "Follow the naming, style and pull request conventions",
+   "assignment": "Open a draft pull request, or review one",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "P.1",
+   "module": "P",
+   "title": "Definitions and #eval",
+   "outcome": "Write and run small functions",
+   "assignment": "Three functions with tests",
+   "stars": 1,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "P.2",
+   "module": "P",
+   "title": "Recursion on lists",
+   "outcome": "Define functions by pattern matching",
+   "assignment": "length and sum",
+   "stars": 1,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "P.3",
+   "module": "P",
+   "title": "Structures and pattern matching",
+   "outcome": "Model data with structure",
+   "assignment": "A fact about a small structure",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "P.4",
+   "module": "P",
+   "title": "Why Lean asks for termination",
+   "outcome": "Read and fix termination errors",
+   "assignment": "Repair two definitions",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "P.5",
+   "module": "P",
+   "title": "A verified sorting function",
+   "outcome": "Prove that insertion sort returns a sorted permutation",
+   "assignment": "Prove the permutation half",
+   "stars": 3,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  },
+  {
+   "code": "P.6",
+   "module": "P",
+   "title": "From tests to theorems",
+   "outcome": "Turn example tests into general statements",
+   "assignment": "Three Exercism tasks, proved",
+   "stars": 2,
+   "minutes": null,
+   "youtube": null,
+   "published": null,
+   "chapters": [],
+   "tasks": []
+  }
+ ]
+}

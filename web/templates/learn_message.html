@@ -1,0 +1,21 @@
+{% extends "layout.html" %}
+{% block body_class %}learn-page{% endblock %}
+{% block body %}
+<div id="qed-learn" class="qa-doc">
+  <a class="qa-skip" href="#main">Skip to content</a>
+  {% include "parts/document_header.html" %}
+  <main id="main" tabindex="-1" class="qa-gutter lr-narrow">
+    <h1>{{ title }}</h1>
+    <p class="lr-lead">{{ message }}</p>
+    {%- if !items.is_empty() %}
+    <ol class="lr-tasklist">
+      {%- for i in items %}
+      <li><b>{{ i.0 }}</b><br><span class="{% if i.1 %}lr-ok{% else %}lr-bad{% endif %}">{% if i.1 %}Right.{% else %}Not right yet.{% endif %}</span>{% if !i.2.is_empty() %} {{ i.2 }}{% endif %}</li>
+      {%- endfor %}
+    </ol>
+    {%- endif %}
+    <p class="lr-cta"><a class="xp-btn" href="{{ back.0 }}">Back to {{ back.1 }}</a></p>
+  </main>
+  {% include "parts/document_footer.html" %}
+</div>
+{% endblock %}

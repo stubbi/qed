@@ -1,0 +1,24 @@
+{% extends "layout.html" %}
+{% block body_class %}learn-page{% endblock %}
+{% block body %}
+<div id="qed-learn" class="qa-doc">
+  <a class="qa-skip" href="#main">Skip to content</a>
+  {% include "parts/document_header.html" %}
+  <main id="main" tabindex="-1" class="qa-gutter lr-narrow">
+    <p class="lr-label">Task {{ task }}</p>
+    <h1>{{ title }}</h1>
+    {%- if state != "done" %}
+    <p class="lr-lead" role="status"><span class="lr-ld" aria-hidden="true"></span> QED is checking your proof{% if !step.is_empty() %}: {{ step }}{% endif %}. A check takes a minute or two.</p>
+    <p class="lr-cta"><a class="xp-btn solid" href="{{ again }}">Look again</a></p>
+    {%- else if outcome == "solved" %}
+    <p class="lr-lead lr-ok" role="status"><span class="lr-sq done" aria-hidden="true"></span> Solved. {{ detail }}</p>
+    {%- else %}
+    <p class="lr-lead" role="status">Not solved yet.</p>
+    <pre class="lr-bad">{{ detail }}</pre>
+    {%- endif %}
+    {%- if let Some(seq) = log %}<p class="lr-small">QED's log has this check as <a href="/log/{{ seq }}">entry {{ seq }}</a>.</p>{% endif %}
+    <p class="lr-cta"><a class="xp-btn" href="{{ back }}">Back to the task</a></p>
+  </main>
+  {% include "parts/document_footer.html" %}
+</div>
+{% endblock %}
