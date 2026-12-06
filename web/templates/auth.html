@@ -42,10 +42,14 @@
         <button class="au-primary" type="submit">Sign in</button>
       </form>
       <p class="au-small">No email? Check your spam folder, or <a href="/auth">ask for a new code</a>.</p>
-    {%- when Step::New with { handle, name, github: gh, email: em } %}
+    {%- when Step::New with { handle, name, github: gh, email: em, reserved } %}
       <h1>Choose your handle</h1>
       <p class="au-lead">Your page will be at qedsquare.com/@handle. {% if let Some(l) = gh %}You signed in with the GitHub account {{ l }}.{% endif %}{% if let Some(m) = em %}You signed in with {{ m }}.{% endif %}</p>
       {%- if let Some(e) = error %}<p class="au-error" role="alert">{{ e }}</p>{% endif %}
+      {%- if let Some(r) = reserved %}
+      <a class="au-secondary au-go" href="/auth/github">Continue with GitHub as {{ r }}</a>
+      <p class="au-small">{% if let Some(m) = em %}QED keeps {{ m }} on the account. {% endif %}Or choose another handle below.</p>
+      {%- endif %}
       <form method="post" action="/auth/new" class="au-form">
         <label for="au-handle">Handle</label>
         <input id="au-handle" name="handle" type="text" value="{{ handle }}" autocomplete="username" autocapitalize="off" spellcheck="false" pattern="[a-z0-9](?:-?[a-z0-9])+" minlength="2" maxlength="39" required aria-describedby="au-handle-hint">
