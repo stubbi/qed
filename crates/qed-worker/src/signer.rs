@@ -98,7 +98,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     })?;
     let rekor: Option<Arc<dyn TransparencyLog>> = crate::app::transparency_log(&config)?;
     let mut shutdown = Shutdown::listen()?;
-    let pool = qed_core::db::connect(&config.database_url, 2, 120_000).await?;
+    // Before the database: connecting may take up to two minutes, longer than the probes wait.
     if let Some(addr) = config.http_addr.clone() {
         tokio::spawn(async move {
             if let Err(error) = crate::metrics::serve_health(addr).await {
@@ -106,6 +106,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
             }
         });
     }
+    let pool = qed_core::db::connect(&config.database_url, 2, 120_000).await?;
     let interval = Duration::from_secs(config.head_interval_secs.max(1));
     tracing::info!(
         key = %publish_key(&signer.verifying_key())?.key_id,

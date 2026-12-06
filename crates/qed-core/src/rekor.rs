@@ -253,12 +253,50 @@ impl TransparencyLog for HttpRekor {
             .send()
             .await?;
         let status = resp.status();
-        let body: Value = resp.json().await?;
-        anyhow::ensure!(status.as_u16() == 201, "Rekor answered {status}: {body}");
+        // An entry Rekor already holds is answered 409, with its address in `Location`. QED's
+        // signatures are deterministic, so that is the same head submitted again (a signer stopped
+        // after Rekor took the entry and before QED recorded it): fetch that entry and check it as
+        // any other.
+        let body: Value = if status.as_u16() == 409 {
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(String::from)
+                .ok_or_else(|| anyhow::anyhow!("Rekor answered 409 without a Location"))?;
+            let url = existing_entry_url(&self.url, &location)?;
+            self.client
+                .get(url)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?
+        } else {
+            let body: Value = resp.json().await?;
+            anyhow::ensure!(status.as_u16() == 201, "Rekor answered {status}: {body}");
+            body
+        };
         let entry = parse_entry_response(&self.url, &body)?;
         check_entry(proposed, &entry)?;
         Ok(entry)
     }
+}
+
+/// The address of the entry a 409 names, on the same Rekor and nowhere else.
+fn existing_entry_url(base: &str, location: &str) -> anyhow::Result<String> {
+    let url = if location.starts_with('/') {
+        format!("{base}{location}")
+    } else {
+        location.to_string()
+    };
+    let prefix = format!("{base}/api/v1/log/entries/");
+    let uuid = url.strip_prefix(&prefix).unwrap_or_default();
+    anyhow::ensure!(
+        !uuid.is_empty() && uuid.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Rekor's 409 names {location}, which is no entry of {base}"
+    );
+    Ok(url)
 }
 
 /// An in-memory append-only Merkle log with Rekor's answer shape, for tests and local runs.
@@ -399,6 +437,26 @@ mod tests {
         entry.inclusion_proof.root_hash = "00".repeat(32);
         assert!(check_head_entry(&key, &head, &entry).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn a_conflict_is_followed_only_to_an_entry_of_the_same_rekor() {
+        let base = "https://rekor.sigstore.dev";
+        let entry = "/api/v1/log/entries/108e9186e8c5677a";
+        assert_eq!(
+            existing_entry_url(base, entry).unwrap(),
+            format!("{base}{entry}")
+        );
+        assert!(existing_entry_url(base, &format!("{base}{entry}")).is_ok());
+        for bad in [
+            "https://evil.example/api/v1/log/entries/108e",
+            "/api/v1/log/entries/",
+            "/api/v1/log/entries/108e/../../x",
+            "/api/v1/index/retrieve",
+            "https://rekor.sigstore.dev.evil.example/api/v1/log/entries/108e",
+        ] {
+            assert!(existing_entry_url(base, bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
