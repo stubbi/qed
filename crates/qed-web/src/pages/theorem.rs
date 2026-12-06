@@ -79,6 +79,9 @@ pub struct ReviewView {
 pub struct TheoremPage {
     pub meta: Meta,
     pub chrome: Chrome,
+    /// `project/Lean.Name`, for the discussion form and the fork link.
+    pub slug: String,
+    pub discussions: Vec<super::discussion::ThreadRow>,
     pub name: String,
     pub name_html: String,
     pub title: Option<String>,
@@ -692,7 +695,14 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
             date: util::day(&r.completed_at),
         })
         .collect();
+    let discussions = qed_core::db::discussions::on(&st.db, t.id, 20)
+        .await?
+        .iter()
+        .map(super::discussion::ThreadRow::from)
+        .collect();
     Ok(TheoremPage {
+        slug: format!("{}/{}", t.project_slug, t.name),
+        discussions,
         meta,
         chrome: Chrome::new(st, "", crumbs),
         name: t.name.clone(),

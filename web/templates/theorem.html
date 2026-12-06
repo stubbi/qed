@@ -28,7 +28,7 @@
 <div class="stack-l">
 
 <section aria-labelledby="h-statement" class="stack">
-  <div class="copyrow"><h2 id="h-statement">Lean statement</h2><button class="small copy" type="button" data-copy="stmt" aria-label="Copy the Lean statement" hidden>Copy</button></div>
+  <div class="copyrow"><h2 id="h-statement">Lean statement</h2><span><a class="small" href="/workspace?fork={{ slug|urlencode }}">Fork to prove it yourself</a> <button class="small copy" type="button" data-copy="stmt" aria-label="Copy the Lean statement" hidden>Copy</button></span></div>
   <pre class="lean" id="stmt" tabindex="0">{{ statement_html|safe }}</pre>
   <p class="claim">QED checked this Lean statement. It did not check whether the statement means what its authors, a paper or any other informal text say it means.</p>
 </section>
@@ -147,6 +147,29 @@
     <p class="mono small mt">{% for d in deps_other %}{{ d }}{% if !loop.last %}, {% endif %}{% endfor %}</p>
   </details>
   {%- endif %}
+</section>
+
+<section class="section stack" aria-labelledby="h-discussion">
+  <header><h2 id="h-discussion">Discussion</h2><span class="aside">never changes the verdict</span></header>
+  {%- if discussions.is_empty() %}
+  <p class="dim">Nobody has started a discussion on this result.</p>
+  {%- else %}
+  <ul class="links">
+  {%- for d in discussions %}<li><a href="{{ d.href }}">{{ d.title }}</a> <span class="dim">{{ d.meta }}</span></li>{% endfor %}
+  </ul>
+  {%- endif %}
+  <details>
+    <summary>Start a discussion</summary>
+    <form method="post" action="/d" class="stack">
+      <input type="hidden" name="theorem" value="{{ slug }}">
+      <label for="d-title">Title</label>
+      <input id="d-title" name="title" type="text" maxlength="140" required>
+      <label for="d-body">What you want to say</label>
+      <textarea id="d-body" name="body" rows="4" maxlength="10000" required></textarea>
+      <p class="dim">Signed-in accounts can post. <a href="/auth">Sign in</a></p>
+      <button type="submit">Start discussion</button>
+    </form>
+  </details>
 </section>
 
 <section class="section" aria-labelledby="h-dependents">

@@ -3,6 +3,13 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0313_native_discussions.sql (native, 6 Dec 2026)
+
+- New table `discussions` (`id`, `theorem_id`, `author_id`, `title`, `created_at`, `updated_at`)
+  and `discussion_comments` (`id`, `discussion_id`, `author_id`, `body`, `created_at`): what
+  signed-in accounts write about a result. Titles up to 140 characters, comments up to 10,000; 30
+  comments an hour per account. Nothing here touches a verdict. Writer: site.
+
 ## 0312_native_passkeys.sql (native, 6 Dec 2026)
 
 - New table `passkeys` (`credential_id`, `identity_id`, `alg`, `public_key`, `sign_count`, `name`,

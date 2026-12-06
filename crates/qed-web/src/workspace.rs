@@ -214,6 +214,54 @@ async fn workspace(
 #[derive(Deserialize)]
 pub(crate) struct Resume {
     pub(crate) draft: Option<Uuid>,
+    /// `project/Lean.Name` of a listed result whose statement starts a new draft.
+    pub(crate) fork: Option<String>,
+}
+
+/// A draft that restates a listed result's statement with `sorry`, for proving it again. A
+/// verified proof of the same statement joins the result's other proofs.
+async fn fork_form(state: &AppState, slug: &str) -> Option<SourceForm> {
+    let row: (String, Option<String>, Option<String>) = sqlx::query_as(
+        "select t.name, d.type_text, b.toolchain from theorems t
+         join projects p on p.id = t.project_id and p.visibility = 'public'
+         left join declarations d on d.id = t.latest_declaration_id
+         left join verifications v on v.id = t.latest_verification_id
+         left join builds b on b.id = v.build_id
+         where t.slug = $1 and t.visibility = 'public' and t.status in ('verified', 'conditional', 'open')",
+    )
+    .bind(slug)
+    .fetch_optional(&state.db)
+    .await
+    .ok()??;
+    let (name, statement, toolchain) = row;
+    let statement = crate::pages::list_statement(statement.as_deref()?).to_string();
+    let last = name.rsplit('.').next().unwrap_or(&name);
+    let mut project: String = last
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .split('-')
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    project.truncate(30);
+    let project = format!("{}-proof", project.trim_end_matches('-'));
+    Some(SourceForm {
+        project,
+        toolchain: toolchain.unwrap_or_default(),
+        lean: format!(
+            "-- Forked from {}/t/{slug}.\n-- Add the imports the statement needs, then replace sorry with a proof.\n\ntheorem {}_proof : {statement} := by\n  sorry\n",
+            state.cfg.origin,
+            last.replace(['«', '»'], "")
+        ),
+        ..SourceForm::default()
+    })
 }
 
 pub(crate) async fn get(
@@ -226,15 +274,11 @@ pub(crate) async fn get(
             Redirect::to(&resume.draft.map_or_else(|| PATH.into(), draft_path)).into_response(),
         ),
         Ok(owner) => {
-            workspace(
-                &state,
-                owner,
-                SourceForm::default(),
-                None,
-                resume.draft,
-                String::new(),
-            )
-            .await
+            let form = match &resume.fork {
+                Some(slug) => fork_form(&state, slug).await.unwrap_or_default(),
+                None => SourceForm::default(),
+            };
+            workspace(&state, owner, form, None, resume.draft, String::new()).await
         }
         Err(error) => browser_error(&state, PATH, error),
     }

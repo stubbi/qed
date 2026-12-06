@@ -424,6 +424,16 @@ accounts and owners, one group per project and day. A group's heading is `owner 
 to show, Home lists the owners with the most verified results, each with **Follow**. When signed
 in, the mark leads to Home.
 
+## Discussions and forks
+
+A result's page has **Discussion**, beside the aside **never changes the verdict**: the threads
+with their author, comment count and last activity, then **Start a discussion** folded under a
+`details` element. A thread at `/d/{id}` says whose words these are and that they never change
+QED's verdict, lists the comments, and ends with **Reply**. Discussion pages are not indexed.
+**Fork to prove it yourself**, beside the Lean statement, opens the workspace with a new draft that
+restates the statement with `sorry` and names its source. A verified proof of the same statement
+joins the result's other proofs.
+
 ## Implementation reference
 
 The original preview is pinned in

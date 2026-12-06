@@ -644,6 +644,18 @@ body.about-page, body.press-page, body.explore-page, body.profile-page, body.aut
 #qed-profile .fd-follow button:hover, #qed-profile .pf-follow button:hover { background:var(--qa-surface); }
 #qed-profile .pf-follow button[aria-pressed="true"] { background:#f3f0e8; border-color:#f3f0e8; color:#201d18; }
 #qed-profile .pf-follow { display:flex; align-items:center; gap:12px; margin:16px 0 0; color:var(--qa-muted); font-size:13px; }
+#qed-profile .ds-title { font-size:clamp(28px,3.4vw,42px); overflow-wrap:anywhere; }
+#qed-profile .pf-label a { color:var(--qa-body); }
+#qed-profile .ds-comments { list-style:none; margin:0; padding:0; max-width:760px; }
+#qed-profile .ds-comments > li { padding:16px 0; border-bottom:1px solid var(--qa-rule); }
+#qed-profile .ds-comments p { margin:6px 0 0; color:var(--qa-body); overflow-wrap:anywhere; white-space:pre-line; }
+#qed-profile .ds-comments .ds-by { margin:0; color:var(--qa-muted); font-size:13px; }
+#qed-profile .ds-form { display:flex; flex-direction:column; gap:8px; max-width:760px; margin-top:28px; }
+#qed-profile .ds-form label { color:var(--qa-body); font-size:13px; }
+#qed-profile .ds-form textarea { padding:10px 12px; border:1px solid #69675f; border-radius:2px; background:#191917; color:var(--qa-ink); font:400 15px/1.5 var(--body); }
+#qed-profile .ds-form textarea:focus { outline:2px solid var(--qa-focus); outline-offset:2px; }
+#qed-profile .ds-hint { margin:0; color:var(--qa-muted); font-size:12px; }
+#qed-profile .ds-form button { align-self:flex-start; min-height:44px; padding:0 18px; border:1px solid #f3f0e8; border-radius:2px; background:#f3f0e8; color:#201d18; font:600 14px/1 var(--body); cursor:pointer; }
 #qed-profile .pf-caption { margin:0; color:var(--qa-muted); font-size:13px; }
 #qed-profile .pf-next a { display:inline-flex; align-items:center; gap:12px; min-height:48px; margin-top:22px; padding:0 18px; border:1px solid #69675f; border-radius:2px; font-size:14px; text-decoration:none; }
 #qed-profile .pf-next a:hover { background:var(--qa-surface); }
