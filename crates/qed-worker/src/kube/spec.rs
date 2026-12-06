@@ -422,6 +422,8 @@ mod tests {
         let p = &j["spec"]["template"]["spec"];
         let c = &p["containers"][0];
         assert_eq!(p["runtimeClassName"], "gvisor-qed");
+        // Below the autoscaler's expendable cutoff no QED Lean node would ever start.
+        assert_eq!(p["priorityClassName"], "qed-verify");
         assert_eq!(p["automountServiceAccountToken"], false);
         assert_eq!(p["nodeSelector"]["sciencehub.sh/pool"], "qed-lean");
         assert_eq!(
