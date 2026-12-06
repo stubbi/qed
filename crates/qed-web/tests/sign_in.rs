@@ -155,7 +155,11 @@ async fn github_sign_in_creates_an_account_and_claims_verified_repositories() {
         .await;
     assert_eq!(foreign.status, StatusCode::FORBIDDEN);
 
-    let go = post(&a, "/auth/github", "", "").await;
+    // The page starts GitHub sign-in with a link: `form-action 'self'` would stop a form whose
+    // answer redirects to github.com.
+    assert!(start.body.contains("href=\"/auth/github\""));
+    assert!(!start.body.contains("action=\"/auth/github\""));
+    let go = get(&a, "/auth/github", "").await;
     assert_eq!(go.status, StatusCode::SEE_OTHER);
     let to = go.headers[header::LOCATION].to_str().unwrap().to_string();
     assert!(to.starts_with("https://github.example/authorize?state="));

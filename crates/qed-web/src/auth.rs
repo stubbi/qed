@@ -285,6 +285,13 @@ fn limited(st: &AppState, headers: &HeaderMap, peer: Option<std::net::SocketAddr
         .allowed
 }
 
+/// `GET /auth/github`: a link, not a form. The site's `form-action 'self'` stops a form whose answer
+/// redirects to github.com, so the sign-in starts with a navigation. The state cookie and its check
+/// at the callback guard the flow; starting one on someone's behalf does nothing.
+pub async fn github_go(State(st): State<Shared>, Peer(peer): Peer, headers: HeaderMap) -> Response {
+    begin_github(&st, peer, &headers)
+}
+
 pub async fn github_start(
     State(st): State<Shared>,
     Peer(peer): Peer,
@@ -298,12 +305,20 @@ pub async fn github_start(
             StatusCode::FORBIDDEN,
         );
     }
+    begin_github(&st, peer, &headers)
+}
+
+fn begin_github(
+    st: &AppState,
+    peer: Option<std::net::SocketAddr>,
+    headers: &HeaderMap,
+) -> Response {
     let Some(gh) = &st.github else {
-        return unavailable(&st, "Sign-in with GitHub is not set up on this server.");
+        return unavailable(st, "Sign-in with GitHub is not set up on this server.");
     };
-    if limited(&st, &headers, peer) {
+    if limited(st, headers, peer) {
         return page(
-            &st,
+            st,
             Step::Start,
             Some("Too many sign-in attempts from here. Try again in an hour.".into()),
             StatusCode::TOO_MANY_REQUESTS,
@@ -311,13 +326,13 @@ pub async fn github_start(
     }
     let Some(state) = random_hex() else {
         return unavailable(
-            &st,
+            st,
             "QED could not start the sign-in. Try again in a minute.",
         );
     };
     let url = gh.authorize_url(&state, &st.cfg.url("/auth/github/callback"));
     let mut r = private(Redirect::to(&url).into_response());
-    set_cookie(&st, &mut r, STATE_COOKIE, &state, 600);
+    set_cookie(st, &mut r, STATE_COOKIE, &state, 600);
     r
 }
 
