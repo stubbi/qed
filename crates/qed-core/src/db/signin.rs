@@ -1,0 +1,407 @@
+//! Sign-in for people: GitHub accounts by their immutable ID, email addresses proved with a code,
+//! accounts created from either, browser sessions, and claims on GitHub owners
+//! (`migrations/0310_native_sign_in.sql`).
+
+use sqlx::{PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+use super::native::{Account, is_name};
+
+/// How long a sign-in session lasts.
+pub const SESSION_DAYS: i32 = 30;
+/// How long a code is good for, and how many tries it allows.
+pub const CODE_MINUTES: i32 = 10;
+pub const CODE_TRIES: i32 = 5;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("Use 2 to 39 lowercase letters, numbers or single hyphens.")]
+    InvalidHandle,
+    #[error("That handle is taken.")]
+    HandleTaken,
+    #[error(
+        "That handle belongs to the GitHub account of the same name. Sign in with that account to use it."
+    )]
+    HandleReserved,
+    #[error("This sign-in has expired. Start again.")]
+    Expired,
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+/// The stored form of a code sent to `email`.
+pub fn code_hash(email: &str, code: &str) -> String {
+    crate::sha256_hex(format!("qed-sign-in-code/v1\n{email}\n{code}").as_bytes())
+}
+
+/// What a sign-in proved about someone: a GitHub account, an email address, or both.
+#[derive(Debug, Clone, Default, PartialEq, Eq, sqlx::FromRow)]
+pub struct Proof {
+    pub provider: Option<String>,
+    pub subject: Option<String>,
+    pub login: Option<String>,
+    pub email: Option<String>,
+    pub name: Option<String>,
+    /// A GitHub owner this account owns, checked with GitHub: its repositories are claimed with
+    /// the account.
+    pub claim_login: Option<String>,
+}
+
+/// The account a GitHub account signs in to, updating the login it goes by.
+pub async fn account_for_github(
+    pool: &PgPool,
+    github_id: &str,
+    login: &str,
+) -> Result<Option<Account>, Error> {
+    Ok(sqlx::query_as(
+        "update account_logins l set login = $2, seen_at = now()
+         from identities i
+         where l.provider = 'github' and l.subject = $1 and i.id = l.identity_id
+         returning i.id, substr(i.handle, 5) as name",
+    )
+    .bind(github_id)
+    .bind(login)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// The account an email address signs in to.
+pub async fn account_for_email(pool: &PgPool, email: &str) -> Result<Option<Account>, Error> {
+    Ok(sqlx::query_as(
+        "select i.id, substr(i.handle, 5) as name from account_emails e
+         join identities i on i.id = e.identity_id where e.email = $1",
+    )
+    .bind(email)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Store a new code for `email`. Returns its ID and how many were sent to the address in the
+/// past hour, this one included.
+pub async fn new_code(pool: &PgPool, email: &str, code_sha256: &str) -> Result<(Uuid, i64), Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("delete from sign_in_codes where expires_at < now() - interval '1 day'")
+        .execute(&mut *tx)
+        .await?;
+    let id: Uuid = sqlx::query_scalar(
+        "insert into sign_in_codes (email, code_sha256, expires_at)
+         values ($1, $2, now() + make_interval(mins => $3)) returning id",
+    )
+    .bind(email)
+    .bind(code_sha256)
+    .bind(CODE_MINUTES)
+    .fetch_one(&mut *tx)
+    .await?;
+    let recent: i64 = sqlx::query_scalar(
+        "select count(*) from sign_in_codes where email = $1 and created_at > now() - interval '1 hour'",
+    )
+    .bind(email)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((id, recent))
+}
+
+/// The outcome of entering a code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodeCheck {
+    /// It matched: the address it was sent to.
+    Proved(String),
+    /// It did not match; this many tries are left.
+    Wrong(i32),
+    /// The code expired, was used, or ran out of tries.
+    Gone,
+}
+
+/// Check `code` against the code `id`. A wrong code uses a try; the fifth wrong one ends it.
+pub async fn use_code(pool: &PgPool, id: Uuid, code: &str) -> Result<CodeCheck, Error> {
+    let mut tx = pool.begin().await?;
+    let row: Option<(String, String, i32)> = sqlx::query_as(
+        "select email, code_sha256, attempts from sign_in_codes
+         where id = $1 and used_at is null and expires_at > now() and attempts < $2 for update",
+    )
+    .bind(id)
+    .bind(CODE_TRIES)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((email, want, attempts)) = row else {
+        return Ok(CodeCheck::Gone);
+    };
+    let code_sha256 = code_hash(&email, code);
+    // Both are hashes of a salted code, so comparing them leaks nothing about the code.
+    let ok = want == code_sha256;
+    let outcome = if ok {
+        sqlx::query(
+            "update sign_in_codes set used_at = now() where email = $1 and used_at is null",
+        )
+        .bind(&email)
+        .execute(&mut *tx)
+        .await?;
+        CodeCheck::Proved(email)
+    } else {
+        sqlx::query("update sign_in_codes set attempts = attempts + 1 where id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        match CODE_TRIES - attempts - 1 {
+            0 => CodeCheck::Gone,
+            left => CodeCheck::Wrong(left),
+        }
+    };
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+/// Hold what a sign-in proved until its person chooses a handle.
+pub async fn hold(pool: &PgPool, token_sha256: &str, proof: &Proof) -> Result<(), Error> {
+    sqlx::query("delete from sign_in_pending where expires_at < now()")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "insert into sign_in_pending (token_sha256, provider, subject, login, email, name, claim_login, expires_at)
+         values ($1, $2, $3, $4, $5, $6, $7, now() + interval '1 hour')",
+    )
+    .bind(token_sha256)
+    .bind(&proof.provider)
+    .bind(&proof.subject)
+    .bind(&proof.login)
+    .bind(&proof.email)
+    .bind(&proof.name)
+    .bind(&proof.claim_login)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// What a held sign-in proved, while it lasts.
+pub async fn held(pool: &PgPool, token_sha256: &str) -> Result<Option<Proof>, Error> {
+    Ok(sqlx::query_as(
+        "select provider, subject, login, email, name, claim_login from sign_in_pending
+         where token_sha256 = $1 and expires_at > now()",
+    )
+    .bind(token_sha256)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Whether `handle` is free for the person a sign-in proved. A handle that is the login of a
+/// GitHub account owning verified repositories stays that account's.
+pub async fn handle_free(pool: &PgPool, handle: &str, proof: &Proof) -> Result<(), Error> {
+    if !is_name(handle) {
+        return Err(Error::InvalidHandle);
+    }
+    let taken: bool =
+        sqlx::query_scalar("select exists (select 1 from identities where handle = $1)")
+            .bind(format!("qed:{handle}"))
+            .fetch_one(pool)
+            .await?;
+    if taken {
+        return Err(Error::HandleTaken);
+    }
+    let owns = proof
+        .login
+        .as_deref()
+        .is_some_and(|l| l.eq_ignore_ascii_case(handle));
+    let reserved: bool = sqlx::query_scalar(
+        "select exists (select 1 from projects where repo_key like $1 and visibility = 'public')",
+    )
+    .bind(format!("github.com/{handle}/%"))
+    .fetch_one(pool)
+    .await?;
+    if reserved && !owns {
+        return Err(Error::HandleReserved);
+    }
+    Ok(())
+}
+
+/// Create the account a held sign-in proved, with `handle` and `name`, and drop the hold.
+pub async fn create_account(
+    pool: &PgPool,
+    token_sha256: &str,
+    handle: &str,
+    name: &str,
+) -> Result<Account, Error> {
+    let mut tx = pool.begin().await?;
+    let proof: Option<Proof> = sqlx::query_as(
+        "delete from sign_in_pending where token_sha256 = $1 and expires_at > now()
+         returning provider, subject, login, email, name, claim_login",
+    )
+    .bind(token_sha256)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let proof = proof.ok_or(Error::Expired)?;
+    handle_free(pool, handle, &proof).await?;
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "insert into identities (kind, handle, display_name) values ('person', $1, $2)
+         on conflict (handle) do nothing returning id",
+    )
+    .bind(format!("qed:{handle}"))
+    .bind(name)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let id = id.ok_or(Error::HandleTaken)?;
+    link(&mut tx, id, &proof).await?;
+    if let (Some(login), Some(subject)) = (&proof.claim_login, &proof.subject) {
+        sqlx::query(
+            "insert into owner_claims (login, identity_id, github_id) values ($1, $2, $3)
+             on conflict (login) do nothing",
+        )
+        .bind(login.to_ascii_lowercase())
+        .bind(id)
+        .bind(subject)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(Account {
+        id,
+        name: handle.to_string(),
+    })
+}
+
+/// Link what a sign-in proved to an account. A GitHub account or an address already linked to
+/// another account stays there.
+pub async fn link(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    proof: &Proof,
+) -> Result<(), Error> {
+    if let (Some("github"), Some(subject), Some(login)) =
+        (proof.provider.as_deref(), &proof.subject, &proof.login)
+    {
+        sqlx::query(
+            "insert into account_logins (provider, subject, identity_id, login)
+             values ('github', $1, $2, $3) on conflict do nothing",
+        )
+        .bind(subject)
+        .bind(id)
+        .bind(login)
+        .execute(&mut **tx)
+        .await?;
+    }
+    if let Some(email) = &proof.email {
+        sqlx::query("insert into account_emails (email, identity_id) values ($1, $2) on conflict do nothing")
+            .bind(email)
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Start a browser session for `owner`: a browser-only token and its session.
+pub async fn start_session(
+    pool: &PgPool,
+    owner: Uuid,
+    token_sha256: &str,
+    session_sha256: &str,
+    previous: Option<&str>,
+) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    let token: Uuid = sqlx::query_scalar(
+        "insert into native_tokens (owner_id, token_sha256, expires_at, label, browser_only)
+         values ($1, $2, now() + make_interval(days => $3), 'Browser sign-in', true) returning id",
+    )
+    .bind(owner)
+    .bind(token_sha256)
+    .bind(SESSION_DAYS)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "insert into native_sessions (session_sha256, token_id, expires_at)
+         values ($1, $2, now() + make_interval(days => $3))",
+    )
+    .bind(session_sha256)
+    .bind(token)
+    .bind(SESSION_DAYS)
+    .execute(&mut *tx)
+    .await?;
+    if let Some(previous) = previous {
+        sqlx::query("delete from native_sessions where session_sha256 = $1")
+            .bind(previous)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// End a browser session and revoke its token.
+pub async fn end_session(pool: &PgPool, session_sha256: &str) -> Result<(), Error> {
+    sqlx::query(
+        "with s as (delete from native_sessions where session_sha256 = $1 returning token_id)
+         update native_tokens set revoked_at = now()
+         where id in (select token_id from s) and browser_only and revoked_at is null",
+    )
+    .bind(session_sha256)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Record that `owner` claimed the GitHub account `login` (ID `github_id`), whose repositories
+/// QED attributes to it. A claim already made stays with its account.
+pub async fn claim(
+    pool: &PgPool,
+    owner: Uuid,
+    login: &str,
+    github_id: &str,
+) -> Result<bool, Error> {
+    let done = sqlx::query(
+        "insert into owner_claims (login, identity_id, github_id) values ($1, $2, $3)
+         on conflict (login) do nothing",
+    )
+    .bind(login.to_ascii_lowercase())
+    .bind(owner)
+    .bind(github_id)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// A QED account as its profile shows it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Profile {
+    pub id: Uuid,
+    pub handle: String,
+    pub name: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    /// The GitHub logins it claimed, in lower case.
+    pub claims: Vec<String>,
+    /// The GitHub login it signs in with, as GitHub last wrote it.
+    pub github: Option<String>,
+}
+
+/// The account with `handle`, if there is one.
+pub async fn profile(pool: &PgPool, handle: &str) -> Result<Option<Profile>, sqlx::Error> {
+    sqlx::query_as(
+        "select i.id, substr(i.handle, 5) as handle, i.display_name as name, i.created_at,
+                coalesce((select array_agg(c.login order by c.login) from owner_claims c where c.identity_id = i.id), '{}') as claims,
+                (select l.login from account_logins l where l.identity_id = i.id and l.provider = 'github' order by l.seen_at desc limit 1) as github
+         from identities i where i.handle = $1",
+    )
+    .bind(format!("qed:{}", handle.to_ascii_lowercase()))
+    .fetch_optional(pool)
+    .await
+}
+
+/// The account that claimed the GitHub owner `login`, if any.
+pub async fn claimed_by(pool: &PgPool, login: &str) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select substr(i.handle, 5) from owner_claims c join identities i on i.id = c.identity_id
+         where c.login = $1",
+    )
+    .bind(login.to_ascii_lowercase())
+    .fetch_optional(pool)
+    .await
+}
+
+/// Change an account's display name.
+pub async fn rename(pool: &PgPool, owner: Uuid, name: &str) -> Result<(), Error> {
+    sqlx::query("update identities set display_name = $2 where id = $1")
+        .bind(owner)
+        .bind(name)
+        .execute(pool)
+        .await?;
+    Ok(())
+}

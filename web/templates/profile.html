@@ -9,15 +9,30 @@
   {% include "parts/document_header.html" %}
   <main id="main" tabindex="-1">
     <header class="pf-intro qa-gutter">
+      {%- match standing %}
+      {%- when Standing::Account with { github: gh, since, since_iso } %}
+      <p class="pf-label">Account</p>
+      <h1>@{{ login }}</h1>
+      {%- if let Some(n) = name %}<p class="pf-name">{{ n }}</p>{% endif %}
+      <p class="pf-summary">{{ summary }}</p>
+      <p class="pf-claim">Joined <time datetime="{{ since_iso }}">{{ since }}</time>{% if let Some(g) = gh %} · GitHub <a href="https://github.com/{{ g }}" rel="nofollow">{{ g }}</a>{% endif %}</p>
+      {%- when Standing::ClaimedBy with (h) %}
       <p class="pf-label">Owner</p>
       <h1>@{{ login }}</h1>
       <p class="pf-summary">{{ summary }}</p>
-      <p class="pf-claim"><span class="pf-unclaimed">Unclaimed</span> QED attributes these projects to the GitHub account <a href="{{ github }}" rel="nofollow">{{ login }}</a> because it owns their repositories. Nobody has signed in as this account yet.</p>
+      <p class="pf-claim"><span class="pf-claimed">Claimed</span> by <a href="/@{{ h }}">@{{ h }}</a>, who signed in as the GitHub account <a href="{{ github }}" rel="nofollow">{{ login }}</a>.</p>
+      {%- when Standing::Unclaimed %}
+      <p class="pf-label">Owner</p>
+      <h1>@{{ login }}</h1>
+      <p class="pf-summary">{{ summary }}</p>
+      <p class="pf-claim"><span class="pf-unclaimed">Unclaimed</span> QED attributes these projects to the GitHub account <a href="{{ github }}" rel="nofollow">{{ login }}</a> because it owns their repositories. Nobody has signed in as this account yet. <a href="/auth">Sign in with GitHub to claim it</a>.</p>
+      {%- endmatch %}
     </header>
     <div class="pf-body qa-gutter">
       {%- if first_page %}
       <section class="pf-section" aria-labelledby="pf-projects">
         <h2 id="pf-projects">Projects</h2>
+        {%- if projects.is_empty() %}<p class="pf-caption">No verified projects yet. Projects appear here once QED has verified a theorem from a GitHub repository this account owns.</p>{% endif %}
         <ul class="pf-projects">
           {%- for p in projects %}
           <li>
@@ -29,6 +44,7 @@
         </ul>
       </section>
       {%- endif %}
+      {%- if !cards.is_empty() %}
       <section class="pf-section" aria-labelledby="pf-results">
         <h2 id="pf-results">Newest results</h2>
         <p class="pf-caption">Newest first, by the date QED first verified each result.</p>
@@ -41,6 +57,7 @@
         <p class="pf-next"><a href="{{ href }}" rel="next">More results <span aria-hidden="true">→</span></a></p>
         {%- endif %}
       </section>
+      {%- endif %}
     </div>
   </main>
   {% include "parts/document_footer.html" %}

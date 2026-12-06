@@ -10,8 +10,10 @@ mod build_version;
 mod accounts;
 pub mod api;
 pub mod assets;
+mod auth;
 mod collections;
 pub mod config;
+pub mod identity;
 pub mod mcp;
 pub mod metrics;
 mod native;
@@ -157,6 +159,14 @@ pub fn app(st: Shared) -> Router {
         .route("/f", get(pages::browse::fields_index))
         .route("/f/{*id}", get(pages::browse::field))
         .route("/search", get(pages::search::get))
+        .route("/auth", get(auth::get))
+        .route("/auth/me", get(auth::me))
+        .route("/auth/github", post(auth::github_start))
+        .route("/auth/github/callback", get(auth::github_callback))
+        .route("/auth/email", post(auth::email_start))
+        .route("/auth/code", get(auth::code_get).post(auth::code_post))
+        .route("/auth/new", get(auth::new_get).post(auth::new_post))
+        .route("/auth/sign-out", post(auth::sign_out))
         .route("/explore", get(pages::explore::get))
         .route("/explore/searches", post(pages::explore::searched))
         .route("/v/{id}", get(pages::run::get))

@@ -22,6 +22,20 @@ pub struct ProfileQuery {
     pub after: Option<String>,
 }
 
+/// Who stands behind the page.
+pub enum Standing {
+    /// A GitHub owner nobody has claimed.
+    Unclaimed,
+    /// A GitHub owner claimed by the account with this handle.
+    ClaimedBy(String),
+    /// A QED account: its GitHub login, if linked, and when it joined.
+    Account {
+        github: Option<String>,
+        since: String,
+        since_iso: String,
+    },
+}
+
 pub struct ProjectRow {
     pub name: String,
     pub href: String,
@@ -39,6 +53,9 @@ pub struct ProfilePage {
     pub chrome: Chrome,
     pub login: String,
     pub github: String,
+    /// The account's name, when it is not the handle.
+    pub name: Option<String>,
+    pub standing: Standing,
     pub summary: String,
     pub projects: Vec<ProjectRow>,
     pub cards: Vec<Card>,
@@ -69,19 +86,47 @@ async fn inner(st: &Shared, handle: &str, q: &ProfileQuery, headers: &HeaderMap)
     if !owners::valid_login(handle) {
         return Err(missing());
     }
-    let projects: Vec<_> = owners::projects(&st.db, handle)
-        .await?
-        .into_iter()
-        .filter(|p| p.theorems > 0)
-        .collect();
-    let Some(login) = projects
-        .iter()
-        .find_map(|p| p.repo_url.as_deref().and_then(owners::github_owner))
-        .map(str::to_string)
-    else {
-        return Err(missing());
+    let account = qed_core::db::signin::profile(&st.db, handle).await?;
+    // An account shows the GitHub owners it claimed; an owner page shows its own repositories.
+    let logins: Vec<String> = match &account {
+        Some(a) => a.claims.clone(),
+        None => vec![handle.to_string()],
     };
-    // One address per owner: the letter case its repositories use.
+    let mut projects = Vec::new();
+    for l in &logins {
+        projects.extend(
+            owners::projects(&st.db, l)
+                .await?
+                .into_iter()
+                .filter(|p| p.theorems > 0),
+        );
+    }
+    let (login, standing, name) = match &account {
+        Some(a) => (
+            a.handle.clone(),
+            Standing::Account {
+                github: a.github.clone(),
+                since: util::day(&a.created_at),
+                since_iso: util::rfc3339(&a.created_at),
+            },
+            Some(a.name.clone()).filter(|n| n != &a.handle),
+        ),
+        None => {
+            let Some(login) = projects
+                .iter()
+                .find_map(|p| p.repo_url.as_deref().and_then(owners::github_owner))
+                .map(str::to_string)
+            else {
+                return Err(missing());
+            };
+            let standing = match qed_core::db::signin::claimed_by(&st.db, &login).await? {
+                Some(h) => Standing::ClaimedBy(h),
+                None => Standing::Unclaimed,
+            };
+            (login, standing, None)
+        }
+    };
+    // One address per page: the account's handle, or the letter case the repositories use.
     if login != handle {
         let mut to = format!("/@{login}{}", if md_path { ".md" } else { "" });
         if let Some(a) = &q.after {
@@ -97,8 +142,11 @@ async fn inner(st: &Shared, handle: &str, q: &ProfileQuery, headers: &HeaderMap)
         projects: Some(projects.iter().map(|p| p.id).collect()),
         ..Default::default()
     };
-    let mut rows =
-        theorems::recent_page(&st.db, &filter, Sort::FirstVerified, after, PAGE + 1).await?;
+    let mut rows = if projects.is_empty() {
+        Vec::new()
+    } else {
+        theorems::recent_page(&st.db, &filter, Sort::FirstVerified, after, PAGE + 1).await?
+    };
     let more = rows.len() as i64 > PAGE;
     rows.truncate(PAGE as usize);
     let next = if more {
@@ -123,9 +171,21 @@ async fn inner(st: &Shared, handle: &str, q: &ProfileQuery, headers: &HeaderMap)
     ));
 
     if as_md {
-        let mut md = format!(
-            "# @{login}\n\nUnclaimed. QED attributes these projects to the GitHub account {login} because it owns their repositories.\n\n{summary}.\n\n## Projects\n\n"
-        );
+        let about = match &standing {
+            Standing::Unclaimed => format!(
+                "Unclaimed. QED attributes these projects to the GitHub account {login} because it owns their repositories."
+            ),
+            Standing::ClaimedBy(h) => {
+                format!("Claimed by @{h}, who signed in as the GitHub account {login}.")
+            }
+            Standing::Account {
+                github: Some(g), ..
+            } => {
+                format!("A QED account, signed in with the GitHub account {g}.")
+            }
+            Standing::Account { .. } => "A QED account.".to_string(),
+        };
+        let mut md = format!("# @{login}\n\n{about}\n\n{summary}.\n\n## Projects\n\n");
         for p in &projects {
             md.push_str(&format!(
                 "- [{}]({}) · {}\n",
@@ -167,6 +227,8 @@ async fn inner(st: &Shared, handle: &str, q: &ProfileQuery, headers: &HeaderMap)
         meta,
         chrome: Chrome::new(st, "profile", vec![]),
         github: format!("https://github.com/{login}"),
+        name,
+        standing,
         summary,
         projects: projects
             .iter()

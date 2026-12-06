@@ -400,6 +400,18 @@ the repository address, and **Newest results** with Explore's cards. Other lette
 login redirect to the one its repositories use. Projects without a GitHub repository show the
 project alone.
 
+## Sign in
+
+`/auth` is one narrow column in the document shell. **Continue with GitHub** is the primary action;
+below a rule, **Email address** and **Email me a code**. A line under the GitHub button says what
+QED reads. `/auth/code` asks for the six digits with a numeric, one-time-code field. Someone new
+lands on **Choose your handle**, with the GitHub login suggested when it is free, and a name. The
+handle of a GitHub owner QED lists is reserved for the person who signs in as that account. After
+signing in, the header's **Sign in** becomes **@handle**, set by the script from `/auth/me`, since
+pages are cached for everyone. An account's page says **Account**, the name, when it joined and its
+GitHub login. An owner's page says **Claimed** by @handle once its person signs in, or
+**Unclaimed** with a link to sign in.
+
 ## Implementation reference
 
 The original preview is pinned in

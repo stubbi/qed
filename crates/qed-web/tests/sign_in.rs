@@ -1,0 +1,317 @@
+//! Sign-in with GitHub and with an email code, against fakes of GitHub and the mail service.
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use axum::http::{StatusCode, header};
+use common::*;
+use qed_web::identity::{GitHub, GitHubUser, Mailer, ServiceError};
+
+struct FakeGitHub {
+    user: GitHubUser,
+    owner_id: Option<u64>,
+}
+
+#[async_trait]
+impl GitHub for FakeGitHub {
+    fn authorize_url(&self, state: &str, redirect_uri: &str) -> String {
+        format!("https://github.example/authorize?state={state}&redirect_uri={redirect_uri}")
+    }
+    async fn exchange(&self, code: &str, _: &str) -> Result<String, ServiceError> {
+        if code == "good" {
+            Ok("token".into())
+        } else {
+            Err(ServiceError::Rejected("bad code".into()))
+        }
+    }
+    async fn user(&self, _: &str) -> Result<GitHubUser, ServiceError> {
+        Ok(self.user.clone())
+    }
+    async fn repo_owner_id(&self, _: &str, _: &str, _: &str) -> Result<Option<u64>, ServiceError> {
+        Ok(self.owner_id)
+    }
+}
+
+#[derive(Default)]
+struct FakeMail(Mutex<Vec<(String, String)>>);
+
+#[async_trait]
+impl Mailer for FakeMail {
+    async fn send(&self, to: &str, _: &str, text: &str) -> Result<(), ServiceError> {
+        self.0.lock().unwrap().push((to.into(), text.into()));
+        Ok(())
+    }
+}
+
+impl FakeMail {
+    fn last_code(&self) -> String {
+        let sent = self.0.lock().unwrap();
+        let text = &sent.last().expect("an email").1;
+        text.split_whitespace()
+            .find(|w| {
+                w.trim_end_matches('.').len() == 6
+                    && w.trim_end_matches('.').bytes().all(|b| b.is_ascii_digit())
+            })
+            .expect("a code")
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+/// The cookies a response sets, as `name=value`.
+fn set_cookies(r: &Resp) -> Vec<String> {
+    r.headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(|v| v.split(';').next().unwrap_or("").to_string())
+        .collect()
+}
+
+fn cookie(r: &Resp, name: &str) -> String {
+    set_cookies(r)
+        .into_iter()
+        .find(|c| c.starts_with(&format!("{name}=")) && c.len() > name.len() + 1)
+        .unwrap_or_else(|| panic!("no {name} cookie in {:?}", set_cookies(r)))
+}
+
+async fn post(a: &App, path: &str, body: &str, cookies: &str) -> Resp {
+    a.req(
+        "POST",
+        path,
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("origin", "https://qedsquare.com"),
+            ("cookie", cookies),
+        ],
+        Some(body),
+    )
+    .await
+}
+
+async fn get(a: &App, path: &str, cookies: &str) -> Resp {
+    a.req(
+        "GET",
+        path,
+        &[("accept", "text/html"), ("cookie", cookies)],
+        None,
+    )
+    .await
+}
+
+const SESSION: &str = "__Host-qed-workspace";
+
+#[tokio::test]
+async fn github_sign_in_creates_an_account_and_claims_verified_repositories() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let gh = |id: u64, login: &str, owner_id: Option<u64>| {
+        Arc::new(FakeGitHub {
+            user: GitHubUser {
+                id,
+                login: login.into(),
+                name: Some("Left To Solve".into()),
+            },
+            owner_id,
+        }) as Arc<dyn GitHub>
+    };
+    let a = app_with(&db.pool, |st| {
+        st.github = Some(gh(1001, "LeftToSolve2", Some(1001)))
+    })
+    .await;
+
+    let start = get(&a, "/auth", "").await;
+    assert_eq!(start.status, StatusCode::OK);
+    assert!(start.body.contains("Continue with GitHub"));
+    assert!(
+        !start.body.contains("Email me a code"),
+        "no mailer configured"
+    );
+    assert!(
+        start
+            .body
+            .contains("<meta name=\"robots\" content=\"noindex")
+    );
+    assert_eq!(get(&a, "/auth/me", "").await.status, StatusCode::NO_CONTENT);
+
+    // Forms from elsewhere are refused.
+    let foreign = a
+        .req(
+            "POST",
+            "/auth/github",
+            &[("origin", "https://evil.example")],
+            Some(""),
+        )
+        .await;
+    assert_eq!(foreign.status, StatusCode::FORBIDDEN);
+
+    let go = post(&a, "/auth/github", "", "").await;
+    assert_eq!(go.status, StatusCode::SEE_OTHER);
+    let to = go.headers[header::LOCATION].to_str().unwrap().to_string();
+    assert!(to.starts_with("https://github.example/authorize?state="));
+    let oauth = cookie(&go, "__Host-qed-oauth");
+    let state = oauth.split('=').nth(1).unwrap().to_string();
+
+    // A state from another browser is refused.
+    let forged = get(&a, "/auth/github/callback?code=good&state=other", &oauth).await;
+    assert_eq!(forged.status, StatusCode::BAD_REQUEST);
+
+    let back = get(
+        &a,
+        &format!("/auth/github/callback?code=good&state={state}"),
+        &oauth,
+    )
+    .await;
+    assert_eq!(back.status, StatusCode::OK);
+    assert!(back.body.contains("url=/auth/new"));
+    let pending = cookie(&back, "__Host-qed-pending");
+
+    let new = get(&a, "/auth/new", &pending).await;
+    assert!(
+        new.body.contains("value=\"lefttosolve2\""),
+        "the login is suggested"
+    );
+    assert!(new.body.contains("value=\"Left To Solve\""));
+
+    let made = post(
+        &a,
+        "/auth/new",
+        "handle=lefttosolve2&name=Left+To+Solve",
+        &pending,
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+    assert!(made.body.contains("url=/@lefttosolve2"));
+    let session = cookie(&made, SESSION);
+
+    let me = get(&a, "/auth/me", &session).await;
+    assert_eq!(me.status, StatusCode::OK);
+    assert!(me.body.contains("\"handle\":\"lefttosolve2\""));
+    assert_eq!(me.headers[header::CACHE_CONTROL], "private, no-store");
+
+    // The account shows the repositories GitHub confirmed it owns.
+    let profile = get(&a, "/@lefttosolve2", "").await;
+    assert_eq!(profile.status, StatusCode::OK);
+    assert!(profile.body.contains("Joined"));
+    assert!(profile.body.contains("href=\"/p/open-math-agents\""));
+    assert!(profile.body.contains("class=\"xp-card\""));
+
+    // Signing in again finds the account by GitHub's ID, whatever the login is now.
+    let again_go = post(&a, "/auth/github", "", "").await;
+    let again_cookie = cookie(&again_go, "__Host-qed-oauth");
+    let again_state = again_cookie.split('=').nth(1).unwrap().to_string();
+    let again = get(
+        &a,
+        &format!("/auth/github/callback?code=good&state={again_state}"),
+        &again_cookie,
+    )
+    .await;
+    assert!(again.body.contains("url=/@lefttosolve2"));
+    cookie(&again, SESSION);
+
+    // Signing out ends the session.
+    let out = post(&a, "/auth/sign-out", "", &session).await;
+    assert_eq!(out.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        get(&a, "/auth/me", &session).await.status,
+        StatusCode::NO_CONTENT
+    );
+
+    // Another person cannot take the handle of a GitHub owner QED lists, or claim its work.
+    let b = app_seeded(&db.pool, |st| {
+        st.github = Some(gh(2002, "someone", Some(1)))
+    })
+    .await;
+    let go = post(&b, "/auth/github", "", "").await;
+    let oauth = cookie(&go, "__Host-qed-oauth");
+    let state = oauth.split('=').nth(1).unwrap().to_string();
+    let back = get(
+        &b,
+        &format!("/auth/github/callback?code=good&state={state}"),
+        &oauth,
+    )
+    .await;
+    let pending = cookie(&back, "__Host-qed-pending");
+    let taken = post(
+        &b,
+        "/auth/new",
+        "handle=leanprover-community&name=X",
+        &pending,
+    )
+    .await;
+    assert_eq!(taken.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(taken.body.contains("belongs to the GitHub account"));
+    let made = post(&b, "/auth/new", "handle=someone&name=Some+One", &pending).await;
+    assert!(made.body.contains("url=/@someone"), "{}", made.body);
+    let owner = get(&b, "/@leanprover-community", "").await;
+    assert!(owner.body.contains("Unclaimed"));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn email_codes_sign_in_and_are_limited() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    let mail = Arc::new(FakeMail::default());
+    let m = mail.clone();
+    let a = app_with(&db.pool, move |st| st.mailer = Some(m as Arc<dyn Mailer>)).await;
+
+    let bad = post(&a, "/auth/email", "email=not-an-address", "").await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let sent = post(&a, "/auth/email", "email=Ada%40Example.org", "").await;
+    assert_eq!(sent.status, StatusCode::SEE_OTHER);
+    assert_eq!(sent.headers[header::LOCATION], "/auth/code");
+    let code_cookie = cookie(&sent, "__Host-qed-code");
+    assert_eq!(mail.0.lock().unwrap().last().unwrap().0, "ada@example.org");
+    let code = mail.last_code();
+
+    let page = get(&a, "/auth/code", &code_cookie).await;
+    assert!(page.body.contains("autocomplete=\"one-time-code\""));
+
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    let miss = post(&a, "/auth/code", &format!("code={wrong}"), &code_cookie).await;
+    assert_eq!(miss.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(miss.body.contains("4 tries left"));
+
+    let ok = post(&a, "/auth/code", &format!("code={code}"), &code_cookie).await;
+    assert!(ok.body.contains("url=/auth/new"), "{}", ok.body);
+    let pending = cookie(&ok, "__Host-qed-pending");
+    // A code works once.
+    let reused = post(&a, "/auth/code", &format!("code={code}"), &code_cookie).await;
+    assert_eq!(reused.status, StatusCode::BAD_REQUEST);
+
+    let made = post(&a, "/auth/new", "handle=ada&name=Ada+Lovelace", &pending).await;
+    assert!(made.body.contains("url=/@ada"), "{}", made.body);
+    let profile = get(&a, "/@ada", "").await;
+    assert!(profile.body.contains("Ada Lovelace"));
+    assert!(profile.body.contains("No verified projects yet"));
+
+    // The address now signs in to its account directly.
+    let sent = post(&a, "/auth/email", "email=ada%40example.org", "").await;
+    let code_cookie = cookie(&sent, "__Host-qed-code");
+    let ok = post(
+        &a,
+        "/auth/code",
+        &format!("code={}", mail.last_code()),
+        &code_cookie,
+    )
+    .await;
+    assert!(ok.body.contains("url=/@ada"), "{}", ok.body);
+    cookie(&ok, SESSION);
+
+    // Five codes an hour per address.
+    let mut last = StatusCode::OK;
+    for _ in 0..4 {
+        last = post(&a, "/auth/email", "email=ada%40example.org", "")
+            .await
+            .status;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    db.drop().await;
+}
