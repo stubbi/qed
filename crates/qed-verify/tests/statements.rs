@@ -91,7 +91,37 @@ fn statements_read_as_lean_prints_them() {
         ),
         ("Stmt.neg", "∀ (a : Int), -a = -a"),
         ("Stmt.le", "∀ (a : Nat), a ≤ a + 1"),
-        ("Stmt.lam", "(fun x => x + 1) 0 = 1"),
+        ("Stmt.lam", "(@fun (x : Nat) => x + 1) 0 = 1"),
+        (
+            "Stmt.lambda_shadow",
+            "(@fun (A : A) (b : A) => b) Nat 0 = 0",
+        ),
+        (
+            "Stmt.lambda_wrapped",
+            "ite True (@fun (n : Nat) => n) (@fun (n : Nat) => n) 0 = 0",
+        ),
+        (
+            "Stmt.lambda_expected",
+            "∀ (P : (∀ {α : Type}, α → α) → Prop), (P @fun (α : Type) (a : α) => a) → P @fun (α : Type) (a : α) => a",
+        ),
+        ("Stmt.lambda_nat", "Stmt.allZero @fun (x : Nat) => 0"),
+        ("Stmt.lambda_int", "Stmt.allZero @fun (x : Int) => 0"),
+        (
+            "Stmt.lambda_dep",
+            "(@fun (α : Type) (a : α) => a) Nat 0 = 0",
+        ),
+        (
+            "Stmt.lambda_implicit",
+            "(@fun (α : Type) (a : α) => a) Nat 0 = 0",
+        ),
+        (
+            "Stmt.lambda_strict",
+            "(@fun (α : Type) (a : α) => a) Nat 0 = 0",
+        ),
+        (
+            "Stmt.lambda_instance",
+            "(@fun (i : Inhabited Nat) (n : Nat) => n) = @fun (i : Inhabited Nat) (n : Nat) => n",
+        ),
         // Lean writes `∀ (x x : Nat), x = x`; QED names the inner variable apart, as Lean does
         // where both are used.
         ("Stmt.shadow", "∀ (x x_1 : Nat), x_1 = x_1"),
@@ -162,12 +192,12 @@ fn statements_read_as_lean_prints_them() {
         ),
         (
             "Stmt.fun_arg",
-            "∀ (P : (Nat → Nat) → Prop), (P fun n => n + 1) → P fun n => n + 1",
+            "∀ (P : (Nat → Nat) → Prop), (P @fun (n : Nat) => n + 1) → P @fun (n : Nat) => n + 1",
         ),
         // UX2-6: core notation.
         (
             "Stmt.ite_fun",
-            "∀ (n : Nat), (fun k => if k = 0 then 1 else k) (n + 1) = n + 1",
+            "∀ (n : Nat), (@fun (k : Nat) => if k = 0 then 1 else k) (n + 1) = n + 1",
         ),
         (
             "Stmt.dite",
