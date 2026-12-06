@@ -237,6 +237,7 @@ fn unlisted(st: &Shared, t: &TheoremDetail) -> Response {
             ),
             _ => "Its latest verification did not pass, so QED does not list it.".to_string(),
         },
+        "open" => "An open statement: its proof is sorry. Lean's kernels accept it with sorry, so the statement is well formed, but nothing proves it yet.".to_string(),
         "incomplete" => "Its proof uses sorry, so QED does not list it.".to_string(),
         "unchecked" => {
             "Fewer kernels accepted it than QED's listing rule needs, so QED does not list it."

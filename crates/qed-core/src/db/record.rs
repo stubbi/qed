@@ -269,7 +269,10 @@ pub async fn record(
     };
     let judgements: Vec<Option<listing::Judgement>> = declarations
         .iter()
-        .map(|d| (a.claim.result == RunResult::Pass).then(|| listing::judge(&d.axioms, &counted)))
+        .map(|d| {
+            (a.claim.result == RunResult::Pass)
+                .then(|| listing::judge_declaration(&d.axioms, &d.uses, &d.type_text, &counted))
+        })
         .collect();
     let ids = insert_declarations(tx, vid, declarations, &judgements).await?;
     let mut decl_ids: Vec<(&DeclarationRow, Uuid, &'static str)> = Vec::new();

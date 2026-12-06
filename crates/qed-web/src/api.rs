@@ -531,7 +531,7 @@ pub struct TheoremItem {
     pub slug: String,
     pub url: String,
     pub api_url: String,
-    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked"]))]
+    #[schemars(extend("enum" = ["verified", "conditional", "failed", "pending", "incomplete", "unchecked", "open"]))]
     pub status: String,
     /// The declaration as Lean checked it: `theorem Name binders : type`. For a disproof, the
     /// solution's theorem, which states the negation of `name`'s statement.
@@ -766,6 +766,7 @@ pub async fn theorem_json(
             ),
             _ => "QED's latest run of this theorem did not pass, so it is not listed. The run says which step failed.".to_string(),
         },
+        "open" => "An open statement: its proof is sorry. Lean's kernels accept the declaration with sorry, so the statement is well formed, but nothing proves it. QED does not count it as verified.".to_string(),
         "incomplete" => "The proof uses sorry, so QED does not list this theorem.".to_string(),
         "unchecked" => {
             "Fewer kernels accepted this theorem than QED's listing rule needs (docs/verification.md), so it is not listed. The run shows each kernel's verdict.".to_string()
@@ -1543,6 +1544,7 @@ pub fn not_listed_reason(status: &str) -> Option<&'static str> {
     match status {
         "verified" | "conditional" => None,
         "failed" => Some("A kernel rejected it, or a step of the run failed. The run says which."),
+        "open" => Some("An open statement: its proof is sorry."),
         "incomplete" => Some("The proof uses sorry."),
         "unchecked" => Some(
             "Fewer kernels accepted it than QED's listing rule needs. The run shows each kernel's verdict.",

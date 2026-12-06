@@ -83,7 +83,7 @@ impl Ask {
                 status: p
                     .status
                     .clone()
-                    .filter(|s| s == "verified" || s == "conditional"),
+                    .filter(|s| s == "verified" || s == "conditional" || s == "open"),
                 since: p
                     .since
                     .as_deref()
@@ -400,17 +400,26 @@ impl Card {
             _ => None,
         };
         let conditional = r.status == "conditional";
+        let open = r.status == "open";
         Card {
             href: util::slug_path(&r.slug),
             copy_id: format!("xn-{}", r.id.simple()),
             name_html: marked(&r.name, terms, true),
             disproof: qed_core::read::is_disproof(r.polarity.as_deref()),
             exact,
-            strip: strip_html(
-                &marks(r.kernels.as_ref().unwrap_or(&serde_json::Value::Null)),
-                false,
-            ),
-            status: if conditional {
+            // The kernels accepted an open statement with sorry; a strip of accepted squares would
+            // read as a proof.
+            strip: if open {
+                String::new()
+            } else {
+                strip_html(
+                    &marks(r.kernels.as_ref().unwrap_or(&serde_json::Value::Null)),
+                    false,
+                )
+            },
+            status: if open {
+                "Open statement"
+            } else if conditional {
                 "Conditional"
             } else {
                 "Verified"
@@ -478,7 +487,18 @@ async fn body(
     let facets = &page.facets;
     let browsing = ask.q.is_empty() && f.is_empty();
 
-    let (count_num, count_text) = if browsing {
+    let open_list = f.status.as_deref() == Some("open");
+    let (count_num, count_text) = if open_list {
+        let n = page.facets.open;
+        (
+            if n == 0 { "No".into() } else { util::n(n) },
+            format!(
+                "open {} · {} proof is sorry",
+                if n == 1 { "statement" } else { "statements" },
+                if n == 1 { "its" } else { "each" }
+            ),
+        )
+    } else if browsing {
         let week = page.facets.since[1];
         let mut text = format!(
             "verified Lean {}",
@@ -653,6 +673,12 @@ async fn body(
             facets.conditional,
             "Accepted with an extra axiom, such as the one native_decide adds.",
         ),
+        status_opt(
+            "open",
+            "Open",
+            facets.open,
+            "Its proof is sorry: a statement Lean accepts that nobody has proved. Never counted as verified.",
+        ),
     ];
     let mut ages = vec![Opt {
         label: "Any time".into(),
@@ -714,10 +740,10 @@ async fn body(
     }
     if let Some(s) = &f.status {
         chips.push(Chip {
-            label: if s == "verified" {
-                "Verified"
-            } else {
-                "Conditional"
+            label: match s.as_str() {
+                "verified" => "Verified",
+                "open" => "Open",
+                _ => "Conditional",
             }
             .into(),
             href: ask.with(|a| a.filters.status = None),
@@ -736,31 +762,32 @@ async fn body(
     }
     let clear_all = ask.with(|a| a.filters = Filters::default());
 
-    let (native, native_more) = if !ask.q.is_empty() && after.is_none() && f.fields.is_empty() {
-        let found =
-            native_search::search(&st.db, &ask.q, f.status.as_deref(), None, NATIVE).await?;
-        let more = (found.capped || found.next.is_some())
-            .then(|| format!("/search?q={}", util::q(&ask.q)));
-        (
-            found
-                .proofs
-                .into_iter()
-                .map(|p| NativeCard {
-                    href: crate::proof_graph::path(p.release_id, &p.name),
-                    name_html: marked(&p.name, &terms, true),
-                    statement: util::clip(list_statement(&p.statement), 300),
-                    project: format!("{} / {}", p.account, p.project),
-                    release: format!("/r/{}", p.release_id),
-                    date: util::day(&p.verified_at),
-                    date_iso: util::rfc3339(&p.verified_at),
-                    conditional: p.status == "conditional",
-                })
-                .collect(),
-            more,
-        )
-    } else {
-        (vec![], None)
-    };
+    let (native, native_more) =
+        if !ask.q.is_empty() && after.is_none() && f.fields.is_empty() && !open_list {
+            let found =
+                native_search::search(&st.db, &ask.q, f.status.as_deref(), None, NATIVE).await?;
+            let more = (found.capped || found.next.is_some())
+                .then(|| format!("/search?q={}", util::q(&ask.q)));
+            (
+                found
+                    .proofs
+                    .into_iter()
+                    .map(|p| NativeCard {
+                        href: crate::proof_graph::path(p.release_id, &p.name),
+                        name_html: marked(&p.name, &terms, true),
+                        statement: util::clip(list_statement(&p.statement), 300),
+                        project: format!("{} / {}", p.account, p.project),
+                        release: format!("/r/{}", p.release_id),
+                        date: util::day(&p.verified_at),
+                        date_iso: util::rfc3339(&p.verified_at),
+                        conditional: p.status == "conditional",
+                    })
+                    .collect(),
+                more,
+            )
+        } else {
+            (vec![], None)
+        };
 
     let cards: Vec<Card> = page
         .rows

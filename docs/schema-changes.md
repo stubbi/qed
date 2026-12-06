@@ -3,6 +3,13 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0005_engine_open.sql (engine, 6 Dec 2026)
+
+- `theorems.status` gains `open`: the theorem's own proof is `sorry`, its statement has none, and
+  the kernels accepted the declaration as the listing rule requires (`qed_core::listing`). Open
+  statements are never counted as verified and never indexed. Writer: worker.
+- New partial index `theorems_open` on `(last_verified_at desc, id desc)` for public open statements.
+
 ## 0108_web_explore.sql (site, 6 Dec 2026)
 
 - New table `search_salts` (`day` primary key, `salt`): one random salt per UTC day. The site
