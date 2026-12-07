@@ -39,9 +39,9 @@ pub struct KernelSpec {
     /// The step is named `kernel:<name>`.
     pub name: String,
     pub input: KernelInput,
-    /// The command. `{export}` is the export file, `{module}` one module name (a module kernel runs
-    /// once per module), `{root}` the root module of a fresh kernel, `{config}` a nanoda
-    /// configuration QED writes for the export.
+    /// The command. `{export}` is the export file, `{module}` one module name or, in the environment
+    /// replay, one root (a module kernel runs once for each), `{root}` the root module of a fresh
+    /// kernel, `{config}` a nanoda configuration QED writes for the export.
     pub argv: Vec<String>,
     /// The toolchain the binary comes from.
     pub from: String,

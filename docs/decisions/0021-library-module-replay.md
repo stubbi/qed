@@ -102,5 +102,5 @@ signing identity.
   image digest or kernel profile; and the environment's row keeps one replay, while Mathlib needs
   several steps, split by module root, to stay within the step limit. Each of these is follow-up
   work (stubbi/qed#158). Until it is done, no declaration of a run that took a library as given is
-  listed. Library environments whose kernels read exports (v4.36) check the library in each run and
-  list as before.
+  listed. A library environment whose counted kernels read exports (v4.36; none exists yet) would
+  check the library declarations each run uses, in the run, and list as usual.
