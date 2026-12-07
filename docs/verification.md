@@ -360,10 +360,10 @@ object whose run is not running then belongs to a run that ended. The staging bu
 
 ### Waiting for room
 
-The cluster's room is finite. The quota of `qed-verify` holds 8 claims and 80 GiB of memory, a run
-holds one claim and one pod at a time, and the QED Lean pool has at most four nodes. When there is
-no room, the cluster says "not now". That is no verdict and no fault, and it uses none of a job's
-attempts.
+The cluster's room is finite. The quota of `qed-verify` limits claims, pods, memory and CPU, a run
+holds one claim and one pod at a time, and the QED Lean pool has a node limit (stubbi/cloud
+`deploy/apps/qed/namespaces.yaml` and `infra/cluster.tf` have the numbers). When there is no room,
+the cluster says "not now". That is no verdict and no fault, and it uses none of a job's attempts.
 
 **What counts as no room.** The executor (`crates/qed-worker/src/kube/cluster.rs`) maps these to
 `NoRoom` (`crates/qed-worker/src/room.rs`):
@@ -386,13 +386,15 @@ cluster for nothing more (`room::Watched`). The worker records no attestation fo
 the run, puts the candidate back to `queued` with the reason `waiting for room in QED's cluster:
 <what was refused>`, and queues the job again without counting the attempt it was claimed for
 (`jobs::wait_for_room`). The job waits 30 s, then twice as long after each refusal, at most five
-minutes. A wait lasts across every run it refuses, until a run of the job ends any other way or its
-worker puts it back. It counts only the time refusals took: each refused step's own wait for room,
-and each backoff. The time a job then spends queued behind others does not count: a refused job
-queues behind the jobs that were ready before its backoff ended, as a faulted one does. A wait that
-reaches `QED_ROOM_WAIT_SECS` (six hours) ends the job `failed`, and its candidate `fault` with the
-reason `QED waited 6 hours for room in its cluster to run this: <what was refused>`. The batch
-status shows a waiting item as `queued`, with `waiting_for_room_since` and the reason.
+minutes. A wait lasts across every run it refuses, until the job ends or a run of it ends any other
+way; a trigger on `jobs` ends it then, whichever code moves the job
+(`migrations/0006_engine_room_waits.sql`). It counts only the time refusals took: each refused
+step's own wait for room, and each backoff. The time a job then spends queued behind others does not
+count: a refused job queues behind the jobs that were ready before its backoff ended, as a faulted
+one does. A wait that reaches `QED_ROOM_WAIT_SECS` (six hours) ends the job `failed`, and its
+candidate `fault` with the reason `QED waited 6 hours for room in its cluster to run this: <what was
+refused>`. The batch status shows a waiting item as `queued`, with `waiting_for_room_since` and the
+reason; a claim clears both.
 
 **Leasing only what fits.** Every ten seconds the worker reads the quotas of `qed-verify`
 (`ResourceQuota`), the run volumes, the run pods, and the runs that are running, in that order. A
@@ -410,6 +412,16 @@ counts as failed, so leasing never waits on the API server for longer. When a re
 measurement stands for a minute; after that, and when no quota limits what a run needs, leasing is
 not limited, and the wait for room still keeps refused runs from using attempts. When one run needs
 more than a quota allows at all, the room is 0, no verify job is leased, and the worker logs it.
+
+**Held back by a room of zero.** When the quotas leave room for no run, no verify job is claimed, so
+none is refused. After each measurement that finds no room, the worker marks each ready verify job
+of its classes as waiting, with the reason `waiting for room in QED's cluster: the quotas leave room
+for no run (<each resource without room>)` (`jobs::hold_for_room`). While no verify job runs
+anywhere, the room is held by something other than QED's own runs: stuck volumes, other pods, or a
+quota smaller than one run. That time counts toward each job's wait (`room_held_at`), and a job
+whose wait reaches `QED_ROOM_WAIT_SECS` ends as a refused one does. While a verify job runs, the
+queued jobs wait behind QED's own runs: they show the wait, and the time does not count. When the
+room is no longer zero, the time held so far is kept and no more counts.
 
 **When the worker stops.** On SIGTERM or SIGINT the worker stops leasing and gives its running jobs
 `QED_SHUTDOWN_GRACE_SECS` to end. Then it aborts the rest and puts their jobs back without using
