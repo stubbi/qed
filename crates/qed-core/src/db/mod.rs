@@ -16,6 +16,8 @@ pub mod native;
 pub mod native_graph;
 pub mod record;
 pub mod registry;
+#[cfg(test)]
+mod roles;
 pub mod runs;
 pub mod settings;
 pub mod signin;
@@ -49,6 +51,81 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
     m.set_ignore_missing(true);
     m.run(pool).await?;
     Ok(())
+}
+
+/// How often [`wait_for_schema`] looks again.
+const SCHEMA_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The versions of the migrations this binary embeds.
+fn embedded_versions() -> Vec<i64> {
+    sqlx::migrate!("../../migrations")
+        .iter()
+        .filter(|m| !m.migration_type.is_down_migration())
+        .map(|m| m.version)
+        .collect()
+}
+
+/// The versions in `want` that are not in `applied`, in order.
+fn missing_versions(want: &[i64], applied: &[i64]) -> Vec<i64> {
+    let applied: std::collections::HashSet<i64> = applied.iter().copied().collect();
+    want.iter()
+        .copied()
+        .filter(|v| !applied.contains(v))
+        .collect()
+}
+
+/// The versions recorded as applied. A database that was never migrated has no table yet.
+async fn applied_versions(pool: &PgPool) -> anyhow::Result<Vec<i64>> {
+    match sqlx::query_scalar("select version from _sqlx_migrations where success")
+        .fetch_all(pool)
+        .await
+    {
+        Ok(v) => Ok(v),
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42P01") => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Wait until every migration this binary embeds is recorded as applied. Services do not migrate:
+/// `qed-worker migrate` does, as the database owner (docs/decisions/0016-database-roles.md). A
+/// schema newer than the binary is fine, since a rollback runs an older binary on it (see
+/// [`migrate`]). Looks every 2 seconds; after `max_wait` the error names the missing versions.
+pub async fn wait_for_schema(pool: &PgPool, max_wait: std::time::Duration) -> anyhow::Result<()> {
+    wait_for_versions(pool, &embedded_versions(), max_wait, SCHEMA_POLL).await
+}
+
+async fn wait_for_versions(
+    pool: &PgPool,
+    want: &[i64],
+    max_wait: std::time::Duration,
+    poll: std::time::Duration,
+) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    let mut logged = false;
+    loop {
+        let missing = applied_versions(pool)
+            .await
+            .map(|applied| missing_versions(want, &applied));
+        let why = match missing {
+            Ok(m) if m.is_empty() => return Ok(()),
+            Ok(m) => format!(
+                "the database lacks migrations {}",
+                m.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")
+            ),
+            Err(e) => format!("reading the applied migrations failed: {e:#}"),
+        };
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!(
+                "{why}, after waiting {} s. Run `qed-worker migrate` with the database owner's credentials, then start again",
+                max_wait.as_secs()
+            );
+        }
+        if !logged {
+            tracing::info!(%why, "waiting for qed-worker migrate");
+            logged = true;
+        }
+        tokio::time::sleep(poll).await;
+    }
 }
 
 /// The advisory lock that serializes [`create_trgm`]; the test set-ups of qed-doi and qed-review
@@ -85,6 +162,15 @@ pub(crate) mod testdb {
 
     /// A pool on a fresh schema of the database at `url`, with every migration applied.
     pub async fn pool_at(url: &str) -> PgPool {
+        let pool = bare_pool_at(url).await;
+        migrate(&pool)
+            .await
+            .expect("the migrations apply to a fresh schema");
+        pool
+    }
+
+    /// A pool on a fresh schema of the database at `url`, with no migration applied.
+    pub async fn bare_pool_at(url: &str) -> PgPool {
         let admin = connect(url, 2, 60_000)
             .await
             .expect("DATABASE_URL is set, so the database must answer");
@@ -99,13 +185,86 @@ pub(crate) mod testdb {
         } else {
             format!("{url}?options=-csearch_path%3D{schema},public")
         };
-        let pool = connect(&url2, 4, 60_000)
+        connect(&url2, 4, 60_000)
             .await
-            .expect("connect to the test's schema");
-        migrate(&pool)
+            .expect("connect to the test's schema")
+    }
+
+    #[test]
+    fn missing_versions_are_those_not_applied_in_order() {
+        assert_eq!(
+            missing_versions(&[1, 2, 101, 301], &[301, 1, 99999]),
+            [2, 101]
+        );
+        assert!(missing_versions(&[1, 2], &[2, 1, 3]).is_empty());
+        let embedded = embedded_versions();
+        assert!(embedded.contains(&1) && embedded.contains(&401));
+    }
+
+    /// A service waits for `qed-worker migrate` and, when the wait is over, names what is missing
+    /// and what to run.
+    #[tokio::test]
+    async fn the_schema_is_ready_once_every_embedded_migration_is_applied() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let pool = bare_pool_at(&url).await;
+        let e = wait_for_schema(&pool, std::time::Duration::ZERO)
             .await
-            .expect("the migrations apply to a fresh schema");
-        pool
+            .expect_err("a database never migrated is not ready");
+        let msg = format!("{e:#}");
+        assert!(
+            msg.contains("lacks migrations 1, 2, 3, 4, 5, 101")
+                && msg.contains("qed-worker migrate"),
+            "{msg}"
+        );
+
+        migrate(&pool).await.unwrap();
+        wait_for_schema(&pool, std::time::Duration::ZERO)
+            .await
+            .expect("a migrated database is ready");
+
+        sqlx::query("update _sqlx_migrations set success = false where version = 401")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let e = wait_for_schema(&pool, std::time::Duration::ZERO)
+            .await
+            .expect_err("a failed migration is missing");
+        assert!(format!("{e:#}").contains("lacks migrations 401,"), "{e:#}");
+
+        // It is ready as soon as the migration is recorded, within one poll.
+        let waiting = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                wait_for_versions(
+                    &pool,
+                    &embedded_versions(),
+                    std::time::Duration::from_secs(30),
+                    std::time::Duration::from_millis(50),
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        sqlx::query("update _sqlx_migrations set success = true where version = 401")
+            .execute(&pool)
+            .await
+            .unwrap();
+        waiting.await.unwrap().expect("ready once 401 is applied");
+
+        // A newer schema, as after a rollback, is ready too.
+        sqlx::query(
+            "insert into _sqlx_migrations (version, description, success, checksum, execution_time)
+             values (99999, 'a later release', true, '\\x00', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        wait_for_schema(&pool, std::time::Duration::ZERO)
+            .await
+            .expect("a newer schema is ready");
     }
 
     /// Tests set up their schemas in parallel, the first ones on a database that has no pg_trgm

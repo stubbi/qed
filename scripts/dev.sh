@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build and run the site on 127.0.0.1:8791 against the development database.
-# `scripts/dev.sh seed` first replaces the data with the development fixtures.
+# `scripts/dev.sh seed` first applies the migrations and replaces the data with the development
+# fixtures. Without it the site waits for a migrated database: run `qed-worker migrate` first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export DATABASE_URL=${DATABASE_URL:-postgres://qed@localhost/qed_web?host=/tmp/qed-dev-db-$(id -u)&port=5434}

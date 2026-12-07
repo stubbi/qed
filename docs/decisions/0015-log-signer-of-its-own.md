@@ -42,8 +42,8 @@ the signer.
   share one database role, a compromised worker can delete heads and rewrite `log_entries`, and
   the signer would then sign a chain that does not extend what it signed before. Heads already
   anchored in Rekor would contradict that chain in public, so the rewrite is visible, not
-  prevented. Separate roles, with the worker unable to change `log_heads`, `log_head_anchors`,
-  `signing_keys` or existing `log_entries` (stubbi/qed#132), close this, and come next.
+  prevented. ADR 0016 closes this: the worker's database role may not change `log_heads`,
+  `log_head_anchors`, `signing_keys` or existing `log_entries` (stubbi/qed#132).
 - The worker still writes verifications and appends them to the log, as its job requires. A
   compromised worker can append a fabricated record, and the signer seals it with the rest.
   Witnesses who reproduce runs remain the check on a record's content.

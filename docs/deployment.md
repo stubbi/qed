@@ -58,6 +58,16 @@ Measure a later web change from PR push, main merge, signed image and receiving 
 to `/api/v1/version` on qed.so. Report those intervals separately. Five minutes is a
 target until an observed release meets it.
 
+## Migrations
+
+Only `qed-worker migrate` changes the schema. The deployment repository runs it as a Job with the
+database owner's credential before a release's pods start. The site, the worker and the signer
+connect with logins of their own that may not migrate
+([ADR 0016](decisions/0016-database-roles.md)). Each waits up to 90 seconds at start for every
+migration its binary embeds, then stops with an error that names the missing versions. Until
+the Job has run, new pods do not become ready and a rolling update keeps the old ones serving.
+Migrations are additive, so the old pods keep working on the new schema.
+
 ## Rolling back
 
 Revert the application change through a pull request for a new release. To restore a

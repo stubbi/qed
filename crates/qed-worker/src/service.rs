@@ -8,15 +8,17 @@ use qed_worker::{app, config, metrics, signer, trust};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+/// How long the worker waits for `qed-worker migrate` at start.
+const SCHEMA_WAIT: Duration = Duration::from_secs(90);
+
 pub async fn run(config: config::Config, serve: bool) -> anyhow::Result<()> {
     let mut shutdown = Shutdown::listen()?;
     let startup = async {
-        if serve {
-            // The long-running worker applies migrations before it takes jobs.
-            let pool = qed_core::db::connect(&config.database_url, 2, 600_000).await?;
-            qed_core::db::migrate(&pool).await?;
-            pool.close().await;
-        }
+        // `qed-worker migrate` applies the migrations as the owner; the worker's own role may not
+        // (docs/decisions/0016-database-roles.md). It waits for them before it takes jobs.
+        let pool = qed_core::db::connect(&config.database_url, 2, 120_000).await?;
+        qed_core::db::wait_for_schema(&pool, SCHEMA_WAIT).await?;
+        pool.close().await;
         let app = Arc::new(app::App::new(config).await?);
         let trust = Arc::new(trust::Trust::from_env(&app.pool)?);
         Ok::<_, anyhow::Error>((app, trust))
