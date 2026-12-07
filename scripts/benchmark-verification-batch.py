@@ -12,6 +12,7 @@ import hashlib
 import math
 import re
 import statistics
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -148,7 +149,8 @@ def validate_evidence(row, item, value):
     if item["verdict"] == "pass" and claim.get("theorem") != candidate:
         raise RuntimeError("sealed result theorem differs from the requested comparison")
     return {"verification_id": value["verification_id"], "attestation_sha256": value["attestation_sha256"],
-            "environment_qualified": qualified}
+            "environment_qualified": qualified, "images": env.get("images", {}),
+            "verifier_sha256": env.get("verifier_sha256"), "kernel_profile": env.get("kernel_profile")}
 
 
 MAX_BATCH_ITEMS = 100
@@ -193,7 +195,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def request(opener, origin, token, path, body=None):
+def request(opener, origin, token, path, body=None, timeout=60):
     headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
     data = None
     if body is not None:
@@ -201,7 +203,7 @@ def request(opener, origin, token, path, body=None):
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(origin + "/api/v1/" + path, data=data, headers=headers)
     try:
-        with opener.open(req, timeout=60) as response:
+        with opener.open(req, timeout=timeout) as response:
             return response.status, json.load(response)
     except urllib.error.HTTPError as error:
         if error.code == 429:
@@ -213,6 +215,21 @@ def request(opener, origin, token, path, body=None):
                 return 429, {"retry_after": delay}
             return 429, {"retry_after": 2.0}
         raise RuntimeError(f"QED HTTP {error.code} for {path}") from None
+
+
+def retry_request(opener, origin, token, path, deadline, body=None, request_fn=request):
+    """All phases honor Retry-After and the global monotonic deadline."""
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"benchmark deadline reached during {path}")
+        code, value = request_fn(opener, origin, token, path, body, timeout=min(60, remaining))
+        if code != 429:
+            return code, value
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"benchmark deadline reached during {path}")
+        time.sleep(min(value["retry_after"], remaining))
 
 
 def observe_finished(status, observed, elapsed):
@@ -233,7 +250,8 @@ def compare(baseline, status, evidence, observed=None, submitted=None):
         sealed = evidence.get(item["id"])
         comparable = (source["verdict"] in ("pass", "fail") and item["verdict"] in ("pass", "fail")
                       and matches and sealed is not None and sealed["environment_qualified"])
-        rows.append({"key": item["key"], "source": source, "qed": item,
+        rows.append({"key": item["key"], "batch_id": item.get("batch_id"), "item_id": item["id"],
+                     "source": source, "qed": item,
                      "evidence": sealed, "verdict_matches": matches, "comparable": comparable,
                      "github_queue_seconds": seconds(source["created_at"], source["started_at"]),
                      "github_execution_seconds": seconds(source["started_at"], source["finished_at"]),
@@ -252,6 +270,100 @@ def compare(baseline, status, evidence, observed=None, submitted=None):
             field: summarize([row[field] for row in rows if row["comparable"]]) for field in fields
         },
     }
+
+
+def run_benchmark(opener, origin, token, baseline, by_key, parts, poll_interval, timeout,
+                  out_path, request_fn=request):
+    began = time.monotonic()
+    deadline = began + timeout
+    statuses, identities, observed, submitted, submissions = {}, {}, {}, {}, []
+    evidence, terminal = {}, []
+    stage = "submission"
+    try:
+        for part in parts:
+            part_start = time.monotonic() - began
+            code, status = retry_request(opener, origin, token, "verification-batches",
+                                         deadline, part, request_fn)
+            submit_end = time.monotonic() - began
+            if code != 202:
+                raise RuntimeError("a fresh accepted batch is required; do not measure a replayed request")
+            batch_id = status["id"]
+            if batch_id in statuses:
+                raise RuntimeError("duplicate accepted batch identity")
+            statuses[batch_id] = status
+            ids = {item["key"]: item["id"] for item in status["items"]}
+            if (len(status["items"]) != len(part["items"]) or len(ids) != len(part["items"])
+                    or set(ids) != {item["key"] for item in part["items"]}):
+                raise RuntimeError("QED accepted a different set of benchmark items")
+            identities[batch_id] = ids
+            for item_id in ids.values():
+                if item_id in submitted:
+                    raise RuntimeError("duplicate item identity across batches")
+                submitted[item_id] = part_start
+            observe_finished(status, observed, submit_end)
+            submissions.append({"id": batch_id, "items": len(ids), "submit_started_seconds": part_start,
+                                "submit_roundtrip_seconds": submit_end - part_start})
+            print(f"Accepted batch {batch_id} ({len(ids)} items) after {submit_end - part_start:.3f} s", flush=True)
+        submission_burst_seconds = time.monotonic() - began
+        stage = "polling"
+        while len(observed) != len(by_key):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("batch burst is not complete")
+            time.sleep(min(poll_interval, remaining))
+            for batch_id, status in list(statuses.items()):
+                if all(item["state"] == "finished" for item in status["items"]):
+                    continue
+                code, response = retry_request(opener, origin, token,
+                                               "verification-batches/" + batch_id, deadline,
+                                               request_fn=request_fn)
+                if code != 200 or response["id"] != batch_id or (
+                        len(response["items"]) != len(identities[batch_id]) or
+                        {item["key"]: item["id"] for item in response["items"]} != identities[batch_id]):
+                    raise RuntimeError("QED status changed the accepted item identities")
+                statuses[batch_id] = response
+                observe_finished(response, observed, time.monotonic() - began)
+        final_time = time.monotonic() - began
+        stage = "evidence"
+        for batch_id, status in statuses.items():
+            for item in status["items"]:
+                terminal.append({**item, "batch_id": batch_id})
+                if item["verdict"] in ("pass", "fail") and not item.get("verification_id"):
+                    raise RuntimeError("terminal mathematical verdict lacks its evidence")
+                if item.get("verification_id"):
+                    path = f"verification-batches/{batch_id}/items/{item['id']}/verification"
+                    code, value = retry_request(opener, origin, token, path, deadline, request_fn=request_fn)
+                    if code != 200:
+                        raise RuntimeError("could not confirm the benchmark run's sealed evidence")
+                    evidence[item["id"]] = dict(validate_evidence(by_key[item["key"]], item, value),
+                                                batch_id=batch_id, item_id=item["id"])
+        if len(terminal) != len(by_key) or {item["key"] for item in terminal} != set(by_key):
+            raise RuntimeError("QED returned a different set of benchmark items")
+        evidence_time = time.monotonic() - began
+        rows, summary = compare(by_key, {"items": terminal}, evidence, observed, submitted)
+        return {"batch_ids": list(statuses), "server": origin, "observed_batch_seconds": final_time,
+                "submissions": submissions, "submission_burst_seconds": submission_burst_seconds,
+                "evidence_collection_seconds": evidence_time - final_time,
+                "all_evidence_observed_seconds": evidence_time,
+                "poll_interval_seconds": poll_interval,
+                "source_cohort_count": len(baseline), "paired_count": len(rows),
+                "comparable_count": sum(r["comparable"] for r in rows),
+                "qed_fault_count": sum(r["qed"]["verdict"] == "fault" for r in rows),
+                "incompatible": [row for row in baseline if row["equivalence"] == "incompatible"],
+                "verdict_matches": sum(r["verdict_matches"] for r in rows),
+                "sealed_evidence_count": len(evidence), "summary": summary, "rows": rows}
+    except Exception as error:
+        partial = out_path.with_name(out_path.name + ".incomplete.json")
+        try:
+            with partial.open("x") as f:
+                json.dump({"incomplete": True, "phase": stage, "error_type": type(error).__name__,
+                           "elapsed_seconds": time.monotonic() - began, "submissions": submissions,
+                           "observed": observed, "submitted": submitted, "statuses": statuses,
+                           "evidence": evidence}, f, indent=2)
+            print(f"Retained incomplete benchmark state in {partial}", file=sys.stderr)
+        except OSError:
+            print(f"Could not preserve incomplete benchmark state in {partial}", file=sys.stderr)
+        raise
 
 
 def main():
@@ -282,81 +394,8 @@ def main():
         parser.error("use a scoped verification-client credential")
     parts = partition_batch(batch)
     opener = urllib.request.build_opener(NoRedirect())
-    began = time.monotonic()
-    statuses, identities, observed, submitted, submissions = {}, {}, {}, {}, []
-    for part in parts:
-        part_start = time.monotonic() - began
-        while True:
-            if time.monotonic() - began >= args.timeout:
-                raise TimeoutError("submission deadline reached; no comparison is reported")
-            code, status = request(opener, origin, token, "verification-batches", part)
-            if code != 429:
-                break
-            time.sleep(min(status["retry_after"], args.timeout))
-        submit_end = time.monotonic() - began
-        if code != 202:
-            raise RuntimeError("a fresh accepted batch is required; do not measure a replayed request")
-        batch_id = status["id"]
-        ids = {item["key"]: item["id"] for item in status["items"]}
-        if batch_id in statuses or len(ids) != len(part["items"]) or set(ids) != {item["key"] for item in part["items"]}:
-            raise RuntimeError("QED accepted a different set of benchmark items")
-        statuses[batch_id], identities[batch_id] = status, ids
-        for item_id in ids.values():
-            if item_id in submitted:
-                raise RuntimeError("duplicate item identity across batches")
-            submitted[item_id] = part_start
-        observe_finished(status, observed, submit_end)
-        submissions.append({"id": batch_id, "items": len(ids), "submit_started_seconds": part_start,
-                            "submit_roundtrip_seconds": submit_end - part_start})
-        print(f"Accepted batch {batch_id} ({len(ids)} items) after {submit_end - part_start:.3f} s", flush=True)
-    submission_burst_seconds = time.monotonic() - began
-    while len(observed) != len(by_key):
-        if time.monotonic() - began >= args.timeout:
-            partial = args.out.with_name(args.out.name + ".incomplete.json")
-            with partial.open("x") as f:
-                json.dump({"incomplete": True, "submissions": submissions,
-                           "observed": observed, "statuses": statuses}, f, indent=2)
-            raise TimeoutError(f"batch burst is not complete; retained partial status in {partial}")
-        time.sleep(args.poll_interval_seconds)
-        for batch_id, status in list(statuses.items()):
-            if all(item["state"] == "finished" for item in status["items"]):
-                continue
-            code, response = request(opener, origin, token, "verification-batches/" + batch_id)
-            if code == 429:
-                time.sleep(min(response["retry_after"], args.timeout))
-                continue
-            if response["id"] != batch_id or {item["key"]: item["id"] for item in response["items"]} != identities[batch_id]:
-                raise RuntimeError("QED status changed the accepted item identities")
-            statuses[batch_id] = response
-            observe_finished(response, observed, time.monotonic() - began)
-    final_time = time.monotonic() - began
-    evidence, terminal = {}, []
-    for batch_id, status in statuses.items():
-        for item in status["items"]:
-            terminal.append(item)
-            if item["verdict"] in ("pass", "fail") and not item.get("verification_id"):
-                raise RuntimeError("terminal mathematical verdict lacks its evidence")
-            if item.get("verification_id"):
-                path = f"verification-batches/{batch_id}/items/{item['id']}/verification"
-                code, value = request(opener, origin, token, path)
-                if code != 200:
-                    raise RuntimeError("could not confirm the benchmark run's sealed evidence")
-                evidence[item["id"]] = validate_evidence(by_key[item["key"]], item, value)
-    if len(terminal) != len(by_key) or {item["key"] for item in terminal} != set(by_key):
-        raise RuntimeError("QED returned a different set of benchmark items")
-    evidence_time = time.monotonic() - began
-    rows, summary = compare(by_key, {"items": terminal}, evidence, observed, submitted)
-    output = {"batch_ids": list(statuses), "server": origin, "observed_batch_seconds": final_time,
-              "submissions": submissions, "submission_burst_seconds": submission_burst_seconds,
-              "evidence_collection_seconds": evidence_time - final_time,
-              "all_evidence_observed_seconds": evidence_time,
-              "poll_interval_seconds": args.poll_interval_seconds,
-              "source_cohort_count": len(baseline), "paired_count": len(rows),
-              "comparable_count": sum(r["comparable"] for r in rows),
-              "qed_fault_count": sum(r["qed"]["verdict"] == "fault" for r in rows),
-              "incompatible": [row for row in baseline if row["equivalence"] == "incompatible"],
-              "verdict_matches": sum(r["verdict_matches"] for r in rows),
-              "sealed_evidence_count": len(evidence), "summary": summary, "rows": rows}
+    output = run_benchmark(opener, origin, token, baseline, by_key, parts,
+                           args.poll_interval_seconds, args.timeout, args.out)
     with args.out.open("x") as f:
         json.dump(output, f, indent=2)
         f.write("\n")
