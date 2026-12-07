@@ -101,8 +101,8 @@ pub async fn claim(
 pub const CLAIM_LOCK: &str = "qed:claim-verify";
 
 /// [`claim`], taking a `verify` job only while fewer than `verify_budget` verify jobs run, across
-/// all workers. Each run holds one volume, so the budget is what the cluster's claim quota leaves
-/// for runs. `None` sets no budget. Other kinds are claimed either way.
+/// all workers: the room the cluster's quotas leave for runs. `None` sets no budget. Other kinds
+/// are claimed either way.
 pub async fn claim_within(
     pool: &PgPool,
     worker: &str,
@@ -223,7 +223,7 @@ pub async fn retry_fault<'e, E: sqlx::PgExecutor<'e>>(
                 then now() + make_interval(secs => least(3600, 30 * power(2, greatest(attempts, 1) - 1)))
                 else run_after end,
             finished_at = case when attempts < max_attempts then null else now() end,
-            waiting_since = null, room_waits = 0,
+            waiting_since = null, room_waits = 0, room_waited_secs = 0,
             locked_by = null, lease_expires_at = null, last_error = $3, updated_at = now()
          where id = $1 and locked_by = $2 and state = 'running'",
     )
@@ -281,8 +281,8 @@ pub async fn fail(pool: &PgPool, id: Uuid, worker: &str, error: &str) -> anyhow:
     } else {
         sqlx::query(
             "update jobs set state = 'queued', last_error = $2, locked_by = null, lease_expires_at = null,
-                    run_after = now() + make_interval(secs => $3), waiting_since = null, room_waits = 0,
-                    updated_at = now()
+                    run_after = now() + make_interval(secs => $3),
+                    waiting_since = null, room_waits = 0, room_waited_secs = 0, updated_at = now()
              where id = $1",
         )
         .bind(id)
@@ -309,7 +309,8 @@ pub async fn release_expired(pool: &PgPool) -> anyhow::Result<u64> {
             update jobs set state = case when attempts >= max_attempts then 'failed' else 'queued' end,
                    last_error = 'the worker stopped renewing its lease', locked_by = null, lease_expires_at = null,
                    finished_at = case when attempts >= max_attempts then now() else null end,
-                   waiting_since = null, room_waits = 0, run_after = now(), updated_at = now()
+                   waiting_since = null, room_waits = 0, room_waited_secs = 0,
+                   run_after = now(), updated_at = now()
             where state = 'running' and lease_expires_at < now()
             returning id, state, payload
          ), left_behind as (
@@ -344,19 +345,21 @@ pub enum RoomWait {
     Ended,
 }
 
-/// Put back a job whose run the cluster had no room for; `why` says what it refused. Nothing was
-/// judged, so the attempt the job was claimed for does not count. The run is abandoned and the
-/// candidate queued again. The job waits 30 s, then twice as long after each refusal, at most
-/// 5 minutes.
+/// Put back a job whose run the cluster had no room for; `why` says what it refused, and the
+/// refused step waited `refused_secs` for room. Nothing was judged, so the attempt the job was
+/// claimed for does not count. The run is abandoned and the candidate queued again. The job waits
+/// 30 s, then twice as long after each refusal, at most 5 minutes.
 ///
-/// A wait starts at its first refusal and lasts until a run of the job ends any other way, however
-/// many runs it refuses on the way. Once it has lasted `limit_secs`, the job ends `failed` and its
+/// A wait counts only the time refusals took: each refused step's own wait and each backoff, never
+/// the time the job then spends queued behind others. It lasts until a run of the job ends any
+/// other way or the job is put back. Once it reaches `limit_secs`, the job ends `failed` and its
 /// candidate `fault`, with the reason. Returns `None` when the lease was lost.
 pub async fn wait_for_room(
     pool: &PgPool,
     id: Uuid,
     worker: &str,
     why: &str,
+    refused_secs: i64,
     limit_secs: i64,
 ) -> anyhow::Result<Option<RoomWait>> {
     let why: String = why.chars().take(3800).collect();
@@ -370,17 +373,17 @@ pub async fn wait_for_room(
             update jobs j set
                 state = case when w.ended then 'failed' else 'queued' end,
                 attempts = greatest(j.attempts - 1, 0),
-                waiting_since = w.since,
-                room_waits = w.waits + 1,
-                run_after = now() + make_interval(secs => least(300, 30 * power(2, least(w.waits, 4)))),
+                waiting_since = coalesce(j.waiting_since, now()),
+                room_waits = j.room_waits + 1,
+                room_waited_secs = w.waited + case when w.ended then 0 else w.backoff end,
+                run_after = now() + make_interval(secs => w.backoff),
                 finished_at = case when w.ended then now() end,
-                last_error = case when w.ended then $5 else $4 end,
+                last_error = case when w.ended then $6 else $5 end,
                 locked_by = null, lease_expires_at = null, updated_at = now()
             from (
-                select id, since, since <= now() - make_interval(secs => $3) as ended,
-                       room_waits as waits
-                from jobs, lateral (select coalesce(waiting_since, now()) as since) started
-                where id = $1
+                select id, room_waited_secs + $3 as waited, room_waited_secs + $3 >= $4 as ended,
+                       least(300, 30 * power(2, least(room_waits, 4)))::bigint as backoff
+                from jobs where id = $1
             ) w
             where j.id = w.id and j.locked_by = $2 and j.state = 'running'
             returning j.id, j.state, j.payload, j.run_after
@@ -391,7 +394,7 @@ pub async fn wait_for_room(
          ), candidate as (
             update candidates c set
                state = case when n.state = 'failed' then 'fault' else 'queued' end,
-               reason = case when n.state = 'failed' then $5 else $4 end, updated_at = now()
+               reason = case when n.state = 'failed' then $6 else $5 end, updated_at = now()
             from next n
             where c.id::text = n.payload->>'candidate' and c.state in ('queued', 'running')
               and c.input_generation::text = coalesce(n.payload->>'input_generation', '0')
@@ -401,7 +404,8 @@ pub async fn wait_for_room(
     )
     .bind(id)
     .bind(worker)
-    .bind(limit_secs as f64)
+    .bind(refused_secs.max(0))
+    .bind(limit_secs)
     .bind(&waiting)
     .bind(&ended)
     .fetch_optional(pool)
@@ -429,7 +433,7 @@ pub async fn release_held(pool: &PgPool, worker: &str, why: &str) -> anyhow::Res
     let n: i64 = sqlx::query_scalar(
         "with released as (
             update jobs set state = 'queued', attempts = greatest(attempts - 1, 0), run_after = now(),
-                   waiting_since = null, room_waits = 0,
+                   waiting_since = null, room_waits = 0, room_waited_secs = 0,
                    locked_by = null, lease_expires_at = null, last_error = $2, updated_at = now()
             where locked_by = $1 and state = 'running'
             returning id, payload
@@ -457,14 +461,13 @@ pub async fn release_held(pool: &PgPool, worker: &str, why: &str) -> anyhow::Res
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
 pub struct RoomWaits {
     pub waiting: i64,
-    /// How long the oldest of those waits has lasted; 0 when none waits.
-    pub oldest_seconds: i64,
+    /// The longest of their waits, counting only the time refusals took; 0 when none waits.
+    pub longest_seconds: i64,
 }
 
 pub async fn room_waits(pool: &PgPool, classes: &[String]) -> Result<RoomWaits, sqlx::Error> {
     sqlx::query_as(
-        "select count(*) as waiting,
-                coalesce(floor(extract(epoch from now() - min(waiting_since))), 0)::bigint as oldest_seconds
+        "select count(*) as waiting, coalesce(max(room_waited_secs), 0)::bigint as longest_seconds
          from jobs where state = 'queued' and waiting_since is not null and cost_class = any($1)",
     )
     .bind(classes)
@@ -925,7 +928,9 @@ mod tests {
             crate::db::runs::create_run(&pool, run, Some(c), Some(id), "pair", "qed", "e")
                 .await
                 .unwrap();
-            let waited = wait_for_room(&pool, id, "w", QUOTA, limit).await.unwrap();
+            let waited = wait_for_room(&pool, id, "w", QUOTA, 0, limit)
+                .await
+                .unwrap();
             let Some(RoomWait::Queued { after_secs }) = waited else {
                 panic!("{waited:?}")
             };
@@ -964,7 +969,14 @@ mod tests {
         }
         assert_eq!(backoffs, vec![30, 60, 120, 240]);
         let waits = room_waits(&pool, &classes).await.unwrap();
-        assert_eq!(waits.waiting, 1);
+        assert_eq!(
+            waits,
+            RoomWaits {
+                waiting: 1,
+                longest_seconds: 450
+            },
+            "the backoffs"
+        );
         assert!(room_waits(&pool, &["S".into()]).await.unwrap() == RoomWaits::default());
 
         // However many runs it refuses, a wait keeps its start, so the limit bounds all of it.
@@ -980,25 +992,38 @@ mod tests {
         let first = since(pool.clone()).await;
         claim(&pool, "w", &kinds, &classes, 60).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        let again = wait_for_room(&pool, id, "w", QUOTA, limit).await.unwrap();
+        let again = wait_for_room(&pool, id, "w", QUOTA, 5, limit)
+            .await
+            .unwrap();
         assert_eq!(again, Some(RoomWait::Queued { after_secs: 300 }));
         assert_eq!(since(pool.clone()).await, first);
+        let waits = room_waits(&pool, &classes).await.unwrap();
+        assert_eq!(
+            waits.longest_seconds,
+            450 + 5 + 300,
+            "the refused step's wait counts"
+        );
 
-        // A wait past the limit ends the job, and the candidate says why.
-        sqlx::query("update jobs set waiting_since = now() - interval '7 hours' where id = $1")
+        // A wait that reaches the limit ends the job, and the candidate says why.
+        sqlx::query("update jobs set room_waited_secs = $2 - 10 where id = $1")
             .bind(id)
+            .bind(limit)
             .execute(&pool)
             .await
             .unwrap();
         ready(&pool, id).await;
         claim(&pool, "w", &kinds, &classes, 60).await.unwrap();
         assert_eq!(
-            wait_for_room(&pool, id, "w2", QUOTA, limit).await.unwrap(),
+            wait_for_room(&pool, id, "w2", QUOTA, 20, limit)
+                .await
+                .unwrap(),
             None,
             "a worker that lost the lease writes nothing"
         );
         assert_eq!(
-            wait_for_room(&pool, id, "w", QUOTA, limit).await.unwrap(),
+            wait_for_room(&pool, id, "w", QUOTA, 20, limit)
+                .await
+                .unwrap(),
             Some(RoomWait::Ended)
         );
         let (state, attempts, _, _) = job_row(&pool, id).await;
@@ -1030,8 +1055,8 @@ mod tests {
         let (kinds, classes) = (vec!["verify".to_string()], vec!["M".to_string()]);
         let (kinds, classes) = (&kinds, &classes);
         let wait = |pool: PgPool| async move {
-            sqlx::query_as::<_, (Option<chrono::DateTime<Utc>>, i32)>(
-                "select waiting_since, room_waits from jobs where id = $1",
+            sqlx::query_as::<_, (Option<chrono::DateTime<Utc>>, i32, i64)>(
+                "select waiting_since, room_waits, room_waited_secs from jobs where id = $1",
             )
             .bind(id)
             .fetch_one(&pool)
@@ -1044,7 +1069,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            wait_for_room(&pool, id, "w", QUOTA, 3600)
+            wait_for_room(&pool, id, "w", QUOTA, 5, 3600)
                 .await
                 .unwrap()
                 .unwrap();
@@ -1062,20 +1087,20 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert_eq!(wait(pool.clone()).await, (None, 0), "retry_fault");
+        assert_eq!(wait(pool.clone()).await, (None, 0, 0), "retry_fault");
         assert_eq!(job_row(&pool, id).await.1, 1, "the fault was an attempt");
 
         refuse(pool.clone()).await;
         fail(&pool, id, "w", "the store did not answer")
             .await
             .unwrap();
-        assert_eq!(wait(pool.clone()).await, (None, 0), "fail");
+        assert_eq!(wait(pool.clone()).await, (None, 0, 0), "fail");
 
         refuse(pool.clone()).await;
         release_held(&pool, "w", "the worker stopped")
             .await
             .unwrap();
-        assert_eq!(wait(pool.clone()).await, (None, 0), "release_held");
+        assert_eq!(wait(pool.clone()).await, (None, 0, 0), "release_held");
 
         refuse(pool.clone()).await;
         sqlx::query("update jobs set lease_expires_at = now() - interval '1 second' where id = $1")
@@ -1084,7 +1109,53 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(release_expired(&pool).await.unwrap(), 1);
-        assert_eq!(wait(pool.clone()).await, (None, 0), "release_expired");
+        assert_eq!(wait(pool.clone()).await, (None, 0, 0), "release_expired");
+    }
+
+    /// A refused job queues behind the jobs that were ready before its backoff ended, as a faulted
+    /// one does. That queue time is no wait for room: only refusals count toward the limit and the
+    /// metric, so a job refused twice behind a backlog of hours does not end "after 6 hours".
+    #[tokio::test]
+    async fn time_queued_behind_others_is_no_wait_for_room() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let jobs = verify_jobs(&pool, &["first", "second", "third"]).await;
+        let ids: Vec<Uuid> = jobs.iter().map(|(_, j)| *j).collect();
+        let (kinds, classes) = (vec!["verify".to_string()], vec!["M".to_string()]);
+        let limit = 6 * 3600;
+        let take = || async {
+            claim(&pool, "w", &kinds, &classes, 60)
+                .await
+                .unwrap()
+                .unwrap()
+                .id
+        };
+        assert_eq!(take().await, ids[0]);
+        wait_for_room(&pool, ids[0], "w", QUOTA, 2, limit)
+            .await
+            .unwrap()
+            .unwrap();
+        ready(&pool, ids[0]).await;
+        assert_eq!(
+            [take().await, take().await, take().await],
+            [ids[1], ids[2], ids[0]]
+        );
+        // Seven hours in the queue since the first refusal.
+        sqlx::query(
+            "update jobs set waiting_since = waiting_since - interval '7 hours' where id = $1",
+        )
+        .bind(ids[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+        let again = wait_for_room(&pool, ids[0], "w", QUOTA, 3, limit)
+            .await
+            .unwrap();
+        assert_eq!(again, Some(RoomWait::Queued { after_secs: 60 }));
+        let waits = room_waits(&pool, &classes).await.unwrap();
+        assert_eq!(waits.longest_seconds, 2 + 30 + 3 + 60);
     }
 
     /// Verify jobs are leased only while fewer than the budget run, across workers; other kinds

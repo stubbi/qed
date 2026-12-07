@@ -566,7 +566,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        crate::db::jobs::wait_for_room(&pool, job, "w", "exceeded quota: qed-verify", 3600)
+        crate::db::jobs::wait_for_room(&pool, job, "w", "exceeded quota: qed-verify", 0, 3600)
             .await
             .unwrap()
             .unwrap();
