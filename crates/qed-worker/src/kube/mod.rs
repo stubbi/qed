@@ -46,7 +46,8 @@ struct RunVolume {
     /// What each path on the volume holds, as the worker last copied it there or back.
     on_volume: BTreeMap<String, Item>,
     seq: u32,
-    /// The node the volume was last attached to, where the run's next Job should go.
+    /// The node of the run's last Job whose node is known: where the volume is attached, and
+    /// where the run's next Job should go.
     node: Option<String>,
 }
 
@@ -182,9 +183,8 @@ impl KubeExecutor {
         Ok(v)
     }
 
-    /// Run a `collect` Job with `plan`. Returns its log when it did not succeed.
-    /// Run `job` for the run of `vol`, on the node its volume is attached to when that node has
-    /// room, and remember where it ran.
+    /// Run `job` for the run of `vol`, preferring the node of the run's last Job whose node is
+    /// known, and remember where it ran.
     async fn run_on_volume(
         &self,
         vol: &mut RunVolume,
@@ -202,6 +202,7 @@ impl KubeExecutor {
         Ok(ran.outcome)
     }
 
+    /// Run a `collect` Job with `plan`. Returns its log when it did not succeed.
     async fn collect(
         &self,
         vol: &mut RunVolume,

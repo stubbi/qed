@@ -421,21 +421,38 @@ async fn a_run_prefers_the_node_its_volume_is_on() {
         jobs: Mutex::new(vec![]),
         nodes: Mutex::new(placed.repeat(4)),
     });
+    std::fs::create_dir_all(dir.join("out")).unwrap();
     let staging = Arc::new(MemoryStaging::default());
     let exec = KubeExecutor::with(cluster.clone(), staging, spec::test_settings(&work)).unwrap();
-    for _ in 0..4 {
+    // Each step has a new input and a path it writes: a Job copies it in, then the step's own Job,
+    // then one that copies back. The fake runs none of them, so copying back faults the step.
+    for i in 0..4 {
+        std::fs::write(dir.join("in/a.txt"), format!("{i}\n")).unwrap();
         let c = Command {
             argv: vec!["/bin/true".into()],
-            cwd: dir.join("in"),
+            cwd: dir.join("out"),
             ro: vec![dir.join("in")],
+            rw: vec![dir.join("out")],
             timeout: Duration::from_secs(60),
             ..Default::default()
         };
-        let (o, _) = run(&exec, c).await;
-        assert_eq!(o.exit_code, Some(0));
+        run(&exec, c).await;
     }
     let jobs = cluster.jobs.lock().unwrap();
-    assert!(jobs.len() >= 4, "{} Jobs", jobs.len());
+    let kinds: Vec<&str> = jobs
+        .iter()
+        .map(|j| {
+            j.metadata
+                .name
+                .as_deref()
+                .unwrap()
+                .rsplit('-')
+                .next()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(kinds.len(), 12, "{kinds:?}");
+    assert_eq!(&kinds[..3], ["in", "step", "out"], "{kinds:?}");
     let mut last_known: Option<&str> = None;
     for (i, job) in jobs.iter().enumerate() {
         assert_eq!(preferred_node(job).as_deref(), last_known, "Job {i}");

@@ -181,10 +181,10 @@ fn job(
     }))?)
 }
 
-/// Prefer the node the run's volume was last attached to. A Hetzner volume attaches to one node at
-/// a time: a pod on another node waits for the volume to detach and attach again, about 30 to 60
-/// seconds each time. Preferred, not required: when that node is full or gone, the pod runs
-/// elsewhere and the volume follows it.
+/// Prefer the node the run's volume is attached to. A Hetzner volume attaches to one node at a
+/// time: a pod on another node waits for the volume to detach and attach again, about 30 seconds
+/// each time. The affinity is a preference: when that node is full or gone, the pod runs elsewhere
+/// and the volume follows it.
 pub fn prefer_node(job: &mut Job, node: &str) {
     let Some(pod) = job.spec.as_mut().and_then(|s| s.template.spec.as_mut()) else {
         return;
