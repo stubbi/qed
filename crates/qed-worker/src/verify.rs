@@ -313,7 +313,7 @@ async fn run_created(
     app.executor.finish(&work).await;
     let _ = std::fs::remove_dir_all(&work);
     if let Some(why) = executor.refused() {
-        return wait_for_room(app, job, run_id, &why, executor.placed()).await;
+        return wait_for_room(app, job, run_id, &why).await;
     }
     let out = out?;
     if lost.load(Ordering::SeqCst) {
@@ -360,23 +360,10 @@ async fn run_created(
 /// Put the job back: the cluster had no room for its run, so nothing was judged. The run is
 /// abandoned and no attempt is used; past `QED_ROOM_WAIT_SECS` of waiting the job ends, and its
 /// candidate is a fault that says why (`jobs::wait_for_room`).
-async fn wait_for_room(
-    app: &App,
-    job: &jobs::Job,
-    run: Uuid,
-    why: &str,
-    placed: bool,
-) -> anyhow::Result<()> {
+async fn wait_for_room(app: &App, job: &jobs::Job, run: Uuid, why: &str) -> anyhow::Result<()> {
     let worker = &app.config.worker_id;
-    let waited = jobs::wait_for_room(
-        &app.pool,
-        job.id,
-        worker,
-        why,
-        placed,
-        app.config.room_wait_secs,
-    )
-    .await?;
+    let waited =
+        jobs::wait_for_room(&app.pool, job.id, worker, why, app.config.room_wait_secs).await?;
     match waited {
         Some(jobs::RoomWait::Queued { after_secs }) => {
             crate::metrics::room_wait("queued");
@@ -398,7 +385,6 @@ mod tests {
     use super::*;
     use crate::room::NoRoom;
     use qed_verify::local::{Command, Outcome};
-    use serde_json::json;
 
     /// Refuses every step for lack of room, as the cluster did on 7 Dec 2026.
     struct Full;
@@ -426,99 +412,17 @@ mod tests {
         }
     }
 
-    async fn pool() -> Option<PgPool> {
-        let url = std::env::var("DATABASE_URL").ok()?;
-        let admin = qed_core::db::connect(&url, 2, 60_000).await.unwrap();
-        qed_core::db::create_trgm(&admin).await.unwrap();
-        let schema = format!("t_{}", Uuid::new_v4().simple());
-        sqlx::query(&format!("create schema {schema}"))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let sep = if url.contains('?') { '&' } else { '?' };
-        let url = format!("{url}{sep}options=-csearch_path%3D{schema},public");
-        let pool = qed_core::db::connect(&url, 4, 60_000).await.unwrap();
-        qed_core::db::migrate(&pool).await.unwrap();
-        Some(pool)
-    }
-
-    /// An environment whose toolchain is never run.
-    fn environment(root: &std::path::Path) -> crate::config::Environments {
-        let env = root.join("environments");
-        let toolchain = root.join("toolchain");
-        std::fs::create_dir_all(&env).unwrap();
-        std::fs::create_dir_all(toolchain.join("bin")).unwrap();
-        std::fs::create_dir_all(toolchain.join("lib/lean")).unwrap();
-        std::fs::write(toolchain.join("bin/lean"), "").unwrap();
-        let reference = env.join("reference.json");
-        std::fs::write(
-            &reference,
-            r#"{"toolchain":"test","lean_githash":"","export_sha256":"","constants":{}}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            env.join("env-room-test.json"),
-            json!({"id": "room-test", "toolchain": "test", "toolchain_dir": toolchain,
-                "exporter": toolchain.join("bin/lean"), "reference": reference,
-                "kernel_profile": "test", "kernels": []})
-            .to_string(),
-        )
-        .unwrap();
-        crate::config::Environments::load(&env, false).unwrap()
-    }
-
     /// A run the cluster has no room for records no verdict and no fault: its job goes back to
     /// the queue with its attempts as they were, and the item says it waits for room.
     #[tokio::test]
     async fn a_run_without_room_waits_and_records_nothing() {
-        let Some(pool) = pool().await else {
+        let Some(pool) = crate::testing::pool().await else {
             eprintln!("DATABASE_URL not set; skipped");
             return;
         };
         let root = tempfile::tempdir().unwrap();
-        let work = root.path().join("work");
-        std::fs::create_dir_all(&work).unwrap();
-        let config = crate::config::Config::from_env_values(|name| match name {
-            "DATABASE_URL" => Some("postgresql://localhost/unused".to_string()),
-            "QED_WORKER_ID" => Some("w".into()),
-            "QED_WORK_ROOT" => Some(work.display().to_string()),
-            _ => None,
-        })
-        .unwrap();
-        let app = App {
-            pool: pool.clone(),
-            config,
-            environments: environment(root.path()),
-            executor: Arc::new(Full),
-            kube: None,
-            blobs: Arc::new(qed_core::blob::LocalBlobStore::new(
-                root.path().join("blobs"),
-            )),
-            signer: None,
-            rekor: None,
-        };
-        sqlx::query("insert into sources (id, name, kind) values ('s', 's', 'library')")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let candidate: Uuid = sqlx::query_scalar(
-            "insert into candidates (source_id, external_id, kind, payload, state)
-             values ('s', 'pair', 'pair', $1, 'queued') returning id",
-        )
-        .bind(json!({"environment": "room-test", "spec": {
-            "kind": "pair", "source": "s", "external_id": "pair",
-            "challenge": [{"module": "Challenge", "path": "Challenge.lean", "text": ""}],
-            "solution": {"module": "QedSubmission", "path": "Solution.lean", "text": ""},
-            "target": "target", "target_module": "Challenge"}}))
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        let id = jobs::enqueue(
-            &pool,
-            jobs::NewJob::new("verify", json!({"candidate": candidate})),
-        )
-        .await
-        .unwrap();
+        let app = crate::testing::app(&pool, root.path(), Arc::new(Full), None, "M=1");
+        let (candidate, id) = crate::testing::pair(&pool, "pair").await;
         let job = jobs::claim(&pool, "w", &["verify".to_string()], &["M".to_string()], 60)
             .await
             .unwrap()

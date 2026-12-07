@@ -153,30 +153,48 @@ static OLDEST_WAIT_FOR_ROOM: LazyLock<IntGauge> = LazyLock::new(|| {
         .expect("valid metric"),
     )
 });
-static CLAIMS_LIMIT: LazyLock<IntGauge> = LazyLock::new(|| {
-    register(
-        IntGauge::new(
-            "qed_verify_claims_limit",
-            "Claims the quota of the verification namespace allows; -1 when not known",
-        )
-        .expect("valid metric"),
-    )
-});
-static CLAIMS_LEFT_BEHIND: LazyLock<IntGauge> = LazyLock::new(|| {
-    register(
-        IntGauge::new(
-            "qed_verify_claims_left_behind",
-            "Claims the quota counts that no running run holds; -1 when not known",
-        )
-        .expect("valid metric"),
-    )
-});
 static RUN_SLOTS: LazyLock<IntGauge> = LazyLock::new(|| {
     register(
         IntGauge::new(
             "qed_verify_run_slots",
-            "Verify jobs that may run at once across workers: the claim quota less the claims \
-             left behind; -1 when not known, and then leasing is not limited",
+            "Verify jobs that may run at once across workers: the least the quotas of the \
+             verification namespace leave over the resources a run needs; -1 when not known, \
+             and then leasing is not limited",
+        )
+        .expect("valid metric"),
+    )
+});
+static RUN_SLOTS_BY_RESOURCE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    register(
+        IntGaugeVec::new(
+            Opts::new(
+                "qed_verify_run_slots_by_resource",
+                "Verify jobs the quota leaves room for, by quota resource",
+            ),
+            &["resource"],
+        )
+        .expect("valid metric"),
+    )
+});
+static LEFT_BEHIND: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    register(
+        IntGaugeVec::new(
+            Opts::new(
+                "qed_verify_left_behind",
+                "What the quota counts that no running run holds, by quota resource: claims and \
+                 pods by number, memory in bytes, CPU in millicores",
+            ),
+            &["resource"],
+        )
+        .expect("valid metric"),
+    )
+});
+static ROOM_READ_AT: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_verify_room_read_timestamp_seconds",
+            "Unix timestamp of the last time the worker read the quotas of the verification \
+             namespace; 0 before the first",
         )
         .expect("valid metric"),
     )
@@ -198,9 +216,10 @@ pub fn init() {
     LazyLock::force(&ROOM_WAITS);
     LazyLock::force(&WAITING_FOR_ROOM);
     LazyLock::force(&OLDEST_WAIT_FOR_ROOM);
-    LazyLock::force(&CLAIMS_LIMIT);
-    LazyLock::force(&CLAIMS_LEFT_BEHIND);
     LazyLock::force(&RUN_SLOTS);
+    LazyLock::force(&RUN_SLOTS_BY_RESOURCE);
+    LazyLock::force(&LEFT_BEHIND);
+    LazyLock::force(&ROOM_READ_AT);
 }
 
 /// A run the cluster had no room for: its job was `queued` again or `ended`.
@@ -208,19 +227,29 @@ pub fn room_wait(outcome: &str) {
     ROOM_WAITS.with_label_values(&[outcome]).inc();
 }
 
-/// What the claim quota leaves for runs, or `None` when the worker cannot tell.
-pub fn room(room: Option<crate::room::Room>) {
-    let (limit, left_behind, slots) = match room {
-        Some(r) => (
-            i64::from(r.limit),
-            i64::from(r.left_behind),
-            i64::from(r.runs()),
-        ),
-        None => (-1, -1, -1),
+/// What the quotas leave for runs, or `None` when the worker cannot tell.
+pub fn room(room: Option<&crate::room::Room>) {
+    let _guard = lock_snapshot();
+    RUN_SLOTS_BY_RESOURCE.reset();
+    LEFT_BEHIND.reset();
+    let Some(room) = room else {
+        RUN_SLOTS.set(-1);
+        return;
     };
-    CLAIMS_LIMIT.set(limit);
-    CLAIMS_LEFT_BEHIND.set(left_behind);
-    RUN_SLOTS.set(slots);
+    RUN_SLOTS.set(i64::from(room.runs));
+    for (resource, r) in &room.by_resource {
+        RUN_SLOTS_BY_RESOURCE
+            .with_label_values(&[resource.as_str()])
+            .set(i64::from(r.runs));
+        LEFT_BEHIND
+            .with_label_values(&[resource.as_str()])
+            .set(r.left_behind);
+    }
+}
+
+/// The worker read the quotas at `unix_seconds`.
+pub fn room_read(unix_seconds: i64) {
+    ROOM_READ_AT.set(unix_seconds);
 }
 
 pub fn run_finished(result: &str, secs: f64) {
@@ -335,10 +364,17 @@ mod tests {
             );
         }
         super::room_wait("queued");
-        super::room(Some(crate::room::Room {
-            limit: 8,
+        let claims = crate::room::ResourceRoom {
+            hard: 8,
             left_behind: 7,
+            need: 1,
+            runs: 1,
+        };
+        super::room(Some(&crate::room::Room {
+            runs: 1,
+            by_resource: [("persistentvolumeclaims".to_string(), claims)].into(),
         }));
+        super::room_read(1_767_456_020);
         {
             let _guard = super::lock_snapshot();
             super::set_room_waits(&super::jobs::RoomWaits {
@@ -350,11 +386,18 @@ mod tests {
         assert!(text.contains("qed_room_waits_total{outcome=\"queued\"} 1"));
         assert!(text.contains("qed_jobs_waiting_for_room 76"));
         assert!(text.contains("qed_jobs_waiting_for_room_oldest_seconds 246"));
-        assert!(text.contains("qed_verify_claims_limit 8"));
-        assert!(text.contains("qed_verify_claims_left_behind 7"));
         assert!(text.contains("qed_verify_run_slots 1"));
+        assert!(
+            text.contains(
+                "qed_verify_run_slots_by_resource{resource=\"persistentvolumeclaims\"} 1"
+            )
+        );
+        assert!(text.contains("qed_verify_left_behind{resource=\"persistentvolumeclaims\"} 7"));
+        assert!(text.contains("qed_verify_room_read_timestamp_seconds 1767456020"));
         super::room(None);
-        assert!(super::render().contains("qed_verify_run_slots -1"));
+        let unknown = super::render();
+        assert!(unknown.contains("qed_verify_run_slots -1"));
+        assert!(!unknown.contains("qed_verify_left_behind{"));
         assert!(text.contains("qed_runs_total{result=\"pass\"} 1"));
         assert!(text.contains("qed_log_head_seq 3"));
         assert!(text.contains("qed_log_head_signed_timestamp_seconds 1767456000"));

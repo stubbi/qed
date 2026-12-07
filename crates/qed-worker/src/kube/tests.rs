@@ -263,8 +263,11 @@ impl Cluster for FakeCluster {
     async fn labelled(&self) -> anyhow::Result<Vec<Labelled>> {
         Ok(vec![])
     }
-    async fn claim_quota(&self) -> anyhow::Result<Option<Quota>> {
-        Ok(None)
+    async fn quotas(&self) -> anyhow::Result<Vec<Quota>> {
+        Ok(vec![])
+    }
+    async fn run_pods(&self) -> anyhow::Result<Vec<RunPod>> {
+        Ok(vec![])
     }
 }
 
@@ -382,8 +385,11 @@ impl Cluster for PlacingCluster {
     async fn labelled(&self) -> anyhow::Result<Vec<Labelled>> {
         Ok(vec![])
     }
-    async fn claim_quota(&self) -> anyhow::Result<Option<Quota>> {
-        Ok(None)
+    async fn quotas(&self) -> anyhow::Result<Vec<Quota>> {
+        Ok(vec![])
+    }
+    async fn run_pods(&self) -> anyhow::Result<Vec<RunPod>> {
+        Ok(vec![])
     }
 }
 
@@ -835,7 +841,8 @@ fn a_reason_never_carries_a_signed_url() {
 #[derive(Default)]
 struct RoomCluster {
     listed: Vec<Labelled>,
-    quota: Option<Quota>,
+    quotas: Vec<Quota>,
+    pods: Vec<RunPod>,
     listings: std::sync::atomic::AtomicUsize,
     refuse_volume: bool,
     refuse_jobs: Option<&'static str>,
@@ -889,8 +896,11 @@ impl Cluster for RoomCluster {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self.listed.clone())
     }
-    async fn claim_quota(&self) -> anyhow::Result<Option<Quota>> {
-        Ok(self.quota)
+    async fn quotas(&self) -> anyhow::Result<Vec<Quota>> {
+        Ok(self.quotas.clone())
+    }
+    async fn run_pods(&self) -> anyhow::Result<Vec<RunPod>> {
+        Ok(self.pods.clone())
     }
 }
 
@@ -1011,17 +1021,33 @@ async fn the_reaper_removes_what_ended_runs_left_at_once_and_nothing_else() {
     assert_eq!(left, vec!["live/x.plan"]);
 }
 
-/// The room for runs is the quota's limit less the claims no running run holds, measured from a
-/// listing made before the running runs are read.
+/// The room for runs is measured from listings made before the running runs are read, against
+/// what one run needs by the executor's own Job specs.
 #[tokio::test]
 async fn the_room_is_the_quota_less_what_ended_runs_left() {
+    let gi: i64 = 1 << 30;
     let (_root, cluster, _, exec, _) = room_executor(RoomCluster {
         listed: vec![
             listed(false, "qed-run-a", "a"),
             listed(false, "qed-run-ended", "ended"),
             listed(true, "qed-a-0001-step", "a"),
         ],
-        quota: Some(Quota { hard: 8, used: 2 }),
+        quotas: vec![Quota {
+            hard: [
+                ("persistentvolumeclaims".into(), 8),
+                ("requests.memory".into(), 80 * gi),
+            ]
+            .into(),
+            used: [
+                ("persistentvolumeclaims".into(), 2),
+                ("requests.memory".into(), 14 * gi),
+            ]
+            .into(),
+        }],
+        pods: vec![RunPod {
+            run: "a".into(),
+            counts: [("requests.memory".into(), 14 * gi)].into(),
+        }],
         ..Default::default()
     });
     let listings = &cluster.listings;
@@ -1033,9 +1059,12 @@ async fn the_room_is_the_quota_less_what_ended_runs_left() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!((room.left_behind, room.runs()), (1, 7));
+    // test_settings asks 14 GiB per step: 80 / 14 is 5 runs, fewer than the 7 claims left.
+    assert_eq!(room.by_resource["persistentvolumeclaims"].runs, 7);
+    assert_eq!(room.by_resource["requests.memory"].need, 14 * gi);
+    assert_eq!(room.runs, 5);
 
     let (_root, _, _, exec, _) = room_executor(RoomCluster::default());
     let unlimited = exec.room(|| async { Ok(HashSet::new()) }).await.unwrap();
-    assert_eq!(unlimited, None, "no quota on claims, no limit");
+    assert_eq!(unlimited, None, "no quota, no limit");
 }

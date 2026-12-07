@@ -29,6 +29,31 @@ pub const STEP_OUT: &str = "/qed-step";
 const MIN_POD_DEADLINE: Duration = Duration::from_secs(60);
 /// How much longer a Job may live than its pod: the time to find a node and pull the image.
 pub(super) const JOB_STARTUP_MARGIN: Duration = Duration::from_secs(600);
+/// What a `collect` Job's container requests, and limits for memory.
+const COLLECT_CPU: &str = "250m";
+const COLLECT_MEMORY: &str = "512Mi";
+
+/// What one run holds at most against each quota resource: its volume, one pod, and the larger of
+/// a step's and a `collect` Job's requests. A run runs one Job at a time.
+pub fn run_need(s: &JobSettings) -> anyhow::Result<BTreeMap<String, i64>> {
+    let amount = |key: &str, value: &str| {
+        super::cluster::amount(key, value)
+            .ok_or_else(|| anyhow::anyhow!("{value:?} is not an amount of {key}"))
+    };
+    let memory = amount("memory", &s.step_memory)?.max(amount("memory", COLLECT_MEMORY)?);
+    let cpu = amount("cpu", &s.step_cpu)?.max(amount("cpu", COLLECT_CPU)?);
+    Ok(BTreeMap::from([
+        ("persistentvolumeclaims".into(), 1),
+        ("count/persistentvolumeclaims".into(), 1),
+        ("pods".into(), 1),
+        ("count/pods".into(), 1),
+        ("requests.memory".into(), memory),
+        ("memory".into(), memory),
+        ("limits.memory".into(), memory),
+        ("requests.cpu".into(), cpu),
+        ("cpu".into(), cpu),
+    ]))
+}
 
 pub(super) fn job_deadline(pod_deadline: Duration) -> Duration {
     pod_deadline.max(MIN_POD_DEADLINE) + JOB_STARTUP_MARGIN
@@ -403,8 +428,8 @@ pub fn collect_job(
             "--root", VOLUME_MOUNT, "--scratch", "/tmp"],
         "workingDir": "/tmp",
         "env": [{"name": "HOME", "value": "/tmp"}],
-        "resources": {"requests": {"cpu": "250m", "memory": "512Mi", "ephemeral-storage": "1Gi"},
-                      "limits": {"memory": "512Mi", "ephemeral-storage": scratch}},
+        "resources": {"requests": {"cpu": COLLECT_CPU, "memory": COLLECT_MEMORY, "ephemeral-storage": "1Gi"},
+                      "limits": {"memory": COLLECT_MEMORY, "ephemeral-storage": scratch}},
         "securityContext": container_security(),
         "volumeMounts": [
             {"name": "run", "mountPath": VOLUME_MOUNT, "readOnly": false},

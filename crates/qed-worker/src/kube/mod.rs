@@ -27,7 +27,7 @@ use qed_verify::transfer::{self, Item, Limits};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::{Sender, channel};
 
-pub use cluster::{Cluster, KubeCluster, Labelled, Quota, Ran};
+pub use cluster::{Cluster, KubeCluster, Labelled, Quota, Ran, RunPod};
 pub use spec::JobSettings;
 pub use staging::{S3Staging, Staging};
 
@@ -131,6 +131,8 @@ impl KubeExecutor {
             "QED_VERIFY_MAX_OUTPUT_BYTES needs fewer than 1,024 chunks of {} bytes",
             settings.chunk_bytes
         );
+        // What a run needs is measured against the quotas every few seconds.
+        spec::run_need(&settings)?;
         // Refused at start-up, where the error names the setting; later a bad name would show only
         // as faulted steps.
         if let Some(name) = &settings.pull_secret {
@@ -472,19 +474,19 @@ impl KubeExecutor {
         Ok(n)
     }
 
-    /// What the claim quota leaves for runs, with `running` read after the listing as in
-    /// [`KubeExecutor::reap`]. `None` when no quota limits claims.
+    /// What the quotas leave for runs, with `running` read after the listings as in
+    /// [`KubeExecutor::reap`]. `None` when no quota limits anything a run needs.
     pub async fn room<F, R>(&self, running: F) -> anyhow::Result<Option<crate::room::Room>>
     where
         F: FnOnce() -> R,
         R: std::future::Future<Output = anyhow::Result<HashSet<String>>>,
     {
         let listed = self.cluster.labelled().await?;
-        let Some(quota) = self.cluster.claim_quota().await? else {
-            return Ok(None);
-        };
+        let pods = self.cluster.run_pods().await?;
+        let quotas = self.cluster.quotas().await?;
         let running = running().await?;
-        Ok(Some(crate::room::room(quota, &listed, &running)))
+        let need = spec::run_need(&self.settings)?;
+        Ok(crate::room::room(&quotas, &need, &listed, &pods, &running))
     }
 }
 

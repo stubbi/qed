@@ -82,29 +82,8 @@ pub async fn run(config: config::Config, serve: bool) -> anyhow::Result<()> {
         background.spawn(trust::trust_loop(app.pool.clone(), trust, stopped.clone()));
     }
 
-    // Measured once before the first claim, so that a worker that starts while an earlier one's
-    // volumes still hold the quota leases only what is left.
-    let (room, rooms) = watch::channel(None);
-    if let Some(k) = app.kube.clone() {
-        let known = app::measure_room(&app, &k, &room, true).await;
-        background.spawn(app::room_loop(app.clone(), k, room, known, stopped.clone()));
-    }
-
     let (cancel, cancelled) = watch::channel(false);
-    let mut job_loops = JoinSet::new();
-    for (class, slots) in &app.config.classes {
-        if *slots > 0 {
-            job_loops.spawn(app::job_loop(
-                app.clone(),
-                class.clone(),
-                *slots,
-                stopped.clone(),
-                cancelled.clone(),
-                rooms.clone(),
-            ));
-        }
-    }
-    tracing::info!(classes = ?app.config.classes, "taking jobs");
+    let mut job_loops = app::take_jobs(&app, stopped.clone(), cancelled).await;
 
     let signal = if serve {
         Some(shutdown.wait().await)

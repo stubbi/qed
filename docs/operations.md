@@ -155,11 +155,12 @@ the bytes read from its recorded object version.
 
 - **Namespaces.** `qed` for the worker and the site; `qed-verify` for step pods.
 - **RBAC.** A Role in `qed-verify` lets the worker manage Jobs and claims and read pods, pod logs,
-  events and ResourceQuotas (`get`, `list`). It has no access to Secrets or `pods/exec`. Without
-  the ResourceQuotas the worker leases verify jobs without regard to the claim quota and
+  events and ResourceQuotas (`list`). It has no access to Secrets or `pods/exec`. Without
+  ResourceQuotas the worker leases verify jobs without regard to the quota, and
   `qed_verify_run_slots` is -1.
-- **Quota.** The `qed-verify` quota's `persistentvolumeclaims` is how many runs may hold a volume
-  at once, across workers. The worker reads it; it needs no setting of its own.
+- **Quota.** The `qed-verify` quota decides how many runs may run at once, across workers: the
+  least, over claims, pods, memory and CPU, of what it leaves for one run's volume and Job. Other
+  pods in the namespace count against it. The worker reads it; it needs no setting of its own.
 - **Step pods.** RuntimeClass `gvisor-qed` on the tainted QED Lean pool. The verifier image is
   public. The production manifests still require a pull Secret for the kubelet (ADR 0007).
   Containers receive neither a service account token nor a Secret. The step specifies CPU and
@@ -214,9 +215,10 @@ an evidence table revokes the worker's writes.
 | `qed_room_waits_total` | counter | `outcome`: `queued` (put back without using an attempt) or `ended` (waited past `QED_ROOM_WAIT_SECS`) |
 | `qed_jobs_waiting_for_room` | gauge | Queued jobs whose last run the cluster had no room for |
 | `qed_jobs_waiting_for_room_oldest_seconds` | gauge | How long the oldest of them has waited since its first refusal; 0 when none |
-| `qed_verify_claims_limit` | gauge | The claim quota of `qed-verify`; -1 when the worker cannot read it |
-| `qed_verify_claims_left_behind` | gauge | Claims the quota counts that no running run holds; -1 when not known |
-| `qed_verify_run_slots` | gauge | Verify jobs that may run at once across workers: the limit less what is left behind; -1 when not known |
+| `qed_verify_run_slots` | gauge | Verify jobs that may run at once across workers: the least the quotas of `qed-verify` leave over what a run needs; -1 when not known, and then leasing is not limited |
+| `qed_verify_run_slots_by_resource` | gauge | `resource`: the same for each quota resource a run needs |
+| `qed_verify_left_behind` | gauge | `resource`: what the quota counts that no running run holds; claims and pods by number, memory in bytes, CPU in millicores |
+| `qed_verify_room_read_timestamp_seconds` | gauge | When the worker last read the quotas; 0 before the first |
 
 Queue metrics cover cost classes with a positive `QED_CLASSES` slot count. The oldest queued
 job's age starts when it becomes eligible to run. The age is zero when no jobs are ready.
@@ -229,9 +231,11 @@ Alerts to add in `stubbi/cloud`: no head signed for two intervals; `qed_jobs{sta
 growing for an hour with no `qed_runs_total` increase; a run share of `fault` above 20 % over an
 hour; `verify-log` failing (run it as a CronJob); a job waiting for room for 30 minutes
 (`max_over_time(qed_jobs_waiting_for_room_oldest_seconds[15m]) > 1800`); claims left behind for
-15 minutes (`qed_verify_claims_left_behind > 0`), which the reaper removes within a minute unless
-something holds them; the claim quota unreadable for 15 minutes (`qed_verify_run_slots < 0`).
-The room gauges are set every ten seconds; the waiting gauges with the queue metrics.
+15 minutes (`qed_verify_left_behind{resource="persistentvolumeclaims"} > 0`), which the reaper
+removes within a minute unless something holds them; the quotas unread for 15 minutes
+(`time() - qed_verify_room_read_timestamp_seconds > 900`); no place for any run for 30 minutes
+(`qed_verify_run_slots == 0`). The room gauges are set every ten seconds; the waiting gauges with
+the queue metrics.
 
 Logs are JSON lines from `tracing`. OpenTelemetry traces are not wired yet.
 
@@ -245,10 +249,11 @@ Logs are JSON lines from `tracing`. OpenTelemetry traces are not wired yet.
   housekeeping.
 - **Jobs waiting for room.** A batch item `queued` with `waiting_for_room_since` and a candidate
   reason `waiting for room in QED's cluster: …` names what the cluster refused. Check
-  `qed_verify_claims_left_behind` and `kubectl -n qed-verify get pvc,jobs,pods`: a claim that stays
+  `qed_verify_left_behind` and `kubectl -n qed-verify get pvc,jobs,pods`: a claim or pod that stays
   after its run ended (a finalizer, a pod that does not go) holds a place until it is gone. A pod
   that no node has room for needs the QED Lean pool to grow. Waiting uses no attempt; a job ends
-  only after `QED_ROOM_WAIT_SECS`.
+  only after `QED_ROOM_WAIT_SECS`. `qed_verify_run_slots` at 0 with nothing left behind means a run
+  needs more than a quota allows: the worker logs which resource at start.
 - **Many faults.** Look at the reason of the first faulted step. Exit 137 is the out-of-memory
   killer: lower the class concurrency or raise the pod limit. A time limit means the class is wrong
   for the job.
