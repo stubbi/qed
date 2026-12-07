@@ -630,8 +630,9 @@ the worker has, a sweep that re-verifies in that environment every verified or f
 whose latest QED run used another environment of the same toolchain; and every
 `QED_SWEEP_SAMPLE_SECS` (a day by default), a sample of `QED_SWEEP_SAMPLE_SIZE` (20) verified
 candidates that a listed theorem rests on, each in the environment of that listing. Every six
-hours, one more attempt for each candidate whose last run ended in a fault: a fault is no verdict,
-so a candidate gets one once the infrastructure works again. Idempotency keys make each sweep
+hours, and once when a new worker or verifier starts, one more attempt for each candidate whose
+last run ended in a fault: a fault is no verdict, so a candidate gets one once the infrastructure
+works again. Idempotency keys make each sweep
 happen once however many workers run, and queue each candidate once per sweep.
 
 A run chooses its environment by the toolchain the candidate's submission recorded (the site reads
