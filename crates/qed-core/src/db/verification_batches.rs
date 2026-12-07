@@ -408,6 +408,20 @@ mod tests {
         )
         .await
         .unwrap();
+        // A rollout with a live pilot token must be refused. The migration
+        // is transactional; no old and new lock implementations may overlap.
+        let mut transition = pool.begin().await.unwrap();
+        let error = sqlx::raw_sql(include_str!(
+            "../../../../migrations/0402_verification_batch_roles.sql"
+        ))
+        .execute(&mut *transition)
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("P0001")
+        );
+        transition.rollback().await.unwrap();
         let request = batch();
         let (a, b) = tokio::join!(
             submit(&web, &token, &request),
