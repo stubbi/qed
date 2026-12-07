@@ -83,12 +83,14 @@ impl KubeCluster {
         ))
     }
 
-    /// What holds the Job's pod back, from the pod and its events.
-    async fn not_started(&self, job: &str) -> String {
-        let pod = match self.the_pod(job).await {
-            Ok(Some(pod)) => pod,
-            Ok(None) => return self.no_pod(job, None).await,
-            Err(e) => return self.no_pod(job, Some(e.to_string())).await,
+    /// What holds the Job's pod back, from the pod and its events. `seen` is the pod as last seen
+    /// waiting: the Job's own deadline deletes its pod, often just before the worker looks.
+    async fn not_started(&self, job: &str, seen: Option<&Pod>) -> String {
+        let pod = match (self.the_pod(job).await, seen) {
+            (Ok(Some(pod)), _) => pod,
+            (_, Some(pod)) => pod.clone(),
+            (Ok(None), None) => return self.no_pod(job, None).await,
+            (Err(e), None) => return self.no_pod(job, Some(e.to_string())).await,
         };
         let name = pod.metadata.name.clone().unwrap_or_default();
         let lp = ListParams::default().fields(&format!(
@@ -143,11 +145,12 @@ impl KubeCluster {
     ) -> anyhow::Result<Outcome> {
         let started = Instant::now();
         let deadline = started + wait;
+        let mut waiting: Option<Pod> = None;
         // Waiting for a pod that runs (or already ended).
         let pod_name = loop {
             if Instant::now() > deadline {
                 // The step never ran, so this is the cluster's fault: say what held it.
-                let why = self.not_started(name).await;
+                let why = self.not_started(name, waiting.as_ref()).await;
                 return Ok(Outcome {
                     log_incomplete: true,
                     log_transport_interrupted: true,
@@ -194,6 +197,7 @@ impl KubeCluster {
                     if phase != "Pending" {
                         break p.metadata.name.unwrap_or_default();
                     }
+                    waiting = Some(p);
                 }
             }
             // The pod has not run, so the step did not either.
@@ -201,7 +205,7 @@ impl KubeCluster {
                 let error = if timed_out {
                     format!(
                         "its pod did not start before the Job's deadline: {}",
-                        self.not_started(name).await
+                        self.not_started(name, waiting.as_ref()).await
                     )
                 } else {
                     format!("the Job failed before its step ran: {why}")
@@ -720,7 +724,7 @@ mod tests {
                 }),
             );
         let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
-        let why = cluster.not_started("step").await;
+        let why = cluster.not_started("step", None).await;
         assert!(
             why.starts_with("no pod was created; the Job has 0 active, 0 succeeded, 0 failed pods; its events: FailedCreate: Error creating: pods \"step-x\" is forbidden: exceeded quota"),
             "{why}"
@@ -753,9 +757,46 @@ mod tests {
                 }),
             );
         let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
-        let why = cluster.not_started("step").await;
+        let why = cluster.not_started("step", None).await;
         assert!(why.contains("and is suspended"), "{why}");
         assert!(why.contains("its events could not be read:"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_pod_the_deadline_removed_is_still_described() {
+        use axum::{Json, Router, routing::get};
+        // The Job's deadline has deleted the pod; its events remain.
+        let api = Router::new()
+            .route(
+                "/api/v1/namespaces/test/pods",
+                get(|| async {
+                    Json(json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": []}))
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/test/events",
+                get(|| async {
+                    Json(json!({"apiVersion": "v1", "kind": "EventList", "metadata": {}, "items": [
+                        {"metadata": {"name": "e"}, "involvedObject": {}, "type": "Warning", "reason": "FailedScheduling",
+                         "message": "0/3 nodes are available: 3 node(s) didn't match Pod's node affinity/selector"}
+                    ]}))
+                }),
+            );
+        let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
+        let seen: Pod = serde_json::from_value(json!({
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "step-x"},
+            "status": {"phase": "Pending", "conditions": [{
+                "type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+                "message": "0/3 nodes are available"
+            }]}
+        }))
+        .unwrap();
+        let why = cluster.not_started("step", Some(&seen)).await;
+        assert!(
+            why.starts_with("not scheduled (Unschedulable): 0/3 nodes are available"),
+            "{why}"
+        );
+        assert!(why.contains("FailedScheduling: 0/3 nodes"), "{why}");
     }
 
     #[tokio::test]
