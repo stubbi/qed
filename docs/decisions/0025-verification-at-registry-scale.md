@@ -115,8 +115,10 @@ records to every module QED builds.
    from the blob store instead of building it.
 5. **The environment replay record.** ADR 0021 lists nothing from a library environment until QED
    records a passing replay of the library with the run's kernel profile. `qed-verify env-replay`
-   and `qed-worker record-env-replay` exist. Run them once for `v4.33.1-fc-9097e2f9` and name the
-   record in each run's attestation, so that the library's results can be listed.
+   and `qed-worker record-env-replay` exist, but they cannot yet replay a library image, check its
+   modules, bind the record to the image digest and profile, or split Mathlib by module root
+   (stubbi/qed#158). Once they can, the worker replays each admitted library automatically, and
+   each run's attestation names the passing replay, so that the library's results can be listed.
 
 ### 4. A warm step runner behind the executor port
 
@@ -211,15 +213,15 @@ production check reports the cost of a pair in CPU seconds and GiB seconds.
 | 4 | #169, steps as a graph | 552 s to 266 s a pair, modeled | stubbi/qed | in review; see the merge hazard on #169 |
 | 5 | #168, verified challenge modules | up to 158 of 366 builds in the batch | stubbi/qed | in review |
 | 6 | Decision 2, the library in each node's page cache | build and export steps; measured first | stubbi/cloud | new |
-| 7 | Decision 3.5, the environment replay record | lets the library's results be listed | stubbi/qed, a production Job | new |
+| 7 | Decision 3.5, the environment replay record (#158) | lets the library's results be listed | stubbi/qed | open |
 | 8 | Decision 1, budgets from attestations | shows each miss and its cause | stubbi/qed | new |
 | 9 | Decision 3.1 to 3.3, results reused by key | a repeated input in under 1 s | stubbi/qed | after #167 and #168 |
 | 10 | Decision 5, log appends outside the recording | recordings no longer wait for each other | stubbi/qed | after a measurement |
 | 11 | Decision 4, the warm step runner | pod starts and library loads in build and export | stubbi/qed, stubbi/cloud | after its gate |
 | 12 | Decision 6, `/api/v2` | one resource, webhooks, artifacts | stubbi/qed | after 9 |
 
-Items 6 to 8 do not touch the files #167, #168 and #169 change. Items 9 and later start after those
-three merge.
+Items 6 and 8 do not touch the files #167, #168 and #169 change. Item 7 changes `run_env_replay`,
+which #169 also changes, so it builds on #169. Items 9 and later start after those three merge.
 
 ## Consequences
 
