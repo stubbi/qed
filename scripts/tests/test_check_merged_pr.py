@@ -195,6 +195,41 @@ class Gate(unittest.TestCase):
         query = f"head_sha={self.merge}&per_page=100"
         self.assertTrue(any(query in " ".join(c) for c in self.s.calls()))
 
+    # Pull request CI that names this exact tree publishes at once.
+
+    def tested(self, tree=None, conclusion="success"):
+        tree = tree or self.s.git("rev-parse", f"{self.merge}^{{tree}}").strip()
+        self.s.state["jobs"]["1"] = jobs() + [{"name": f"tested {tree}", "conclusion": conclusion}]
+
+    def test_publishes_at_the_merge_when_pull_request_ci_tested_its_tree(self):
+        self.without_push_ci()
+        self.tested()
+        for event in ("push", "workflow_run"):
+            with self.subTest(event=event):
+                self.event = event
+                self.assertPublishes(self.gate(), "true")
+
+    def test_waits_when_pull_request_ci_tested_another_tree(self):
+        self.without_push_ci()
+        self.tested(tree="0" * 40)
+        self.event = "push"
+        self.assertPublishes(self.gate(), "false")
+        self.event = "workflow_run"
+        self.assertPublishes(self.gate(), "false")
+
+    def test_waits_when_the_tested_job_did_not_succeed(self):
+        self.without_push_ci()
+        for conclusion in ("failure", "skipped", "cancelled"):
+            with self.subTest(conclusion=conclusion):
+                self.tested(conclusion=conclusion)
+                self.assertPublishes(self.gate(), "false")
+
+    def test_a_tested_tree_does_not_excuse_a_failed_required_job(self):
+        self.without_push_ci()
+        self.tested()
+        self.s.state["jobs"]["1"][0]["conclusion"] = "failure"
+        self.assertRefuses(self.gate())
+
     def test_waits_when_same_sha_only_passed_ci_on_another_branch(self):
         self.without_push_ci()
         self.s.state["runs"].append(self.push_ci(branch="another-branch"))

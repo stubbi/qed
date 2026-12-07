@@ -10,8 +10,13 @@ The deployment repository pins each image by digest.
    Drafts already run CI on each new commit.
 2. Once review and checks are complete, mark the pull request ready and add the
    `ship` label. The merge train reads checks from the current pull request head.
-3. CI runs again on `main`. Images waits for that exact commit to pass and checks
-   the dispatch installation's permission before building, testing and signing a release.
+3. Images publishes the merge commit once CI has passed on its exact tree. Pull request
+   CI tests GitHub's merge of the head onto `main`; its last job, `tested <tree>`, names
+   that tree once every other job passed. When `main` did not move between that run and
+   the merge, the merge commit has the same tree, and Images starts at the merge
+   ([ADR 0016](decisions/0016-publish-a-tested-tree.md)). Otherwise Images waits for CI
+   on the exact `main` commit. Either way it checks the dispatch installation's
+   permission before building, testing and signing a release.
 4. The release sends each signed image to the deployment repository. The receiving
    workflow checks the signature, tag, and digest before opening a pin pull request.
    QED waits for each receiving workflow to succeed before it records the release

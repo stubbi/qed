@@ -11,8 +11,11 @@
 # 3. The commit is the merge of a pull request into main, and every workflow run on the pull
 #    request's head before the merge passed, with each job in REQUIRED_JOBS successful in
 #    REQUIRED_WORKFLOW. A CI run whose jobs were skipped tested nothing.
-# 4. REQUIRED_WORKFLOW passed on the exact main commit after the merge. Pull request CI
-#    checks out GitHub's synthetic merge ref. The completed push CI run starts Images.
+# 4. REQUIRED_WORKFLOW passed on the commit's exact tree. Pull request CI checks out GitHub's
+#    synthetic merge of the head onto main, and its job `tested <tree>` names that merge's tree
+#    once every other job passed. When it names this commit's tree, main did not move between that
+#    run and the merge, and the commit is published at once. Otherwise REQUIRED_WORKFLOW must pass
+#    on the exact main commit after the merge; the completed push CI run starts Images.
 #
 # Otherwise it writes publish=false with the reason in the step summary, or fails when the commit
 # must not reach production at all. It judges only the commit it is given. The Images workflow
@@ -181,8 +184,17 @@ done < <(jq -r '.[] | [.name, .status, (.conclusion // "-")] | @tsv' <<<"$runs")
 )."
 echo "ok: #$number merged with every check green."
 
-# 4. Check CI on the release SHA. The push event leaves publication to the run
-# triggered when CI finishes, so both events do not race to build the same release.
+# 4. CI on this exact tree. Pull request CI names the tree it tested once every job passed.
+tree="$(git rev-parse "$SHA^{tree}")" || fail "unable to read the tree of ${SHA:0:7} in this checkout"
+if gh api --paginate "repos/$REPO/actions/runs/$required_id/jobs?per_page=100" --jq '.jobs[]' |
+  jq -se --arg name "tested $tree" 'any(.[]; .name == $name and .conclusion == "success")' >/dev/null; then
+  echo "ok: $REQUIRED_WORKFLOW on #$number tested tree ${tree:0:7}, the tree of ${SHA:0:7}."
+  publish true
+fi
+echo "$REQUIRED_WORKFLOW on #$number did not test tree ${tree:0:7}: main moved before the merge."
+
+# Otherwise CI on the release SHA. The push event leaves publication to the run triggered when CI
+# finishes, so both events do not race to build the same release.
 [[ "$EVENT" != push ]] || ((manual)) ||
   skip "Waiting for $REQUIRED_WORKFLOW on ${SHA:0:7}; its completion starts this workflow again."
 
