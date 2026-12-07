@@ -208,7 +208,13 @@ async fn inner(st: &Shared, project: &str, name: &str, headers: &HeaderMap) -> P
     };
     let listed = t.status == "verified" || t.status == "conditional";
     if !listed {
-        return Ok(unlisted(st, &t));
+        let library_as_given = match t.verification_id {
+            Some(v) if t.status == "unchecked" => {
+                qed_core::read::verifications::took_library_as_given(&st.db, v).await?
+            }
+            _ => false,
+        };
+        return Ok(unlisted(st, &t, library_as_given));
     }
     let page = build(st, &t).await?;
     if as_markdown {
@@ -221,7 +227,7 @@ async fn inner(st: &Shared, project: &str, name: &str, headers: &HeaderMap) -> P
     Ok(html(&page, None))
 }
 
-fn unlisted(st: &Shared, t: &TheoremDetail) -> Response {
+fn unlisted(st: &Shared, t: &TheoremDetail, library_as_given: bool) -> Response {
     let path = util::theorem_path(&t.project_slug, &t.name);
     let status = match t.status.as_str() {
         "failed" => match (&t.last_verified_at, &t.finished_at) {
@@ -234,6 +240,10 @@ fn unlisted(st: &Shared, t: &TheoremDetail) -> Response {
         },
         "open" => "An open statement: its proof is sorry. Lean's kernels accept it with sorry, so the statement is well formed, but nothing proves it yet.".to_string(),
         "incomplete" => "Its proof uses sorry, so QED does not list it.".to_string(),
+        "unchecked" if library_as_given => {
+            "Its run checked only its own modules, on top of its library's compiled modules. QED has not replayed that library, so QED does not list it."
+                .to_string()
+        }
         "unchecked" => {
             "Fewer kernels accepted it than QED's listing rule needs, so QED does not list it."
                 .to_string()

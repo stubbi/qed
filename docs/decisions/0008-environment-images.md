@@ -1,6 +1,6 @@
 # 0008: Environment images: built from source, mounted as image volumes
 
-Status: proposed, 3 Dec 2026; amended 6 Dec. Core runtime volumes and digest admission exist. Library image loading and per-step mounts are a separate rollout; a library is not qualified until the signed build and production verification pass.
+Status: proposed, 3 Dec 2026; amended 6 Dec; amended by ADR 0021 on 7 Dec (a library's profile). Core runtime volumes and digest admission exist. Library image loading and per-step mounts are a separate rollout; a library is not qualified until the signed build and production verification pass.
 
 ## Context
 
@@ -49,7 +49,8 @@ does not change the verifier.
 hash, pinned package revisions, ordered library directories and an optional packages directory.
 Paths are relative to the image's environment directory; the worker resolves them within the
 immutable image volume. The library's OCI digest binds all its bytes. The worker combines this
-metadata with the **current** verified core profile for that same Lean Git hash, and records
+metadata with the **current** verified core profile for that same Lean Git hash, its `fresh`
+kernels in module replay (ADR 0021), and records
 both verifier and library image digests in the attestation. Metadata from an older library image
 cannot override the current kernel profile, reference table or executable paths.
 
@@ -85,16 +86,23 @@ listing of each library for the module roots a run may not use, the packages a p
 and the tools it hashes. The worker gets them by mounting the images the steps run, read-only, at
 the paths they have in the image:
 
-- the verify image's `/opt` at `/opt`: the toolchains, the exporters, lean4lean, and
-  `/opt/qed/environments` with the core environments and both reference tables, which the verify
-  image's build writes (`deploy/verify/Dockerfile`, stage `environments`);
+- the verify image's `/opt/lean`, `/opt/lean4lean`, `/opt/qed` and `/opt/qed-export`, each at its
+  own path: the toolchains, the exporters, lean4lean, and `/opt/qed/environments` with the core
+  environments and both reference tables, which the verify image's build writes
+  (`deploy/verify/Dockerfile`, stage `environments`);
 - each environment image at `/opt/env/<id>`.
+
+Amended 7 Dec 2026: the four directories are mounted one by one, not `/opt` whole. A mount point
+cannot be created inside a read-only volume, so a library at `/opt/env/<id>` needs `/opt` itself
+to stay the worker image's. `scripts/tests/test_library_recipe.py` fails when the final stage of
+`deploy/verify/Dockerfile` puts any other set of directories in `/opt`, or an environment names a
+path outside them.
 
 `QED_ENVIRONMENTS` names `/opt/qed/environments` as before. `QED_ENVIRONMENT_IMAGES` lists
 `id=ghcr.io/stubbi/qed-env@sha256:<digest>` entries. The worker mounts the image's
 `opt/env/<id>` subpath at `/opt/env/<id>` and uses that same immutable pin for steps that reference
 it. A step refuses unknown, multiple or writable environment paths; collect jobs mount no library.
-The pin of the verify image moves the worker's mount and the steps' image together.
+The pin of the verify image moves the worker's mounts and the steps' image together.
 
 `Environment::load` refuses an environment when any library directory, the packages directory, the
 exporter, a kernel, the comparator or `lean` is missing, and names the path. A worker without the

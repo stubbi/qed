@@ -1,6 +1,8 @@
 # 0005: The kernels load only compiled modules QED built
 
 Status: proposed, 3 Dec 2026. Amended the same day after SEC3-01 and SEC3-02 (decisions 5 and 6).
+Amended by ADR 0021: a library image's modules are not yet checked by any environment replay, so
+runs that take them as given are not listed.
 
 ## Context
 
