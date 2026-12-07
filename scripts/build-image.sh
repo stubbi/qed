@@ -41,12 +41,10 @@ fi
 [[ -z "$(git status --porcelain --untracked-files=all)" ]] || fail "the checkout has changes; build from a clean tree"
 
 image="ghcr.io/stubbi/qed-$name"
-# Docker includes SOURCE_DATE_EPOCH in WORKDIR's cache key. Keep cached runtime
-# layers stable across commits; release identity remains in the binary and OCI labels.
-epoch=0
-if [[ "$name" != web && "$name" != worker ]]; then
-  epoch="$(git show -s --format=%ct "$commit")"
-fi
+# Docker includes SOURCE_DATE_EPOCH in WORKDIR's cache key and rewrites the
+# timestamps of exported layers. A fixed epoch lets unchanged toolchain layers
+# keep their digests between verifier releases; release identity remains in the
+# binary and OCI labels.
 metadata="$(mktemp)"
 trap 'rm -f "$metadata"' EXIT
 args=(
@@ -58,8 +56,8 @@ args=(
   --sbom=false
   --build-arg "QED_COMMIT=$commit"
   --build-arg "QED_TAG=$tag"
-  # Both timestamp policies reproduce the same commit and tag exactly.
-  --build-arg "SOURCE_DATE_EPOCH=$epoch"
+  # Keep immutable runtime layers stable across revisions as well as rebuilds.
+  --build-arg SOURCE_DATE_EPOCH=0
   # The source label links the package to this repository; it inherits its access from there.
   --label "org.opencontainers.image.source=https://github.com/stubbi/qed"
   --label "org.opencontainers.image.title=qed-$name"

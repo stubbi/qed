@@ -54,18 +54,23 @@ class BuildCache(unittest.TestCase):
         for change in ("first", "second"):
             self.head = self.s.commit({"web/style.css": change})
             self.tag = f"main-20261205000000-{self.head[:7]}"
-            for image in ("web", "worker"):
+            for image in ("web", "worker", "verify"):
                 result, calls = self.build(image=image)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 epochs = [arg for arg in calls[0] if arg.startswith("SOURCE_DATE_EPOCH=")]
                 self.assertEqual(epochs, ["SOURCE_DATE_EPOCH=0"], "A per-commit epoch invalidates Docker WORKDIR and dependency layers")
 
-    def test_verifier_keeps_its_commit_epoch(self):
+    def test_large_verifier_does_not_displace_other_gha_caches(self):
         result, calls = self.build(image="verify")
         self.assertEqual(result.returncode, 0, result.stderr)
-        epoch = self.s.git("show", "-s", "--format=%ct", self.head)
-        self.assertIn(f"SOURCE_DATE_EPOCH={epoch}", calls[0])
+        self.assertIn("SOURCE_DATE_EPOCH=0", calls[0])
         self.assertNotIn("--cache-from", calls[0])
+
+    def test_verifier_toolchains_are_separate_runtime_layers(self):
+        text = (ROOT / "deploy/verify/Dockerfile").read_text()
+        self.assertNotIn("COPY --from=lean /opt/lean /opt/lean", text)
+        for toolchain in ("v4.33.1", "v4.36.0"):
+            self.assertIn(f"COPY --from=lean /opt/lean/{toolchain} /opt/lean/{toolchain}", text)
 
     def test_only_a_main_push_in_this_repository_can_export(self):
         for changed in ({"GITHUB_EVENT_NAME": "pull_request"}, {"GITHUB_EVENT_NAME": "workflow_run"},
