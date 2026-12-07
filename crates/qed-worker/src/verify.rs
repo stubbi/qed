@@ -289,9 +289,13 @@ async fn run_created(
         run: run_id,
         seq: Default::default(),
     };
-    let registry = match input_candidate(job) {
-        Some(candidate) => Some(DbModules::for_candidate(&app.pool, candidate).await?),
-        None => None,
+    // A registry that cannot be read leaves the run to build every module.
+    let module_registry = match DbModules::for_candidate(&app.pool, input.id).await {
+        Ok(r) => Some(r),
+        Err(error) => {
+            tracing::warn!(run = %run_id, %error, "the module registry is not available to this run");
+            None
+        }
     };
     let ctx = Context {
         env,
@@ -306,7 +310,7 @@ async fn run_created(
         operated_by: "qed".into(),
         keep_exports_up_to: app.config.keep_exports_up_to,
         limits: Default::default(),
-        modules: registry
+        modules: module_registry
             .as_ref()
             .map(|r| r as &dyn qed_verify::reuse::ModuleRegistry),
     };
@@ -364,7 +368,7 @@ async fn run_created(
     crate::metrics::run_finished(att.claim.result.as_str(), started.elapsed().as_secs_f64());
     crate::modules::count_outcomes(att);
     if recorded_modules > 0 {
-        let visibility = match registry.as_ref().and_then(DbModules::viewer) {
+        let visibility = match module_registry.as_ref().and_then(DbModules::viewer) {
             Some(_) => "private",
             None => "public",
         };
@@ -373,11 +377,6 @@ async fn run_created(
     tracing::info!(candidate = %external_id, run = %run_id, result = att.claim.result.as_str(), seq = recorded.log_entry.seq,
         attestation = %att.attestation_sha256, "recorded");
     Ok(())
-}
-
-/// The candidate a verify job names.
-fn input_candidate(job: &jobs::Job) -> Option<Uuid> {
-    job.payload["candidate"].as_str()?.parse().ok()
 }
 
 /// Record the modules a run built, in the transaction that records its verdict, inside a savepoint:

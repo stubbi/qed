@@ -206,6 +206,8 @@ an evidence table revokes the worker's writes.
 | `qed_log_head_signed_timestamp_seconds` | gauge | |
 | `qed_log_oldest_unsigned_timestamp_seconds` | gauge | |
 | `qed_log_oldest_unanchored_timestamp_seconds` | gauge | 0 when every signed head is anchored in Rekor |
+| `qed_module_reuse_total` | counter | `outcome`: `reused`, `built`, `refused`, `error` (ADR 0023) |
+| `qed_modules_recorded_total` | counter | `visibility` |
 
 Queue metrics cover cost classes with a positive `QED_CLASSES` slot count. The oldest queued
 job's age starts when it becomes eligible to run. The age is zero when no jobs are ready.
@@ -216,7 +218,9 @@ timestamp is zero when the latest signed head covers the entire log or the log i
 
 Alerts to add in `stubbi/cloud`: no head signed for two intervals; `qed_jobs{state="queued"}`
 growing for an hour with no `qed_runs_total` increase; a run share of `fault` above 20 % over an
-hour; `verify-log` failing (run it as a CronJob).
+hour; `verify-log` failing (run it as a CronJob); `qed_module_reuse_total{outcome="refused"}` or
+`{outcome="error"}` increasing, which means records that runs could not use or a registry they
+could not read.
 
 Logs are JSON lines from `tracing`. OpenTelemetry traces are not wired yet.
 

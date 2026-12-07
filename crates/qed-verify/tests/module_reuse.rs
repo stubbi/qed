@@ -571,7 +571,7 @@ async fn a_wrong_module_cannot_pass_for_a_statement_it_does_not_hold() {
     let wrong = &stored_b[1].module.compiled_sha256;
 
     // A's attestation, rewritten to say A's statement source compiled to B's module, and sealed
-    // again. The seal is a digest, not a signature: anyone who can write the record can do this.
+    // again. The seal is a digest with no signature: anyone who can write the record can do this.
     let mut forged = a.attestation.clone();
     let idx = stored_a[1].module.idx as usize;
     forged.steps[idx]

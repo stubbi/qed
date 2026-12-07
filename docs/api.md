@@ -225,7 +225,7 @@ $ curl -s http://127.0.0.1:8791/api/v1/modules/bd57b09d0f21c9fb567b2a666f02c9de4
 
 `status` is `verified` when the run's counted kernels met QED's listing rule, and `unchecked`
 when they replayed the module on top of a library QED has not replayed (ADR 0021). A module is a
-building block, not a theorem: it may declare axioms or contain `sorry`, as a statement module
+building block for theorems. It may declare axioms or contain `sorry`, as a statement module
 does. `verification.result` is that run's own result; its kernels accepted the module whatever
 the result. Without `lean_sha256`, `find` matches a record of any `lean` build of the
 environment. A miss answers `200` with `module: null` and an `answer` that says so.

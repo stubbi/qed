@@ -41,7 +41,7 @@ pub enum Reuse {
     /// A record that this run does not use, and why: the module is built.
     Refused(String),
     /// The compiled module is in place.
-    Placed(ReusableModule),
+    Placed(Box<ReusableModule>),
 }
 
 /// How long reading a compiled module from the blob store may take.
@@ -126,7 +126,7 @@ pub async fn place(
         .and_then(|()| crate::local::seal_file(staged, dst, MAX_COMPILED_BYTES));
     let _ = std::fs::remove_file(staged);
     match sealed {
-        Ok(sha) if sha == found.compiled_sha256 => Reuse::Placed(found),
+        Ok(sha) if sha == found.compiled_sha256 => Reuse::Placed(Box::new(found)),
         Ok(sha) => {
             let _ = std::fs::remove_file(dst);
             Reuse::Refused(format!(

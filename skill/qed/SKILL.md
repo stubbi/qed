@@ -69,7 +69,7 @@ by a key over its environment, its source and the modules compiled before it.
 - A record gives `status`, `verified_at` (the date of the run behind it), the verification and
   attestation whose build step compiled it, and `compiled.url` to download the file. Report the
   status and that date with it.
-- A module is a building block, not a theorem. It may declare axioms or contain `sorry`, as a
+- A module is a building block for theorems. It may declare axioms or contain `sorry`, as a
   statement module does. Never report a module record as a proof.
 - `status: unchecked` means the kernels replayed the module on top of a library QED has not
   replayed. `verification.result` is the run's own result: the kernels accepted the module

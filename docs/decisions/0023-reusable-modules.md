@@ -1,0 +1,205 @@
+# 0023: Verified modules, recorded once and reused by later runs
+
+Status: proposed, 7 Dec 2026. Builds on ADR 0005 (the modules QED builds), ADR 0017
+(verification batches) and ADR 0021 (library environments replay the run's modules).
+
+## Context
+
+A pair's challenge is one or more statement modules. `run_pair` builds them one step each, in
+order, each against the ones sealed before it (`crates/qed-verify/src/pipeline.rs`, "2. Build the
+challenge"). Every run builds them again, even when an earlier run built the same file in the same
+environment.
+
+Measured on 7 Dec 2026 in production, on a batch of 92 pull requests in environment
+`v4.33.1-fc-9097e2f9`. Each request is a pair: challenge statement modules and one solution file.
+
+- The batch built 366 challenge modules, of only 208 distinct modules.
+- A `build:challenge:<M>` step took a median of 102 s.
+- A pair had 1 to 7 challenge modules.
+
+Attestations already hold each input file's SHA-256 (`fetch:inputs` outputs
+`input:<module>:sha256`) and each sealed challenge module's SHA-256 (`build:challenge:<M>` outputs
+`olean_sha256`). The blob store is content-addressed, and it holds logs and exports. It held no
+compiled modules.
+
+Verifiers are stateless pods. They start from the same checkpoint every time: the pinned
+environment image. They may need modules QED has already verified, and they should find them as an
+external user would, through the registry, and keep nothing themselves.
+
+## Decision
+
+### 1. A verified module and its key
+
+A verified module is a compiled challenge module that a QED run built in its sandbox, in a run
+whose counted kernels all accepted it.
+
+Its key is the SHA-256 of the RFC 8785 canonical JSON of:
+
+- `schema`: `qed.module-key/v1`;
+- `environment`: the environment id;
+- `lean_sha256`: the SHA-256 of the `lean` binary, as the attestation's tool `lean` names it;
+- `module`: the Lean module name;
+- `source_sha256`: the SHA-256 of the module's source file;
+- `imports`: the compiled SHA-256 of every challenge module the run sealed before it, in build
+  order. For challenge module k that is modules 0 to k-1, whether module k imports them or not,
+  since the build can read all of them.
+
+`schema` is there so that a change to how a build step compiles a module (its command, its search
+path) makes new keys, and no record of the old build is found. `imports` names compiled SHA-256s
+and not keys: a module is reused only with the very bytes it was compiled against. A rebuilt
+earlier module whose bytes differ makes every later key miss, which costs a build and never gives
+a wrong answer.
+
+Every input is in the attestation, so anyone can recompute every key of a run from it
+(`qed_core::module::challenge_modules`). Each build step also records its key as `module_key`.
+
+### 2. What a record stores
+
+The table `verified_modules` (migration 0403) holds, for each record:
+
+- the key and the five inputs;
+- the compiled module's SHA-256 and size. The bytes are in the blob store under that SHA-256.
+  The build seals only `out.olean`. A build that wrote any other file (`out.olean.server`,
+  `out.olean.private`) records `unsealed_parts`, and its module is never recorded, so a record
+  always covers every file Lean wrote;
+- the verification, its attestation SHA-256 and the build step that compiled the module;
+- `status`: `verified` when the run's counted kernels met the listing rule (the toolchain's own
+  checker and one of another family, with no library taken as given), else `unchecked`
+  (ADR 0021);
+- the visibility. A public verification gives a public record. A private one, a verification
+  batch's (ADR 0017), gives a record that only the identity that requested it sees: the owner of
+  its candidate.
+
+One unique index on `(key, owner_id) nulls not distinct` keeps one public record per key and one
+private record per key and owner. The first record stays: later inserts do nothing. The worker's
+database role may insert records and may not change or remove them, like the verdicts they come
+from (`db::roles`).
+
+### 3. When a module is recorded
+
+After a run, in the transaction that records its verification, the worker records each challenge
+module that `qed_core::module::recordable` allows:
+
+- the run is QED's own (`runner: qed`) and its seal holds;
+- every counted kernel step is `ok` and read the run's compiled modules (`input` `module` or
+  `fresh`), and `check:modules` passed. An export kernel checks only what the solution's export
+  reaches, never a whole module, so a run whose counted kernels read exports records nothing;
+- the run built the module itself: a reused module is not recorded again;
+- its sealed file, read again from the run's directory, hashes to the step's `olean_sha256`, is at
+  most 64 MiB, and is stored in the blob store.
+
+The run's overall result does not matter: a pair can fail on its solution after its kernels
+accepted the statement modules. The record says the run's result beside it.
+
+Recording goes through a savepoint. A record that cannot be written is left out and never keeps
+the verdict from being recorded.
+
+### 4. One lookup for everyone
+
+`qed_core::db::modules::find` answers every lookup: a key, or the inputs (with or without
+`lean_sha256`). It returns a public record first, else the viewer's own private one.
+
+- REST: `GET /api/v1/modules/{key}`, `POST /api/v1/modules/find` and
+  `GET /api/v1/modules/{key}/compiled`. A record gives its status, the date of the run behind it,
+  the verification, the attestation and the build step, and the URL of the compiled file. A
+  verification client's credential (`Bearer qedv_…`) is the viewer for its own private modules.
+  Any other request reads public modules.
+- MCP: `find_module` and `get_module`, the same answers.
+- The worker: `qed_worker::modules::DbModules` implements the pipeline's `ModuleRegistry` port
+  with the same function, as the run's requester: the owner of a private candidate, or nobody for
+  a public one. A public run therefore never uses a private record, and its attestation never
+  names one.
+
+### 5. How a run reuses a module
+
+Before each challenge module's build, `run_pair` asks the port on its `Context` for the module's
+key (`crates/qed-verify/src/reuse.rs`). The default is no port: local runs, witnesses and the
+existing tests build every module as before. On a record, the run checks it before it uses it:
+
+1. The record's attestation holds its seal, and `recordable` on it, recomputed by this run, holds
+   this key with the record's compiled SHA-256. So the earlier run compiled this very module from
+   this very source against these very imports, and its counted kernels accepted it.
+2. The compiled bytes, read from the blob store within 60 s, have the record's size and hash to
+   its SHA-256 once sealed where the build would have sealed them.
+
+A record that fails a check is refused: the step builds the module and records why in
+`reuse_refused`. A record that passes makes the step a trusted step named
+`build:challenge:<M>` with the command `qed-verify reuse <key>`. It runs no pod and no process, and
+records `olean_sha256`, `module_key`, `reused_from` (the earlier attestation's SHA-256) and
+`reused_verification`.
+
+### 6. Reuse never weakens a verdict
+
+Every later step of the reusing run still runs on the module: `export:challenge` exports it,
+`check:modules` checks its name and constant tables, and every counted kernel replays it with the
+solution. The statement QED lists is from this run's own export. The run page, the verification's
+API answer and the theorem page and record say "reused from" the earlier attestation, with a link.
+
+## Threat model
+
+**A poisoned or wrong record.** Only the worker writes records, from its own runs, in the
+transaction of the verification they come from, and nobody but the database owner changes them.
+A reusing run checks the record against the earlier sealed attestation and the bytes against
+their SHA-256 (tests `a_record_its_attestation_does_not_back_is_refused` and
+`a_record_whose_module_is_missing_is_refused`).
+
+**What the kernels and the statement hash catch.** Say a record names a wrong compiled module and
+passes the checks above, because a database writer forged a matching attestation (a seal is a
+digest anyone can recompute, with no signature). The kernels replay that module, so every declaration in it is
+well typed on its imports. The statement QED lists, and its `statement_sha256`, come from this
+run's export of that same module, and the solution must prove exactly that statement. So the run
+cannot pass for a statement the module does not hold: a solution of the source's statement is
+rejected as a statement mismatch, and a solution of the module's statement passes as a proof of
+the module's statement (test `a_wrong_module_cannot_pass_for_a_statement_it_does_not_hold`).
+
+What they do not catch is the link from the source file to the module: that the module is what
+the file whose SHA-256 the run's inputs list compiles to. With a forged record, a theorem page
+would show the module's statement beside a source file that states something else. That link
+rests on QED's own build and on the record. It rests on the build without reuse too: a statement
+file's code runs while Lean elaborates it, and QED shows what the compiled module holds. The run
+does not yet check that the earlier attestation is in the signed log. That check would leave a
+database writer unable to forge one (follow-up).
+
+**Collisions.** A key is a SHA-256 over canonical JSON, which writes distinct inputs as distinct
+bytes, and a compiled module is addressed by its own SHA-256. Two inputs share a key only through
+a SHA-256 collision.
+
+**A private module leaking to another identity.** A lookup sees public records and the viewer's
+own. A private module of another client answers `404` with the same message as a key nobody
+recorded, over REST, MCP and the download (test `private_modules_are_seen_only_by_their_client`).
+A public run looks up as nobody. A private record needs an owner, or it is not written.
+
+**Cache stampedes.** Nothing waits for a build another run has under way. Two runs that need the
+same module at once both build it, and the first record stays. The cost is bounded by the number
+of runs at once (`QED_CLASSES`), and a lookup is one index read.
+
+**Size and abuse.** A record's compiled module is 1 byte to 64 MiB, its name at most 512 bytes and
+its imports at most 64, each checked in the code and by the table. A key lookup reads one index
+(test `a_lookup_by_key_uses_its_index`). `POST /api/v1/modules/find` counts against the read
+limit, as reads do. No request writes a record: a record is what QED's own sandboxed build made
+from a source someone submitted, so a submitter can only reach the key of the same source. A
+statement file whose code makes its build differ from run to run is compiled once, and later runs
+use that compiled module.
+
+## Consequences
+
+- On the measured batch, 158 of the 366 builds would have been reuses: about 4.5 hours of build
+  steps at the median of 102 s. That is an upper bound. Pairs that need the same module at the same
+  time both build it, and a module rebuilt with other bytes makes the modules after it miss.
+- A reused step costs two queries (the record and the earlier attestation) and one blob read, and
+  the next step's staging uploads the module to the run's volume.
+- In `v4.33.1-fc-9097e2f9` every record is `unchecked`, as every theorem there is until QED replays
+  the library (ADR 0021). Reuse does not depend on the status: the reusing run replays the module
+  in its own kernels.
+- Environments whose counted kernels read exports (v4.36) record no modules. Giving the export
+  kernels the challenge export would let them (follow-up).
+- Projects and comparator configurations still build every module. Their modules come from
+  `lake build`, one step for the whole project.
+- Compiled modules stay in the blob store, as exports do. Nothing removes them.
+
+## Follow-ups
+
+- Check, before reuse, that the earlier attestation's log entry is covered by a signed head.
+- Let export kernels check the challenge export, so that v4.36 environments record modules.
+- Measure the saving on the next batch: `qed_module_reuse_total{outcome}` counts reused, built,
+  refused and failed lookups, and `qed_modules_recorded_total{visibility}` counts records.
