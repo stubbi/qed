@@ -1428,10 +1428,14 @@ mod tests {
         let full = "0/6 nodes are available: 2 node(s) didn't match Pod's node affinity/selector, \
             4 Insufficient memory.";
         let (log, _) = tokio::sync::mpsc::channel(1);
-        let e = quick(api(full), Duration::from_millis(200))
+        // The autoscaler gets the whole margin to start a node.
+        let placement = Duration::from_millis(400);
+        let started = Instant::now();
+        let e = quick(api(full), placement)
             .wait("step", Duration::from_secs(30), &log)
             .await
             .unwrap_err();
+        assert!(started.elapsed() >= placement, "it waited for a node");
         let why = crate::room::no_room(&e).expect("no room").0.clone();
         assert!(
             why.starts_with("no node had room for the step's pod for ") && why.ends_with(full),

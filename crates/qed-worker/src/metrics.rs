@@ -225,7 +225,12 @@ pub fn init() {
 
 /// A run the cluster had no room for: its job was `queued` again or `ended`.
 pub fn room_wait(outcome: &str) {
-    ROOM_WAITS.with_label_values(&[outcome]).inc();
+    room_waits(outcome, 1);
+}
+
+/// `n` jobs that waited for room were `queued` again or `ended`.
+pub fn room_waits(outcome: &str, n: u64) {
+    ROOM_WAITS.with_label_values(&[outcome]).inc_by(n);
 }
 
 /// What the quotas leave for runs, or `None` when the worker cannot tell.

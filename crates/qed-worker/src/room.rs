@@ -187,6 +187,42 @@ pub fn room(
     Some(Room { runs, by_resource })
 }
 
+/// Why the quotas leave room for no run, for the jobs they hold back: each resource without room,
+/// with what is left behind of what it allows, and what one run needs.
+pub fn no_room_why(room: &Room) -> String {
+    let amount = |resource: &str, v: i64| {
+        if resource.ends_with("memory") || resource.ends_with("storage") {
+            format!("{:.1}Gi", v as f64 / (1u64 << 30) as f64)
+        } else if resource.ends_with("cpu") {
+            format!("{v}m")
+        } else {
+            v.to_string()
+        }
+    };
+    let full: Vec<String> = room
+        .by_resource
+        .iter()
+        .filter(|(_, r)| r.runs == 0)
+        .map(|(k, r)| {
+            if r.need > r.hard {
+                format!(
+                    "{k}: a run needs {} and the quota allows {}",
+                    amount(k, r.need),
+                    amount(k, r.hard)
+                )
+            } else {
+                format!(
+                    "{k}: {} of {} left behind, {} needed per run",
+                    amount(k, r.left_behind),
+                    amount(k, r.hard),
+                    amount(k, r.need)
+                )
+            }
+        })
+        .collect();
+    format!("the quotas leave room for no run ({})", full.join("; "))
+}
+
 /// What the job loops lease verify jobs within.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lease {
@@ -487,6 +523,44 @@ mod tests {
         assert_eq!(
             room(&[quota(&[("services", 0, 0)])], &need(), &[], &[], &running),
             None
+        );
+    }
+
+    #[test]
+    fn a_zero_room_says_which_resource_is_full() {
+        let full = ResourceRoom {
+            hard: 8,
+            left_behind: 8,
+            need: 1,
+            runs: 0,
+        };
+        let memory = ResourceRoom {
+            hard: 80 * GI,
+            left_behind: 75 * GI,
+            need: 10 * GI,
+            runs: 0,
+        };
+        let cpu = ResourceRoom {
+            hard: 1000,
+            left_behind: 0,
+            need: 2000,
+            runs: 0,
+        };
+        let room = Room {
+            runs: 0,
+            by_resource: [
+                ("persistentvolumeclaims".to_string(), full),
+                ("requests.memory".to_string(), memory),
+                ("pods".to_string(), ResourceRoom { runs: 4, ..full }),
+                ("requests.cpu".to_string(), cpu),
+            ]
+            .into(),
+        };
+        assert_eq!(
+            no_room_why(&room),
+            "the quotas leave room for no run (persistentvolumeclaims: 8 of 8 left behind, 1 \
+             needed per run; requests.cpu: a run needs 2000m and the quota allows 1000m; \
+             requests.memory: 75.0Gi of 80.0Gi left behind, 10.0Gi needed per run)"
         );
     }
 
