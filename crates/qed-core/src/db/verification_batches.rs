@@ -137,8 +137,8 @@ pub struct ItemStatus {
     pub started_at: Option<DateTime<Utc>>,
     pub latest_started_at: Option<DateTime<Utc>>,
     pub attempts: i32,
-    /// Set while the item is queued because QED's cluster had no room for its run: when that wait
-    /// began. `reason` says what the cluster refused. A wait uses no attempt.
+    /// Set while the item is queued because QED's cluster had no room for its run, or has room for
+    /// no run: when that wait began. `reason` says what is full. A wait uses no attempt.
     pub waiting_for_room_since: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     pub verification_id: Option<Uuid>,
