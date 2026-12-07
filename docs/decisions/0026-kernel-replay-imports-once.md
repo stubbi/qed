@@ -34,7 +34,10 @@ for `leanchecker` and 4 to 6 s for lean4lean, against about 2 minutes each insid
 
 1. **One process for all of a run's modules.** Both counted kernels get every run module in one
    process: `qed-leanchecker M1 … Mn`, `qed-lean4lean M1 … Mn` (`{modules}` in the profile,
-   `Environment::library_profile`). The environment replay passes its roots the same way.
+   `Environment::library_profile`). The environment replay passes its roots the same way. A
+   command that names `{module}`, one module per process, is refused where an environment is
+   loaded and where a step builds its command (`KernelSpec::check_placeholders`); a module
+   kernel's command names `{modules}` once.
 2. **One import, an environment per module.** The programs replay the modules one after another.
    For each module, `QedModules.Imports.state` (deploy/lean/replay/QedModules.lean) runs Lean's
    `importModulesCore` on top of every module the process has read already, so only files new to
@@ -56,16 +59,22 @@ for `leanchecker` and 4 to 6 s for lean4lean, against about 2 minutes each insid
    `Forge.lean`, and runs 19 cases through the upstream program with a process per module and
    through QED's build with one process. The exit codes must be equal and must be what the case
    expects. A passing case must replay the same modules, and lean4lean must count the same
-   declarations. The cases: chains of 1 to 6 modules, in both orders; a diamond; three unconnected
-   modules with different imports; one name in two unconnected modules; a run module that declares
-   a name of a library module it does not import; a proof the kernel must reject, alone, in the
-   middle of a chain and under a module that imports it; a theorem whose name and type another run
-   module declares, with a wrong proof; a module whose constant refers to a library constant it
-   does not import, while another run module imports it; a module whose imports declare one name
-   twice; and a module with no imports, on which the two programs disagree as they did before.
-   `scripts/tests/test_replay_verdicts.py` runs the comparison with stand-in programs, and
-   `scripts/tests/mutate.py` checks that each weakening of the comparison, its wiring or the driver
-   fails a test.
+   declarations. Both programs replay a process's modules in the reverse of the order given
+   (`targetModules` is built with `List.insert`, which puts each new module first), and a module's
+   environment could only take something from a module replayed before it, so every case of
+   several modules runs in both orders: 18 cases, 35 runs. The cases: chains of 1 to 6 modules; a
+   diamond; three unconnected modules with different imports; one name in two unconnected modules;
+   a run module that declares a name of a library module it does not import; a proof the kernel
+   must reject, alone, in the middle of a chain and under a module that imports it; a theorem whose
+   name and type another run module declares, with a wrong proof, both when that module stands
+   alone and when a third imports it; a module whose constant refers to a library constant it does
+   not import, while another run module imports it; a module whose imports declare one name twice;
+   and a module with no imports, on which the two programs disagree as they did before. A build
+   whose `Imports.state` gives each module every module read before it, except the module itself,
+   passes the 19 cases of the first version, which ran each case in one order, and fails
+   `QedO1 QedU3` and `QedT1 QedOnT2`: it accepts both. `scripts/tests/test_replay_verdicts.py`
+   runs the comparison with stand-in programs, and `scripts/tests/mutate.py` checks that each
+   weakening of the comparison, its wiring or the driver fails a test.
 5. **The profile keeps its name.** `v4.33-module-replay+v4.36-advisory` checks the same thing.
    The binaries change, so their hashes in the attestation change, and each kernel's `from` and
    `note` say that one process replays the run's modules.
@@ -99,13 +108,13 @@ every module into that one environment. The questions it raises, and the answers
 - **A superset of a module's imports.** Lean's elaborator never refers to a constant outside a
   module's imports, but a build that runs hostile code can write such a module. A process of its
   own rejects it: the constant is unknown. In one environment for all modules the constant would be
-  there whenever another run module imports it, and the module would pass (case `QedU3 QedO1`).
+  there whenever another run module imports it, and the module would pass (case `QedO1 QedU3`).
   Here each module's environment holds its own closure and nothing else, and the module is rejected
   as before.
 - **Name clashes.** `Lean.Environment.replay` skips a theorem whose name, type and universe
   parameters are already in the environment. In one environment, a run module's theorem with a
-  wrong proof would be skipped when another run module declared the same theorem (case
-  `QedT2 QedT1`). Two run modules that declare one name, or a run module that declares a name of a
+  wrong proof would be skipped when another run module declared the same theorem (cases
+  `QedT2 QedT1` and `QedT1 QedOnT2`). Two run modules that declare one name, or a run module that declares a name of a
   library module it does not import, would be rejected there and pass alone (cases `QedK1 QedK2`,
   `QedU2 QedL1`). Here every case gets the verdict of a process per module.
 - **Run modules not connected by imports.** Each gets its own environment. Nothing one module
@@ -126,38 +135,58 @@ fallback to a process per module. What changes:
   import keeps the import names of the module that named them, which live in that module's data.
 - **Failures.** A file that cannot be imported ends the process at that module, and the step is
   rejected, as the loop rejected it. A cycle of imports, which only a forged header can make,
-  overflows the stack in both. The loop could have reported an earlier module's rejection first;
-  the step is now a fault. Neither accepts.
+  makes `importModulesCore` read the cycle's files again at every level until memory runs out, in
+  both. Under `ulimit -v 6000000` upstream `leanchecker`, lean4lean and both QED builds exit 1 with
+  `failed to read file`, a rejection. Under a pod's memory limit the process is killed, a fault.
+  The loop could have reported an earlier module's rejection before it reached the cycle. Neither
+  accepts.
 
 ## Measurements
 
-Native: a 2 vCPU VM, warm page cache. Under runsc: release-20261012.0, the toolchain and the modules
-as read-only bind mounts, all processes of a step in one sandbox, as in a step pod. The VM's limit
-of 20,000 open files does not fit `import Lean` under runsc, so the modules import `Lean.Meta`
-(1,520 modules, 159,000 constants): five modules `QedB1` to `QedB5` with four declarations each, and
-a solution that imports them. 1 module is `QedB1`; 3 are `QedB1`, `QedB2` and one importing both; 6
-are `QedB1` to `QedB5` and one importing all. Before: the ADR 0022 builds, one process per module.
-After: this build, one process. The median of three runs, wall time of the whole step; peak RSS of
-the largest process.
+Native: a 2 vCPU VM, warm page cache. Under runsc: release-20261012.0, all processes of a step in
+one sandbox, as in a step pod, with the toolchain, the modules and the binaries as read-only bind
+mounts. The VM's limit of 20,000 open files does not fit `import Lean` under runsc, so the modules
+(`scripts/bench/kernel-replay/modules`) import `Lean.Meta`, 1,520 modules: `QedB1` to `QedB5` with
+four declarations each, `QedS3` importing `QedB1` and `QedB2`, and `QedS6` importing all five. 1
+module is `QedB1`; 3 are `QedB1 QedB2 QedS3`; 6 are `QedB1` to `QedB5` and `QedS6`. Before: one
+process per module, with `qed-leanchecker` and `qed-lean4lean` built at 2125eba, the commit before
+this change. After: one process, with both built at this change. The median of three runs, of the
+step's wall time and of the peak RSS of its largest process:
 
 | Where | Kernel | Modules | Before | After | Peak RSS before | Peak RSS after |
 | --- | --- | --- | --- | --- | --- | --- |
-| native | `qed-leanchecker` | 1 | 0.8 s | 0.8 s | 1,018 MiB | 1,015 MiB |
-| native | `qed-leanchecker` | 3 | 2.3 s | 1.2 s | 1,018 MiB | 1,016 MiB |
-| native | `qed-leanchecker` | 6 | 3.9 s | 2.2 s | 1,018 MiB | 1,016 MiB |
-| native | `qed-lean4lean` | 1 | 0.8 s | 0.9 s | 890 MiB | 879 MiB |
-| native | `qed-lean4lean` | 3 | 1.7 s | 1.2 s | 890 MiB | 879 MiB |
-| native | `qed-lean4lean` | 6 | 4.4 s | 2.2 s | 890 MiB | 880 MiB |
-| runsc | `qed-leanchecker` | 1 | 11.1 s | 7.8 s | 1,554 MiB | 1,551 MiB |
-| runsc | `qed-leanchecker` | 3 | 27.6 s | 10.0 s | 1,554 MiB | 1,549 MiB |
-| runsc | `qed-leanchecker` | 6 | 68.7 s | 18.6 s | 1,555 MiB | 1,549 MiB |
-| runsc | `qed-lean4lean` | 1 | 9.4 s | 9.7 s | 1,543 MiB | 1,540 MiB |
-| runsc | `qed-lean4lean` | 3 | 28.0 s | 12.6 s | 1,545 MiB | 1,542 MiB |
-| runsc | `qed-lean4lean` | 6 | 75.5 s | 12.0 s | 1,545 MiB | 1,542 MiB |
+| native | `qed-leanchecker` | 1 | 0.6 s | 0.5 s | 998 MiB | 974 MiB |
+| native | `qed-leanchecker` | 3 | 2.0 s | 1.2 s | 998 MiB | 974 MiB |
+| native | `qed-leanchecker` | 6 | 2.7 s | 1.0 s | 998 MiB | 975 MiB |
+| native | `qed-lean4lean` | 1 | 0.6 s | 0.6 s | 860 MiB | 848 MiB |
+| native | `qed-lean4lean` | 3 | 1.6 s | 0.8 s | 861 MiB | 849 MiB |
+| native | `qed-lean4lean` | 6 | 2.2 s | 1.1 s | 861 MiB | 849 MiB |
+| runsc | `qed-leanchecker` | 1 | 7.1 s | 6.0 s | 1,553 MiB | 1,549 MiB |
+| runsc | `qed-leanchecker` | 3 | 22.2 s | 5.7 s | 1,554 MiB | 1,549 MiB |
+| runsc | `qed-leanchecker` | 6 | 34.3 s | 8.0 s | 1,554 MiB | 1,548 MiB |
+| runsc | `qed-lean4lean` | 1 | 5.9 s | 5.0 s | 1,543 MiB | 1,539 MiB |
+| runsc | `qed-lean4lean` | 3 | 17.2 s | 6.4 s | 1,544 MiB | 1,540 MiB |
+| runsc | `qed-lean4lean` | 6 | 31.7 s | 5.7 s | 1,545 MiB | 1,541 MiB |
 
-With one module both builds do the same work; the differences there are noise from other jobs on the
-VM, which spread the runsc runs by up to 70% (each run is in the pull request). Under runsc each
-module after the first cost 8 to 13 s before and 0.5 to 2.2 s after.
+With one module both builds do the same work; the differences there are noise. Under runsc each
+module after the first cost 5.2 to 7.6 s before and under 0.8 s after. Commands, with the toolchain
+in `/opt/lean/v4.33.1`:
+
+```sh
+sh deploy/lean/build.sh leanprover/lean4:v4.33.1 <out> <lean4export at 15f6055>   # qed-leanchecker
+# qed-lean4lean: the lean4lean steps of deploy/verify/Dockerfile, at lean4lean 61ff34d
+python3 scripts/bench/kernel-replay/measure.py --toolchain /opt/lean/v4.33.1 \
+  --before-leanchecker <2125eba>/qed-leanchecker --after-leanchecker <this>/qed-leanchecker \
+  --before-lean4lean <2125eba>/qed-lean4lean --after-lean4lean <this>/qed-lean4lean \
+  --runsc <runsc> --out results.jsonl
+```
+
+Formal Conjectures was not measured with this change. Its library image (2.8 GB compressed, about
+5 GB of compiled modules) did not fit the disk budget of the machine the change was made on. ADR 0021 measured one process of the pair
+`mo-327780` at 5.3 GiB. One process now holds the union of the run modules' closures, which for a
+pair is the solution's closure, so the step should stay near that peak, under `QED_STEP_MEMORY`
+(10 GiB). That, and the wall time of `mo-327780` and the 8-module Erdős 142 pair natively with the
+library image on 2 CPU, are measured before the image with this change serves runs.
 
 ## Consequences
 
@@ -171,6 +200,5 @@ module after the first cost 8 to 13 s before and 0.5 to 2.2 s after.
 - The core environment's `fresh` kernels run the same binaries with `--fresh`, whose path this
   change leaves as it was. Its attestations name the new binaries and `from`.
 - The image build runs `same-verdicts.sh` twice, about 30 s each on 2 vCPU.
-- Not verified: the step times in production with Formal Conjectures, under gVisor on a Lean node,
-  and the memory of a run whose modules have large disjoint closures. Both need a Lean node and are
-  measured from the attestations of the first batch after this change.
+- Not verified: the step times and peak memory with Formal Conjectures, natively and under gVisor
+  on a Lean node, and the memory of a run whose modules have large disjoint closures.

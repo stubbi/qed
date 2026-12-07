@@ -551,9 +551,11 @@ v4.33 and v4.36. A kernel that accepts a foreign export may still be wrong about
   another, each against the environment of its own import closure, which `finalizeImport` builds
   from exactly the modules a process of its own would list, in its order (ADR 0026). The image build
   compares the verdicts with those of upstream's programs run once per module, on chains, a diamond,
-  unconnected modules, name clashes and forged modules (`deploy/lean/replay/same-verdicts.sh`).
-  Under runsc, six modules that import `Lean.Meta` took 18.6 s instead of 68.7 s for `leanchecker`
-  and 12.0 s instead of 75.5 s for lean4lean.
+  unconnected modules, name clashes and forged modules, each in both orders
+  (`deploy/lean/replay/same-verdicts.sh`). A kernel command that names `{module}`, one module per
+  process, is refused.
+  Under runsc, six modules that import `Lean.Meta` took 8.0 s instead of 34.3 s for `leanchecker`
+  and 5.7 s instead of 31.7 s for lean4lean (`scripts/bench/kernel-replay`).
 - **Advisory:** the five v4.36 export kernels that start, and `lake comparator` from v4.36. It
   accepts the corpus's good pair on v4.33.1 exports. Its kernels are v4.36's, so it does not count
   here.
