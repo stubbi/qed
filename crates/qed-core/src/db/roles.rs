@@ -34,7 +34,7 @@ const SIGNER_READS: [&str; 5] = [
 const SIGNER_APPENDS: [&str; 3] = ["log_heads", "log_head_anchors", "signing_keys"];
 /// Every table the site writes, and how: what crates/qed-web and the qed-core functions it calls
 /// write, and what their triggers write. Anything else the site may only read.
-const WEB_WRITES: [(&str, &[&str]); 29] = [
+const WEB_WRITES: [(&str, &[&str]); 31] = [
     ("account_emails", &["insert"]),
     ("account_logins", &["insert", "update"]),
     ("candidates", &["insert", "update"]),
@@ -63,6 +63,8 @@ const WEB_WRITES: [(&str, &[&str]); 29] = [
     ("sign_in_pending", &["insert", "delete"]),
     ("sources", &["insert"]),
     ("statement_shapes", &["update"]),
+    ("verification_batches", &["insert"]),
+    ("verification_batch_items", &["insert"]),
     ("witness_runs", &["insert"]),
 ];
 
