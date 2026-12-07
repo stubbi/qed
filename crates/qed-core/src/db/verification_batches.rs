@@ -26,6 +26,19 @@ pub enum Error {
     Database(#[from] sqlx::Error),
 }
 
+impl Error {
+    /// The message for the client: a refused request's whole chain, so it reads the cause
+    /// ("origin of k: use an owner/repository locator") with the item it concerns. A database
+    /// error's text stays on the server.
+    pub fn client_message(&self) -> String {
+        match self {
+            Error::Invalid(e) => format!("{e:#}"),
+            Error::Database(_) => "QED could not complete the request".into(),
+            other => other.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, sqlx::FromRow)]
 struct Client {
     owner_id: Uuid,
@@ -605,6 +618,20 @@ mod tests {
         let sealed = evidence(&pool, &tokens[0], a.0, candidate).await.unwrap();
         assert_eq!(sealed.verification_id, result.verification_id);
         assert_eq!(sealed.attestation_sha256, att.attestation_sha256);
+    }
+
+    #[test]
+    fn an_invalid_request_says_why() {
+        let mut v = serde_json::to_value(batch()).unwrap();
+        v["items"][0]["origin"]["repository"] = json!("https://github.com/owner/repo");
+        let request: Batch = serde_json::from_value(v).unwrap();
+        let message = Error::from(request.validate().unwrap_err()).client_message();
+        assert_eq!(
+            message,
+            "origin of example: use an owner/repository locator"
+        );
+        let database = Error::from(sqlx::Error::Protocol("relation secret_table".into()));
+        assert!(!database.client_message().contains("secret_table"));
     }
 
     #[test]
