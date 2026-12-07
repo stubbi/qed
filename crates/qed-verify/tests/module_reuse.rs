@@ -12,11 +12,11 @@ use std::sync::Mutex;
 
 use qed_core::attestation::Attestation;
 use qed_core::blob::{BlobStore, LocalBlobStore};
-use qed_core::module::{self, REUSE_REFUSED, REUSED_FROM, REUSED_VERIFICATION};
+use qed_core::module::{self, REUSE_REFUSED, REUSED_FROM, REUSED_VERIFICATION, UNSEALED_PARTS};
 use qed_core::run::{RunResult, StepRecord, StepVerdict};
 use qed_verify::env::{Environment, KernelInput, KernelSpec, Reference};
-use qed_verify::local::Sandbox;
-use qed_verify::pipeline::{self, Context, LocalExecutor, NoObserver, RunOutput};
+use qed_verify::local::{Command, Outcome, Sandbox};
+use qed_verify::pipeline::{self, Context, Executor, LocalExecutor, NoObserver, RunOutput};
 use qed_verify::reuse::{self, ModuleRegistry, ReusableModule};
 use qed_verify::spec::{PairSpec, PairStyle, SUBMISSION, SourceFile};
 
@@ -120,11 +120,15 @@ impl Toolchain {
             std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
                 .unwrap();
         };
-        // lean -R <root> -o <out> <src>: the module holds its source.
+        // lean -R <root> -o <out> <src>: the module holds its source, and, as `include_str` or
+        // `IO.FS.readFile` in an `elab` could, any `QedExtra.lean` beside it. A source that asks
+        // for the module system gets a second part.
         script(
             tc.join("bin/lean"),
             format!(
-                "echo \"lean $5\" >> {log}\n{{ echo compiled; cat \"$5\"; }} > \"$4\"",
+                "echo \"lean $5\" >> {log}\n\
+                 {{ echo compiled; cat \"$5\"; cat \"$(dirname \"$5\")/QedExtra.lean\" 2>/dev/null; }} > \"$4\"\n\
+                 if grep -q 'module system' \"$5\"; then echo part > \"$4.server\"; fi",
                 log = log.display()
             ),
         );
@@ -239,13 +243,23 @@ fi"#
         blobs: &dyn BlobStore,
         modules: Option<&dyn ModuleRegistry>,
     ) -> (RunOutput, PathBuf) {
-        let executor = LocalExecutor::new(Sandbox::None);
+        let executor = Recording::default();
+        self.run_with(&executor, spec, blobs, modules).await
+    }
+
+    async fn run_with(
+        &self,
+        executor: &dyn Executor,
+        spec: &PairSpec,
+        blobs: &dyn BlobStore,
+        modules: Option<&dyn ModuleRegistry>,
+    ) -> (RunOutput, PathBuf) {
         let work = self.work();
         let ctx = Context {
             env: &self.env,
             reference: &self.reference,
             reference_sha256: "fake".into(),
-            executor: &executor,
+            executor,
             blobs,
             observer: &NoObserver,
             work: work.clone(),
@@ -259,6 +273,42 @@ fi"#
         let out = pipeline::run_pair(&ctx, spec).await.unwrap();
         assert!(out.attestation.check_seal());
         (out, work)
+    }
+}
+
+/// The local executor, keeping every command it ran.
+struct Recording {
+    inner: LocalExecutor,
+    commands: Mutex<Vec<Command>>,
+}
+
+impl Default for Recording {
+    fn default() -> Recording {
+        Recording {
+            inner: LocalExecutor::new(Sandbox::None),
+            commands: Mutex::default(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Executor for Recording {
+    async fn run(
+        &self,
+        cmd: Command,
+        log: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> anyhow::Result<Outcome> {
+        self.commands.lock().unwrap().push(cmd.clone());
+        self.inner.run(cmd, log).await
+    }
+    fn sandbox(&self) -> String {
+        self.inner.sandbox()
+    }
+    fn image(&self) -> String {
+        self.inner.image()
+    }
+    fn host(&self) -> String {
+        self.inner.host()
     }
 }
 
@@ -682,4 +732,163 @@ async fn a_record_whose_module_is_missing_is_refused() {
         s.outputs
     );
     assert_eq!(builds_of(&t.calls(), "QedDefs.lean"), 1);
+}
+
+fn with_extra(mut spec: PairSpec, extra: &str) -> PairSpec {
+    spec.challenge.push(SourceFile {
+        module: "QedExtra".into(),
+        path: "QedExtra.lean".into(),
+        text: format!("{extra}\n"),
+    });
+    spec
+}
+
+/// A statement module's build cannot read another challenge file, so nothing outside its key
+/// shapes what it compiles to, and a run's verdict does not depend on what earlier runs recorded.
+/// Here a later challenge file, `QedExtra`, says B, and a build that could read it would fold B
+/// into the statement module (as `include_str` could).
+#[tokio::test]
+async fn a_build_reads_no_other_challenge_file_so_reuse_cannot_change_a_verdict() {
+    let t = Toolchain::new();
+    let blobs_dir = tempfile::tempdir().unwrap();
+    let blobs = LocalBlobStore::new(blobs_dir.path());
+    let registry = Registry::default();
+    let first = with_extra(pair("one", false, true), "-- statement: B");
+    let (one, work) = t.run(&first, &blobs, Some(&registry)).await;
+    registry.record(&blobs, &work, &one.attestation, "v1").await;
+    let second = with_extra(pair("one", false, true), "-- extra");
+    let (with_registry, _) = t.run(&second, &blobs, Some(&registry)).await;
+    let (without, _) = t.run(&second, &blobs, None).await;
+    assert_eq!(
+        with_registry.attestation.claim.result, without.attestation.claim.result,
+        "the same inputs give the same verdict, whatever was recorded before"
+    );
+    assert_eq!(
+        without.attestation.claim.result,
+        RunResult::Fail,
+        "{}",
+        without.attestation.claim.reason
+    );
+    assert_eq!(
+        one.attestation.claim.result,
+        RunResult::Fail,
+        "the statement module states A: QedExtra's B never reached it"
+    );
+}
+
+/// Each challenge build mounts its own source's directory, holding that one file, and the sealed
+/// modules: the paths its key names.
+#[tokio::test]
+async fn each_challenge_build_mounts_only_its_own_source_and_the_sealed_modules() {
+    let t = Toolchain::new();
+    let blobs_dir = tempfile::tempdir().unwrap();
+    let blobs = LocalBlobStore::new(blobs_dir.path());
+    let executor = Recording::default();
+    let spec = with_extra(pair("one", false, false), "-- extra");
+    let (o, work) = t.run_with(&executor, &spec, &blobs, None).await;
+    assert_eq!(o.attestation.claim.result, RunResult::Pass);
+    let lean = t.env.lean().display().to_string();
+    let builds: Vec<Command> = executor
+        .commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| {
+            c.argv.first() == Some(&lean) && c.argv.iter().any(|a| a.contains("/in/challenge/"))
+        })
+        .cloned()
+        .collect();
+    assert_eq!(builds.len(), 3);
+    for (k, c) in builds.iter().enumerate() {
+        let root = work.join(format!("in/challenge/c{k}"));
+        let in_run: Vec<&PathBuf> = c.ro.iter().filter(|p| p.starts_with(&work)).collect();
+        assert_eq!(
+            in_run,
+            vec![&root, &work.join("sealed/challenge")],
+            "build {k} reads only its own source and the sealed modules"
+        );
+        let files: Vec<_> = std::fs::read_dir(&root).unwrap().collect();
+        assert_eq!(files.len(), 1, "{} holds one source", root.display());
+        assert_eq!(c.argv[2], root.display().to_string(), "-R is its own root");
+    }
+}
+
+/// A record whose attestation is honest for the key, but whose compiled SHA-256 and bytes are
+/// another module's, is refused: the attestation sealed something else for this key.
+#[tokio::test]
+async fn a_record_whose_module_is_not_what_its_attestation_sealed_is_refused() {
+    let t = Toolchain::new();
+    let blobs_dir = tempfile::tempdir().unwrap();
+    let blobs = LocalBlobStore::new(blobs_dir.path());
+    let registry = Registry::default();
+    let (a, work_a) = t
+        .run(&pair("one", false, false), &blobs, Some(&registry))
+        .await;
+    let (b, work_b) = t
+        .run(&pair("one", true, true), &blobs, Some(&registry))
+        .await;
+    let stored_a = reuse::store_built(&blobs, &work_a, &a.attestation).await;
+    let stored_b = reuse::store_built(&blobs, &work_b, &b.attestation).await;
+    registry.put(
+        &stored_a[1].module.key,
+        ReusableModule {
+            compiled_sha256: stored_b[1].module.compiled_sha256.clone(),
+            compiled_bytes: stored_b[1].bytes,
+            verification_id: "v1".into(),
+            attestation: a.attestation.clone(),
+        },
+    );
+    t.forget_calls();
+    let (again, _) = t
+        .run(&pair("one", false, false), &blobs, Some(&registry))
+        .await;
+    let att = &again.attestation;
+    assert_eq!(att.claim.result, RunResult::Pass, "{}", att.claim.reason);
+    let s = step(att, "build:challenge:QedStatement");
+    assert_eq!(s.sandbox, "none", "built, not reused");
+    assert!(
+        out(s, REUSE_REFUSED)
+            .is_some_and(|r| r.contains("sealed") && r.contains("not the record's")),
+        "{:?}",
+        s.outputs
+    );
+    assert_eq!(
+        out(s, "olean_sha256"),
+        Some(stored_a[1].module.compiled_sha256.as_str())
+    );
+    assert_eq!(builds_of(&t.calls(), "QedStatement.lean"), 1);
+}
+
+/// A build that wrote a part besides `out.olean` says so, and its module is never recorded: a
+/// record covers every file Lean wrote.
+#[tokio::test]
+async fn a_module_with_an_unsealed_part_is_not_recorded() {
+    let t = Toolchain::new();
+    let blobs_dir = tempfile::tempdir().unwrap();
+    let blobs = LocalBlobStore::new(blobs_dir.path());
+    let mut spec = pair("one", false, false);
+    spec.challenge[0].text = "-- definitions in the module system\n".into();
+    let (o, work) = t.run(&spec, &blobs, None).await;
+    let a = &o.attestation;
+    assert_eq!(a.claim.result, RunResult::Pass, "{}", a.claim.reason);
+    let defs = step(a, "build:challenge:QedDefs");
+    assert_eq!(
+        defs.outputs.get(UNSEALED_PARTS),
+        Some(&serde_json::json!(["out.olean.server"]))
+    );
+    assert!(
+        step(a, "build:challenge:QedStatement")
+            .outputs
+            .get(UNSEALED_PARTS)
+            .is_none()
+    );
+    let recorded: Vec<String> = module::recordable(a)
+        .into_iter()
+        .map(|m| m.inputs.module)
+        .collect();
+    assert_eq!(recorded, ["QedStatement"]);
+    let stored = reuse::store_built(&blobs, &work, a).await;
+    assert_eq!(stored.len(), 1);
+    let defs_sha = out(defs, "olean_sha256").unwrap();
+    assert!(!blobs.exists(defs_sha).await.unwrap(), "not stored");
 }

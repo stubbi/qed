@@ -1567,6 +1567,12 @@ pub fn rename_for_comparator(
     Ok(())
 }
 
+/// Where challenge module `k`'s source is staged: a directory of its own, so that its build can
+/// read no other challenge source (ADR 0023).
+fn challenge_source_root(w: &Path, k: usize) -> PathBuf {
+    w.join(format!("in/challenge/c{k}"))
+}
+
 /// Verify a pair.
 pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunOutput> {
     let started = now();
@@ -1607,11 +1613,12 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
             spec.target_module
         ));
     }
-    for (role, f) in spec
+    for (k, (role, f)) in spec
         .challenge
         .iter()
         .map(|f| ("challenge", f))
         .chain(std::iter::once(("solution", &spec.solution)))
+        .enumerate()
     {
         let sha = qed_core::sha256_hex(f.text.as_bytes());
         inputs.push(InputFile {
@@ -1623,11 +1630,11 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         });
         if let Ok(rel) = module_path(&f.module) {
             let dir = if role == "challenge" {
-                "in/challenge"
+                challenge_source_root(w, k)
             } else {
-                "in/solution"
+                w.join("in/solution")
             };
-            let p = w.join(dir).join(rel);
+            let p = dir.join(rel);
             if let Some(parent) = p.parent() {
                 mkdir(parent)?;
             }
@@ -1727,13 +1734,16 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                 reuse::Reuse::None => {}
             }
         }
-        let src = w.join("in/challenge").join(&rel);
+        // The build sees its own source and the modules sealed before it, and nothing else of the
+        // run: everything it can read is in its key.
+        let root = challenge_source_root(w, k);
+        let src = root.join(&rel);
         let lp = ctx.env.lean_path(&[], std::slice::from_ref(&sealed_c));
         let mut c = ctx.base_cmd(
             vec![
                 ctx.env.lean().display().to_string(),
                 "-R".into(),
-                w.join("in/challenge").display().to_string(),
+                root.display().to_string(),
                 "-o".into(),
                 olean.display().to_string(),
                 src.display().to_string(),
@@ -1741,7 +1751,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
             &out_dir,
         );
         c.env = ctx.lean_env(&lp);
-        c.ro.extend([w.join("in/challenge"), sealed_c.clone()]);
+        c.ro.extend([root, sealed_c.clone()]);
         c.rw.push(out_dir.clone());
         let (o, idx) = rec
             .exec(&name, StepKind::Build, c, true, |o, head, work| match o.exit_code {
