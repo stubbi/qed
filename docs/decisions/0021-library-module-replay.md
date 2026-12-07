@@ -84,4 +84,4 @@ signing identity.
   it runs neither `qed-modcheck` nor the single-part check on library modules; its record names no
   image digest or kernel profile; and the environment's row keeps one replay, while Mathlib needs
   several steps, split by module root, to stay within the step limit. Each of these is follow-up
-  work. Until it is done, no declaration of a library run is listed.
+  work (stubbi/qed#158). Until it is done, no declaration of a library run is listed.
