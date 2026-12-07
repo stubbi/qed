@@ -233,9 +233,9 @@ impl Environment {
     /// The kernel profile of a library environment built on this core profile (ADR 0021). Each
     /// kernel that replays the whole import closure (`fresh`) replays the run's own modules on top
     /// of the library's compiled modules instead (`leanchecker M`): the same binary, without
-    /// `--fresh`, given the run's modules. Fresh replay of a Mathlib closure took longer than a
-    /// step may run. The environment replay checks the library's modules once. Other kernels are
-    /// kept as they are.
+    /// `--fresh`, given the run's modules. Fresh replay of a Mathlib closure did not finish within
+    /// a step's time limit. The environment replay checks the library's modules once. Other kernels
+    /// are kept as they are.
     pub fn library_profile(&self) -> anyhow::Result<(String, Vec<KernelSpec>)> {
         let mut kernels = self.kernels.clone();
         let mut fresh = 0;

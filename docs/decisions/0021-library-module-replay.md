@@ -24,12 +24,12 @@ Lean pool (gVisor, limit 2 CPU and 14 GiB):
 | Step | Wall time |
 | --- | --- |
 | `build:challenge`, `export:challenge`, `build:solution`, `export:solution`, `check:modules`, with staging | 6 min 28 s |
-| `kernel:lean-4.33.1`, `leanchecker --fresh QedRoot` | more than 22 min, one CPU, 8 to 11 GiB |
+| `kernel:lean-4.33.1`, `leanchecker --fresh QedRoot` | stopped at the step limit, 30 min, one CPU, 8 to 11 GiB |
 
-`leanchecker --fresh` takes one module and runs on one thread. lean4lean's `--fresh` replay, the
-second counted kernel, was slower than `leanchecker` on every closure ADR 0005 measured. A step may
-run 30 minutes. At this cost every pair in the library spends close to an hour in its kernels and
-faults when the second kernel reaches the limit; the queue holds 92.
+`leanchecker --fresh` takes one module and runs on one thread. It did not finish within the 30
+minutes a step may run, so the run faulted and was queued again, and so will every other pair in
+the library. lean4lean's `--fresh` replay, the second counted kernel, was slower than `leanchecker`
+on every closure ADR 0005 measured. The batch holds 92 pairs.
 
 Most of that work checks the same thing in every run: the library's own declarations, which QED
 built from source into a digest-pinned, read-only image (ADR 0019).

@@ -569,7 +569,7 @@ The cost grows with the whole import closure, in every run. The core v4.33.1 env
 `fresh` for both counted kernels. A library environment takes the same profile with both counted
 kernels in module replay, `v4.33-module-replay+v4.36-advisory`, with the module check (ADR 0021):
 `fresh` replays the library in every run, and on the Formal Conjectures library `leanchecker --fresh`
-alone ran for more than 22 minutes of a step's 30.
+did not finish within a step's 30 minutes.
 
 ## Mathlib cache safety
 
