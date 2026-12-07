@@ -17,7 +17,13 @@ TAG = "main-20261207000000-aaaaaaa"
 FAKE_DOCKER = r"""#!/usr/bin/env bash
 set -euo pipefail
 case "$1 $2" in
-  'image inspect') [[ "$*" != *--format* ]] || echo 65534:65534; exit 0 ;;
+  'image inspect')
+    case "$*" in
+      *Config.User*) echo 65534:65534 ;;
+      *.Size*) echo 7000000000 ;;
+      *--format*) echo "unexpected docker $*" >&2; exit 64 ;;
+    esac
+    exit 0 ;;
 esac
 [[ "$1" == run ]] || { echo "unexpected docker $*" >&2; exit 64; }
 args=("$@")
