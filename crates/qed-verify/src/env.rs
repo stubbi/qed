@@ -25,7 +25,8 @@ pub enum KernelInput {
     /// The NDJSON export: every declaration the checked theorems depend on, library included.
     Export,
     /// A compiled module, replayed on top of its imports' compiled modules (`leanchecker M`): checks
-    /// the module's own declarations. Used for toolchains whose own kernels read no export.
+    /// the module's own declarations. Used by library environments of toolchains whose own kernels
+    /// read no export (ADR 0021).
     Module,
     /// Every constant Lean's import loads for the run's modules, replayed into an empty environment
     /// (`leanchecker --fresh QedRoot`, where `QedRoot` imports the run's modules and declares
@@ -38,8 +39,9 @@ pub struct KernelSpec {
     /// The step is named `kernel:<name>`.
     pub name: String,
     pub input: KernelInput,
-    /// The command. `{export}` is the export file, `{module}` the module names, `{root}` the root
-    /// module of a fresh kernel, `{config}` a nanoda configuration QED writes for the export.
+    /// The command. `{export}` is the export file, `{module}` one module name or, in the environment
+    /// replay, one root (a module kernel runs once for each), `{root}` the root module of a fresh
+    /// kernel, `{config}` a nanoda configuration QED writes for the export.
     pub argv: Vec<String>,
     /// The toolchain the binary comes from.
     pub from: String,
