@@ -331,10 +331,16 @@ Each call is a trap into gVisor's Sentry. The verifier image, the pod's root, is
 exclusive file access: the Sentry caches what it has looked up. Every other mount, the library's
 image volume and the run's volume included, gets runsc's `--file-access-mounts`. Its default,
 `shared`, checks each cached path component against the node again on every lookup and remembers
-no failed lookup. ADR 0027 asks stubbi/cloud to set it to `exclusive` on the QED Lean nodes. A
-mapped `.olean` is backed by the node's file in both modes, so its pages come from the node's page
-cache and the Sentry holds no copy. QED sets no `dev.gvisor.*` hint on its pods: a hint that marks
-a volume as the pod's own puts an overlay on it (`spec::tests::no_pod_carries_a_gvisor_hint`).
+no failed lookup. ADR 0027 names the measurement after which stubbi/cloud would set it to
+`exclusive` on the QED Lean nodes. A mapped `.olean` is backed by the node's file in both modes, so
+its pages come from the node's page cache and the Sentry holds no copy. QED sets no `dev.gvisor.*`
+hint on its pods: a hint that marks a volume as the pod's own puts an overlay on it
+(`spec::tests::no_pod_carries_a_gvisor_hint`).
+
+**What a pod may assume about its mounts.** While a pod of a run is live, no other pod writes a
+path it reads or writes on the run's volume, and a `collect` Job reads and writes only its plan's
+paths. Exclusive file access (ADR 0027) would rely on both: a pod's view of the files it touches
+stays true for its life. A change to how steps share a volume (ADR 0024 and later) keeps both rules.
 
 **Moving files without a credential.** Before a step, the worker compares what it has under the
 step's mounts with what it last put on the volume. When anything differs, it writes an archive of
