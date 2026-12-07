@@ -591,7 +591,7 @@ Each declaration is judged on its own, from a passing run (`crates/qed-core/src/
 | verified | Every counting kernel of its toolchain accepted it; at least two independent kernels accepted it, the toolchain's own checker and one of another family; it rests only on `propext`, `Classical.choice` and `Quot.sound` | yes |
 | conditional | The same, except that it rests on other axioms. The page names them and shows the statement of each one the run declared, `native_decide`'s axiom included (`Lean.ofReduceBool` before Lean 4.36, `…._native.native_decide.ax_1_1` from 4.36), with what it means. A source can give its own axiom that name. QED explains `T._native.native_decide.ax_1_1` as `native_decide`'s only when it states `Decidable.decide p = Bool.true`, `T` uses it, and its source line is inside `T`, at the tactic. A source's own axiom that `T` uses must come before `T`, and an earlier `T` cannot use a later axiom. For any other axiom the page says that the run's source declares it. A kernel that declined it because of those axioms counts as declined, never as accepted | yes |
 | incomplete | It rests on `sorryAx` | never, and never indexed |
-| unchecked | Fewer kernels accepted it than the rule needs | never |
+| unchecked | Fewer kernels accepted it than the rule needs. A run whose counted kernels took a library's compiled modules as given (`input: module` in a library environment) counts no kernel (ADR 0021) | never |
 
 Kernels of one family share an implementation: Lean's checker and its paranoid mode are one family,
 con-leche and con-ron another. Each environment file names every kernel's `family` and marks the
@@ -821,7 +821,8 @@ Results are in [engine-status.md](engine-status.md).
 
 - Local runs do not limit memory (see above). Production relies on pod limits.
 - In the module-replay profile, library declarations rest on the environment's compiled modules until
-  the environment replay is built, and the counted kernels read the run's compiled modules with
+  a passing environment replay is recorded, so no run in a library environment is listed before then
+  (ADR 0021), and the counted kernels read the run's compiled modules with
   Lean's reader, which does not validate them. `qed-modcheck` makes the kernels and importers bind
   each name to the same constant; the `fresh` input of the core environment takes no compiled file
   as given (ADR 0005).

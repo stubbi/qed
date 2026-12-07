@@ -234,7 +234,7 @@ impl Environment {
     /// kernel that replays the whole import closure (`fresh`) replays the run's own modules on top
     /// of the library's compiled modules instead (`leanchecker M`): the same binary, without
     /// `--fresh`, given the run's modules. Fresh replay of a Mathlib closure did not finish within
-    /// a step's time limit. The environment replay checks the library's modules once. Other kernels
+    /// a step's time limit. The library's modules are taken as given in the run. Other kernels
     /// are kept as they are.
     pub fn library_profile(&self) -> anyhow::Result<(String, Vec<KernelSpec>)> {
         let mut kernels = self.kernels.clone();
@@ -256,7 +256,7 @@ impl Environment {
             k.input = KernelInput::Module;
             k.note = format!(
                 "{} replays the run's own modules on top of the library's compiled modules, which \
-                 QED built from source and the environment replay checks once",
+                 this run takes as given",
                 k.name
             );
             fresh += 1;
@@ -491,7 +491,7 @@ mod tests {
             if c.input == KernelInput::Fresh {
                 assert_eq!(k.input, KernelInput::Module);
                 assert_eq!(k.argv, [c.argv[0].clone(), "{module}".to_string()]);
-                assert!(k.note.contains("own modules"), "{}", k.note);
+                assert!(k.note.ends_with("this run takes as given"), "{}", k.note);
             } else {
                 assert_eq!(k, c);
             }

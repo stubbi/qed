@@ -992,6 +992,39 @@ mod tests {
         );
     }
 
+    /// A run that replayed only its own modules on top of a library's compiled modules lists
+    /// nothing: no kernel of the run checked the library (ADR 0021). Fresh replay in the same
+    /// environment, and module replay without a library, are judged as before.
+    #[test]
+    fn a_run_that_took_a_library_as_given_lists_nothing() {
+        let with_input = |input: &str| {
+            let mut steps = v433(StepVerdict::Ok);
+            for s in steps.iter_mut().filter(|s| s.counts) {
+                s.outputs.insert("input".into(), serde_json::json!(input));
+            }
+            steps
+        };
+        let mut library = project_run("c1", "v4.33.1-fc", with_input("module"));
+        library
+            .environment
+            .packages
+            .insert("mathlib".into(), "a".repeat(40));
+        assert!(crate::listing::took_library_as_given(&library));
+        let counted = crate::listing::counted_kernels(&library);
+        assert!(counted.is_empty());
+        assert_eq!(crate::listing::judge(&[], &counted).status, "unchecked");
+
+        let mut fresh = project_run("c1", "v4.33.1-fc", with_input("fresh"));
+        fresh.environment.packages = library.environment.packages.clone();
+        assert!(!crate::listing::took_library_as_given(&fresh));
+        assert_eq!(crate::listing::counted_kernels(&fresh).len(), 2);
+
+        let core = project_run("c1", "v4.33.1-core", with_input("module"));
+        assert!(core.environment.packages.is_empty());
+        assert!(!crate::listing::took_library_as_given(&core));
+        assert_eq!(crate::listing::counted_kernels(&core).len(), 2);
+    }
+
     #[tokio::test]
     async fn a_passing_native_run_records_evidence_without_listing_a_theorem() {
         let Some(pool) = crate::db::testdb::pool().await else {

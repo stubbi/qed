@@ -1200,15 +1200,7 @@ async fn kernels(
                     .await;
                     continue;
                 }
-                let mut argv = Vec::new();
-                for a in &k.argv {
-                    if a == "{module}" {
-                        argv.extend(modules.iter().cloned());
-                    } else {
-                        argv.push(a.clone());
-                    }
-                }
-                let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
+                let mut c = ctx.base_cmd(module_commands(&k.argv, modules), Path::new("/tmp"));
                 c.env = ctx.lean_env(lean_path);
                 for p in lean_path.split(':') {
                     c.ro.push(PathBuf::from(p));
@@ -1264,6 +1256,29 @@ async fn kernels(
         )
         .await;
     }
+}
+
+/// A module kernel's command: one process per module, one after another. Given several modules,
+/// v4.33.1's `leanchecker` and lean4lean replay them in one process at the same time, and every
+/// import after the first is read into memory instead of mapped. Two modules that import Formal
+/// Conjectures took more than 5.8 GiB that way; one took 5.3 GiB (ADR 0021).
+fn module_commands(argv: &[String], modules: &[String]) -> Vec<String> {
+    kernel_commands(
+        modules
+            .iter()
+            .map(|m| {
+                argv.iter()
+                    .map(|a| {
+                        if a == "{module}" {
+                            m.clone()
+                        } else {
+                            a.clone()
+                        }
+                    })
+                    .collect()
+            })
+            .collect(),
+    )
 }
 
 /// Each process checks one independent input. Only positional references enter the shell
@@ -3544,6 +3559,36 @@ mod tests {
                 .status()
                 .unwrap();
             assert_eq!(status.code(), Some(expected));
+        }
+    }
+
+    /// Every module is replayed in a process of its own, and the step fails with the first module
+    /// that does not pass.
+    #[test]
+    fn a_module_kernel_replays_each_module_in_its_own_process() {
+        let kernel = [
+            "/bin/sh".to_string(),
+            "-c".into(),
+            "test \"$#\" = 1 && test \"$1\" != Bad".into(),
+            "kernel".into(),
+            "{module}".into(),
+        ];
+        let modules = |m: &[&str]| m.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            module_commands(&kernel, &modules(&["One"])),
+            [&kernel[..4], &["One".to_string()]].concat()
+        );
+        for (run, expected) in [
+            (vec!["One"], 0),
+            (vec!["One", "Two", "QedSubmission"], 0),
+            (vec!["One", "Bad", "QedSubmission"], 1),
+        ] {
+            let argv = module_commands(&kernel, &modules(&run));
+            let status = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(expected), "{run:?}");
         }
     }
 
