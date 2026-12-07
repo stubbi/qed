@@ -171,16 +171,16 @@ Reaching 134 s needs 132 s more off the graph's chain. In order of the time each
   `collect` pod: about 13 s. Both change who computes what the trusted side reads and need their own
   decision.
 - **Seeing a pod end sooner**: the worker polls a finished pod every 2 s; 0.5 s saves about 1 s for
-  each of 9 Jobs on the chain. It touches the executor's wait, which the reliability work
-  (`fix/capacity-waits`) is changing.
+  each of 9 Jobs on the chain. It touches the executor's wait, which #167 changes; it follows once
+  #167 has merged.
 - **A shared admission limit** across the worker's runs (ADR 0018, decision 4), so that a lone run can
   use the pool and many runs stay within the namespace's quota. The reliability work owns quota
   refusals; this needs it first.
 
 Together these take about 124 s off, which leaves about 142 s. The largest term that is not
-measured is the comparator's 54 s. Its measurement after this change decides whether the
-comparator, advisory in this profile, also has to leave the chain, for example as a step recorded
-in a later attestation. That needs a decision of its own. The model's other guesses (1.5 times
+measured is the comparator's 54 s. The comparator stays on the chain until its time is measured in
+production; if it is on the chain, whether it leaves it, for example as a step recorded in a later
+attestation, needs a decision of its own. The model's other guesses (1.5 times
 native in gVisor, 8 s a Job) are checked the same way: the attestations record each step's times.
 
 ADR 0018's pre-started single-use pods are not taken now. A pod's mounts are fixed when it is made,
@@ -193,10 +193,11 @@ allocator or a lease.
 - A run's steps can need more of the cluster at once. Per run at most `QED_RUN_STEPS` step pods
   (each step's copy Jobs run in turn with its own Job, so it is one pod at a time per step) and at
   most `QED_RUN_MEMORY` requested by them. With the defaults (1 and `QED_STEP_MEMORY`) a run needs
-  what it needed before: one pod, 10 GiB in production. With `QED_RUN_STEPS=8` and
-  `QED_RUN_MEMORY=20Gi`, a pair's peak is 8 pods and 20 GiB; with `QED_CLASSES` M=6 that is 48 pods
-  and 120 GiB, beyond the namespace's quota of 16 pods and 80 GiB, so those settings go together
-  with fewer runs at once or a larger quota.
+  what it needed before: one pod, 10 GiB in production. A pair needs at most six steps at once, the
+  export kernels and the comparator. Production takes `QED_RUN_STEPS=6`, `QED_RUN_MEMORY=20Gi` and
+  `QED_CLASSES` M=3 together: 3 runs × 20 GiB = 60 GiB within the namespace's 80 GiB, and 3 × 6
+  step pods with the 4 warm pods need the pod quota raised from 16 to 24. The pool's four cpx52
+  nodes then hold about one such run each.
 - A failing run can run more steps than before (decision 3). They are sandboxed like every step and
   bounded by the same limits; only their records differ, and they say what ran.
 - In a run whose steps run one after another, the order between independent steps can differ from
