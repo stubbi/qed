@@ -122,6 +122,66 @@ static OLDEST_UNANCHORED_AT: LazyLock<IntGauge> = LazyLock::new(|| {
     )
 });
 
+static ROOM_WAITS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register(
+        IntCounterVec::new(
+            Opts::new(
+                "qed_room_waits_total",
+                "Runs the cluster had no room for, by what happened to their job: queued again \
+                 without using an attempt, or ended after waiting too long",
+            ),
+            &["outcome"],
+        )
+        .expect("valid metric"),
+    )
+});
+static WAITING_FOR_ROOM: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_jobs_waiting_for_room",
+            "Queued jobs whose last run the cluster had no room for",
+        )
+        .expect("valid metric"),
+    )
+});
+static OLDEST_WAIT_FOR_ROOM: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_jobs_waiting_for_room_oldest_seconds",
+            "How long the oldest of those jobs has waited for room, in seconds",
+        )
+        .expect("valid metric"),
+    )
+});
+static CLAIMS_LIMIT: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_verify_claims_limit",
+            "Claims the quota of the verification namespace allows; -1 when not known",
+        )
+        .expect("valid metric"),
+    )
+});
+static CLAIMS_LEFT_BEHIND: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_verify_claims_left_behind",
+            "Claims the quota counts that no running run holds; -1 when not known",
+        )
+        .expect("valid metric"),
+    )
+});
+static RUN_SLOTS: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_verify_run_slots",
+            "Verify jobs that may run at once across workers: the claim quota less the claims \
+             left behind; -1 when not known, and then leasing is not limited",
+        )
+        .expect("valid metric"),
+    )
+});
+
 /// Define every metric. Called once at start-up, so that a bad definition stops the worker there
 /// rather than at its first run.
 pub fn init() {
@@ -135,6 +195,32 @@ pub fn init() {
     LazyLock::force(&HEAD_SIGNED_AT);
     LazyLock::force(&OLDEST_UNSIGNED_AT);
     LazyLock::force(&OLDEST_UNANCHORED_AT);
+    LazyLock::force(&ROOM_WAITS);
+    LazyLock::force(&WAITING_FOR_ROOM);
+    LazyLock::force(&OLDEST_WAIT_FOR_ROOM);
+    LazyLock::force(&CLAIMS_LIMIT);
+    LazyLock::force(&CLAIMS_LEFT_BEHIND);
+    LazyLock::force(&RUN_SLOTS);
+}
+
+/// A run the cluster had no room for: its job was `queued` again or `ended`.
+pub fn room_wait(outcome: &str) {
+    ROOM_WAITS.with_label_values(&[outcome]).inc();
+}
+
+/// What the claim quota leaves for runs, or `None` when the worker cannot tell.
+pub fn room(room: Option<crate::room::Room>) {
+    let (limit, left_behind, slots) = match room {
+        Some(r) => (
+            i64::from(r.limit),
+            i64::from(r.left_behind),
+            i64::from(r.runs()),
+        ),
+        None => (-1, -1, -1),
+    };
+    CLAIMS_LIMIT.set(limit);
+    CLAIMS_LEFT_BEHIND.set(left_behind);
+    RUN_SLOTS.set(slots);
 }
 
 pub fn run_finished(result: &str, secs: f64) {
@@ -175,15 +261,24 @@ fn set_queue(groups: &[jobs::MetricGroup], snapshot_at: i64) {
     SNAPSHOT_AT.set(snapshot_at);
 }
 
+fn set_room_waits(waits: &jobs::RoomWaits) {
+    WAITING_FOR_ROOM.set(waits.waiting);
+    OLDEST_WAIT_FOR_ROOM.set(waits.oldest_seconds);
+}
+
 pub async fn refresh(pool: &sqlx::PgPool, classes: &[String]) -> Result<(), sqlx::Error> {
     // Use the start of the successful read so a slow query never makes old data look newer.
     let snapshot_at = chrono::Utc::now().timestamp();
-    let (groups, head) =
-        tokio::try_join!(jobs::metric_groups(pool, classes), log::head_metrics(pool))?;
+    let (groups, head, waits) = tokio::try_join!(
+        jobs::metric_groups(pool, classes),
+        log::head_metrics(pool),
+        jobs::room_waits(pool, classes)
+    )?;
     // Scrapes see either the previous snapshot or the replacement, including removed labels.
     let _guard = lock_snapshot();
     set_queue(&groups, snapshot_at);
     set_head(&head);
+    set_room_waits(&waits);
     Ok(())
 }
 
@@ -239,7 +334,27 @@ mod tests {
                 sampled_at,
             );
         }
+        super::room_wait("queued");
+        super::room(Some(crate::room::Room {
+            limit: 8,
+            left_behind: 7,
+        }));
+        {
+            let _guard = super::lock_snapshot();
+            super::set_room_waits(&super::jobs::RoomWaits {
+                waiting: 76,
+                oldest_seconds: 246,
+            });
+        }
         let text = super::render();
+        assert!(text.contains("qed_room_waits_total{outcome=\"queued\"} 1"));
+        assert!(text.contains("qed_jobs_waiting_for_room 76"));
+        assert!(text.contains("qed_jobs_waiting_for_room_oldest_seconds 246"));
+        assert!(text.contains("qed_verify_claims_limit 8"));
+        assert!(text.contains("qed_verify_claims_left_behind 7"));
+        assert!(text.contains("qed_verify_run_slots 1"));
+        super::room(None);
+        assert!(super::render().contains("qed_verify_run_slots -1"));
         assert!(text.contains("qed_runs_total{result=\"pass\"} 1"));
         assert!(text.contains("qed_log_head_seq 3"));
         assert!(text.contains("qed_log_head_signed_timestamp_seconds 1767456000"));

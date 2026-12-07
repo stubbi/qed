@@ -1,5 +1,6 @@
 //! The worker's adapters, chosen once at start-up, and its loops.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -131,13 +132,16 @@ pub fn transparency_log(config: &Config) -> anyhow::Result<Option<Arc<dyn Transp
     })
 }
 
-/// Take and run jobs of `class` until `stop`, `slots` at a time. Wait for the jobs already
-/// claimed before returning.
+/// Take and run jobs of `class` until `stop`, `slots` at a time, and verify jobs only while the
+/// latest `room` (`crate::room`) has a place for their runs. Wait for the jobs already claimed
+/// before returning, or abort them once `cancel` is set: the caller then puts them back.
 pub async fn job_loop(
     app: Arc<App>,
     class: String,
     slots: usize,
     mut stop: tokio::sync::watch::Receiver<bool>,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+    room: tokio::sync::watch::Receiver<Option<u32>>,
 ) {
     let mut running = JoinSet::new();
     let kinds = vec![
@@ -160,13 +164,15 @@ pub async fn job_loop(
         if *stop.borrow() {
             break;
         }
+        let budget = (*room.borrow()).map(i64::from);
         // Let a claim already sent to Postgres return its result. It may have set a lease.
-        let delay = match jobs::claim(
+        let delay = match jobs::claim_within(
             &app.pool,
             &app.config.worker_id,
             &kinds,
             std::slice::from_ref(&class),
             app.config.lease_secs,
+            budget,
         )
         .await
         {
@@ -185,8 +191,19 @@ pub async fn job_loop(
             _ = tokio::time::sleep(delay) => {}
         }
     }
-    while let Some(result) = running.join_next().await {
-        report_job_exit(result);
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => {
+                running.abort_all();
+                while running.join_next().await.is_some() {}
+                return;
+            }
+            next = running.join_next() => match next {
+                Some(result) => report_job_exit(result),
+                None => return,
+            },
+        }
     }
 }
 
@@ -211,17 +228,78 @@ async fn run_job(app: Arc<App>, job: jobs::Job) {
     }
 }
 
-/// Release expired leases and sign the log head, every `interval`.
-/// Delete the Jobs and volumes of runs that are not running any more, ten minutes after they were
-/// made: what a worker that stopped mid-run left behind. A run's own end deletes them first.
-async fn reap(app: &App, k: &crate::kube::KubeExecutor) -> anyhow::Result<usize> {
-    let running: std::collections::HashSet<String> =
+/// The runs that are running, by id.
+async fn running_runs(pool: &sqlx::PgPool) -> anyhow::Result<HashSet<String>> {
+    Ok(
         sqlx::query_scalar("select id::text from runs where state = 'running'")
-            .fetch_all(&app.pool)
+            .fetch_all(pool)
             .await?
             .into_iter()
-            .collect();
-    k.reap(&running, Duration::from_secs(600)).await
+            .collect(),
+    )
+}
+
+/// Delete the Jobs and volumes of runs that are not running: what a worker that stopped mid-run
+/// left behind. A run's own end deletes them first.
+pub async fn reap(app: &App, k: &crate::kube::KubeExecutor) -> anyhow::Result<usize> {
+    k.reap(|| running_runs(&app.pool)).await
+}
+
+/// Measure what the claim quota leaves for runs every ten seconds, until `stop`, and send it to
+/// the job loops. `known`: whether the measurement before this loop succeeded. `None` (no quota on claims, or one the worker may not read) leaves leasing
+/// unlimited; the wait for room then keeps refused runs from using attempts.
+pub async fn room_loop(
+    app: Arc<App>,
+    k: Arc<crate::kube::KubeExecutor>,
+    room: tokio::sync::watch::Sender<Option<u32>>,
+    mut known: bool,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut poll = tokio::time::interval(Duration::from_secs(10));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    poll.tick().await;
+    while !*stop.borrow() {
+        tokio::select! {
+            _ = poll.tick() => {
+                known = measure_room(&app, &k, &room, known).await;
+            }
+            result = stop.changed() => {
+                if result.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Measure the room once and send it. Returns whether it is known now; a change is logged once.
+pub async fn measure_room(
+    app: &App,
+    k: &crate::kube::KubeExecutor,
+    room: &tokio::sync::watch::Sender<Option<u32>>,
+    was_known: bool,
+) -> bool {
+    match k.room(|| running_runs(&app.pool)).await {
+        Ok(measured) => {
+            crate::metrics::room(measured);
+            room.send_replace(measured.map(|r| r.runs()));
+            if !was_known && measured.is_some() {
+                tracing::info!(room = ?measured, "the claim quota can be read again");
+            }
+            measured.is_some()
+        }
+        // A failed read keeps the last measurement: one slow answer should not lift the limit.
+        Err(error) => {
+            if room.borrow().is_none() {
+                crate::metrics::room(None);
+            }
+            if was_known {
+                tracing::warn!(error = %format!("{error:#}"),
+                    "reading the claim quota failed; leasing keeps the last room it measured");
+            }
+            false
+        }
+    }
 }
 
 /// Read metrics on a fixed cadence independent of signing and anchoring the log.
@@ -251,12 +329,16 @@ pub async fn metrics_loop(app: Arc<App>, mut stop: tokio::sync::watch::Receiver<
     }
 }
 
-/// `sweeps`: also queue the re-verification sweeps that are due (`serve` does; `drain`, which
-/// stops when the queue is empty, does not).
+/// How often housekeeping removes what ended runs left in the cluster.
+const REAP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Release expired leases every 15 seconds, sign the log head when due, and remove what ended runs
+/// left in the cluster every minute. `sweeps`: also queue the re-verification sweeps that are due
+/// (`serve` does; `drain`, which stops when the queue is empty, does not).
 pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool>, sweeps: bool) {
     let mut last_sign =
         std::time::Instant::now() - Duration::from_secs(app.config.head_interval_secs);
-    let mut last_reap = std::time::Instant::now() - Duration::from_secs(300);
+    let mut last_reap = std::time::Instant::now() - REAP_INTERVAL;
     loop {
         if *stop.borrow() {
             break;
@@ -280,7 +362,7 @@ pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool
             }
         }
         if let Some(k) = &app.kube
-            && last_reap.elapsed() >= Duration::from_secs(300)
+            && last_reap.elapsed() >= REAP_INTERVAL
         {
             last_reap = std::time::Instant::now();
             match reap(&app, k).await {

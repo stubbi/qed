@@ -106,7 +106,8 @@ pub fn declaration_rows(out: &RunOutput) -> Vec<record::DeclarationRow> {
 
 /// Run a verify job. Errors are infrastructure failures: the job is retried with backoff. Every run
 /// that finished is recorded. A pass or fail completes the job; a fault is recorded too, and the job
-/// is tried again after a backoff until its attempts run out.
+/// is tried again after a backoff until its attempts run out. A run the cluster had no room for is
+/// not recorded: its job waits for room without using an attempt.
 pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     let candidate_id: Uuid = job.payload["candidate"]
         .as_str()
@@ -287,11 +288,12 @@ async fn run_created(
         run: run_id,
         seq: Default::default(),
     };
+    let executor = crate::room::Watched::new(app.executor.as_ref());
     let ctx = Context {
         env,
         reference,
         reference_sha256: reference_sha256.to_string(),
-        executor: app.executor.as_ref(),
+        executor: &executor,
         blobs: app.blobs.as_ref(),
         observer: &observer,
         work: work.clone(),
@@ -310,6 +312,9 @@ async fn run_created(
     hb.abort();
     app.executor.finish(&work).await;
     let _ = std::fs::remove_dir_all(&work);
+    if let Some(why) = executor.refused() {
+        return wait_for_room(app, job, run_id, &why, executor.placed()).await;
+    }
     let out = out?;
     if lost.load(Ordering::SeqCst) {
         anyhow::bail!("the job's lease was lost during the run; another worker has it");
@@ -350,4 +355,211 @@ async fn run_created(
     tracing::info!(candidate = %external_id, run = %run_id, result = att.claim.result.as_str(), seq = recorded.log_entry.seq,
         attestation = %att.attestation_sha256, "recorded");
     Ok(())
+}
+
+/// Put the job back: the cluster had no room for its run, so nothing was judged. The run is
+/// abandoned and no attempt is used; past `QED_ROOM_WAIT_SECS` of waiting the job ends, and its
+/// candidate is a fault that says why (`jobs::wait_for_room`).
+async fn wait_for_room(
+    app: &App,
+    job: &jobs::Job,
+    run: Uuid,
+    why: &str,
+    placed: bool,
+) -> anyhow::Result<()> {
+    let worker = &app.config.worker_id;
+    let waited = jobs::wait_for_room(
+        &app.pool,
+        job.id,
+        worker,
+        why,
+        placed,
+        app.config.room_wait_secs,
+    )
+    .await?;
+    match waited {
+        Some(jobs::RoomWait::Queued { after_secs }) => {
+            crate::metrics::room_wait("queued");
+            tracing::info!(job = %job.id, %run, after_secs, why, "no room in the cluster; the job waits");
+        }
+        Some(jobs::RoomWait::Ended) => {
+            crate::metrics::room_wait("ended");
+            tracing::warn!(job = %job.id, %run, why, "the job waited too long for room in the cluster");
+        }
+        None => anyhow::bail!(
+            "the job's lease was lost while its run waited for room; another worker has it"
+        ),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::room::NoRoom;
+    use qed_verify::local::{Command, Outcome};
+    use serde_json::json;
+
+    /// Refuses every step for lack of room, as the cluster did on 7 Dec 2026.
+    struct Full;
+
+    #[async_trait]
+    impl qed_verify::pipeline::Executor for Full {
+        async fn run(
+            &self,
+            _cmd: Command,
+            _log: tokio::sync::mpsc::Sender<Vec<u8>>,
+        ) -> anyhow::Result<Outcome> {
+            Err(
+                NoRoom("the cluster refused the run's volume: exceeded quota: qed-verify".into())
+                    .into(),
+            )
+        }
+        fn sandbox(&self) -> String {
+            "full".into()
+        }
+        fn image(&self) -> String {
+            "image".into()
+        }
+        fn host(&self) -> String {
+            "host".into()
+        }
+    }
+
+    async fn pool() -> Option<PgPool> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        let admin = qed_core::db::connect(&url, 2, 60_000).await.unwrap();
+        qed_core::db::create_trgm(&admin).await.unwrap();
+        let schema = format!("t_{}", Uuid::new_v4().simple());
+        sqlx::query(&format!("create schema {schema}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let url = format!("{url}{sep}options=-csearch_path%3D{schema},public");
+        let pool = qed_core::db::connect(&url, 4, 60_000).await.unwrap();
+        qed_core::db::migrate(&pool).await.unwrap();
+        Some(pool)
+    }
+
+    /// An environment whose toolchain is never run.
+    fn environment(root: &std::path::Path) -> crate::config::Environments {
+        let env = root.join("environments");
+        let toolchain = root.join("toolchain");
+        std::fs::create_dir_all(&env).unwrap();
+        std::fs::create_dir_all(toolchain.join("bin")).unwrap();
+        std::fs::create_dir_all(toolchain.join("lib/lean")).unwrap();
+        std::fs::write(toolchain.join("bin/lean"), "").unwrap();
+        let reference = env.join("reference.json");
+        std::fs::write(
+            &reference,
+            r#"{"toolchain":"test","lean_githash":"","export_sha256":"","constants":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            env.join("env-room-test.json"),
+            json!({"id": "room-test", "toolchain": "test", "toolchain_dir": toolchain,
+                "exporter": toolchain.join("bin/lean"), "reference": reference,
+                "kernel_profile": "test", "kernels": []})
+            .to_string(),
+        )
+        .unwrap();
+        crate::config::Environments::load(&env, false).unwrap()
+    }
+
+    /// A run the cluster has no room for records no verdict and no fault: its job goes back to
+    /// the queue with its attempts as they were, and the item says it waits for room.
+    #[tokio::test]
+    async fn a_run_without_room_waits_and_records_nothing() {
+        let Some(pool) = pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let config = crate::config::Config::from_env_values(|name| match name {
+            "DATABASE_URL" => Some("postgresql://localhost/unused".to_string()),
+            "QED_WORKER_ID" => Some("w".into()),
+            "QED_WORK_ROOT" => Some(work.display().to_string()),
+            _ => None,
+        })
+        .unwrap();
+        let app = App {
+            pool: pool.clone(),
+            config,
+            environments: environment(root.path()),
+            executor: Arc::new(Full),
+            kube: None,
+            blobs: Arc::new(qed_core::blob::LocalBlobStore::new(
+                root.path().join("blobs"),
+            )),
+            signer: None,
+            rekor: None,
+        };
+        sqlx::query("insert into sources (id, name, kind) values ('s', 's', 'library')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let candidate: Uuid = sqlx::query_scalar(
+            "insert into candidates (source_id, external_id, kind, payload, state)
+             values ('s', 'pair', 'pair', $1, 'queued') returning id",
+        )
+        .bind(json!({"environment": "room-test", "spec": {
+            "kind": "pair", "source": "s", "external_id": "pair",
+            "challenge": [{"module": "Challenge", "path": "Challenge.lean", "text": ""}],
+            "solution": {"module": "QedSubmission", "path": "Solution.lean", "text": ""},
+            "target": "target", "target_module": "Challenge"}}))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let id = jobs::enqueue(
+            &pool,
+            jobs::NewJob::new("verify", json!({"candidate": candidate})),
+        )
+        .await
+        .unwrap();
+        let job = jobs::claim(&pool, "w", &["verify".to_string()], &["M".to_string()], 60)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((job.id, job.attempts), (id, 1));
+
+        run(&app, &job).await.unwrap();
+
+        let (state, attempts, waiting): (String, i32, bool) = sqlx::query_as(
+            "select state, attempts, waiting_since is not null from jobs where id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((state.as_str(), attempts, waiting), ("queued", 0, true));
+        let (cand, reason): (String, String) =
+            sqlx::query_as("select state, reason from candidates where id = $1")
+                .bind(candidate)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(cand, "queued");
+        assert_eq!(
+            reason,
+            "waiting for room in QED's cluster: the cluster refused the run's volume: \
+             exceeded quota: qed-verify"
+        );
+        let runs: Vec<String> = sqlx::query_scalar("select state from runs where job_id = $1")
+            .bind(id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(runs, ["abandoned"]);
+        let recorded: i64 = sqlx::query_scalar("select count(*) from verifications")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            recorded, 0,
+            "no fault is recorded for a run that never had room"
+        );
+    }
 }

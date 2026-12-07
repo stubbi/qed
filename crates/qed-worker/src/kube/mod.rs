@@ -27,7 +27,7 @@ use qed_verify::transfer::{self, Item, Limits};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::{Sender, channel};
 
-pub use cluster::{Cluster, KubeCluster, Labelled, Ran};
+pub use cluster::{Cluster, KubeCluster, Labelled, Quota, Ran};
 pub use spec::JobSettings;
 pub use staging::{S3Staging, Staging};
 
@@ -446,12 +446,19 @@ impl KubeExecutor {
         Ok(())
     }
 
-    /// Delete Jobs and volumes of runs that are not in `running`, once they are older than
-    /// `grace` (a run's volume is made just after its run is recorded).
-    pub async fn reap(&self, running: &HashSet<String>, grace: Duration) -> anyhow::Result<usize> {
+    /// Delete the Jobs and volumes of runs that are not running, however new. `running` is read
+    /// after the listing: a run is recorded before its volume and Jobs are made, so a listed object
+    /// whose run is not running then belongs to a run that ended.
+    pub async fn reap<F, R>(&self, running: F) -> anyhow::Result<usize>
+    where
+        F: FnOnce() -> R,
+        R: std::future::Future<Output = anyhow::Result<HashSet<String>>>,
+    {
+        let listed = self.cluster.labelled().await?;
+        let running = running().await?;
         let mut n = 0;
-        for l in self.cluster.labelled().await? {
-            if running.contains(&l.run) || l.age < grace {
+        for l in listed {
+            if running.contains(&l.run) {
                 continue;
             }
             if l.job {
@@ -463,6 +470,21 @@ impl KubeExecutor {
             n += 1;
         }
         Ok(n)
+    }
+
+    /// What the claim quota leaves for runs, with `running` read after the listing as in
+    /// [`KubeExecutor::reap`]. `None` when no quota limits claims.
+    pub async fn room<F, R>(&self, running: F) -> anyhow::Result<Option<crate::room::Room>>
+    where
+        F: FnOnce() -> R,
+        R: std::future::Future<Output = anyhow::Result<HashSet<String>>>,
+    {
+        let listed = self.cluster.labelled().await?;
+        let Some(quota) = self.cluster.claim_quota().await? else {
+            return Ok(None);
+        };
+        let running = running().await?;
+        Ok(Some(crate::room::room(quota, &listed, &running)))
     }
 }
 
@@ -544,6 +566,7 @@ impl Executor for KubeExecutor {
             Ok(Ok(())) => Ok(outcome),
             // A step that failed is judged by its exit code; its outputs are not read.
             Ok(Err(_)) | Err(_) if outcome.exit_code != Some(0) => Ok(outcome),
+            Err(e) if crate::room::no_room(&e).is_some() => Err(e),
             Ok(Err(why)) => Ok(Outcome {
                 sandbox_error: Some(format!("the step's outputs could not be collected: {why}")),
                 ..outcome

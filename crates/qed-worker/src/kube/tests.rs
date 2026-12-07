@@ -89,7 +89,6 @@ struct FakeCluster {
     /// Host paths the steps may read (toolchains), besides the system's own directories.
     read_only: Vec<PathBuf>,
     runsc: Option<runsc::Runtime>,
-    listed: Mutex<Vec<Labelled>>,
     deleted: Mutex<Vec<String>>,
 }
 
@@ -262,7 +261,10 @@ impl Cluster for FakeCluster {
         Ok(())
     }
     async fn labelled(&self) -> anyhow::Result<Vec<Labelled>> {
-        Ok(self.listed.lock().unwrap().clone())
+        Ok(vec![])
+    }
+    async fn claim_quota(&self) -> anyhow::Result<Option<Quota>> {
+        Ok(None)
     }
 }
 
@@ -302,7 +304,6 @@ fn setup_with(
         jobs: Mutex::new(vec![]),
         read_only,
         runsc,
-        listed: Mutex::new(vec![]),
         deleted: Mutex::new(vec![]),
     });
     let mut settings = spec::test_settings(&work);
@@ -380,6 +381,9 @@ impl Cluster for PlacingCluster {
     }
     async fn labelled(&self) -> anyhow::Result<Vec<Labelled>> {
         Ok(vec![])
+    }
+    async fn claim_quota(&self) -> anyhow::Result<Option<Quota>> {
+        Ok(None)
     }
 }
 
@@ -600,42 +604,6 @@ async fn finishing_a_run_deletes_its_volume_and_staged_files() {
 }
 
 #[tokio::test]
-async fn the_reaper_removes_what_ended_runs_left_and_nothing_else() {
-    let Some(s) = setup(1 << 20, vec![]) else {
-        return;
-    };
-    let old = Duration::from_secs(3600);
-    let l = |job: bool, name: &str, run: &str, age: Duration| Labelled {
-        job,
-        name: name.into(),
-        run: run.into(),
-        age,
-    };
-    *s.cluster.listed.lock().unwrap() = vec![
-        l(true, "qed-dead-0001-step", "dead", old),
-        l(false, "qed-run-dead", "dead", old),
-        l(true, "qed-live-0001-step", "live", old),
-        l(false, "qed-run-new", "new", Duration::from_secs(5)),
-    ];
-    s.staging.put_bytes("dead/x.plan", vec![1]).await.unwrap();
-    s.staging.put_bytes("live/x.plan", vec![1]).await.unwrap();
-    let running = ["live".to_string()].into_iter().collect();
-    assert_eq!(
-        s.exec
-            .reap(&running, Duration::from_secs(600))
-            .await
-            .unwrap(),
-        2
-    );
-    assert_eq!(
-        *s.cluster.deleted.lock().unwrap(),
-        vec!["qed-dead-0001-step", "qed-run-dead"]
-    );
-    let left: Vec<String> = s.staging.0.lock().unwrap().keys().cloned().collect();
-    assert_eq!(left, vec!["live/x.plan"]);
-}
-
-#[tokio::test]
 async fn with_a_pull_secret_every_job_of_a_step_names_it() {
     let Some(s) = setup_with(1 << 20, vec![], |st| {
         st.pull_secret = Some("ghcr-pull".into())
@@ -670,7 +638,6 @@ fn a_pull_secret_that_is_not_a_kubernetes_name_stops_the_executor() {
         jobs: Mutex::new(vec![]),
         read_only: vec![],
         runsc: None,
-        listed: Mutex::new(vec![]),
         deleted: Mutex::new(vec![]),
     });
     let mut settings = spec::test_settings(Path::new("/var/lib/qed/work"));
@@ -861,4 +828,214 @@ fn a_reason_never_carries_a_signed_url() {
     assert!(r.contains("(https://s3.example/b/plan.json?…)"), "{r}");
     assert!(r.contains("\"http://h/x?…\""), "{r}");
     assert!(r.contains("plain https://h/a and ?not-a-url"), "{r}");
+}
+
+/// Runs nothing and lists what it is given. It refuses the run's volume, or each Job whose name
+/// ends with `refuse_jobs`, for lack of room, and records what it was asked to delete.
+#[derive(Default)]
+struct RoomCluster {
+    listed: Vec<Labelled>,
+    quota: Option<Quota>,
+    listings: std::sync::atomic::AtomicUsize,
+    refuse_volume: bool,
+    refuse_jobs: Option<&'static str>,
+    jobs: Mutex<Vec<String>>,
+    deleted: Mutex<Vec<String>>,
+}
+
+const QUOTA_REFUSAL: &str = "the cluster refused the run's volume: persistentvolumeclaims \
+    \"qed-run-1\" is forbidden: exceeded quota: qed-verify, requested: persistentvolumeclaims=1, \
+    used: persistentvolumeclaims=8, limited: persistentvolumeclaims=8";
+
+#[async_trait]
+impl Cluster for RoomCluster {
+    async fn create_volume(&self, _pvc: &PersistentVolumeClaim) -> anyhow::Result<()> {
+        if self.refuse_volume {
+            return Err(crate::room::NoRoom(QUOTA_REFUSAL.into()).into());
+        }
+        Ok(())
+    }
+    async fn delete_volume(&self, name: &str) -> anyhow::Result<()> {
+        self.deleted.lock().unwrap().push(name.into());
+        Ok(())
+    }
+    async fn run_job(
+        &self,
+        job: &Job,
+        _wait: Duration,
+        _log: &Sender<Vec<u8>>,
+    ) -> anyhow::Result<Ran> {
+        let name = job.metadata.name.clone().unwrap();
+        self.jobs.lock().unwrap().push(name.clone());
+        if let Some(end) = self.refuse_jobs
+            && name.ends_with(end)
+        {
+            return Err(crate::room::NoRoom(format!("the cluster refused {name}")).into());
+        }
+        Ok(Ran {
+            outcome: Outcome {
+                exit_code: Some(0),
+                ..Default::default()
+            },
+            node: None,
+        })
+    }
+    async fn delete_job(&self, name: &str) -> anyhow::Result<()> {
+        self.deleted.lock().unwrap().push(name.into());
+        Ok(())
+    }
+    async fn labelled(&self) -> anyhow::Result<Vec<Labelled>> {
+        self.listings
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(self.listed.clone())
+    }
+    async fn claim_quota(&self) -> anyhow::Result<Option<Quota>> {
+        Ok(self.quota)
+    }
+}
+
+fn room_executor(
+    cluster: RoomCluster,
+) -> (
+    tempfile::TempDir,
+    Arc<RoomCluster>,
+    Arc<MemoryStaging>,
+    KubeExecutor,
+    PathBuf,
+) {
+    let root = tempfile::Builder::new()
+        .prefix("qed-kube-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let work = root.path().join("work");
+    let dir = work.join("qed-run-0f6b1d2e-6c7a-4e0c-9a51-2b3c4d5e6f70");
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    std::fs::write(dir.join("in/a.txt"), b"x").unwrap();
+    let cluster = Arc::new(cluster);
+    let staging = Arc::new(MemoryStaging::default());
+    let exec =
+        KubeExecutor::with(cluster.clone(), staging.clone(), spec::test_settings(&work)).unwrap();
+    (root, cluster, staging, exec, dir)
+}
+
+fn in_and_out(dir: &Path) -> Command {
+    Command {
+        argv: vec!["/bin/true".into()],
+        cwd: dir.join("out"),
+        ro: vec![dir.join("in")],
+        rw: vec![dir.join("out")],
+        timeout: Duration::from_secs(60),
+        ..Default::default()
+    }
+}
+
+/// A run the cluster has no room for ends with the refusal itself, never with a step fault that
+/// would count as an attempt: whether the quota refuses its volume or the Job that copies a step's
+/// outputs back.
+#[tokio::test]
+async fn a_step_the_cluster_has_no_room_for_ends_with_the_refusal() {
+    let (_root, cluster, _, exec, dir) = room_executor(RoomCluster {
+        refuse_volume: true,
+        ..Default::default()
+    });
+    let (log, _) = tokio::sync::mpsc::channel(8);
+    let e = exec.run(in_and_out(&dir), log).await.unwrap_err();
+    assert_eq!(
+        crate::room::no_room(&e).map(|n| n.0.as_str()),
+        Some(QUOTA_REFUSAL)
+    );
+    assert!(
+        cluster.jobs.lock().unwrap().is_empty(),
+        "no Job without a volume"
+    );
+
+    let (_root, cluster, _, exec, dir) = room_executor(RoomCluster {
+        refuse_jobs: Some("-out"),
+        ..Default::default()
+    });
+    let (log, _) = tokio::sync::mpsc::channel(8);
+    let e = exec.run(in_and_out(&dir), log).await.unwrap_err();
+    assert!(
+        crate::room::no_room(&e).is_some_and(|n| n.0.ends_with("-0001-out")),
+        "{e:#}"
+    );
+    let jobs = cluster.jobs.lock().unwrap();
+    let kinds: Vec<&str> = jobs.iter().map(|j| j.rsplit('-').next().unwrap()).collect();
+    assert_eq!(kinds, ["in", "step", "out"]);
+}
+
+fn listed(job: bool, name: &str, run: &str) -> Labelled {
+    Labelled {
+        job,
+        name: name.into(),
+        run: run.into(),
+    }
+}
+
+/// 7 Dec 2026: volumes of the runs a stopped worker left held the quota for ten minutes, until the
+/// reaper's grace had passed. The reaper now removes them at once, however new, and it reads which
+/// runs are running only after it has listed the volumes, so a run made in between keeps its own.
+#[tokio::test]
+async fn the_reaper_removes_what_ended_runs_left_at_once_and_nothing_else() {
+    let (_root, cluster, staging, exec, _) = room_executor(RoomCluster {
+        listed: vec![
+            listed(true, "qed-dead-0001-step", "dead"),
+            listed(false, "qed-run-dead", "dead"),
+            listed(true, "qed-live-0001-step", "live"),
+            listed(false, "qed-run-ended", "ended"),
+            listed(false, "qed-run-new", "new"),
+        ],
+        ..Default::default()
+    });
+    staging.put_bytes("dead/x.plan", vec![1]).await.unwrap();
+    staging.put_bytes("live/x.plan", vec![1]).await.unwrap();
+    let listings = &cluster.listings;
+    let reaped = exec
+        .reap(|| async move {
+            assert_eq!(
+                listings.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "the listing comes first"
+            );
+            Ok(["live", "new"].map(String::from).into())
+        })
+        .await
+        .unwrap();
+    assert_eq!(reaped, 3);
+    assert_eq!(
+        *cluster.deleted.lock().unwrap(),
+        vec!["qed-dead-0001-step", "qed-run-dead", "qed-run-ended"]
+    );
+    let left: Vec<String> = staging.0.lock().unwrap().keys().cloned().collect();
+    assert_eq!(left, vec!["live/x.plan"]);
+}
+
+/// The room for runs is the quota's limit less the claims no running run holds, measured from a
+/// listing made before the running runs are read.
+#[tokio::test]
+async fn the_room_is_the_quota_less_what_ended_runs_left() {
+    let (_root, cluster, _, exec, _) = room_executor(RoomCluster {
+        listed: vec![
+            listed(false, "qed-run-a", "a"),
+            listed(false, "qed-run-ended", "ended"),
+            listed(true, "qed-a-0001-step", "a"),
+        ],
+        quota: Some(Quota { hard: 8, used: 2 }),
+        ..Default::default()
+    });
+    let listings = &cluster.listings;
+    let room = exec
+        .room(|| async move {
+            assert_eq!(listings.load(std::sync::atomic::Ordering::SeqCst), 1);
+            Ok(["a".to_string()].into())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((room.left_behind, room.runs()), (1, 7));
+
+    let (_root, _, _, exec, _) = room_executor(RoomCluster::default());
+    let unlimited = exec.room(|| async { Ok(HashSet::new()) }).await.unwrap();
+    assert_eq!(unlimited, None, "no quota on claims, no limit");
 }

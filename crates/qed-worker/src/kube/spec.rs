@@ -27,7 +27,8 @@ pub const VOLUME_MOUNT: &str = "/volume";
 pub const STEP_OUT: &str = "/qed-step";
 
 const MIN_POD_DEADLINE: Duration = Duration::from_secs(60);
-const JOB_STARTUP_MARGIN: Duration = Duration::from_secs(600);
+/// How much longer a Job may live than its pod: the time to find a node and pull the image.
+pub(super) const JOB_STARTUP_MARGIN: Duration = Duration::from_secs(600);
 
 pub(super) fn job_deadline(pod_deadline: Duration) -> Duration {
     pod_deadline.max(MIN_POD_DEADLINE) + JOB_STARTUP_MARGIN
