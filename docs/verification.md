@@ -324,6 +324,28 @@ The pod is the step's sandbox (ADR 0006). The container runs the command directl
 Default deny covers ingress and egress. Fetch and collect policies allow DNS and HTTPS to their
 named hosts. Build and replay pods have no egress.
 
+**File access under gVisor (ADR 0027).** A library step's Lean process imports the library's
+closure: for `import Mathlib` in `v4.33.1-fc-9097e2f9`, about 52,500 files opened and mapped and
+311,000 `stat` calls, most of them probes of `LEAN_PATH` directories that do not hold the module.
+Each call is a trap into gVisor's Sentry. The verifier image, the pod's root, is served with
+exclusive file access: the Sentry caches what it has looked up. Every other mount, the library's
+image volume and the run's volume included, gets runsc's `--file-access-mounts`. Its default,
+`shared`, checks each cached path component against the node again on every lookup and remembers
+no failed lookup. ADR 0027 names the measurement after which stubbi/cloud would set it to
+`exclusive` on the QED Lean nodes. A mapped `.olean` is backed by the node's file in both modes, so
+its pages come from the node's page cache and the Sentry holds no copy. QED sets no `dev.gvisor.*`
+hint on its pods: a hint that marks a volume as the pod's own puts an overlay on it
+(`spec::tests::no_pod_carries_a_gvisor_hint`).
+
+**What a pod may assume about its mounts.** While a pod of a run is live, no other pod writes a
+path it reads or writes on the run's volume, and a `collect` Job reads and writes only its plan's
+paths. The parent directories of every path a pod touches exist before the pod starts: no pod, and
+no `subPath` setup of the kubelet, creates a directory that another live pod of the run may look up.
+Exclusive file access (ADR 0027) would rely on all three, because gVisor then keeps a failed lookup
+cached even after its own creation of the directory fails with EEXIST. A change to how steps share
+a volume (ADR 0024 and later) keeps these rules. Under shared access, code that creates a parent
+directory takes an existing one as made and looks again.
+
 **Moving files without a credential.** Before a step, the worker compares what it has under the
 step's mounts with what it last put on the volume. When anything differs, it writes an archive of
 the difference (`qed-archive/v1`, `crates/qed-verify/src/transfer.rs`), stores it in the staging
