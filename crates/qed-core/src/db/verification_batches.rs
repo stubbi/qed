@@ -20,12 +20,21 @@ pub enum Error {
     UnsupportedEnvironment,
     #[error("source repository is not supported")]
     UnsupportedRepository,
-    /// The whole chain, so the client reads the cause: "origin of k: use an owner/repository
-    /// locator", not "origin of k".
-    #[error("{0:#}")]
+    #[error(transparent)]
     Invalid(#[from] anyhow::Error),
     #[error(transparent)]
     Database(#[from] sqlx::Error),
+}
+
+impl Error {
+    /// The message for the client: a refused request's whole chain, so it reads the cause
+    /// ("origin of k: use an owner/repository locator") with the item it concerns.
+    pub fn client_message(&self) -> String {
+        match self {
+            Error::Invalid(e) => format!("{e:#}"),
+            other => other.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -614,7 +623,7 @@ mod tests {
         let mut v = serde_json::to_value(batch()).unwrap();
         v["items"][0]["origin"]["repository"] = json!("https://github.com/owner/repo");
         let request: Batch = serde_json::from_value(v).unwrap();
-        let message = Error::from(request.validate().unwrap_err()).to_string();
+        let message = Error::from(request.validate().unwrap_err()).client_message();
         assert_eq!(
             message,
             "origin of example: use an owner/repository locator"

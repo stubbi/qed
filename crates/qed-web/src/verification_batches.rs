@@ -50,7 +50,7 @@ fn api_error(error: db::Error) -> ApiError {
             e
         }
         UnsupportedEnvironment | UnsupportedRepository | Invalid(_) => ApiError::bad_request(
-            error.to_string(),
+            error.client_message(),
             "Check the request inputs and the environments assigned to the verification client.",
         ),
         Database(e) => e.into(),
