@@ -1,4 +1,5 @@
 """Library recipe and publication contract; not a substitute for a real source build."""
+import json
 import pathlib
 import re
 import subprocess
@@ -63,3 +64,36 @@ class LibraryRecipeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# stubbi/cloud mounts each top-level directory of the verifier image's /opt in
+# the worker on its own (deploy/apps/qed/worker.yaml), so that a library image
+# can mount at /opt/env/<id>: a mount point cannot be made inside a read-only
+# volume. A new directory here needs a mount there first, or the worker cannot
+# load an environment that names it and does not start.
+CLOUD_WORKER_OPT_DIRS = {"lean", "lean4lean", "qed", "qed-export"}
+
+
+class VerifierOptLayoutTests(unittest.TestCase):
+    def test_final_image_opt_is_what_the_cloud_worker_mounts(self):
+        dockerfile = (ROOT / "deploy/verify/Dockerfile").read_text()
+        final = dockerfile[dockerfile.rindex("\nFROM "):]
+        tops = set(re.findall(r"(?<![\w/])/opt/([A-Za-z0-9_.-]+)", final))
+        self.assertTrue(tops, "the final stage puts the toolchains under /opt")
+        self.assertEqual(tops, CLOUD_WORKER_OPT_DIRS)
+
+    def test_environment_paths_are_under_the_mounted_directories(self):
+        def strings(value):
+            if isinstance(value, str):
+                yield value
+            elif isinstance(value, dict):
+                for v in value.values():
+                    yield from strings(v)
+            elif isinstance(value, list):
+                for v in value:
+                    yield from strings(v)
+        paths = [p for f in sorted((ROOT / "deploy/verify/environments").glob("*.json"))
+                 for p in strings(json.loads(f.read_text())) if p.startswith("/opt")]
+        self.assertTrue(paths)
+        for path in paths:
+            self.assertIn(path.split("/")[2], CLOUD_WORKER_OPT_DIRS, path)

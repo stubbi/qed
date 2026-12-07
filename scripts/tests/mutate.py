@@ -26,6 +26,9 @@ FEWER = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
 
 # (what it weakens, file, text, replacement, test module that must fail)
 MUTATIONS = [
+    ("the verifier puts a directory in /opt the cloud worker does not mount", "deploy/verify/Dockerfile",
+     "COPY --from=environments /opt/qed/environments /opt/qed/environments",
+     "COPY --from=environments /opt/qed/environments /opt/qed-environments", "test_library_recipe"),
     ("superseded main CI holds the queue", CI,
      '  cancel-in-progress: true\n', "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n", "test_actions_budget"),
     ("runtime dependency layers change their timestamp with every commit", "scripts/build-image.sh",
