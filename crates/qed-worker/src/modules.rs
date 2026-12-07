@@ -1,6 +1,8 @@
 //! The worker's side of the verified-module registry (ADR 0023): the lookup a run makes as its
 //! requester, through the same function the API answers with, and the records of what a run built.
 
+use std::collections::HashSet;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -18,6 +20,8 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct DbModules {
     pool: PgPool,
     viewer: Option<Uuid>,
+    /// Keys whose lookup failed, so that their builds count as `error` and not as `built`.
+    failed: Mutex<HashSet<String>>,
 }
 
 impl DbModules {
@@ -33,6 +37,7 @@ impl DbModules {
         Ok(DbModules {
             pool: pool.clone(),
             viewer: if visibility == "private" { owner } else { None },
+            failed: Mutex::default(),
         })
     }
 
@@ -60,38 +65,48 @@ impl DbModules {
 #[async_trait]
 impl ModuleRegistry for DbModules {
     async fn find(&self, key: &str) -> Option<ReusableModule> {
-        match tokio::time::timeout(LOOKUP_TIMEOUT, self.lookup(key)).await {
-            Ok(Ok(found)) => found,
-            Ok(Err(error)) => {
-                tracing::warn!(key, %error, "the module registry could not be read; building the module");
-                crate::metrics::module_lookup("error");
-                None
-            }
-            Err(_) => {
-                tracing::warn!(
-                    key,
-                    "the module registry did not answer in time; building the module"
-                );
-                crate::metrics::module_lookup("error");
-                None
-            }
-        }
+        let error = match tokio::time::timeout(LOOKUP_TIMEOUT, self.lookup(key)).await {
+            Ok(Ok(found)) => return found,
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => format!("no answer within {} s", LOOKUP_TIMEOUT.as_secs()),
+        };
+        tracing::warn!(key, %error, "the module registry could not be read; building the module");
+        self.failed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string());
+        None
     }
 }
 
-/// Count what became of each challenge module a run looked up.
-pub fn count_outcomes(a: &Attestation) {
+/// Count what became of each challenge module a run looked up through `registry`, once each:
+/// `reused`, `refused`, `error` (the lookup failed and the module was built) or `built`.
+pub fn count_outcomes(a: &Attestation, registry: Option<&DbModules>) {
+    let failed = registry
+        .map(|r| r.failed.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        .unwrap_or_default();
     for s in a.steps.iter().filter(|s| {
         s.name.starts_with(module::BUILD_STEP_PREFIX) && s.outputs.contains_key(MODULE_KEY)
     }) {
-        let outcome = if s.outputs.contains_key(REUSED_FROM) {
-            "reused"
-        } else if s.outputs.contains_key(REUSE_REFUSED) {
-            "refused"
-        } else {
-            "built"
-        };
-        crate::metrics::module_lookup(outcome);
+        let key = s
+            .outputs
+            .get(MODULE_KEY)
+            .and_then(|k| k.as_str())
+            .unwrap_or("");
+        crate::metrics::module_lookup(outcome(s, failed.contains(key)));
+    }
+}
+
+/// What became of one challenge module's lookup, from its build step.
+fn outcome(s: &qed_core::run::StepRecord, lookup_failed: bool) -> &'static str {
+    if s.outputs.contains_key(REUSED_FROM) {
+        "reused"
+    } else if s.outputs.contains_key(REUSE_REFUSED) {
+        "refused"
+    } else if lookup_failed {
+        "error"
+    } else {
+        "built"
     }
 }
 
@@ -106,4 +121,36 @@ pub fn new_modules(stored: &[Stored]) -> Vec<NewModule> {
             step: s.module.step.clone(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_step(outputs: serde_json::Value) -> qed_core::run::StepRecord {
+        serde_json::from_value(serde_json::json!({
+            "idx": 1, "name": "build:challenge:M", "kind": "build", "command": [], "image": "i",
+            "sandbox": "none", "started_at": "", "finished_at": "", "wall_ms": 0, "cpu_ms": 0,
+            "peak_memory_bytes": 0, "exit_code": 0, "signal": null, "verdict": "ok",
+            "reason": "", "log": null, "outputs": outputs
+        }))
+        .unwrap()
+    }
+
+    /// Each module counts once: a build after a failed lookup is an `error`, never also `built`.
+    #[test]
+    fn each_lookup_counts_once() {
+        let key = json_key();
+        let built = build_step(serde_json::json!({MODULE_KEY: key}));
+        assert_eq!(outcome(&built, false), "built");
+        assert_eq!(outcome(&built, true), "error");
+        let reused = build_step(serde_json::json!({MODULE_KEY: key, REUSED_FROM: key}));
+        assert_eq!(outcome(&reused, false), "reused");
+        let refused = build_step(serde_json::json!({MODULE_KEY: key, REUSE_REFUSED: "why"}));
+        assert_eq!(outcome(&refused, true), "refused");
+    }
+
+    fn json_key() -> String {
+        "a".repeat(64)
+    }
 }

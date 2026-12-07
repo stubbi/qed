@@ -33,8 +33,11 @@ pub struct VerifiedModule {
     /// statement modules.
     pub verification_result: String,
     /// When the run behind it finished.
-    pub verified_at: DateTime<Utc>,
-    pub recorded_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+    /// For a private record from a verification batch (ADR 0017): the batch and its item, whose
+    /// evidence the owner's credential reads.
+    pub batch_id: Option<Uuid>,
+    pub batch_item: Option<Uuid>,
 }
 
 /// What a lookup asks for: a key, or the inputs a key is made from. Without `lean_sha256`, inputs
@@ -54,9 +57,11 @@ pub enum Lookup<'a> {
 const COLUMNS: &str =
     "m.key, m.environment_id, m.module, m.source_sha256, m.lean_sha256, m.imports,
      m.compiled_sha256, m.compiled_bytes, m.verification_id, m.attestation_sha256, m.step, m.status,
-     m.visibility, v.result as verification_result, v.finished_at as verified_at,
-     m.created_at as recorded_at
-     from verified_modules m join verifications v on v.id = m.verification_id";
+     m.visibility, v.result as verification_result, v.finished_at,
+     i.batch_id, i.candidate_id as batch_item
+     from verified_modules m join verifications v on v.id = m.verification_id
+     left join verification_batch_items i
+       on i.candidate_id = v.candidate_id and m.visibility = 'private'";
 
 /// The record `lookup` names that `viewer` may see: a public one first, else the viewer's own
 /// private one. `viewer` is the identity of a verification client, or `None` for everyone else.
@@ -290,7 +295,7 @@ mod tests {
 
     async fn record_one(pool: &PgPool, vid: Uuid, m: &NewModule) -> u64 {
         let mut tx = pool.begin().await.unwrap();
-        let n = record(&mut tx, vid, "verified", std::slice::from_ref(m))
+        let n = record(&mut tx, vid, "kernels_accepted", std::slice::from_ref(m))
             .await
             .unwrap();
         tx.commit().await.unwrap();
@@ -316,7 +321,7 @@ mod tests {
         assert_eq!(found.verification_id, vid);
         assert_eq!(found.attestation_sha256, format!("{:064x}", 1));
         assert_eq!(found.visibility, "public");
-        assert_eq!(found.status, "verified");
+        assert_eq!(found.status, "kernels_accepted");
         assert_eq!(found.verification_result, "pass");
         for lean in [Some(LEAN), None] {
             let by_inputs = find(
@@ -492,7 +497,7 @@ mod tests {
                  compiled_sha256, compiled_bytes, verification_id, attestation_sha256, step, status,
                  visibility)
              select encode(sha256(i::text::bytea), 'hex'), $1, 'M' || i, $2, $2, $2, 1, $3, $2,
-                    'build:challenge:M', 'verified', 'public'
+                    'build:challenge:M', 'kernels_accepted', 'public'
              from generate_series(1, 20000) i",
         )
         .bind(ENV)

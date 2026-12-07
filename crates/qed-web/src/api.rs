@@ -851,9 +851,13 @@ pub async fn theorem_json(
         }
         _ => "QED has not finished a run of this theorem, so it is not listed.".to_string(),
     };
+    // Only a pair's run builds challenge modules, so only a pair's can have reused one.
     let reused_modules = match t.verification_id {
-        Some(v) => read::verifications::reused_modules(&st.db, v).await?,
-        None => vec![],
+        // A pair's record has a polarity; a project's theorem has none.
+        Some(v) if t.kind.as_deref() == Some("pair") || t.polarity.is_some() => {
+            read::verifications::reused_modules(&st.db, v).await?
+        }
+        _ => vec![],
     }
     .into_iter()
     .map(|m| r::ReusedModule {

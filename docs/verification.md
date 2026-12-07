@@ -71,6 +71,11 @@ the challenge's module and declares the expected theorem.
 
 ### Reused modules
 
+Each challenge source is staged in a directory of its own, `in/challenge/c<k>`, and module k's
+build mounts that directory and the modules sealed before it, and no other challenge source. So
+everything of the run that a build can read is in its key, and a statement file cannot read the
+other challenge files of its pair (`include_str`, `IO.FS.readFile`).
+
 Before each challenge module's build, the run computes the module's key: the SHA-256 of the
 canonical JSON of `qed.module-key/v1`, the environment id, the `lean` binary's SHA-256, the module
 name, the source file's SHA-256 and the compiled SHA-256 of every challenge module sealed before it

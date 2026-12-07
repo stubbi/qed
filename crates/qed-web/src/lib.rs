@@ -48,6 +48,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use tower::ServiceExt;
 use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 
@@ -241,7 +242,10 @@ pub fn app(st: Shared) -> Router {
         .fallback(fallback)
         .route_layer(middleware::from_fn_with_state(st.clone(), metrics::record))
         .layer(middleware::from_fn(security_headers))
-        .layer(CompressionLayer::new())
+        // Compiled modules (application/octet-stream) go out as stored, streamed and checked.
+        .layer(CompressionLayer::new().compress_when(
+            DefaultPredicate::new().and(NotForContentType::const_new("application/octet-stream")),
+        ))
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(DefaultMakeSpan::new().level(tracing::Level::INFO))

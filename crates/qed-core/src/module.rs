@@ -218,14 +218,19 @@ pub fn recordable(a: &Attestation) -> Vec<BuiltModule> {
         .collect()
 }
 
-/// What a record says of the kernels: `verified` when they met the listing rule (the toolchain's
-/// own checker and one of another family, with no library taken as given), else `unchecked`.
+/// What a record says of the kernels, and nothing more: `kernels_accepted` when the kernels that
+/// accepted the run's modules meet the listing rule's kernel count (the toolchain's own checker and
+/// one of another family, with no library taken as given), else `unchecked`. A module may still
+/// declare axioms or contain `sorry`: this is no theorem status.
 pub fn status(a: &Attestation) -> &'static str {
     match listing::judge(&[], &listing::counted_kernels(a)).status {
-        "verified" => "verified",
+        "verified" => KERNELS_ACCEPTED,
         _ => "unchecked",
     }
 }
+
+/// The status of a record whose kernels met the listing rule's kernel count.
+pub const KERNELS_ACCEPTED: &str = "kernels_accepted";
 
 #[cfg(test)]
 mod tests {
@@ -504,7 +509,7 @@ mod tests {
         assert_eq!(m[1].inputs.lean_sha256, LEAN);
         assert_eq!(m[1].key, m[1].inputs.key());
         assert_eq!(recordable(&a).len(), 2);
-        assert_eq!(status(&a), "verified");
+        assert_eq!(status(&a), KERNELS_ACCEPTED);
     }
 
     #[test]

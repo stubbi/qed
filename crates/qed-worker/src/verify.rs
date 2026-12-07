@@ -366,7 +366,7 @@ async fn run_created(
     }
     tx.commit().await?;
     crate::metrics::run_finished(att.claim.result.as_str(), started.elapsed().as_secs_f64());
-    crate::modules::count_outcomes(att);
+    crate::modules::count_outcomes(att, module_registry.as_ref());
     if recorded_modules > 0 {
         let visibility = match module_registry.as_ref().and_then(DbModules::viewer) {
             Some(_) => "private",

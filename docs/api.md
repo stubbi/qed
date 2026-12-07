@@ -200,7 +200,7 @@ counted kernel of that run replayed it, QED records the compiled module under a 
 A later run that would compile the same module in the same environment, from the same source and
 against the same earlier modules, uses the record instead. It still exports the module and replays
 it in its own kernels, and the statement it lists comes from its own export. The run's build step
-says `reused` and names the earlier attestation in `reused_from`.
+names the earlier attestation in `reused_from`, and the run page says "Reused from attestation".
 
 The key is the SHA-256 of the RFC 8785 canonical JSON of `schema` (`qed.module-key/v1`),
 `environment`, `lean_sha256` (the `lean` tool's SHA-256 in the run's `environment.json`), `module`,
@@ -215,24 +215,33 @@ jq -cjS -n '{schema: "qed.module-key/v1", environment: $e, lean_sha256: $l, modu
 ```console
 $ curl -s -X POST http://127.0.0.1:8791/api/v1/modules/find -H 'content-type: application/json' \
     -d '{"environment": "v4.33.1-0df444a3", "module": "OMAStatements.Fixture", "source_sha256": "66ae78a7c7dbbf1120453399c1c88af8a88a81121b1e09d8e8a2c5c323912b63", "imports": []}' \
-    | jq -c '{key, status: .module.status, verified_at: .module.verified_at, compiled: .module.compiled.sha256, step: .module.verification.step}'
-{"key":"bd57b09d0f21c9fb567b2a666f02c9de4c68aace22da7c4848949e81f2f71621","status":"verified","verified_at":"2026-12-02T10:16:43Z","compiled":"b012143b4ec7f2d3a2caacd1cd9ac14463e5d4c073478f0e2773efff2d3eaf84","step":"build:challenge:OMAStatements.Fixture"}
+    | jq -c '{key, status: .module.status, finished_at: .module.verification.finished_at, compiled: .module.compiled.sha256, step: .module.verification.step}'
+{"key":"bd57b09d0f21c9fb567b2a666f02c9de4c68aace22da7c4848949e81f2f71621","status":"kernels_accepted","finished_at":"2026-12-02T10:16:43Z","compiled":"b012143b4ec7f2d3a2caacd1cd9ac14463e5d4c073478f0e2773efff2d3eaf84","step":"build:challenge:OMAStatements.Fixture"}
 
 $ curl -s http://127.0.0.1:8791/api/v1/modules/bd57b09d0f21c9fb567b2a666f02c9de4c68aace22da7c4848949e81f2f71621 \
     | jq -c '{module, environment, visibility, verification: .verification.result}'
 {"module":"OMAStatements.Fixture","environment":"v4.33.1-0df444a3","visibility":"public","verification":"pass"}
 ```
 
-`status` is `verified` when the run's counted kernels met QED's listing rule, and `unchecked`
-when they replayed the module on top of a library QED has not replayed (ADR 0021). A module is a
-building block for theorems. It may declare axioms or contain `sorry`, as a statement module
-does. `verification.result` is that run's own result; its kernels accepted the module whatever
-the result. Without `lean_sha256`, `find` matches a record of any `lean` build of the
-environment. A miss answers `200` with `module: null` and an `answer` that says so.
+`status` says what the kernels did and nothing more: `kernels_accepted` when every counted kernel
+of the run accepted the module and they meet the kernel count of QED's listing rule, and
+`unchecked` when they replayed it on top of a library QED has not replayed (ADR 0021). A module is
+a building block for theorems. It may declare axioms or contain `sorry`, as a statement module
+does, and neither status says otherwise. `verification.finished_at` is the date of the run behind
+the record, and `verification.result` that run's own result; its kernels accepted the module
+whatever the result. Without `lean_sha256`, `find` matches a record of any `lean` build of the
+environment. A key may be sent in capitals. A miss answers `200` with `module: null` and an
+`answer` that says so.
+
+`GET /api/v1/modules/{key}/compiled` streams the file as stored, uncompressed, and checks it
+against its SHA-256 as it goes: a file that does not match ends in an error before its last
+chunk. `HEAD` answers with its size and reads nothing. A server sends at most 16 files at once;
+another request gets `503` with `Retry-After`.
 
 A private verification's modules are seen only by the verification client that requested it:
-send its credential (`Authorization: Bearer qedv_…`). Any other request reads public modules, and a
-private module of another client answers `404`, as a missing one does. A credential that is not
+send its credential (`Authorization: Bearer qedv_…`). A private record's `verification.api_url` is
+the batch item's evidence, which the same credential reads. Any other request reads public
+modules, and a private module of another client answers `404`, as a missing one does. A credential that is not
 current answers `401`. `POST /api/v1/modules/find` counts against the read limit. The MCP tools
 are `find_module` and `get_module`.
 

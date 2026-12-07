@@ -462,9 +462,13 @@ pub async fn build(st: &Shared, t: &TheoremDetail) -> Result<TheoremPage, PageEr
         .collect();
     let deps_other_more = deps_other.len().saturating_sub(60);
     deps_other.truncate(60);
+    // Only a pair's run builds challenge modules, so only a pair's can have reused one.
     let reused: Vec<(String, String, Option<String>)> = match t.verification_id {
-        Some(v) => qed_core::read::verifications::reused_modules(&st.db, v).await?,
-        None => vec![],
+        // A pair's record has a polarity; a project's theorem has none.
+        Some(v) if t.kind.as_deref() == Some("pair") || t.polarity.is_some() => {
+            qed_core::read::verifications::reused_modules(&st.db, v).await?
+        }
+        _ => vec![],
     }
     .into_iter()
     .map(|m| {

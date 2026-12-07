@@ -6,9 +6,11 @@
 //! production.
 
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::{Stream, StreamExt};
 use sha2::{Digest, Sha256};
 
 use crate::run::LogRef;
@@ -17,6 +19,12 @@ pub fn key_for(sha256: &str) -> String {
     format!("sha256/{}/{}", &sha256[..2], sha256)
 }
 
+/// An object's bytes as they arrive, a chunk at a time.
+pub type BlobStream = Pin<Box<dyn Stream<Item = anyhow::Result<Vec<u8>>> + Send>>;
+
+/// The most bytes one chunk of a [`BlobStream`] from a local store holds.
+const CHUNK: usize = 256 << 10;
+
 #[async_trait]
 pub trait BlobStore: Send + Sync {
     /// Store `bytes` and return their SHA-256. Storing the same bytes twice is a no-op.
@@ -24,6 +32,12 @@ pub trait BlobStore: Send + Sync {
     /// The bytes stored under `sha256`, checked against it.
     async fn get(&self, sha256: &str) -> anyhow::Result<Vec<u8>>;
     async fn exists(&self, sha256: &str) -> anyhow::Result<bool>;
+    /// The bytes stored under `sha256` as a stream, so that a reader never holds the object whole.
+    /// Nothing is checked: wrap it in [`checked`]. The default reads the object whole.
+    async fn stream(&self, sha256: &str) -> anyhow::Result<BlobStream> {
+        let bytes = self.get(sha256).await?;
+        Ok(Box::pin(futures::stream::once(async move { Ok(bytes) })))
+    }
     /// Store a file from disk without reading it into memory at once.
     async fn put_file(&self, path: &Path) -> anyhow::Result<String> {
         let bytes = tokio::fs::read(path).await?;
@@ -88,6 +102,27 @@ impl BlobStore for LocalBlobStore {
     async fn exists(&self, sha256: &str) -> anyhow::Result<bool> {
         check_hex(sha256)?;
         Ok(tokio::fs::try_exists(self.path(sha256)).await?)
+    }
+
+    async fn stream(&self, sha256: &str) -> anyhow::Result<BlobStream> {
+        use tokio::io::AsyncReadExt;
+        check_hex(sha256)?;
+        let file = tokio::fs::File::open(self.path(sha256)).await?;
+        Ok(Box::pin(futures::stream::unfold(
+            Some(file),
+            |file| async move {
+                let mut file = file?;
+                let mut buf = vec![0u8; CHUNK];
+                match file.read(&mut buf).await {
+                    Ok(0) => None,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Some((Ok(buf), Some(file)))
+                    }
+                    Err(e) => Some((Err(e.into()), None)),
+                }
+            },
+        )))
     }
 }
 
@@ -168,6 +203,84 @@ impl BlobStore for S3BlobStore {
             Err(e) => Err(e.into()),
         }
     }
+
+    async fn stream(&self, sha256: &str) -> anyhow::Result<BlobStream> {
+        check_hex(sha256)?;
+        let got = self.store.get(&self.path(sha256)).await?;
+        Ok(Box::pin(got.into_stream().map(|chunk| {
+            chunk.map(|b| b.to_vec()).map_err(anyhow::Error::from)
+        })))
+    }
+}
+
+/// `inner`, checked as it passes: it must hold exactly `bytes` bytes that hash to `sha256`. One
+/// chunk is held back until the next arrives, and the last one until the whole has been checked,
+/// so a reader of a wrong object gets an error in place of its last chunk, never the whole of it.
+pub fn checked(inner: BlobStream, sha256: String, bytes: u64) -> BlobStream {
+    struct State {
+        inner: BlobStream,
+        hasher: Sha256,
+        held: Option<Vec<u8>>,
+        total: u64,
+        sha256: String,
+        bytes: u64,
+        done: bool,
+    }
+    let state = State {
+        inner,
+        hasher: Sha256::new(),
+        held: None,
+        total: 0,
+        sha256,
+        bytes,
+        done: false,
+    };
+    Box::pin(futures::stream::unfold(state, |mut st| async move {
+        if st.done {
+            return None;
+        }
+        loop {
+            match st.inner.next().await {
+                Some(Ok(chunk)) => {
+                    st.total += chunk.len() as u64;
+                    if st.total > st.bytes {
+                        st.done = true;
+                        let e = anyhow::anyhow!(
+                            "object {} holds more than {} bytes",
+                            st.sha256,
+                            st.bytes
+                        );
+                        return Some((Err(e), st));
+                    }
+                    st.hasher.update(&chunk);
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if let Some(previous) = st.held.replace(chunk) {
+                        return Some((Ok(previous), st));
+                    }
+                }
+                Some(Err(e)) => {
+                    st.done = true;
+                    return Some((Err(e), st));
+                }
+                None => {
+                    st.done = true;
+                    let got = hex::encode(std::mem::take(&mut st.hasher).finalize());
+                    if st.total != st.bytes || got != st.sha256 {
+                        let e = anyhow::anyhow!(
+                            "object {} is {} bytes hashing to {got}, not the {} bytes recorded",
+                            st.sha256,
+                            st.total,
+                            st.bytes
+                        );
+                        return Some((Err(e), st));
+                    }
+                    return st.held.take().map(|last| (Ok(last), st));
+                }
+            }
+        }
+    }))
 }
 
 /// The bytes of one step's log as it is written: the first `head_cap` and the last `tail_cap` bytes
@@ -296,6 +409,66 @@ mod tests {
         assert!(s.get(&sha).await.is_err());
         assert!(s.get("../../etc/passwd").await.is_err());
         assert!(!s.exists(&"0".repeat(64)).await.unwrap());
+    }
+
+    async fn collect(s: BlobStream) -> (Vec<Vec<u8>>, Option<String>) {
+        let mut chunks = Vec::new();
+        let mut s = s;
+        while let Some(c) = s.next().await {
+            match c {
+                Ok(c) => chunks.push(c),
+                Err(e) => return (chunks, Some(e.to_string())),
+            }
+        }
+        (chunks, None)
+    }
+
+    /// A local object streams in chunks of at most 256 KiB, and the check passes it whole.
+    #[tokio::test]
+    async fn a_local_object_streams_in_chunks_and_checks_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = LocalBlobStore::new(dir.path());
+        let bytes: Vec<u8> = (0..(CHUNK * 3 + 17)).map(|i| (i % 251) as u8).collect();
+        let sha = s.put(bytes.clone()).await.unwrap();
+        let (chunks, err) = collect(checked(
+            s.stream(&sha).await.unwrap(),
+            sha.clone(),
+            bytes.len() as u64,
+        ))
+        .await;
+        assert_eq!(err, None);
+        assert_eq!(chunks.len(), 4);
+        assert!(chunks.iter().all(|c| c.len() <= CHUNK));
+        assert_eq!(chunks.concat(), bytes);
+        assert!(s.stream(&"0".repeat(64)).await.is_err());
+    }
+
+    /// Wrong bytes end in an error in place of the last chunk, so the whole is never passed on;
+    /// so do more or fewer bytes than recorded.
+    #[tokio::test]
+    async fn a_wrong_object_never_passes_whole() {
+        let chunks = |parts: &[&[u8]]| -> BlobStream {
+            let v: Vec<anyhow::Result<Vec<u8>>> = parts.iter().map(|p| Ok(p.to_vec())).collect();
+            Box::pin(futures::stream::iter(v))
+        };
+        let good = hex::encode(Sha256::digest(b"abcdef"));
+        let (out, err) = collect(checked(chunks(&[b"abc", b"def"]), good.clone(), 6)).await;
+        assert_eq!((out.concat(), err), (b"abcdef".to_vec(), None));
+        for (parts, bytes) in [
+            (&[&b"abc"[..], &b"dex"[..]][..], 6),
+            (&[&b"abc"[..], &b"defg"[..]][..], 6),
+            (&[&b"abc"[..], &b"de"[..]][..], 6),
+            (&[&b"abcdef"[..]][..], 6),
+        ] {
+            let wrong = !(parts.concat() == b"abcdef");
+            let (out, err) = collect(checked(chunks(parts), good.clone(), bytes)).await;
+            if wrong {
+                assert!(err.is_some(), "{parts:?}");
+                assert!(out.concat().len() < parts.concat().len(), "{parts:?}");
+            } else {
+                assert_eq!(err, None);
+            }
+        }
     }
 
     #[test]

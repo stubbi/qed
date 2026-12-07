@@ -693,12 +693,12 @@ pub struct ModuleRecord {
     pub lean_sha256: String,
     /// The compiled SHA-256 of each module the run compiled before it, in build order.
     pub imports: Vec<String>,
-    /// verified: the run's counted kernels replayed it and met QED's listing rule. unchecked: they
-    /// replayed it on top of a library QED has not replayed, or were fewer than the rule needs.
-    #[schemars(extend("enum" = ["verified", "unchecked"]))]
+    /// What the kernels did, and nothing more. kernels_accepted: every counted kernel of the run
+    /// replayed the module and accepted it, and they meet the kernel count of QED's listing rule.
+    /// unchecked: they replayed it on top of a library QED has not replayed, or were fewer than
+    /// the rule needs. Neither says anything of the axioms or sorry the module holds.
+    #[schemars(extend("enum" = ["kernels_accepted", "unchecked"]))]
     pub status: String,
-    /// When the run behind the record finished, in RFC 3339.
-    pub verified_at: String,
     pub compiled: CompiledModule,
     pub verification: ModuleVerification,
     /// public, or private: seen only by the verification client whose run recorded it.
@@ -728,11 +728,14 @@ pub struct ModuleVerification {
     #[schemars(extend("enum" = ["pass", "fail", "fault"]))]
     pub result: String,
     pub attestation_sha256: String,
+    /// When the run finished, in RFC 3339: the date of the run behind the record.
+    pub finished_at: String,
     /// The build step that compiled the module, such as build:challenge:Statements.S_1.
     pub step: String,
-    /// The run's page, for a public run. A private run's evidence is read through the
-    /// verification-batches API.
+    /// The run's page, for a public run.
     pub url: Option<String>,
+    /// The run's JSON: for a public run its verification, for a private batch run the batch
+    /// item's evidence, which the same credential reads.
     pub api_url: Option<String>,
 }
 

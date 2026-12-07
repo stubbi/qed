@@ -44,6 +44,14 @@ Its key is the SHA-256 of the RFC 8785 canonical JSON of:
   order. For challenge module k that is modules 0 to k-1, whether module k imports them or not,
   since the build can read all of them.
 
+The key holds everything of the run that the build can read. Each challenge source is staged in a
+directory of its own (`in/challenge/c<k>`), and module k's build mounts that directory and the
+sealed modules, and no other challenge source. A build that could read a later challenge file,
+through `include_str` or `IO.FS.readFile` in an `elab`, could compile to bytes that depend on a
+file the key does not name, and a run's verdict would then depend on what earlier runs recorded
+(test `a_build_reads_no_other_challenge_file_so_reuse_cannot_change_a_verdict`). A statement file
+can no longer read the other challenge files of its pair.
+
 `schema` is there so that a change to how a build step compiles a module (its command, its search
 path) makes new keys, and no record of the old build is found. `imports` names compiled SHA-256s
 and not keys: a module is reused only with the very bytes it was compiled against. A rebuilt
@@ -63,8 +71,9 @@ The table `verified_modules` (migration 0403) holds, for each record:
   `out.olean.private`) records `unsealed_parts`, and its module is never recorded, so a record
   always covers every file Lean wrote;
 - the verification, its attestation SHA-256 and the build step that compiled the module;
-- `status`: `verified` when the run's counted kernels met the listing rule (the toolchain's own
-  checker and one of another family, with no library taken as given), else `unchecked`
+- `status`: what the kernels did, and nothing more. `kernels_accepted` when the kernels that
+  accepted the run's modules meet the listing rule's kernel count (the toolchain's own checker and
+  one of another family, with no library taken as given), else `unchecked`
   (ADR 0021);
 - the visibility. A public verification gives a public record. A private one, a verification
   batch's (ADR 0017), gives a record that only the identity that requested it sees: the owner of
@@ -157,8 +166,9 @@ the file whose SHA-256 the run's inputs list compiles to. With a forged record, 
 would show the module's statement beside a source file that states something else. That link
 rests on QED's own build and on the record. It rests on the build without reuse too: a statement
 file's code runs while Lean elaborates it, and QED shows what the compiled module holds. The run
-does not yet check that the earlier attestation is in the signed log. That check would leave a
-database writer unable to forge one (follow-up).
+does not check that the earlier attestation is in the signed log. That check would detect a forged
+record only once a forged attestation is missing from the log, and would not prevent one: the
+worker's role can append log entries itself, so a writer with its credentials could log a forgery.
 
 **Collisions.** A key is a SHA-256 over canonical JSON, which writes distinct inputs as distinct
 bytes, and a compiled module is addressed by its own SHA-256. Two inputs share a key only through
@@ -176,7 +186,12 @@ of runs at once (`QED_CLASSES`), and a lookup is one index read.
 **Size and abuse.** A record's compiled module is 1 byte to 64 MiB, its name at most 512 bytes and
 its imports at most 64, each checked in the code and by the table. A key lookup reads one index
 (test `a_lookup_by_key_uses_its_index`). `POST /api/v1/modules/find` counts against the read
-limit, as reads do. No request writes a record: a record is what QED's own sandboxed build made
+limit, as reads do. A download streams from the blob store, checked against the SHA-256 as it
+goes, with at most two chunks held ahead of the client (test
+`a_download_streams_with_bounded_memory`); it is never compressed, `HEAD` reads nothing, and a web
+process sends at most 16 at once, answering `503` with `Retry-After` beyond that. A client that
+stops reading holds one of the 16 until its connection ends. A reusing run reads the module the
+same way, a chunk at a time. No request writes a record: a record is what QED's own sandboxed build made
 from a source someone submitted, so a submitter can only reach the key of the same source. A
 statement file whose code makes its build differ from run to run is compiled once, and later runs
 use that compiled module.
@@ -199,7 +214,9 @@ use that compiled module.
 
 ## Follow-ups
 
-- Check, before reuse, that the earlier attestation's log entry is covered by a signed head.
+- Check, before reuse, that the earlier attestation's log entry is covered by a signed head. This
+  detects a forgery that was not logged; it does not stop a writer with the worker's credentials.
 - Let export kernels check the challenge export, so that v4.36 environments record modules.
-- Measure the saving on the next batch: `qed_module_reuse_total{outcome}` counts reused, built,
-  refused and failed lookups, and `qed_modules_recorded_total{visibility}` counts records.
+- Measure the saving on the next batch: `qed_module_reuse_total{outcome}` counts each module once
+  as reused, built, refused or error (a failed lookup), and `qed_modules_recorded_total{visibility}`
+  counts records.

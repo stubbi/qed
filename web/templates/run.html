@@ -33,7 +33,7 @@
               </summary>
               <div class="stepbody">
                 {%- if let Some(r) = s.reused %}
-                <p class="rc-caption">Reused from attestation {% if let Some(h) = r.1 %}<a href="{{ h }}"><code>{{ r.0 }}</code></a>{% else %}<code>{{ r.0 }}</code>{% endif %}. That run compiled this module and every counted kernel of it accepted the module. This run compiled nothing here: its export, module check and kernels below read the module again.</p>
+                <p class="rc-caption">Reused from attestation {% if let Some(h) = r.1 %}<a href="{{ h }}"><code>{{ r.0 }}</code></a>{% else %}<code>{{ r.0 }}</code>{% endif %}. That run compiled this module, and every counted kernel of that run accepted it. This run compiled nothing in this step: its export, module check and kernels below read the module again.</p>
                 {%- endif %}
                 <dl class="rc-facts rc-facts-inline">
                   {%- if let Some(c) = s.command %}<dt>Command</dt><dd><code>{{ c }}</code></dd>{% endif %}

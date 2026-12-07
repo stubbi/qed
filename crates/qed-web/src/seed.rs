@@ -1321,7 +1321,6 @@ impl Writer {
         Ok((theorems, rows.len()))
     }
 
-    /// Chain every verification into the log in the order it finished, and sign three heads.
     /// One verified module (ADR 0023): the statement module of the first passing pair, as its
     /// run would have recorded it. The compiled file is not in any blob store.
     async fn verified_module(&mut self) -> anyhow::Result<()> {
@@ -1347,7 +1346,7 @@ impl Writer {
             "insert into verified_modules (key, environment_id, module, source_sha256, lean_sha256,
                  imports, compiled_sha256, compiled_bytes, verification_id, attestation_sha256, step,
                  status, visibility)
-             values ($1, $2, $3, $4, $5, '{}', $6, 2048, $7, $8, $9, 'verified', 'public')",
+             values ($1, $2, $3, $4, $5, '{}', $6, 2048, $7, $8, $9, 'kernels_accepted', 'public')",
         )
         .bind(inputs.key())
         .bind(&inputs.environment)
@@ -1363,6 +1362,7 @@ impl Writer {
         Ok(())
     }
 
+    /// Chain every verification into the log in the order it finished, and sign three heads.
     async fn log(&mut self) -> anyhow::Result<usize> {
         let mut runs = self.runs.clone();
         runs.sort_by_key(|r| r.0);

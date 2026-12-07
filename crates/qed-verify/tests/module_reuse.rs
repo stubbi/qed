@@ -877,10 +877,9 @@ async fn a_module_with_an_unsealed_part_is_not_recorded() {
         Some(&serde_json::json!(["out.olean.server"]))
     );
     assert!(
-        step(a, "build:challenge:QedStatement")
+        !step(a, "build:challenge:QedStatement")
             .outputs
-            .get(UNSEALED_PARTS)
-            .is_none()
+            .contains_key(UNSEALED_PARTS)
     );
     let recorded: Vec<String> = module::recordable(a)
         .into_iter()

@@ -9,7 +9,8 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
   `imports`, `compiled_sha256`, `compiled_bytes`, `verification_id`, `attestation_sha256`, `step`,
   `status`, `visibility`, `owner_id`, `created_at`): a compiled challenge module that a QED run
   built and every counted kernel of that run replayed, under the key of ADR 0023. The bytes are in
-  the blob store under `compiled_sha256`. One public record per key and one private record per key
+  the blob store under `compiled_sha256`. `status` is `kernels_accepted` or `unchecked`: what the
+  run's kernels did, nothing about axioms or `sorry`. One public record per key and one private record per key
   and owner (unique `(key, owner_id) nulls not distinct`); indexes on the inputs and on
   `verification_id`. Writer: worker, insert only, in the transaction that records the
   verification. The site reads it.
@@ -17,7 +18,8 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
   used a record instead of building, `reused_from` (the earlier attestation's SHA-256) and
   `reused_verification`; such a step has `sandbox: trusted` and the command
   `qed-verify reuse <key>`. `reuse_refused` says why a record was not used, and
-  `unsealed_parts` lists files the build wrote besides `out.olean`.
+  `unsealed_parts` lists files the build wrote besides `out.olean`. Challenge sources are staged
+  in `in/challenge/c<k>`, one directory each, and a build mounts only its own.
 - API: `GET /api/v1/modules/{key}`, `POST /api/v1/modules/find`,
   `GET /api/v1/modules/{key}/compiled`; a step in `GET /api/v1/verifications/{id}` has
   `reused_from`, and a theorem record has `reused_modules`. MCP: `find_module`, `get_module`.

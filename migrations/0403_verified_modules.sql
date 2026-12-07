@@ -18,9 +18,10 @@ create table verified_modules (
     verification_id     uuid not null references verifications(id),
     attestation_sha256  text not null check (attestation_sha256 ~ '^[0-9a-f]{64}$'),
     step                text not null,
-    -- verified: the run's counted kernels met the listing rule; unchecked: they took a library as
-    -- given or were too few (crates/qed-core/src/module.rs, `status`).
-    status              text not null check (status in ('verified', 'unchecked')),
+    -- kernels_accepted: the kernels that accepted the run's modules meet the listing rule's
+    -- kernel count; unchecked: they took a library as given or were too few
+    -- (crates/qed-core/src/module.rs, `status`). Says nothing of axioms or sorry.
+    status              text not null check (status in ('kernels_accepted', 'unchecked')),
     -- A private verification's record is seen only by the identity that requested it.
     visibility          text not null check (visibility in ('public', 'private')),
     owner_id            uuid references identities(id),

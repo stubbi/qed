@@ -102,28 +102,26 @@ pub async fn place(
     if dst.symlink_metadata().is_ok() {
         return Reuse::Refused(format!("{} already holds a module", dst.display()));
     }
-    let bytes = match tokio::time::timeout(READ_TIMEOUT, blobs.get(&found.compiled_sha256)).await {
-        Ok(Ok(b)) => b,
+    let read = tokio::time::timeout(
+        READ_TIMEOUT,
+        write_checked(blobs, &found.compiled_sha256, found.compiled_bytes, staged),
+    )
+    .await;
+    match read {
+        Ok(Ok(())) => {}
         Ok(Err(e)) => {
-            return Reuse::Refused(format!("the compiled module could not be read: {e}"));
+            let _ = std::fs::remove_file(staged);
+            return Reuse::Refused(format!("the compiled module could not be read: {e:#}"));
         }
         Err(_) => {
+            let _ = std::fs::remove_file(staged);
             return Reuse::Refused(format!(
                 "reading the compiled module took longer than {} s",
                 READ_TIMEOUT.as_secs()
             ));
         }
-    };
-    if bytes.len() as u64 != found.compiled_bytes {
-        return Reuse::Refused(format!(
-            "the compiled module is {} bytes, the record says {}",
-            bytes.len(),
-            found.compiled_bytes
-        ));
     }
-    let sealed = std::fs::write(staged, &bytes)
-        .map_err(anyhow::Error::from)
-        .and_then(|()| crate::local::seal_file(staged, dst, MAX_COMPILED_BYTES));
+    let sealed = crate::local::seal_file(staged, dst, MAX_COMPILED_BYTES);
     let _ = std::fs::remove_file(staged);
     match sealed {
         Ok(sha) if sha == found.compiled_sha256 => Reuse::Placed(Box::new(found)),
@@ -140,6 +138,25 @@ pub async fn place(
             Reuse::Refused(format!("the compiled module could not be placed: {e}"))
         }
     }
+}
+
+/// Write the object `sha256` to `to` a chunk at a time, checked to hold `bytes` bytes that hash to
+/// `sha256`.
+async fn write_checked(
+    blobs: &dyn BlobStore,
+    sha256: &str,
+    bytes: u64,
+    to: &Path,
+) -> anyhow::Result<()> {
+    use futures::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let mut chunks = qed_core::blob::checked(blobs.stream(sha256).await?, sha256.into(), bytes);
+    let mut file = tokio::fs::File::create(to).await?;
+    while let Some(chunk) = chunks.next().await {
+        file.write_all(&chunk?).await?;
+    }
+    file.flush().await?;
+    Ok(())
 }
 
 /// A module a run compiled, stored in the blob store for later runs.

@@ -6,13 +6,19 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
 use common::*;
+use futures::StreamExt;
+use http_body_util::BodyExt;
 use qed_core::blob::{BlobStore, LocalBlobStore};
 use qed_core::module::KeyInputs;
 use serde_json::{Value, json};
+use sha2::Digest;
 use sqlx::PgPool;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 const ENV: &str = "v4.33.1-0df444a3";
@@ -49,6 +55,7 @@ async fn client(pool: &PgPool, handle: &str, n: u8) -> (Uuid, String) {
 }
 
 /// A private run of `owner`'s that recorded one module whose compiled bytes are `compiled`.
+/// The batch item's evidence URL is the record's `api_url`.
 async fn private_module(pool: &PgPool, owner: Uuid, compiled: &[u8]) -> (String, String) {
     let candidate: Uuid = sqlx::query_scalar(
         "insert into candidates (source_id, external_id, kind, visibility, owner_id)
@@ -56,6 +63,30 @@ async fn private_module(pool: &PgPool, owner: Uuid, compiled: &[u8]) -> (String,
     )
     .bind(owner)
     .fetch_one(pool)
+    .await
+    .unwrap();
+    let job: Uuid =
+        sqlx::query_scalar("insert into jobs (kind, state) values ('verify', 'done') returning id")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let batch: Uuid = sqlx::query_scalar(
+        "insert into verification_batches (owner_id, request_id, request_sha256, item_count, body_bytes)
+         values ($1, gen_random_uuid(), $2, 1, 100) returning id",
+    )
+    .bind(owner)
+    .bind("3".repeat(64))
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into verification_batch_items (batch_id, ordinal, client_key, candidate_id, job_id)
+         values ($1, 0, 'k', $2, $3)",
+    )
+    .bind(batch)
+    .bind(candidate)
+    .bind(job)
+    .execute(pool)
     .await
     .unwrap();
     let vid: Uuid = sqlx::query_scalar(
@@ -137,7 +168,29 @@ async fn private_modules_are_seen_only_by_their_client() {
     assert_eq!(v["status"], "unchecked");
     assert_eq!(v["compiled"]["sha256"], sha.as_str());
     assert_eq!(v["verification"]["url"], Value::Null, "no public page");
-    assert!(v["verified_at"].as_str().is_some_and(|d| d.ends_with('Z')));
+    let evidence = v["verification"]["api_url"].as_str().unwrap();
+    assert!(
+        evidence.starts_with("https://qedsquare.com/api/v1/verification-batches/")
+            && evidence.ends_with("/verification"),
+        "{evidence}"
+    );
+    assert!(
+        v["verification"]["finished_at"]
+            .as_str()
+            .is_some_and(|d| d.ends_with('Z'))
+    );
+    assert!(v.get("verified_at").is_none());
+    let upper = get(
+        Some(as_alice.clone()),
+        url.to_uppercase()
+            .replace("/API/V1/MODULES/", "/api/v1/modules/"),
+    )
+    .await;
+    assert_eq!(
+        upper.status,
+        StatusCode::OK,
+        "a key in capitals is the same key"
+    );
     assert_eq!(r.headers["cache-control"], "private, no-store");
 
     // Another client, the public and any other credential find nothing, exactly as for a key
@@ -315,5 +368,179 @@ async fn a_reused_step_is_shown_with_the_attestation_it_came_from() {
         v["reused_modules"][0]["reused_from"]["attestation_sha256"],
         from.as_str()
     );
+    db.drop().await;
+}
+
+/// A store that makes 1 MiB chunks only when asked for them, counts what it made, and refuses to
+/// hand out an object whole.
+struct Lazy {
+    chunks: usize,
+    made: Arc<AtomicUsize>,
+    streams: Arc<AtomicUsize>,
+}
+
+fn lazy_chunk(i: usize) -> Vec<u8> {
+    vec![(i % 251) as u8; 1 << 20]
+}
+
+#[async_trait::async_trait]
+impl BlobStore for Lazy {
+    async fn put(&self, _: Vec<u8>) -> anyhow::Result<String> {
+        anyhow::bail!("this store is read only")
+    }
+    async fn get(&self, _: &str) -> anyhow::Result<Vec<u8>> {
+        panic!("the download read the module whole")
+    }
+    async fn exists(&self, _: &str) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+    async fn stream(&self, _: &str) -> anyhow::Result<qed_core::blob::BlobStream> {
+        self.streams.fetch_add(1, Ordering::SeqCst);
+        let made = self.made.clone();
+        Ok(Box::pin(futures::stream::iter(0..self.chunks).map(
+            move |i| {
+                made.fetch_add(1, Ordering::SeqCst);
+                Ok(lazy_chunk(i))
+            },
+        )))
+    }
+}
+
+/// A public record of `bytes` bytes hashing to `sha`, on a seeded public verification.
+async fn public_module(pool: &PgPool, module: &str, sha: &str, bytes: i64) -> String {
+    let (vid, att): (Uuid, String) = sqlx::query_as(
+        "select id, attestation_sha256 from verifications where visibility = 'public' limit 1",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let key = KeyInputs {
+        environment: ENV.into(),
+        lean_sha256: "1".repeat(64),
+        module: module.into(),
+        source_sha256: "4".repeat(64),
+        imports: vec![],
+    }
+    .key();
+    sqlx::query(
+        "insert into verified_modules (key, environment_id, module, source_sha256, lean_sha256,
+             compiled_sha256, compiled_bytes, verification_id, attestation_sha256, step, status,
+             visibility)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'build:challenge:M', 'kernels_accepted', 'public')",
+    )
+    .bind(&key)
+    .bind(ENV)
+    .bind(module)
+    .bind("4".repeat(64))
+    .bind("1".repeat(64))
+    .bind(sha)
+    .bind(bytes)
+    .bind(vid)
+    .bind(att)
+    .execute(pool)
+    .await
+    .unwrap();
+    key
+}
+
+/// A 64 MiB module goes out a chunk at a time: the store has made at most two chunks more than
+/// the client has read, at every point. It is never compressed, `HEAD` reads nothing, and an
+/// object that does not hash to the record ends in an error before it is whole.
+#[tokio::test]
+async fn a_download_streams_with_bounded_memory() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    const CHUNKS: usize = 64;
+    let mut h = sha2::Sha256::new();
+    for i in 0..CHUNKS {
+        h.update(lazy_chunk(i));
+    }
+    let sha = hex::encode(h.finalize());
+    let size = (CHUNKS << 20) as i64;
+    let key = public_module(&db.pool, "Big.Module", &sha, size).await;
+    let wrong = public_module(&db.pool, "Wrong.Module", &"f".repeat(64), size).await;
+    let made = Arc::new(AtomicUsize::new(0));
+    let streams = Arc::new(AtomicUsize::new(0));
+    let store: Arc<dyn BlobStore> = Arc::new(Lazy {
+        chunks: CHUNKS,
+        made: made.clone(),
+        streams: streams.clone(),
+    });
+    let a = app_seeded(&db.pool, |st| st.blobs = Some(store.clone())).await;
+    let request = |method: &str, key: &str| {
+        Request::builder()
+            .method(method)
+            .uri(format!("/api/v1/modules/{key}/compiled"))
+            .header("host", "qedsquare.com")
+            .header("accept-encoding", "gzip, br")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let head = a
+        .router
+        .clone()
+        .oneshot(request("HEAD", &key))
+        .await
+        .unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers()["content-length"], size.to_string().as_str());
+    assert_eq!(streams.load(Ordering::SeqCst), 0, "HEAD read the store");
+
+    let resp = a
+        .router
+        .clone()
+        .oneshot(request("GET", &key))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers().get("content-encoding").is_none(),
+        "compressed"
+    );
+    assert_eq!(resp.headers()["content-length"], size.to_string().as_str());
+    assert_eq!(resp.headers()["x-qed-sha256"], sha.as_str());
+    let mut body = resp.into_body();
+    let (mut read, mut got) = (0usize, sha2::Sha256::new());
+    while let Some(frame) = body.frame().await {
+        let data = frame.expect("a chunk").into_data().expect("data");
+        read += data.len();
+        got.update(&data);
+        let chunks_read = read.div_ceil(1 << 20);
+        assert!(
+            made.load(Ordering::SeqCst) <= chunks_read + 2,
+            "the server holds {} chunks ahead of the client",
+            made.load(Ordering::SeqCst) - chunks_read
+        );
+    }
+    assert_eq!(read, CHUNKS << 20);
+    assert_eq!(hex::encode(got.finalize()), sha);
+
+    let resp = a
+        .router
+        .clone()
+        .oneshot(request("GET", &wrong))
+        .await
+        .unwrap();
+    let mut body = resp.into_body();
+    let mut read = 0usize;
+    let mut failed = false;
+    while let Some(frame) = body.frame().await {
+        match frame {
+            Ok(f) => read += f.into_data().map(|d| d.len()).unwrap_or(0),
+            Err(_) => {
+                failed = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        failed,
+        "a module that does not hash to its record ends in an error"
+    );
+    assert!(read < CHUNKS << 20, "and is never sent whole");
     db.drop().await;
 }
