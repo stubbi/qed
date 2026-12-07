@@ -13,7 +13,8 @@ path of each file against every directory of the search path (`SearchPath.findAl
 `v4.33.1-fc-9097e2f9` (Mathlib, Formal Conjectures and their dependencies) that is about a million
 `readlink` calls before the first declaration is checked.
 
-Natively those calls cost several seconds: the native rows below save 7.6 s and 8.8 s. Under
+Natively those calls cost several seconds: the patched programs (under Consequences) take 7.6 s and
+8.8 s less than the native rows below. Under
 gVisor each one is a trap into the sandbox's kernel. Issue #163 measured 121 to 133 s per replayed
 module in production, pod start included.
 Measured on 7 Dec 2026:

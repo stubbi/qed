@@ -31,7 +31,7 @@ done
 CHECKER = """#!/bin/sh
 for last in "$@"; do :; done
 if [ "$last" = No.Such.Module ]; then
-  echo "uncaught exception: Could not find any oleans for: $last"
+  echo "uncaught exception: Could not find any oleans for: $last" >&2
   exit 1
 fi
 if [ -z "${LEAN_PATH:-}" ]; then
@@ -51,18 +51,22 @@ for dir in $(printf '%s' @DIRS@ | tr : ' '); do
   fi
 done
 if [ "$found" = 0 ]; then
-  echo "uncaught exception: Could not find any oleans for: $last"
+  echo "uncaught exception: Could not find any oleans for: $last" >&2
   exit 1
 fi
 """
 
 AGREEING = CHECKER.replace("@DIRS@", '"$LEAN_PATH"').replace("@DEPTH@", "")
+# Fails where AGREEING fails, with another error on standard error.
+OTHER_ERROR = AGREEING.replace("Could not find any oleans for: $last", "no module is named $last")
+# Prints what AGREEING prints, but exits 0 where it fails: only the exit code differs.
+EXITS_ZERO = AGREEING.replace("  exit 1\nfi", "  exit 0\nfi")
 FIRST_DIRECTORY_ONLY = CHECKER.replace("@DIRS@", '"${LEAN_PATH%%:*}"').replace("@DEPTH@", "")
 # Succeeds, but misses modules more than one directory below the name.
 SKIPS_NESTED = CHECKER.replace("@DIRS@", '"$LEAN_PATH"').replace("@DEPTH@", "-maxdepth 1")
 
 FAILING = """#!/bin/sh
-echo "uncaught exception: the toolchain is not where it should be"
+echo "uncaught exception: the toolchain is not where it should be" >&2
 exit 1
 """
 
@@ -70,7 +74,7 @@ exit 1
 REPLAYS_NOTHING = """#!/bin/sh
 for last in "$@"; do :; done
 if [ "$last" = No.Such.Module ]; then
-  echo "uncaught exception: Could not find any oleans for: $last"
+  echo "uncaught exception: Could not find any oleans for: $last" >&2
   exit 1
 fi
 """
@@ -134,6 +138,16 @@ class SameModules(unittest.TestCase):
         run = compare(AGREEING, AGREEING)
         self.assertIn("same-modules: -v QedBeta: 3 modules", run.stdout)
 
+    def test_programs_that_fail_with_other_errors_do_not_pass(self):
+        run = compare(AGREEING, OTHER_ERROR)
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn("differ on No.Such.Module", run.stderr)
+
+    def test_programs_that_differ_only_in_their_exit_code_do_not_pass(self):
+        run = compare(AGREEING, EXITS_ZERO)
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn("differ on No.Such.Module", run.stderr)
+
     def test_a_lookup_that_misses_nested_modules_does_not_pass(self):
         run = compare(AGREEING, SKIPS_NESTED)
         self.assertNotEqual(run.returncode, 0, run.stdout)
@@ -154,6 +168,44 @@ class Wiring(unittest.TestCase):
         stage = stage[: stage.index("\nFROM ")]
         self.assertIn('SHELL ["/bin/bash", "-euo", "pipefail", "-c"]', stage)
         self.assertLess(stage.index("SHELL "), stage.index("same-modules.sh"))
+
+    def test_a_failed_comparison_stops_build_sh(self):
+        text = (ROOT / "deploy/lean/build.sh").read_text()
+        self.assertIn("\nset -eu\n", text)
+        self.assertNotRegex(text, r"set \+e|\|\| *true|\|\| *:")
+        self.assertIn(
+            'if [ -n "${checker:-}" ]; then\n'
+            '  cp ".lake/build/bin/$checker" "bin/$checker"\n'
+            '  sh "$here/replay/same-modules.sh" "$(lean --print-prefix)/bin/leanchecker" "bin/$checker"\n'
+            "fi\n",
+            text,
+        )
+
+    def test_the_lean4lean_comparison_runs_after_the_build_in_the_stage_the_image_copies(self):
+        dockerfile = (ROOT / "deploy/verify/Dockerfile").read_text()
+        stage = dockerfile[dockerfile.index("FROM debian AS lean") :]
+        stage = stage[: stage.index("\nFROM ")]
+        run = stage[stage.index("RUN git clone --quiet https://github.com/digama0/lean4lean .;") :]
+        run = run[: run.index("\n\n")]
+        steps = [
+            "git apply -p0 /src/deploy/lean/replay/lean4lean.patch;",
+            "lake build lean4lean qed-lean4lean;",
+            "install -D -m 0755 .lake/build/bin/qed-lean4lean bin/qed-lean4lean;",
+            "same-modules.sh bin/lean4lean bin/qed-lean4lean;",
+        ]
+        self.assertEqual([run.index(s) for s in steps], sorted(run.index(s) for s in steps))
+        self.assertNotRegex(run, r"set \+e|\|\| *true|\|\| *:")
+        builds = [line for line in stage.splitlines() if "deploy/lean/build.sh leanprover/lean4:v4.33.1" in line]
+        self.assertEqual(len(builds), 1)
+        self.assertNotRegex(builds[0], r"\|\| *true|\|\| *:")
+        self.assertIn(
+            "COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean",
+            dockerfile,
+        )
+        self.assertIn(
+            "COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-leanchecker /opt/qed-export/v4.33.1/bin/qed-leanchecker",
+            dockerfile,
+        )
 
     def test_the_image_build_applies_each_patch_and_compares_each_checker(self):
         build = (ROOT / "deploy/lean/build.sh").read_text().splitlines()
