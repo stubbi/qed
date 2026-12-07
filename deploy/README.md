@@ -4,7 +4,7 @@
 | --- | --- | --- | --- |
 | `qed-worker` | `deploy/worker/Dockerfile` | the worker Deployment | distroless `cc-debian12:nonroot`, uid 65532 |
 | `qed-verify` | `deploy/verify/Dockerfile` | every step pod | Debian bookworm-slim with `git` and CA certificates, uid 65534 |
-| `qed-verify-env-<id>` | built `FROM qed-verify` | step pods of one environment | `qed-verify` plus the library's compiled modules |
+| `qed-env` | `deploy/environment/Dockerfile` | mounted read-only by the worker and the step pods of one environment | `scratch`: the library directory `/opt/env/<id>` only |
 
 Every base image is pinned by the digest of its multi-platform index. The Lean release tarballs are
 checked against their SHA-256; lean4export and lean4lean are cloned at pinned commits. Debian
@@ -25,6 +25,10 @@ the environment file (`env-<id>.json`) that names the image digest. The kernels 
 module-replay profile take these modules as given, so they must be QED's own build (ADR 0005;
 `docs/verification.md`, "Mathlib cache safety"). The catalogue's `v4.33.1-mathlib-0df444a3` image
 was built with the cache and is rebuilt from source before it serves runs.
+
+The `Library images` workflow builds a library image from its recipe in `deploy/environments/<id>`
+in jobs of one run: the base, the problem modules in parallel shards, and one job that checks the
+whole build, pushes and signs (ADR 0019, ADR 0020).
 
 ## Build, SBOM and signature
 

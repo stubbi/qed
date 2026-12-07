@@ -1,6 +1,7 @@
 # 0019: Publish immutable library images independently
 
-Status: proposed, 6 Dec 2026. Extends ADR 0008 and the worker-side library volume contract.
+Status: proposed, 6 Dec 2026; amended 7 Dec by ADR 0020, which splits the build across jobs of
+one run. Extends ADR 0008 and the worker-side library volume contract.
 A source build and a live gVisor qualification are still required before admitting a digest.
 
 ## Context
@@ -21,8 +22,9 @@ verifier must never accept a package cache merely because a source repository cl
   integrity-pinned packages are prefetched with lifecycle scripts disabled. Build JS
   from source offline before Mathlib, with a checksum-pinned Node.js binary that
   is not copied into the final image. No prebuilt widget bundle is downloaded.
-- `deploy/environment/Dockerfile` takes the signed verifier by digest and copies only
-  the library directory into a scratch image. No toolchain duplication or runtime entrypoint.
+- The recipe builds in the signed verifier by digest, and `deploy/environment/Dockerfile`
+  copies only the library directory into a scratch image (ADR 0020). No toolchain duplication
+  or runtime entrypoint.
   Its `library.json` records the exact Lean Git hash and the ordered import paths. The
   worker binds those to the currently admitted core verifier profile.
 - The `Library images` workflow is manual, on reviewed and tested main only. It
@@ -42,9 +44,10 @@ verifier must never accept a package cache merely because a source repository cl
   Compress immutable library layers separately from the verifier; measure image
   bytes, unpacking time and actual warm-hit behavior.
 - Start the first source build on a hosted Linux runner. If the full build exceeds
-  the runner's disk, memory or time budget, measure the limit and use a fresh
-  dedicated build runner under a reviewed cost and credential policy. Never fall
-  back to an unqualified cache or a partial environment to claim a benchmark.
+  the runner's disk, memory or time budget, measure the limit; ADR 0020 splits the
+  build across jobs of one run, and a fresh dedicated build runner under a reviewed
+  cost and credential policy remains the next step. Never fall back to an unqualified
+  cache or a partial environment to claim a benchmark.
 
 ## Consequences
 
