@@ -158,3 +158,17 @@ pub(crate) async fn evidence(
             .map_err(api_error)?,
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A refused batch tells the client why: the whole chain, item and cause.
+    #[test]
+    fn a_refused_batch_says_why() {
+        let refused = anyhow::anyhow!("use an owner/repository locator").context("origin of k");
+        let e = api_error(db::Error::from(refused));
+        assert_eq!(e.status, StatusCode::BAD_REQUEST);
+        assert_eq!(e.message, "origin of k: use an owner/repository locator");
+    }
+}
