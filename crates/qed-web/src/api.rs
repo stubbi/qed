@@ -155,7 +155,7 @@ type ApiResult = Result<Response, ApiError>;
 
 /// The note of an `unchecked` theorem whose run took a library's compiled modules as given
 /// (ADR 0021): its counted kernels accepted it, so the generic note would contradict them.
-const UNCHECKED_LIBRARY: &str = "This theorem's run replayed only its own modules, on top of its library's compiled modules, and QED has not replayed that library, so it counts none of the run's kernels and does not list the theorem (docs/decisions/0021-library-module-replay.md). A later run that names a passing replay of the library can list it. kernel_verdicts shows what each kernel of this run did.";
+const UNCHECKED_LIBRARY: &str = "This theorem's run replayed only its own modules, on top of its library's compiled modules. QED has not replayed that library. So it counts none of the run's kernels and does not list the theorem (docs/decisions/0021-library-module-replay.md). A later run that names a passing replay of the library can list it. kernel_verdicts shows what each kernel of this run did.";
 
 fn ok(v: impl Serialize) -> ApiResult {
     let mut r = Json(v).into_response();

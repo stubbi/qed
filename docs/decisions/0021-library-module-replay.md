@@ -1,7 +1,7 @@
 # 0021: Library environments replay the run's modules
 
-Status: accepted, 7 Dec 2026. Amends ADR 0008 (decision 1, the profile a library is bound to) and
-ADR 0019. Follows ADR 0005, decision 6.
+Status: accepted, 7 Dec 2026. Amends ADR 0008 (decision 1, the profile a library is bound to),
+ADR 0019 and ADR 0005 (what the environment replay covers). Follows ADR 0005, decision 6.
 
 ## Context
 
@@ -35,9 +35,10 @@ Most of that work checks the same declarations in every run: the library's.
 
 ## Decision
 
-1. A library environment takes the core profile of its Lean build with each `fresh` counted kernel
-   in module replay (`Environment::library_profile`): the same binary, without `--fresh`, run once
-   for each of the run's modules, one after another (`leanchecker M`, `lean4lean M`). Given several
+1. A library environment takes the core profile of its Lean build with each `fresh` kernel in module
+   replay (`Environment::library_profile`; in v4.33.1 both `fresh` kernels count): the same binary,
+   without `--fresh`, run once for each of the run's modules, one after another (`leanchecker M`,
+   `lean4lean M`). Given several
    modules, both replay them in one process at the same time, and each import after the first is
    read into memory instead of mapped: two modules that import Formal Conjectures took more than
    5.8 GiB and were killed, one took 5.3 GiB. The kernel keeps its name, family and whether it

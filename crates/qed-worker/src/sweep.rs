@@ -260,8 +260,8 @@ fn environment_sweeps(environments: &crate::config::Environments) -> Vec<&str> {
 }
 
 /// Queue the sweeps that are due: one per environment this worker has that [`swept`] allows, the
-/// first time it sees it, and a sample every `QED_SWEEP_SAMPLE_SECS` (a day by default). Idempotency keys make each
-/// one happen once however many workers call this.
+/// first time it sees it, and a sample every `QED_SWEEP_SAMPLE_SECS` (a day by default).
+/// Idempotency keys make each one happen once however many workers call this.
 pub async fn schedule(app: &App) -> anyhow::Result<usize> {
     let mut n = 0;
     for id in environment_sweeps(&app.environments) {
