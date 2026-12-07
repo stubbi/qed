@@ -87,8 +87,8 @@ No conflicts. Its new commands take `Command`'s default, so they carry the stage
 | `/healthz` | web (database ping), worker | web had it; worker only on the metrics port |
 | pod label `qed.so/step` | step pods: `fetch` (a step with network), `build`, `replay` | `qed.so/network: fetch|none` |
 
-`qed-worker serve` applies the migrations before it takes jobs, since nothing else in the cluster
-does. Inside a cluster the executor defaults to `kube`, so a local sandbox never runs submitted code
+`qed-worker migrate`, run as the database owner by a Job before a release's pods start, applies
+the migrations; the services wait for them (ADR 0016). Inside a cluster the executor defaults to `kube`, so a local sandbox never runs submitted code
 in the worker's own pod. The site treats `https://qedsquare.com` as production even without `QED_ENV`,
 because production refuses fixtures and the published development log key.
 

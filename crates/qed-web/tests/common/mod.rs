@@ -138,9 +138,23 @@ pub async fn seed(pool: &PgPool) {
         .expect("vacuum");
 }
 
-/// The app on an already seeded database, with its state changed by `f`.
+/// A pool on the same database whose connections act as the site's access role, as the site's
+/// login does in production (migrations/0401_access_roles.sql).
+pub async fn web_pool(pool: &PgPool) -> PgPool {
+    let options = (*pool.connect_options())
+        .clone()
+        .options([("role", "qed_web_access")]);
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options)
+        .await
+        .expect("connect as qed_web_access")
+}
+
+/// The app on an already seeded database, with its state changed by `f`. It acts as the site's
+/// access role, so a page or an API call that needs a privilege the site lacks fails here.
 pub async fn app_seeded(pool: &PgPool, f: impl FnOnce(&mut AppState)) -> App {
-    let mut st = AppState::new(pool.clone(), Config::for_tests("unused"));
+    let mut st = AppState::new(web_pool(pool).await, Config::for_tests("unused"));
     f(&mut st);
     let st = Arc::new(st);
     st.set_fixtures(true);

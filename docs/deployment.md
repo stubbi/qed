@@ -66,11 +66,27 @@ Measure a later web change from PR push, main merge, signed image and receiving 
 to `/api/v1/version` on qed.so. Report those intervals separately. Five minutes is a
 target until an observed release meets it.
 
+## Migrations
+
+Only `qed-worker migrate` changes the schema. The deployment repository runs it as a Job with the
+database owner's credential on each release. The site, the worker and the signer connect with
+logins of their own that may not migrate ([ADR 0016](decisions/0016-database-roles.md)). Each
+waits up to 90 seconds at start for every migration its binary embeds, then stops with an error
+that names the missing versions. The worker and the signer use the Recreate strategy, so their
+new pods wait for the Job. The site's rolling update keeps its old pods serving until the new
+ones are ready. Migrations are additive, so old pods keep working on the new schema.
+
+The first release with access roles goes out in this order: the roles and logins in
+CloudNativePG, then the migration Job while the Deployments still use the owner, then the release,
+whose first Job run applies the grants, and only then each Deployment's own login.
+
 ## Rolling back
 
 Revert the application change through a pull request for a new release. To restore a
 previous pin independently, revert its pin pull request in the deployment repository.
-Check that the older image can use the current database schema before rolling back.
+Check that the older image can use the current database schema before rolling back. An image
+older than the access roles (ADR 0016) migrates at start and cannot start with a component's own
+login; switch the Deployments back to the owner first.
 
 ## What is verified where
 

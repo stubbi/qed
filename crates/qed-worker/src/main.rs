@@ -22,7 +22,8 @@ struct Cli {
 enum Cmd {
     /// Export blob addresses covered by a pinned signed and Rekor-anchored log head.
     BackupManifest(backup::Options),
-    /// Apply the database migrations.
+    /// Apply the database migrations. The only command that migrates; run it with the owner's
+    /// credentials before the site, the worker and the signer start (they wait for it).
     Migrate,
     /// Issue a QED account access token. Save it to a new owner-only file.
     IssueNativeToken {
@@ -155,7 +156,8 @@ enum Cmd {
     },
     /// Store an environment replay (from `qed-verify env-replay`) on its environment's record.
     RecordEnvReplay { file: PathBuf },
-    /// Sign the log head now (and anchor it, if Rekor is configured).
+    /// Sign the log head now (and anchor it, if Rekor is configured). Needs the key; reaches only
+    /// the database and Rekor, as `sign` does.
     SignHead,
     /// Re-check every link of the log and the latest signed head.
     VerifyLog,
@@ -400,12 +402,17 @@ async fn main() -> anyhow::Result<()> {
     if let Cmd::Sign = cli.cmd {
         return signer::serve(config).await;
     }
+    if let Cmd::SignHead = cli.cmd {
+        let s = signer::sign_once(config).await?;
+        println!("signed {s:?}");
+        return Ok(());
+    }
     if matches!(cli.cmd, Cmd::Serve | Cmd::Drain) {
         return service::run(config, matches!(cli.cmd, Cmd::Serve)).await;
     }
     let app = Arc::new(app::App::new(config).await?);
     match cli.cmd {
-        Cmd::Serve | Cmd::Drain | Cmd::Sign => {
+        Cmd::Serve | Cmd::Drain | Cmd::Sign | Cmd::SignHead => {
             unreachable!("service commands return before command dispatch")
         }
         Cmd::IngestCatalogue {
@@ -612,10 +619,6 @@ async fn main() -> anyhow::Result<()> {
                 r.result.as_str(),
                 r.environment
             );
-        }
-        Cmd::SignHead => {
-            let s = signer::sign_and_anchor(&app).await?;
-            println!("signed {s:?}");
         }
         Cmd::VerifyLog => {
             let check = qed_core::db::record::check_log(&app.pool).await?;

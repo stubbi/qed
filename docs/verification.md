@@ -712,6 +712,8 @@ RFC 8785 rules for keys (sorted by UTF-16 code units) and strings, integers only
 Every recorded verification appends one entry in the same transaction that writes the verification:
 `entry_sha256 = sha256(canonical {attestation_sha256, prev, seq})`, starting from 64 zeros. A
 transaction-level advisory lock serialises appends. A private run is logged by its hashes only.
+The worker's database role may insert verifications and log entries but not update or delete
+them, and may not write heads, anchors or keys; only the signer's role may append those (ADR 0016).
 
 **Signed heads.** `qed-worker sign`, a process of its own that holds the key and runs no
 verification, signs the head every `QED_HEAD_INTERVAL_SECS` (an hour by default) when it moved:

@@ -71,6 +71,10 @@ image digests of every component.
 - `qed-signer` (`qed-worker sign`): signs the log head every hour and anchors it in Rekor. It is
   the only process with the key. It re-checks the chain and every head it anchors before it signs
   (ADR 0015).
+- Each of these connects to Postgres with a role of its own (ADR 0016). The worker may append
+  verdicts and log entries and never change them; only the signer may append heads, anchors and
+  keys; the site writes no evidence. `qed-worker migrate`, run as the owner by a Job, is the only
+  process that changes the schema.
 - `qed-verify` Jobs run each command in its own gVisor pod on the `qed-lean` nodes.
   The pod is the step's sandbox (ADR 0006). Its containers receive neither a service account
   token nor a Secret. The verifier image is public and pinned by digest (ADR 0007).

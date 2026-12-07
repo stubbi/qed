@@ -16,15 +16,16 @@ the engine.
 ## Commands
 
 ```
-qed-worker migrate                       apply migrations
-qed-worker serve                         apply migrations, then job loops, housekeeping, DOIs and
-                                         reviews when enabled, /healthz and /metrics
+qed-worker migrate                       apply migrations; the only command that does, run as
+                                         the database owner
+qed-worker serve                         wait for the migrations, then job loops, housekeeping,
+                                         DOIs and reviews when enabled, /healthz and /metrics
 qed-worker drain                         run jobs until the queue is empty, then stop
 qed-worker sign                          sign and anchor the head every QED_HEAD_INTERVAL_SECS
                                          until stopped; refuses to start without a key
 qed-worker keygen                        new log signing key (prints the seed once)
-qed-worker sign-head                     sign the head now and anchor it (needs the key: in
-                                         production, run it in the qed-signer pod)
+qed-worker sign-head                     sign the head now and anchor it (needs the key and the
+                                         signer's role: in production, run it in the qed-signer pod)
 qed-worker verify-log                    re-check every link, every stored attestation, the latest head
 qed-worker archive-native-release <release-id> --retain-until <RFC 3339 timestamp>
 qed-worker ingest-catalogue --repo … --feed … --source-id … --environment … --layout …
@@ -98,7 +99,7 @@ and keeps the minimum fixed across retries of the same version.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `DATABASE_URL` | required | Postgres |
+| `DATABASE_URL` | required | Postgres. Each component connects with a login of its own: `qed-worker serve` as a member of `qed_worker_access`, `qed-worker sign` as a member of `qed_signer_access`, the site as a member of `qed_web_access`, and `qed-worker migrate` as the owner (see "Database roles") |
 | `QED_WORKER_ID` | `worker-<random>` | Lease owner name; unique per replica |
 | `QED_ENVIRONMENTS` | `/opt/qed/environments` | Directory of `env-*.json` files (toolchain, packages, kernels, profile, image digests) |
 | `QED_ENVIRONMENT_IMAGES` | none | Kubernetes-only comma-separated `<id>=ghcr.io/stubbi/qed-env@sha256:<digest>` pins. Mount each signed image's `opt/env/<id>` subpath at `/opt/env/<id>` in the worker, and admit the same digest for steps. Worker refuses missing or incompatible library descriptors. |
@@ -164,12 +165,32 @@ the bytes read from its recorded object version.
 - **NetworkPolicies.** Default deny in `qed-verify`. Pods labelled `qed.so/step: fetch` can reach
   the named git and package hosts. `collect` can reach the named storage host. `build` and
   `replay` have no egress.
-- **Secrets** (1Password items, as stubbi/cloud names them): the database URL from CloudNativePG
-  (`qed-db-app`), `qed-log-signing` (`qed-signer` only), `qed-object-storage` (the S3 keys of the
+- **Secrets** (1Password items, as stubbi/cloud names them): the database URLs, one per
+  component (see "Database roles"), `qed-log-signing` (`qed-signer` only), `qed-object-storage` (the S3 keys of the
   artifacts bucket), `qed-app` (`QED_SECRET`); with DOIs or reviews on, `qed-datacite`,
   `qed-anthropic` and `qed-openai` (worker only).
 - **Buckets.** One for blobs (logs, attestations, exports), versioned; one public bucket for the log
   mirror.
+
+## Database roles
+
+The schema's owner runs migrations and nothing else. Three access roles without login hold the
+privileges of the components ([ADR 0016](decisions/0016-database-roles.md),
+`migrations/0401_access_roles.sql`):
+
+| Access role | Used by | May |
+| --- | --- | --- |
+| `qed_web_access` | `qed-web` | read every table; write only the tables its code writes (the list is in the migration); refresh the summary views |
+| `qed_worker_access` | `qed-worker serve`, `drain` and the one-off commands | read every table; write the tables that are not evidence; append to `verifications`, `declarations`, `statements` and `log_entries` |
+| `qed_signer_access` | `qed-worker sign`, `sign-head` | read the log, its heads, anchors and keys; append heads, anchors and keys |
+
+CloudNativePG makes the roles and a login that is a member of each, with passwords from
+1Password. Nobody but the owner may update or delete evidence. `qed-worker migrate` runs as the
+owner in a Job before a release's pods start. The site, the worker and the signer wait up to 90
+seconds for the migrations their binary embeds, then stop with an error that names the missing
+versions. A table added by a later migration is readable by the site and writable by the
+worker by default. A migration that adds a table the site writes grants it there; one that adds
+an evidence table revokes the worker's writes.
 
 ## Metrics
 

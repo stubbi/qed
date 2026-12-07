@@ -28,6 +28,8 @@ impl Worker {
     }
 
     fn start_in(dir: tempfile::TempDir, url: &str, command: &str, grace_secs: u64) -> Self {
+        // As the worker's access role, as in production: it may append evidence, never change it.
+        let url = format!("{url}&options=-crole%3Dqed_worker_access");
         let mut child = Command::new(env!("CARGO_BIN_EXE_qed-worker"))
             .arg(command)
             .env_clear()
@@ -300,7 +302,7 @@ async fn enqueue_pair(pool: &PgPool) -> Uuid {
 }
 
 #[tokio::test]
-async fn serve_exits_on_sigterm_while_waiting_to_migrate() {
+async fn serve_exits_on_sigterm_while_waiting_for_the_schema() {
     let Some(queue) = Queue::prepare().await else {
         eprintln!("DATABASE_URL not set; skipped");
         return;
@@ -329,7 +331,7 @@ async fn serve_exits_on_sigterm_while_waiting_to_migrate() {
         }
     })
     .await
-    .expect("worker did not wait for the migration lock");
+    .expect("worker did not wait to read the applied migrations");
 
     worker.signal(libc::SIGTERM);
     worker.wait_for_exit(Duration::from_secs(5)).await;

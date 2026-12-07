@@ -37,6 +37,16 @@ async fn main() -> anyhow::Result<()> {
         .acquire_timeout(std::time::Duration::from_secs(5))
         .connect(&cfg.database_url)
         .await?;
+    // The site does not migrate: `qed-worker migrate` does, as the database owner
+    // (docs/decisions/0016-database-roles.md). It waits for the schema this binary was built for.
+    tokio::select! {
+        biased;
+        signal = shutdown.wait() => {
+            tracing::info!(signal, "stopping while waiting for the schema");
+            return Ok(());
+        }
+        ready = qed_core::db::wait_for_schema(&db, std::time::Duration::from_secs(90)) => ready?,
+    }
     let fixtures: bool = sqlx::query_scalar(
         "select exists (select 1 from verifications where attestation->>'fixture' = 'true')",
     )

@@ -96,10 +96,22 @@ async fn sign_signs_and_anchors_each_new_head_refuses_a_forged_one_and_stops_on_
     let url = format!("{url}{sep}options=-csearch_path%3D{schema},public");
     let pool = db::connect(&url, 4, 10_000).await.unwrap();
     db::migrate(&pool).await.unwrap();
-    append(&pool, 0, 2).await;
+    // The worker appends entries and the signer signs them, each as its access role, as in
+    // production (migrations/0401_access_roles.sql).
+    let worker = db::connect(
+        &format!("{url}&options=-crole%3Dqed_worker_access"),
+        2,
+        10_000,
+    )
+    .await
+    .unwrap();
+    append(&worker, 0, 2).await;
 
     let key = LogSigner::generate().seed_base64();
-    let child = sign(&url, Some(&key));
+    let child = sign(
+        &format!("{url}&options=-crole%3Dqed_signer_access"),
+        Some(&key),
+    );
     // The latest signed sequence and the number of anchored heads.
     let wait_for = |want: (i64, i64)| {
         let pool = pool.clone();
@@ -115,10 +127,10 @@ async fn sign_signs_and_anchors_each_new_head_refuses_a_forged_one_and_stops_on_
     };
     wait_for((2, 1)).await;
     // A head that moves is signed again on the next interval, and that head is anchored too.
-    append(&pool, 2, 3).await;
+    append(&worker, 2, 3).await;
     wait_for((3, 2)).await;
 
-    // Anyone who can write the database can store a head. Here entry 4 and a head at seq 4 with
+    // The owner's credential can store a head; the worker's no longer can. Here entry 4 and a head at seq 4 with
     // that entry's true digest but no valid signature arrive in one transaction, so the signer
     // never sees the entry without it. The signer neither anchors that head nor signs past it.
     let mut tx = pool.begin().await.unwrap();
@@ -149,6 +161,7 @@ async fn sign_signs_and_anchors_each_new_head_refuses_a_forged_one_and_stops_on_
         "{stderr}"
     );
 
+    worker.close().await;
     pool.close().await;
     sqlx::query(&format!("drop schema {schema} cascade"))
         .execute(&admin)

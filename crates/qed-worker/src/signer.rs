@@ -86,6 +86,19 @@ pub async fn sign_and_anchor_with(
     Ok(signed)
 }
 
+/// `qed-worker sign-head`: sign the head now and anchor it, as [`serve`] does once. It needs the
+/// key and the signer's database role only, so it runs in the signer's pod.
+pub async fn sign_once(config: Config) -> anyhow::Result<Option<u64>> {
+    let signer = crate::app::log_signer(&config)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "qed-worker sign-head needs a key: set QED_LOG_SIGNING_KEY_FILE (PKCS#8 PEM) or QED_LOG_KEY"
+        )
+    })?;
+    let rekor = crate::app::transparency_log(&config)?;
+    let pool = qed_core::db::connect(&config.database_url, 2, 120_000).await?;
+    sign_and_anchor_with(&pool, &signer, rekor.as_deref()).await
+}
+
 /// `qed-worker sign`: sign and anchor the head every `QED_HEAD_INTERVAL_SECS` until stopped. It
 /// needs the database, the key and, to anchor, `QED_REKOR_URL`; it builds no executor, loads no Lean
 /// environment and takes no job. An iteration runs to its end before a signal stops the loop, so a
@@ -107,6 +120,14 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         });
     }
     let pool = qed_core::db::connect(&config.database_url, 2, 120_000).await?;
+    tokio::select! {
+        biased;
+        signal = shutdown.wait() => {
+            tracing::info!(signal, "stopping while waiting for the schema");
+            return Ok(());
+        }
+        ready = qed_core::db::wait_for_schema(&pool, Duration::from_secs(90)) => ready?,
+    }
     let interval = Duration::from_secs(config.head_interval_secs.max(1));
     tracing::info!(
         key = %publish_key(&signer.verifying_key())?.key_id,

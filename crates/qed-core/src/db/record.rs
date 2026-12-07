@@ -568,6 +568,18 @@ pub async fn check_log(pool: &sqlx::PgPool) -> anyhow::Result<LogCheck> {
 mod tests {
     use super::*;
 
+    /// A transaction that acts as the worker's access role, which may append evidence and never
+    /// change it (migrations/0401_access_roles.sql), so that every recording here runs with the
+    /// privileges the worker has in production.
+    async fn worker_tx(pool: &sqlx::PgPool) -> Transaction<'static, Postgres> {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local role qed_worker_access")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx
+    }
+
     #[tokio::test]
     async fn large_exports_are_written_in_batches_and_statements_once() {
         let Some(pool) = crate::db::testdb::pool().await else {
@@ -602,7 +614,7 @@ mod tests {
             })
             .collect();
         let judgements = vec![None; rows.len()];
-        let mut tx = pool.begin().await.unwrap();
+        let mut tx = worker_tx(&pool).await;
         let ids = insert_declarations(&mut tx, vid, &rows, &judgements)
             .await
             .unwrap();
@@ -666,7 +678,7 @@ mod tests {
             sorry_in_statement: false,
             sorry_in_proof: false,
         };
-        let mut tx = pool.begin().await.unwrap();
+        let mut tx = worker_tx(&pool).await;
         let did = insert_declarations(&mut tx, vid, std::slice::from_ref(&row), &[None])
             .await
             .unwrap()[0];
@@ -688,7 +700,7 @@ mod tests {
             let pool = pool.clone();
             let row = row.clone();
             async move {
-                let mut tx = pool.begin().await.unwrap();
+                let mut tx = worker_tx(&pool).await;
                 let row = DeclarationRow {
                     name: name.into(),
                     ..row.clone()
@@ -755,7 +767,7 @@ mod tests {
         crate::db::runs::create_run(&pool, run, None, None, "pair", "qed", "v4.36.0-00000000")
             .await
             .unwrap();
-        let mut tx = pool.begin().await.unwrap();
+        let mut tx = worker_tx(&pool).await;
         let rows = vec![DeclarationRow {
             name: "Cat.solution".into(),
             kind: "theorem".into(),
@@ -947,7 +959,7 @@ mod tests {
         a: &Attestation,
         rows: &[DeclarationRow],
     ) -> Uuid {
-        let mut tx = pool.begin().await.unwrap();
+        let mut tx = worker_tx(pool).await;
         let r = record(&mut tx, Uuid::new_v4(), None, Some(pid), a, rows, &[])
             .await
             .unwrap();
@@ -1017,7 +1029,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        let mut tx = pool.begin().await.unwrap();
+        let mut tx = worker_tx(&pool).await;
         let draft_id = record(
             &mut tx,
             Uuid::new_v4(),
@@ -1161,7 +1173,7 @@ mod tests {
         rows: &[DeclarationRow],
         ancestry: &[String],
     ) -> Uuid {
-        let mut tx = pool.begin().await.unwrap();
+        let mut tx = worker_tx(pool).await;
         let r = record(
             &mut tx,
             Uuid::new_v4(),

@@ -19,6 +19,9 @@ async fn the_site_exits_cleanly_on_sigterm_and_sigint() {
     qed_core::db::migrate(&db.pool).await.unwrap();
     let mut url = url::Url::parse(&db.admin).unwrap();
     url.set_path(&format!("/{}", db.name));
+    // As the site's access role, as in production.
+    url.query_pairs_mut()
+        .append_pair("options", "-c role=qed_web_access");
 
     for (number, name) in [(libc::SIGTERM, "SIGTERM"), (libc::SIGINT, "SIGINT")] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_qed-web"))
