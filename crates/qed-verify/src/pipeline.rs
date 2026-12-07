@@ -327,8 +327,7 @@ impl<'a> Recorder<'a> {
         for r in recs {
             anyhow::ensure!(
                 r.idx == self.next_idx(),
-                "step {} ({}) has place {}, where the record has {} steps",
-                r.idx,
+                "step {} has place {}, but the record has {} steps",
                 r.name,
                 r.idx,
                 self.steps.len()
