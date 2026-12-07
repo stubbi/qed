@@ -267,11 +267,12 @@ pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, 
 
 pub async fn status(pool: &PgPool, token: &str, id: Uuid) -> Result<BatchStatus, Error> {
     let owner = owner(pool, token).await?;
-    let items: Vec<ItemStatus> = sqlx::query_as("select i.client_key as key, c.id, c.payload->>'environment' as environment,
+    use crate::db::jobs::{current_hold, room_hold_why, room_wait_since};
+    let items: Vec<ItemStatus> = sqlx::query_as(concat!("select i.client_key as key, c.id, c.payload->>'environment' as environment,
         case when j.state in ('done','failed') then 'finished' else j.state end as state,
         case when j.state in ('done','failed') then case when j.state = 'done' and r.result in ('pass','fail') then r.result else 'fault' end end as verdict,
-        c.reason, b.created_at as accepted_at, first.started_at, first.latest_started_at, j.attempts,
-        case when j.state = 'queued' then j.waiting_since end as waiting_for_room_since,
+        coalesce(", room_hold_why!(), ", c.reason) as reason, b.created_at as accepted_at, first.started_at, first.latest_started_at, j.attempts,
+        ", room_wait_since!(), " as waiting_for_room_since,
         case when j.state in ('done','failed') then j.updated_at end as finished_at,
         case when j.state in ('done','failed') then r.verification_id end as verification_id,
         case when jsonb_array_length(i.contributors) > 0 then 'reported' else 'none' end as attribution, i.contributors, i.origin,
@@ -282,10 +283,11 @@ pub async fn status(pool: &PgPool, token: &str, id: Uuid) -> Result<BatchStatus,
         from verification_batches b join verification_batch_items i on i.batch_id = b.id
         join candidates c on c.id = i.candidate_id and c.owner_id = b.owner_id and c.visibility = 'private'
         join jobs j on j.id = i.job_id
+        ", current_hold!(), "
         left join lateral (select min(started_at) as started_at, max(started_at) as latest_started_at from runs where job_id = i.job_id and candidate_id = c.id and visibility = 'private') first on true
         left join lateral (select started_at, result, verification_id from runs where job_id = i.job_id and candidate_id = c.id and visibility = 'private' and state = 'finished' and verification_id is not null order by finished_at desc, id desc limit 1) r on true
         left join verifications v on v.id = r.verification_id and v.visibility = 'private'
-        where b.id = $1 and b.owner_id = $2 order by i.ordinal")
+        where b.id = $1 and b.owner_id = $2 order by i.ordinal"))
         .bind(id).bind(owner).fetch_all(pool).await?;
     if items.is_empty() {
         return Err(Error::Missing);
@@ -559,6 +561,26 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(status.items[0].waiting_for_room_since, None);
+        // While the quotas leave room for no run, the item says so; when the room comes back, it no
+        // longer does.
+        let all: Vec<String> = ["S", "M", "L", "XL"].map(String::from).into();
+        let full = crate::db::jobs::Hold {
+            classes: &all,
+            why: "full",
+        };
+        crate::db::jobs::note_room(&pool, Some(full), 25.0)
+            .await
+            .unwrap();
+        let held = super::status(&pool, &tokens[0], a.0).await.unwrap();
+        assert!(held.items[0].waiting_for_room_since.is_some());
+        assert_eq!(
+            held.items[0].reason.as_deref(),
+            Some("waiting for room in QED's cluster: full")
+        );
+        crate::db::jobs::note_room(&pool, None, 25.0).await.unwrap();
+        let back = super::status(&pool, &tokens[0], a.0).await.unwrap();
+        assert_eq!(back.items[0].waiting_for_room_since, None);
+        assert_eq!(back.items[0].reason, None);
         // A run the cluster had no room for leaves the item queued, says since when it waits and
         // why, and uses no attempt.
         let classes: Vec<String> = ["S", "M", "L", "XL"].map(String::from).into();
