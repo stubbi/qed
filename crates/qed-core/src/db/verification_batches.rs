@@ -46,7 +46,7 @@ fn token_hash(token: &str) -> Result<String, Error> {
 }
 
 pub async fn owner(pool: &PgPool, token: &str) -> Result<Uuid, Error> {
-    sqlx::query_scalar("select c.owner_id from verification_clients c join verification_client_tokens t on t.owner_id = c.owner_id where t.token_sha256 = $1 and c.enabled and t.revoked_at is null and t.expires_at > now()")
+    sqlx::query_scalar("select c.owner_id from verification_clients c join verification_client_tokens t on t.owner_id = c.owner_id where t.token_sha256 = $1 and c.enabled and t.revoked_at is null and t.expires_at > statement_timestamp()")
         .bind(token_hash(token)?).fetch_optional(pool).await?.ok_or(Error::Unauthorized)
 }
 
@@ -140,16 +140,39 @@ pub struct BatchStatus {
     pub items: Vec<ItemStatus>,
 }
 
+/// Serialize admission and operator changes per client across replicas without
+/// giving the website UPDATE privileges on client grants or credentials.
+async fn client_lock(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    owner: Uuid,
+) -> Result<(), Error> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("qed:verification-client:{owner}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, bool), Error> {
     batch.validate()?;
     let request_id = Uuid::parse_str(&batch.request_id).map_err(|e| anyhow::anyhow!(e))?;
     let bytes = serde_json::to_vec(batch).map_err(anyhow::Error::from)?;
     let digest = crate::sha256_hex(&bytes);
     let mut tx = pool.begin().await?;
-    // The client row serializes concurrent admission across replicas. Retried
-    // requests are looked up before charging any quota.
-    let client: Client = sqlx::query_as("select c.owner_id, c.environments, c.items_per_hour, c.in_flight, c.bytes_per_hour from verification_clients c join verification_client_tokens t on t.owner_id = c.owner_id where t.token_sha256 = $1 and c.enabled and t.revoked_at is null and t.expires_at > now() for update of c, t")
-        .bind(token_hash(token)?).fetch_optional(&mut *tx).await?.ok_or(Error::Unauthorized)?;
+    // Look up the owner, take the same transactional lock used by issue and
+    // revoke, then recheck the credential and current grant. Retried requests
+    // are looked up before charging quota.
+    let token_sha256 = token_hash(token)?;
+    let owner: Uuid = sqlx::query_scalar(
+        "select t.owner_id from verification_client_tokens t join verification_clients c on c.owner_id=t.owner_id where t.token_sha256=$1 and c.enabled and t.revoked_at is null and t.expires_at > statement_timestamp()",
+    )
+    .bind(&token_sha256)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error::Unauthorized)?;
+    client_lock(&mut tx, owner).await?;
+    let client: Client = sqlx::query_as("select c.owner_id, c.environments, c.items_per_hour, c.in_flight, c.bytes_per_hour from verification_clients c join verification_client_tokens t on t.owner_id = c.owner_id where t.token_sha256 = $1 and c.owner_id = $2 and c.enabled and t.revoked_at is null and t.expires_at > statement_timestamp()")
+        .bind(&token_sha256).bind(owner).fetch_optional(&mut *tx).await?.ok_or(Error::Unauthorized)?;
     if let Some(row) = sqlx::query("select id, request_sha256 from verification_batches where owner_id = $1 and request_id = $2")
         .bind(client.owner_id).bind(request_id).fetch_optional(&mut *tx).await? {
         let saved: String = row.try_get("request_sha256")?;
@@ -299,6 +322,7 @@ pub async fn issue(
     token_sha256: &str,
 ) -> Result<(Uuid, DateTime<Utc>), Error> {
     let mut tx = pool.begin().await?;
+    client_lock(&mut tx, grant.owner).await?;
     for env in grant.environments {
         let exists: bool =
             sqlx::query_scalar("select exists (select 1 from environments where id=$1)")
@@ -312,21 +336,33 @@ pub async fn issue(
     sqlx::query("insert into verification_clients(owner_id,environments,items_per_hour,in_flight,bytes_per_hour,enabled) values($1,$2,$3,$4,$5,true)
         on conflict(owner_id) do update set environments=excluded.environments,items_per_hour=excluded.items_per_hour,in_flight=excluded.in_flight,bytes_per_hour=excluded.bytes_per_hour,enabled=true")
         .bind(grant.owner).bind(grant.environments).bind(grant.items_per_hour).bind(grant.in_flight).bind(grant.bytes_per_hour).execute(&mut *tx).await?;
-    let issued = sqlx::query_as("insert into verification_client_tokens(owner_id,token_sha256,expires_at) values($1,$2,now()+interval '30 days') returning id,expires_at")
+    let issued = sqlx::query_as("insert into verification_client_tokens(owner_id,token_sha256,expires_at) values($1,$2,clock_timestamp()+interval '30 days') returning id,expires_at")
         .bind(grant.owner).bind(token_sha256).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(issued)
 }
 
 pub async fn revoke(pool: &PgPool, id: Uuid) -> Result<bool, Error> {
-    Ok(sqlx::query(
-        "update verification_client_tokens set revoked_at=now() where id=$1 and revoked_at is null",
+    let mut tx = pool.begin().await?;
+    let owner: Option<Uuid> =
+        sqlx::query_scalar("select owner_id from verification_client_tokens where id=$1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(owner) = owner else {
+        return Ok(false);
+    };
+    client_lock(&mut tx, owner).await?;
+    let changed = sqlx::query(
+        "update verification_client_tokens set revoked_at=clock_timestamp() where id=$1 and owner_id=$2 and revoked_at is null",
     )
     .bind(id)
-    .execute(pool)
+    .bind(owner)
+    .execute(&mut *tx)
     .await?
-    .rows_affected()
-        == 1)
+    .rows_affected() == 1;
+    tx.commit().await?;
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -340,6 +376,69 @@ mod tests {
             "solution":{"path":"Proof.lean","text":"import Stmt\ntheorem solution : True := True.intro"},
             "comparison":{"kind":"statement","module":"Stmt","target":"main","result":"solution","polarity":"proof"}},
             "origin":{"kind":"github_pull_request","repository":"owner/repo","number":1,"head":"a".repeat(40),"path":"Proof.lean"},"contributors":[{"provider":"github","handle":"alice"}]}]})).unwrap()
+    }
+
+    #[tokio::test]
+    async fn production_roles_can_submit_and_revoke_without_editing_client_grants() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            return;
+        };
+        sqlx::query(
+            "insert into environments(id,toolchain) values ('test','leanprover/lean4:v4.36.0')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let owner: Uuid = sqlx::query_scalar(
+            "insert into identities(kind,handle,display_name) values ('person','benchmark-role','Benchmark') returning id"
+        ).fetch_one(&pool).await.unwrap();
+        let worker = crate::db::roles::as_role(&pool, "qed_worker_access").await;
+        let web = crate::db::roles::as_role(&pool, "qed_web_access").await;
+        let token = format!("qedv_{}", "a".repeat(64));
+        let (token_id, _) = issue(
+            &worker,
+            Grant {
+                owner,
+                environments: &["test".into()],
+                items_per_hour: 2,
+                in_flight: 1,
+                bytes_per_hour: 100000,
+            },
+            &crate::sha256_hex(token.as_bytes()),
+        )
+        .await
+        .unwrap();
+        let request = batch();
+        let (a, b) = tokio::join!(
+            submit(&web, &token, &request),
+            submit(&web, &token, &request)
+        );
+        let a = a.unwrap();
+        let b = b.unwrap();
+        assert_eq!(a.0, b.0);
+        assert_ne!(a.1, b.1);
+        assert_eq!(status(&web, &token, a.0).await.unwrap().items.len(), 1);
+        for forbidden in [
+            "update verification_clients set items_per_hour=10000",
+            "update verification_client_tokens set revoked_at=null",
+            "delete from verification_batches",
+            "update verification_batch_items set contributors='[]'",
+        ] {
+            let error = sqlx::query(forbidden).execute(&web).await.unwrap_err();
+            assert_eq!(
+                error.as_database_error().unwrap().code().as_deref(),
+                Some("42501")
+            );
+        }
+        assert!(revoke(&worker, token_id).await.unwrap());
+        assert!(matches!(
+            submit(&web, &token, &request).await,
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            status(&web, &token, a.0).await,
+            Err(Error::Unauthorized)
+        ));
     }
 
     #[tokio::test]
