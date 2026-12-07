@@ -139,8 +139,8 @@ static WAITING_FOR_ROOM: LazyLock<IntGauge> = LazyLock::new(|| {
     register(
         IntGauge::new(
             "qed_jobs_waiting_for_room",
-            "Queued jobs that wait for room: put back by a refusal, or held back while the \
-             quotas leave room for no run",
+            "Queued jobs that wait for room: put back by a refusal, or ready verify jobs of a \
+             class whose current reading has no room",
         )
         .expect("valid metric"),
     )
@@ -149,9 +149,8 @@ static LONGEST_WAIT_FOR_ROOM: LazyLock<IntGauge> = LazyLock::new(|| {
     register(
         IntGauge::new(
             "qed_jobs_waiting_for_room_longest_seconds",
-            "The longest wait for room of those jobs as the limit counts it, in seconds: \
-             refused time, and time held back while no QED run held the room; never the time \
-             a job spent queued behind others",
+            "The longest wait for room of those jobs as the limit counts it, in seconds: the \
+             time refusals took, never the time a job spent queued",
         )
         .expect("valid metric"),
     )
@@ -192,6 +191,17 @@ static LEFT_BEHIND: LazyLock<IntGaugeVec> = LazyLock::new(|| {
         .expect("valid metric"),
     )
 });
+static ROOM_HELD_OUTSIDE_QED: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_verify_room_held_outside_qed",
+            "1 when the quotas of the verification namespace leave room for no run and no QED \
+             verify job runs: something else holds the room, and verify jobs wait until it is \
+             freed; 0 otherwise",
+        )
+        .expect("valid metric"),
+    )
+});
 static ROOM_READ_AT: LazyLock<IntGauge> = LazyLock::new(|| {
     register(
         IntGauge::new(
@@ -223,6 +233,7 @@ pub fn init() {
     LazyLock::force(&RUN_SLOTS_BY_RESOURCE);
     LazyLock::force(&LEFT_BEHIND);
     LazyLock::force(&ROOM_READ_AT);
+    LazyLock::force(&ROOM_HELD_OUTSIDE_QED);
 }
 
 /// A run the cluster had no room for: its job was `queued` again or `ended`.
@@ -253,6 +264,11 @@ pub fn room(room: Option<&crate::room::Room>) {
             .with_label_values(&[resource.as_str()])
             .set(r.left_behind);
     }
+}
+
+/// Whether the quotas leave room for no run while no QED verify job runs.
+pub fn room_held_outside_qed(held: bool) {
+    ROOM_HELD_OUTSIDE_QED.set(i64::from(held));
 }
 
 /// The worker read the quotas at `unix_seconds`.
@@ -383,6 +399,7 @@ mod tests {
             by_resource: [("persistentvolumeclaims".to_string(), claims)].into(),
         }));
         super::room_read(1_767_456_020);
+        super::room_held_outside_qed(true);
         {
             let _guard = super::lock_snapshot();
             super::set_room_waits(&super::jobs::RoomWaits {
@@ -402,6 +419,7 @@ mod tests {
         );
         assert!(text.contains("qed_verify_left_behind{resource=\"persistentvolumeclaims\"} 7"));
         assert!(text.contains("qed_verify_room_read_timestamp_seconds 1767456020"));
+        assert!(text.contains("qed_verify_room_held_outside_qed 1"));
         super::room(None);
         let unknown = super::render();
         assert!(unknown.contains("qed_verify_run_slots -1"));

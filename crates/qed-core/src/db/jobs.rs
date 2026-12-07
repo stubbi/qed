@@ -6,68 +6,44 @@
 //! says why. An idempotency key makes enqueueing the same work twice a no-op.
 //!
 //! Two things put a job back without using an attempt, because nothing was judged: the cluster
-//! had no room for its run ([`wait_for_room`]), or its worker stopped ([`release_held`]). When the
-//! quotas leave room for no run, the worker's room loop records a hold ([`note_room`]) and ends the
-//! jobs it kept back too long ([`end_held_waits`]); what a job shows comes from the hold when it is
-//! read ([`current_hold`]). A trigger (`migrations/0006_engine_room_waits.sql`) ends a job's wait
-//! for room whenever the job ends or a run of it ends any other way.
+//! had no room for its run ([`wait_for_room`]), or its worker stopped ([`release_held`]). A trigger
+//! (`migrations/0006_engine_room_waits.sql`) ends a job's wait for room whenever the job ends or a
+//! run of it ends any other way. When the quotas leave room for no run, no verify job is claimed;
+//! the worker's room loop records that per cost class ([`note_room`]), and a queued job shows it
+//! when it is read ([`room_reading`]). Nothing ends such a job: an alert does.
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-/// The seconds the `outside` holds of a job's cost class kept it back between `$start` and
-/// `$end`, SQL over two of the job's columns (or `now()`) and its cost class column.
-macro_rules! held_between {
-    ($start:literal, $end:literal, $class:literal) => {
-        concat!(
-            "coalesce((select sum(ceil(extract(epoch from least(h.seen_at, ",
-            $end,
-            ") - greatest(h.since, ",
-            $start,
-            "))))::bigint
-              from room_holds h
-              where h.outside and h.seen_at > ",
-            $start,
-            " and h.since < ",
-            $end,
-            " and ",
-            $class,
-            " = any(h.classes)), 0)"
-        )
-    };
-}
-
-/// The hold a queued job `j` waits in now, if any, as `hold.since` and `hold.why`: a lateral join
-/// on `jobs j` (SQL). A current hold, when the job is a ready verify job of the hold's classes.
-macro_rules! current_hold {
+/// The room loop's current reading of no room for the class of a ready, queued verify job `j`, if
+/// any, as `rr.full_since` and `rr.why`: a join on `jobs j` by the reading's key (SQL).
+macro_rules! room_reading {
     () => {
-        "left join lateral (
-            select h.since, h.why from room_holds h
-            where h.fresh_until > now() and j.state = 'queued' and j.kind = 'verify'
-              and j.run_after <= now() and j.cost_class = any(h.classes)
-            order by h.id desc limit 1) hold on true"
+        "left join room_readings rr on rr.cost_class = j.cost_class and rr.full_since is not null
+            and rr.fresh_until > now() and j.state = 'queued' and j.kind = 'verify'
+            and j.run_after <= now()"
     };
 }
-pub(crate) use current_hold;
+pub(crate) use room_reading;
 
-/// Since when a queued job `j` waits for room (SQL over `jobs j` and [`current_hold`]): its own
-/// refusal's time, else since the hold kept it back.
+/// Since when a queued job `j` waits for room (SQL over `jobs j` and [`room_reading`]): its own
+/// refusal's time, else since the quotas have left room for no run of its class.
 macro_rules! room_wait_since {
     () => {
         "case when j.state = 'queued' then coalesce(j.waiting_since,
-              case when hold.since is not null then greatest(hold.since, j.run_after) end) end"
+              case when rr.full_since is not null then greatest(rr.full_since, j.run_after) end) end"
     };
 }
 pub(crate) use room_wait_since;
 
-/// Why a queued job `j` that a hold keeps back waits (SQL, as [`room_wait_since`]); null for one
+/// Why a queued job `j` that no room keeps back waits (SQL, as [`room_wait_since`]); null for one
 /// that a refusal put back, whose candidate says why.
 macro_rules! room_hold_why {
     () => {
-        "case when j.state = 'queued' and j.waiting_since is null and hold.since is not null
-              then 'waiting for room in QED''s cluster: ' || hold.why end"
+        "case when j.state = 'queued' and j.waiting_since is null and rr.full_since is not null
+              then 'waiting for room in QED''s cluster: ' || rr.why end"
     };
 }
 pub(crate) use room_hold_why;
@@ -407,12 +383,10 @@ pub enum RoomWait {
 /// claimed for does not count. The run is abandoned and the candidate queued again. The job waits
 /// 30 s, then twice as long after each refusal, at most 5 minutes.
 ///
-/// A wait counts only the time refusals took: each refused step's own wait, each backoff, and the
-/// time a hold kept the job back while it was ready in the queue before this claim (an `outside`
-/// hold, see [`note_room`]). Never the time it spent queued behind other jobs. It lasts until a
-/// run of the job ends any other way or the job is put back. Once it reaches `limit_secs`, the job
-/// ends `failed` and its candidate `fault`, with the reason. Returns `None` when the lease was
-/// lost.
+/// A wait counts only the time refusals took: each refused step's own wait and each backoff, never
+/// the time the job spent queued. It lasts until a run of the job ends any other way or the job is
+/// put back. Once it reaches `limit_secs`, the job ends `failed` and its candidate `fault`, with
+/// the reason. Returns `None` when the lease was lost.
 pub async fn wait_for_room(
     pool: &PgPool,
     id: Uuid,
@@ -427,7 +401,7 @@ pub async fn wait_for_room(
         "QED waited {} for room in its cluster to run this: {why}",
         span(limit_secs)
     );
-    let row: Option<(String, i64)> = sqlx::query_as(concat!(
+    let row: Option<(String, i64)> = sqlx::query_as(
         "with next as (
             update jobs j set
                 state = case when w.ended then 'failed' else 'queued' end,
@@ -440,11 +414,9 @@ pub async fn wait_for_room(
                 last_error = case when w.ended then $6 else $5 end,
                 locked_by = null, lease_expires_at = null, updated_at = now()
             from (
-                select id, waited, waited >= $4 as ended,
+                select id, room_waited_secs + $3 as waited, room_waited_secs + $3 >= $4 as ended,
                        least(300, 30 * power(2, least(room_waits, 4)))::bigint as backoff
-                from jobs, lateral (select room_waited_secs + $3 + ",
-        held_between!("run_after", "locked_at", "cost_class"),
-        " as waited) held
+                from jobs
                 where id = $1
             ) w
             where j.id = w.id and j.locked_by = $2 and j.state = 'running'
@@ -463,7 +435,7 @@ pub async fn wait_for_room(
             returning c.id
          )
          select state, ceil(extract(epoch from run_after - now()))::bigint from next",
-    ))
+    )
     .bind(id)
     .bind(worker)
     .bind(refused_secs.max(0))
@@ -478,125 +450,42 @@ pub async fn wait_for_room(
     }))
 }
 
-/// What the room loop saw: the quotas leave room for no run, so no ready verify job of `classes`
-/// is claimed, because of `why`.
-#[derive(Debug, Clone, Copy)]
-pub struct Hold<'a> {
-    pub classes: &'a [String],
-    pub why: &'a str,
-}
-
-/// Record a reading of the room, as only the room loop does: `Some` when the quotas leave room for
-/// no run, `None` when they have room or cannot be read. A reading of zero extends the current hold
-/// for `fresh_secs`, or starts one; a hold also starts anew when a QED verify job starts or stops
-/// running. Any other reading ends the current hold. Returns whether a hold now counts toward the
-/// waits of the jobs it keeps back: none of QED's verify jobs runs (`outside`).
+/// Record the room loop's reading for each of `classes`: no room for a run, because of `why`, or
+/// room (`None`). A reading stays current for `fresh_secs`; a reading of no room keeps the time it
+/// began while the readings go on without a gap. One row per class, and nothing on any job. Returns
+/// whether a QED verify job runs: a reading of no room without one means something else holds the
+/// room.
 pub async fn note_room(
     pool: &PgPool,
-    hold: Option<Hold<'_>>,
+    classes: &[String],
+    why: Option<&str>,
     fresh_secs: f64,
 ) -> anyhow::Result<bool> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("select pg_advisory_xact_lock(hashtextextended('qed:room-holds', 0))")
-        .execute(&mut *tx)
-        .await?;
-    let Some(hold) = hold else {
-        sqlx::query(
-            "update room_holds set fresh_until = now()
-             where id = (select max(id) from room_holds) and fresh_until > now()",
-        )
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        return Ok(false);
-    };
-    let outside: bool = sqlx::query_scalar(
-        "select not exists (select 1 from jobs where state = 'running' and kind = 'verify')",
+    let qed_runs: bool = sqlx::query_scalar(
+        "select exists (select 1 from jobs where state = 'running' and kind = 'verify')",
     )
-    .fetch_one(&mut *tx)
-    .await?;
-    let extended = sqlx::query(
-        "update room_holds set seen_at = now(), fresh_until = now() + make_interval(secs => $3),
-                classes = $1, why = $2
-         where id = (select max(id) from room_holds) and fresh_until > now() and outside = $4",
-    )
-    .bind(hold.classes)
-    .bind(hold.why)
-    .bind(fresh_secs)
-    .bind(outside)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if extended == 0 {
-        sqlx::query(
-            "update room_holds set fresh_until = now()
-             where id = (select max(id) from room_holds) and fresh_until > now()",
-        )
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "insert into room_holds (since, seen_at, fresh_until, outside, classes, why)
-             values (now(), now(), now() + make_interval(secs => $3), $4, $1, $2)",
-        )
-        .bind(hold.classes)
-        .bind(hold.why)
-        .bind(fresh_secs)
-        .bind(outside)
-        .execute(&mut *tx)
-        .await?;
-    }
-    // A hold older than any wait it could still count toward.
-    sqlx::query("delete from room_holds where seen_at < now() - interval '30 days'")
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(outside)
-}
-
-/// End the ready verify jobs of `classes` whose wait for room reached `limit_secs`, counting the
-/// time `outside` holds kept them back since they were last ready in the queue. They end `failed`
-/// and their candidates `fault`, as [`wait_for_room`] ends a refused job, with `why`; attempts are
-/// left as they are. Returns how many ended.
-pub async fn end_held_waits(
-    pool: &PgPool,
-    classes: &[String],
-    why: &str,
-    limit_secs: i64,
-) -> anyhow::Result<u64> {
-    let why: String = why.chars().take(3800).collect();
-    let ended = format!(
-        "QED waited {} for room in its cluster to run this: {why}",
-        span(limit_secs)
-    );
-    let n: i64 = sqlx::query_scalar(concat!(
-        "with held as (
-            select j.id from jobs j
-            where j.state = 'queued' and j.kind = 'verify' and j.run_after <= now()
-              and j.cost_class = any($1)
-              and j.room_waited_secs + ",
-        held_between!("j.run_after", "now()", "j.cost_class"),
-        " >= $2
-            for update of j skip locked
-         ), ended as (
-            update jobs j set state = 'failed', finished_at = now(), last_error = $3,
-                   updated_at = now()
-            from held h where j.id = h.id
-            returning j.id, j.payload
-         ), candidate as (
-            update candidates c set state = 'fault', reason = $3, updated_at = now()
-            from ended e
-            where c.id::text = e.payload->>'candidate' and c.state in ('queued', 'running')
-              and c.input_generation::text = coalesce(e.payload->>'input_generation', '0')
-            returning c.id
-         )
-         select count(*) from ended"
-    ))
-    .bind(classes)
-    .bind(limit_secs)
-    .bind(&ended)
     .fetch_one(pool)
     .await?;
-    Ok(n as u64)
+    sqlx::query(
+        "insert into room_readings as r (cost_class, full_since, why, qed_runs, read_at, fresh_until)
+         select class, case when $2::text is null then null else clock_timestamp() end, $2, $4,
+                clock_timestamp(), clock_timestamp() + make_interval(secs => $3)
+         from unnest($1::text[]) class
+         on conflict (cost_class) do update set
+            full_since = case
+                when excluded.why is null then null
+                when r.full_since is not null and r.fresh_until > clock_timestamp() then r.full_since
+                else excluded.full_since end,
+            why = excluded.why, qed_runs = excluded.qed_runs, read_at = excluded.read_at,
+            fresh_until = excluded.fresh_until",
+    )
+    .bind(classes)
+    .bind(why)
+    .bind(fresh_secs)
+    .bind(qed_runs)
+    .execute(pool)
+    .await?;
+    Ok(qed_runs)
 }
 
 /// What a waiting job shows: since when, and why.
@@ -606,8 +495,8 @@ pub struct Shown {
     pub why: Option<String>,
 }
 
-/// What job `id` shows of a wait for room, if it waits: the time and, for a job a hold keeps back,
-/// the hold's reason. A refused job's reason is its candidate's.
+/// What job `id` shows of a wait for room, if it waits: the time and, for a job no room keeps
+/// back, the reading's reason. A refused job's reason is its candidate's.
 pub async fn room_wait_shown(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<Shown>> {
     let row: Option<(Option<DateTime<Utc>>, Option<String>)> = sqlx::query_as(concat!(
         "select ",
@@ -615,7 +504,7 @@ pub async fn room_wait_shown(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<S
         ", ",
         room_hold_why!(),
         " from jobs j ",
-        current_hold!(),
+        room_reading!(),
         " where j.id = $1"
     ))
     .bind(id)
@@ -664,26 +553,23 @@ pub async fn release_held(pool: &PgPool, worker: &str, why: &str) -> anyhow::Res
     Ok(n as u64)
 }
 
-/// Queued jobs of some cost classes that wait for room in the cluster: refused, or kept back by a
-/// current hold.
+/// Queued jobs of some cost classes that wait for room in the cluster: refused, or kept back while
+/// the quotas leave room for no run.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
 pub struct RoomWaits {
     pub waiting: i64,
-    /// The longest of their waits as the limit counts it, held time in progress included; 0 when
-    /// none waits.
+    /// The longest of their waits as the limit counts it: the time refusals took; 0 when none was
+    /// refused.
     pub longest_seconds: i64,
 }
 
 pub async fn room_waits(pool: &PgPool, classes: &[String]) -> Result<RoomWaits, sqlx::Error> {
     sqlx::query_as(concat!(
-        "select count(*) as waiting, coalesce(max(waited), 0)::bigint as longest_seconds
+        "select count(*) as waiting, coalesce(max(j.room_waited_secs), 0)::bigint as longest_seconds
          from jobs j ",
-        current_hold!(),
-        ", lateral (select j.room_waited_secs + case when j.run_after <= now() then ",
-        held_between!("j.run_after", "now()", "j.cost_class"),
-        " else 0 end as waited) w
-         where j.state = 'queued' and j.cost_class = any($1)
-           and (j.waiting_since is not null or hold.since is not null)"
+        room_reading!(),
+        " where j.state = 'queued' and j.cost_class = any($1)
+           and (j.waiting_since is not null or rr.full_since is not null)"
     ))
     .bind(classes)
     .fetch_one(pool)
@@ -1427,23 +1313,6 @@ mod tests {
         assert_eq!(waits.longest_seconds, 2 + 30 + 3 + 60);
     }
 
-    /// Add a hold that began `since` ago and was last seen `seen` ago, current while `fresh` is
-    /// ahead (all Postgres intervals).
-    async fn hold(pool: &PgPool, since: &str, seen: &str, fresh: &str, outside: bool) {
-        sqlx::query(
-            "insert into room_holds (since, seen_at, fresh_until, outside, classes, why)
-             values (now() - $1::interval, now() - $2::interval, now() + $3::interval, $4,
-                     array['M'], 'full')",
-        )
-        .bind(since)
-        .bind(seen)
-        .bind(fresh)
-        .bind(outside)
-        .execute(pool)
-        .await
-        .unwrap();
-    }
-
     async fn set(pool: &PgPool, id: Uuid, columns: &str) {
         sqlx::query(&format!("update jobs set {columns} where id = $1"))
             .bind(id)
@@ -1452,179 +1321,127 @@ mod tests {
             .unwrap();
     }
 
-    /// The owner's review: a room of zero held back every verify job with no limit. Held time
-    /// counts toward a job's wait only while no QED run held the room, only while the job was
-    /// ready in the queue, and only for the hold's classes; the limit then ends it as a refusal
-    /// would, with no attempt used, and the gauge counts the hold in progress.
+    /// While the quotas leave room for no run, a ready, queued verify job of a class without room
+    /// shows since when and why, read when asked. A job in a backoff, a running job and a job of
+    /// another class show nothing. A reading keeps its start while readings go on, starts again
+    /// after a gap, and shows nothing once the room is back or no reading is current.
     #[tokio::test]
-    async fn held_time_counts_outside_qed_runs_while_the_job_is_ready() {
+    async fn a_reading_of_no_room_shows_on_the_jobs_it_keeps_back() {
         let Some(pool) = crate::db::testdb::pool().await else {
             eprintln!("DATABASE_URL not set; skipped");
             return;
         };
-        let jobs = verify_jobs(&pool, &["a", "b", "c", "e"]).await;
-        let [(ca, a), (_, b), (_, c), (_, e)] = jobs[..] else {
+        let jobs = verify_jobs(&pool, &["ready", "backoff", "runs"]).await;
+        let [(_, ready), (_, backoff), (_, runs)] = jobs[..] else {
             unreachable!()
         };
         let mut other = NewJob::new("verify", json!({}));
         other.cost_class = "S";
-        let d = enqueue(&pool, other).await.unwrap();
-        // Outside 2h to 1h ago, QED's own run 1h to 30m ago, outside again for the last 20m.
-        hold(&pool, "2 hours", "1 hour", "-1 hour", true).await;
-        hold(&pool, "1 hour", "30 minutes", "-30 minutes", false).await;
-        hold(&pool, "20 minutes", "0 seconds", "25 seconds", true).await;
-        // a: ready 3h, held outside 80m. b: ready 10m. c: in a backoff. d: another class.
-        // e: ready 55m, held outside 20m, behind QED's run 25m, refused for 50m before.
-        set(&pool, a, "run_after = now() - interval '3 hours'").await;
-        set(&pool, b, "run_after = now() - interval '10 minutes'").await;
-        set(
-            &pool,
-            c,
-            "run_after = now() + interval '1 minute', room_waited_secs = 9999",
-        )
-        .await;
-        set(&pool, d, "run_after = now() - interval '3 hours'").await;
-        set(
-            &pool,
-            e,
-            "run_after = now() - interval '55 minutes', room_waited_secs = 3000",
-        )
-        .await;
-
-        let waits = room_waits(&pool, &["M".to_string()]).await.unwrap();
-        assert_eq!(
-            waits.waiting, 3,
-            "a, b and e wait in the hold; c is not ready"
-        );
-        assert!((4800..4805).contains(&waits.longest_seconds), "{waits:?}");
-
-        let limit = 4700;
-        let classes = ["M".to_string(), "S".to_string()];
-        let ended = end_held_waits(&pool, &classes, "full", limit)
+        let other = enqueue(&pool, other).await.unwrap();
+        let sweep = enqueue(&pool, NewJob::new("sweep", json!({})))
             .await
             .unwrap();
-        assert_eq!(ended, 1, "only a: d's class was not held");
-        let (state, attempts, _, error) = job_row(&pool, a).await;
-        assert_eq!((state.as_str(), attempts), ("failed", 0));
-        let reason = "QED waited 78 minutes for room in its cluster to run this: full";
-        assert_eq!(error.as_deref(), Some(reason));
-        assert_eq!(
-            candidate_row(&pool, ca).await,
-            ("fault".into(), reason.into())
-        );
-        for id in [b, c, d, e] {
-            assert_eq!(job_row(&pool, id).await.0, "queued");
-        }
-    }
-
-    /// A job a hold kept back, then claimed and refused, keeps the held time of that queued period:
-    /// the wait goes on where it was, and no claim writes anything of it.
-    #[tokio::test]
-    async fn a_refusal_keeps_the_held_time_before_its_claim() {
-        let Some(pool) = crate::db::testdb::pool().await else {
-            eprintln!("DATABASE_URL not set; skipped");
-            return;
-        };
-        let [(_, id)] = verify_jobs(&pool, &["a"]).await[..] else {
-            unreachable!()
-        };
-        set(&pool, id, "run_after = now() - interval '2 hours'").await;
-        hold(&pool, "90 minutes", "30 minutes", "-30 minutes", true).await;
-        hold(&pool, "20 minutes", "10 minutes", "-10 minutes", false).await;
-        let (kinds, classes) = (vec!["verify".to_string()], vec!["M".to_string()]);
-        claim(&pool, "w", &kinds, &classes, 60)
-            .await
-            .unwrap()
-            .unwrap();
-        let waited = wait_for_room(&pool, id, "w", QUOTA, 5, 6 * 3600)
-            .await
-            .unwrap();
-        assert_eq!(waited, Some(RoomWait::Queued { after_secs: 30 }));
-        let secs: i64 = sqlx::query_scalar("select room_waited_secs from jobs where id = $1")
-            .bind(id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(
-            secs,
-            5 + 3600 + 30,
-            "the step, the outside hold, the backoff"
-        );
-    }
-
-    /// Only the room loop writes holds: a reading of zero extends the current one or starts one, a
-    /// QED run or a gap in the readings starts a new one, and a reading with room ends it. What a
-    /// held job shows comes from the current hold, so it goes when the room comes back.
-    #[tokio::test]
-    async fn the_room_loop_keeps_one_current_hold_and_ends_it_when_the_room_returns() {
-        let Some(pool) = crate::db::testdb::pool().await else {
-            eprintln!("DATABASE_URL not set; skipped");
-            return;
-        };
-        let jobs = verify_jobs(&pool, &["queued", "runs"]).await;
         let classes = vec!["M".to_string()];
-        let full = Hold {
-            classes: &classes,
-            why: "full",
-        };
-        let rows = |pool: PgPool| async move {
-            sqlx::query_as::<_, (DateTime<Utc>, DateTime<Utc>, bool, bool)>(
-                "select since, seen_at, outside, fresh_until > now() from room_holds order by id",
-            )
-            .fetch_all(&pool)
-            .await
-            .unwrap()
-        };
+        set(&pool, ready, "run_after = now() - interval '1 hour'").await;
+        set(&pool, backoff, "run_after = now() + interval '1 minute'").await;
+        set(
+            &pool,
+            runs,
+            "state = 'running', locked_by = 'w', lease_expires_at = now() + interval '1 hour'",
+        )
+        .await;
+
         assert!(
-            note_room(&pool, Some(full), 25.0).await.unwrap(),
-            "no QED run"
+            note_room(&pool, &classes, Some("full"), 25.0)
+                .await
+                .unwrap(),
+            "a QED verify job runs"
         );
-        assert!(note_room(&pool, Some(full), 25.0).await.unwrap());
-        let first = rows(pool.clone()).await;
-        assert_eq!(first.len(), 1, "extended");
-        assert!(first[0].1 > first[0].0);
-        let shown = room_wait_shown(&pool, jobs[0].1).await.unwrap().unwrap();
+        let shown = room_wait_shown(&pool, ready).await.unwrap().unwrap();
         assert_eq!(
             shown.why.as_deref(),
             Some("waiting for room in QED's cluster: full")
         );
+        for id in [backoff, runs, other, sweep] {
+            assert_eq!(room_wait_shown(&pool, id).await.unwrap(), None, "{id}");
+        }
+        assert_eq!(
+            room_waits(&pool, &classes).await.unwrap(),
+            RoomWaits {
+                waiting: 1,
+                longest_seconds: 0
+            },
+            "held time is no refusal"
+        );
 
-        // No reading for a while: the gap counts for no job.
-        sqlx::query("update room_holds set fresh_until = now() - interval '1 second'")
+        // The readings go on: the wait keeps its start.
+        note_room(&pool, &classes, Some("full"), 25.0)
+            .await
+            .unwrap();
+        let again = room_wait_shown(&pool, ready).await.unwrap().unwrap();
+        assert_eq!(again.since, shown.since);
+        // A gap: the next reading starts a new wait.
+        sqlx::query("update room_readings set fresh_until = now() - interval '1 second'")
             .execute(&pool)
             .await
             .unwrap();
-        note_room(&pool, Some(full), 25.0).await.unwrap();
-        let after_gap = rows(pool.clone()).await;
-        assert_eq!(after_gap.len(), 2);
         assert_eq!(
-            after_gap[0].1, first[0].1,
-            "the lapsed hold was not extended"
+            room_wait_shown(&pool, ready).await.unwrap(),
+            None,
+            "a lapsed reading"
         );
+        note_room(&pool, &classes, Some("full"), 25.0)
+            .await
+            .unwrap();
+        let after = room_wait_shown(&pool, ready).await.unwrap().unwrap();
+        assert!(after.since > shown.since);
+        // The room comes back.
+        note_room(&pool, &classes, None, 25.0).await.unwrap();
+        assert_eq!(room_wait_shown(&pool, ready).await.unwrap(), None);
+    }
 
-        // A QED run starts: a new hold, which counts for no job.
-        let (kinds, classes) = (vec!["verify".to_string()], vec!["M".to_string()]);
-        claim(&pool, "w", &kinds, &classes, 60)
+    /// The room loop writes one row per class and nothing on any job, however long the queue; and
+    /// only a verify job running is a QED run.
+    #[tokio::test]
+    async fn a_reading_writes_one_row_per_class_and_nothing_on_a_job() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        verify_jobs(&pool, &["a", "b", "c"]).await;
+        let sweep = enqueue(&pool, NewJob::new("sweep", json!({})))
+            .await
+            .unwrap();
+        let kinds = vec!["sweep".to_string()];
+        let classes = vec!["M".to_string()];
+        assert_eq!(
+            claim(&pool, "w", &kinds, &classes, 60)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            sweep
+        );
+        let jobs = |pool: PgPool| async move {
+            sqlx::query_scalar::<_, String>(
+                "select string_agg(to_jsonb(j)::text, ',' order by id) from jobs j",
+            )
+            .fetch_one(&pool)
             .await
             .unwrap()
-            .unwrap();
-        assert!(!note_room(&pool, Some(full), 25.0).await.unwrap());
-        let with_run = rows(pool.clone()).await;
-        assert_eq!(with_run.len(), 3);
-        assert_eq!(
-            with_run.iter().map(|r| (r.2, r.3)).collect::<Vec<_>>(),
-            [(true, false), (true, false), (false, true)]
-        );
-        // The queued job shows the wait behind QED's run; the running one shows none.
-        assert!(room_wait_shown(&pool, jobs[1].1).await.unwrap().is_some());
-        assert_eq!(room_wait_shown(&pool, jobs[0].1).await.unwrap(), None);
-
-        // The room comes back: the hold ends, and so does what the jobs show.
-        assert!(!note_room(&pool, None, 25.0).await.unwrap());
-        assert!(rows(pool.clone()).await.iter().all(|r| !r.3));
-        for (_, j) in &jobs {
-            assert_eq!(room_wait_shown(&pool, *j).await.unwrap(), None);
+        };
+        let before = jobs(pool.clone()).await;
+        let both = vec!["M".to_string(), "S".to_string()];
+        for why in [Some("full"), Some("full"), None, Some("full")] {
+            let qed_runs = note_room(&pool, &both, why, 25.0).await.unwrap();
+            assert!(!qed_runs, "a running sweep is no QED verify run");
         }
+        assert_eq!(jobs(pool.clone()).await, before);
+        let rows: i64 = sqlx::query_scalar("select count(*) from room_readings")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 2);
     }
 
     /// Verify jobs are leased only while fewer than the budget run, across workers; other kinds

@@ -315,7 +315,7 @@ fn take_jobs_reading(
 }
 
 /// Measure what the quotas leave for runs at once and then `every` until `stop`, send it to the job
-/// loops, and hold back the verify jobs a room of zero keeps waiting.
+/// loops, and record the reading for the jobs a room of zero keeps waiting.
 async fn room_loop(
     app: Arc<App>,
     k: Arc<crate::kube::KubeExecutor>,
@@ -358,21 +358,25 @@ async fn room_loop(
                 "a run needs more than the quota allows; no verify job is leased");
         }
         too_big = now_too_big;
-        // A hold stays current a little past the next reading, and lapses without it.
-        if let Err(error) = hold_back(&app, measured.as_ref(), every.mul_f64(2.5)).await {
-            tracing::warn!(error = %format!("{error:#}"), "marking the jobs held back for room failed");
+        // A reading stays current a little past the next one, and lapses without it.
+        match note_room(&app, measured.as_ref(), every.mul_f64(2.5)).await {
+            Ok(held) => crate::metrics::room_held_outside_qed(held),
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "recording the room's reading failed")
+            }
         }
     }
 }
 
-/// Record what the room loop read (`jobs::note_room`): a hold while the quotas leave room for no
-/// run, kept current for `fresh_for`, or its end. During a hold, end the jobs it kept back too long
-/// while no QED run held the room (`jobs::end_held_waits`).
-async fn hold_back(
+/// Record what the room loop read for each class this worker takes (`jobs::note_room`): no room
+/// for a run, and why, or room. The reading stays current for `fresh_for`, and the batch status
+/// shows it on the jobs it keeps back. No job is ended for it. Returns whether something other
+/// than a QED verify job holds the room: no room, and no verify job runs.
+async fn note_room(
     app: &App,
     measured: Option<&crate::room::Room>,
     fresh_for: Duration,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let classes: Vec<String> = app
         .config
         .classes
@@ -383,20 +387,9 @@ async fn hold_back(
     let why = measured
         .filter(|r| r.runs == 0)
         .map(crate::room::no_room_why);
-    let hold = why.as_deref().map(|why| jobs::Hold {
-        classes: &classes,
-        why,
-    });
-    jobs::note_room(&app.pool, hold, fresh_for.as_secs_f64()).await?;
-    if let Some(why) = &why {
-        let limit = app.config.room_wait_secs;
-        let ended = jobs::end_held_waits(&app.pool, &classes, why, limit).await?;
-        if ended > 0 {
-            crate::metrics::room_waits("ended", ended);
-            tracing::warn!(jobs = ended, why, "verify jobs waited too long for room");
-        }
-    }
-    Ok(())
+    let qed_runs =
+        jobs::note_room(&app.pool, &classes, why.as_deref(), fresh_for.as_secs_f64()).await?;
+    Ok(why.is_some() && !qed_runs)
 }
 
 /// Measure the room once, within `read_timeout`, and send the job loops what `reading` makes of
@@ -679,7 +672,8 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        // A room of one is no hold: the queued jobs wait behind QED's own run and show nothing.
+        // A room of one keeps nothing back: the queued jobs wait behind QED's own run and show
+        // nothing.
         let ids: Vec<uuid::Uuid> = sqlx::query_scalar("select id from jobs where state = 'queued'")
             .fetch_all(&pool)
             .await
@@ -830,41 +824,110 @@ mod tests {
             .unwrap()
     }
 
-    /// The owner's review of 7 Dec 2026: with the quota full of something that is not a QED run,
-    /// no verify job is ever claimed, so no refusal ever ended a wait. The time such a job is held
-    /// back now counts, and the limit ends it as `wait_for_room` would, with no attempt used.
+    /// The owner's review of 7 Dec 2026, and round 5: a room of zero held by something that is not
+    /// a QED run keeps every verify job back. They show why, and no job ends for it however long it
+    /// lasts, so that a stuck quota cannot fault a backlog; an alert bounds it instead.
     #[tokio::test]
-    async fn a_room_held_by_something_else_ends_the_wait_at_the_limit() {
+    async fn a_room_held_by_something_else_shows_the_wait_and_ends_nothing() {
         let Some(pool) = crate::testing::pool().await else {
             eprintln!("DATABASE_URL not set; skipped");
             return;
         };
         let root = temp();
         let app = quoted_app(&pool, root.path(), full());
-        assert_eq!(app.config.room_wait_secs, 6 * 3600);
         let (_, a) = crate::testing::pair(&pool, "a").await;
         let (_, b) = crate::testing::pair(&pool, "b").await;
-        // Almost six hours held back already.
+        // Refused for almost six hours already.
         sqlx::query("update jobs set room_waited_secs = 6 * 3600 - 1")
             .execute(&pool)
             .await
             .unwrap();
         let running = Running::start(&app);
         tokio::time::sleep(Duration::from_millis(1000)).await;
+        let shown = jobs::room_wait_shown(&pool, a).await.unwrap();
         running.stop().await;
         for job in [a, b] {
-            let (state, attempts, _, candidate, reason) = job_and_candidate(&pool, job).await;
-            assert_eq!((state.as_str(), attempts), ("failed", 0));
-            assert_eq!(candidate, "fault");
+            let (state, attempts, waited, candidate, _) = job_and_candidate(&pool, job).await;
             assert_eq!(
-                reason,
-                format!("QED waited 6 hours for room in its cluster to run this: {NO_ROOM}")
+                (state.as_str(), attempts, waited),
+                ("queued", 0, 6 * 3600 - 1)
             );
+            assert_eq!(candidate, "queued");
         }
+        let why = shown.and_then(|s| s.why);
+        assert_eq!(
+            why,
+            Some(format!("waiting for room in QED's cluster: {NO_ROOM}"))
+        );
+    }
+
+    /// The alert's signal: no room and no QED verify job running. A running sweep or ingest job
+    /// holds no run's room, so it does not count as QED's; a running verify job does; and with
+    /// room, nothing is held.
+    #[tokio::test]
+    async fn the_room_counts_as_held_outside_qed_only_while_no_verify_job_runs() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = temp();
+        let app = quoted_app(&pool, root.path(), full());
+        let no_room = crate::room::Room {
+            runs: 0,
+            by_resource: [(
+                "persistentvolumeclaims".to_string(),
+                crate::room::ResourceRoom {
+                    hard: 1,
+                    left_behind: 1,
+                    need: 1,
+                    runs: 0,
+                },
+            )]
+            .into(),
+        };
+        let fresh = Duration::from_secs(25);
+        let (_, verify) = crate::testing::pair(&pool, "verify").await;
+        let sweep = jobs::enqueue(&pool, jobs::NewJob::new("sweep", serde_json::json!({})))
+            .await
+            .unwrap();
+        let run = |id: uuid::Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "update jobs set state = 'running', locked_by = 'w', attempts = 1,
+                            locked_at = now(), lease_expires_at = now() + interval '1 hour'
+                     where id = $1",
+                )
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        run(sweep).await;
+        assert!(
+            note_room(&app, Some(&no_room), fresh).await.unwrap(),
+            "a sweep is no run"
+        );
+        run(verify).await;
+        assert!(
+            !note_room(&app, Some(&no_room), fresh).await.unwrap(),
+            "a verify job is"
+        );
+        sqlx::query("update jobs set state = 'queued', locked_by = null where id = $1")
+            .bind(verify)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(note_room(&app, Some(&no_room), fresh).await.unwrap());
+        assert!(
+            !note_room(&app, None, fresh).await.unwrap(),
+            "no reading holds nothing"
+        );
     }
 
     /// When QED's own runs hold the room, the queued jobs are its backlog: they show the wait, and
-    /// it does not count toward the limit.
+    /// no time is counted for it.
     #[tokio::test]
     async fn a_room_held_by_qed_runs_shows_the_wait_and_ends_nothing() {
         let Some(pool) = crate::testing::pool().await else {
@@ -906,9 +969,8 @@ mod tests {
         );
     }
 
-    /// A job the room holds back says why it is queued while the hold lasts, and uses no attempt.
-    /// When no worker reads the room any more, the hold lapses: it shows nothing, and counts
-    /// nothing.
+    /// A job the room holds back says why it is queued while the reading lasts, and uses no
+    /// attempt. When no worker reads the room any more, the reading lapses and shows nothing.
     #[tokio::test]
     async fn a_job_held_back_by_a_room_of_zero_says_why() {
         let Some(pool) = crate::testing::pool().await else {
