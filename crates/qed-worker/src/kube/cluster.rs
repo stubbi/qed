@@ -21,6 +21,13 @@ pub struct Labelled {
     pub age: Duration,
 }
 
+/// How a Job's container ended, and the node its pod ran on when it was placed.
+#[derive(Debug, Clone, Default)]
+pub struct Ran {
+    pub outcome: Outcome,
+    pub node: Option<String>,
+}
+
 #[async_trait]
 pub trait Cluster: Send + Sync {
     /// Create the volume; one that exists already is fine.
@@ -28,13 +35,14 @@ pub trait Cluster: Send + Sync {
     /// Delete the volume; one that is gone already is fine.
     async fn delete_volume(&self, name: &str) -> anyhow::Result<()>;
     /// Create the Job, send its pod's log to `log` while it runs, wait at most `wait`, and return
-    /// how its container ended, from the API server. The Job and its pod are deleted afterwards.
+    /// how its container ended, from the API server, with the pod's node. The Job and its pod are
+    /// deleted afterwards.
     async fn run_job(
         &self,
         job: &Job,
         wait: Duration,
         log: &Sender<Vec<u8>>,
-    ) -> anyhow::Result<Outcome>;
+    ) -> anyhow::Result<Ran>;
     async fn delete_job(&self, name: &str) -> anyhow::Result<()>;
     /// Every Job and volume labelled with a run.
     async fn labelled(&self) -> anyhow::Result<Vec<Labelled>>;
@@ -492,7 +500,7 @@ impl Cluster for KubeCluster {
         job: &Job,
         wait: Duration,
         log: &Sender<Vec<u8>>,
-    ) -> anyhow::Result<Outcome> {
+    ) -> anyhow::Result<Ran> {
         let name = job
             .metadata
             .name
@@ -500,11 +508,20 @@ impl Cluster for KubeCluster {
             .ok_or_else(|| anyhow::anyhow!("a Job needs a name"))?;
         self.jobs.create(&PostParams::default(), job).await?;
         let out = self.wait(&name, wait, log).await;
+        // Read before the Job goes: its pod goes with it. Not knowing the node costs a later step
+        // a move of the volume, nothing more.
+        let node = match self.the_pod(&name).await {
+            Ok(pod) => pod.and_then(|p| p.spec).and_then(|s| s.node_name),
+            Err(_) => None,
+        };
         // A Job that cannot be deleted now expires by its TTL, and the reaper removes it too.
         if let Err(e) = self.delete_job(&name).await {
             tracing::warn!(job = %name, error = %e, "could not delete a finished Job");
         }
-        out
+        Ok(Ran {
+            outcome: out?,
+            node,
+        })
     }
 
     async fn delete_job(&self, name: &str) -> anyhow::Result<()> {

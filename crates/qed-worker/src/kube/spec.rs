@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use k8s_openapi::api::batch::v1::Job;
-use k8s_openapi::api::core::v1::PersistentVolumeClaim;
+use k8s_openapi::api::core::v1::{
+    Affinity, NodeAffinity, NodeSelectorRequirement, NodeSelectorTerm, PersistentVolumeClaim,
+    PreferredSchedulingTerm,
+};
 use qed_verify::local::{Command, Stage};
 use qed_verify::transfer::rel_under;
 use serde_json::{Value, json};
@@ -176,6 +179,35 @@ fn job(
             "template": {"metadata": {"labels": l}, "spec": pod},
         },
     }))?)
+}
+
+/// Prefer the node the run's volume was last attached to. A Hetzner volume attaches to one node at
+/// a time: a pod on another node waits for the volume to detach and attach again, about 30 to 60
+/// seconds each time. Preferred, not required: when that node is full or gone, the pod runs
+/// elsewhere and the volume follows it.
+pub fn prefer_node(job: &mut Job, node: &str) {
+    let Some(pod) = job.spec.as_mut().and_then(|s| s.template.spec.as_mut()) else {
+        return;
+    };
+    pod.affinity = Some(Affinity {
+        node_affinity: Some(NodeAffinity {
+            preferred_during_scheduling_ignored_during_execution: Some(vec![
+                PreferredSchedulingTerm {
+                    weight: 100,
+                    preference: NodeSelectorTerm {
+                        match_fields: Some(vec![NodeSelectorRequirement {
+                            key: "metadata.name".into(),
+                            operator: "In".into(),
+                            values: Some(vec![node.into()]),
+                        }]),
+                        ..Default::default()
+                    },
+                },
+            ]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
 }
 
 /// A mount of the run's volume in a step: its path in the container, the path on the volume

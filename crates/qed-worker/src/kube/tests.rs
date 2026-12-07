@@ -223,7 +223,7 @@ impl Cluster for FakeCluster {
         job: &Job,
         _wait: Duration,
         log: &Sender<Vec<u8>>,
-    ) -> anyhow::Result<Outcome> {
+    ) -> anyhow::Result<Ran> {
         self.jobs.lock().unwrap().push(job.clone());
         let j = Self::job_value(job);
         let pod = &j["spec"]["template"]["spec"];
@@ -249,9 +249,12 @@ impl Cluster for FakeCluster {
             );
         }
         let _ = log.send(text.into_bytes()).await;
-        Ok(Outcome {
-            exit_code: Some(code),
-            ..Default::default()
+        Ok(Ran {
+            outcome: Outcome {
+                exit_code: Some(code),
+                ..Default::default()
+            },
+            node: None,
         })
     }
     async fn delete_job(&self, name: &str) -> anyhow::Result<()> {
@@ -340,6 +343,107 @@ async fn run(exec: &KubeExecutor, cmd: Command) -> (Outcome, String) {
     };
     let (outcome, ()) = tokio::join!(exec.run(cmd, tx), drain);
     (outcome.unwrap(), String::from_utf8_lossy(&log).to_string())
+}
+
+/// Runs nothing: each Job succeeds, on the next node of `nodes` (`None`: the node is not known).
+struct PlacingCluster {
+    jobs: Mutex<Vec<Job>>,
+    nodes: Mutex<Vec<Option<&'static str>>>,
+}
+
+#[async_trait]
+impl Cluster for PlacingCluster {
+    async fn create_volume(&self, _pvc: &PersistentVolumeClaim) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn delete_volume(&self, _name: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn run_job(
+        &self,
+        job: &Job,
+        _wait: Duration,
+        _log: &Sender<Vec<u8>>,
+    ) -> anyhow::Result<Ran> {
+        self.jobs.lock().unwrap().push(job.clone());
+        let node = self.nodes.lock().unwrap().remove(0);
+        Ok(Ran {
+            outcome: Outcome {
+                exit_code: Some(0),
+                ..Default::default()
+            },
+            node: node.map(String::from),
+        })
+    }
+    async fn delete_job(&self, _name: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn labelled(&self) -> anyhow::Result<Vec<Labelled>> {
+        Ok(vec![])
+    }
+}
+
+/// The node a Job prefers, if any.
+fn preferred_node(job: &Job) -> Option<String> {
+    let v = serde_json::to_value(job).unwrap();
+    let a = &v["spec"]["template"]["spec"]["affinity"]["nodeAffinity"];
+    let terms = a["preferredDuringSchedulingIgnoredDuringExecution"].as_array()?;
+    assert_eq!(terms.len(), 1);
+    assert!(a["requiredDuringSchedulingIgnoredDuringExecution"].is_null());
+    let field = &terms[0]["preference"]["matchFields"][0];
+    assert_eq!(
+        (&field["key"], &field["operator"]),
+        (&"metadata.name".into(), &"In".into())
+    );
+    Some(field["values"][0].as_str()?.to_string())
+}
+
+/// A volume moves between nodes slowly, so each Job of a run prefers the node of the one before
+/// it, and follows the volume when a Job ran elsewhere.
+#[tokio::test]
+async fn a_run_prefers_the_node_its_volume_is_on() {
+    let root = tempfile::Builder::new()
+        .prefix("qed-kube-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let work = root.path().join("work");
+    let dir = work.join("qed-run-0f6b1d2e-6c7a-4e0c-9a51-2b3c4d5e6f70");
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    // The run moves to node-b on its third Job, and one Job's node is not known.
+    let placed = [
+        Some("node-a"),
+        None,
+        Some("node-b"),
+        Some("node-b"),
+        Some("node-b"),
+    ];
+    let cluster = Arc::new(PlacingCluster {
+        jobs: Mutex::new(vec![]),
+        nodes: Mutex::new(placed.repeat(4)),
+    });
+    let staging = Arc::new(MemoryStaging::default());
+    let exec = KubeExecutor::with(cluster.clone(), staging, spec::test_settings(&work)).unwrap();
+    for _ in 0..4 {
+        let c = Command {
+            argv: vec!["/bin/true".into()],
+            cwd: dir.join("in"),
+            ro: vec![dir.join("in")],
+            timeout: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let (o, _) = run(&exec, c).await;
+        assert_eq!(o.exit_code, Some(0));
+    }
+    let jobs = cluster.jobs.lock().unwrap();
+    assert!(jobs.len() >= 4, "{} Jobs", jobs.len());
+    let mut last_known: Option<&str> = None;
+    for (i, job) in jobs.iter().enumerate() {
+        assert_eq!(preferred_node(job).as_deref(), last_known, "Job {i}");
+        if let Some(n) = placed[i % placed.len()] {
+            last_known = Some(n);
+        }
+    }
+    assert_eq!(preferred_node(&jobs[3]).as_deref(), Some("node-b"));
 }
 
 #[tokio::test]
