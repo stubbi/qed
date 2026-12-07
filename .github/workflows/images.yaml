@@ -138,28 +138,67 @@ jobs:
           repositories: cloud
           permission-actions: write
 
-  publish:
-    name: Build, push, sign and attest
-    needs: [gate, preflight]
+  # Names the release once, so every image of it carries the same tag, and chooses its images. Each
+  # image is then built, signed and handed off on its own, so a small image does not wait for the
+  # verifier. Each publish job chooses again inside its concurrency group.
+  release:
+    name: Name the release and choose its images
+    needs: gate
     if: needs.gate.outputs.publish == 'true'
     runs-on: ubuntu-24.04
-    # The verify image is about 7 GB: building, pushing, scanning and attesting it takes most of this.
-    timeout-minutes: 150
-    # One release at a time, never cancelled. GitHub keeps one waiting job per group and replaces
-    # it with each newer one. The job checks again inside the group, so it publishes only what is
-    # still the tip and not handed off yet, and tags of later releases are later.
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # the last release recorded in image-handoff
+      deployments: read # the same
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      images: ${{ steps.images.outputs.images }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Name the release
+        id: release
+        env:
+          SHA: ${{ github.sha }}
+        run: echo "tag=main-$(date -u +%Y%m%d%H%M%S)-${SHA::7}" >>"$GITHUB_OUTPUT"
+
+      - name: Choose the images
+        id: images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          DEPLOY_WORKFLOW: images.yaml
+          DEPLOY_ENVIRONMENT: image-handoff
+        run: scripts/release-images.sh "$SHA"
+
+  publish-web:
+    name: Build, push, sign and attest web
+    needs: [gate, preflight, release]
+    if: needs.gate.outputs.publish == 'true' && contains(format(' {0} ', needs.release.outputs.images), ' web ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    # One release of this image at a time, never cancelled. GitHub keeps one waiting job per group
+    # and replaces it with each newer one. The job checks again inside the group, so it publishes
+    # only what is still the tip and not handed off yet, and tags of later releases are later.
     concurrency:
-      group: images-publish
+      group: images-publish-web
       cancel-in-progress: false
+    env:
+      IMAGE: web
     permissions:
       contents: read
       actions: read # the gate, again
       pull-requests: read # the gate, again
       deployments: read # the gate, again
-      packages: write # pushes ghcr.io/stubbi/qed-*, their signatures and attestations
+      packages: write # pushes ghcr.io/stubbi/qed-web, its signature and attestation
       id-token: write # keyless signing with this workflow's identity
     outputs:
-      tag: ${{ steps.release.outputs.tag }}
       digests: ${{ steps.publish.outputs.digests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -198,13 +237,6 @@ jobs:
             !**/*.md
         run: scripts/check-merged-pr.sh "$SHA"
 
-      - name: Name the release
-        id: release
-        if: steps.gate.outputs.publish == 'true'
-        env:
-          SHA: ${{ github.sha }}
-        run: echo "tag=main-$(date -u +%Y%m%d%H%M%S)-${SHA::7}" >>"$GITHUB_OUTPUT"
-
       - name: Choose the images
         id: images
         if: steps.gate.outputs.publish == 'true'
@@ -216,7 +248,7 @@ jobs:
         run: scripts/release-images.sh "$SHA"
 
       - name: Make room for the verify image
-        if: steps.gate.outputs.publish == 'true' && contains(steps.images.outputs.images, 'verify')
+        if: steps.gate.outputs.publish == 'true' && env.IMAGE == 'verify' && contains(steps.images.outputs.images, 'verify')
         run: scripts/free-runner-disk.sh
 
       - name: Install buildx, cosign and syft
@@ -235,38 +267,259 @@ jobs:
         run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
 
       # The digest that is smoke tested, signed and handed off is the one the registry holds.
-      - name: Build, push, smoke test, sign and attest each image
+      - name: Build, push, smoke test, sign and attest the image
         id: publish
         if: steps.gate.outputs.publish == 'true'
         env:
           SHA: ${{ github.sha }}
-          TAG: ${{ steps.release.outputs.tag }}
+          TAG: ${{ needs.release.outputs.tag }}
           RELEASE_IMAGES: ${{ steps.images.outputs.images }}
         run: |
           set -euo pipefail
           digests='{}'
           for name in $RELEASE_IMAGES; do
+            [[ "$name" == "$IMAGE" ]] || continue
             image="ghcr.io/stubbi/qed-$name"
             digest="$(scripts/build-image.sh "$name" "$SHA" "$TAG" push)"
             scripts/smoke-image.sh "$name" "$image@$digest" "$SHA" "$TAG"
             scripts/sign-image.sh "$image@$digest" "$SHA"
             digests="$(jq -c --arg name "$name" --arg digest "$digest" '. + {($name): $digest}' <<<"$digests")"
             echo "Pushed, signed and attested \`$image:$TAG@$digest\`." >>"$GITHUB_STEP_SUMMARY"
-            # The next image needs the disk this one's build and pull took.
-            docker buildx prune --all --force >/dev/null
-            docker image rm "$image@$digest" >/dev/null
           done
           echo "digests=$digests" >>"$GITHUB_OUTPUT"
 
-  # The environment `production` admits main only and
-  # holds the key of the dispatch App, installed on stubbi/cloud alone with Actions write
-  # (docs/deployment.md, "Owner steps"). Nothing from the repository runs here.
-  hand-off:
-    name: Hand the images to stubbi/cloud
-    needs: publish
-    if: github.ref == 'refs/heads/main' && needs.publish.outputs.digests != ''
+  publish-worker:
+    name: Build, push, sign and attest worker
+    needs: [gate, preflight, release]
+    if: needs.gate.outputs.publish == 'true' && contains(format(' {0} ', needs.release.outputs.images), ' worker ')
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 40
+    # One release of this image at a time, never cancelled. GitHub keeps one waiting job per group
+    # and replaces it with each newer one. The job checks again inside the group, so it publishes
+    # only what is still the tip and not handed off yet, and tags of later releases are later.
+    concurrency:
+      group: images-publish-worker
+      cancel-in-progress: false
+    env:
+      IMAGE: worker
+    permissions:
+      contents: read
+      actions: read # the gate, again
+      pull-requests: read # the gate, again
+      deployments: read # the gate, again
+      packages: write # pushes ghcr.io/stubbi/qed-worker, its signature and attestation
+      id-token: write # keyless signing with this workflow's identity
+    outputs:
+      digests: ${{ steps.publish.outputs.digests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Check again inside the concurrency group
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          DEPLOY_WORKFLOW: images.yaml
+          DEPLOY_ENVIRONMENT: image-handoff
+          DEPLOY_PATHS: |
+            Cargo.toml
+            Cargo.lock
+            crates/**
+            migrations/**
+            web/**
+            .sqlx/**
+            deploy/**
+            .dockerignore
+            .github/workflows/images.yaml
+            scripts/build-image.sh
+            scripts/smoke-image.sh
+            scripts/sign-image.sh
+            scripts/install-ci-tools.sh
+            scripts/check-merged-pr.sh
+            scripts/release-images.sh
+            scripts/paths.sh
+            scripts/workflow-runs.sh
+            scripts/free-runner-disk.sh
+            !**/*.md
+        run: scripts/check-merged-pr.sh "$SHA"
+
+      - name: Choose the images
+        id: images
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          DEPLOY_WORKFLOW: images.yaml
+          DEPLOY_ENVIRONMENT: image-handoff
+        run: scripts/release-images.sh "$SHA"
+
+      - name: Make room for the verify image
+        if: steps.gate.outputs.publish == 'true' && env.IMAGE == 'verify' && contains(steps.images.outputs.images, 'verify')
+        run: scripts/free-runner-disk.sh
+
+      - name: Install buildx, cosign and syft
+        if: steps.gate.outputs.publish == 'true'
+        run: scripts/install-ci-tools.sh buildx cosign syft
+
+      # workflow_run receives read-only cache access. Import the layers main CI saved.
+      - name: Expose the job's cache runtime
+        if: steps.gate.outputs.publish == 'true'
+        uses: ./.github/actions/build-runtime # zizmor: ignore[self-repository] actionlint 1.7.12 rejects $/; checkout is the exact run SHA and no action file is changed.
+
+      - name: Log in to ghcr.io
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+
+      # The digest that is smoke tested, signed and handed off is the one the registry holds.
+      - name: Build, push, smoke test, sign and attest the image
+        id: publish
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          SHA: ${{ github.sha }}
+          TAG: ${{ needs.release.outputs.tag }}
+          RELEASE_IMAGES: ${{ steps.images.outputs.images }}
+        run: |
+          set -euo pipefail
+          digests='{}'
+          for name in $RELEASE_IMAGES; do
+            [[ "$name" == "$IMAGE" ]] || continue
+            image="ghcr.io/stubbi/qed-$name"
+            digest="$(scripts/build-image.sh "$name" "$SHA" "$TAG" push)"
+            scripts/smoke-image.sh "$name" "$image@$digest" "$SHA" "$TAG"
+            scripts/sign-image.sh "$image@$digest" "$SHA"
+            digests="$(jq -c --arg name "$name" --arg digest "$digest" '. + {($name): $digest}' <<<"$digests")"
+            echo "Pushed, signed and attested \`$image:$TAG@$digest\`." >>"$GITHUB_STEP_SUMMARY"
+          done
+          echo "digests=$digests" >>"$GITHUB_OUTPUT"
+
+  publish-verify:
+    name: Build, push, sign and attest verify
+    needs: [gate, preflight, release]
+    if: needs.gate.outputs.publish == 'true' && contains(format(' {0} ', needs.release.outputs.images), ' verify ')
+    runs-on: ubuntu-24.04
+    # The verify image is about 7 GB: building, pushing, scanning and attesting it takes most of this.
+    timeout-minutes: 150
+    # One release of this image at a time, never cancelled. GitHub keeps one waiting job per group
+    # and replaces it with each newer one. The job checks again inside the group, so it publishes
+    # only what is still the tip and not handed off yet, and tags of later releases are later.
+    concurrency:
+      group: images-publish-verify
+      cancel-in-progress: false
+    env:
+      IMAGE: verify
+    permissions:
+      contents: read
+      actions: read # the gate, again
+      pull-requests: read # the gate, again
+      deployments: read # the gate, again
+      packages: write # pushes ghcr.io/stubbi/qed-verify, its signature and attestation
+      id-token: write # keyless signing with this workflow's identity
+    outputs:
+      digests: ${{ steps.publish.outputs.digests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Check again inside the concurrency group
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          DEPLOY_WORKFLOW: images.yaml
+          DEPLOY_ENVIRONMENT: image-handoff
+          DEPLOY_PATHS: |
+            Cargo.toml
+            Cargo.lock
+            crates/**
+            migrations/**
+            web/**
+            .sqlx/**
+            deploy/**
+            .dockerignore
+            .github/workflows/images.yaml
+            scripts/build-image.sh
+            scripts/smoke-image.sh
+            scripts/sign-image.sh
+            scripts/install-ci-tools.sh
+            scripts/check-merged-pr.sh
+            scripts/release-images.sh
+            scripts/paths.sh
+            scripts/workflow-runs.sh
+            scripts/free-runner-disk.sh
+            !**/*.md
+        run: scripts/check-merged-pr.sh "$SHA"
+
+      - name: Choose the images
+        id: images
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          DEPLOY_WORKFLOW: images.yaml
+          DEPLOY_ENVIRONMENT: image-handoff
+        run: scripts/release-images.sh "$SHA"
+
+      - name: Make room for the verify image
+        if: steps.gate.outputs.publish == 'true' && env.IMAGE == 'verify' && contains(steps.images.outputs.images, 'verify')
+        run: scripts/free-runner-disk.sh
+
+      - name: Install buildx, cosign and syft
+        if: steps.gate.outputs.publish == 'true'
+        run: scripts/install-ci-tools.sh buildx cosign syft
+
+      # workflow_run receives read-only cache access. Import the layers main CI saved.
+      - name: Expose the job's cache runtime
+        if: steps.gate.outputs.publish == 'true'
+        uses: ./.github/actions/build-runtime # zizmor: ignore[self-repository] actionlint 1.7.12 rejects $/; checkout is the exact run SHA and no action file is changed.
+
+      - name: Log in to ghcr.io
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+
+      # The digest that is smoke tested, signed and handed off is the one the registry holds.
+      - name: Build, push, smoke test, sign and attest the image
+        id: publish
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          SHA: ${{ github.sha }}
+          TAG: ${{ needs.release.outputs.tag }}
+          RELEASE_IMAGES: ${{ steps.images.outputs.images }}
+        run: |
+          set -euo pipefail
+          digests='{}'
+          for name in $RELEASE_IMAGES; do
+            [[ "$name" == "$IMAGE" ]] || continue
+            image="ghcr.io/stubbi/qed-$name"
+            digest="$(scripts/build-image.sh "$name" "$SHA" "$TAG" push)"
+            scripts/smoke-image.sh "$name" "$image@$digest" "$SHA" "$TAG"
+            scripts/sign-image.sh "$image@$digest" "$SHA"
+            digests="$(jq -c --arg name "$name" --arg digest "$digest" '. + {($name): $digest}' <<<"$digests")"
+            echo "Pushed, signed and attested \`$image:$TAG@$digest\`." >>"$GITHUB_STEP_SUMMARY"
+          done
+          echo "digests=$digests" >>"$GITHUB_OUTPUT"
+
+  # The environment `production` admits main only and holds the key of the dispatch App, installed
+  # on stubbi/cloud alone with Actions write (docs/deployment.md, "Owner steps"). Nothing from the
+  # repository runs here. Stubbi/cloud hands off each image in a group of its own.
+  hand-off-web:
+    name: Hand web to stubbi/cloud
+    needs: [release, publish-web]
+    if: github.ref == 'refs/heads/main' && needs.publish-web.outputs.digests != '' && needs.publish-web.outputs.digests != '{}'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     environment: production
     permissions: {}
     steps:
@@ -281,11 +534,137 @@ jobs:
 
       # The dispatch carries no trust: stubbi/cloud pins a digest only after cosign verified that
       # this workflow signed it on main.
-      - name: Confirm Cloud Image hand-off for each image
+      - name: Confirm Cloud Image hand-off
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
-          TAG: ${{ needs.publish.outputs.tag }}
-          DIGESTS: ${{ needs.publish.outputs.digests }}
+          TAG: ${{ needs.release.outputs.tag }}
+          DIGESTS: ${{ needs.publish-web.outputs.digests }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^main-[0-9]{14}-[0-9a-f]{7}$ ]]
+          for name in $(jq -r 'keys[]' <<<"$DIGESTS"); do
+            [[ "$name" =~ ^[a-z]+$ ]]
+            digest="$(jq -er --arg name "$name" '.[$name]' <<<"$DIGESTS")"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            run_id="$(gh api --method POST repos/stubbi/cloud/actions/workflows/image-handoff.yaml/dispatches \
+              -f ref=main \
+              -F return_run_details=true \
+              -f 'inputs[app]=qed' \
+              -f "inputs[image]=ghcr.io/stubbi/qed-$name" \
+              -f "inputs[digest]=$digest" \
+              -f "inputs[tag]=$TAG" --jq .workflow_run_id)"
+            [[ "$run_id" =~ ^[1-9][0-9]*$ ]]
+            run_url="https://github.com/stubbi/cloud/actions/runs/$run_id"
+            printf 'Cloud hand-off for %s [%s](%s).\n' "ghcr.io/stubbi/qed-$name:$TAG@$digest" "$run_id" "$run_url" >>"$GITHUB_STEP_SUMMARY"
+
+            # Cloud serializes hand-offs. Wait for this run before starting the next one.
+            deadline=$((SECONDS + 960))
+            result=timed-out
+            while (( SECONDS < deadline )); do
+              if run="$(gh api "repos/stubbi/cloud/actions/runs/$run_id")" &&
+                [[ "$(jq -r '.status' <<<"$run")" == completed ]]; then
+                result="$(jq -er '.conclusion' <<<"$run")"
+                break
+              fi
+              sleep 15
+            done
+            if [[ "$result" != success ]]; then
+              echo "::error::Cloud hand-off $run_id for $name ended with $result: $run_url"
+              exit 1
+            fi
+          done
+
+  # The environment `production` admits main only and holds the key of the dispatch App, installed
+  # on stubbi/cloud alone with Actions write (docs/deployment.md, "Owner steps"). Nothing from the
+  # repository runs here. Stubbi/cloud hands off each image in a group of its own.
+  hand-off-worker:
+    name: Hand worker to stubbi/cloud
+    needs: [release, publish-worker]
+    if: github.ref == 'refs/heads/main' && needs.publish-worker.outputs.digests != '' && needs.publish-worker.outputs.digests != '{}'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: production
+    permissions: {}
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: token
+        with:
+          app-id: ${{ vars.DISPATCH_APP_ID }}
+          private-key: ${{ secrets.DISPATCH_APP_PRIVATE_KEY }}
+          owner: stubbi
+          repositories: cloud
+          permission-actions: write
+
+      # The dispatch carries no trust: stubbi/cloud pins a digest only after cosign verified that
+      # this workflow signed it on main.
+      - name: Confirm Cloud Image hand-off
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+          DIGESTS: ${{ needs.publish-worker.outputs.digests }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^main-[0-9]{14}-[0-9a-f]{7}$ ]]
+          for name in $(jq -r 'keys[]' <<<"$DIGESTS"); do
+            [[ "$name" =~ ^[a-z]+$ ]]
+            digest="$(jq -er --arg name "$name" '.[$name]' <<<"$DIGESTS")"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            run_id="$(gh api --method POST repos/stubbi/cloud/actions/workflows/image-handoff.yaml/dispatches \
+              -f ref=main \
+              -F return_run_details=true \
+              -f 'inputs[app]=qed' \
+              -f "inputs[image]=ghcr.io/stubbi/qed-$name" \
+              -f "inputs[digest]=$digest" \
+              -f "inputs[tag]=$TAG" --jq .workflow_run_id)"
+            [[ "$run_id" =~ ^[1-9][0-9]*$ ]]
+            run_url="https://github.com/stubbi/cloud/actions/runs/$run_id"
+            printf 'Cloud hand-off for %s [%s](%s).\n' "ghcr.io/stubbi/qed-$name:$TAG@$digest" "$run_id" "$run_url" >>"$GITHUB_STEP_SUMMARY"
+
+            # Cloud serializes hand-offs. Wait for this run before starting the next one.
+            deadline=$((SECONDS + 960))
+            result=timed-out
+            while (( SECONDS < deadline )); do
+              if run="$(gh api "repos/stubbi/cloud/actions/runs/$run_id")" &&
+                [[ "$(jq -r '.status' <<<"$run")" == completed ]]; then
+                result="$(jq -er '.conclusion' <<<"$run")"
+                break
+              fi
+              sleep 15
+            done
+            if [[ "$result" != success ]]; then
+              echo "::error::Cloud hand-off $run_id for $name ended with $result: $run_url"
+              exit 1
+            fi
+          done
+
+  # The environment `production` admits main only and holds the key of the dispatch App, installed
+  # on stubbi/cloud alone with Actions write (docs/deployment.md, "Owner steps"). Nothing from the
+  # repository runs here. Stubbi/cloud hands off each image in a group of its own.
+  hand-off-verify:
+    name: Hand verify to stubbi/cloud
+    needs: [release, publish-verify]
+    if: github.ref == 'refs/heads/main' && needs.publish-verify.outputs.digests != '' && needs.publish-verify.outputs.digests != '{}'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: production
+    permissions: {}
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: token
+        with:
+          app-id: ${{ vars.DISPATCH_APP_ID }}
+          private-key: ${{ secrets.DISPATCH_APP_PRIVATE_KEY }}
+          owner: stubbi
+          repositories: cloud
+          permission-actions: write
+
+      # The dispatch carries no trust: stubbi/cloud pins a digest only after cosign verified that
+      # this workflow signed it on main.
+      - name: Confirm Cloud Image hand-off
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+          DIGESTS: ${{ needs.publish-verify.outputs.digests }}
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^main-[0-9]{14}-[0-9a-f]{7}$ ]]
@@ -324,8 +703,16 @@ jobs:
   # Read by the next run's gate and by the Production check (scripts/record-deploy.sh).
   record:
     name: Record the release
-    needs: [publish, hand-off]
-    if: always() && needs.publish.outputs.tag != ''
+    needs: [release, publish-web, publish-worker, publish-verify, hand-off-web, hand-off-worker, hand-off-verify]
+    # A release that published or tried to, or that chose no image. A publish job whose second gate
+    # found the release done already, or main moved on, publishes nothing and records nothing.
+    if: >-
+      always() && needs.release.outputs.tag != '' && (needs.release.outputs.images == '' ||
+      contains(needs.*.result, 'failure') ||
+      contains(needs.*.result, 'cancelled') ||
+      (needs.publish-web.outputs.digests != '' && needs.publish-web.outputs.digests != '{}') ||
+      (needs.publish-worker.outputs.digests != '' && needs.publish-worker.outputs.digests != '{}') ||
+      (needs.publish-verify.outputs.digests != '' && needs.publish-verify.outputs.digests != '{}'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -342,5 +729,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DEPLOY_ENVIRONMENT: image-handoff
           SHA: ${{ github.sha }}
-          STATE: ${{ needs.publish.result == 'success' && needs.hand-off.result == 'success' && 'success' || 'failure' }}
+          # Every image the release chose was published and handed off; an image it did not choose
+          # skipped both.
+          STATE: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && 'success' || 'failure' }}
         run: scripts/record-deploy.sh "$SHA" "$STATE"

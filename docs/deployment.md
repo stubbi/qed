@@ -11,11 +11,14 @@ The deployment repository pins each image by digest.
 2. Once review and checks are complete, mark the pull request ready and add the
    `ship` label. The merge train reads checks from the current pull request head.
 3. CI runs again on `main`. Images waits for that exact commit to pass and checks
-   the dispatch installation's permission before building, testing and signing a release.
-4. The release sends each signed image to the deployment repository. The receiving
-   workflow checks the signature, tag, and digest before opening a pin pull request.
-   QED waits for each receiving workflow to succeed before it records the release
-   as complete. The release summary links the receiver runs.
+   the dispatch installation's permission. It names the release once, chooses its
+   images, and builds, tests and signs each image in a job of its own, in parallel.
+   Each image has its own queue, `images-publish-<image>`, so a web release does not
+   wait for a verifier build.
+4. Each signed image goes to the deployment repository as soon as its job ends. The
+   receiving workflow checks the signature, tag, and digest before opening a pin pull
+   request. QED waits for every receiving workflow to succeed before it records the
+   release as complete. The release summary links the receiver runs.
 5. CI checks the proposed pins, and the deployment repository applies approved pins.
    The production check compares the live version with the completed release.
 

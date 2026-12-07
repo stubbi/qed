@@ -125,7 +125,8 @@ class RuntimeAction(unittest.TestCase):
 
 class WorkflowCache(unittest.TestCase):
     def test_runtime_action_comes_from_the_exact_run_checkout(self):
-        for file, job_name in (("ci", "image"), ("images", "publish")):
+        images = yaml.safe_load((ROOT / ".github/workflows/images.yaml").read_text())["env"]["IMAGES"].split()
+        for file, job_name in (("ci", "image"), *(("images", f"publish-{n}") for n in images)):
             workflow = yaml.safe_load((ROOT / f".github/workflows/{file}.yaml").read_text())
             steps = workflow["jobs"][job_name]["steps"]
             checkout = next(s for s in steps if s.get("uses", "").startswith("actions/checkout@"))
