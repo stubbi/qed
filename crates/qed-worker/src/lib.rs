@@ -7,6 +7,7 @@ pub mod declared;
 pub mod ingest;
 pub mod kube;
 pub mod metrics;
+pub mod modules;
 pub mod pisa;
 pub mod signer;
 pub mod sweep;

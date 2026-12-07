@@ -9,12 +9,14 @@ use qed_core::db::registry::CandidateInput;
 use qed_core::db::{jobs, record, registry, runs};
 use qed_core::run::{StepKind, StepRecord};
 use qed_verify::pipeline::{self, Context, Observer, RunOutput};
+use qed_verify::reuse::{self, Stored};
 use qed_verify::spec::Spec;
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::app::App;
+use crate::modules::DbModules;
 
 /// Writes a run's progress to `run_steps` and `run_log_chunks` as it happens.
 pub struct DbObserver {
@@ -287,6 +289,10 @@ async fn run_created(
         run: run_id,
         seq: Default::default(),
     };
+    let registry = match input_candidate(job) {
+        Some(candidate) => Some(DbModules::for_candidate(&app.pool, candidate).await?),
+        None => None,
+    };
     let ctx = Context {
         env,
         reference,
@@ -300,6 +306,9 @@ async fn run_created(
         operated_by: "qed".into(),
         keep_exports_up_to: app.config.keep_exports_up_to,
         limits: Default::default(),
+        modules: registry
+            .as_ref()
+            .map(|r| r as &dyn qed_verify::reuse::ModuleRegistry),
     };
     let started = std::time::Instant::now();
     let out = match spec {
@@ -309,6 +318,11 @@ async fn run_created(
     };
     hb.abort();
     app.executor.finish(&work).await;
+    // The compiled modules a later run may reuse, from the run's directory before it goes.
+    let stored = match &out {
+        Ok(o) => reuse::store_built(app.blobs.as_ref(), &work, &o.attestation).await,
+        Err(_) => Vec::new(),
+    };
     let _ = std::fs::remove_dir_all(&work);
     let out = out?;
     if lost.load(Ordering::SeqCst) {
@@ -333,6 +347,7 @@ async fn run_created(
         &out.ancestry,
     )
     .await?;
+    let recorded_modules = record_modules(&mut tx, recorded.verification_id, att, &stored).await;
     let finished = if att.claim.result == qed_core::run::RunResult::Fault {
         jobs::retry_fault(&mut *tx, job.id, &app.config.worker_id, &att.claim.reason).await?
     } else {
@@ -347,7 +362,49 @@ async fn run_created(
     }
     tx.commit().await?;
     crate::metrics::run_finished(att.claim.result.as_str(), started.elapsed().as_secs_f64());
+    crate::modules::count_outcomes(att);
+    if recorded_modules > 0 {
+        let visibility = match registry.as_ref().and_then(DbModules::viewer) {
+            Some(_) => "private",
+            None => "public",
+        };
+        crate::metrics::modules_recorded(visibility, recorded_modules);
+    }
     tracing::info!(candidate = %external_id, run = %run_id, result = att.claim.result.as_str(), seq = recorded.log_entry.seq,
         attestation = %att.attestation_sha256, "recorded");
     Ok(())
+}
+
+/// The candidate a verify job names.
+fn input_candidate(job: &jobs::Job) -> Option<Uuid> {
+    job.payload["candidate"].as_str()?.parse().ok()
+}
+
+/// Record the modules a run built, in the transaction that records its verdict, inside a savepoint:
+/// a record that cannot be written is left out and never keeps the verdict from being recorded.
+async fn record_modules(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    verification: Uuid,
+    att: &qed_core::attestation::Attestation,
+    stored: &[Stored],
+) -> u64 {
+    if stored.is_empty() {
+        return 0;
+    }
+    let status = qed_core::module::status(att);
+    let modules = crate::modules::new_modules(stored);
+    let result = async {
+        let mut sp = sqlx::Connection::begin(&mut **tx).await?;
+        let n = qed_core::db::modules::record(&mut sp, verification, status, &modules).await?;
+        sp.commit().await?;
+        Ok::<u64, anyhow::Error>(n)
+    }
+    .await;
+    match result {
+        Ok(n) => n,
+        Err(error) => {
+            tracing::warn!(%verification, %error, "the run's compiled modules could not be recorded");
+            0
+        }
+    }
 }

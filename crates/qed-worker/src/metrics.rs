@@ -122,6 +122,32 @@ static OLDEST_UNANCHORED_AT: LazyLock<IntGauge> = LazyLock::new(|| {
     )
 });
 
+static MODULES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register(
+        IntCounterVec::new(
+            Opts::new(
+                "qed_module_reuse_total",
+                "Challenge modules a run looked up in the verified-module registry, by outcome: \
+                 reused, built (no record), refused (a record the run did not use) or error",
+            ),
+            &["outcome"],
+        )
+        .expect("valid metric"),
+    )
+});
+static MODULES_RECORDED: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register(
+        IntCounterVec::new(
+            Opts::new(
+                "qed_modules_recorded_total",
+                "Compiled modules recorded in the verified-module registry, by visibility",
+            ),
+            &["visibility"],
+        )
+        .expect("valid metric"),
+    )
+});
+
 /// Define every metric. Called once at start-up, so that a bad definition stops the worker there
 /// rather than at its first run.
 pub fn init() {
@@ -135,6 +161,17 @@ pub fn init() {
     LazyLock::force(&HEAD_SIGNED_AT);
     LazyLock::force(&OLDEST_UNSIGNED_AT);
     LazyLock::force(&OLDEST_UNANCHORED_AT);
+    LazyLock::force(&MODULES);
+    LazyLock::force(&MODULES_RECORDED);
+}
+
+/// The outcome of one challenge module's lookup: `reused`, `built`, `refused` or `error`.
+pub fn module_lookup(outcome: &str) {
+    MODULES.with_label_values(&[outcome]).inc();
+}
+
+pub fn modules_recorded(visibility: &str, n: u64) {
+    MODULES_RECORDED.with_label_values(&[visibility]).inc_by(n);
 }
 
 pub fn run_finished(result: &str, secs: f64) {
@@ -220,6 +257,8 @@ mod tests {
     #[tokio::test]
     async fn metrics_render() {
         super::run_finished("pass", 12.0);
+        super::module_lookup("reused");
+        super::modules_recorded("public", 2);
         let sampled_at = 1_767_456_010;
         {
             let _guard = super::lock_snapshot();
@@ -241,6 +280,8 @@ mod tests {
         }
         let text = super::render();
         assert!(text.contains("qed_runs_total{result=\"pass\"} 1"));
+        assert!(text.contains("qed_module_reuse_total{outcome=\"reused\"} 1"));
+        assert!(text.contains("qed_modules_recorded_total{visibility=\"public\"} 2"));
         assert!(text.contains("qed_log_head_seq 3"));
         assert!(text.contains("qed_log_head_signed_timestamp_seconds 1767456000"));
         assert!(text.contains("qed_log_oldest_unsigned_timestamp_seconds 1767456005"));

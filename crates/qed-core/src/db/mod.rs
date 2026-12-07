@@ -12,6 +12,7 @@ pub mod jobs;
 pub mod learn;
 pub mod log;
 pub mod lookup;
+pub mod modules;
 pub mod native;
 pub mod native_graph;
 pub mod record;

@@ -1,0 +1,40 @@
+-- Verified modules: compiled Lean modules that a QED run built and every counted kernel of that
+-- run replayed, found by a key over what went into the build (docs/decisions/0023-reusable-modules.md).
+-- Additive: one new table. The compiled bytes are in the blob store under compiled_sha256.
+--
+-- A row is evidence derived from a sealed verification: the worker appends it in the transaction
+-- that records the verification, and nobody but the owner changes or removes it.
+create table verified_modules (
+    key                 text not null check (key ~ '^[0-9a-f]{64}$'),
+    environment_id      text not null references environments(id),
+    module              text not null check (length(module) between 1 and 512),
+    source_sha256       text not null check (source_sha256 ~ '^[0-9a-f]{64}$'),
+    lean_sha256         text not null check (lean_sha256 ~ '^[0-9a-f]{64}$'),
+    -- The compiled SHA-256 of each module the run sealed before this one, in build order.
+    imports             text[] not null default '{}' check (cardinality(imports) <= 64),
+    compiled_sha256     text not null check (compiled_sha256 ~ '^[0-9a-f]{64}$'),
+    compiled_bytes      bigint not null check (compiled_bytes between 1 and 67108864),
+    -- The verification whose build step compiled it, and that step's name.
+    verification_id     uuid not null references verifications(id),
+    attestation_sha256  text not null check (attestation_sha256 ~ '^[0-9a-f]{64}$'),
+    step                text not null,
+    -- verified: the run's counted kernels met the listing rule; unchecked: they took a library as
+    -- given or were too few (crates/qed-core/src/module.rs, `status`).
+    status              text not null check (status in ('verified', 'unchecked')),
+    -- A private verification's record is seen only by the identity that requested it.
+    visibility          text not null check (visibility in ('public', 'private')),
+    owner_id            uuid references identities(id),
+    created_at          timestamptz not null default now(),
+    check ((visibility = 'public') = (owner_id is null))
+);
+
+-- One public record per key (no owner), and one private record per key and owner: the first one
+-- recorded stays. A lookup by key reads this index's rows of that key.
+create unique index verified_modules_key on verified_modules (key, owner_id) nulls not distinct;
+-- POST /api/v1/modules/find without lean_sha256: the inputs other than the compiler.
+create index verified_modules_inputs on verified_modules (environment_id, source_sha256, module);
+create index verified_modules_verification on verified_modules (verification_id);
+
+-- The worker appends; it never changes or removes a record (0401_access_roles.sql gave it every
+-- verb on later tables by default).
+revoke update, delete on verified_modules from qed_worker_access;

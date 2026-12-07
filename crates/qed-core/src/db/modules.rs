@@ -1,0 +1,537 @@
+//! The verified-module registry (ADR 0023): what the worker records from a run, and the one lookup
+//! that the API, MCP and the worker's own runs read through.
+//!
+//! A record is seen by everyone when its verification is public, and only by the identity that
+//! requested it when the verification is private. A lookup that finds nothing it may see answers
+//! as if there were nothing, so a private record's existence does not leak.
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sqlx::{FromRow, PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+use crate::module::{KeyInputs, MAX_COMPILED_BYTES};
+
+/// A verified module as a reader sees it, with the verification behind it.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct VerifiedModule {
+    pub key: String,
+    pub environment_id: String,
+    pub module: String,
+    pub source_sha256: String,
+    pub lean_sha256: String,
+    pub imports: Vec<String>,
+    pub compiled_sha256: String,
+    pub compiled_bytes: i64,
+    pub verification_id: Uuid,
+    pub attestation_sha256: String,
+    pub step: String,
+    pub status: String,
+    pub visibility: String,
+    /// The result of the verification that recorded it. Its counted kernels accepted the module
+    /// whatever the result: a run can fail on the solution after its kernels accepted the
+    /// statement modules.
+    pub verification_result: String,
+    /// When the run behind it finished.
+    pub verified_at: DateTime<Utc>,
+    pub recorded_at: DateTime<Utc>,
+}
+
+/// What a lookup asks for: a key, or the inputs a key is made from. Without `lean_sha256`, inputs
+/// match a record of any `lean` build of the environment, the newest first.
+#[derive(Debug, Clone)]
+pub enum Lookup<'a> {
+    Key(&'a str),
+    Inputs {
+        environment: &'a str,
+        module: &'a str,
+        source_sha256: &'a str,
+        imports: &'a [String],
+        lean_sha256: Option<&'a str>,
+    },
+}
+
+const COLUMNS: &str =
+    "m.key, m.environment_id, m.module, m.source_sha256, m.lean_sha256, m.imports,
+     m.compiled_sha256, m.compiled_bytes, m.verification_id, m.attestation_sha256, m.step, m.status,
+     m.visibility, v.result as verification_result, v.finished_at as verified_at,
+     m.created_at as recorded_at
+     from verified_modules m join verifications v on v.id = m.verification_id";
+
+/// The record `lookup` names that `viewer` may see: a public one first, else the viewer's own
+/// private one. `viewer` is the identity of a verification client, or `None` for everyone else.
+pub async fn find(
+    pool: &PgPool,
+    lookup: &Lookup<'_>,
+    viewer: Option<Uuid>,
+) -> Result<Option<VerifiedModule>, sqlx::Error> {
+    match lookup {
+        Lookup::Key(key) => by_key(pool, key, viewer).await,
+        Lookup::Inputs {
+            environment,
+            module,
+            source_sha256,
+            imports,
+            lean_sha256: Some(lean),
+        } => {
+            let key = KeyInputs {
+                environment: environment.to_string(),
+                lean_sha256: lean.to_string(),
+                module: module.to_string(),
+                source_sha256: source_sha256.to_string(),
+                imports: imports.to_vec(),
+            }
+            .key();
+            by_key(pool, &key, viewer).await
+        }
+        Lookup::Inputs {
+            environment,
+            module,
+            source_sha256,
+            imports,
+            lean_sha256: None,
+        } => {
+            sqlx::query_as(&format!(
+                "select {COLUMNS}
+                 where m.environment_id = $1 and m.source_sha256 = $2 and m.module = $3
+                   and m.imports = $4 and (m.owner_id is null or m.owner_id = $5)
+                 order by m.owner_id is not null, m.created_at desc limit 1"
+            ))
+            .bind(environment)
+            .bind(source_sha256)
+            .bind(module)
+            .bind(imports)
+            .bind(viewer)
+            .fetch_optional(pool)
+            .await
+        }
+    }
+}
+
+async fn by_key(
+    pool: &PgPool,
+    key: &str,
+    viewer: Option<Uuid>,
+) -> Result<Option<VerifiedModule>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "select {COLUMNS}
+         where m.key = $1 and (m.owner_id is null or m.owner_id = $2)
+         order by m.owner_id is not null, m.created_at limit 1"
+    ))
+    .bind(key)
+    .bind(viewer)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The sealed attestation of a verification, as recorded.
+pub async fn attestation(
+    pool: &PgPool,
+    verification_id: Uuid,
+) -> Result<Option<Value>, sqlx::Error> {
+    sqlx::query_scalar("select attestation from verifications where id = $1")
+        .bind(verification_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// A module a run built, to record.
+#[derive(Debug, Clone)]
+pub struct NewModule {
+    pub inputs: KeyInputs,
+    pub compiled_sha256: String,
+    pub compiled_bytes: u64,
+    /// The build step that compiled it.
+    pub step: String,
+}
+
+/// Record the modules a run built, in the transaction that records its verification. The record
+/// takes the verification's visibility, and a private one the owner of its candidate. A key that
+/// already has a record the same reader sees keeps the first one. Returns how many were added.
+pub async fn record(
+    tx: &mut Transaction<'_, Postgres>,
+    verification_id: Uuid,
+    status: &str,
+    modules: &[NewModule],
+) -> anyhow::Result<u64> {
+    let modules: Vec<&NewModule> = modules
+        .iter()
+        .filter(|m| {
+            m.inputs.problem().is_none()
+                && crate::module::is_sha256(&m.compiled_sha256)
+                && (1..=MAX_COMPILED_BYTES).contains(&m.compiled_bytes)
+        })
+        .collect();
+    if modules.is_empty() {
+        return Ok(0);
+    }
+    let col = |f: &dyn Fn(&NewModule) -> String| modules.iter().map(|m| f(m)).collect::<Vec<_>>();
+    let keys = col(&|m| m.inputs.key());
+    let environments = col(&|m| m.inputs.environment.clone());
+    let names = col(&|m| m.inputs.module.clone());
+    let sources = col(&|m| m.inputs.source_sha256.clone());
+    let leans = col(&|m| m.inputs.lean_sha256.clone());
+    let imports: Vec<Value> = modules
+        .iter()
+        .map(|m| serde_json::json!(m.inputs.imports))
+        .collect();
+    let compiled = col(&|m| m.compiled_sha256.clone());
+    let bytes: Vec<i64> = modules.iter().map(|m| m.compiled_bytes as i64).collect();
+    let steps = col(&|m| m.step.clone());
+    let added = sqlx::query(
+        "insert into verified_modules (key, environment_id, module, source_sha256, lean_sha256,
+             imports, compiled_sha256, compiled_bytes, verification_id, attestation_sha256, step,
+             status, visibility, owner_id)
+         select u.key, v.environment_id, u.module, u.source, u.lean,
+                array(select jsonb_array_elements_text(u.imports)), u.compiled, u.bytes, v.id,
+                v.attestation_sha256, u.step, $2, v.visibility,
+                case when v.visibility = 'private' then c.owner_id end
+         from verifications v
+         left join candidates c on c.id = v.candidate_id
+         cross join unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
+                           $8::jsonb[], $9::text[], $10::bigint[], $11::text[])
+              as u(key, environment, module, source, lean, imports, compiled, bytes, step)
+         where v.id = $1 and v.runner = 'qed' and u.environment = v.environment_id
+           and (v.visibility = 'public' or c.owner_id is not null)
+         on conflict do nothing",
+    )
+    .bind(verification_id)
+    .bind(status)
+    .bind(&keys)
+    .bind(&environments)
+    .bind(&names)
+    .bind(&sources)
+    .bind(&leans)
+    .bind(&imports)
+    .bind(&compiled)
+    .bind(&bytes)
+    .bind(&steps)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(added)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testdb;
+    use super::*;
+
+    const LEAN: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const SRC: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OLEAN: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const OTHER: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    const ENV: &str = "v4.33.1-fc-9097e2f9";
+
+    fn new_module(module: &str, compiled: &str) -> NewModule {
+        NewModule {
+            inputs: KeyInputs {
+                environment: ENV.into(),
+                lean_sha256: LEAN.into(),
+                module: module.into(),
+                source_sha256: SRC.into(),
+                imports: vec![],
+            },
+            compiled_sha256: compiled.into(),
+            compiled_bytes: 1234,
+            step: format!("build:challenge:{module}"),
+        }
+    }
+
+    async fn identity(pool: &PgPool, handle: &str) -> Uuid {
+        sqlx::query_scalar(
+            "insert into identities (kind, handle, display_name) values ('agent', $1, $1) returning id",
+        )
+        .bind(handle)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// A verification of a candidate with `visibility`, owned by `owner`.
+    async fn verification(pool: &PgPool, n: u32, visibility: &str, owner: Option<Uuid>) -> Uuid {
+        sqlx::query(
+            "insert into sources (id, name, kind) values ('s', 's', 'library') on conflict do nothing",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into environments (id, toolchain) values ($1, 'leanprover/lean4:v4.33.1')
+             on conflict do nothing",
+        )
+        .bind(ENV)
+        .execute(pool)
+        .await
+        .unwrap();
+        let candidate: Uuid = sqlx::query_scalar(
+            "insert into candidates (source_id, external_id, kind, visibility, owner_id)
+             values ('s', $1, 'pair', $2, $3) returning id",
+        )
+        .bind(format!("c{n}"))
+        .bind(visibility)
+        .bind(owner)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        sqlx::query_scalar(
+            "insert into verifications (candidate_id, environment_id, verifier_version, started_at,
+                 finished_at, result, attestation, attestation_sha256, visibility)
+             values ($1, $2, 'test', now(), now(), 'pass', '{}', $3, $4) returning id",
+        )
+        .bind(candidate)
+        .bind(ENV)
+        .bind(format!("{n:064x}"))
+        .bind(visibility)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn record_one(pool: &PgPool, vid: Uuid, m: &NewModule) -> u64 {
+        let mut tx = pool.begin().await.unwrap();
+        let n = record(&mut tx, vid, "verified", std::slice::from_ref(m))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        n
+    }
+
+    #[tokio::test]
+    async fn a_public_record_is_found_by_key_and_by_its_inputs() {
+        let Some(pool) = testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let vid = verification(&pool, 1, "public", None).await;
+        let m = new_module("Statements.A", OLEAN);
+        assert_eq!(record_one(&pool, vid, &m).await, 1);
+        let key = m.inputs.key();
+        let found = find(&pool, &Lookup::Key(&key), None)
+            .await
+            .unwrap()
+            .expect("found by key");
+        assert_eq!(found.compiled_sha256, OLEAN);
+        assert_eq!(found.compiled_bytes, 1234);
+        assert_eq!(found.verification_id, vid);
+        assert_eq!(found.attestation_sha256, format!("{:064x}", 1));
+        assert_eq!(found.visibility, "public");
+        assert_eq!(found.status, "verified");
+        assert_eq!(found.verification_result, "pass");
+        for lean in [Some(LEAN), None] {
+            let by_inputs = find(
+                &pool,
+                &Lookup::Inputs {
+                    environment: ENV,
+                    module: "Statements.A",
+                    source_sha256: SRC,
+                    imports: &[],
+                    lean_sha256: lean,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(by_inputs.as_ref(), Some(&found), "lean {lean:?}");
+        }
+        let other_imports = [OLEAN.to_string()];
+        let miss = find(
+            &pool,
+            &Lookup::Inputs {
+                environment: ENV,
+                module: "Statements.A",
+                source_sha256: SRC,
+                imports: &other_imports,
+                lean_sha256: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(miss, None, "other imports are another module");
+    }
+
+    /// The first record of a key stays; a later run with another compiled module adds nothing.
+    #[tokio::test]
+    async fn the_first_record_of_a_key_stays() {
+        let Some(pool) = testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let first = verification(&pool, 1, "public", None).await;
+        let second = verification(&pool, 2, "public", None).await;
+        assert_eq!(
+            record_one(&pool, first, &new_module("Statements.A", OLEAN)).await,
+            1
+        );
+        assert_eq!(
+            record_one(&pool, second, &new_module("Statements.A", OTHER)).await,
+            0
+        );
+        let key = new_module("Statements.A", OLEAN).inputs.key();
+        let found = find(&pool, &Lookup::Key(&key), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (found.verification_id, found.compiled_sha256.as_str()),
+            (first, OLEAN)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_private_record_is_seen_only_by_its_owner() {
+        let Some(pool) = testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let alice = identity(&pool, "agent:alice").await;
+        let bob = identity(&pool, "agent:bob").await;
+        let vid = verification(&pool, 1, "private", Some(alice)).await;
+        let m = new_module("Private.A", OLEAN);
+        assert_eq!(record_one(&pool, vid, &m).await, 1);
+        let key = m.inputs.key();
+        let seen = |viewer| {
+            let pool = pool.clone();
+            let key = key.clone();
+            async move { find(&pool, &Lookup::Key(&key), viewer).await.unwrap() }
+        };
+        let own = seen(Some(alice)).await.expect("its owner sees it");
+        assert_eq!(own.visibility, "private");
+        assert_eq!(seen(None).await, None, "the public does not");
+        assert_eq!(seen(Some(bob)).await, None, "another client does not");
+        let by_inputs = find(
+            &pool,
+            &Lookup::Inputs {
+                environment: ENV,
+                module: "Private.A",
+                source_sha256: SRC,
+                imports: &[],
+                lean_sha256: None,
+            },
+            Some(bob),
+        )
+        .await
+        .unwrap();
+        assert_eq!(by_inputs, None, "nor through its inputs");
+
+        // Bob's own private run of the same module gets a record of its own, and a public run
+        // a public one, which everyone then finds first.
+        let bobs = verification(&pool, 2, "private", Some(bob)).await;
+        assert_eq!(record_one(&pool, bobs, &m).await, 1);
+        assert_eq!(seen(Some(bob)).await.unwrap().verification_id, bobs);
+        assert_eq!(seen(Some(alice)).await.unwrap().verification_id, vid);
+        let public = verification(&pool, 3, "public", None).await;
+        assert_eq!(record_one(&pool, public, &m).await, 1);
+        for viewer in [None, Some(alice), Some(bob)] {
+            let f = seen(viewer).await.unwrap();
+            assert_eq!(
+                (f.verification_id, f.visibility.as_str()),
+                (public, "public")
+            );
+        }
+    }
+
+    /// A private verification without an owner records nothing: no one could see the record.
+    #[tokio::test]
+    async fn a_private_record_needs_an_owner() {
+        let Some(pool) = testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let vid = verification(&pool, 1, "private", None).await;
+        assert_eq!(
+            record_one(&pool, vid, &new_module("Private.B", OLEAN)).await,
+            0
+        );
+    }
+
+    /// The worker's role appends records and cannot change them; the site's only reads them.
+    #[tokio::test]
+    async fn records_are_appended_by_the_worker_and_read_by_the_site() {
+        let Some(pool) = testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let vid = verification(&pool, 1, "public", None).await;
+        let worker = super::super::roles::as_role(&pool, "qed_worker_access").await;
+        let m = new_module("Statements.A", OLEAN);
+        assert_eq!(record_one(&worker, vid, &m).await, 1);
+        let web = super::super::roles::as_role(&pool, "qed_web_access").await;
+        let key = m.inputs.key();
+        assert!(
+            find(&web, &Lookup::Key(&key), None)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        for (p, sql) in [
+            (&worker, "update verified_modules set status = 'unchecked'"),
+            (&worker, "delete from verified_modules"),
+            (&web, "delete from verified_modules"),
+        ] {
+            let e = sqlx::query(sql).execute(p).await.unwrap_err();
+            let code = e
+                .as_database_error()
+                .and_then(|d| d.code())
+                .map(|c| c.to_string());
+            assert_eq!(code.as_deref(), Some("42501"), "{sql}");
+        }
+    }
+
+    /// A lookup by key reads the key's index, not the table, at millions of rows.
+    #[tokio::test]
+    async fn a_lookup_by_key_uses_its_index() {
+        let Some(pool) = testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let vid = verification(&pool, 1, "public", None).await;
+        sqlx::query(
+            "insert into verified_modules (key, environment_id, module, source_sha256, lean_sha256,
+                 compiled_sha256, compiled_bytes, verification_id, attestation_sha256, step, status,
+                 visibility)
+             select encode(sha256(i::text::bytea), 'hex'), $1, 'M' || i, $2, $2, $2, 1, $3, $2,
+                    'build:challenge:M', 'verified', 'public'
+             from generate_series(1, 20000) i",
+        )
+        .bind(ENV)
+        .bind(SRC)
+        .bind(vid)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("analyze verified_modules")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for sql in [
+            format!(
+                "explain select {COLUMNS} where m.key = $1 and (m.owner_id is null or m.owner_id = $2)
+                 order by m.owner_id is not null, m.created_at limit 1"
+            ),
+            format!(
+                "explain select {COLUMNS}
+                 where m.environment_id = $1 and m.source_sha256 = $2 and m.module = $3
+                   and m.imports = $4 and (m.owner_id is null or m.owner_id = $5)
+                 order by m.owner_id is not null, m.created_at desc limit 1"
+            ),
+        ] {
+            let q = sqlx::query_scalar::<_, String>(&sql);
+            let q = if sql.contains("m.key = $1") {
+                q.bind(SRC).bind(None::<Uuid>)
+            } else {
+                q.bind(ENV)
+                    .bind(SRC)
+                    .bind("M1")
+                    .bind(Vec::<String>::new())
+                    .bind(None::<Uuid>)
+            };
+            let plan = q.fetch_all(&pool).await.unwrap().join("\n");
+            assert!(
+                plan.contains("Index") && !plan.contains("Seq Scan on verified_modules"),
+                "{plan}"
+            );
+        }
+    }
+}
