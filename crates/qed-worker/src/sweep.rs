@@ -1,8 +1,8 @@
 //! Re-verification sweeps: when an environment changes (a new Lean or Mathlib release, a new kernel
 //! profile), and a random sample every day, candidates are verified again. Candidates whose last
-//! run ended in a fault, which is no verdict, are tried again every six hours. A sweep enqueues
-//! verify jobs; their runs are new verifications beside the old ones, and nothing earlier is
-//! changed. Housekeeping schedules them ([`schedule`]).
+//! run ended in a fault, which is no verdict, are tried again every six hours and when a new worker
+//! or verifier starts. A sweep enqueues verify jobs; their runs are new verifications beside the
+//! old ones, and nothing earlier is changed. Housekeeping schedules them ([`schedule`]).
 
 use qed_core::db::jobs::{self, NewJob};
 use qed_core::db::registry::CandidateInput;
@@ -245,10 +245,48 @@ pub async fn schedule(app: &App) -> anyhow::Result<usize> {
     j.priority = 300;
     n += usize::from(jobs::enqueue_new(&app.pool, j).await?.1);
     let slot = chrono::Utc::now().timestamp() / FAULT_RETRY_SECS;
-    let mut j = NewJob::new("sweep", json!({"reason": "faults"}));
-    j.idempotency_key = Some(format!("sweep:faults:{slot}"));
-    j.cost_class = "S";
-    j.priority = 300;
-    n += usize::from(jobs::enqueue_new(&app.pool, j).await?.1);
+    // Also once for each new worker or verifier: a fix for a fault usually arrives as one, and
+    // its candidates should not wait for the next six-hour slot.
+    let deployed = deploy_key(
+        qed_core::build::BuildInfo::current().commit,
+        &app.config.verify_image,
+    );
+    for key in [format!("sweep:faults:{slot}"), deployed] {
+        let mut j = NewJob::new("sweep", json!({"reason": "faults"}));
+        j.idempotency_key = Some(key);
+        j.cost_class = "S";
+        j.priority = 300;
+        n += usize::from(jobs::enqueue_new(&app.pool, j).await?.1);
+    }
     Ok(n)
+}
+
+/// The fault sweep's key for one deployment: the worker's commit and the verifier image it runs.
+fn deploy_key(commit: Option<&str>, verify_image: &str) -> String {
+    let both = format!("{}|{verify_image}", commit.unwrap_or("development"));
+    let digest = qed_core::sha256_hex(both.as_bytes());
+    format!("sweep:faults:deploy:{}", &digest[..16])
+}
+
+#[cfg(test)]
+mod deploy_tests {
+    use super::deploy_key;
+
+    #[test]
+    fn a_new_worker_or_verifier_retries_faults_once() {
+        let a = deploy_key(Some("aaa"), "ghcr.io/stubbi/qed-verify@sha256:1");
+        assert_eq!(
+            a,
+            deploy_key(Some("aaa"), "ghcr.io/stubbi/qed-verify@sha256:1")
+        );
+        assert_ne!(
+            a,
+            deploy_key(Some("bbb"), "ghcr.io/stubbi/qed-verify@sha256:1")
+        );
+        assert_ne!(
+            a,
+            deploy_key(Some("aaa"), "ghcr.io/stubbi/qed-verify@sha256:2")
+        );
+        assert!(a.starts_with("sweep:faults:deploy:") && a.len() == 36);
+    }
 }
