@@ -178,12 +178,40 @@ class Actions(unittest.TestCase):
                 self.assertEqual((file, name), ("cli-release.yaml", "publish"))
 
     def test_only_publish_jobs_can_sign_and_push(self):
-        publishers = {("images.yaml", f"publish-{n}") for n in IMAGES}
+        publishers = {("images.yaml", f"publish-{n}") for n in IMAGES} | {("library-images.yaml", "publish")}
         for file, name, job in jobs():
             if job["permissions"].get("packages") == "write":
                 self.assertIn((file, name), publishers)
             if job["permissions"].get("id-token") == "write":
                 self.assertIn((file, name), publishers | {("cli-release.yaml", "publish")})
+
+    def test_library_publishes_only_from_reviewed_main_and_a_signed_verifier(self):
+        workflow = WORKFLOWS["library-images.yaml"]
+        self.assertEqual(set(on(workflow)), {"workflow_dispatch"})
+        self.assertEqual(set(workflow["jobs"]), {"publish"})
+        publish = workflow["jobs"]["publish"]
+        self.assertTrue(only_on_main(publish["if"]))
+        self.assertIn("github.event_name == 'workflow_dispatch'", publish["if"])
+        self.assertIn("github.repository == 'stubbi/qed'", publish["if"])
+        self.assertEqual(publish["runs-on"], "ubuntu-24.04")
+        self.assertEqual(publish["permissions"], {
+            "contents": "read", "actions": "read", "pull-requests": "read",
+            "deployments": "read", "packages": "write", "id-token": "write",
+        })
+        checkout, gate, *later = steps(publish)
+        self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
+        self.assertIn("scripts/check-merged-pr.sh", gate["run"])
+        self.assertEqual(set(json.loads(gate["env"]["REQUIRED_JOBS"])), ci_job_names())
+        self.assertTrue(all(step["if"] == "steps.gate.outputs.publish == 'true'" for step in later))
+        build = later[-1]["run"]
+        self.assertLess(build.index("scripts/build-library-image.sh"), build.index("scripts/sign-library-image.sh"))
+        script = (ROOT / "scripts/build-library-image.sh").read_text()
+        self.assertLess(script.index("cosign verify"), script.index("docker buildx build"))
+        self.assertIn("ghcr\\.io/stubbi/qed-verify@sha256:[0-9a-f]{64}", script)
+        self.assertIn(IDENTITY, script)
+        sign = (ROOT / "scripts/sign-library-image.sh").read_text()
+        self.assertIn("https://github.com/stubbi/qed/.github/workflows/library-images.yaml@refs/heads/main", sign)
+        self.assertIn('--certificate-github-workflow-sha "$commit"', sign)
 
     def test_cli_publishes_only_from_a_reviewed_main_dispatch(self):
         workflow = WORKFLOWS["cli-release.yaml"]
@@ -464,7 +492,7 @@ class Publishing(unittest.TestCase):
             self.assertIn('"${expected[@]}"', verify)
 
     def test_every_image_is_built_by_ci_and_published(self):
-        dockerfiles = {p.parent.name for p in (ROOT / "deploy").glob("*/Dockerfile")}
+        dockerfiles = {p.parent.name for p in (ROOT / "deploy").glob("*/Dockerfile")} - {"environment"}
         self.assertEqual(set(self.workflow["env"]["IMAGES"].split()), dockerfiles)
         self.assertEqual(set(WORKFLOWS["ci.yaml"]["jobs"]["image"]["strategy"]["matrix"]["image"]), dockerfiles)
         smoke = (ROOT / "scripts" / "smoke-image.sh").read_text()
@@ -582,7 +610,8 @@ class Publishing(unittest.TestCase):
 
 
 class Dockerfiles(unittest.TestCase):
-    files = sorted((ROOT / "deploy").glob("*/Dockerfile"))
+    # The data-only library is built and signed in its separate workflow.
+    files = sorted(p for p in (ROOT / "deploy").glob("*/Dockerfile") if p.parent.name != "environment")
 
     def test_bases_are_pinned_by_digest(self):
         for path in self.files:
@@ -596,6 +625,16 @@ class Dockerfiles(unittest.TestCase):
                     if base not in stages:
                         self.assertRegex(base, r"@sha256:[0-9a-f]{64}$", f"{path}: {line}")
                     stages.add(stage)
+
+    def test_library_image_builds_offline_and_contains_no_runtime(self):
+        path = ROOT / "deploy/environment/Dockerfile"
+        text = path.read_text()
+        self.assertRegex(text.splitlines()[0], r"^# syntax=docker/dockerfile:[0-9.]+@sha256:[0-9a-f]{64}$")
+        self.assertIn("FROM ${QED_VERIFY_IMAGE} AS library", text)
+        self.assertLess(text.index("RUN /bin/sh /recipe/fetch.sh"), text.index("RUN --network=none /bin/sh /recipe/build.sh"))
+        final = text[text.index("FROM scratch"):]
+        self.assertNotRegex(final, r"(?m)^(RUN|ENTRYPOINT|CMD|ADD) ")
+        self.assertIn("COPY --from=library /opt/env/", final)
 
     def test_the_image_runs_as_uid_65532_on_a_base_without_a_shell(self):
         for path in self.files:
