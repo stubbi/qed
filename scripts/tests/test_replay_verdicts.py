@@ -39,6 +39,7 @@ modules=""
 for a in "$@"; do case "$a" in -*) ;; *) modules="$modules $a" ;; esac; done
 several=no
 [ "$(echo $modules | wc -w)" -gt 1 ] && several=yes
+first=$(echo $modules | cut -d ' ' -f 1)
 count=0
 for m in $modules; do
   file=""
@@ -92,10 +93,18 @@ SILENT = checker(show=":")
 UNNAMED_IN_ONE_PROCESS = checker(
     hook='[ "$several" = yes ] && [ "$bad" = yes ] && exit 1'
 )
+# Fails, given one module, without saying what.
+UNNAMED_ALONE = checker(hook='[ "$several" = no ] && [ "$bad" = yes ] && exit 1')
+# Accepts the forged QedR only when it comes first of several modules: no case lists it so, and
+# only the reversed run of `QedC1 QedR` gives that order.
+ACCEPTS_IN_THE_REVERSED_ORDER = checker(
+    hook='[ "$several" = yes ] && [ "$first" = QedR ] && [ "$m" = QedR ] && bad=no'
+)
 FAILS_EVERYTHING = checker(hook="bad=yes")
 PASSES_EVERYTHING = checker(hook="bad=no")
 
-# Every case the comparison must run, in order: the expectation and the modules.
+# Every case the comparison must run, in order: the expectation and the modules. Each case of
+# several modules also runs in the reverse order.
 CASES = [
     ("ok", "QedC1"),
     ("ok", "QedC1 QedC2"),
@@ -103,7 +112,6 @@ CASES = [
     ("ok", "QedC1 QedC2 QedC3 QedC4"),
     ("ok", "QedC1 QedC2 QedC3 QedC4 QedC5"),
     ("ok", "QedC1 QedC2 QedC3 QedC4 QedC5 QedC6"),
-    ("ok", "QedC6 QedC5 QedC4 QedC3 QedC2 QedC1"),
     ("ok", "QedD0 QedD1 QedD2 QedD3"),
     ("ok", "QedU1 QedU2 QedU3"),
     ("ok", "QedK1 QedK2"),
@@ -112,10 +120,16 @@ CASES = [
     ("fails", "QedC1 QedBad QedC2"),
     ("fails", "QedOnBad QedBad"),
     ("fails", "QedT2 QedT1"),
-    ("fails", "QedU3 QedO1"),
+    ("fails", "QedT1 QedOnT2"),
+    ("fails", "QedO1 QedU3"),
     ("fails", "QedR"),
     ("fails", "QedC1 QedR"),
     ("same", "QedP0 QedC1"),
+]
+RUNS = [
+    run
+    for _, modules in CASES
+    for run in ([modules] if " " not in modules else [modules, " ".join(reversed(modules.split()))])
 ]
 
 
@@ -142,7 +156,7 @@ class SameVerdicts(unittest.TestCase):
             run = compare(program, program)
             self.assertEqual(run.returncode, 0, run.stderr)
             ran = [line.split(": ")[1] for line in run.stdout.splitlines() if line.startswith("same-verdicts: ")]
-            self.assertEqual(ran, [modules for _, modules in CASES])
+            self.assertEqual(ran, RUNS)
 
     def test_every_case_has_its_expectation(self):
         text = SCRIPT.read_text()
@@ -185,6 +199,16 @@ class SameVerdicts(unittest.TestCase):
         run = compare(AGREEING, UNNAMED_IN_ONE_PROCESS)
         self.assertNotEqual(run.returncode, 0, run.stdout)
         self.assertIn("QedC1 QedBad QedC2 (QedBad.t): ours did not name QedBad.t", run.stderr)
+
+    def test_an_upstream_that_fails_without_naming_the_problem_does_not_pass(self):
+        run = compare(UNNAMED_ALONE, UNNAMED_ALONE)
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn("QedBad (QedBad.t): upstream did not name QedBad.t", run.stderr)
+
+    def test_a_program_wrong_only_in_the_reversed_order_does_not_pass(self):
+        run = compare(AGREEING, ACCEPTS_IN_THE_REVERSED_ORDER)
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn("QedR QedC1 (QedDup.x): the exit codes differ", run.stderr)
 
     def test_programs_that_fail_every_run_do_not_pass(self):
         run = compare(FAILS_EVERYTHING, FAILS_EVERYTHING)

@@ -7,10 +7,14 @@
 #
 # Run with the toolchain's `lean` on PATH. It compiles the modules in fixtures/ (QedX and QedY into
 # a library directory, the rest into a run directory), rewrites four of them with Forge.lean, and
-# for each case below runs:
+# for each case below runs, with the modules in the order given and, for several, in the reverse
+# order:
 # - upstream, one process per module, one after another, stopping at the first that fails (the
 #   loop QED ran before ADR 0026);
 # - ours, one process with every module.
+# Both programs replay a process's modules in the reverse of the order given (`targetModules` is
+# built with `List.insert`, which puts a new module first). A module's environment could only take
+# something from a module replayed before it in the same process, so each case runs in both orders.
 # The exit codes must be the same, and must say what the case expects: `ok` (0) or `fails` (not 0,
 # and both outputs name the constant or module that fails), or `same` (the two programs disagree
 # on it, so only the comparison counts). A case that passes must replay the same modules in both,
@@ -27,7 +31,7 @@ mkdir -p "$tmp/lib" "$tmp/run"
 export LEAN_PATH="$tmp/lib:$tmp/run"
 for m in lib/QedX lib/QedY run/QedR run/QedC1 run/QedC2 run/QedC3 run/QedC4 run/QedC5 run/QedC6 \
   run/QedD0 run/QedD1 run/QedD2 run/QedD3 run/QedU1 run/QedU2 run/QedU3 run/QedK1 run/QedK2 \
-  run/QedL1 run/QedT1 run/QedT2 run/QedBad run/QedOnBad run/QedO1 run/QedP0; do
+  run/QedL1 run/QedT1 run/QedT2 run/QedOnT2 run/QedBad run/QedOnBad run/QedO1 run/QedP0; do
   lean -R "$here/fixtures" -o "$tmp/$m.olean" "$here/fixtures/${m#*/}.lean"
 done
 forge() {
@@ -58,6 +62,16 @@ check() {
   want=$1
   what=$2
   shift 2
+  compare "$@"
+  if [ "$#" -gt 1 ]; then
+    reversed=""
+    for m in "$@"; do reversed="$m $reversed"; done
+    # shellcheck disable=SC2086 # module names have no spaces
+    compare $reversed
+  fi
+}
+
+compare() {
   mods="$*"
   old=""
   old_status=0
@@ -95,7 +109,6 @@ check ok "a chain of three" QedC1 QedC2 QedC3
 check ok "a chain of four" QedC1 QedC2 QedC3 QedC4
 check ok "a chain of five" QedC1 QedC2 QedC3 QedC4 QedC5
 check ok "a chain of six" QedC1 QedC2 QedC3 QedC4 QedC5 QedC6
-check ok "a chain of six, last first" QedC6 QedC5 QedC4 QedC3 QedC2 QedC1
 check ok "a diamond" QedD0 QedD1 QedD2 QedD3
 check ok "unconnected modules with other imports" QedU1 QedU2 QedU3
 check ok "one name in two unconnected modules" QedK1 QedK2
@@ -104,7 +117,8 @@ check fails QedBad.t QedBad
 check fails QedBad.t QedC1 QedBad QedC2
 check fails QedBad.t QedOnBad QedBad
 check fails QedTwice.same QedT2 QedT1
-check fails QedO1.w QedU3 QedO1
+check fails QedTwice.same QedT1 QedOnT2
+check fails QedO1.w QedO1 QedU3
 check fails QedDup.x QedR
 check fails QedDup.x QedC1 QedR
 check same "no imports" QedP0 QedC1
