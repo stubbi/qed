@@ -832,8 +832,9 @@ candidates, 16 log entries, all fixtures).
   policy; no Job has run on a cluster. It needs cloud change 1 and a published verify image. A
   project's build directory is copied back to the worker whole; projects whose dependencies and
   outputs exceed `QED_VERIFY_MAX_OUTPUT_BYTES` fault until their environment provides them. The
-  worker's memory (512Mi) has not been measured with a project's exports; the describe file is
-  bounded (round 1, SEC-03), the parsed export is not. The `tools` hashes of an
+  worker's memory was measured with a pair's exports on 7 Dec 2026: 512Mi was OOMKilled, and a
+  Formal Conjectures pair's two exports peak at 229 MiB parsed, so runs read exports one at a time
+  (`EXPORT_READS`). The describe file is bounded (round 1, SEC-03), the parsed export is not. The `tools` hashes of an
   attestation are read from the worker's own disk, where the toolchains are not; the worker image
   or the environment files need them.
 - **The verifier image** is in `NOT_PUBLISHED` (scripts/tests/test_pipeline.py) until it joins the

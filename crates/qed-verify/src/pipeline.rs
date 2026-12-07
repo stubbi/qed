@@ -797,14 +797,16 @@ fn open_export(path: &Path) -> Result<std::fs::File, String> {
     Ok(f)
 }
 
-/// The trusted side reads and parses exports, and stores them, one run at a time. One Formal
-/// Conjectures pair's two exports took 163 to 180 MiB each parsed, and keeping an export reads
-/// the whole file; a worker runs several runs at once (`QED_CLASSES`) in a fixed memory limit, and
-/// 512Mi was not enough for one pair. The steps that run in pods do not wait for this.
+/// The trusted side reads and parses exports, and stores them, one run at a time. Parsing one
+/// Formal Conjectures pair's two exports (70 and 83 MB) peaked at 229 MiB in the release build,
+/// and keeping an export reads the whole file. A worker runs several runs at once
+/// (`QED_CLASSES`) in a fixed memory limit, and 512Mi was OOMKilled during such pairs. The steps
+/// that run in pods do not wait for this.
 static EXPORT_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 /// Proof that the holder has its turn at [`EXPORT_READS`]. Reading, restricting and keeping an
-/// export take one, so a path that reads exports without waiting its turn does not compile.
+/// export take one, so a caller has to ask [`export_reads`] for its turn. Only tests in this
+/// module make one without a permit.
 struct ExportReads {
     /// Released when the holder drops its turn.
     _permit: Option<tokio::sync::SemaphorePermit<'static>>,
