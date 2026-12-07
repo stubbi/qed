@@ -69,7 +69,10 @@ begin
     -- heads, anchors and its public key. Every insert is `on conflict do nothing`: no update.
     foreach t in array array['_sqlx_migrations', 'log_entries', 'log_heads', 'log_head_anchors',
                              'signing_keys'] loop
-        execute format('grant select on %s.%I to qed_signer_access', s, t);
+        -- `_sqlx_migrations` is missing where the files are applied without sqlx, as some tests do.
+        if to_regclass(format('%s.%I', s, t)) is not null then
+            execute format('grant select on %s.%I to qed_signer_access', s, t);
+        end if;
     end loop;
     foreach t in array array['log_heads', 'log_head_anchors', 'signing_keys'] loop
         execute format('grant insert on %s.%I to qed_signer_access', s, t);
