@@ -139,7 +139,8 @@ static WAITING_FOR_ROOM: LazyLock<IntGauge> = LazyLock::new(|| {
     register(
         IntGauge::new(
             "qed_jobs_waiting_for_room",
-            "Queued jobs whose last run the cluster had no room for",
+            "Queued jobs that wait for room: put back by a refusal, or held back while the \
+             quotas leave room for no run",
         )
         .expect("valid metric"),
     )
@@ -148,8 +149,9 @@ static LONGEST_WAIT_FOR_ROOM: LazyLock<IntGauge> = LazyLock::new(|| {
     register(
         IntGauge::new(
             "qed_jobs_waiting_for_room_longest_seconds",
-            "The longest wait for room of those jobs, in seconds: the time refusals took, \
-             never the time a job spent queued behind others",
+            "The longest wait for room of those jobs as the limit counts it, in seconds: \
+             refused time, and time held back while no QED run held the room; never the time \
+             a job spent queued behind others",
         )
         .expect("valid metric"),
     )

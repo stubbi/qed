@@ -358,19 +358,21 @@ async fn room_loop(
                 "a run needs more than the quota allows; no verify job is leased");
         }
         too_big = now_too_big;
-        if let Err(error) = hold_back(&app, measured.as_ref()).await {
+        // A hold stays current a little past the next reading, and lapses without it.
+        if let Err(error) = hold_back(&app, measured.as_ref(), every.mul_f64(2.5)).await {
             tracing::warn!(error = %format!("{error:#}"), "marking the jobs held back for room failed");
         }
     }
 }
 
-/// When the quotas leave room for no run, mark the verify jobs that wait for it, and end those that
-/// have waited too long while no QED run held the room (`jobs::hold_for_room`). Otherwise stop
-/// counting held time.
-async fn hold_back(app: &App, measured: Option<&crate::room::Room>) -> anyhow::Result<()> {
-    let Some(room) = measured.filter(|r| r.runs == 0) else {
-        return jobs::stop_holding_for_room(&app.pool).await;
-    };
+/// Record what the room loop read (`jobs::note_room`): a hold while the quotas leave room for no
+/// run, kept current for `fresh_for`, or its end. During a hold, end the jobs it kept back too long
+/// while no QED run held the room (`jobs::end_held_waits`).
+async fn hold_back(
+    app: &App,
+    measured: Option<&crate::room::Room>,
+    fresh_for: Duration,
+) -> anyhow::Result<()> {
     let classes: Vec<String> = app
         .config
         .classes
@@ -378,18 +380,21 @@ async fn hold_back(app: &App, measured: Option<&crate::room::Room>) -> anyhow::R
         .filter(|(_, slots)| **slots > 0)
         .map(|(class, _)| class.clone())
         .collect();
-    let why = crate::room::no_room_why(room);
-    let held = jobs::hold_for_room(&app.pool, &classes, &why, app.config.room_wait_secs).await?;
-    if held.waiting > 0 {
-        tracing::info!(jobs = held.waiting, why, "verify jobs wait for room");
-    }
-    if held.ended > 0 {
-        crate::metrics::room_waits("ended", held.ended);
-        tracing::warn!(
-            jobs = held.ended,
-            why,
-            "verify jobs waited too long for room"
-        );
+    let why = measured
+        .filter(|r| r.runs == 0)
+        .map(crate::room::no_room_why);
+    let hold = why.as_deref().map(|why| jobs::Hold {
+        classes: &classes,
+        why,
+    });
+    jobs::note_room(&app.pool, hold, fresh_for.as_secs_f64()).await?;
+    if let Some(why) = &why {
+        let limit = app.config.room_wait_secs;
+        let ended = jobs::end_held_waits(&app.pool, &classes, why, limit).await?;
+        if ended > 0 {
+            crate::metrics::room_waits("ended", ended);
+            tracing::warn!(jobs = ended, why, "verify jobs waited too long for room");
+        }
     }
     Ok(())
 }
@@ -674,6 +679,14 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .unwrap();
+        // A room of one is no hold: the queued jobs wait behind QED's own run and show nothing.
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar("select id from jobs where state = 'queued'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        for id in ids {
+            assert_eq!(jobs::room_wait_shown(&pool, id).await.unwrap(), None);
+        }
         let _ = stop.send(true);
         let _ = cancel.send(true);
         while loops.join_next().await.is_some() {}
@@ -764,27 +777,40 @@ mod tests {
         }
     }
 
-    /// Run the job loops and the room loop of `app` for `long`, reading every 100 ms, then stop.
-    async fn run_loops(app: &Arc<App>, long: Duration) {
-        let (stop, stopped) = tokio::sync::watch::channel(false);
-        let (cancel, cancelled) = tokio::sync::watch::channel(false);
-        let every = Duration::from_millis(100);
-        let mut loops = take_jobs_reading(app, stopped, cancelled, every, Duration::from_secs(5));
-        tokio::time::sleep(long).await;
-        let _ = stop.send(true);
-        let _ = cancel.send(true);
-        while loops.join_next().await.is_some() {}
+    /// The job loops and the room loop of an App, reading the room every 100 ms.
+    struct Running {
+        stop: tokio::sync::watch::Sender<bool>,
+        cancel: tokio::sync::watch::Sender<bool>,
+        loops: JoinSet<()>,
     }
 
-    /// The job's state, attempts, whether it shows a wait, its counted wait, and its candidate's
-    /// state and reason.
+    impl Running {
+        fn start(app: &Arc<App>) -> Running {
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            let (cancel, cancelled) = tokio::sync::watch::channel(false);
+            let every = Duration::from_millis(100);
+            let loops = take_jobs_reading(app, stopped, cancelled, every, Duration::from_secs(5));
+            Running {
+                stop,
+                cancel,
+                loops,
+            }
+        }
+
+        async fn stop(mut self) {
+            let _ = self.stop.send(true);
+            let _ = self.cancel.send(true);
+            while self.loops.join_next().await.is_some() {}
+        }
+    }
+
+    /// The job's state, attempts and counted wait, and its candidate's state and reason.
     async fn job_and_candidate(
         pool: &sqlx::PgPool,
         job: uuid::Uuid,
-    ) -> (String, i32, bool, i64, String, String) {
+    ) -> (String, i32, i64, String, String) {
         sqlx::query_as(
-            "select j.state, j.attempts, j.waiting_since is not null, j.room_waited_secs,
-                    c.state, coalesce(c.reason, '')
+            "select j.state, j.attempts, j.room_waited_secs, c.state, coalesce(c.reason, '')
              from jobs j join candidates c on c.id::text = j.payload->>'candidate'
              where j.id = $1",
         )
@@ -806,8 +832,7 @@ mod tests {
 
     /// The owner's review of 7 Dec 2026: with the quota full of something that is not a QED run,
     /// no verify job is ever claimed, so no refusal ever ended a wait. The time such a job is held
-    /// back now counts as refused, and the limit ends it as `wait_for_room` would, with no attempt
-    /// used.
+    /// back now counts, and the limit ends it as `wait_for_room` would, with no attempt used.
     #[tokio::test]
     async fn a_room_held_by_something_else_ends_the_wait_at_the_limit() {
         let Some(pool) = crate::testing::pool().await else {
@@ -824,9 +849,11 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        run_loops(&app, Duration::from_millis(1000)).await;
+        let running = Running::start(&app);
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        running.stop().await;
         for job in [a, b] {
-            let (state, attempts, _, _, candidate, reason) = job_and_candidate(&pool, job).await;
+            let (state, attempts, _, candidate, reason) = job_and_candidate(&pool, job).await;
             assert_eq!((state.as_str(), attempts), ("failed", 0));
             assert_eq!(candidate, "fault");
             assert_eq!(
@@ -862,19 +889,26 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        run_loops(&app, Duration::from_millis(1000)).await;
-        let (state, attempts, waits, waited, candidate, reason) =
-            job_and_candidate(&pool, queued).await;
-        assert_eq!((state.as_str(), attempts, waits), ("queued", 0, true));
-        assert_eq!(waited, 6 * 3600 - 1, "time behind QED's own run is no wait");
-        assert_eq!(candidate, "queued");
+        let loops = Running::start(&app);
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let shown = jobs::room_wait_shown(&pool, queued).await.unwrap();
+        loops.stop().await;
+        let (state, attempts, waited, candidate, _) = job_and_candidate(&pool, queued).await;
         assert_eq!(
-            reason,
-            format!("waiting for room in QED's cluster: {NO_ROOM}")
+            (state.as_str(), attempts, candidate.as_str()),
+            ("queued", 0, "queued")
+        );
+        assert_eq!(waited, 6 * 3600 - 1, "time behind QED's own run is no wait");
+        let why = shown.and_then(|s| s.why);
+        assert_eq!(
+            why,
+            Some(format!("waiting for room in QED's cluster: {NO_ROOM}"))
         );
     }
 
-    /// A job the room holds back says why it is queued, as a refused one does, and uses no attempt.
+    /// A job the room holds back says why it is queued while the hold lasts, and uses no attempt.
+    /// When no worker reads the room any more, the hold lapses: it shows nothing, and counts
+    /// nothing.
     #[tokio::test]
     async fn a_job_held_back_by_a_room_of_zero_says_why() {
         let Some(pool) = crate::testing::pool().await else {
@@ -884,19 +918,21 @@ mod tests {
         let root = temp();
         let app = quoted_app(&pool, root.path(), full());
         let (_, job) = crate::testing::pair(&pool, "a").await;
-        run_loops(&app, Duration::from_millis(500)).await;
-        let (state, attempts, waits, _, candidate, reason) = job_and_candidate(&pool, job).await;
-        assert_eq!((state.as_str(), attempts, waits), ("queued", 0, true));
-        assert_eq!(candidate, "queued");
+        let loops = Running::start(&app);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let shown = jobs::room_wait_shown(&pool, job).await.unwrap();
+        loops.stop().await;
+        let why = shown.and_then(|s| s.why);
         assert_eq!(
-            reason,
-            format!("waiting for room in QED's cluster: {NO_ROOM}")
+            why,
+            Some(format!("waiting for room in QED's cluster: {NO_ROOM}"))
         );
-        let error: String = sqlx::query_scalar("select last_error from jobs where id = $1")
-            .bind(job)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(error, reason);
+        let (state, attempts, _, candidate, _) = job_and_candidate(&pool, job).await;
+        assert_eq!(
+            (state.as_str(), attempts, candidate.as_str()),
+            ("queued", 0, "queued")
+        );
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(jobs::room_wait_shown(&pool, job).await.unwrap(), None);
     }
 }
