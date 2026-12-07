@@ -117,7 +117,7 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_CLASSES` | `S=2,M=1,L=1,XL=0` | Concurrent jobs per cost class |
 | `QED_LEASE_SECS` | 120 | Job lease; renewed every third of it |
 | `QED_SHUTDOWN_GRACE_SECS` | 25 | Seconds the worker waits for running jobs after SIGTERM or SIGINT. It stops claiming jobs at once. After the grace period it aborts the jobs still running, puts them back without using an attempt, and deletes their runs' Jobs and volumes, which takes at most 20 seconds more. Keep this 20 seconds below the pod's `terminationGracePeriodSeconds` (60 in stubbi/cloud) |
-| `QED_ROOM_WAIT_SECS` | 21600 | The longest a job waits for room in the cluster, from its first refusal, before it ends `failed` and its candidate `fault` with the reason ([verification.md](verification.md), "Waiting for room") |
+| `QED_ROOM_WAIT_SECS` | 21600 | The longest a job waits for room in the cluster before it ends `failed` and its candidate `fault` with the reason. Only the time refusals took counts, never time queued behind other jobs ([verification.md](verification.md), "Waiting for room") |
 | `QED_HEAD_INTERVAL_SECS` | 3600 | Head signing interval |
 | `QED_HTTP` | none (off) | `/healthz`, for the kubelet, for example `0.0.0.0:8080` |
 | `QED_METRICS` | none (off) | `/metrics` and `/healthz`, for example `0.0.0.0:9090` |
@@ -214,7 +214,7 @@ an evidence table revokes the worker's writes.
 | `qed_log_oldest_unanchored_timestamp_seconds` | gauge | 0 when every signed head is anchored in Rekor |
 | `qed_room_waits_total` | counter | `outcome`: `queued` (put back without using an attempt) or `ended` (waited past `QED_ROOM_WAIT_SECS`) |
 | `qed_jobs_waiting_for_room` | gauge | Queued jobs whose last run the cluster had no room for |
-| `qed_jobs_waiting_for_room_oldest_seconds` | gauge | How long the oldest of them has waited since its first refusal; 0 when none |
+| `qed_jobs_waiting_for_room_longest_seconds` | gauge | The longest wait for room among them, counting only the time refusals took; 0 when none |
 | `qed_verify_run_slots` | gauge | Verify jobs that may run at once across workers: the least the quotas of `qed-verify` leave over what a run needs; -1 when not known, and then leasing is not limited |
 | `qed_verify_run_slots_by_resource` | gauge | `resource`: the same for each quota resource a run needs |
 | `qed_verify_left_behind` | gauge | `resource`: what the quota counts that no running run holds; claims and pods by number, memory in bytes, CPU in millicores |
@@ -229,10 +229,12 @@ timestamp is zero when the latest signed head covers the entire log or the log i
 
 Alerts to add in `stubbi/cloud`: no head signed for two intervals; `qed_jobs{state="queued"}`
 growing for an hour with no `qed_runs_total` increase; a run share of `fault` above 20 % over an
-hour; `verify-log` failing (run it as a CronJob); a job waiting for room for 30 minutes
-(`max_over_time(qed_jobs_waiting_for_room_oldest_seconds[15m]) > 1800`); claims left behind for
-15 minutes (`qed_verify_left_behind{resource="persistentvolumeclaims"} > 0`), which the reaper
-removes within a minute unless something holds them; the quotas unread for 15 minutes
+hour; `verify-log` failing (run it as a CronJob); a job refused for room for 30 minutes in all
+(`max_over_time(qed_jobs_waiting_for_room_longest_seconds[15m]) > 1800`); a job that ended after
+waiting for room (`increase(qed_room_waits_total{outcome="ended"}[1h]) > 0`: it records no run,
+so `qed_runs_total` does not see it); claims left behind for 15 minutes
+(`qed_verify_left_behind{resource="persistentvolumeclaims"} > 0`), which the reaper removes within
+a minute unless something holds them; the quotas unread for 15 minutes
 (`time() - qed_verify_room_read_timestamp_seconds > 900`); no place for any run for 30 minutes
 (`qed_verify_run_slots == 0`). The room gauges are set every ten seconds; the waiting gauges with
 the queue metrics.

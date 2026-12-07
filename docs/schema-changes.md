@@ -6,12 +6,14 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 ## 0006_engine_room_waits.sql (engine, 7 Dec 2026)
 
 - New columns on `jobs`: `waiting_since` (the first refusal of the job's current wait for room in
-  the cluster, or null) and `room_waits` (refusals in that wait, for the backoff). A wait uses no
-  attempt; a run that ends otherwise, or a job put back, clears both. The batch status reads `waiting_since` as
-  `waiting_for_room_since`.
+  the cluster, or null), `room_waits` (refusals in that wait, for the backoff) and
+  `room_waited_secs` (the time those refusals took: each refused step's wait and each backoff, never
+  queue time). A wait uses no attempt; a run that ends otherwise, or a job put back, clears all
+  three. The batch status reads `waiting_since` as `waiting_for_room_since`; the worker ends a job
+  whose `room_waited_secs` reaches its limit.
 - New partial indexes: `jobs_running_kind` on `kind` of running jobs, which each claim within the
-  claim quota counts; `jobs_waiting_for_room` on `waiting_since` of queued jobs that wait, for the
-  metrics. Writer: worker.
+  room the quotas leave counts; `jobs_waiting_for_room` on `waiting_since` of queued jobs that wait,
+  for the metrics. Writer: worker.
 
 ## 0314_native_learn.sql (native, 6 Dec 2026)
 

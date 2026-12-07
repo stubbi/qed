@@ -386,11 +386,13 @@ cluster for nothing more (`room::Watched`). The worker records no attestation fo
 the run, puts the candidate back to `queued` with the reason `waiting for room in QED's cluster:
 <what was refused>`, and queues the job again without counting the attempt it was claimed for
 (`jobs::wait_for_room`). The job waits 30 s, then twice as long after each refusal, at most five
-minutes. A wait starts at the first refusal and lasts across every run it refuses, until a run of
-the job ends any other way or its worker puts it back. A wait that lasts `QED_ROOM_WAIT_SECS` (six
-hours) ends the job `failed`, and its candidate `fault` with the reason `QED waited 6 hours for room
-in its cluster to run this: <what was refused>`. The batch status shows a waiting item as `queued`,
-with `waiting_for_room_since` and the reason.
+minutes. A wait lasts across every run it refuses, until a run of the job ends any other way or its
+worker puts it back. It counts only the time refusals took: each refused step's own wait for room,
+and each backoff. The time a job then spends queued behind others does not count: a refused job
+queues behind the jobs that were ready before its backoff ended, as a faulted one does. A wait that
+reaches `QED_ROOM_WAIT_SECS` (six hours) ends the job `failed`, and its candidate `fault` with the
+reason `QED waited 6 hours for room in its cluster to run this: <what was refused>`. The batch
+status shows a waiting item as `queued`, with `waiting_for_room_since` and the reason.
 
 **Leasing only what fits.** Every ten seconds the worker reads the quotas of `qed-verify`
 (`ResourceQuota`), the run volumes, the run pods, and the runs that are running, in that order. A
@@ -401,12 +403,13 @@ any other pod, such as the warm DaemonSets'. The room is the least, over those r
 limit less what is left behind, divided by what one run needs (`room::room`). The worker leases a
 verify job only while fewer verify jobs run, across all workers, than that room
 (`jobs::claim_within`). Each claim of a verify job takes a Postgres advisory lock first, so two
-workers cannot both take the last place. The first measurement comes before the first claim, so a
-worker that starts while an earlier one's runs still hold the quota leases only what is left. When
-a read fails, the last measurement stands for a minute; after that, and when no quota limits what a
-run needs, leasing is not limited, and the wait for room still keeps refused runs from using
-attempts. When one run needs more than a quota allows at all, the room is 0, no verify job is
-leased, and the worker logs it.
+workers cannot both take the last place. The job loops start at once and take every other kind of
+job, but no verify job until the first measurement has ended, so a worker that starts while an
+earlier one's runs still hold the quota leases only what is left. A read that takes more than 10 s
+counts as failed, so leasing never waits on the API server for longer. When a read fails, the last
+measurement stands for a minute; after that, and when no quota limits what a run needs, leasing is
+not limited, and the wait for room still keeps refused runs from using attempts. When one run needs
+more than a quota allows at all, the room is 0, no verify job is leased, and the worker logs it.
 
 **When the worker stops.** On SIGTERM or SIGINT the worker stops leasing and gives its running jobs
 `QED_SHUTDOWN_GRACE_SECS` to end. Then it aborts the rest and puts their jobs back without using
@@ -872,7 +875,7 @@ with one semaphore per class. XL candidates are parked with a reason until a wor
 for them. The queue is `jobs` with `FOR UPDATE SKIP LOCKED`, leases renewed by heartbeat, an
 idempotency key, backoff on errors, and `max_attempts`. When a lease runs out, the job is queued
 again and the run it left behind is marked abandoned in the same statement. Verify jobs are leased
-only while the cluster's claim quota has room for their runs, and a run the cluster has no room for
+only while the cluster's quotas have room for their runs, and a run the cluster has no room for
 waits without using an attempt ("Waiting for room").
 
 ## Attacks
