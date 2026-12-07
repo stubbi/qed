@@ -24,9 +24,10 @@ pub const ROOT_MODULE: &str = "QedRoot";
 pub enum KernelInput {
     /// The NDJSON export: every declaration the checked theorems depend on, library included.
     Export,
-    /// A compiled module, replayed on top of its imports' compiled modules
-    /// (`qed-leanchecker M`): checks the module's own declarations. Used by library environments of
-    /// toolchains whose own kernels read no export (ADR 0021).
+    /// Compiled modules, each replayed on top of its imports' compiled modules
+    /// (`qed-leanchecker M1 M2 …`, one process that imports once for all of them): checks the
+    /// modules' own declarations. Used by library environments of toolchains whose own kernels read
+    /// no export (ADR 0021, ADR 0026).
     Module,
     /// Every constant Lean's import loads for the run's modules, replayed into an empty environment
     /// (`qed-leanchecker --fresh QedRoot`, where `QedRoot` imports the run's modules and declares
@@ -39,9 +40,9 @@ pub struct KernelSpec {
     /// The step is named `kernel:<name>`.
     pub name: String,
     pub input: KernelInput,
-    /// The command. `{export}` is the export file, `{module}` one module name or, in the environment
-    /// replay, one root (a module kernel runs once for each), `{root}` the root module of a fresh
-    /// kernel, `{config}` a nanoda configuration QED writes for the export.
+    /// The command. `{export}` is the export file, `{modules}` the run's module names or, in the
+    /// environment replay, its roots, as separate arguments of one process, `{root}` the root module
+    /// of a fresh kernel, `{config}` a nanoda configuration QED writes for the export.
     pub argv: Vec<String>,
     /// The toolchain the binary comes from.
     pub from: String,
@@ -234,17 +235,19 @@ impl Environment {
 
     /// The kernel profile of a library environment built on this core profile (ADR 0021). Each
     /// kernel that replays the whole import closure (`fresh`) replays the run's own modules on top
-    /// of the library's compiled modules instead (`qed-leanchecker M`): the same binary, without
-    /// `--fresh`, given the run's modules. Fresh replay of a Mathlib closure did not finish within
-    /// a step's time limit. The library's modules are taken as given in the run. Other kernels
-    /// are kept as they are.
+    /// of the library's compiled modules instead (`qed-leanchecker M1 M2 …`): the same binary,
+    /// without `--fresh`, given every module of the run in one process. It imports the modules'
+    /// imports once and replays each module against the import state a process of its own would
+    /// build (ADR 0026). Fresh replay of a Mathlib closure did not finish within a step's time
+    /// limit. The library's modules are taken as given in the run. Other kernels are kept as they
+    /// are.
     pub fn library_profile(&self) -> anyhow::Result<(String, Vec<KernelSpec>)> {
         let mut kernels = self.kernels.clone();
         let mut fresh = 0;
         for k in kernels.iter_mut().filter(|k| k.input == KernelInput::Fresh) {
             let count = |s: &str| k.argv.iter().filter(|a| *a == s).count();
             anyhow::ensure!(
-                count("--fresh") == 1 && count("{root}") == 1 && count("{module}") == 0,
+                count("--fresh") == 1 && count("{root}") == 1 && count("{modules}") == 0,
                 "kernel {} of {}: a fresh kernel's command must have `--fresh` and `{{root}}` once",
                 k.name,
                 self.id
@@ -252,13 +255,13 @@ impl Environment {
             k.argv.retain(|a| a != "--fresh");
             for a in &mut k.argv {
                 if a == "{root}" {
-                    *a = "{module}".into();
+                    *a = "{modules}".into();
                 }
             }
             k.input = KernelInput::Module;
             k.note = format!(
-                "{} replays the run's own modules on top of the library's compiled modules, which \
-                 this run takes as given",
+                "{} replays the run's own modules in one process, each on top of its imports' \
+                 compiled modules, which this run takes as given",
                 k.name
             );
             fresh += 1;
@@ -517,7 +520,7 @@ mod tests {
             );
             if c.input == KernelInput::Fresh {
                 assert_eq!(k.input, KernelInput::Module);
-                assert_eq!(k.argv, [c.argv[0].clone(), "{module}".to_string()]);
+                assert_eq!(k.argv, [c.argv[0].clone(), "{modules}".to_string()]);
                 assert!(k.note.ends_with("this run takes as given"), "{}", k.note);
             } else {
                 assert_eq!(k, c);
@@ -546,6 +549,39 @@ mod tests {
         assert!(odd.library_profile().is_err());
         let mut odd = core.clone();
         odd.kernel_profile = "v4.33-closure".into();
+        assert!(odd.library_profile().is_err());
+    }
+
+    /// A library's counted kernels get every module of a run in one process, which imports the
+    /// modules' imports once and replays each module against the import state a process of its
+    /// own would build (ADR 0026). A process per module imported the library again for each one.
+    #[test]
+    fn a_library_replays_every_module_of_a_run_in_one_process() {
+        let core: Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.33.1-core.json"
+        ))
+        .unwrap();
+        let (_, kernels) = core.library_profile().unwrap();
+        let module_kernels: Vec<&KernelSpec> = kernels
+            .iter()
+            .filter(|k| k.input == KernelInput::Module)
+            .collect();
+        assert_eq!(module_kernels.len(), 2);
+        for k in module_kernels {
+            let count = |s: &str| k.argv.iter().filter(|a| *a == s).count();
+            assert_eq!(count("{modules}"), 1, "{}", k.name);
+            assert_eq!(count("{module}") + count("{root}") + count("--fresh"), 0);
+            assert!(k.note.contains("in one process"), "{}", k.note);
+            assert!(
+                k.from.contains("one import for several modules"),
+                "{}: the attestation's `from` says which build replays the modules: {}",
+                k.name,
+                k.from
+            );
+        }
+
+        let mut odd = core.clone();
+        odd.kernels[0].argv.push("{modules}".into());
         assert!(odd.library_profile().is_err());
     }
 

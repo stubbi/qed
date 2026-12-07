@@ -1285,27 +1285,20 @@ async fn kernels(
     }
 }
 
-/// A module kernel's command: one process per module, one after another. Given several modules,
-/// v4.33.1's `leanchecker` and lean4lean replay them in one process at the same time, and every
-/// import after the first is read into memory instead of mapped. Two modules that import Formal
-/// Conjectures took more than 5.8 GiB that way; one took 5.3 GiB (ADR 0021).
+/// A module kernel's command: one process given every module. QED's builds of `leanchecker` and
+/// lean4lean import the modules' imports once and replay each module, one after another, against
+/// the import state a process of its own would build (`QedModules.Imports`, ADR 0026). A process
+/// per module imported the library again for each one, 25 to 30 s each under gVisor.
 fn module_commands(argv: &[String], modules: &[String]) -> Vec<String> {
-    kernel_commands(
-        modules
-            .iter()
-            .map(|m| {
-                argv.iter()
-                    .map(|a| {
-                        if a == "{module}" {
-                            m.clone()
-                        } else {
-                            a.clone()
-                        }
-                    })
-                    .collect()
-            })
-            .collect(),
-    )
+    argv.iter()
+        .flat_map(|a| {
+            if a == "{modules}" {
+                modules.to_vec()
+            } else {
+                vec![a.clone()]
+            }
+        })
+        .collect()
 }
 
 /// Each process checks one independent input. Only positional references enter the shell
@@ -3608,21 +3601,24 @@ mod tests {
         assert!(export_reads().await._permit.is_some());
     }
 
-    /// Every module is replayed in a process of its own, and the step fails with the first module
-    /// that does not pass.
+    /// Every module goes to one process, in the run's order, and the step takes that process's exit
+    /// code: it fails when any module does not pass.
     #[test]
-    fn a_module_kernel_replays_each_module_in_its_own_process() {
+    fn a_module_kernel_replays_every_module_in_one_process() {
         let kernel = [
             "/bin/sh".to_string(),
             "-c".into(),
-            "test \"$#\" = 1 && test \"$1\" != Bad".into(),
+            "test \"$1\" = --flag && shift && test \"$*\" = \"$EXPECT\" && \
+             for m do test \"$m\" != Bad || exit 1; done"
+                .into(),
             "kernel".into(),
-            "{module}".into(),
+            "--flag".into(),
+            "{modules}".into(),
         ];
         let modules = |m: &[&str]| m.iter().map(|m| m.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            module_commands(&kernel, &modules(&["One"])),
-            [&kernel[..4], &["One".to_string()]].concat()
+            module_commands(&kernel, &modules(&["One", "QedSubmission"])),
+            [&kernel[..5], &modules(&["One", "QedSubmission"])].concat()
         );
         for (run, expected) in [
             (vec!["One"], 0),
@@ -3632,6 +3628,7 @@ mod tests {
             let argv = module_commands(&kernel, &modules(&run));
             let status = std::process::Command::new(&argv[0])
                 .args(&argv[1..])
+                .env("EXPECT", run.join(" "))
                 .status()
                 .unwrap();
             assert_eq!(status.code(), Some(expected), "{run:?}");

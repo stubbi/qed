@@ -1266,7 +1266,7 @@ fn a_challenge_kernel_rejection_decides_the_project() {
                 let placeholder = if input == KernelInput::Fresh {
                     "{root}"
                 } else {
-                    "{module}"
+                    "{modules}"
                 };
                 k.argv = [
                     "/bin/sh",
