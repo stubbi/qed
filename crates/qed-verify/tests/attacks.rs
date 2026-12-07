@@ -86,6 +86,16 @@ fn attempt_output(
     proof: &Path,
     timeout: Option<u64>,
 ) -> Option<pipeline::RunOutput> {
+    attempt_at_once(statement, proof, timeout, 1)
+}
+
+/// [`attempt_output`] with up to `places` steps of the run at once.
+fn attempt_at_once(
+    statement: &Path,
+    proof: &Path,
+    timeout: Option<u64>,
+    places: usize,
+) -> Option<pipeline::RunOutput> {
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let (mut env, reference, reference_sha256, sandbox) = setup()?;
     if let Some(t) = timeout {
@@ -122,7 +132,8 @@ fn attempt_output(
         std::os::unix::fs::PermissionsExt::from_mode(0o755),
     )
     .unwrap();
-    let executor = LocalExecutor::new(sandbox);
+    let mut executor = LocalExecutor::new(sandbox);
+    executor.steps_at_once = places;
     let live = Live::default();
     let ctx = Context {
         env: &env,
@@ -597,6 +608,39 @@ fn good_proof_passes_with_every_counted_kernel() {
             .all(|s| s.verdict == StepVerdict::Ok)
     );
     assert!(a.evidence.exports.iter().all(|e| e.sha256.len() == 64));
+}
+
+/// The good pair's record is the same whether its steps run one after another or at once
+/// (ADR 0024): the same steps in the same places, with the same verdicts.
+#[test]
+fn the_good_pair_records_the_same_steps_at_once() {
+    let dir = fixtures().join("good");
+    let (statement, proof) = (dir.join("Statement.lean"), dir.join("Proof.lean"));
+    let Some(one) = attempt_at_once(&statement, &proof, None, 1) else {
+        return;
+    };
+    let many = attempt_at_once(&statement, &proof, None, 8).unwrap();
+    let said = |a: &Attestation| -> Vec<_> {
+        a.steps
+            .iter()
+            .map(|s| {
+                (
+                    s.idx,
+                    s.name.clone(),
+                    s.kind,
+                    s.verdict,
+                    s.counts,
+                    s.reason.clone(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(said(&one.attestation), said(&many.attestation));
+    assert_eq!(many.attestation.claim.result, RunResult::Pass);
+    assert_eq!(
+        one.attestation.claim.kernels,
+        many.attestation.claim.kernels
+    );
 }
 
 /// The comparator accepts the good pair on every toolchain it runs on. On v4.36.0 it counts, so a
