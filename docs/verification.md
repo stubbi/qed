@@ -210,7 +210,7 @@ operator registered for it, and so do submissions of the library's repository.
 
 In the module-replay profile a run re-checks its own declarations on top of the environment's
 compiled modules. `qed-verify env-replay` checks those modules once per environment: every counting
-kernel replays every module under the environment's roots (`leanchecker Mathlib` replays each
+kernel replays every module under the environment's roots (`qed-leanchecker Mathlib` replays each
 `Mathlib.*` module on top of its imports), and, when the profile has export kernels, one export of
 every declaration under the roots goes through each of them. `qed-worker record-env-replay` stores
 the result (its SHA-256, result, roots and each step) on the environment's row in
@@ -538,7 +538,10 @@ v4.33 and v4.36. A kernel that accepts a foreign export may still be wrong about
 - **Counted:** v4.33.1's own `leanchecker`, and `lean4lean` built for v4.33.1 (commit `61ff34d`, the
   last on that toolchain). In the core environment both replay the run's whole import closure
   (`fresh`, below). With a library they replay the challenge's and the solution's own declarations,
-  or every module of a project run, on top of their imports' compiled modules.
+  or every module of a project run, on top of their imports' compiled modules. Both run as QED's
+  builds, `qed-leanchecker` and `qed-lean4lean`, which find the modules a name covers from that
+  name's own file and directory instead of listing and resolving every file of the search path
+  (ADR 0022). Under gVisor the listing took about 85 s of each module's replay.
 - **Advisory:** the five v4.36 export kernels that start, and `lake comparator` from v4.36. It
   accepts the corpus's good pair on v4.33.1 exports. Its kernels are v4.36's, so it does not count
   here.

@@ -71,11 +71,20 @@ RUN git clone --quiet https://github.com/leanprover/lean4export /src/lean4export
     PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/build.sh leanprover/lean4:v4.33.1 /opt/qed-export/v4.33.1 /src/lean4export; \
     PATH="/opt/lean/v4.36.0/bin:$PATH" sh /src/deploy/lean/build.sh leanprover/lean4:v4.36.0 /opt/qed-export/v4.36.0; \
     rm -rf /src/lean4export
+# qed-lean4lean is lean4lean's Main.lean with QED's module lookup (deploy/lean/replay); the build
+# stops unless it replays the modules lean4lean does (docs/decisions/0022-module-lookup-without-a-scan.md).
 WORKDIR /opt/lean4lean/v4.33.1
 RUN git clone --quiet https://github.com/digama0/lean4lean .; \
     git checkout --quiet "${LEAN4LEAN_COMMIT}"; \
-    PATH="/opt/lean/v4.33.1/bin:$PATH" lake build lean4lean; \
+    cp /src/deploy/lean/replay/QedModules.lean QedModules.lean; \
+    cp Main.lean QedLean4lean.lean; \
+    git apply -p0 /src/deploy/lean/replay/lean4lean.patch; \
+    printf '\n[[lean_lib]]\nname = "QedModules"\n\n[[lean_exe]]\nname = "qed-lean4lean"\nroot = "QedLean4lean"\nsupportInterpreter = true\n' >> lakefile.toml; \
+    PATH="/opt/lean/v4.33.1/bin:$PATH" lake build lean4lean qed-lean4lean; \
     install -D -m 0755 .lake/build/bin/lean4lean bin/lean4lean; \
+    install -D -m 0755 .lake/build/bin/qed-lean4lean bin/qed-lean4lean; \
+    PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/replay/same-modules.sh bin/lean4lean bin/qed-lean4lean; \
+    sha256sum bin/*; \
     rm -rf .git
 
 # The core environments (the toolchains alone) and each toolchain's reference table: the local hash
@@ -101,9 +110,10 @@ COPY --from=lean /opt/lean/v4.33.1 /opt/lean/v4.33.1
 COPY --from=lean /opt/lean/v4.36.0 /opt/lean/v4.36.0
 COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-export /opt/qed-export/v4.33.1/bin/qed-export
 COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-modcheck /opt/qed-export/v4.33.1/bin/qed-modcheck
+COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-leanchecker /opt/qed-export/v4.33.1/bin/qed-leanchecker
 COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-export /opt/qed-export/v4.36.0/bin/qed-export
 COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-modcheck /opt/qed-export/v4.36.0/bin/qed-modcheck
-COPY --from=lean /opt/lean4lean/v4.33.1/bin/lean4lean /opt/lean4lean/v4.33.1/bin/lean4lean
+COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean
 COPY --from=environments /opt/qed/environments /opt/qed/environments
 COPY --from=verify /out/qed-verify /usr/local/bin/qed-verify
 ENV QED_VERIFY_BIN=/usr/local/bin/qed-verify

@@ -1,7 +1,8 @@
 # 0021: Library environments replay the run's modules
 
 Status: accepted, 7 Dec 2026. Amends ADR 0008 (decision 1, the profile a library is bound to),
-ADR 0019 and ADR 0005 (what the environment replay covers). Follows ADR 0005, decision 6.
+ADR 0019 and ADR 0005 (what the environment replay covers). Follows ADR 0005, decision 6. ADR 0022
+amends decision 1: the two programs find their modules without listing the search path.
 
 ## Context
 
