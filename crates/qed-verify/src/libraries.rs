@@ -49,13 +49,29 @@ fn compiled_kind(name: &str) -> Option<&'static str> {
     }
 }
 
-fn refused(rel: &Path, what: &str) -> String {
-    format!(
+/// Only a positively identified input-policy violation is terminal for the same
+/// input and environment. An inability to inspect a tree may be transient.
+#[derive(Debug, thiserror::Error)]
+pub enum AdmissionError {
+    #[error("{0}")]
+    Policy(String),
+    #[error("{0}")]
+    Inspection(String),
+}
+
+impl From<String> for AdmissionError {
+    fn from(reason: String) -> Self {
+        Self::Inspection(reason)
+    }
+}
+
+fn refused(rel: &Path, what: &str) -> AdmissionError {
+    AdmissionError::Policy(format!(
         "{} is {what}; QED builds every module from source and refuses compiled Lean files, \
          Lake's build directories (.lake) and native libraries in a repository or a package. \
          Remove it from the repository (and add /.lake to .gitignore)",
         rel.display()
-    )
+    ))
 }
 
 /// Refuse a checkout that holds anything Lake would reuse instead of building: a compiled file
@@ -67,7 +83,10 @@ fn refused(rel: &Path, what: &str) -> String {
 /// is never on a module path. In `packages`, a linked package must still be a link to the
 /// environment's directory, and every other package is scanned like the checkout; its own `.lake`
 /// may hold `config` only.
-pub fn refuse_compiled(root: &Path, fetched: Option<&[(String, PathBuf)]>) -> Result<(), String> {
+pub fn refuse_compiled(
+    root: &Path,
+    fetched: Option<&[(String, PathBuf)]>,
+) -> Result<(), AdmissionError> {
     let mut seen = 0usize;
     let Some(linked) = fetched else {
         return scan(root, root, Lake::Refused, &mut seen);
@@ -112,16 +131,16 @@ fn packages(
     dir: &Path,
     linked: &[(String, PathBuf)],
     seen: &mut usize,
-) -> Result<(), String> {
+) -> Result<(), AdmissionError> {
     for (name, ft) in read_dir(root, dir)? {
         let p = dir.join(&name);
         if let Some((_, target)) = linked.iter().find(|(n, _)| *n == name) {
             let ok = ft.is_symlink() && std::fs::read_link(&p).is_ok_and(|t| t == *target);
             if !ok {
-                return Err(format!(
+                return Err(AdmissionError::Inspection(format!(
                     "{} is not the environment's package any more; the fetch step replaced it",
                     rel(root, &p).display()
-                ));
+                )));
             }
             continue;
         }
@@ -136,15 +155,15 @@ fn packages(
     Ok(())
 }
 
-fn scan(root: &Path, dir: &Path, lake: Lake, seen: &mut usize) -> Result<(), String> {
+fn scan(root: &Path, dir: &Path, lake: Lake, seen: &mut usize) -> Result<(), AdmissionError> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for (name, ft) in read_dir(root, &d)? {
             *seen += 1;
             if *seen > MAX_ENTRIES {
-                return Err(format!(
+                return Err(AdmissionError::Policy(format!(
                     "the repository and its packages have more than {MAX_ENTRIES} files"
-                ));
+                )));
             }
             let p = d.join(&name);
             if ft.is_dir() && name == ".git" {
@@ -461,7 +480,9 @@ mod tests {
         ] {
             let added = first_new(&root, bad);
             file(&root, bad);
-            let e = refuse_compiled(&root, None).unwrap_err();
+            let error = refuse_compiled(&root, None).unwrap_err();
+            assert!(matches!(&error, AdmissionError::Policy(_)));
+            let e = error.to_string();
             let first = Path::new(bad).iter().next().unwrap().to_string_lossy();
             assert!(e.contains(&*first), "{bad}: {e}");
             assert!(e.contains("from source"), "{bad}: {e}");
@@ -502,7 +523,9 @@ mod tests {
         ] {
             let added = first_new(&root, bad);
             file(&root, bad);
-            let e = refuse_compiled(&root, Some(&linked)).unwrap_err();
+            let error = refuse_compiled(&root, Some(&linked)).unwrap_err();
+            assert!(matches!(&error, AdmissionError::Policy(_)));
+            let e = error.to_string();
             assert!(e.contains("from source"), "{bad}: {e}");
             remove(&added);
             refuse_compiled(&root, Some(&linked)).unwrap();
@@ -512,11 +535,31 @@ mod tests {
         std::fs::create_dir_all(&other).unwrap();
         std::fs::remove_file(root.join(".lake/packages/mathlib")).unwrap();
         std::os::unix::fs::symlink(&other, root.join(".lake/packages/mathlib")).unwrap();
-        let e = refuse_compiled(&root, Some(&linked)).unwrap_err();
+        let e = refuse_compiled(&root, Some(&linked))
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("not the environment's package"), "{e}");
         std::fs::remove_file(root.join(".lake/packages/mathlib")).unwrap();
         file(&root, ".lake/packages/mathlib/Mathlib.lean");
         assert!(refuse_compiled(&root, Some(&linked)).is_err(), "a copy");
+    }
+
+    #[test]
+    fn traced_dependency_is_a_policy_fault_not_an_inspection_fault() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("src");
+        file(
+            &root,
+            ".lake/packages/proofwidgets/widget/package-lock.json.trace",
+        );
+        let error = refuse_compiled(&root, Some(&[])).unwrap_err();
+        assert!(matches!(&error, AdmissionError::Policy(_)));
+        assert!(error.to_string().contains("package-lock.json.trace"));
+        let missing = t.path().join("missing");
+        assert!(matches!(
+            refuse_compiled(&missing, None),
+            Err(AdmissionError::Inspection(_))
+        ));
     }
 
     fn olean(dir: &Path, rel: &str) {

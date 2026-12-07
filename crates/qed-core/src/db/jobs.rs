@@ -173,29 +173,31 @@ pub async fn complete<'e, E: sqlx::PgExecutor<'e>>(
     Ok(r.rows_affected() == 1)
 }
 
-/// Finish a job whose run ended in a fault. A fault is no verdict, so the job is queued again after
-/// a backoff while attempts remain, and done after the last one. Returns false when the lease was
-/// lost.
-pub async fn retry_fault<'e, E: sqlx::PgExecutor<'e>>(
+/// Finish a job whose run ended in a fault. Retryable faults queue after backoff while
+/// attempts remain; input-policy faults and exhausted retries retain their fault as done.
+/// Returns false when the lease was lost.
+pub async fn finish_fault<'e, E: sqlx::PgExecutor<'e>>(
     exec: E,
     id: Uuid,
     worker: &str,
     reason: &str,
+    retryable: bool,
 ) -> anyhow::Result<bool> {
     let reason: String = reason.chars().take(4000).collect();
     let r = sqlx::query(
         "update jobs set
-            state = case when attempts < max_attempts then 'queued' else 'done' end,
-            run_after = case when attempts < max_attempts
+            state = case when $4 and attempts < max_attempts then 'queued' else 'done' end,
+            run_after = case when $4 and attempts < max_attempts
                 then now() + make_interval(secs => least(3600, 30 * power(2, greatest(attempts, 1) - 1)))
                 else run_after end,
-            finished_at = case when attempts < max_attempts then null else now() end,
+            finished_at = case when $4 and attempts < max_attempts then null else now() end,
             locked_by = null, lease_expires_at = null, last_error = $3, updated_at = now()
          where id = $1 and locked_by = $2 and state = 'running'",
     )
     .bind(id)
     .bind(worker)
     .bind(&reason)
+    .bind(retryable)
     .execute(exec)
     .await?;
     Ok(r.rows_affected() == 1)
@@ -455,7 +457,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(retry_fault(&pool, f, "w4", "out of memory").await.unwrap());
+        assert!(
+            finish_fault(&pool, f, "w4", "out of memory", true)
+                .await
+                .unwrap()
+        );
         let (state, wait): (String, f64) = sqlx::query_as(
             "select state, extract(epoch from run_after - now())::float8 from jobs where id = $1",
         )
@@ -474,13 +480,50 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(retry_fault(&pool, f, "w4", "out of memory").await.unwrap());
+        assert!(
+            finish_fault(&pool, f, "w4", "out of memory", true)
+                .await
+                .unwrap()
+        );
         let state: String = sqlx::query_scalar("select state from jobs where id = $1")
             .bind(f)
             .fetch_one(&pool)
             .await
             .unwrap();
         assert_eq!(state, "done", "after the last attempt the fault stands");
+        // A deterministic input-policy fault is retained immediately, even with
+        // attempts left. A lost lease still cannot record it.
+        let mut policy = NewJob::new("verify", json!({"candidate": 3}));
+        policy.max_attempts = 5;
+        let policy = enqueue(&pool, policy).await.unwrap();
+        assert_eq!(
+            claim(&pool, "w4", &kinds, &classes, 60)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            policy
+        );
+        assert!(
+            !finish_fault(&pool, policy, "other-worker", "input policy", false)
+                .await
+                .unwrap()
+        );
+        assert!(
+            finish_fault(&pool, policy, "w4", "input policy", false)
+                .await
+                .unwrap()
+        );
+        let (state, attempts, reason): (String, i32, Option<String>) =
+            sqlx::query_as("select state, attempts, last_error from jobs where id = $1")
+                .bind(policy)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            (state.as_str(), attempts, reason.as_deref()),
+            ("done", 1, Some("input policy"))
+        );
     }
 
     /// A job that fails for good leaves no run and no candidate `running`: the run is abandoned and
