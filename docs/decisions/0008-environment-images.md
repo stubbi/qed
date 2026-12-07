@@ -85,10 +85,16 @@ listing of each library for the module roots a run may not use, the packages a p
 and the tools it hashes. The worker gets them by mounting the images the steps run, read-only, at
 the paths they have in the image:
 
-- the verify image's `/opt` at `/opt`: the toolchains, the exporters, lean4lean, and
-  `/opt/qed/environments` with the core environments and both reference tables, which the verify
-  image's build writes (`deploy/verify/Dockerfile`, stage `environments`);
+- the verify image's `/opt/lean`, `/opt/lean4lean`, `/opt/qed` and `/opt/qed-export`, each at its
+  own path: the toolchains, the exporters, lean4lean, and `/opt/qed/environments` with the core
+  environments and both reference tables, which the verify image's build writes
+  (`deploy/verify/Dockerfile`, stage `environments`);
 - each environment image at `/opt/env/<id>`.
+
+Amended 7 Dec 2026: the four directories are mounted one by one, not `/opt` whole. A mount point
+cannot be created inside a read-only volume, so a library at `/opt/env/<id>` needs `/opt` itself
+to stay the worker image's. `scripts/tests/test_library_recipe.py` fails when the image's `/opt`
+or an environment's paths leave that set.
 
 `QED_ENVIRONMENTS` names `/opt/qed/environments` as before. `QED_ENVIRONMENT_IMAGES` lists
 `id=ghcr.io/stubbi/qed-env@sha256:<digest>` entries. The worker mounts the image's
