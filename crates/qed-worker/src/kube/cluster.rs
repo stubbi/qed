@@ -21,6 +21,13 @@ pub struct Labelled {
     pub age: Duration,
 }
 
+/// How a Job's container ended, and the node its pod ran on when it was placed.
+#[derive(Debug, Clone, Default)]
+pub struct Ran {
+    pub outcome: Outcome,
+    pub node: Option<String>,
+}
+
 #[async_trait]
 pub trait Cluster: Send + Sync {
     /// Create the volume; one that exists already is fine.
@@ -28,13 +35,14 @@ pub trait Cluster: Send + Sync {
     /// Delete the volume; one that is gone already is fine.
     async fn delete_volume(&self, name: &str) -> anyhow::Result<()>;
     /// Create the Job, send its pod's log to `log` while it runs, wait at most `wait`, and return
-    /// how its container ended, from the API server. The Job and its pod are deleted afterwards.
+    /// how its container ended, from the API server, with the pod's node. The Job and its pod are
+    /// deleted afterwards.
     async fn run_job(
         &self,
         job: &Job,
         wait: Duration,
         log: &Sender<Vec<u8>>,
-    ) -> anyhow::Result<Outcome>;
+    ) -> anyhow::Result<Ran>;
     async fn delete_job(&self, name: &str) -> anyhow::Result<()>;
     /// Every Job and volume labelled with a run.
     async fn labelled(&self) -> anyhow::Result<Vec<Labelled>>;
@@ -492,7 +500,7 @@ impl Cluster for KubeCluster {
         job: &Job,
         wait: Duration,
         log: &Sender<Vec<u8>>,
-    ) -> anyhow::Result<Outcome> {
+    ) -> anyhow::Result<Ran> {
         let name = job
             .metadata
             .name
@@ -500,11 +508,23 @@ impl Cluster for KubeCluster {
             .ok_or_else(|| anyhow::anyhow!("a Job needs a name"))?;
         self.jobs.create(&PostParams::default(), job).await?;
         let out = self.wait(&name, wait, log).await;
+        // Read before the Job goes: its pod goes with it. Not knowing the node costs a later step
+        // a move of the volume, nothing more.
+        let node = match self.the_pod(&name).await {
+            Ok(pod) => pod.and_then(|p| p.spec).and_then(|s| s.node_name),
+            Err(e) => {
+                tracing::debug!(job = %name, error = %e, "could not read the node of a Job's pod");
+                None
+            }
+        };
         // A Job that cannot be deleted now expires by its TTL, and the reaper removes it too.
         if let Err(e) = self.delete_job(&name).await {
             tracing::warn!(job = %name, error = %e, "could not delete a finished Job");
         }
-        out
+        Ok(Ran {
+            outcome: out?,
+            node,
+        })
     }
 
     async fn delete_job(&self, name: &str) -> anyhow::Result<()> {
@@ -559,6 +579,114 @@ impl Cluster for KubeCluster {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// What the pod listings after the wait answer.
+    #[derive(Clone, Copy)]
+    enum Later {
+        Pod,
+        Empty,
+        Error,
+    }
+
+    /// `run_job` against an API server whose Job ran on `node`, with later pod listings as `later`.
+    async fn node_of_run(node: Option<&'static str>, later: Later) -> Option<String> {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::{Json, Router, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let pod = move || {
+            let mut p = json!({
+                "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "step-pod"},
+                "spec": {"containers": [{"name": "step"}]},
+                "status": {"phase": "Succeeded", "containerStatuses": [{
+                    "name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "",
+                    "state": {"terminated": {"exitCode": 0}}
+                }]}
+            });
+            if let Some(n) = node {
+                p["spec"]["nodeName"] = json!(n);
+            }
+            p
+        };
+        let job = || {
+            json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "step"},
+                   "status": {}})
+        };
+        let listings = Arc::new(AtomicUsize::new(0));
+        // Deleting the Job takes its pod with it: later listings find nothing.
+        let deleted = Arc::new(AtomicBool::new(false));
+        let deleting = Arc::clone(&deleted);
+        let api = Router::new()
+            .route(
+                "/apis/batch/v1/namespaces/test/jobs",
+                axum::routing::post(move || async move { Json(job()) }),
+            )
+            .route(
+                "/apis/batch/v1/namespaces/test/jobs/step",
+                get(move || async move { Json(job()) }).delete(move || {
+                    deleting.store(true, Ordering::SeqCst);
+                    async move { Json(job()) }
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/test/pods",
+                get(move || {
+                    let first = listings.fetch_add(1, Ordering::SeqCst) == 0;
+                    let gone = deleted.load(Ordering::SeqCst);
+                    async move {
+                        let list = |items: Vec<serde_json::Value>| {
+                            Json(
+                                json!({"apiVersion": "v1", "kind": "PodList", "metadata": {},
+                                        "items": items}),
+                            )
+                            .into_response()
+                        };
+                        match (first, later) {
+                            _ if gone => list(vec![]),
+                            (true, _) | (false, Later::Pod) => list(vec![pod()]),
+                            (false, Later::Empty) => list(vec![]),
+                            (false, Later::Error) => {
+                                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/test/pods/step-pod",
+                get(move || async move { Json(pod()) }),
+            )
+            .route(
+                "/api/v1/namespaces/test/pods/step-pod/log",
+                get(|| async { "" }),
+            );
+        let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
+        let job: Job = serde_json::from_value(job()).unwrap();
+        let (log, _messages) = tokio::sync::mpsc::channel(8);
+        let ran = cluster
+            .run_job(&job, Duration::from_secs(5), &log)
+            .await
+            .unwrap();
+        assert_eq!(ran.outcome.exit_code, Some(0));
+        ran.node
+    }
+
+    /// The executor sends a run's next Job to the node its volume is on, so the node must come from
+    /// the pod while the Job, and with it the pod, still exists.
+    #[tokio::test]
+    async fn the_node_of_a_jobs_pod_comes_from_the_pod_before_the_job_goes() {
+        assert_eq!(
+            node_of_run(Some("node-7"), Later::Pod).await.as_deref(),
+            Some("node-7")
+        );
+        assert_eq!(node_of_run(None, Later::Pod).await, None);
+        assert_eq!(node_of_run(Some("node-7"), Later::Empty).await, None);
+        assert_eq!(node_of_run(Some("node-7"), Later::Error).await, None);
+    }
 
     #[tokio::test]
     async fn a_finished_pod_supplies_its_exit_even_when_the_job_failed() {

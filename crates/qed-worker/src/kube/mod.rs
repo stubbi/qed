@@ -27,7 +27,7 @@ use qed_verify::transfer::{self, Item, Limits};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::{Sender, channel};
 
-pub use cluster::{Cluster, KubeCluster, Labelled};
+pub use cluster::{Cluster, KubeCluster, Labelled, Ran};
 pub use spec::JobSettings;
 pub use staging::{S3Staging, Staging};
 
@@ -46,6 +46,9 @@ struct RunVolume {
     /// What each path on the volume holds, as the worker last copied it there or back.
     on_volume: BTreeMap<String, Item>,
     seq: u32,
+    /// The node of the run's last Job whose node is known: where the volume is attached, and
+    /// where the run's next Job should go.
+    node: Option<String>,
 }
 
 pub struct KubeExecutor {
@@ -170,6 +173,7 @@ impl KubeExecutor {
             claim,
             on_volume: BTreeMap::new(),
             seq: 0,
+            node: None,
         }));
         self.runs
             .lock()
@@ -179,10 +183,29 @@ impl KubeExecutor {
         Ok(v)
     }
 
+    /// Run `job` for the run of `vol`, preferring the node of the run's last Job whose node is
+    /// known, and remember where it ran.
+    async fn run_on_volume(
+        &self,
+        vol: &mut RunVolume,
+        mut job: k8s_openapi::api::batch::v1::Job,
+        wait: Duration,
+        log: &Sender<Vec<u8>>,
+    ) -> anyhow::Result<qed_verify::local::Outcome> {
+        if let Some(node) = &vol.node {
+            spec::prefer_node(&mut job, node);
+        }
+        let ran = self.cluster.run_job(&job, wait, log).await?;
+        if ran.node.is_some() {
+            vol.node = ran.node;
+        }
+        Ok(ran.outcome)
+    }
+
     /// Run a `collect` Job with `plan`. Returns its log when it did not succeed.
     async fn collect(
         &self,
-        vol: &RunVolume,
+        vol: &mut RunVolume,
         name: &str,
         plan: &Plan,
     ) -> anyhow::Result<Result<(), String>> {
@@ -196,11 +219,8 @@ impl KubeExecutor {
             .await?;
         let job = spec::collect_job(&self.settings, name, &vol.run, &vol.claim, &url, &sha)?;
         let (tx, mut rx) = channel(LOG_QUEUE_CHUNKS);
-        let run = async move {
-            self.cluster
-                .run_job(&job, spec::job_deadline(self.settings.collect_timeout), &tx)
-                .await
-        };
+        let wait = spec::job_deadline(self.settings.collect_timeout);
+        let run = async move { self.run_on_volume(vol, job, wait, &tx).await };
         const COLLECT_LOG_CAP: usize = 64 << 10;
         let mut tail = VecDeque::new();
         let mut clipped = false;
@@ -499,8 +519,7 @@ impl Executor for KubeExecutor {
         let name = format!("qed-{}-{seq:04}-step", short(&vol.run));
         let job = spec::step_job(&self.settings, &name, &vol.run, &vol.claim, &dir, seq, &cmd)?;
         let outcome = self
-            .cluster
-            .run_job(&job, cmd.timeout + Duration::from_secs(900), &log)
+            .run_on_volume(&mut vol, job, cmd.timeout + Duration::from_secs(900), &log)
             .await?;
         let mut writes: Vec<String> = mounts
             .iter()

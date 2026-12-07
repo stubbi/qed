@@ -299,7 +299,11 @@ the paths the step reads (read-only) and writes, each at the same absolute path 
 by `subPath`. Paths outside the work directory (toolchains, environments) are the image's own. A
 step whose standard output goes to a file writes it to its own directory on the volume
 (`.qed/steps/<n>`, mounted at `/qed-step`), so it cannot write next to the file. Its working
-directory must be one of its mounts.
+directory must be one of its mounts. The volume attaches to one node at a time, and moving it to
+another took about 30 seconds in production. So each Job of a run prefers the node of the run's
+last Job (`spec::prefer_node`, a preferred node affinity): when that node lacks the memory the Job
+requests or is gone, the Job runs elsewhere and the volume follows it. While it has room, a run's
+steps share that node even when another node is idle.
 
 **Every Job.** RuntimeClass `gvisor-qed`; the QED Lean pool's node selector and toleration
 (`sciencehub.sh/pool=qed-lean`, `QED_VERIFY_POOL`) and priority class `qed-verify`. The pool starts
