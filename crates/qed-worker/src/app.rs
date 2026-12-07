@@ -32,8 +32,13 @@ impl App {
         let kube_executor = config.executor == "kube";
         let mut environments = Environments::load(&config.environments_dir, kube_executor)?;
         if kube_executor {
+            environments.load_images(&config.environment_images)?;
             environments.bind_verify_image(&config.verify_image)?;
         }
+        anyhow::ensure!(
+            kube_executor || config.environment_images.is_empty(),
+            "QED_ENVIRONMENT_IMAGES requires the Kubernetes executor"
+        );
         let pool = qed_core::db::connect(&config.database_url, 8, 120_000).await?;
         // The site reads which toolchains QED can check from `environments`.
         for (env, _, reference_sha256) in environments.by_id.values() {

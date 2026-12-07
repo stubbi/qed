@@ -82,6 +82,7 @@ impl KubeExecutor {
         let settings = JobSettings {
             namespace: config.namespace.clone(),
             image: config.verify_image.clone(),
+            environment_images: config.environment_images.clone(),
             runtime_class: config.runtime_class.clone(),
             pool: (k.into(), v.into()),
             priority_class: Some(

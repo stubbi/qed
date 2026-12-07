@@ -23,6 +23,8 @@ pub struct Config {
     pub database_url: String,
     pub worker_id: String,
     pub environments_dir: PathBuf,
+    /// Qualified library images, named by environment ID and immutable OCI digest.
+    pub environment_images: BTreeMap<String, String>,
     pub default_environment: Option<String>,
     /// Repositories QED verifies at pinned commits (`QED_PROJECTS`, crate::declared).
     pub projects: Vec<crate::declared::Declared>,
@@ -84,6 +86,52 @@ pub fn parse_classes(s: &str) -> anyhow::Result<BTreeMap<String, usize>> {
     Ok(m)
 }
 
+/// Only operator-configured, already admitted library images. These are not
+/// candidate supplied paths or image references.
+pub(crate) fn parse_environment_images(value: &str) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut images = BTreeMap::new();
+    if value.is_empty() {
+        return Ok(images);
+    }
+    for entry in value.split(',') {
+        let (id, image) = entry
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("QED_ENVIRONMENT_IMAGES expects id=image[,id=image]"))?;
+        anyhow::ensure!(
+            !id.is_empty()
+                && id.len() <= 80
+                && id.as_bytes()[0].is_ascii_alphanumeric()
+                && id.as_bytes()[id.len() - 1].is_ascii_alphanumeric()
+                && id.bytes().all(|b| b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || b == b'.'
+                    || b == b'-')
+                && !id.contains(".."),
+            "invalid environment ID {id:?}"
+        );
+        anyhow::ensure!(
+            image
+                .strip_prefix("ghcr.io/stubbi/qed-env@sha256:")
+                .is_some_and(|digest| {
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                }),
+            "environment {id} must name ghcr.io/stubbi/qed-env by SHA-256 digest"
+        );
+        anyhow::ensure!(
+            images.insert(id.to_string(), image.to_string()).is_none(),
+            "duplicate environment ID {id}"
+        );
+    }
+    Ok(images)
+}
+
+pub(crate) fn environment_root(id: &str) -> PathBuf {
+    Path::new("/opt/env").join(id)
+}
+
 impl Config {
     pub fn from_env() -> anyhow::Result<Config> {
         Self::from_env_values(var)
@@ -111,6 +159,9 @@ impl Config {
             environments_dir: PathBuf::from(
                 var("QED_ENVIRONMENTS").unwrap_or_else(|| "/opt/qed/environments".into()),
             ),
+            environment_images: parse_environment_images(
+                &var("QED_ENVIRONMENT_IMAGES").unwrap_or_default(),
+            )?,
             default_environment: var("QED_DEFAULT_ENVIRONMENT"),
             projects: crate::declared::parse(&var("QED_PROJECTS").unwrap_or_default())?,
             sweep_sample_secs: var("QED_SWEEP_SAMPLE_SECS")
@@ -166,6 +217,40 @@ impl Config {
     }
 }
 
+/// Library-only metadata. Kernel profiles, reference tables and executable
+/// paths always come from the currently admitted verifier, not the library
+/// image, so updating the verifier cannot leave an older verdict policy active.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LibraryImage {
+    schema: String,
+    id: String,
+    toolchain: String,
+    lean_githash: String,
+    packages: BTreeMap<String, String>,
+    lean_path: Vec<PathBuf>,
+    packages_dir: Option<PathBuf>,
+}
+
+fn library_dir(root: &Path, relative: &Path) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(
+        !relative.as_os_str().is_empty()
+            && relative
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+        "library path {} must be relative to its image",
+        relative.display()
+    );
+    let path = root.join(relative);
+    anyhow::ensure!(
+        path.canonicalize()?.starts_with(root.canonicalize()?),
+        "library path {} leaves its image",
+        path.display()
+    );
+    drop(std::fs::read_dir(&path)?);
+    Ok(path)
+}
+
 /// The environments the worker can verify in, by id, each with its reference table.
 pub struct Environments {
     pub by_id: BTreeMap<String, (Environment, Reference, String)>,
@@ -191,10 +276,81 @@ impl Environments {
                     Environment::load(&f)?
                 };
                 let (r, sha) = Reference::load(&env.reference)?;
+                anyhow::ensure!(
+                    !by_id.contains_key(&env.id),
+                    "duplicate environment {}",
+                    env.id
+                );
                 by_id.insert(env.id.clone(), (env, r, sha));
             }
         }
         Ok(Environments { by_id })
+    }
+
+    /// Load libraries from the same immutable volumes the step pods will
+    /// mount. Bind each to the current core profile for the same Lean build.
+    pub(crate) fn load_images(&mut self, images: &BTreeMap<String, String>) -> anyhow::Result<()> {
+        self.load_images_at(Path::new("/opt/env"), images)
+    }
+
+    fn load_images_at(
+        &mut self,
+        base: &Path,
+        images: &BTreeMap<String, String>,
+    ) -> anyhow::Result<()> {
+        for (id, image) in images {
+            anyhow::ensure!(!self.by_id.contains_key(id), "duplicate environment {id}");
+            let root = base.join(id);
+            let library: LibraryImage =
+                serde_json::from_slice(&std::fs::read(root.join("library.json"))?)?;
+            anyhow::ensure!(
+                library.schema == "qed.library/v1" && &library.id == id,
+                "environment volume {id} has the wrong descriptor"
+            );
+            anyhow::ensure!(
+                !library.lean_path.is_empty() && !library.packages.is_empty(),
+                "environment {id} must contain a pinned compiled library"
+            );
+            anyhow::ensure!(
+                library.packages.values().all(|rev| rev.len() == 40
+                    && rev
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())),
+                "environment {id} contains an unpinned package"
+            );
+            let (core, reference, hash) = self
+                .by_id
+                .values()
+                .find(|(env, _, _)| env.toolchain == library.toolchain && env.packages.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("no core verifier for library {id} ({})", library.toolchain)
+                })?;
+            anyhow::ensure!(
+                !reference.lean_githash.is_empty()
+                    && reference.lean_githash == library.lean_githash,
+                "environment {id} was built with a different Lean build"
+            );
+            let mut env = core.clone();
+            env.id = id.clone();
+            env.lean_path = library
+                .lean_path
+                .iter()
+                .map(|p| library_dir(&root, p))
+                .collect::<anyhow::Result<_>>()?;
+            env.packages_dir = library
+                .packages_dir
+                .as_ref()
+                .map(|p| library_dir(&root, p))
+                .transpose()?;
+            env.read_only.push(root);
+            env.packages = library.packages;
+            env.roots = env.module_roots(&[])?.into_iter().collect();
+            env.images.insert("environment".into(), image.clone());
+            let reference = reference.clone();
+            let hash = hash.clone();
+            self.by_id.insert(id.clone(), (env, reference, hash));
+        }
+        Ok(())
     }
 
     /// Record the runtime's immutable image pin in each environment before the worker writes
@@ -264,6 +420,79 @@ mod tests {
         assert_eq!(m.get("XL"), Some(&0));
         assert!(parse_classes("Q=1").is_err());
         assert!(parse_classes("S").is_err());
+    }
+
+    #[test]
+    fn environment_image_configuration_requires_safe_ids_and_pins() {
+        let image = format!("ghcr.io/stubbi/qed-env@sha256:{}", "a".repeat(64));
+        let valid = format!("v4.33.1-fc-9097e2f9={image}");
+        assert_eq!(
+            parse_environment_images(&valid).unwrap()["v4.33.1-fc-9097e2f9"],
+            image
+        );
+        assert!(parse_environment_images("").unwrap().is_empty());
+        for invalid in [
+            format!("../env={image}"),
+            format!("a/b={image}"),
+            format!("a..b={image}"),
+            format!("a={image},a={image}"),
+            "a=ghcr.io/stubbi/qed-env:latest".into(),
+            format!("a=ghcr.io/other/qed-env@sha256:{}", "a".repeat(64)),
+        ] {
+            assert!(parse_environment_images(&invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn mounted_library_inherits_current_kernel_policy_and_exact_lean_build() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let id = "v4.36.0-library";
+        let root = temp.path().join(id);
+        std::fs::create_dir_all(root.join("lib"))?;
+        std::fs::create_dir_all(root.join("packages"))?;
+        // The module-root scan uses the primary toolchain library as well.
+        let tc = temp.path().join("lean");
+        std::fs::create_dir_all(tc.join("lib/lean"))?;
+        std::fs::write(root.join("lib/Example.olean"), b"fixture")?;
+        let mut core: Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.36.0-core.json"
+        ))?;
+        core.toolchain_dir = tc;
+        let reference = Reference {
+            toolchain: core.toolchain.clone(),
+            lean_githash: "a".repeat(40),
+            export_sha256: "test".into(),
+            constants: BTreeMap::new(),
+        };
+        let profile = core.kernels.clone();
+        let mut envs = Environments {
+            by_id: BTreeMap::from([(core.id.clone(), (core.clone(), reference, "ref".into()))]),
+        };
+        let mut descriptor = serde_json::json!({
+            "schema": "qed.library/v1", "id": id, "toolchain": core.toolchain,
+            "lean_githash": "a".repeat(40), "lean_path": ["lib"], "packages_dir": "packages",
+            "packages": {"example": "b".repeat(40)}
+        });
+        let p = root.join("library.json");
+        let pins = BTreeMap::from([(
+            id.to_string(),
+            format!("ghcr.io/stubbi/qed-env@sha256:{}", "c".repeat(64)),
+        )]);
+        std::fs::write(&p, serde_json::to_vec(&descriptor)?)?;
+        envs.load_images_at(temp.path(), &pins)?;
+        let (loaded, _, _) = &envs.by_id[id];
+        assert_eq!(loaded.kernels, profile);
+        assert_eq!(loaded.images["environment"], pins[id]);
+        assert!(loaded.provides("Example"));
+        envs.by_id.remove(id);
+        descriptor["lean_githash"] = "d".repeat(40).into();
+        std::fs::write(&p, serde_json::to_vec(&descriptor)?)?;
+        assert!(envs.load_images_at(temp.path(), &pins).is_err());
+        descriptor["lean_githash"] = "a".repeat(40).into();
+        descriptor["lean_path"] = serde_json::json!(["../lean/lib/lean"]);
+        std::fs::write(&p, serde_json::to_vec(&descriptor)?)?;
+        assert!(envs.load_images_at(temp.path(), &pins).is_err());
+        Ok(())
     }
 
     #[test]
