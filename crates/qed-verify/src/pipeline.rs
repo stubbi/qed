@@ -900,25 +900,59 @@ pub async fn run_env_replay(ctx: &Context<'_>, roots: &[String]) -> anyhow::Resu
     })
 }
 
-/// The export without the declarations that rest on axioms other than the standard three, for
-/// kernels that decline such axioms (con-leche exits 2 on a project's own axiom, and on `sorryAx`
-/// too, measured on v4.36.0). Written to `scratch` when anything is left out.
+/// What an export kernel checks: the export without its unsafe and partial declarations, which
+/// no kernel checks ([`Export::unchecked`]), and, for kernels that decline axioms other than the
+/// standard three (con-leche exits 2 on a project's own axiom, and on `sorryAx` too, measured on
+/// v4.36.0), without the declarations that rest on such axioms.
+struct Checked {
+    path: PathBuf,
+    sha256: String,
+    left_out_unsafe: usize,
+    left_out_partial: usize,
+    /// Declarations, not lines, left out for their axioms beyond the unsafe and partial ones.
+    left_out_axioms: usize,
+}
+
+/// The file an export kernel checks, written to `scratch` when anything is left out.
 fn restrict(
     export: &Path,
     scratch: &Path,
     limits: Limits,
-) -> Result<(PathBuf, usize, String), String> {
+    standard_axioms_only: bool,
+) -> Result<Checked, String> {
     use std::io::{Seek, SeekFrom};
     let mut f = open_export(export)?;
     let parsed = Export::parse(&mut f, limits).map_err(|e| e.to_string())?;
-    let (lines, left_out) = parsed.resting_outside(&STANDARD_AXIOMS);
+    let (mut lines, left_out_unsafe, left_out_partial) = parsed.unchecked()?;
+    let mut left_out_axioms = 0;
+    if standard_axioms_only {
+        let (axiom_lines, _) = parsed.resting_outside(&STANDARD_AXIOMS);
+        // Declarations, not lines: an inductive block is one line with several.
+        left_out_axioms = parsed
+            .consts
+            .iter()
+            .filter(|c| axiom_lines.contains(&c.line) && !lines.contains(&c.line))
+            .count();
+        lines.extend(axiom_lines);
+    }
     let parsed_sha256 = parsed.sha256.clone();
     drop(parsed);
-    if left_out == 0 {
-        return Ok((export.to_path_buf(), 0, parsed_sha256));
+    if lines.is_empty() {
+        return Ok(Checked {
+            path: export.to_path_buf(),
+            sha256: parsed_sha256,
+            left_out_unsafe,
+            left_out_partial,
+            left_out_axioms,
+        });
     }
     f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-    let path = scratch.join("restricted.ndjson");
+    let name = if standard_axioms_only {
+        "restricted-standard-axioms.ndjson"
+    } else {
+        "restricted.ndjson"
+    };
+    let path = scratch.join(name);
     let out = std::fs::File::create(&path).map_err(|e| e.to_string())?;
     let (read, written) = crate::export::copy_without_lines(
         f,
@@ -930,7 +964,13 @@ fn restrict(
     if read != parsed_sha256 {
         return Err("the export changed while QED read it".into());
     }
-    Ok((path, left_out, written))
+    Ok(Checked {
+        path,
+        sha256: written,
+        left_out_unsafe,
+        left_out_partial,
+        left_out_axioms,
+    })
 }
 
 /// The files compared by every configuration that refers to these modules.
@@ -940,12 +980,13 @@ struct ComparisonExports {
     solutions: BTreeMap<String, PathBuf>,
 }
 
-/// One isolated input to an export kernel. Restricted kernels can share its filtered file.
+/// One isolated input to an export kernel. Kernels share its filtered files: one for all
+/// axioms, one for the standard three.
 struct KernelExport<'a> {
     module: Option<(&'static str, &'a str)>,
     path: &'a Path,
     dir: PathBuf,
-    restricted: Option<Result<(PathBuf, usize, String), String>>,
+    checked: [Option<Result<Checked, String>>; 2],
 }
 
 impl KernelExport<'_> {
@@ -961,19 +1002,23 @@ impl KernelExport<'_> {
             "export_sha256".into(),
             json!(file_sha256(self.path).map_err(|e| e.to_string())?),
         );
-        let checked = if k.standard_axioms_only {
-            let restriction = self
-                .restricted
-                .get_or_insert_with(|| restrict(self.path, &self.dir, limits));
-            let (path, left_out, sha) = restriction.as_ref().map_err(Clone::clone)?;
-            if *left_out > 0 {
-                evidence.insert("left_out".into(), json!(left_out));
-                evidence.insert("checked_export_sha256".into(), json!(sha));
+        let (path, dir) = (self.path, self.dir.as_path());
+        let restriction = self.checked[usize::from(k.standard_axioms_only)]
+            .get_or_insert_with(|| restrict(path, dir, limits, k.standard_axioms_only));
+        let c = restriction.as_ref().map_err(Clone::clone)?;
+        if c.path != self.path {
+            for (key, n) in [
+                ("left_out_unsafe", c.left_out_unsafe),
+                ("left_out_partial", c.left_out_partial),
+                ("left_out", c.left_out_axioms),
+            ] {
+                if n > 0 {
+                    evidence.insert(key.into(), json!(n));
+                }
             }
-            path.as_path()
-        } else {
-            self.path
-        };
+            evidence.insert("checked_export_sha256".into(), json!(c.sha256));
+        }
+        let checked = c.path.as_path();
         let config = self
             .dir
             .join(format!("{}.json", k.name.replace(['/', ' '], "-")));
@@ -1045,7 +1090,7 @@ async fn kernels(
             } else {
                 scratch.join(format!("compared-{index}"))
             },
-            restricted: None,
+            checked: [None, None],
         })
         .collect();
     for k in &ctx.env.kernels {
@@ -3557,8 +3602,8 @@ mod tests {
 {"thm":{"name":4,"levelParams":[],"type":1,"value":2,"all":[4]}}
 "#;
 
-    /// The export the standard-axiom kernels check is written from the file a line at a time,
-    /// never held whole, and it is the export QED parsed.
+    /// The export a kernel checks is written from the file a line at a time, never held whole,
+    /// and it is the export QED parsed.
     #[test]
     fn a_restricted_export_is_written_from_the_file() {
         let t = tempfile::tempdir().unwrap();
@@ -3566,17 +3611,26 @@ mod tests {
         std::fs::create_dir(&scratch).unwrap();
         let plain = t.path().join("plain.ndjson");
         std::fs::write(&plain, EXPORT).unwrap();
-        let (path, n, sha) = restrict(&plain, &scratch, Limits::default()).unwrap();
-        assert_eq!((path.as_path(), n), (plain.as_path(), 0));
-        assert_eq!(sha, qed_core::sha256_hex(EXPORT.as_bytes()));
+        for standard_axioms_only in [false, true] {
+            let c = restrict(&plain, &scratch, Limits::default(), standard_axioms_only).unwrap();
+            assert_eq!(c.path, plain);
+            assert_eq!(
+                (c.left_out_unsafe, c.left_out_partial, c.left_out_axioms),
+                (0, 0, 0)
+            );
+            assert_eq!(c.sha256, qed_core::sha256_hex(EXPORT.as_bytes()));
+        }
 
         let full = t.path().join("full.ndjson");
         std::fs::write(&full, format!("{EXPORT}{AXIOMS}")).unwrap();
-        let (path, n, sha) = restrict(&full, &scratch, Limits::default()).unwrap();
+        // Every axiom is kept for a kernel that takes them all.
+        let c = restrict(&full, &scratch, Limits::default(), false).unwrap();
+        assert_eq!(c.path, full);
+        let c = restrict(&full, &scratch, Limits::default(), true).unwrap();
         // `P` is no standard axiom either, so all three declarations go; expression lines stay.
-        assert_eq!(n, 3);
-        let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(sha, qed_core::sha256_hex(&bytes));
+        assert_eq!(c.left_out_axioms, 3);
+        let bytes = std::fs::read(&c.path).unwrap();
+        assert_eq!(c.sha256, qed_core::sha256_hex(&bytes));
         let kept: String = AXIOMS
             .lines()
             .filter(|l| l.starts_with(r#"{"ie""#))
@@ -3586,7 +3640,61 @@ mod tests {
 
         let link = t.path().join("link.ndjson");
         std::os::unix::fs::symlink(&full, &link).unwrap();
-        assert!(restrict(&link, &scratch, Limits::default()).is_err());
+        assert!(restrict(&link, &scratch, Limits::default(), true).is_err());
+    }
+
+    /// Lean adds a partial `f._unsafe_rec` for every recursive definition. No kernel checks it,
+    /// and nanoda panics on it, so every export kernel gets the export without it, and the step
+    /// says how many it left out.
+    #[test]
+    fn every_kernel_checks_the_export_without_partial_and_unsafe_declarations() {
+        const RECURSIVE: &str = r#"{"in":5,"str":{"pre":0,"str":"f"}}
+{"in":6,"str":{"pre":5,"str":"_unsafe_rec"}}
+{"def":{"name":5,"levelParams":[],"type":0,"value":0,"hints":"opaque","safety":"safe","all":[5]}}
+{"def":{"name":6,"levelParams":[],"type":0,"value":0,"hints":"opaque","safety":"partial","all":[6]}}
+"#;
+        let t = tempfile::tempdir().unwrap();
+        let scratch = t.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let file = t.path().join("export.ndjson");
+        std::fs::write(&file, format!("{EXPORT}{RECURSIVE}")).unwrap();
+        let mut input = KernelExport {
+            module: None,
+            path: &file,
+            dir: scratch.clone(),
+            checked: [None, None],
+        };
+        let nanoda = KernelSpec {
+            name: "nanoda".into(),
+            input: KernelInput::Export,
+            argv: vec!["nanoda_bin".into(), "{config}".into()],
+            from: "leanprover/lean4:v4.36.0".into(),
+            version: "0.4.17".into(),
+            counts: true,
+            note: String::new(),
+            toolchain_dir: None,
+            standard_axioms_only: false,
+            family: None,
+            own: false,
+        };
+        let mut evidence = BTreeMap::new();
+        let argv = input
+            .arguments(&nanoda, Limits::default(), &[], &mut evidence)
+            .unwrap();
+        let cfg: Value = serde_json::from_slice(&std::fs::read(&argv[1]).unwrap()).unwrap();
+        let checked = PathBuf::from(cfg["export_file_path"].as_str().unwrap());
+        assert_ne!(checked, file);
+        let text = std::fs::read_to_string(&checked).unwrap();
+        assert!(
+            text.contains(r#""name":5,"#) && !text.contains(r#""name":6,"#),
+            "{text}"
+        );
+        assert_eq!(evidence["left_out_partial"], json!(1));
+        assert!(!evidence.contains_key("left_out_unsafe"));
+        assert_eq!(
+            evidence["checked_export_sha256"],
+            json!(qed_core::sha256_hex(text.as_bytes()))
+        );
     }
 
     #[test]

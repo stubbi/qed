@@ -112,6 +112,16 @@ static OLDEST_UNSIGNED_AT: LazyLock<IntGauge> = LazyLock::new(|| {
     )
 });
 
+static OLDEST_UNANCHORED_AT: LazyLock<IntGauge> = LazyLock::new(|| {
+    register(
+        IntGauge::new(
+            "qed_log_oldest_unanchored_timestamp_seconds",
+            "Unix timestamp of the oldest signed head not anchored in Rekor, in seconds; 0 if none",
+        )
+        .expect("valid metric"),
+    )
+});
+
 /// Define every metric. Called once at start-up, so that a bad definition stops the worker there
 /// rather than at its first run.
 pub fn init() {
@@ -124,6 +134,7 @@ pub fn init() {
     LazyLock::force(&HEAD);
     LazyLock::force(&HEAD_SIGNED_AT);
     LazyLock::force(&OLDEST_UNSIGNED_AT);
+    LazyLock::force(&OLDEST_UNANCHORED_AT);
 }
 
 pub fn run_finished(result: &str, secs: f64) {
@@ -145,6 +156,7 @@ fn set_head(head: &log::HeadMetrics) {
     HEAD.set(head.seq);
     HEAD_SIGNED_AT.set(head.signed_timestamp_seconds);
     OLDEST_UNSIGNED_AT.set(head.oldest_unsigned_timestamp_seconds);
+    OLDEST_UNANCHORED_AT.set(head.oldest_unanchored_timestamp_seconds);
 }
 
 fn set_queue(groups: &[jobs::MetricGroup], snapshot_at: i64) {
@@ -215,6 +227,7 @@ mod tests {
                 seq: 3,
                 signed_timestamp_seconds: 1_767_456_000,
                 oldest_unsigned_timestamp_seconds: 1_767_456_005,
+                oldest_unanchored_timestamp_seconds: 1_767_456_001,
             });
             super::set_queue(
                 &[super::jobs::MetricGroup {
@@ -231,6 +244,7 @@ mod tests {
         assert!(text.contains("qed_log_head_seq 3"));
         assert!(text.contains("qed_log_head_signed_timestamp_seconds 1767456000"));
         assert!(text.contains("qed_log_oldest_unsigned_timestamp_seconds 1767456005"));
+        assert!(text.contains("qed_log_oldest_unanchored_timestamp_seconds 1767456001"));
         assert!(text.contains("qed_jobs{kind=\"verify\",state=\"queued\"} 2"));
         assert!(text.contains("qed_queue_oldest_queued_seconds 90"));
         assert!(text.contains("qed_queue_snapshot_unixtime_seconds 1767456010"));

@@ -41,9 +41,11 @@ pub struct HeadMetrics {
     pub seq: i64,
     pub signed_timestamp_seconds: i64,
     pub oldest_unsigned_timestamp_seconds: i64,
+    pub oldest_unanchored_timestamp_seconds: i64,
 }
 
-/// Persisted timestamps of the newest signed head and the oldest entry it does not cover.
+/// Persisted timestamps of the newest signed head, the oldest entry it does not cover, and the
+/// oldest signed head not anchored in Rekor.
 pub async fn head_metrics(pool: &PgPool) -> Result<HeadMetrics, sqlx::Error> {
     sqlx::query_as(
         "with signed as (
@@ -56,7 +58,14 @@ pub async fn head_metrics(pool: &PgPool) -> Result<HeadMetrics, sqlx::Error> {
          select latest.*, coalesce((
              select floor(extract(epoch from created_at))::bigint
              from log_entries where log_entries.seq > latest.seq order by seq limit 1
-         ), 0) as oldest_unsigned_timestamp_seconds
+         ), 0) as oldest_unsigned_timestamp_seconds,
+         coalesce((
+             select floor(extract(epoch from h.created_at))::bigint from log_heads h
+             where not exists (
+                 select 1 from log_head_anchors a where a.seq = h.seq and a.service = 'rekor'
+             )
+             order by h.seq limit 1
+         ), 0) as oldest_unanchored_timestamp_seconds
          from latest",
     )
     .fetch_one(pool)
@@ -173,6 +182,8 @@ mod tests {
                     seq,
                     signed_timestamp_seconds: 1_767_456_100 + seq,
                     oldest_unsigned_timestamp_seconds: oldest,
+                    // No head is anchored, so the oldest unanchored is the first head signed.
+                    oldest_unanchored_timestamp_seconds: 1_767_456_101,
                 }
             );
         }

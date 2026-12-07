@@ -297,7 +297,9 @@ step whose standard output goes to a file writes it to its own directory on the 
 directory must be one of its mounts.
 
 **Every Job.** RuntimeClass `gvisor-qed`; the QED Lean pool's node selector and toleration
-(`sciencehub.sh/pool=qed-lean`, `QED_VERIFY_POOL`) and priority class `qed`. The pod mounts the
+(`sciencehub.sh/pool=qed-lean`, `QED_VERIFY_POOL`) and priority class `qed-verify`. The pool starts
+with no node, and the cluster autoscaler starts one only for a pod at or above its expendable
+priority cutoff (-10 by default), so the class must be at least that. The pod mounts the
 run's claim and an `emptyDir` at `/tmp`. `QED_VERIFY_IMAGE` pins the public verifier image by
 digest. If `QED_VERIFY_PULL_SECRET` is set, only the kubelet uses that Secret (ADR 0007).
 Containers receive neither a service account token nor a Secret. They run as uid and gid 65534
@@ -499,6 +501,16 @@ environment file), and the step records how many it left out (`left_out`) and th
 checked. A verified theorem is accepted by all six; a conditional one by four, and the two con
 kernels are recorded as declined for it (see [Listing](#listing)).
 
+Unsafe and partial declarations, measured on the first project run: no kernel checks them. Lean's
+checker and `lean4lean` skip them on replay, `nanoda` panics on them (an assertion in its parser),
+and `con-leche` and `con-ron` decline them. Lean adds a partial `f._unsafe_rec` for every recursive
+definition, so almost every project has some. Every export kernel therefore checks the export
+without them. Lean's kernel refuses a safe declaration that mentions one, so what remains is
+closed; QED checks that before writing the file, and an export where a kept declaration mentions
+one is refused. The step records how many it left out (`left_out_unsafe`, `left_out_partial`) and
+the SHA-256 of what it checked (`checked_export_sha256`). None of them is listed. A `partial def`
+is listed by the safe opaque constant Lean makes for it, which the kernels do check.
+
 ### Lean v4.33.1 (the catalogue's environment): `v4.33-module-replay+v4.36-advisory`
 
 The v4.36 kernels cannot give a sound verdict on a v4.33.1 export, measured on the full v4.33.1
@@ -617,8 +629,10 @@ Housekeeping in every worker queues the sweeps that are due (`sweep.rs`): once p
 the worker has, a sweep that re-verifies in that environment every verified or failed candidate
 whose latest QED run used another environment of the same toolchain; and every
 `QED_SWEEP_SAMPLE_SECS` (a day by default), a sample of `QED_SWEEP_SAMPLE_SIZE` (20) verified
-candidates that a listed theorem rests on, each in the environment of that listing. Idempotency keys make each sweep happen once
-however many workers run, and queue each candidate once per sweep.
+candidates that a listed theorem rests on, each in the environment of that listing. Every six
+hours, one more attempt for each candidate whose last run ended in a fault: a fault is no verdict,
+so a candidate gets one once the infrastructure works again. Idempotency keys make each sweep
+happen once however many workers run, and queue each candidate once per sweep.
 
 A run chooses its environment by the toolchain the candidate's submission recorded (the site reads
 `lean-toolchain` at submission), or by the environment `submit-project --environment` or
@@ -698,9 +712,11 @@ Every recorded verification appends one entry in the same transaction that write
 `entry_sha256 = sha256(canonical {attestation_sha256, prev, seq})`, starting from 64 zeros. A
 transaction-level advisory lock serialises appends. A private run is logged by its hashes only.
 
-**Signed heads.** The worker signs the head every `QED_HEAD_INTERVAL_SECS` (an hour by default) when
-it moved: Ed25519 over `qed-log-head/v1\n{seq}\n{entry_sha256}`. The key id is `ed25519:` and the
-first 16 hex digits of the SHA-256 of the public key. Public keys are published in `signing_keys`
+**Signed heads.** `qed-worker sign`, a process of its own that holds the key and runs no
+verification, signs the head every `QED_HEAD_INTERVAL_SECS` (an hour by default) when it moved:
+Ed25519 over `qed-log-head/v1\n{seq}\n{entry_sha256}`. It signs only a chain that verifies and
+contains the last head it signed, and anchors only heads that are entries of that chain and carry
+its signature (ADR 0015). The key id is `ed25519:` and the first 16 hex digits of the SHA-256 of the public key. Public keys are published in `signing_keys`
 (PEM) and served by the site. `qed-worker verify-log` re-checks every link, that every stored
 attestation still has the digest the log sealed (an attestation edited in the database is found),
 and the latest head's signature.

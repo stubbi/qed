@@ -8,7 +8,8 @@ the engine.
 
 | Binary | Where it runs | What it does |
 | --- | --- | --- |
-| `qed-worker` | Deployment in namespace `qed` | Ingest, the job queue, run orchestration, head signing, Rekor anchoring, sweeps, metrics |
+| `qed-worker serve` | Deployment `qed-worker` in namespace `qed` | Ingest, the job queue, run orchestration, sweeps, metrics. In production it holds no signing key |
+| `qed-worker sign` | Deployment `qed-signer` in namespace `qed` | Head signing and Rekor anchoring, every `QED_HEAD_INTERVAL_SECS`. The only process with the signing key; it reaches only the database and Rekor |
 | `qed-verify` | Step pods, and on a witness's own machine | The pipeline steps, the measuring shim, references, witness runs |
 | `qed-export` | Step pods (verify image) | Writes NDJSON exports; one build per toolchain |
 
@@ -19,8 +20,11 @@ qed-worker migrate                       apply migrations
 qed-worker serve                         apply migrations, then job loops, housekeeping, DOIs and
                                          reviews when enabled, /healthz and /metrics
 qed-worker drain                         run jobs until the queue is empty, then stop
+qed-worker sign                          sign and anchor the head every QED_HEAD_INTERVAL_SECS
+                                         until stopped; refuses to start without a key
 qed-worker keygen                        new log signing key (prints the seed once)
-qed-worker sign-head                     sign the head now and anchor it
+qed-worker sign-head                     sign the head now and anchor it (needs the key: in
+                                         production, run it in the qed-signer pod)
 qed-worker verify-log                    re-check every link, every stored attestation, the latest head
 qed-worker archive-native-release <release-id> --retain-until <RFC 3339 timestamp>
 qed-worker ingest-catalogue --repo … --feed … --source-id … --environment … --layout …
@@ -118,7 +122,7 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_PISA_URL` | none | PISA client, off when unset; never a verdict source |
 | `QED_VERIFY_NAMESPACE`, `QED_VERIFY_IMAGE`, `QED_VERIFY_RUNTIME_CLASS` | `qed-verify`, none, `gvisor-qed` | Kubernetes executor: where Jobs run, the verifier image by digest, the RuntimeClass |
 | `QED_VERIFY_PULL_SECRET` | none | Optional Secret name for kubelet image pulls from an authenticated registry |
-| `QED_VERIFY_POOL`, `QED_VERIFY_PRIORITY_CLASS` | `sciencehub.sh/pool=qed-lean`, `qed` | The node selector and toleration of the QED Lean pool; the Jobs' priority class |
+| `QED_VERIFY_POOL`, `QED_VERIFY_PRIORITY_CLASS` | `sciencehub.sh/pool=qed-lean`, `qed-verify` | The node selector and toleration of the QED Lean pool; the Jobs' priority class, which must be at or above the cluster autoscaler's expendable cutoff (-10 by default) so that a waiting Job starts a node |
 | `QED_VERIFY_VOLUME_SIZE`, `QED_VERIFY_STORAGE_CLASS` | `20Gi`, the cluster's default | Each run's PersistentVolumeClaim |
 | `QED_STEP_MEMORY`, `QED_STEP_CPU` | `14Gi`, `1` | A step's memory (requested at the limit) and CPU request |
 | `QED_VERIFY_MAX_OUTPUT_BYTES` | 4 GiB | The most a step's outputs may weigh when they are copied back to the worker; fewer than 1,024 chunks of 64 MiB |
@@ -160,7 +164,7 @@ the bytes read from its recorded object version.
   the named git and package hosts. `collect` can reach the named storage host. `build` and
   `replay` have no egress.
 - **Secrets** (1Password items, as stubbi/cloud names them): the database URL from CloudNativePG
-  (`qed-db-app`), `qed-log-signing` (worker only), `qed-object-storage` (the S3 keys of the
+  (`qed-db-app`), `qed-log-signing` (`qed-signer` only), `qed-object-storage` (the S3 keys of the
   artifacts bucket), `qed-app` (`QED_SECRET`); with DOIs or reviews on, `qed-datacite`,
   `qed-anthropic` and `qed-openai` (worker only).
 - **Buckets.** One for blobs (logs, attestations, exports), versioned; one public bucket for the log
@@ -179,6 +183,7 @@ the bytes read from its recorded object version.
 | `qed_log_head_seq` | gauge | |
 | `qed_log_head_signed_timestamp_seconds` | gauge | |
 | `qed_log_oldest_unsigned_timestamp_seconds` | gauge | |
+| `qed_log_oldest_unanchored_timestamp_seconds` | gauge | 0 when every signed head is anchored in Rekor |
 
 Queue metrics cover cost classes with a positive `QED_CLASSES` slot count. The oldest queued
 job's age starts when it becomes eligible to run. The age is zero when no jobs are ready.

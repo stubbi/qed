@@ -37,6 +37,9 @@ enum Cmd {
     Serve,
     /// Take and run jobs until the queue has none left, then stop (for local runs and tests).
     Drain,
+    /// Sign and anchor the log head every `QED_HEAD_INTERVAL_SECS` until stopped. The only
+    /// production process that holds the signing key.
+    Sign,
     /// Make a log signing key. Prints the seed (keep it secret) and the public key.
     Keygen,
     /// Read a statement catalogue checkout and enqueue its candidates.
@@ -350,12 +353,17 @@ async fn main() -> anyhow::Result<()> {
         println!("migrated");
         return Ok(());
     }
+    if let Cmd::Sign = cli.cmd {
+        return signer::serve(config).await;
+    }
     if matches!(cli.cmd, Cmd::Serve | Cmd::Drain) {
         return service::run(config, matches!(cli.cmd, Cmd::Serve)).await;
     }
     let app = Arc::new(app::App::new(config).await?);
     match cli.cmd {
-        Cmd::Serve | Cmd::Drain => unreachable!("service commands return before command dispatch"),
+        Cmd::Serve | Cmd::Drain | Cmd::Sign => {
+            unreachable!("service commands return before command dispatch")
+        }
         Cmd::IngestCatalogue {
             repo,
             feed,
