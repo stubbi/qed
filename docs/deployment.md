@@ -48,8 +48,9 @@ main commit. The verifier cache is omitted because its toolchains are too large.
 Missing credentials or an evicted cache cause a cold build. Cache exports have a
 two-minute timeout and cannot fail a validated CI run. See
 [ADR 0012](decisions/0012-fast-web-deployment.md) for the trust boundary.
-Web and worker dependency layers use a fixed filesystem epoch so that a new commit
-does not invalidate Docker's `WORKDIR` cache. The commit and tag remain in the
+All images use a fixed filesystem epoch so that a new commit does not invalidate
+Docker's `WORKDIR` cache or change the digests of otherwise identical runtime layers.
+The verifier keeps each Lean toolchain in its own runtime layer. The commit and tag remain in the
 embedded version and image labels. Superseded CI runs are cancelled, including on
 main. Publication and deployment jobs remain uncancelled.
 

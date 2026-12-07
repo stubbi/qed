@@ -96,7 +96,9 @@ FROM debian
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates=20250419~deb12u2 git=1:2.39.5-0+deb12u3 \
  && rm -rf /var/lib/apt/lists/*
-COPY --from=lean /opt/lean /opt/lean
+# Separate toolchain layers: a new version must not make nodes pull the other one again.
+COPY --from=lean /opt/lean/v4.33.1 /opt/lean/v4.33.1
+COPY --from=lean /opt/lean/v4.36.0 /opt/lean/v4.36.0
 COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-export /opt/qed-export/v4.33.1/bin/qed-export
 COPY --from=lean /opt/qed-export/v4.33.1/bin/qed-modcheck /opt/qed-export/v4.33.1/bin/qed-modcheck
 COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-export /opt/qed-export/v4.36.0/bin/qed-export

@@ -32,6 +32,9 @@ verify) binaries=(qed-verify); user=65534:65534; shell=yes ;;
 esac
 
 docker image inspect "$ref" >/dev/null 2>&1 || docker pull --quiet "$ref" >/dev/null
+size="$(docker image inspect --format '{{.Size}}' "$ref")"
+[[ "$size" =~ ^[0-9]+$ && "$size" != 0 ]] || fail "cannot measure the size of $ref"
+echo "image uncompressed size: $size bytes ($name)"
 actual="$(docker image inspect --format '{{.Config.User}}' "$ref")"
 [[ "$actual" == "$user" ]] || fail "$ref runs as '$actual', not $user"
 
