@@ -1,5 +1,7 @@
 //! Portable source for an immutable QED revision.
 
+pub mod verification;
+
 use std::io::Read;
 
 use anyhow::{Context, Result, ensure};

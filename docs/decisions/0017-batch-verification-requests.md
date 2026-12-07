@@ -17,12 +17,13 @@ inputs, records the evidence and returns a verdict. A client may use the API or 
 
 ## Public contract
 
-Add two authenticated resources under `/api/v1`:
+Add a batch resource and a private evidence subresource under `/api/v1`:
 
 | Request | Response |
 | --- | --- |
 | `POST /verification-batches` | Accept 1 to 100 requests; return `202`, batch ID and item IDs |
-| `GET /verification-batches/{id}` | Bounded list of the same items with their current state and evidence links |
+| `GET /verification-batches/{id}` | Bounded list of the same items with their current state and verification IDs |
+| `GET /verification-batches/{id}/items/{item}/verification` | The exact sealed evidence of a completed item |
 
 One request is a batch of one. A batch has a client-generated UUID `request_id`, and each
 item has a unique `key` chosen by the client. Reusing the request ID with identical inputs
@@ -34,10 +35,10 @@ The request body has a versioned schema generated from shared request types. Acc
 explicitly supported kinds, with the same semantics as the verifier:
 
 - `source`: the existing portable `qed.source/v1` revision with its verified content digest.
-- `pair`: an ordered list of challenge modules, the solution module, a named target and
-  named result in the solution. Support the same-name comparison and disproof cases
-  through the existing verifier, with an explicit target and claim polarity. Each module
-  gives its exact UTF-8 source and Lean module name; validate names, paths, limits and
+- `pair`: an ordered list of challenge modules, the solution source, a named target and
+  named result in the solution. Support one theorem per same-name comparison and disproof cases
+  through the existing verifier, with an explicit target and claim polarity. Each challenge module
+  gives its exact UTF-8 source and Lean module name; the server names the solution module. Validate names, paths, limits and
   uniqueness before queueing. Do not accept compiled modules, custom execution commands,
   ad hoc kernel settings or an unbounded dependency graph.
 - `project`: a supported public repository, a full immutable commit hash, an optional
@@ -48,8 +49,7 @@ explicitly supported kinds, with the same semantics as the verifier:
 A pair names a qualified environment by its public environment ID. Its descriptor fixes
 Lean, package commits and the environment digest. The service rejects an unknown or
 unqualified environment; it must not silently use core in place of a requested library.
-An environment discovery resource lists stable IDs, toolchain and dependency revision
-metadata only. It does not reveal infrastructure settings. Source and project verification
+The private pilot provisions environment IDs through the operator. An environment discovery resource can later list stable IDs, toolchain and dependency revision metadata only. Source and project verification
 use the existing exact-toolchain and manifest checks.
 
 Prefer one small JSON body over a new upload protocol. The initial limits are 100 items,
@@ -61,33 +61,23 @@ client can split a larger collection into independently retryable batches.
 ## Attribution
 
 A request records the submitter (the authenticated QED account), source provenance and the
-contributor as separate roles. A request may include a structured origin reference. It
-must not contain a free-form claimed author ID, QED account ID or a right to publish on
-another person's behalf.
+contributors as separate roles. The caller may supply a structured source reference and up to
+16 reported contributors as `{"provider":"github","handle":"alice"}` records. QED accepts
+these credits as reported immediately. No provider lookup is required to queue or verify a
+proof. The source reference may name a public repository, PR number, exact head and proof path.
+Other provider names can be stored without a GitHub-specific integration.
 
-For GitHub PR provenance, accept the base repository, PR number, exact head commit and
-relative proof file path. QED independently resolves read-only public evidence for the
-PR: repository identity, PR author numeric ID, observed head and the submitted file at
-that immutable head. The source's proof bytes must match the verified input. Do not trust
-an observer's supplied username or commit authorship display string. A PR author receives
-credit for the submission, not necessarily sole mathematical authorship. A bot or unknown
-contributor is labelled as such. A renamed GitHub handle does not change the numeric ID.
+A reported handle does not authenticate its owner. Do not accept a QED account ID or confer
+account access or ownership from a submission. Preserve the reporting client, immutable source
+reference and reported handle so mistaken credits can be corrected and their source is visible.
+When a person registers, use the existing claim flow to link the provider identity under the
+applicable identity policy. GitHub login matching is case-insensitive. If a handle changes or is
+reassigned, retain the historical credit and its provenance rather than silently linking it to a
+new person. Proof verification and publication status remain independent of identity claiming.
 
-Source lookup is bounded and only uses the existing supported provider hosts. It is a
-read-only provenance adapter, not a webhook subscription or GitHub installation. A source
-reference for an older PR revision whose head cannot be established from trusted evidence
-remains `unconfirmed`; do not silently substitute the latest head. No external identity is
-credited until the immutable proof and provider evidence agree. The verification may still
-run privately when provenance is missing, unavailable or unconfirmed; its evidence states
-that fact independently of the mathematical verdict. Allow a retry of the attribution
-lookup without re-running valid mathematics. Cache resolved immutable evidence, and use
-provider backoff and shared quotas for metadata requests.
-
-Store resolved credits against `external_accounts` and their evidence, not against the
-observer's account. When a contributor signs in later, link to the same external account
-using the existing claim flow. Source evidence and role remain immutable; a later handle
-change updates presentation, not identity or proof history. A person who has not registered
-can have an unclaimed identity. No email-address or display-name matching.
+No observer needs a GitHub App installation on the source repository. QED neither writes to the
+repository nor depends on a provider API being available during verification. A source may be
+reported by multiple observers; neither report is a second mathematical verdict.
 
 ## Queue and visibility
 
@@ -96,7 +86,7 @@ immutable request items and their jobs in one transaction. A batch is not a sing
 verification: each item gets an independent verdict, fault handling and evidence. A bulk
 client cannot select worker CPU, priority, kernel profile, retries or override the verifier's
 limits. Use existing job lease and fenced verdict publication. Group work by compatible
-qualified environment behind the queue, not in the API ([ADR 0016](0016-warm-verifier-pools.md)).
+qualified environment behind the queue, not in the API ([ADR 0018](0018-warm-verifier-pools.md)).
 
 Deduplicate retries within the submitting account. The content identity includes exact
 inputs and qualified environment digest; a different source head is a different request.
@@ -105,9 +95,8 @@ Do not allow one client's private inputs, status or evidence to leak through ded
 Existing candidate and verification visibility checks continue to apply.
 
 The first implementation only verifies privately, including benchmarks. A separate explicit
-publication operation can later use a proven public-source licence, independently confirmed
-contributor evidence and a passing exact verification. It must not grant the observer
-ownership of the contributor's identity or their projects. No automatic publication or
+publication operation can later use a proven public-source licence, reported contributor attribution and a passing exact verification. It must not grant the observer
+ownership of the contributor's identity or their projects. No publication in the private pilot or
 third-party repository mutation is implied by submitting a batch. Published results use
 normal QED theorem and attestation URLs.
 
@@ -122,8 +111,7 @@ configured limits and do not claim success when only some items were saved.
 
 The status response echoes the client key, item ID, state (`queued`, `running`, `finished`),
 verdict (`pass`, `fail`, `fault`, or absent until terminal), reason code, timestamps for
-acceptance, start and completion, the selected environment, provenance status, and an
-owner-scoped evidence link. A final `fault` is not a failed proof; retries are visible.
+acceptance, start and completion, the selected environment, reported contributor attribution, source reference, expected and actual pair polarity, claim-match status and an owner-scoped evidence link. A final `fault` is not a failed proof; retries are visible.
 The response is bounded by the maximum batch size. It need not return source bytes or
 internal node/pod names. Expose exact run detail through an authenticated owner-scoped
 resource built on the same run types as the native draft API, and no new public log format.
@@ -138,7 +126,7 @@ qed submit --batch requests.json --json
 qed status --batch <id> --json
 ```
 
-`qed submit` accepts one request or the same batch envelope (file or `-` for standard input).
+`qed submit` accepts the batch envelope, including a single-item batch (file or `-` for standard input).
 The CLI reuses the existing server origin and `--token-file` / `QED_TOKEN` handling. It does
 not execute the input. JSON output contains the same names and identifiers as the API;
 progress goes to standard error. Repeated submission retains the original request ID. A
@@ -149,7 +137,7 @@ observer, not the QED CLI, provides repository-specific discovery and submission
 ## Qualification and benchmark
 
 1. Test request schema, bounds, token scoping, idempotency under concurrent requests, quota
-   accounting, ownership, provenance mismatch and renamed accounts, private evidence, per-item
+   accounting, ownership, reported attribution and account claiming, private evidence, per-item
    faults and retries, and equivalence to the existing verifier for the same inputs.
 2. Run the API and CLI against a production-like queue and qualified environment, then the
    same authenticated private path on production. Confirm request-to-verdict timestamps and
@@ -161,6 +149,13 @@ observer, not the QED CLI, provides repository-specific discovery and submission
    proof and checker policy; if a semantic transformation is required, record it and test that
    it preserves the claim. Qualified dependency environment and actual verdict comparison are
    prerequisites for a paired result. Do not count a skipped or cached verdict as a fresh check.
+   The benchmark client reads the observer's independent 100-row manifest. Each row records an
+   immutable source run/job, and either an exclusion reason or the ordered file roles, modules,
+   paths, byte lengths and hashes, comparison, pinned Lean build and package revisions, and
+   hashes of the source workflow, checker, dependency manifest and checker policy. Only qualified
+   rows enter the batch. Every sealed result must match that manifest, including theorem and
+   environment. The observer must establish the manifest from the job's immutable checkout and
+   actual checker, not regenerate it from the QED request. A mismatch stops the comparison.
 4. Compare GitHub run creation to job start (queue), job start to completion (execution), and
    creation to completion. Compare QED accepted request to start, start to final verdict, and
    acceptance to verdict, plus the whole 100-item batch completion time. Report p50 and p95,

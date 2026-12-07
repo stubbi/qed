@@ -33,6 +33,7 @@ pub mod seo;
 pub mod shell;
 pub mod state;
 pub mod util;
+mod verification_batches;
 mod workspace;
 
 use std::time::Duration;
@@ -70,6 +71,17 @@ pub fn app(st: Shared) -> Router {
         )
         .route("/witness-runs", post(api::post_witness))
         .route("/status", get(api::status))
+        .route(
+            "/verification-batches",
+            post(verification_batches::post).layer(axum::extract::DefaultBodyLimit::max(
+                qed_source::verification::MAX_BODY_BYTES,
+            )),
+        )
+        .route("/verification-batches/{id}", get(verification_batches::get))
+        .route(
+            "/verification-batches/{id}/items/{item}/verification",
+            get(verification_batches::evidence),
+        )
         .route("/native/projects/{project}/drafts", post(native::push))
         .route("/native/drafts/{id}", get(native::status))
         .route("/native/drafts/{id}/runs/{run}", get(native::run))

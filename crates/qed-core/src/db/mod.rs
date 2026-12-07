@@ -19,6 +19,7 @@ pub mod registry;
 pub mod runs;
 pub mod settings;
 pub mod signin;
+pub mod verification_batches;
 pub mod witness;
 
 use sqlx::postgres::{PgPool, PgPoolOptions};

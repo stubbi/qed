@@ -318,6 +318,20 @@ async fn the_site_the_api_and_mcp() {
         );
     }
 
+    // Auth is checked before deserializing potentially large batch bodies.
+    let batch_unauthenticated = a
+        .req(
+            "POST",
+            "/api/v1/verification-batches",
+            &[("content-type", "application/json")],
+            Some("not json"),
+        )
+        .await;
+    assert_eq!(
+        batch_unauthenticated.status,
+        axum::http::StatusCode::UNAUTHORIZED
+    );
+
     // The OpenAPI document and the router agree.
     let doc: serde_json::Value =
         serde_json::from_str(&a.get("/api/openapi.json").await.body).expect("openapi");

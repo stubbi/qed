@@ -6,6 +6,73 @@ use serde_json::Value;
 
 use crate::{restore, write_json};
 
+pub(crate) async fn submit_batch(
+    server: &str,
+    token_file: Option<&Path>,
+    batch: &qed_source::verification::Batch,
+    json: bool,
+) -> Result<()> {
+    let result = request(
+        Method::POST,
+        endpoint(server, &["verification-batches"])?,
+        Some(token_with_prefix(token_file, "qedv_")?),
+        Some(serde_json::to_value(batch)?),
+    )
+    .await?;
+    print_batch(&result, json)
+}
+
+pub(crate) async fn batch_status(
+    server: &str,
+    token_file: Option<&Path>,
+    batch: &str,
+    json: bool,
+) -> Result<()> {
+    let id = uuid::Uuid::parse_str(batch)
+        .context("give the batch ID")?
+        .to_string();
+    let result = request(
+        Method::GET,
+        endpoint(server, &["verification-batches", &id])?,
+        Some(token_with_prefix(token_file, "qedv_")?),
+        None,
+    )
+    .await?;
+    print_batch(&result, json)
+}
+
+fn print_batch(value: &Value, json: bool) -> Result<()> {
+    if json {
+        return write_json(value);
+    }
+    println!("Batch {}", string(value, "id")?);
+    for item in value["items"]
+        .as_array()
+        .context("QED returned no batch items")?
+    {
+        let verdict = item["verdict"].as_str().unwrap_or("-");
+        let display =
+            if verdict == "pass" && item["matches_requested_claim"].as_bool() == Some(false) {
+                format!(
+                    "claim mismatch (requested {}, checked {})",
+                    item["requested_polarity"].as_str().unwrap_or("unknown"),
+                    item["polarity"].as_str().unwrap_or("unknown")
+                )
+            } else if let Some(polarity) = item["polarity"].as_str() {
+                format!("{verdict} ({polarity})")
+            } else {
+                verdict.into()
+            };
+        println!(
+            "{}\t{}\t{}",
+            string(item, "key")?,
+            string(item, "state")?,
+            display
+        );
+    }
+    Ok(())
+}
+
 pub(crate) async fn push(
     server: &str,
     token_file: Option<&Path>,
@@ -145,6 +212,10 @@ fn endpoint(server: &str, parts: &[&str]) -> Result<Url> {
 }
 
 fn token(path: Option<&Path>) -> Result<String> {
+    token_with_prefix(path, "qed_")
+}
+
+fn token_with_prefix(path: Option<&Path>, prefix: &str) -> Result<String> {
     let token = match path {
         Some(path) => {
             let file =
@@ -156,7 +227,7 @@ fn token(path: Option<&Path>) -> Result<String> {
     };
     let token = token.trim();
     ensure!(
-        token.strip_prefix("qed_").is_some_and(|secret| {
+        token.strip_prefix(prefix).is_some_and(|secret| {
             secret.len() == 64 && secret.bytes().all(|digit| digit.is_ascii_hexdigit())
         }),
         "the QED access token has an invalid format"

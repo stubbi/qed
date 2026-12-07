@@ -31,6 +31,31 @@ Theorem pages also come as markdown: add `.md`, or send `Accept: text/markdown`.
 registry is at `/data/theorems.jsonl` and the attestation chain at `/data/log.jsonl`.
 `https://qedsquare.com/connect` lists all of this for people.
 
+## Private verification batches
+
+A provisioned verification client has a separate, revocable `qedv_` credential with a bounded
+allocation and approved environment IDs. It does not grant native publication or GitHub access.
+All items are private. The caller can report contributors by provider and handle. QED stores the reported attribution
+with the source reference immediately; it does not authenticate an account from that claim.
+The private pilot does not yet publish these results.
+
+| Request | Result |
+| --- | --- |
+| `POST /api/v1/verification-batches` | Queue a validated batch of 1–100 immutable source, pair or project requests; return `202`. Replaying the same request ID and body returns `200`. |
+| `GET /api/v1/verification-batches/{id}` | Current state, verdict, timestamps, reported attribution, claim-match status and verification ID for each item. |
+| `GET /api/v1/verification-batches/{id}/items/{item}/verification` | Private sealed attestation and digest for a completed item. |
+
+Use the generated OpenAPI schema. Batch JSON uses `qed.verification-batch/v1` with a client UUID,
+items, an explicit environment ID and an input per item. A same-name pair checks exactly one
+theorem per item so the sealed target identifies the complete comparison. Quotas count jobs and bytes across replicas,
+including queued and running items. `429` carries `Retry-After`; a changed body under the same
+request ID returns `409`. A fault is not a rejection. Poll batch status without resubmitting work.
+
+```sh
+qed submit --batch requests.json --json
+qed status --batch <batch-id> --json
+```
+
 ## Drafts and published revisions
 
 Draft endpoints use a QED access token, made in `/settings`, in the Authorization header.

@@ -353,7 +353,17 @@ pub async fn record(
     // the passing run a theorem is listed by, takes the listing back: the theorem is `failed`,
     // never listed or indexed, and its latest verification is the failed one. A fault is no verdict
     // and changes nothing (docs/architecture.md, "Re-verification").
-    if a.claim.result == RunResult::Fail && update_projection {
+    let batch_only = if let Some(id) = candidate_id {
+        sqlx::query_scalar::<_, bool>(
+            "select source_id = 'verification-requests' from candidates where id=$1",
+        )
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await?
+    } else {
+        false
+    };
+    if a.claim.result == RunResult::Fail && update_projection && !batch_only {
         sqlx::query(
             "update theorems t set status = 'failed', latest_verification_id = $1
              from verifications v
@@ -892,6 +902,43 @@ mod tests {
         .fetch_one(pool)
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_private_verification_request_does_not_retract_a_public_result() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            return;
+        };
+        let pid = setup(&pool).await;
+        let prior = project_run("c1", "v4.33.1-core", v433(StepVerdict::Ok));
+        let rows = [theorem_row("Demo.t", None, "True")];
+        let prior_id = record_run(&pool, pid, &prior, &rows).await;
+        sqlx::query("insert into sources(id,name,kind) values('verification-requests','Private requests','submissions')").execute(&pool).await.unwrap();
+        let candidate:Uuid=sqlx::query_scalar("insert into candidates(source_id,external_id,kind,visibility,state) values('verification-requests','batch-test','build','private','running') returning id").fetch_one(&pool).await.unwrap();
+        let failed = project_run("c1", "v4.33.1-core", v433(StepVerdict::Rejected));
+        let mut tx = pool.begin().await.unwrap();
+        record(
+            &mut tx,
+            Uuid::new_v4(),
+            Some(CandidateInput::initial(candidate)),
+            None,
+            &failed,
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            theorem(&pool, "Demo.t").await,
+            Some(("verified".into(), prior_id))
+        );
+        let state: String = sqlx::query_scalar("select state from candidates where id=$1")
+            .bind(candidate)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(state, "failed");
     }
 
     async fn record_run(

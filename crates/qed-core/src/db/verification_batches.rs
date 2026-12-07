@@ -1,0 +1,508 @@
+//! Private, bounded submissions. Only operator-provisioned clients are admitted.
+use chrono::{DateTime, Utc};
+use qed_source::verification::{Batch, Comparison, Input, Item};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("a current verification client credential is required")]
+    Unauthorized,
+    #[error("verification batch not found")]
+    Missing,
+    #[error("request ID was already used with different inputs")]
+    Conflict,
+    #[error("the client verification quota is full")]
+    Quota,
+    #[error("environment is not available to this client")]
+    UnsupportedEnvironment,
+    #[error("source repository is not supported")]
+    UnsupportedRepository,
+    #[error(transparent)]
+    Invalid(#[from] anyhow::Error),
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct Client {
+    owner_id: Uuid,
+    environments: Vec<String>,
+    items_per_hour: i32,
+    in_flight: i32,
+    bytes_per_hour: i64,
+}
+
+fn token_hash(token: &str) -> Result<String, Error> {
+    let valid = token
+        .strip_prefix("qedv_")
+        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !valid {
+        return Err(Error::Unauthorized);
+    }
+    Ok(crate::sha256_hex(token.as_bytes()))
+}
+
+pub async fn owner(pool: &PgPool, token: &str) -> Result<Uuid, Error> {
+    sqlx::query_scalar("select c.owner_id from verification_clients c join verification_client_tokens t on t.owner_id = c.owner_id where t.token_sha256 = $1 and c.enabled and t.revoked_at is null and t.expires_at > now()")
+        .bind(token_hash(token)?).fetch_optional(pool).await?.ok_or(Error::Unauthorized)
+}
+
+/// Map the public contract to the verifier's existing input protocol. No
+/// observer assertion of an external contributor goes into the attestation.
+fn spec(item: &Item, id: Uuid) -> Result<(Value, &'static str, &'static str), Error> {
+    const SOURCE: &str = "verification-requests";
+    Ok(match &item.input {
+        Input::Source { revision } => (json!({"kind":"source","revision":revision}), "build", "S"),
+        Input::Pair {
+            challenge,
+            solution,
+            comparison,
+        } => {
+            let (module, target, candidates, style, theorems) = match comparison {
+                Comparison::Statement {
+                    module,
+                    target,
+                    result,
+                    ..
+                } => (
+                    module.as_str(),
+                    target.as_str(),
+                    vec![result.as_str()],
+                    "statement",
+                    Vec::<&str>::new(),
+                ),
+                Comparison::SameName { module, theorems } => (
+                    module.as_str(),
+                    theorems
+                        .first()
+                        .ok_or_else(|| anyhow::anyhow!("empty comparison"))?
+                        .as_str(),
+                    Vec::new(),
+                    "same_name",
+                    theorems.iter().map(String::as_str).collect(),
+                ),
+            };
+            (
+                json!({"kind":"pair","source":SOURCE,"external_id":id.to_string(),"challenge":challenge,"solution":{"module":"QedSubmission","path":solution.path,"text":solution.text},"target":target,"target_module":module,"candidates":candidates,"style":style,"theorem_names":theorems}),
+                "pair",
+                "M",
+            )
+        }
+        Input::Project {
+            repository,
+            commit,
+            path,
+            comparators,
+        } => {
+            if !repository
+                .strip_prefix("https://github.com/")
+                .is_some_and(|path| path.split('/').count() == 2)
+            {
+                return Err(Error::UnsupportedRepository);
+            }
+            (
+                json!({"kind":"project","source":SOURCE,"external_id":id.to_string(),"repo":repository,"commit":commit,"path":path,"comparators":comparators}),
+                "build",
+                "L",
+            )
+        }
+    })
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema, sqlx::FromRow)]
+pub struct ItemStatus {
+    pub key: String,
+    pub id: Uuid,
+    pub environment: String,
+    pub state: String,
+    pub verdict: Option<String>,
+    pub reason: Option<String>,
+    pub accepted_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub latest_started_at: Option<DateTime<Utc>>,
+    pub attempts: i32,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub verification_id: Option<Uuid>,
+    pub attribution: String,
+    pub contributors: Value,
+    pub origin: Option<Value>,
+    pub requested_polarity: Option<String>,
+    pub polarity: Option<String>,
+    pub matches_requested_claim: Option<bool>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct BatchStatus {
+    pub id: Uuid,
+    pub items: Vec<ItemStatus>,
+}
+
+pub async fn submit(pool: &PgPool, token: &str, batch: &Batch) -> Result<(Uuid, bool), Error> {
+    batch.validate()?;
+    let request_id = Uuid::parse_str(&batch.request_id).map_err(|e| anyhow::anyhow!(e))?;
+    let bytes = serde_json::to_vec(batch).map_err(anyhow::Error::from)?;
+    let digest = crate::sha256_hex(&bytes);
+    let mut tx = pool.begin().await?;
+    // The client row serializes concurrent admission across replicas. Retried
+    // requests are looked up before charging any quota.
+    let client: Client = sqlx::query_as("select c.owner_id, c.environments, c.items_per_hour, c.in_flight, c.bytes_per_hour from verification_clients c join verification_client_tokens t on t.owner_id = c.owner_id where t.token_sha256 = $1 and c.enabled and t.revoked_at is null and t.expires_at > now() for update of c, t")
+        .bind(token_hash(token)?).fetch_optional(&mut *tx).await?.ok_or(Error::Unauthorized)?;
+    if let Some(row) = sqlx::query("select id, request_sha256 from verification_batches where owner_id = $1 and request_id = $2")
+        .bind(client.owner_id).bind(request_id).fetch_optional(&mut *tx).await? {
+        let saved: String = row.try_get("request_sha256")?;
+        if saved != digest { return Err(Error::Conflict); }
+        let id = row.try_get("id")?;
+        tx.commit().await?;
+        return Ok((id, false));
+    }
+    let (recent, recent_bytes): (i64, i64) = sqlx::query_as("select coalesce(sum(item_count),0)::bigint, coalesce(sum(body_bytes),0)::bigint from verification_batches where owner_id = $1 and created_at >= now() - interval '1 hour'")
+        .bind(client.owner_id).fetch_one(&mut *tx).await?;
+    let active: i64 = sqlx::query_scalar("select count(*) from verification_batch_items i join verification_batches b on b.id = i.batch_id join jobs j on j.id = i.job_id where b.owner_id = $1 and j.state in ('queued','running')")
+        .bind(client.owner_id).fetch_one(&mut *tx).await?;
+    let count = batch.items.len() as i64;
+    if recent + count > i64::from(client.items_per_hour)
+        || active + count > i64::from(client.in_flight)
+        || recent_bytes + bytes.len() as i64 > client.bytes_per_hour
+    {
+        return Err(Error::Quota);
+    }
+    // Resolve qualified, operator-allowed environment IDs. Source revisions
+    // must match their exact toolchain. The worker still checks its own image.
+    for item in &batch.items {
+        if !client.environments.contains(&item.environment) {
+            return Err(Error::UnsupportedEnvironment);
+        }
+        let pin: Option<String> =
+            sqlx::query_scalar("select toolchain from environments where id = $1")
+                .bind(&item.environment)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(pin) = pin else {
+            return Err(Error::UnsupportedEnvironment);
+        };
+        if let Input::Source { revision } = &item.input
+            && revision.toolchain() != pin
+        {
+            return Err(Error::UnsupportedEnvironment);
+        }
+    }
+    let id: Uuid = sqlx::query_scalar("insert into verification_batches(owner_id,request_id,request_sha256,item_count,body_bytes) values ($1,$2,$3,$4,$5) returning id")
+        .bind(client.owner_id).bind(request_id).bind(digest).bind(count as i32).bind(bytes.len() as i64).fetch_one(&mut *tx).await?;
+    sqlx::query("insert into sources(id,name,kind) values ('verification-requests','Private verification requests','submissions') on conflict (id) do nothing")
+        .execute(&mut *tx).await?;
+    for (ordinal, item) in batch.items.iter().enumerate() {
+        let candidate = Uuid::new_v4();
+        let (spec, kind, class) = spec(item, candidate)?;
+        let expected = match &item.input {
+            Input::Pair {
+                comparison: Comparison::Statement { polarity, .. },
+                ..
+            } => Some(polarity.as_str()),
+            Input::Pair {
+                comparison: Comparison::SameName { .. },
+                ..
+            } => Some("proof"),
+            _ => None,
+        };
+        sqlx::query("insert into candidates(id,source_id,external_id,kind,owner_id,payload,state,visibility,cost_class) values ($1,'verification-requests',$2,$3,$4,$5,'queued','private',$6)")
+            .bind(candidate).bind(candidate.to_string()).bind(kind).bind(client.owner_id)
+            .bind(json!({"environment":item.environment,"spec":spec,"expected_polarity":expected})).bind(class).execute(&mut *tx).await?;
+        let job: Uuid = sqlx::query_scalar("insert into jobs(kind,payload,idempotency_key,cost_class,priority) values ('verify',$1,$2,$3,120) returning id")
+            .bind(json!({"candidate":candidate,"via":"verification-batch"}))
+            .bind(format!("verify:{candidate}:batch")).bind(class).fetch_one(&mut *tx).await?;
+        let origin = item
+            .origin
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(anyhow::Error::from)?;
+        sqlx::query("insert into verification_batch_items(batch_id,ordinal,client_key,candidate_id,job_id,origin,contributors) values ($1,$2,$3,$4,$5,$6,$7)")
+            .bind(id).bind(ordinal as i32).bind(&item.key).bind(candidate).bind(job).bind(origin).bind(serde_json::to_value(&item.contributors).map_err(anyhow::Error::from)?).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok((id, true))
+}
+
+pub async fn status(pool: &PgPool, token: &str, id: Uuid) -> Result<BatchStatus, Error> {
+    let owner = owner(pool, token).await?;
+    let items: Vec<ItemStatus> = sqlx::query_as("select i.client_key as key, c.id, c.payload->>'environment' as environment,
+        case when j.state in ('done','failed') then 'finished' else j.state end as state,
+        case when j.state in ('done','failed') then case when j.state = 'done' and r.result in ('pass','fail') then r.result else 'fault' end end as verdict,
+        c.reason, b.created_at as accepted_at, first.started_at, first.latest_started_at, j.attempts,
+        case when j.state in ('done','failed') then j.updated_at end as finished_at,
+        case when j.state in ('done','failed') then r.verification_id end as verification_id,
+        case when jsonb_array_length(i.contributors) > 0 then 'reported' else 'none' end as attribution, i.contributors, i.origin,
+        c.payload->>'expected_polarity' as requested_polarity,
+        case when j.state in ('done','failed') then v.attestation #>> '{claim,polarity}' end as polarity,
+        case when j.state = 'done' and r.result = 'pass' and c.payload->>'expected_polarity' is not null
+            then coalesce(v.attestation #>> '{claim,polarity}' = c.payload->>'expected_polarity',false) end as matches_requested_claim
+        from verification_batches b join verification_batch_items i on i.batch_id = b.id
+        join candidates c on c.id = i.candidate_id and c.owner_id = b.owner_id and c.visibility = 'private'
+        join jobs j on j.id = i.job_id
+        left join lateral (select min(started_at) as started_at, max(started_at) as latest_started_at from runs where job_id = i.job_id and candidate_id = c.id and visibility = 'private') first on true
+        left join lateral (select started_at, result, verification_id from runs where job_id = i.job_id and candidate_id = c.id and visibility = 'private' and state = 'finished' and verification_id is not null order by finished_at desc, id desc limit 1) r on true
+        left join verifications v on v.id = r.verification_id and v.visibility = 'private'
+        where b.id = $1 and b.owner_id = $2 order by i.ordinal")
+        .bind(id).bind(owner).fetch_all(pool).await?;
+    if items.is_empty() {
+        return Err(Error::Missing);
+    }
+    Ok(BatchStatus { id, items })
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema, sqlx::FromRow)]
+pub struct Evidence {
+    pub verification_id: Uuid,
+    pub attestation_sha256: String,
+    pub attestation: Value,
+}
+
+pub async fn evidence(
+    pool: &PgPool,
+    token: &str,
+    batch: Uuid,
+    item: Uuid,
+) -> Result<Evidence, Error> {
+    let owner = owner(pool, token).await?;
+    let result: Evidence = sqlx::query_as("select v.id as verification_id, v.attestation_sha256, v.attestation
+        from verification_batches b join verification_batch_items i on i.batch_id = b.id
+        join candidates c on c.id = i.candidate_id and c.owner_id = b.owner_id and c.visibility = 'private'
+        join jobs j on j.id = i.job_id and j.state in ('done','failed')
+        join lateral (select verification_id from runs where job_id = i.job_id and candidate_id = c.id and visibility = 'private' and state = 'finished' and verification_id is not null order by finished_at desc, id desc limit 1) r on true
+        join verifications v on v.id = r.verification_id and v.visibility = 'private'
+        where b.id = $1 and b.owner_id = $2 and i.candidate_id = $3")
+        .bind(batch).bind(owner).bind(item).fetch_optional(pool).await?.ok_or(Error::Missing)?;
+    let att: crate::attestation::Attestation =
+        serde_json::from_value(result.attestation.clone()).map_err(anyhow::Error::from)?;
+    if !att.check_seal() || att.attestation_sha256 != result.attestation_sha256 {
+        return Err(anyhow::anyhow!("stored verification evidence has an invalid seal").into());
+    }
+    Ok(result)
+}
+
+/// Operator-only grant. The environment names are explicitly selected by the operator;
+/// neither the public API nor a verification client can change this allocation.
+pub struct Grant<'a> {
+    pub owner: Uuid,
+    pub environments: &'a [String],
+    pub items_per_hour: i32,
+    pub in_flight: i32,
+    pub bytes_per_hour: i64,
+}
+
+pub async fn issue(
+    pool: &PgPool,
+    grant: Grant<'_>,
+    token_sha256: &str,
+) -> Result<(Uuid, DateTime<Utc>), Error> {
+    let mut tx = pool.begin().await?;
+    for env in grant.environments {
+        let exists: bool =
+            sqlx::query_scalar("select exists (select 1 from environments where id=$1)")
+                .bind(env)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !exists {
+            return Err(Error::UnsupportedEnvironment);
+        }
+    }
+    sqlx::query("insert into verification_clients(owner_id,environments,items_per_hour,in_flight,bytes_per_hour,enabled) values($1,$2,$3,$4,$5,true)
+        on conflict(owner_id) do update set environments=excluded.environments,items_per_hour=excluded.items_per_hour,in_flight=excluded.in_flight,bytes_per_hour=excluded.bytes_per_hour,enabled=true")
+        .bind(grant.owner).bind(grant.environments).bind(grant.items_per_hour).bind(grant.in_flight).bind(grant.bytes_per_hour).execute(&mut *tx).await?;
+    let issued = sqlx::query_as("insert into verification_client_tokens(owner_id,token_sha256,expires_at) values($1,$2,now()+interval '30 days') returning id,expires_at")
+        .bind(grant.owner).bind(token_sha256).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(issued)
+}
+
+pub async fn revoke(pool: &PgPool, id: Uuid) -> Result<bool, Error> {
+    Ok(sqlx::query(
+        "update verification_client_tokens set revoked_at=now() where id=$1 and revoked_at is null",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn batch() -> Batch {
+        serde_json::from_value(json!({"schema":"qed.verification-batch/v1","request_id":"2e5b7247-030f-435a-8b56-3641e59461b0","items":[{
+            "key":"example","environment":"test","input":{"kind":"pair",
+            "challenge":[{"module":"Stmt","path":"Stmt.lean","text":"theorem main : True := sorry"}],
+            "solution":{"path":"Proof.lean","text":"import Stmt\ntheorem solution : True := True.intro"},
+            "comparison":{"kind":"statement","module":"Stmt","target":"main","result":"solution","polarity":"proof"}},
+            "origin":{"kind":"github_pull_request","repository":"owner/repo","number":1,"head":"a".repeat(40),"path":"Proof.lean"},"contributors":[{"provider":"github","handle":"alice"}]}]})).unwrap()
+    }
+
+    #[tokio::test]
+    async fn private_batches_are_atomic_idempotent_and_quota_bound() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            return;
+        };
+        sqlx::query(
+            "insert into environments(id,toolchain) values ('test','leanprover/lean4:v4.36.0')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut tokens = Vec::new();
+        for n in 0..2 {
+            let owner: Uuid = sqlx::query_scalar("insert into identities(kind,handle,display_name) values ('person',$1,$1) returning id").bind(format!("observer-{n}")).fetch_one(&pool).await.unwrap();
+            let token = format!(
+                "qedv_{}",
+                if n == 0 {
+                    "a".repeat(64)
+                } else {
+                    "b".repeat(64)
+                }
+            );
+            issue(
+                &pool,
+                Grant {
+                    owner,
+                    environments: &["test".into()],
+                    items_per_hour: 1,
+                    in_flight: 1,
+                    bytes_per_hour: 100000,
+                },
+                &crate::sha256_hex(token.as_bytes()),
+            )
+            .await
+            .unwrap();
+            tokens.push(token);
+        }
+        let request = batch();
+        let (a, b) = tokio::join!(
+            submit(&pool, &tokens[0], &request),
+            submit(&pool, &tokens[0], &request)
+        );
+        let a = a.unwrap();
+        let b = b.unwrap();
+        assert_eq!(a.0, b.0);
+        assert_ne!(a.1, b.1);
+        let status = status(&pool, &tokens[0], a.0).await.unwrap();
+        assert_eq!(status.items.len(), 1);
+        assert_eq!(status.items[0].state, "queued");
+        assert_eq!(status.items[0].attribution, "reported");
+        assert_eq!(status.items[0].contributors[0]["handle"], "alice");
+        assert!(matches!(
+            super::status(&pool, &tokens[1], a.0).await,
+            Err(Error::Missing)
+        ));
+        assert!(matches!(
+            evidence(&pool, &tokens[1], a.0, status.items[0].id).await,
+            Err(Error::Missing)
+        ));
+        assert!(matches!(
+            super::status(&pool, "qed_invalid", a.0).await,
+            Err(Error::Unauthorized)
+        ));
+        let mut changed = request.clone();
+        changed.items[0].key = "different".into();
+        assert!(matches!(
+            submit(&pool, &tokens[0], &changed).await,
+            Err(Error::Conflict)
+        ));
+        changed.request_id = "3e5b7247-030f-435a-8b56-3641e59461b0".into();
+        assert!(matches!(
+            submit(&pool, &tokens[0], &changed).await,
+            Err(Error::Quota)
+        ));
+        let total: i64 = sqlx::query_scalar("select count(*) from verification_batch_items")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
+        let candidate = status.items[0].id;
+        let job: Uuid =
+            sqlx::query_scalar("select job_id from verification_batch_items where candidate_id=$1")
+                .bind(candidate)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let run = Uuid::new_v4();
+        crate::db::runs::create_run(
+            &pool,
+            run,
+            Some(candidate),
+            Some(job),
+            "pair",
+            "qed",
+            "test",
+        )
+        .await
+        .unwrap();
+        let mut att = crate::attestation::tests::sample();
+        att.environment.id = "test".into();
+        att.run.run_id = run.to_string();
+        att.claim.polarity = Some("disproof".into());
+        let att = att.seal().unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let result = crate::db::record::record(
+            &mut tx,
+            run,
+            Some(crate::db::registry::CandidateInput::initial(candidate)),
+            None,
+            &att,
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+        sqlx::query("update jobs set state='done',attempts=1,updated_at=now() where id=$1")
+            .bind(job)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        // A late abandoned attempt must not hide the finished result of this job.
+        let late = Uuid::new_v4();
+        crate::db::runs::create_run(
+            &pool,
+            late,
+            Some(candidate),
+            Some(job),
+            "pair",
+            "qed",
+            "test",
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "update runs set state='abandoned',started_at=now()+interval '1 second' where id=$1",
+        )
+        .bind(late)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let finished = super::status(&pool, &tokens[0], a.0).await.unwrap();
+        let item = &finished.items[0];
+        assert_eq!(item.verdict.as_deref(), Some("pass"));
+        assert_eq!(item.polarity.as_deref(), Some("disproof"));
+        assert_eq!(item.matches_requested_claim, Some(false));
+        assert_eq!(item.verification_id, Some(result.verification_id));
+        let sealed = evidence(&pool, &tokens[0], a.0, candidate).await.unwrap();
+        assert_eq!(sealed.verification_id, result.verification_id);
+        assert_eq!(sealed.attestation_sha256, att.attestation_sha256);
+    }
+
+    #[test]
+    fn maps_pair_without_asserting_contributor_identity() {
+        let request = batch();
+        request.validate().unwrap();
+        let (spec, kind, class) = spec(&request.items[0], Uuid::nil()).unwrap();
+        assert_eq!(kind, "pair");
+        assert_eq!(class, "M");
+        assert_eq!(spec["target"], "main");
+        assert!(spec.get("origin").is_none());
+        assert_eq!(spec["solution"]["module"], "QedSubmission");
+    }
+}
