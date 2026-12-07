@@ -1227,7 +1227,21 @@ async fn kernels(
                     .await;
                     continue;
                 }
-                let mut c = ctx.base_cmd(module_commands(&k.argv, modules), Path::new("/tmp"));
+                let argv = match module_commands(k, modules) {
+                    Ok(argv) => argv,
+                    Err(e) => {
+                        rec.unrun(
+                            &name,
+                            StepKind::Kernel,
+                            k.counts,
+                            StepVerdict::Fault,
+                            &format!("{e:#}"),
+                        )
+                        .await;
+                        continue;
+                    }
+                };
+                let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
                 c.env = ctx.lean_env(lean_path);
                 for p in lean_path.split(':') {
                     c.ro.push(PathBuf::from(p));
@@ -1288,17 +1302,21 @@ async fn kernels(
 /// A module kernel's command: one process given every module. QED's builds of `leanchecker` and
 /// lean4lean import the modules' imports once and replay each module, one after another, against
 /// the import state a process of its own would build (`QedModules.Imports`, ADR 0026). A process
-/// per module imported the library again for each one, 25 to 30 s each under gVisor.
-fn module_commands(argv: &[String], modules: &[String]) -> Vec<String> {
-    argv.iter()
+/// per module imported the library again for each one, 25 to 30 s each under gVisor. A command
+/// that does not name `{modules}` once, or names the retired `{module}`, is refused: it would replay
+/// the wrong thing.
+fn module_commands(k: &KernelSpec, modules: &[String]) -> anyhow::Result<Vec<String>> {
+    k.check_placeholders()?;
+    Ok(k.argv
+        .iter()
         .flat_map(|a| {
-            if a == "{modules}" {
+            if a == crate::env::MODULES {
                 modules.to_vec()
             } else {
                 vec![a.clone()]
             }
         })
-        .collect()
+        .collect())
 }
 
 /// Each process checks one independent input. Only positional references enter the shell
@@ -3605,33 +3623,56 @@ mod tests {
     /// code: it fails when any module does not pass.
     #[test]
     fn a_module_kernel_replays_every_module_in_one_process() {
-        let kernel = [
-            "/bin/sh".to_string(),
-            "-c".into(),
+        let kernel = |argv: &[&str]| KernelSpec {
+            name: "test-module-kernel".into(),
+            input: KernelInput::Module,
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            from: "test".into(),
+            version: "0".into(),
+            counts: true,
+            note: String::new(),
+            toolchain_dir: None,
+            standard_axioms_only: false,
+            family: None,
+            own: false,
+        };
+        let k = kernel(&[
+            "/bin/sh",
+            "-c",
             "test \"$1\" = --flag && shift && test \"$*\" = \"$EXPECT\" && \
-             for m do test \"$m\" != Bad || exit 1; done"
-                .into(),
-            "kernel".into(),
-            "--flag".into(),
-            "{modules}".into(),
-        ];
+             for m do test \"$m\" != Bad || exit 1; done",
+            "kernel",
+            "--flag",
+            "{modules}",
+        ]);
         let modules = |m: &[&str]| m.iter().map(|m| m.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            module_commands(&kernel, &modules(&["One", "QedSubmission"])),
-            [&kernel[..5], &modules(&["One", "QedSubmission"])].concat()
+            module_commands(&k, &modules(&["One", "QedSubmission"])).unwrap(),
+            [&k.argv[..5], &modules(&["One", "QedSubmission"])].concat()
         );
         for (run, expected) in [
             (vec!["One"], 0),
             (vec!["One", "Two", "QedSubmission"], 0),
             (vec!["One", "Bad", "QedSubmission"], 1),
         ] {
-            let argv = module_commands(&kernel, &modules(&run));
+            let argv = module_commands(&k, &modules(&run)).unwrap();
             let status = std::process::Command::new(&argv[0])
                 .args(&argv[1..])
                 .env("EXPECT", run.join(" "))
                 .status()
                 .unwrap();
             assert_eq!(status.code(), Some(expected), "{run:?}");
+        }
+        // One module per process was `{module}`; a command that still names it would hand the
+        // kernel the text `{module}`. A command without `{modules}` would replay nothing given.
+        for argv in [
+            &["/bin/kernel", "{module}"][..],
+            &["/bin/kernel", "{modules}", "{module}"],
+            &["/bin/kernel"],
+            &["/bin/kernel", "{modules}", "{modules}"],
+        ] {
+            let e = module_commands(&kernel(argv), &modules(&["One"])).unwrap_err();
+            assert!(e.to_string().contains("{modules}"), "{argv:?}: {e}");
         }
     }
 

@@ -69,6 +69,36 @@ pub struct KernelSpec {
     pub own: bool,
 }
 
+/// Where a module kernel's command takes the run's modules (or, in the environment replay, its
+/// roots): every one, as separate arguments of one process (ADR 0026).
+pub const MODULES: &str = "{modules}";
+
+/// The placeholder of one module per process, which ADR 0026 retired. A command that still names
+/// it would pass it to the kernel as text.
+pub const RETIRED_MODULE: &str = "{module}";
+
+impl KernelSpec {
+    /// A module kernel's command names [`MODULES`] once, and no command names [`RETIRED_MODULE`].
+    pub fn check_placeholders(&self) -> anyhow::Result<()> {
+        let count = |s: &str| self.argv.iter().filter(|a| *a == s).count();
+        anyhow::ensure!(
+            count(RETIRED_MODULE) == 0,
+            "kernel {}: its command names `{RETIRED_MODULE}`, one module per process, which ADR \
+             0026 retired; name `{MODULES}`, every module in one process",
+            self.name
+        );
+        if self.input == KernelInput::Module {
+            anyhow::ensure!(
+                count(MODULES) == 1,
+                "kernel {}: a module kernel's command names `{MODULES}` once, where the run's \
+                 modules go",
+                self.name
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComparatorSpec {
     /// `lake` of a toolchain that has `lake comparator` (v4.36 or newer).
@@ -205,6 +235,10 @@ impl Environment {
                 return Err(missing("the file", f));
             }
         }
+        for k in &env.kernels {
+            k.check_placeholders()
+                .with_context(|| format!("environment {} ({})", env.id, path.display()))?;
+        }
         Ok(env)
     }
 
@@ -247,7 +281,7 @@ impl Environment {
         for k in kernels.iter_mut().filter(|k| k.input == KernelInput::Fresh) {
             let count = |s: &str| k.argv.iter().filter(|a| *a == s).count();
             anyhow::ensure!(
-                count("--fresh") == 1 && count("{root}") == 1 && count("{modules}") == 0,
+                count("--fresh") == 1 && count("{root}") == 1 && count(MODULES) == 0,
                 "kernel {} of {}: a fresh kernel's command must have `--fresh` and `{{root}}` once",
                 k.name,
                 self.id
@@ -255,7 +289,7 @@ impl Environment {
             k.argv.retain(|a| a != "--fresh");
             for a in &mut k.argv {
                 if a == "{root}" {
-                    *a = "{modules}".into();
+                    *a = MODULES.into();
                 }
             }
             k.input = KernelInput::Module;
@@ -583,6 +617,40 @@ mod tests {
         let mut odd = core.clone();
         odd.kernels[0].argv.push("{modules}".into());
         assert!(odd.library_profile().is_err());
+    }
+
+    /// A profile whose command still names `{module}`, one module per process before ADR 0026,
+    /// would pass that text to the kernel. Loading it fails and says what to name instead.
+    #[test]
+    fn an_environment_that_names_the_retired_module_placeholder_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let (file, mut env) = complete_env(t.path());
+        let checker = t.path().join("qed-modcheck");
+        std::fs::write(&checker, b"").unwrap();
+        env.module_check = Some(checker);
+        env.kernels[0].input = KernelInput::Module;
+        let load = |argv: &[&str], input: KernelInput| {
+            let mut env = env.clone();
+            env.kernels[0].input = input;
+            env.kernels[0].argv.truncate(1);
+            env.kernels[0]
+                .argv
+                .extend(argv.iter().map(|a| a.to_string()));
+            std::fs::write(&file, serde_json::to_vec(&env).unwrap()).unwrap();
+            Environment::load(&file)
+        };
+        assert!(load(&["{modules}"], KernelInput::Module).is_ok());
+        for argv in [
+            &["{module}"][..],
+            &["{modules}", "{module}"],
+            &[],
+            &["{modules}", "{modules}"],
+        ] {
+            let e = load(argv, KernelInput::Module).unwrap_err();
+            assert!(format!("{e:#}").contains("{modules}"), "{argv:?}: {e:#}");
+        }
+        let e = load(&["{module}", "{export}"], KernelInput::Export).unwrap_err();
+        assert!(format!("{e:#}").contains("ADR 0026"), "{e:#}");
     }
 
     /// The trusted side lists the libraries for the module roots a run may not use, and the worker
