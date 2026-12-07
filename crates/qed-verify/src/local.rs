@@ -37,6 +37,13 @@ pub struct Command {
     /// Largest file the process may write, in bytes.
     pub max_file_bytes: u64,
     pub stage: Stage,
+    /// Writable directories whose contents nobody reads after the step (a tool's temporary
+    /// files). The Kubernetes executor gives each an empty directory of the pod's own and copies
+    /// nothing back; the local sandbox binds them like `rw`.
+    pub scratch: Vec<PathBuf>,
+    /// The most memory the step is expected to need, in bytes, where QED measured it. The
+    /// Kubernetes executor requests this instead of its per-step default; `None` takes the default.
+    pub memory: Option<u64>,
 }
 
 /// What a command does, for the cluster: the Kubernetes executor labels each step pod
@@ -309,7 +316,7 @@ pub fn bwrap_argv(cmd: &Command) -> Vec<String> {
     }
     let mut made: Vec<PathBuf> = Vec::new();
     let mut binds: Vec<(&PathBuf, bool)> = cmd.ro.iter().map(|p| (p, false)).collect();
-    binds.extend(cmd.rw.iter().map(|p| (p, true)));
+    binds.extend(cmd.rw.iter().chain(&cmd.scratch).map(|p| (p, true)));
     // Parents first, so that a writable directory inside a read-only one stays writable.
     binds.sort_by_key(|(p, _)| p.components().count());
     for (p, rw) in binds {
@@ -544,7 +551,7 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         }
         Sandbox::None => cmd.argv.clone(),
     };
-    for d in &cmd.rw {
+    for d in cmd.rw.iter().chain(&cmd.scratch) {
         if sandbox == Sandbox::Bwrap {
             std::os::unix::fs::chown(d, Some(NOBODY), Some(NOBODY))?;
         }

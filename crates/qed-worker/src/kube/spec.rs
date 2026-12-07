@@ -491,6 +491,7 @@ mod tests {
             timeout: Duration::from_secs(1800),
             max_file_bytes: 0,
             stage: Stage::Build,
+            ..Default::default()
         }
     }
 
