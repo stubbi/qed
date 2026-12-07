@@ -2,10 +2,10 @@
 upstream program, and the image build stops when they differ (ADR 0022).
 
 Stand-ins answer like the programs. `lean` writes the file after `-o`. Each checker prints
-`replaying <module>` for a module it finds: any module of the toolchain (no LEAN_PATH), or one
-whose `.olean` or directory is in a LEAN_PATH directory. The comparison must pass for programs that
-agree, run every target it names, and fail for programs that both fail, replay nothing, accept a
-name with no modules, or miss the second search-path directory.
+`replaying <module>` for each module it finds. The comparison must pass for programs that agree and
+run every target it names. It must fail for programs that both fail, replay nothing, or accept a
+name with no modules, and for a lookup that misses nested modules or the second search-path
+directory.
 """
 
 import os
@@ -25,10 +25,11 @@ while [ "$#" -gt 0 ]; do
 done
 """
 
-# `dirs` lists the directories the checker reads; it then finds a module the way Lean lays it out.
+# Finds the modules a name covers the way Lean lays them out: the name's `.olean` and every `.olean`
+# under its directory, in each directory of `dirs` (any module of the toolchain without LEAN_PATH).
+# `@DEPTH@` limits how deep it looks.
 CHECKER = """#!/bin/sh
 for last in "$@"; do :; done
-dirs=@DIRS@
 if [ "$last" = No.Such.Module ]; then
   echo "uncaught exception: Could not find any oleans for: $last"
   exit 1
@@ -38,20 +39,27 @@ if [ -z "${LEAN_PATH:-}" ]; then
   exit 0
 fi
 path=$(printf '%s' "$last" | tr . /)
-old=$IFS; IFS=:
-for dir in $dirs; do
-  if [ -e "$dir/$path.olean" ] || [ -d "$dir/$path" ]; then
-    echo "replaying $last"
-    exit 0
+found=0
+for dir in $(printf '%s' @DIRS@ | tr : ' '); do
+  if [ -e "$dir/$path.olean" ]; then echo "replaying $last"; found=1; fi
+  if [ -d "$dir/$path" ]; then
+    for f in $(cd "$dir/$path" && find . @DEPTH@ -name '*.olean' | sort); do
+      rel=${f#./}
+      echo "replaying $last.$(printf '%s' "${rel%.olean}" | tr / .)"
+      found=1
+    done
   fi
 done
-IFS=$old
-echo "uncaught exception: Could not find any oleans for: $last"
-exit 1
+if [ "$found" = 0 ]; then
+  echo "uncaught exception: Could not find any oleans for: $last"
+  exit 1
+fi
 """
 
-AGREEING = CHECKER.replace("@DIRS@", '"$LEAN_PATH"')
-FIRST_DIRECTORY_ONLY = CHECKER.replace("@DIRS@", '"${LEAN_PATH%%:*}"')
+AGREEING = CHECKER.replace("@DIRS@", '"$LEAN_PATH"').replace("@DEPTH@", "")
+FIRST_DIRECTORY_ONLY = CHECKER.replace("@DIRS@", '"${LEAN_PATH%%:*}"').replace("@DEPTH@", "")
+# Succeeds, but misses modules more than one directory below the name.
+SKIPS_NESTED = CHECKER.replace("@DIRS@", '"$LEAN_PATH"').replace("@DEPTH@", "-maxdepth 1")
 
 FAILING = """#!/bin/sh
 echo "uncaught exception: the toolchain is not where it should be"
@@ -122,6 +130,15 @@ class SameModules(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("accepted No.Such.Module", run.stderr)
 
+    def test_programs_that_agree_replay_every_module_of_a_package(self):
+        run = compare(AGREEING, AGREEING)
+        self.assertIn("same-modules: -v QedBeta: 3 modules", run.stdout)
+
+    def test_a_lookup_that_misses_nested_modules_does_not_pass(self):
+        run = compare(AGREEING, SKIPS_NESTED)
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn("differ on -v QedBeta", run.stderr)
+
     def test_a_lookup_that_misses_the_second_directory_does_not_pass(self):
         run = compare(AGREEING, FIRST_DIRECTORY_ONLY)
         self.assertNotEqual(run.returncode, 0, run.stdout)
@@ -129,6 +146,15 @@ class SameModules(unittest.TestCase):
 
 
 class Wiring(unittest.TestCase):
+    def test_a_failed_comparison_stops_the_lean_stage(self):
+        # Both comparisons sit in RUN lines joined with `;`: only `-e` in the stage's shell stops
+        # the build when one fails.
+        dockerfile = (ROOT / "deploy/verify/Dockerfile").read_text()
+        stage = dockerfile[dockerfile.index("FROM debian AS lean") :]
+        stage = stage[: stage.index("\nFROM ")]
+        self.assertIn('SHELL ["/bin/bash", "-euo", "pipefail", "-c"]', stage)
+        self.assertLess(stage.index("SHELL "), stage.index("same-modules.sh"))
+
     def test_the_image_build_applies_each_patch_and_compares_each_checker(self):
         build = (ROOT / "deploy/lean/build.sh").read_text().splitlines()
         dockerfile = (ROOT / "deploy/verify/Dockerfile").read_text()
