@@ -137,6 +137,9 @@ pub struct ItemStatus {
     pub started_at: Option<DateTime<Utc>>,
     pub latest_started_at: Option<DateTime<Utc>>,
     pub attempts: i32,
+    /// Set while the item is queued because QED's cluster had no room for its run: when that wait
+    /// began. `reason` says what the cluster refused. A wait uses no attempt.
+    pub waiting_for_room_since: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     pub verification_id: Option<Uuid>,
     pub attribution: String,
@@ -268,6 +271,7 @@ pub async fn status(pool: &PgPool, token: &str, id: Uuid) -> Result<BatchStatus,
         case when j.state in ('done','failed') then 'finished' else j.state end as state,
         case when j.state in ('done','failed') then case when j.state = 'done' and r.result in ('pass','fail') then r.result else 'fault' end end as verdict,
         c.reason, b.created_at as accepted_at, first.started_at, first.latest_started_at, j.attempts,
+        case when j.state = 'queued' then j.waiting_since end as waiting_for_room_since,
         case when j.state in ('done','failed') then j.updated_at end as finished_at,
         case when j.state in ('done','failed') then r.verification_id end as verification_id,
         case when jsonb_array_length(i.contributors) > 0 then 'reported' else 'none' end as attribution, i.contributors, i.origin,
@@ -554,6 +558,26 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
+        assert_eq!(status.items[0].waiting_for_room_since, None);
+        // A run the cluster had no room for leaves the item queued, says since when it waits and
+        // why, and uses no attempt.
+        let classes: Vec<String> = ["S", "M", "L", "XL"].map(String::from).into();
+        crate::db::jobs::claim(&pool, "w", &["verify".to_string()], &classes, 60)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::db::jobs::wait_for_room(&pool, job, "w", "exceeded quota: qed-verify", false, 3600)
+            .await
+            .unwrap()
+            .unwrap();
+        let waiting = super::status(&pool, &tokens[0], a.0).await.unwrap();
+        let item = &waiting.items[0];
+        assert_eq!((item.state.as_str(), item.attempts), ("queued", 0));
+        assert!(item.waiting_for_room_since.is_some());
+        assert_eq!(
+            item.reason.as_deref(),
+            Some("waiting for room in QED's cluster: exceeded quota: qed-verify")
+        );
         let run = Uuid::new_v4();
         crate::db::runs::create_run(
             &pool,
@@ -611,6 +635,10 @@ mod tests {
         .unwrap();
         let finished = super::status(&pool, &tokens[0], a.0).await.unwrap();
         let item = &finished.items[0];
+        assert_eq!(
+            item.waiting_for_room_since, None,
+            "a finished item waits for nothing"
+        );
         assert_eq!(item.verdict.as_deref(), Some("pass"));
         assert_eq!(item.polarity.as_deref(), Some("disproof"));
         assert_eq!(item.matches_requested_claim, Some(false));
