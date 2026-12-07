@@ -311,12 +311,16 @@ last Job (`spec::prefer_node`, a preferred node affinity): when that node lacks 
 requests or is gone, the Job runs elsewhere and the volume follows it. While it has room, a run's
 steps share that node even when another node is idle.
 
-**Steps of a run at once.** Steps of one run that run at once share its volume, so they share a
-node. A step waits for its share of the run's memory (`QED_RUN_MEMORY`, `QED_STEP_MEMORY` by
-default), then until no other step of the run writes a path it reads or writes, or reads a path it
-writes (`kube/places.rs`). Copies onto the volume go one at a time, and one waits while a running
-step reads a path it would change. The worker holds what it knows of the volume only to read or
-change it, never for a Job.
+**Steps of a run at once.** Steps of one run that run at once share its volume, so they must
+share a node. While a pod of the run is live, every other Job of the run requires that pod's node
+(`spec::require_node`); the worker learns the node once the pod is placed (`Cluster::node_of`,
+every 250 ms), and a Job made while a live pod is not placed yet waits until it is. With no pod of
+the run live, a Job prefers the run's last node, as above. A required pod that finds no room on the
+node waits there within its Job's deadline. A step waits for its share of the run's memory
+(`QED_RUN_MEMORY`, `QED_STEP_MEMORY` by default), then until no other step of the run writes a path
+it reads or writes, or reads a path it writes (`kube/places.rs`). Copies onto the volume go one at
+a time, and one waits while a running step reads a path it would change. The worker holds what it
+knows of the volume only to read or change it, never for a Job.
 
 **Every Job.** RuntimeClass `gvisor-qed`; the QED Lean pool's node selector and toleration
 (`sciencehub.sh/pool=qed-lean`, `QED_VERIFY_POOL`) and priority class `qed-verify`. The pool starts
@@ -327,11 +331,13 @@ digest. If `QED_VERIFY_PULL_SECRET` is set, only the kubelet uses that Secret (A
 Containers receive neither a service account token nor a Secret. They run as uid and gid 65534
 with `runAsNonRoot`, `fsGroup` 65534, a read-only root, no privilege escalation and all capabilities
 dropped. Pod Security requires `RuntimeDefault`. The pinned runsc handler measured in ADR 0006
-ignores OCI seccomp profiles with its configured flags. Memory is requested at its limit:
-`QED_STEP_MEMORY` for a step that loads compiled modules (builds, exports, module and fresh
-kernels), and for a step that reads only exports or the run's own modules what QED measured for it,
-at least `QED_STEP_MEMORY_MIN` (ADR 0024). A step's temporary directories (`Command::scratch`, the
-comparator's `TMPDIR`) are empty directories of its own pod.
+ignores OCI seccomp profiles with its configured flags. Memory is requested at its limit,
+`QED_STEP_MEMORY`, except for an advisory export kernel, which requests its measured need (512 MiB
+and eight times the exports' size), at least `QED_STEP_MEMORY_MIN` (ADR 0024). A container the
+kernel ends for its memory is recorded as out of memory, with its limit, and faults the step; a step
+that asked for less than `QED_STEP_MEMORY` first runs once more with it, and its log says so. A
+step's temporary directories (`Command::scratch`, the comparator's `TMPDIR`) are empty directories
+of its own pod.
 The Job uses `restartPolicy: Never`,
 `backoffLimit: 0` and `ttlSecondsAfterFinished: 600`. The pod's `activeDeadlineSeconds` is the step's
 time limit. The Job's deadline is ten minutes longer for scheduling and the image pull.

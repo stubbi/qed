@@ -78,13 +78,16 @@ ADR 0021 measured 5.3 GiB for one module kernel process on this library.
    it) and `QED_RUN_STEPS` in Kubernetes, one by default. With one place the graph runs its steps
    one after another.
 5. **Concurrent steps of a run share its volume on one node.** A ReadWriteOnce volume attaches to one
-   node and serves any number of pods there. Every Job of a run keeps #165's preferred affinity to
-   the node of the run's last Job, and it stays a preference: when that node is full or gone, the
-   pod is placed elsewhere and waits until the run's other pods let the volume go, and a pod
-   that cannot start within its Job's deadline faults the step, which is retried. Required affinity
-   would leave a run's pods pending until their deadline when the node is gone, and would never make
-   the autoscaler add a node. The run's memory bound below keeps a run's concurrent pods within one
-   node.
+   node and serves any number of pods there; a pod of the run on another node waits in
+   `ContainerCreating` until every pod of the run on the first node has ended, while its deadline
+   runs. So while a pod of the run is live, every other Job of the run requires that pod's node. The
+   worker reads the node once the pod is placed (`Cluster::node_of`, every 250 ms), and a Job made
+   while a live pod of the run is not placed yet waits until it is placed or has ended. With no pod
+   of the run live, a Job keeps #165's preference for the node of the run's last Job, so a full or
+   lost node does not hold the run. A required pod that has no room on that node waits there within
+   its Job's deadline; the run's memory bound below keeps a run's concurrent pods within one node.
+   When that node is lost, the run's live pods end with it, and a Job that requires it faults at its
+   deadline and the run is retried.
 6. **The executor keeps concurrent steps apart.** `KubeExecutor` holds the run's volume record only
    to read or change it, never for a Job. A step first waits for its share of the run's memory
    (`QED_RUN_MEMORY`, `QED_STEP_MEMORY` by default), then until no step of the run writes what it
@@ -94,12 +97,17 @@ ADR 0021 measured 5.3 GiB for one module kernel process on this library.
    waits cannot form a cycle. The two exports write their declaration descriptions to separate
    directories (`exports/describe-challenge`, `exports/describe-solution`) so that they can run at
    once.
-7. **Steps request the memory measured for them.** A step that loads the library's compiled modules
-   (builds, exports, module and fresh kernels) requests `QED_STEP_MEMORY`, as before. A step that
-   reads only exports requests 512 MiB plus eight times their size: 1.3 GiB for the 96 MB export
-   above, 3.5 times the largest peak measured. `check:modules` requests 1 GiB. A request is at least
-   `QED_STEP_MEMORY_MIN` (1 GiB) and at most `QED_STEP_MEMORY`. Setting `QED_STEP_MEMORY_MIN` to
-   `QED_STEP_MEMORY` restores equal requests without a release.
+7. **Advisory export kernels request what was measured for them.** They request 512 MiB plus eight
+   times the exports' size: 1.3 GiB for the 96 MB export above, 3.5 times the largest peak measured
+   natively for the v4.36 kernels on that one export. Every other step requests `QED_STEP_MEMORY`, as
+   before, until it is measured in the cluster: the steps that load compiled modules, the counted
+   export kernels, the comparator (not measured at all) and `check:modules` (measured on the corpus's
+   good pair only). A request is at least `QED_STEP_MEMORY_MIN` (1 GiB) and at most
+   `QED_STEP_MEMORY`; setting `QED_STEP_MEMORY_MIN` to `QED_STEP_MEMORY` restores equal requests
+   without a release. A container the kernel ends for its memory is recorded as out of memory, with
+   its limit, and faults the step. A step that asked for less than `QED_STEP_MEMORY` first runs once
+   more with it: its log says so, and the step records the smaller limit
+   (`earlier_attempt_out_of_memory_bytes`).
 8. **Two copies fewer.** `check:modules` mounts its root directory writable only where a counted
    kernel is fresh; in module replay nothing comes back, so no copy-back Job runs. The comparator's
    temporary directory is an empty directory of its own pod (`Command::scratch`), which nobody reads
@@ -149,11 +157,12 @@ challenge export's (16 s), its build and copy-back (43 s), the copy of the seale
 solution's export with its copy-back (33 s), the analysis (5 s), the comparator's copy-in behind the
 export kernels' (31 s) and the comparator (62 s): 266 s. At its peak the run requests 30 GiB, when
 both module kernels run beside the solution's export. With `QED_RUN_MEMORY=20Gi` the second module
-kernel waits for the first; neither is on the chain, which stays at 266 s.
+kernel waits for the first; neither is on the chain, which stays at 266 s. The five advisory export
+kernels and the comparator request 5 × 1.3 + 10 = 16.5 GiB together, within 20 GiB.
 
-The default settings keep one step of a run at a time: this change alone does not alter what a run
-asks of the cluster. The gain comes when stubbi/cloud sets `QED_RUN_STEPS` and `QED_RUN_MEMORY`
-(see Consequences).
+The default settings keep one step of a run at a time, and a run asks for no more than before: one
+pod at a time and at most `QED_STEP_MEMORY`; the advisory export kernels ask for less. The gain comes
+when stubbi/cloud sets `QED_RUN_STEPS` and `QED_RUN_MEMORY` (see Consequences).
 
 ## Left for later
 
@@ -190,19 +199,38 @@ allocator or a lease.
 
 ## Consequences
 
-- A run's steps can need more of the cluster at once. Per run at most `QED_RUN_STEPS` step pods
-  (each step's copy Jobs run in turn with its own Job, so it is one pod at a time per step) and at
-  most `QED_RUN_MEMORY` requested by them. With the defaults (1 and `QED_STEP_MEMORY`) a run needs
-  what it needed before: one pod, 10 GiB in production. A pair needs at most six steps at once, the
-  export kernels and the comparator. Production takes `QED_RUN_STEPS=6`, `QED_RUN_MEMORY=20Gi` and
-  `QED_CLASSES` M=3 together: 3 runs × 20 GiB = 60 GiB within the namespace's 80 GiB, and 3 × 6
-  step pods with the 4 warm pods need the pod quota raised from 16 to 24. The pool's four cpx52
-  nodes then hold about one such run each.
+- A run's steps can need more of the cluster at once. Per run at most `QED_RUN_STEPS` pods (each
+  step's copy Jobs run in turn with its own Job, and request no more than it, so a step holds one
+  pod at a time), at most `QED_RUN_MEMORY` of memory and `QED_RUN_STEPS` × `QED_STEP_CPU` of CPU.
+  With the defaults (1 and `QED_STEP_MEMORY`) a run needs what it needed before: one pod, 10 GiB
+  and one CPU in production. A pair needs at most six steps at once: the five export kernels and the
+  comparator.
+- Production settings, over every class. All classes share one executor, and `QED_RUN_*` applies
+  to every run; today `QED_CLASSES` is `S=1,M=6,L=1`, eight runs. Two warm DaemonSets run on each of
+  the pool's four nodes: eight pods, 80m of CPU and 512 MiB. The quota of `qed-verify` holds 16
+  pods, 24 CPU and 80 GiB. With `QED_RUN_STEPS=6`, `QED_RUN_MEMORY=20Gi` and `QED_STEP_CPU=1` a run
+  needs 6 pods, 6 CPU and 20 GiB, and the quota then holds, for runs: by memory
+  (80 − 0.5) / 20 = 3, by CPU (24 − 0.08) / 6 = 3, by pods (16 − 8) / 6 = 1. With the pod quota
+  raised to 26, (26 − 8) / 6 = 3. So three runs at once over all classes: 60 GiB of the pool's
+  4 × 22.3 GiB and 18 of its 48 vCPU, about one run per node. Today's runs need 1 pod, 1 CPU and
+  10 GiB, and memory holds seven of them at once. In the model, seven runs of 552 s each finish
+  0.0127 pairs a second and three runs of 266 s 0.0113: about 11% less at full load, each pair in
+  half the time.
+- How this fits #167. #167 leases a run only while the quota has room for what one run needs, and
+  takes that from one step: one pod and the larger of a step's and a `collect` Job's requests
+  (`spec::run_need`). With this change a run needs `QED_RUN_STEPS` pods, `QED_RUN_MEMORY` of memory
+  and `QED_RUN_STEPS` × `QED_STEP_CPU` of CPU; whichever of the two merges second makes
+  `run_need` say so. Its `room::Watched` wraps the executor and must pass `steps_at_once` through,
+  or every run takes one step at a time. Before #167 is deployed, `QED_CLASSES` must hold the runs
+  to three (`S=1,M=1,L=1`); after it, its room check does, and the classes can stay as they are.
 - A failing run can run more steps than before (decision 3). They are sandboxed like every step and
   bounded by the same limits; only their records differ, and they say what ran.
 - In a run whose steps run one after another, the order between independent steps can differ from
   before. Their places in the record do not.
 - `Command` has two new fields, `scratch` and `memory`. A local run binds `scratch` writable like
   `rw` and ignores `memory`.
-- Tests: `places.rs` checks the path and memory waits; the pipeline tests check the records'
-  order and that the independent steps overlap.
+- Tests: `places.rs` checks the path, memory and placement waits; `kube/tests.rs` the copies'
+  turns and waits, the required node and the retry after running out of memory; the pipeline's
+  graph tests check that independent steps overlap, that each step waits for its inputs, which
+  steps a rejection or fault skips, and that the attestation does not depend on how many steps
+  ran at once.
