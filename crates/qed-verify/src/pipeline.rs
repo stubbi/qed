@@ -797,7 +797,29 @@ fn open_export(path: &Path) -> Result<std::fs::File, String> {
     Ok(f)
 }
 
-fn read_export(path: &Path, limits: Limits) -> Result<Export, String> {
+/// The trusted side reads and parses exports, and stores them, one run at a time. Parsing one
+/// Formal Conjectures pair's two exports (70 and 83 MB) peaked at 229 MiB in the release build,
+/// and keeping an export reads the whole file. A worker runs several runs at once
+/// (`QED_CLASSES`) in a fixed memory limit, and 512Mi was OOMKilled during such pairs. The steps
+/// that run in pods do not wait for this.
+static EXPORT_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// Proof that the holder has its turn at [`EXPORT_READS`]. Reading, restricting and keeping an
+/// export take one, so a caller has to ask [`export_reads`] for its turn. Only tests in this
+/// module make one without a permit.
+struct ExportReads {
+    /// Released when the holder drops its turn.
+    _permit: Option<tokio::sync::SemaphorePermit<'static>>,
+}
+
+/// Wait for this run's turn to read exports. The semaphore is never closed.
+async fn export_reads() -> ExportReads {
+    ExportReads {
+        _permit: EXPORT_READS.acquire().await.ok(),
+    }
+}
+
+fn read_export(path: &Path, limits: Limits, _turn: &ExportReads) -> Result<Export, String> {
     Export::parse(open_export(path)?, limits).map_err(|e| format!("the export cannot be read: {e}"))
 }
 
@@ -812,7 +834,7 @@ fn export_ref(role: &str, e: &Export, stored: bool) -> ExportRef {
     }
 }
 
-async fn keep_export(ctx: &Context<'_>, path: &Path, bytes: u64) -> bool {
+async fn keep_export(ctx: &Context<'_>, path: &Path, bytes: u64, _turn: &ExportReads) -> bool {
     bytes <= ctx.keep_exports_up_to && ctx.blobs.put_file(path).await.is_ok()
 }
 
@@ -919,6 +941,7 @@ fn restrict(
     scratch: &Path,
     limits: Limits,
     standard_axioms_only: bool,
+    _turn: &ExportReads,
 ) -> Result<Checked, String> {
     use std::io::{Seek, SeekFrom};
     let mut f = open_export(export)?;
@@ -996,6 +1019,7 @@ impl KernelExport<'_> {
         limits: Limits,
         axioms: &[String],
         evidence: &mut BTreeMap<String, Value>,
+        turn: &ExportReads,
     ) -> Result<Vec<String>, String> {
         mkdir(&self.dir).map_err(|e| e.to_string())?;
         evidence.insert(
@@ -1004,7 +1028,7 @@ impl KernelExport<'_> {
         );
         let (path, dir) = (self.path, self.dir.as_path());
         let restriction = self.checked[usize::from(k.standard_axioms_only)]
-            .get_or_insert_with(|| restrict(path, dir, limits, k.standard_axioms_only));
+            .get_or_insert_with(|| restrict(path, dir, limits, k.standard_axioms_only, turn));
         let c = restriction.as_ref().map_err(Clone::clone)?;
         if c.path != self.path {
             for (key, n) in [
@@ -1025,7 +1049,7 @@ impl KernelExport<'_> {
         if k.argv.iter().any(|arg| arg.contains("{config}")) {
             let extra_axioms;
             let allowed = if self.module.is_some() {
-                extra_axioms = read_export(self.path, limits)?
+                extra_axioms = read_export(self.path, limits, turn)?
                     .consts
                     .into_iter()
                     .filter(|c| c.kind == Kind::Axiom)
@@ -1141,11 +1165,13 @@ async fn kernels(
                     continue;
                 }
                 let mut compared_evidence: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+                let exports = export_reads().await;
                 let commands: Result<Vec<_>, String> = inputs
                     .iter_mut()
                     .map(|input| {
                         let mut evidence = BTreeMap::new();
-                        let argv = input.arguments(k, ctx.limits, axioms, &mut evidence)?;
+                        let argv =
+                            input.arguments(k, ctx.limits, axioms, &mut evidence, &exports)?;
                         if let Some((role, module)) = input.module {
                             evidence.insert("module".into(), json!(module));
                             compared_evidence.entry(role).or_default().push(evidence);
@@ -1155,6 +1181,7 @@ async fn kernels(
                         Ok(argv)
                     })
                     .collect();
+                drop(exports);
                 let commands = match commands {
                     Ok(commands) => commands,
                     Err(reason) => {
@@ -1857,16 +1884,17 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         )
         .await;
     } else {
+        let turn = export_reads().await;
         let limits = ctx.limits;
-        let ce = read_export(&ch_export, limits);
-        let se = read_export(&sol_export, limits);
+        let ce = read_export(&ch_export, limits, &turn);
+        let se = read_export(&sol_export, limits, &turn);
         let mut keep_c = false;
         let mut keep_s = false;
         if let Ok(e) = &ce {
-            keep_c = keep_export(ctx, &ch_export, e.bytes).await;
+            keep_c = keep_export(ctx, &ch_export, e.bytes, &turn).await;
         }
         if let Ok(e) = &se {
-            keep_s = keep_export(ctx, &sol_export, e.bytes).await;
+            keep_s = keep_export(ctx, &sol_export, e.bytes, &turn).await;
         }
         let target = spec.target.clone();
         let candidates = if spec.candidates.is_empty() {
@@ -2905,9 +2933,10 @@ async fn run_project_input(
         )
         .await;
     } else {
-        let pe = read_export(&export, ctx.limits);
+        let turn = export_reads().await;
+        let pe = read_export(&export, ctx.limits, &turn);
         let keep = match &pe {
-            Ok(e) => keep_export(ctx, &export, e.bytes).await,
+            Ok(e) => keep_export(ctx, &export, e.bytes, &turn).await,
             Err(_) => false,
         };
         let described = analysis::read_described(&describe);
@@ -3241,11 +3270,12 @@ async fn compare_config(
         cmp.theorems = skipped(why);
         return Ok((cmp, refs));
     }
-    let ce = read_export(&x.export(w, "challenge"), ctx.limits);
-    let se = read_export(&x.export(w, "solution"), ctx.limits);
+    let exports = export_reads().await;
+    let ce = read_export(&x.export(w, "challenge"), ctx.limits, &exports);
+    let se = read_export(&x.export(w, "solution"), ctx.limits, &exports);
     for (role, e) in [("challenge", &ce), ("solution", &se)] {
         if let Ok(e) = e {
-            let keep = keep_export(ctx, &x.export(w, role), e.bytes).await;
+            let keep = keep_export(ctx, &x.export(w, role), e.bytes, &exports).await;
             refs.push(export_ref(&format!("{role}:{rel}"), e, keep));
         }
     }
@@ -3363,6 +3393,7 @@ async fn compare_config(
     }
     cmp.verdict = verdict;
     cmp.theorems = theorems;
+    drop(exports);
     // `lake comparator` on the same two exports, as the pair pipeline runs it.
     if let Some(lc) = &ctx.env.comparator {
         let name = format!("compare:comparator:{rel}");
@@ -3562,6 +3593,21 @@ mod tests {
         }
     }
 
+    /// One run at a time reads exports on the trusted side; a second waits for the first.
+    #[tokio::test]
+    async fn exports_are_read_one_run_at_a_time() {
+        let first = export_reads().await;
+        assert!(first._permit.is_some(), "the semaphore is never closed");
+        let second =
+            tokio::time::timeout(std::time::Duration::from_millis(50), export_reads()).await;
+        assert!(
+            second.is_err(),
+            "a second run read exports while the first held them"
+        );
+        drop(first);
+        assert!(export_reads().await._permit.is_some());
+    }
+
     /// Every module is replayed in a process of its own, and the step fails with the first module
     /// that does not pass.
     #[test]
@@ -3657,7 +3703,14 @@ mod tests {
         let plain = t.path().join("plain.ndjson");
         std::fs::write(&plain, EXPORT).unwrap();
         for standard_axioms_only in [false, true] {
-            let c = restrict(&plain, &scratch, Limits::default(), standard_axioms_only).unwrap();
+            let c = restrict(
+                &plain,
+                &scratch,
+                Limits::default(),
+                standard_axioms_only,
+                &ExportReads { _permit: None },
+            )
+            .unwrap();
             assert_eq!(c.path, plain);
             assert_eq!(
                 (c.left_out_unsafe, c.left_out_partial, c.left_out_axioms),
@@ -3669,9 +3722,23 @@ mod tests {
         let full = t.path().join("full.ndjson");
         std::fs::write(&full, format!("{EXPORT}{AXIOMS}")).unwrap();
         // Every axiom is kept for a kernel that takes them all.
-        let c = restrict(&full, &scratch, Limits::default(), false).unwrap();
+        let c = restrict(
+            &full,
+            &scratch,
+            Limits::default(),
+            false,
+            &ExportReads { _permit: None },
+        )
+        .unwrap();
         assert_eq!(c.path, full);
-        let c = restrict(&full, &scratch, Limits::default(), true).unwrap();
+        let c = restrict(
+            &full,
+            &scratch,
+            Limits::default(),
+            true,
+            &ExportReads { _permit: None },
+        )
+        .unwrap();
         // `P` is no standard axiom either, so all three declarations go; expression lines stay.
         assert_eq!(c.left_out_axioms, 3);
         let bytes = std::fs::read(&c.path).unwrap();
@@ -3685,7 +3752,16 @@ mod tests {
 
         let link = t.path().join("link.ndjson");
         std::os::unix::fs::symlink(&full, &link).unwrap();
-        assert!(restrict(&link, &scratch, Limits::default(), true).is_err());
+        assert!(
+            restrict(
+                &link,
+                &scratch,
+                Limits::default(),
+                true,
+                &ExportReads { _permit: None }
+            )
+            .is_err()
+        );
     }
 
     /// Lean adds a partial `f._unsafe_rec` for every recursive definition. No kernel checks it,
@@ -3724,7 +3800,13 @@ mod tests {
         };
         let mut evidence = BTreeMap::new();
         let argv = input
-            .arguments(&nanoda, Limits::default(), &[], &mut evidence)
+            .arguments(
+                &nanoda,
+                Limits::default(),
+                &[],
+                &mut evidence,
+                &ExportReads { _permit: None },
+            )
             .unwrap();
         let cfg: Value = serde_json::from_slice(&std::fs::read(&argv[1]).unwrap()).unwrap();
         let checked = PathBuf::from(cfg["export_file_path"].as_str().unwrap());
