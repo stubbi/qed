@@ -33,6 +33,23 @@ enum Cmd {
     },
     /// Revoke a QED account access token by its public identifier.
     RevokeNativeToken { id: uuid::Uuid },
+    /// Grant an existing identity a bounded verification-only credential.
+    IssueVerificationToken {
+        #[arg(long)]
+        owner: uuid::Uuid,
+        #[arg(long, required = true)]
+        environment: Vec<String>,
+        #[arg(long)]
+        items_per_hour: i32,
+        #[arg(long)]
+        in_flight: i32,
+        #[arg(long)]
+        bytes_per_hour: i64,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Revoke a verification-only credential by its identifier.
+    RevokeVerificationToken { id: uuid::Uuid },
     /// Run the job loops, housekeeping and the metrics endpoint until stopped.
     Serve,
     /// Take and run jobs until the queue has none left, then stop (for local runs and tests).
@@ -334,6 +351,33 @@ async fn main() -> anyhow::Result<()> {
     }
     let config = config::Config::from_env()?;
     match &cli.cmd {
+        Cmd::IssueVerificationToken {
+            owner,
+            environment,
+            items_per_hour,
+            in_flight,
+            bytes_per_hour,
+            out,
+        } => {
+            let grant = qed_core::db::verification_batches::Grant {
+                owner: *owner,
+                environments: environment,
+                items_per_hour: *items_per_hour,
+                in_flight: *in_flight,
+                bytes_per_hour: *bytes_per_hour,
+            };
+            issue_verification_token(&config.database_url, grant, out).await?;
+            return Ok(());
+        }
+        Cmd::RevokeVerificationToken { id } => {
+            let pool = qed_core::db::connect(&config.database_url, 2, 10_000).await?;
+            anyhow::ensure!(
+                qed_core::db::verification_batches::revoke(&pool, *id).await?,
+                "no active verification credential with id {id}"
+            );
+            eprintln!("Revoked verification credential {id}.");
+            return Ok(());
+        }
         Cmd::IssueNativeToken { account, out } => {
             issue_native_token(&config.database_url, account, out).await?;
             return Ok(());
@@ -647,6 +691,8 @@ async fn main() -> anyhow::Result<()> {
         | Cmd::Keygen
         | Cmd::IssueNativeToken { .. }
         | Cmd::RevokeNativeToken { .. }
+        | Cmd::IssueVerificationToken { .. }
+        | Cmd::RevokeVerificationToken { .. }
         | Cmd::ArchiveNativeRelease { .. }
         | Cmd::ArchivePendingNativeReleases { .. } => {}
     }
@@ -740,6 +786,46 @@ async fn issue_native_token(
     }
     eprintln!(
         "Saved QED credential {id} to {}. It expires on {}.",
+        out.display(),
+        expires.date_naive()
+    );
+    Ok(())
+}
+
+async fn issue_verification_token(
+    database_url: &str,
+    grant: qed_core::db::verification_batches::Grant<'_>,
+    out: &std::path::Path,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use qed_core::db::verification_batches as db;
+    use rand::RngCore;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut bytes = [0; 32];
+    rand::rngs::OsRng.try_fill_bytes(&mut bytes)?;
+    let token = format!("qedv_{}", hex::encode(bytes));
+    let digest = qed_core::sha256_hex(token.as_bytes());
+    let pool = qed_core::db::connect(database_url, 2, 10_000).await?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(out)
+        .with_context(|| format!("create token file {}", out.display()))?;
+    let (id, expires) = match db::issue(&pool, grant, &digest).await {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = std::fs::remove_file(out);
+            return Err(error.into());
+        }
+    };
+    if let Err(error) = writeln!(file, "{token}").and_then(|()| file.sync_all()) {
+        db::revoke(&pool, id).await?;
+        return Err(error).with_context(|| format!("write token file {}", out.display()));
+    }
+    eprintln!(
+        "Saved verification credential {id} to {}. It expires on {}.",
         out.display(),
         expires.date_naive()
     );

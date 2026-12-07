@@ -27,7 +27,7 @@ pub async fn enqueue_verify(
     for c in candidates {
         let Some(row) = sqlx::query(
             "select cost_class, payload, input_generation from candidates
-             where id = $1 and state not in ('skipped', 'parked')",
+             where id = $1 and source_id <> 'verification-requests' and state not in ('skipped', 'parked')",
         )
         .bind(c)
         .fetch_optional(pool)
@@ -103,7 +103,7 @@ pub const FAULT_RETRY_SECS: i64 = 6 * 3600;
 /// how many were queued.
 pub async fn retry_faults(pool: &sqlx::PgPool, sweep: &str, limit: i64) -> anyhow::Result<usize> {
     let ids: Vec<uuid::Uuid> = sqlx::query_scalar(
-        "select id from candidates where state = 'fault' order by updated_at limit $1",
+        "select id from candidates where source_id <> 'verification-requests' and state = 'fault' order by updated_at limit $1",
     )
     .bind(limit)
     .fetch_all(pool)
@@ -115,7 +115,7 @@ pub async fn retry_faults(pool: &sqlx::PgPool, sweep: &str, limit: i64) -> anyho
         // resubmission and this sweep never both queue a run.
         let Some(row) = sqlx::query(
             "select cost_class, payload, input_generation from candidates
-             where id = $1 and state = 'fault' for update",
+             where id = $1 and source_id <> 'verification-requests' and state = 'fault' for update",
         )
         .bind(c)
         .fetch_optional(&mut *tx)
@@ -192,7 +192,7 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
                                  and v.candidate_input_generation = c.input_generation
                                order by v.finished_at desc limit 1) last on true
                  join environments e on e.id = last.environment_id
-                 where c.state in ('verified', 'failed') and last.environment_id <> $1 and e.toolchain = $2",
+                 where c.source_id <> 'verification-requests' and c.state in ('verified', 'failed') and last.environment_id <> $1 and e.toolchain = $2",
             )
             .bind(env)
             .bind(&e.toolchain)

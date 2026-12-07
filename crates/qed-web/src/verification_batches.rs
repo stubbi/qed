@@ -1,0 +1,160 @@
+//! Owner-scoped batch ingress. No source integration has repository write authority.
+use axum::Json;
+use axum::extract::{ConnectInfo, FromRequestParts, Path, State, rejection::JsonRejection};
+use axum::http::{HeaderMap, StatusCode, header, request::Parts};
+use axum::response::Response;
+use qed_core::db::verification_batches as db;
+use qed_source::verification::Batch;
+use uuid::Uuid;
+
+use crate::{
+    api::ApiError,
+    native::{body_error, no_store},
+    state::Shared,
+};
+
+fn api_error(error: db::Error) -> ApiError {
+    use db::Error::*;
+    match error {
+        Unauthorized => {
+            let mut e = ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "verification_authentication_required",
+                error.to_string(),
+                "Use a current verification client credential (Bearer qedv_…).",
+            );
+            e.header(
+                "www-authenticate",
+                "Bearer realm=\"QED verification\"".into(),
+            );
+            e
+        }
+        Missing => ApiError::not_found(
+            error.to_string(),
+            "Use a batch submitted by this verification client.",
+        ),
+        Conflict => ApiError::new(
+            StatusCode::CONFLICT,
+            "request_id_conflict",
+            error.to_string(),
+            "Repeat the original request or use a new request ID.",
+        ),
+        Quota => {
+            let mut e = ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "verification_quota",
+                error.to_string(),
+                "Wait for existing work to finish or the hourly quota to reset.",
+            );
+            e.header("retry-after", "60".into());
+            e
+        }
+        UnsupportedEnvironment | UnsupportedRepository | Invalid(_) => ApiError::bad_request(
+            error.to_string(),
+            "Check the request inputs and the environments assigned to the verification client.",
+        ),
+        Database(e) => e.into(),
+    }
+}
+
+fn token(headers: &HeaderMap) -> Result<&str, ApiError> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        .filter(|(s, _)| s.eq_ignore_ascii_case("Bearer"))
+        .map(|(_, t)| t)
+        .ok_or_else(|| api_error(db::Error::Unauthorized))
+}
+
+// Authenticate and bound admission before the JSON extractor allocates the body.
+pub(crate) struct Admission {
+    token: String,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+impl FromRequestParts<Shared> for Admission {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &Shared) -> Result<Self, ApiError> {
+        const POSTS: crate::ratelimit::Limit = crate::ratelimit::Limit {
+            name: "verification-batch-admission",
+            limit: 60,
+            window: 60,
+        };
+        static SLOTS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+            std::sync::OnceLock::new();
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<std::net::SocketAddr>>()
+            .map(|info| info.0);
+        let ip = crate::net::client_ip(&parts.headers, peer, state.cfg.trust_proxy);
+        let decision = state.limiter.hit(POSTS, &ip);
+        if !decision.allowed {
+            return Err(ApiError::limited(&decision, "batch submissions a minute"));
+        }
+        let token = token(&parts.headers)?.to_owned();
+        db::owner(&state.db, &token).await.map_err(api_error)?;
+        let permit = SLOTS
+            .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)))
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                let mut e = ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "verification_busy",
+                    "QED is admitting other batches.",
+                    "Retry after a short delay.",
+                );
+                e.header("retry-after", "2".into());
+                e
+            })?;
+        Ok(Self {
+            token,
+            _permit: permit,
+        })
+    }
+}
+
+pub(crate) async fn post(
+    State(state): State<Shared>,
+    admission: Admission,
+    body: Result<Json<Batch>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let token = &admission.token;
+    let Json(batch) = body.map_err(body_error)?;
+    let (id, created) = db::submit(&state.db, token, &batch)
+        .await
+        .map_err(api_error)?;
+    let status = db::status(&state.db, token, id).await.map_err(api_error)?;
+    Ok(no_store(
+        if created {
+            StatusCode::ACCEPTED
+        } else {
+            StatusCode::OK
+        },
+        status,
+    ))
+}
+
+pub(crate) async fn get(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    let status = db::status(&state.db, token(&headers)?, id)
+        .await
+        .map_err(api_error)?;
+    Ok(no_store(StatusCode::OK, status))
+}
+
+pub(crate) async fn evidence(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((batch, item)): Path<(Uuid, Uuid)>,
+) -> Result<Response, ApiError> {
+    Ok(no_store(
+        StatusCode::OK,
+        db::evidence(&state.db, token(&headers)?, batch, item)
+            .await
+            .map_err(api_error)?,
+    ))
+}

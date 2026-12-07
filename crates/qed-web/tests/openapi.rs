@@ -180,6 +180,12 @@ async fn answers_match_the_generated_schemas() {
         ("get", "/api/v1/verifications/{id}/steps/{n}/log"),
         ("get", "/api/v1/verifications/{id}/files/{name}"),
         ("post", "/api/v1/witness-runs"),
+        ("post", "/api/v1/verification-batches"),
+        ("get", "/api/v1/verification-batches/{id}"),
+        (
+            "get",
+            "/api/v1/verification-batches/{id}/items/{item}/verification",
+        ),
         ("post", "/api/v1/native/projects/{project}/drafts"),
         ("get", "/api/v1/native/drafts/{id}"),
         ("get", "/api/v1/native/drafts/{id}/runs/{run}"),

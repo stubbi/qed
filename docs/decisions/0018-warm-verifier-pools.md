@@ -1,4 +1,4 @@
-# 0016 Warm verification capacity
+# 0018 Warm verification capacity
 
 Status: proposed, 6 Dec 2026. Configuration and rollout contract. The first phase can ship through GitOps; the disposable sandbox adapter remains a separate
 qualification and implementation.

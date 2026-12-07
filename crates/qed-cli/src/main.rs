@@ -104,9 +104,20 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Show a draft's current verification.
+    /// Submit a private batch of immutable verification inputs.
+    Submit {
+        /// Batch JSON file, or - for standard input.
+        #[arg(long)]
+        batch: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a draft's or batch's current verification.
     Status {
-        draft: String,
+        #[arg(required_unless_present = "batch", conflicts_with = "batch")]
+        draft: Option<String>,
+        #[arg(long, required_unless_present = "draft", conflicts_with = "draft")]
+        batch: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -179,7 +190,19 @@ async fn dispatch(cli: Cli) -> Result<()> {
             };
             hosted::push(server, token, &project, &revision, json).await
         }
-        Action::Status { draft, json } => hosted::status(server, token, &draft, json).await,
+        Action::Submit { batch, json } => {
+            let request = if batch.as_os_str() == "-" {
+                qed_source::verification::Batch::read(std::io::stdin().lock())?
+            } else {
+                qed_source::verification::Batch::read(std::fs::File::open(&batch)?)?
+            };
+            hosted::submit_batch(server, token, &request, json).await
+        }
+        Action::Status { draft, batch, json } => match (draft, batch) {
+            (Some(draft), None) => hosted::status(server, token, &draft, json).await,
+            (None, Some(batch)) => hosted::batch_status(server, token, &batch, json).await,
+            _ => anyhow::bail!("give a draft ID or --batch ID"),
+        },
         Action::Publish {
             draft,
             verification,
@@ -273,6 +296,7 @@ fn run(action: Action) -> Result<()> {
             directory,
         } => restore(&read_revision(&revision)?, &directory),
         Action::Push { .. }
+        | Action::Submit { .. }
         | Action::Status { .. }
         | Action::Publish { .. }
         | Action::Clone { .. } => {

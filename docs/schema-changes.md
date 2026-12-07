@@ -171,3 +171,10 @@ they were queued for, and each completed run records it in `verifications.candid
 Generation zero covers existing rows and jobs. The worker checks the current candidate under a
 row lock when recording the run. Comparisons against previous passes use the index on candidate,
 input generation and finish time. The migration leaves existing sealed attestations intact.
+
+
+## 0315_verification_batches.sql
+
+Adds operator-provisioned verification clients, credential hashes, owner-scoped request batches and
+items. Each item points to a private candidate and its existing verify job. The client row serializes
+admission across replicas. A credential cannot authorize native drafts or a contributor claim. Reported contributors and source references are recorded on each item, separate from account ownership. No existing verdict or attestation changes.

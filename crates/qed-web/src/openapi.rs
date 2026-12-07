@@ -26,6 +26,12 @@ pub const PATHS: &[(&str, &str)] = &[
     ("post", "/api/v1/statements/find"),
     ("post", "/api/v1/witness-runs"),
     ("get", "/api/v1/status"),
+    ("post", "/api/v1/verification-batches"),
+    ("get", "/api/v1/verification-batches/{id}"),
+    (
+        "get",
+        "/api/v1/verification-batches/{id}/items/{item}/verification",
+    ),
     ("get", "/api/v1/version"),
     ("post", "/api/v1/native/projects/{project}/drafts"),
     ("get", "/api/v1/native/drafts/{id}"),
@@ -146,6 +152,9 @@ pub fn document(origin: &str) -> Value {
     let version = s.out::<r::Version>();
     let find_body = s.inp::<FindBody>();
     let hash = json!({"type": "string", "pattern": "^[0-9a-fA-F]{64}$"});
+    let batch_request = s.inp::<qed_source::verification::Batch>();
+    let batch_evidence = s.out::<qed_core::db::verification_batches::Evidence>();
+    let batch_reply = s.out::<qed_core::db::verification_batches::BatchStatus>();
     let native_revision = s.inp::<qed_source::Revision>();
     let native_draft = s.out::<crate::native::DraftReply>();
     let native_run = s.out::<crate::native::DraftRunReply>();
@@ -230,6 +239,30 @@ pub fn document(origin: &str) -> Value {
             "description": "The qed.witness-run/v1 file qed-verify writes, unchanged. QED verifies its signature against a registered key and compares it with its latest run of the same subject.",
             "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object"}}}},
             "responses": with(json!({"201": json_body("Stored, with the agreement", witness), "409": err("This run was received before (code duplicate)."), "422": err("The key is not registered (unknown_witness; next says how to register it) or the signature or seal does not hold (refused).")}))
+        }},
+        "/api/v1/verification-batches": {"post": {
+            "tags": ["submissions"], "operationId": "submitVerificationBatch",
+            "summary": "Queue an authenticated private batch of verification requests",
+            "security": [{"qedVerificationToken": []}],
+            "requestBody": request(batch_request),
+            "responses": with(json!({"202": json_body("Queued batch", batch_reply.clone()),
+                                      "200": json_body("Existing batch", batch_reply.clone()),
+                                      "400": err("Invalid or unsupported request"), "401": err("Verification client credential required"),
+                                      "409": err("Request ID reused with different inputs"), "429": err("Client quota exhausted")}))
+        }},
+        "/api/v1/verification-batches/{id}": {"get": {
+            "tags": ["submissions"], "operationId": "getVerificationBatch",
+            "summary": "Read the current status of a private batch",
+            "security": [{"qedVerificationToken": []}],
+            "parameters": [path_param("id", "Batch ID")],
+            "responses": with(json!({"200": json_body("Batch status", batch_reply), "401": err("Verification client credential required"), "404": err("Batch not found")}))
+        }},
+        "/api/v1/verification-batches/{id}/items/{item}/verification": {"get": {
+            "tags": ["submissions"], "operationId": "getVerificationBatchEvidence",
+            "summary": "Read the sealed evidence for a completed private request",
+            "security": [{"qedVerificationToken": []}],
+            "parameters": [path_param("id", "Batch ID"), path_param("item", "Item ID")],
+            "responses": with(json!({"200": json_body("Private evidence", batch_evidence), "401": err("Verification client credential required"), "404": err("Evidence not found")}))
         }},
         "/api/v1/native/projects/{project}/drafts": {"post": {
             "tags": ["drafts"], "operationId": "pushNativeDraft",
@@ -316,7 +349,7 @@ pub fn document(origin: &str) -> Value {
         ],
         "paths": paths,
         "components": {
-            "securitySchemes": {"qedAccessToken": {"type": "http", "scheme": "bearer"}},
+            "securitySchemes": {"qedAccessToken": {"type": "http", "scheme": "bearer"}, "qedVerificationToken": {"type": "http", "scheme": "bearer"}},
             "headers": {
                 "RateLimitLimit": {"description": "Requests allowed in the window", "schema": {"type": "integer"}},
                 "RateLimitRemaining": {"description": "Requests left in the window", "schema": {"type": "integer"}},

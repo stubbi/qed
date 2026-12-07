@@ -344,3 +344,24 @@ async fn a_fault_is_tried_again_once_per_sweep() {
         0
     );
 }
+
+#[tokio::test]
+async fn background_sweeps_do_not_run_private_verification_requests_again() {
+    let Some(pool) = pool().await else {
+        return;
+    };
+    sqlx::query("insert into sources(id,name,kind) values('verification-requests','Private requests','submissions')").execute(&pool).await.unwrap();
+    let id:uuid::Uuid=sqlx::query_scalar("insert into candidates(source_id,external_id,kind,state,visibility) values('verification-requests','fixture','pair','fault','private') returning id").fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        qed_worker::sweep::retry_faults(&pool, "batch-test", 100)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        qed_worker::sweep::enqueue_verify(&pool, &[id], "batch-test", 100, None)
+            .await
+            .unwrap(),
+        0
+    );
+}
