@@ -26,9 +26,6 @@ FEWER = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
 
 # (what it weakens, file, text, replacement, test module that must fail)
 MUTATIONS = [
-    ("the verifier puts a directory in /opt the cloud worker does not mount", "deploy/verify/Dockerfile",
-     "COPY --from=environments /opt/qed/environments /opt/qed/environments",
-     "COPY --from=environments /opt/qed/environments /opt/qed-environments", "test_library_recipe"),
     ("superseded main CI holds the queue", CI,
      '  cancel-in-progress: true\n', "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n", "test_actions_budget"),
     ("runtime dependency layers change their timestamp with every commit", "scripts/build-image.sh",
@@ -61,6 +58,14 @@ MUTATIONS = [
      " ||\n       (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'ship'))",
      "", "test_pipeline"),
     # Images
+    ("the verifier puts a directory in /opt the cloud worker does not mount", "deploy/verify/Dockerfile",
+     "COPY --from=environments /opt/qed/environments /opt/qed/environments",
+     "COPY --from=environments /opt/qed/environments /opt/qed-environments", "test_library_recipe"),
+    ("the verifier drops a directory of /opt the cloud worker mounts", "deploy/verify/Dockerfile",
+     "COPY --from=lean /opt/lean4lean/v4.33.1/bin/lean4lean /opt/lean4lean/v4.33.1/bin/lean4lean",
+     "COPY --from=lean /opt/lean4lean/v4.33.1/bin/lean4lean /usr/local/bin/lean4lean", "test_library_recipe"),
+    ("an environment names a tool outside the mounted /opt directories", "deploy/verify/environments/env-v4.33.1-core.json",
+     '"/opt/lean4lean/v4.33.1/bin/lean4lean"', '"/usr/local/bin/lean4lean"', "test_library_recipe"),
     ("CI no longer builds the verifier image", CI,
      "        image: [web, worker, verify]\n", "        image: [web, worker]\n", "test_pipeline"),
     ("the verifier image runs as root", "deploy/verify/Dockerfile", "USER 65534:65534", "USER 0", "test_pipeline"),

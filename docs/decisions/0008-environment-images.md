@@ -93,14 +93,15 @@ the paths they have in the image:
 
 Amended 7 Dec 2026: the four directories are mounted one by one, not `/opt` whole. A mount point
 cannot be created inside a read-only volume, so a library at `/opt/env/<id>` needs `/opt` itself
-to stay the worker image's. `scripts/tests/test_library_recipe.py` fails when the image's `/opt`
-or an environment's paths leave that set.
+to stay the worker image's. `scripts/tests/test_library_recipe.py` fails when the final stage of
+`deploy/verify/Dockerfile` puts any other set of directories in `/opt`, or an environment names a
+path outside them.
 
 `QED_ENVIRONMENTS` names `/opt/qed/environments` as before. `QED_ENVIRONMENT_IMAGES` lists
 `id=ghcr.io/stubbi/qed-env@sha256:<digest>` entries. The worker mounts the image's
 `opt/env/<id>` subpath at `/opt/env/<id>` and uses that same immutable pin for steps that reference
 it. A step refuses unknown, multiple or writable environment paths; collect jobs mount no library.
-The pin of the verify image moves the worker's mount and the steps' image together.
+The pin of the verify image moves the worker's mounts and the steps' image together.
 
 `Environment::load` refuses an environment when any library directory, the packages directory, the
 exporter, a kernel, the comparator or `lean` is missing, and names the path. A worker without the
