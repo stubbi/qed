@@ -61,9 +61,9 @@ python3 trace.py ring a b-tsecond c-tlast d-tlast
 ```
 
 `trace.py` runs `lean` natively under `strace -f` and prints, per layout, the `statx` calls (and how
-many failed, split by whether the module root is the toolchain's), the `openat` calls and Lean's
-fixed-address maps of module files, counting only calls on the toolchain, the library and the
-work directory. It writes the calls to `$GVI_WORK/ops/<source>-<layout>.ops` for the replay. The
+many failed, split by whether the module root is the toolchain's), the `openat` calls, the calls
+on a path in the library (`on_library`) and Lean's fixed-address maps of module files, counting
+only calls on the toolchain, the library and the work directory. It writes the calls to `$GVI_WORK/ops/<source>-<layout>.ops` for the replay. The
 counts depend only on Lean, the library and the layout. `traces/mathlib-a.ops.gz` is the trace of
 layout `a` (SHA-256 of the uncompressed file
 `7446ddd454e92ff567a7627352097e8ff91c6764e1d447fe500f8ce0f1d7d98f`); to use it without tracing:
@@ -111,15 +111,55 @@ Each run gets its own memory and cpuacct cgroup. It reports:
 peaks, and the load range. On a shared machine, compare cells of the same rounds; the call counts
 are the results that do not depend on load.
 
+## The tables of ADR 0027
+
+```sh
+python3 trace.py mathlib a
+# shared against exclusive on the lookups of import Mathlib (13 rounds)
+python3 bench.py rounds 13 lookups.jsonl lookups-mathlib:native:a lookups-mathlib:shared:a \
+    lookups-mathlib:exclusive:a
+# every setting on the Ring import, the toolchain after the library, and an empty file (6 rounds)
+python3 bench.py rounds 6 ring.jsonl lean-empty:native:a lean-empty:shared:a \
+    lean-empty:exclusive:a lean-ring:native:a-tlast lean-ring:shared:a-tlast \
+    lean-ring:exclusive:a-tlast lean-ring:overlay-none:a-tlast lean-ring:directfs-off:a-tlast \
+    lean-ring:dcache:a-tlast lean-ring:exclusive-dcache:a-tlast
+python3 bench.py summary lookups.jsonl ring.jsonl
+```
+
+The per-round ratios divide a runner's `cpu_s` by `shared`'s in the same round: the n-th line of
+each cell in the output file belongs to round n.
+
+## The tables of ADR 0032
+
+```sh
+python3 trace.py mathlib a a-tlast b b-tsecond c c-tlast d d-tlast
+python3 trace.py ring a b-tsecond c c-tlast d-tlast
+cells=""
+for layout in a b-tsecond c c-tlast d-tlast; do
+  for runner in native shared exclusive; do cells="$cells lookups-mathlib:$runner:$layout"; done
+done
+for layout in a b-tsecond c-tlast d-tlast; do
+  for runner in native shared exclusive; do cells="$cells lean-ring:$runner:$layout"; done
+done
+python3 bench.py rounds 5 layouts.jsonl $cells
+python3 bench.py rounds 8 paired.jsonl lookups-mathlib:shared:a lookups-mathlib:shared:c-tlast \
+    lookups-mathlib:exclusive:a lookups-mathlib:exclusive:c-tlast lean-ring:shared:a \
+    lean-ring:shared:c-tlast
+```
+
 ## Page cache warm-up
 
 ```sh
-python3 trace.py ring a
-python3 bench.py run read-ring:shared:a:cold:mem=67108864 lean-ring:shared:a
-python3 bench.py run read-ring:shared:a:cold:mem=2147483648 lean-ring:shared:a
-python3 bench.py run lean-ring:shared:a:cold
+python3 trace.py ring a-tlast
+for i in 1 2; do
+  python3 bench.py run read-ring:shared:a-tlast:cold:mem=67108864 lean-ring:shared:a-tlast
+  python3 bench.py run read-ring:shared:a-tlast:cold:mem=2147483648 lean-ring:shared:a-tlast
+  python3 bench.py run lean-ring:shared:a-tlast:cold lean-ring:shared:a-tlast
+  python3 bench.py run lean-ring:native:a-tlast:cold lean-ring:native:a-tlast
+done
 ```
 
-The first cell of each line reads the Ring closure under gVisor with a 64 MiB or 2 GiB limit; the
-second imports it. `page_cache_filled_mib` of the import is what the warm-up did not leave in the
-host's page cache.
+In the first two lines of the loop, the first cell reads the Ring closure under gVisor with a
+64 MiB or 2 GiB limit, from a cold page cache; the second imports it. The third line imports from a
+cold page cache, then again ("the import itself, just before"); the fourth does the same natively.
+`page_cache_filled_mib` of an import is what was not in the host's page cache before it.
