@@ -144,11 +144,12 @@ static WAITING_FOR_ROOM: LazyLock<IntGauge> = LazyLock::new(|| {
         .expect("valid metric"),
     )
 });
-static OLDEST_WAIT_FOR_ROOM: LazyLock<IntGauge> = LazyLock::new(|| {
+static LONGEST_WAIT_FOR_ROOM: LazyLock<IntGauge> = LazyLock::new(|| {
     register(
         IntGauge::new(
-            "qed_jobs_waiting_for_room_oldest_seconds",
-            "How long the oldest of those jobs has waited for room, in seconds",
+            "qed_jobs_waiting_for_room_longest_seconds",
+            "The longest wait for room of those jobs, in seconds: the time refusals took, \
+             never the time a job spent queued behind others",
         )
         .expect("valid metric"),
     )
@@ -215,7 +216,7 @@ pub fn init() {
     LazyLock::force(&OLDEST_UNANCHORED_AT);
     LazyLock::force(&ROOM_WAITS);
     LazyLock::force(&WAITING_FOR_ROOM);
-    LazyLock::force(&OLDEST_WAIT_FOR_ROOM);
+    LazyLock::force(&LONGEST_WAIT_FOR_ROOM);
     LazyLock::force(&RUN_SLOTS);
     LazyLock::force(&RUN_SLOTS_BY_RESOURCE);
     LazyLock::force(&LEFT_BEHIND);
@@ -292,7 +293,7 @@ fn set_queue(groups: &[jobs::MetricGroup], snapshot_at: i64) {
 
 fn set_room_waits(waits: &jobs::RoomWaits) {
     WAITING_FOR_ROOM.set(waits.waiting);
-    OLDEST_WAIT_FOR_ROOM.set(waits.oldest_seconds);
+    LONGEST_WAIT_FOR_ROOM.set(waits.longest_seconds);
 }
 
 pub async fn refresh(pool: &sqlx::PgPool, classes: &[String]) -> Result<(), sqlx::Error> {
@@ -379,13 +380,13 @@ mod tests {
             let _guard = super::lock_snapshot();
             super::set_room_waits(&super::jobs::RoomWaits {
                 waiting: 76,
-                oldest_seconds: 246,
+                longest_seconds: 246,
             });
         }
         let text = super::render();
         assert!(text.contains("qed_room_waits_total{outcome=\"queued\"} 1"));
         assert!(text.contains("qed_jobs_waiting_for_room 76"));
-        assert!(text.contains("qed_jobs_waiting_for_room_oldest_seconds 246"));
+        assert!(text.contains("qed_jobs_waiting_for_room_longest_seconds 246"));
         assert!(text.contains("qed_verify_run_slots 1"));
         assert!(
             text.contains(

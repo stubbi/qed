@@ -83,7 +83,7 @@ pub async fn run(config: config::Config, serve: bool) -> anyhow::Result<()> {
     }
 
     let (cancel, cancelled) = watch::channel(false);
-    let mut job_loops = app::take_jobs(&app, stopped.clone(), cancelled).await;
+    let mut job_loops = app::take_jobs(&app, stopped.clone(), cancelled);
 
     let signal = if serve {
         Some(shutdown.wait().await)

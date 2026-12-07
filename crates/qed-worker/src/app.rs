@@ -132,8 +132,8 @@ pub fn transparency_log(config: &Config) -> anyhow::Result<Option<Arc<dyn Transp
     })
 }
 
-/// Take and run jobs of `class` until `stop`, `slots` at a time, and verify jobs only while the
-/// latest `room` (`crate::room`) has a place for their runs. Wait for the jobs already claimed
+/// Take and run jobs of `class` until `stop`, `slots` at a time, and verify jobs only within the
+/// latest `room` (`crate::room::Lease`). Wait for the jobs already claimed
 /// before returning, or abort them once `cancel` is set: the caller then puts them back.
 pub async fn job_loop(
     app: Arc<App>,
@@ -141,7 +141,7 @@ pub async fn job_loop(
     slots: usize,
     mut stop: tokio::sync::watch::Receiver<bool>,
     mut cancel: tokio::sync::watch::Receiver<bool>,
-    room: tokio::sync::watch::Receiver<Option<u32>>,
+    mut room: tokio::sync::watch::Receiver<crate::room::Lease>,
 ) {
     let mut running = JoinSet::new();
     let kinds = vec![
@@ -164,7 +164,7 @@ pub async fn job_loop(
         if *stop.borrow() {
             break;
         }
-        let budget = (*room.borrow()).map(i64::from);
+        let budget = room.borrow().budget();
         // Let a claim already sent to Postgres return its result. It may have set a lease.
         let delay = match jobs::claim_within(
             &app.pool,
@@ -186,8 +186,16 @@ pub async fn job_loop(
                 Duration::from_secs(5)
             }
         };
+        // A new room is a reason to look again at once; a closed channel (no room is measured)
+        // is none.
+        let room_changed = async {
+            if room.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
         tokio::select! {
             _ = stop.changed() => break,
+            _ = room_changed => {}
             _ = tokio::time::sleep(delay) => {}
         }
     }
@@ -245,26 +253,39 @@ pub async fn reap(app: &App, k: &crate::kube::KubeExecutor) -> anyhow::Result<us
     k.reap(|| running_runs(&app.pool)).await
 }
 
-/// Start taking jobs: measure the room once, so that the first claims already stay within it
-/// (a worker that starts while an earlier one's runs still hold the quota leases only what is
-/// left), measure it every ten seconds until `stop`, and run one job loop per class with slots.
-/// The set ends when the loops have finished their jobs, or aborted them after `cancel`.
-pub async fn take_jobs(
+/// How long one read of the quotas may take; a read that takes longer counts as failed.
+const ROOM_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Start taking jobs: one job loop per class with slots, and the room's measurement every ten
+/// seconds until `stop`. The loops start at once and take every kind of job, but no verify job
+/// until the first measurement has ended: a worker that starts while an earlier one's runs still
+/// hold the quota leases only what is left, and one whose API server does not answer leases verify
+/// jobs without a limit after `ROOM_READ_TIMEOUT`. The set ends when the loops have finished their
+/// jobs, or aborted them after `cancel`.
+pub fn take_jobs(
     app: &Arc<App>,
     stop: tokio::sync::watch::Receiver<bool>,
     cancel: tokio::sync::watch::Receiver<bool>,
 ) -> JoinSet<()> {
-    let (room, rooms) = tokio::sync::watch::channel(None);
+    take_jobs_reading(app, stop, cancel, ROOM_READ_TIMEOUT)
+}
+
+fn take_jobs_reading(
+    app: &Arc<App>,
+    stop: tokio::sync::watch::Receiver<bool>,
+    cancel: tokio::sync::watch::Receiver<bool>,
+    read_timeout: Duration,
+) -> JoinSet<()> {
+    use crate::room::Lease;
     let mut loops = JoinSet::new();
+    let first = if app.kube.is_some() {
+        Lease::Unread
+    } else {
+        Lease::Any
+    };
+    let (room, rooms) = tokio::sync::watch::channel(first);
     if let Some(k) = app.kube.clone() {
-        let mut reading = crate::room::Reading::default();
-        if let Some(r) = measure_room(app, &k, &mut reading, &room).await {
-            for (resource, left) in r.by_resource.iter().filter(|(_, r)| r.need > r.hard) {
-                tracing::error!(%resource, need = left.need, hard = left.hard,
-                    "a run needs more than the quota allows; no verify job is leased");
-            }
-        }
-        loops.spawn(room_loop(app.clone(), k, reading, room, stop.clone()));
+        loops.spawn(room_loop(app.clone(), k, room, read_timeout, stop.clone()));
     }
     for (class, slots) in &app.config.classes {
         if *slots > 0 {
@@ -282,43 +303,65 @@ pub async fn take_jobs(
     loops
 }
 
-/// Measure what the quotas leave for runs every ten seconds until `stop`, and send it to the job
-/// loops.
+/// Measure what the quotas leave for runs at once and then every ten seconds until `stop`, and send
+/// it to the job loops.
 async fn room_loop(
     app: Arc<App>,
     k: Arc<crate::kube::KubeExecutor>,
-    mut reading: crate::room::Reading,
-    room: tokio::sync::watch::Sender<Option<u32>>,
+    room: tokio::sync::watch::Sender<crate::room::Lease>,
+    read_timeout: Duration,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
+    let mut reading = crate::room::Reading::default();
     let mut poll = tokio::time::interval(Duration::from_secs(10));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    poll.tick().await;
-    while !*stop.borrow() {
+    let mut first = true;
+    loop {
         tokio::select! {
-            _ = poll.tick() => {
-                measure_room(&app, &k, &mut reading, &room).await;
-            }
+            _ = poll.tick() => {}
             result = stop.changed() => {
                 if result.is_err() {
                     return;
                 }
             }
         }
+        if *stop.borrow() {
+            return;
+        }
+        // A stop does not wait for a read in flight.
+        let measured = tokio::select! {
+            measured = measure_room(&app, &k, &mut reading, &room, read_timeout) => measured,
+            _ = stop.changed() => return,
+        };
+        if std::mem::take(&mut first) {
+            for (resource, r) in measured.iter().flat_map(|m| &m.by_resource) {
+                if r.need > r.hard {
+                    tracing::error!(%resource, need = r.need, hard = r.hard,
+                        "a run needs more than the quota allows; no verify job is leased");
+                }
+            }
+        }
     }
 }
 
-/// Measure the room once, and send the job loops what `reading` makes of it (`room::Reading`):
-/// `None` (no quota on what a run needs, or none read for a minute) leaves leasing unlimited, and
-/// the wait for room then keeps refused runs from using attempts.
+/// Measure the room once, within `read_timeout`, and send the job loops what `reading` makes of
+/// it (`room::Reading`): no limit when no quota limits what a run needs, or when no read has
+/// succeeded for a minute. The wait for room then keeps refused runs from using attempts.
 async fn measure_room(
     app: &App,
     k: &crate::kube::KubeExecutor,
     reading: &mut crate::room::Reading,
-    room: &tokio::sync::watch::Sender<Option<u32>>,
+    room: &tokio::sync::watch::Sender<crate::room::Lease>,
+    read_timeout: Duration,
 ) -> Option<crate::room::Room> {
     let now = std::time::Instant::now();
-    let measured = match k.room(|| running_runs(&app.pool)).await {
+    let read = tokio::time::timeout(read_timeout, k.room(|| running_runs(&app.pool))).await;
+    let measured = match read.unwrap_or_else(|_| {
+        Err(anyhow::anyhow!(
+            "no answer within {} s",
+            read_timeout.as_secs_f64()
+        ))
+    }) {
         Ok(measured) => {
             crate::metrics::room_read(chrono::Utc::now().timestamp());
             reading.read(now, measured)
@@ -333,7 +376,10 @@ async fn measure_room(
         }
     };
     crate::metrics::room(measured.as_ref());
-    room.send_replace(measured.as_ref().map(|r| r.runs));
+    room.send_replace(match &measured {
+        Some(r) => crate::room::Lease::Within(r.runs),
+        None => crate::room::Lease::Any,
+    });
     measured
 }
 
@@ -481,6 +527,39 @@ mod tests {
         }
     }
 
+    /// A namespace whose API server never answers a read of the quotas.
+    struct Hanging;
+
+    #[async_trait]
+    impl Cluster for Hanging {
+        async fn create_volume(&self, _pvc: &PersistentVolumeClaim) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn delete_volume(&self, _name: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn run_job(
+            &self,
+            _job: &Job,
+            _wait: Duration,
+            _log: &tokio::sync::mpsc::Sender<Vec<u8>>,
+        ) -> anyhow::Result<Ran> {
+            anyhow::bail!("the steps run elsewhere in this test")
+        }
+        async fn delete_job(&self, _name: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn labelled(&self) -> anyhow::Result<Vec<Labelled>> {
+            Ok(vec![])
+        }
+        async fn quotas(&self) -> anyhow::Result<Vec<Quota>> {
+            std::future::pending().await
+        }
+        async fn run_pods(&self) -> anyhow::Result<Vec<RunPod>> {
+            Ok(vec![])
+        }
+    }
+
     struct NoStaging;
 
     #[async_trait]
@@ -537,7 +616,7 @@ mod tests {
         }
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let (cancel, cancelled) = tokio::sync::watch::channel(false);
-        let mut loops = take_jobs(&app, stopped, cancelled).await;
+        let mut loops = take_jobs(&app, stopped, cancelled);
         // The loops claim at once, and look again every two seconds.
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let states: Vec<String> =
@@ -549,5 +628,62 @@ mod tests {
         let _ = cancel.send(true);
         while loops.join_next().await.is_some() {}
         assert_eq!(states, ["queued", "queued", "running"]);
+    }
+
+    /// A read of the quotas that never returns holds back nothing but verify jobs, and those only
+    /// until it times out: then leasing is not limited, as when the quota cannot be read.
+    #[tokio::test]
+    async fn a_quota_read_that_hangs_holds_back_only_verify_jobs_and_only_for_a_while() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::Builder::new()
+            .prefix("qed-room-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let settings = crate::kube::spec::test_settings(&root.path().join("work"));
+        let kube = KubeExecutor::with(Arc::new(Hanging), Arc::new(NoStaging), settings);
+        let app = Arc::new(crate::testing::app(
+            &pool,
+            root.path(),
+            Arc::new(Stuck),
+            Some(Arc::new(kube.unwrap())),
+            "M=4",
+        ));
+        let (_, verify) = crate::testing::pair(&pool, "a").await;
+        let other = jobs::enqueue(&pool, jobs::NewJob::new("ingest", serde_json::json!({})))
+            .await
+            .unwrap();
+        let attempts = |id: uuid::Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i32>("select attempts from jobs where id = $1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let mut loops = take_jobs_reading(&app, stopped, cancelled, Duration::from_millis(500));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = (attempts(other).await, attempts(verify).await);
+        // The loops look again every two seconds; the read has timed out by then.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let after = attempts(verify).await;
+        let _ = stop.send(true);
+        let _ = cancel.send(true);
+        while loops.join_next().await.is_some() {}
+        assert_eq!(
+            before,
+            (1, 0),
+            "the other job is taken while the read hangs"
+        );
+        assert_eq!(
+            after, 1,
+            "the verify job is taken once the read has timed out"
+        );
     }
 }

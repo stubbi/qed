@@ -312,8 +312,8 @@ async fn run_created(
     hb.abort();
     app.executor.finish(&work).await;
     let _ = std::fs::remove_dir_all(&work);
-    if let Some(why) = executor.refused() {
-        return wait_for_room(app, job, run_id, &why).await;
+    if let Some(refusal) = executor.refused() {
+        return wait_for_room(app, job, run_id, &refusal).await;
     }
     let out = out?;
     if lost.load(Ordering::SeqCst) {
@@ -360,10 +360,17 @@ async fn run_created(
 /// Put the job back: the cluster had no room for its run, so nothing was judged. The run is
 /// abandoned and no attempt is used; past `QED_ROOM_WAIT_SECS` of waiting the job ends, and its
 /// candidate is a fault that says why (`jobs::wait_for_room`).
-async fn wait_for_room(app: &App, job: &jobs::Job, run: Uuid, why: &str) -> anyhow::Result<()> {
+async fn wait_for_room(
+    app: &App,
+    job: &jobs::Job,
+    run: Uuid,
+    refusal: &crate::room::Refusal,
+) -> anyhow::Result<()> {
+    let why = refusal.why.as_str();
+    let refused_secs = i64::try_from(refusal.waited.as_secs()).unwrap_or(i64::MAX);
     let worker = &app.config.worker_id;
-    let waited =
-        jobs::wait_for_room(&app.pool, job.id, worker, why, app.config.room_wait_secs).await?;
+    let limit = app.config.room_wait_secs;
+    let waited = jobs::wait_for_room(&app.pool, job.id, worker, why, refused_secs, limit).await?;
     match waited {
         Some(jobs::RoomWait::Queued { after_secs }) => {
             crate::metrics::room_wait("queued");

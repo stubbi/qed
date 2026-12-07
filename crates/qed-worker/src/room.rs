@@ -43,7 +43,14 @@ pub fn no_room(e: &anyhow::Error) -> Option<&NoRoom> {
 /// too, so the run leaves nothing new in the cluster.
 pub struct Watched<'a> {
     inner: &'a dyn Executor,
-    refused: Mutex<Option<String>>,
+    refused: Mutex<Option<Refusal>>,
+}
+
+/// What the cluster refused a run, and how long the refused step waited before it gave up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub why: String,
+    pub waited: Duration,
 }
 
 impl<'a> Watched<'a> {
@@ -55,7 +62,7 @@ impl<'a> Watched<'a> {
     }
 
     /// What the cluster refused, when it had no room for a step of this run.
-    pub fn refused(&self) -> Option<String> {
+    pub fn refused(&self) -> Option<Refusal> {
         self.refused
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -66,9 +73,10 @@ impl<'a> Watched<'a> {
 #[async_trait]
 impl Executor for Watched<'_> {
     async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
-        if let Some(why) = self.refused() {
-            return Err(NoRoom(why).into());
+        if let Some(r) = self.refused() {
+            return Err(NoRoom(r.why).into());
         }
+        let started = Instant::now();
         let result = self.inner.run(cmd, log).await;
         if let Err(e) = &result
             && let Some(NoRoom(why)) = no_room(e)
@@ -76,7 +84,10 @@ impl Executor for Watched<'_> {
             self.refused
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert_with(|| why.clone());
+                .get_or_insert_with(|| Refusal {
+                    why: why.clone(),
+                    waited: started.elapsed(),
+                });
         }
         result
     }
@@ -174,6 +185,28 @@ pub fn room(
     }
     let runs = by_resource.values().map(|r| r.runs).min()?;
     Some(Room { runs, by_resource })
+}
+
+/// What the job loops lease verify jobs within.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lease {
+    /// The room is not read yet: no verify job is leased; other jobs are.
+    Unread,
+    /// At most this many verify jobs at once, across workers.
+    Within(u32),
+    /// No limit: no quota limits a run, or no read has succeeded for a minute.
+    Any,
+}
+
+impl Lease {
+    /// The budget `jobs::claim_within` takes.
+    pub fn budget(self) -> Option<i64> {
+        match self {
+            Lease::Unread => Some(0),
+            Lease::Within(runs) => Some(i64::from(runs)),
+            Lease::Any => None,
+        }
+    }
 }
 
 /// The room leasing uses, from the measurements so far. A failed measurement keeps the last good
@@ -281,7 +314,7 @@ mod tests {
         assert_eq!(watched.refused(), None);
         let e = step(&watched).await.unwrap_err();
         assert_eq!(no_room(&e), Some(&NoRoom(quota.into())));
-        assert_eq!(watched.refused().as_deref(), Some(quota));
+        assert_eq!(watched.refused().map(|r| r.why).as_deref(), Some(quota));
         let e = step(&watched).await.unwrap_err();
         assert!(no_room(&e).is_some());
         assert_eq!(
@@ -295,6 +328,36 @@ mod tests {
         let watched = Watched::new(&inner);
         assert!(no_room(&step(&watched).await.unwrap_err()).is_none());
         assert_eq!(watched.refused(), None);
+    }
+
+    /// Waits as a step does for room, then gives up for lack of it.
+    struct Slow;
+
+    #[async_trait]
+    impl Executor for Slow {
+        async fn run(&self, _cmd: Command, _log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Err(NoRoom("no node had room".into()).into())
+        }
+        fn sandbox(&self) -> String {
+            "slow".into()
+        }
+        fn image(&self) -> String {
+            "image".into()
+        }
+        fn host(&self) -> String {
+            "host".into()
+        }
+    }
+
+    /// The wait for room counts the time the refused step waited for it.
+    #[tokio::test]
+    async fn a_refusal_says_how_long_the_step_waited() {
+        let watched = Watched::new(&Slow);
+        assert!(step(&watched).await.is_err());
+        let r = watched.refused().unwrap();
+        assert_eq!(r.why, "no node had room");
+        assert!(r.waited >= Duration::from_millis(200), "{:?}", r.waited);
     }
 
     fn volume(run: &str) -> Labelled {
@@ -341,7 +404,7 @@ mod tests {
         }
     }
 
-    /// 7 Dec 2026: volumes of runs that had ended held the claim quota. They are left behind, and
+    /// 7 Dec 2026: volumes of runs that had ended held the quota's claims. They are left behind, and
     /// the room for new runs is what they leave.
     #[test]
     fn volumes_no_running_run_holds_take_room() {
