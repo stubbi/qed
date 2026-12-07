@@ -16,11 +16,13 @@ The deployment repository pins each image by digest.
    the merge, the merge commit has the same tree, and Images starts at the merge
    ([ADR 0016](decisions/0016-publish-a-tested-tree.md)). Otherwise Images waits for CI
    on the exact `main` commit. Either way it checks the dispatch installation's
-   permission before building, testing and signing a release.
-4. The release sends each signed image to the deployment repository. The receiving
-   workflow checks the signature, tag, and digest before opening a pin pull request.
-   QED waits for each receiving workflow to succeed before it records the release
-   as complete. The release summary links the receiver runs.
+   permission. It names the release once, chooses its images, and builds, tests and
+   signs each image in a job of its own, in parallel. Each image has its own queue,
+   `images-publish-<image>`, so a web release does not wait for a verifier build.
+4. Each signed image goes to the deployment repository as soon as its job ends. The
+   receiving workflow checks the signature, tag, and digest before opening a pin pull
+   request. QED waits for every receiving workflow to succeed before it records the
+   release as complete. The release summary links the receiver runs.
 5. CI checks the proposed pins, and the deployment repository applies approved pins.
    The production check compares the live version with the completed release.
 

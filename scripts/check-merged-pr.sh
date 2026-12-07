@@ -21,8 +21,8 @@
 # must not reach production at all. It judges only the commit it is given. The Images workflow
 # gives it github.sha, which its OIDC token, and so its signing certificate, names. The script
 # never switches to a newer tip, so an image, its tag and its signature always name one commit.
-# The publish job runs it a second time inside its concurrency group, where an earlier run may
-# have published the tip already or main may have moved on.
+# Each image's publish job runs it a second time inside its concurrency group, where an earlier
+# run may have published the tip already or main may have moved on.
 #
 # A manual run (workflow_dispatch) or a re-run attempt is a request: it publishes even when nothing
 # changed or the last release failed, and it fails when it publishes nothing, so the request does

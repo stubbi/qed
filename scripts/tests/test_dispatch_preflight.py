@@ -21,7 +21,9 @@ class DispatchPreflight(unittest.TestCase):
             "private-key": "${{ secrets.DISPATCH_APP_PRIVATE_KEY }}",
             "owner": "stubbi", "repositories": "cloud", "permission-actions": "write",
         })
-        self.assertEqual(jobs["publish"]["needs"], ["gate", "preflight"])
-        self.assertEqual(jobs["publish"]["if"], "needs.gate.outputs.publish == 'true'")
+        for name in workflow["env"]["IMAGES"].split():
+            publish = jobs[f"publish-{name}"]
+            self.assertEqual(publish["needs"], ["gate", "preflight", "release"])
+            self.assertTrue(publish["if"].startswith("needs.gate.outputs.publish == 'true' && "), name)
         self.assertNotIn("continue-on-error", preflight)
         self.assertNotIn("continue-on-error", step)

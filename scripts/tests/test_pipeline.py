@@ -140,8 +140,14 @@ def ci_job_names():
     return names
 
 
+# The images of a release, each with a publish job and a hand-off job of its own.
+IMAGES = WORKFLOWS["images.yaml"]["env"]["IMAGES"].split()
+PUBLISH = {name: WORKFLOWS["images.yaml"]["jobs"][f"publish-{name}"] for name in IMAGES}
+HAND_OFF = {name: WORKFLOWS["images.yaml"]["jobs"][f"hand-off-{name}"] for name in IMAGES}
+
+
 def gate_steps():
-    for name in ("gate", "publish"):
+    for name in ["gate", *(f"publish-{n}" for n in IMAGES)]:
         for step in steps(WORKFLOWS["images.yaml"]["jobs"][name]):
             if "check-merged-pr.sh" in step.get("run", ""):
                 yield name, step
@@ -173,11 +179,12 @@ class Actions(unittest.TestCase):
                 self.assertEqual((file, name), ("cli-release.yaml", "publish"))
 
     def test_only_publish_jobs_can_sign_and_push(self):
+        publishers = {("images.yaml", f"publish-{n}") for n in IMAGES}
         for file, name, job in jobs():
             if job["permissions"].get("packages") == "write":
-                self.assertEqual((file, name), ("images.yaml", "publish"))
+                self.assertIn((file, name), publishers)
             if job["permissions"].get("id-token") == "write":
-                self.assertIn((file, name), {("images.yaml", "publish"), ("cli-release.yaml", "publish")})
+                self.assertIn((file, name), publishers | {("cli-release.yaml", "publish")})
 
     def test_cli_publishes_only_from_a_reviewed_main_dispatch(self):
         workflow = WORKFLOWS["cli-release.yaml"]
@@ -247,7 +254,8 @@ class Secrets(unittest.TestCase):
             if "environment" in job:
                 env = job["environment"]
                 users.setdefault(env if isinstance(env, str) else env["name"], []).append((file, name))
-        self.assertEqual(users, {"production": [("images.yaml", "preflight"), ("images.yaml", "hand-off")],
+        self.assertEqual(users, {"production": [("images.yaml", "preflight"),
+                                                *(("images.yaml", f"hand-off-{n}") for n in IMAGES)],
                                  "merge-train": [("merge-train.yaml", "train")]})
 
     def test_the_production_environment_is_reached_only_from_main(self):
@@ -258,10 +266,15 @@ class Secrets(unittest.TestCase):
 
 
 class HandOff(unittest.TestCase):
-    job = WORKFLOWS["images.yaml"]["jobs"]["hand-off"]
+    def test_each_image_has_a_hand_off_identical_but_for_its_name(self):
+        def shape(name, job):
+            text = yaml.safe_dump(job, width=1 << 20)
+            return text.replace(f"publish-{name}", "publish-X").replace(f"Hand {name} ", "Hand X ")
+        shapes = {name: shape(name, job) for name, job in HAND_OFF.items()}
+        self.assertEqual(len(set(shapes.values())), 1, "the hand-off jobs differ in more than the image")
 
     def test_runs_nothing_from_the_repository(self):
-        for job in (self.job, WORKFLOWS["images.yaml"]["jobs"]["preflight"]):
+        for job in (*HAND_OFF.values(), WORKFLOWS["images.yaml"]["jobs"]["preflight"]):
             uses = [s["uses"].split("@")[0] for s in steps(job) if "uses" in s]
             self.assertEqual(uses, ["actions/create-github-app-token"])
             for step in steps(job):
@@ -269,36 +282,42 @@ class HandOff(unittest.TestCase):
             self.assertEqual(job["permissions"], {})
 
     def test_its_token_has_only_actions_write_on_stubbi_cloud(self):
-        for job in (self.job, WORKFLOWS["images.yaml"]["jobs"]["preflight"]):
+        for job in (*HAND_OFF.values(), WORKFLOWS["images.yaml"]["jobs"]["preflight"]):
             token = steps(job)[0]["with"]
             self.assertEqual(token["owner"], "stubbi")
             self.assertEqual(token["repositories"], "cloud")
             self.assertEqual({k: v for k, v in token.items() if k.startswith("permission-")}, {"permission-actions": "write"})
             self.assertEqual(token["private-key"], "${{ secrets.DISPATCH_APP_PRIVATE_KEY }}")
 
-    def test_hands_off_exactly_the_images_the_release_published(self):
-        run = steps(self.job)[1]["run"]
-        self.assertIn("jq -r 'keys[]' <<<\"$DIGESTS\"", run)
-        self.assertNotIn("$IMAGES", run)
+    def test_hands_off_exactly_the_images_its_publish_job_published(self):
+        for name, job in HAND_OFF.items():
+            run = steps(job)[1]["run"]
+            self.assertIn("jq -r 'keys[]' <<<\"$DIGESTS\"", run)
+            self.assertNotIn("$IMAGES", run)
+            self.assertEqual(steps(job)[1]["env"]["DIGESTS"], f"${{{{ needs.publish-{name}.outputs.digests }}}}")
+            self.assertEqual(steps(job)[1]["env"]["TAG"], "${{ needs.release.outputs.tag }}")
 
     def test_dispatches_the_cloud_workflow_on_main_with_its_required_inputs(self):
-        run = steps(self.job)[1]["run"]
-        self.assertIn("gh api --method POST repos/stubbi/cloud/actions/workflows/image-handoff.yaml/dispatches", run)
-        self.assertIn("-f ref=main ", run)
-        self.assertEqual(set(re.findall(r"inputs\[(\w+)\]", run)), {"app", "image", "digest", "tag"})
-        for field, value in {
-            "app": "qed",
-            "image": "ghcr.io/stubbi/qed-$name",
-            "digest": "$digest",
-            "tag": "$TAG",
-        }.items():
-            self.assertIn(f"inputs[{field}]={value}", run)
+        for job in HAND_OFF.values():
+            run = steps(job)[1]["run"]
+            self.assertIn("gh api --method POST repos/stubbi/cloud/actions/workflows/image-handoff.yaml/dispatches", run)
+            self.assertIn("-f ref=main ", run)
+            self.assertEqual(set(re.findall(r"inputs\[(\w+)\]", run)), {"app", "image", "digest", "tag"})
+            for field, value in {
+                "app": "qed",
+                "image": "ghcr.io/stubbi/qed-$name",
+                "digest": "$digest",
+                "tag": "$TAG",
+            }.items():
+                self.assertIn(f"inputs[{field}]={value}", run)
 
-    def test_waits_for_the_publish_job_to_succeed(self):
-        self.assertEqual(self.job["needs"], "publish")
-        self.assertTrue(only_on_main(self.job["if"]))
-        for word in ("always()", "failure()", "cancelled()"):
-            self.assertNotIn(word, self.job["if"])
+    def test_waits_for_its_publish_job_to_succeed(self):
+        for name, job in HAND_OFF.items():
+            self.assertEqual(job["needs"], ["release", f"publish-{name}"])
+            self.assertTrue(only_on_main(job["if"]))
+            self.assertIn(f"needs.publish-{name}.outputs.digests != ''", job["if"])
+            for word in ("always()", "failure()", "cancelled()"):
+                self.assertNotIn(word, job["if"])
 
     def test_requires_success_from_the_exact_cloud_handoff_run(self):
         fake = """\
@@ -312,24 +331,25 @@ gh() {
 }
 sleep() { exit 73; }
 """
-        for conclusion, status in [("success", 0), ("failure", 1), ("cancelled", 1)]:
-            with self.subTest(conclusion=conclusion):
-                result = subprocess.run(
-                    ["bash", "-c", fake + steps(self.job)[1]["run"]],
-                    env={
-                        **os.environ,
-                        "CLOUD_CONCLUSION": conclusion,
-                        "DIGESTS": json.dumps({"verify": "sha256:" + "a" * 64}),
-                        "GITHUB_STEP_SUMMARY": os.devnull,
-                        "TAG": "main-20261204000000-abcdef0",
-                    },
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
-                if status:
-                    self.assertIn(f"Cloud hand-off 817 for verify ended with {conclusion}", result.stdout)
+        for name, job in HAND_OFF.items():
+            for conclusion, status in [("success", 0), ("failure", 1), ("cancelled", 1)]:
+                with self.subTest(image=name, conclusion=conclusion):
+                    result = subprocess.run(
+                        ["bash", "-c", fake + steps(job)[1]["run"]],
+                        env={
+                            **os.environ,
+                            "CLOUD_CONCLUSION": conclusion,
+                            "DIGESTS": json.dumps({name: "sha256:" + "a" * 64}),
+                            "GITHUB_STEP_SUMMARY": os.devnull,
+                            "TAG": "main-20261204000000-abcdef0",
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                    if status:
+                        self.assertIn(f"Cloud hand-off 817 for {name} ended with {conclusion}", result.stdout)
 
 
 class Publishing(unittest.TestCase):
@@ -337,29 +357,51 @@ class Publishing(unittest.TestCase):
 
     def test_publishes_only_from_main_after_the_gate(self):
         gate = self.workflow["jobs"]["gate"]
-        publish = self.workflow["jobs"]["publish"]
         self.assertTrue(only_on_main(gate["if"]))
-        self.assertEqual(publish["needs"], ["gate", "preflight"])
-        self.assertEqual(publish["if"], "needs.gate.outputs.publish == 'true'")
-        self.assertEqual(publish["concurrency"], {"group": "images-publish", "cancel-in-progress": False})
-        runs = [s.get("run", "") for s in steps(publish)]
-        first_build = next(i for i, r in enumerate(runs) if "build-image.sh" in r)
-        second_gate = [s for s in steps(publish)[:first_build] if "check-merged-pr.sh" in s.get("run", "")]
-        self.assertEqual(len(second_gate), 1, "the gate runs again before the build")
-        self.assertEqual(second_gate[0].get("id"), "gate")
-        self.assertNotIn("if", second_gate[0], "the second gate always runs")
-        for step in steps(publish)[first_build:]:
-            if "run" in step:
-                self.assertEqual(step.get("if"), "steps.gate.outputs.publish == 'true'", step.get("name"))
+        for name, publish in PUBLISH.items():
+            self.assertEqual(publish["needs"], ["gate", "preflight", "release"])
+            self.assertEqual(publish["if"], "needs.gate.outputs.publish == 'true' && "
+                             f"contains(format(' {{0}} ', needs.release.outputs.images), ' {name} ')")
+            self.assertEqual(publish["concurrency"], {"group": f"images-publish-{name}", "cancel-in-progress": False})
+            self.assertEqual(publish["env"], {"IMAGE": name})
+            runs = [s.get("run", "") for s in steps(publish)]
+            first_build = next(i for i, r in enumerate(runs) if "build-image.sh" in r)
+            second_gate = [s for s in steps(publish)[:first_build] if "check-merged-pr.sh" in s.get("run", "")]
+            self.assertEqual(len(second_gate), 1, "the gate runs again before the build")
+            self.assertEqual(second_gate[0].get("id"), "gate")
+            self.assertNotIn("if", second_gate[0], "the second gate always runs")
+            for step in steps(publish)[first_build:]:
+                if "run" in step:
+                    self.assertEqual(step.get("if"), "steps.gate.outputs.publish == 'true'", step.get("name"))
+
+    def test_each_image_is_published_by_a_job_identical_but_for_its_name(self):
+        def shape(name, job):
+            job = {k: v for k, v in job.items() if k not in ("timeout-minutes",)}
+            text = yaml.safe_dump(job, width=1 << 20)
+            for word in (f"publish-{name}", f"qed-{name},", f"' {name} '", f"attest {name}", f"IMAGE: {name}"):
+                text = text.replace(word, word.replace(name, "X"))
+            return text
+        shapes = {name: shape(name, job) for name, job in PUBLISH.items()}
+        self.assertEqual(len(set(shapes.values())), 1, "the publish jobs differ in more than the image")
+
+    def test_the_release_is_named_once_for_all_its_images(self):
+        release = self.workflow["jobs"]["release"]
+        self.assertEqual(release["needs"], "gate")
+        self.assertEqual(release["if"], "needs.gate.outputs.publish == 'true'")
+        self.assertEqual(release["permissions"], {"contents": "read", "actions": "read", "deployments": "read"})
+        self.assertEqual(steps(release)[0]["with"]["ref"], "${{ github.sha }}")
+        for publish in PUBLISH.values():
+            build = next(s for s in steps(publish) if s.get("id") == "publish")
+            self.assertEqual(build["env"]["TAG"], "${{ needs.release.outputs.tag }}")
 
     def test_the_gate_judges_the_commit_the_certificate_names(self):
-        for job in ("gate", "publish"):
+        for job in ["gate", *(f"publish-{n}" for n in IMAGES)]:
             checkout = steps(self.workflow["jobs"][job])[0]
             self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
         for job, step in gate_steps():
             self.assertEqual(step["env"]["SHA"], "${{ github.sha }}", job)
-        publish = steps(self.workflow["jobs"]["publish"])
-        self.assertTrue(all(s.get("env", {}).get("SHA", "${{ github.sha }}") == "${{ github.sha }}" for s in publish))
+        for publish in PUBLISH.values():
+            self.assertTrue(all(s.get("env", {}).get("SHA", "${{ github.sha }}") == "${{ github.sha }}" for s in steps(publish)))
 
     def test_the_gate_requires_every_ci_job(self):
         for file in ("images.yaml", "merge-train.yaml"):
@@ -398,13 +440,14 @@ class Publishing(unittest.TestCase):
             self.assertIn(f"scripts/{script}", paths)
 
     def test_each_image_is_pushed_smoke_tested_and_signed_before_it_is_handed_off(self):
-        run = next(s["run"] for s in steps(self.workflow["jobs"]["publish"]) if s.get("id") == "publish")
-        order = [run.index(f"scripts/{s}") for s in ("build-image.sh", "smoke-image.sh", "sign-image.sh")]
-        self.assertEqual(order, sorted(order))
-        self.assertIn('"$TAG" push', run)
-        self.assertIn('"$image@$digest"', run.split("smoke-image.sh", 1)[1].split("\n", 1)[0])
-        self.assertLess(order[-1], run.index("digests=$digests"))
-        self.assertEqual(self.workflow["jobs"]["publish"]["outputs"]["digests"], "${{ steps.publish.outputs.digests }}")
+        for publish in PUBLISH.values():
+            run = next(s["run"] for s in steps(publish) if s.get("id") == "publish")
+            order = [run.index(f"scripts/{s}") for s in ("build-image.sh", "smoke-image.sh", "sign-image.sh")]
+            self.assertEqual(order, sorted(order))
+            self.assertIn('"$TAG" push', run)
+            self.assertIn('"$image@$digest"', run.split("smoke-image.sh", 1)[1].split("\n", 1)[0])
+            self.assertLess(order[-1], run.index("digests=$digests"))
+            self.assertEqual(publish["outputs"]["digests"], "${{ steps.publish.outputs.digests }}")
 
     def test_signing_checks_the_identity_and_commit_stubbi_cloud_requires(self):
         script = ROOT / "scripts" / "sign-image.sh"
@@ -436,21 +479,35 @@ class Publishing(unittest.TestCase):
         self.assertIn('type=image,name=$image:$tag,push=true,rewrite-timestamp=true', push)
         self.assertNotIn("compression", push)
 
-    def test_the_publish_job_builds_the_images_the_release_chose(self):
-        publish = steps(self.workflow["jobs"]["publish"])
-        chooser = [i for i, s in enumerate(publish) if "scripts/release-images.sh" in s.get("run", "")]
-        builder = [i for i, s in enumerate(publish) if s.get("id") == "publish"]
-        self.assertEqual(len(chooser), 1)
-        self.assertLess(chooser[0], builder[0])
-        choose, build = publish[chooser[0]], publish[builder[0]]
-        self.assertEqual(choose.get("id"), "images")
-        self.assertEqual(choose.get("if"), "steps.gate.outputs.publish == 'true'")
-        self.assertEqual(choose["env"]["SHA"], "${{ github.sha }}")
-        self.assertEqual(choose["env"]["DEPLOY_WORKFLOW"], "images.yaml")
-        self.assertEqual(choose["env"]["DEPLOY_ENVIRONMENT"], "image-handoff")
-        self.assertEqual(build["env"]["RELEASE_IMAGES"], "${{ steps.images.outputs.images }}")
-        self.assertIn("for name in $RELEASE_IMAGES; do", build["run"])
-        self.assertNotIn("$IMAGES", build["run"])
+    def test_each_publish_job_builds_its_image_only_when_the_release_chose_it(self):
+        for name, job in PUBLISH.items():
+            publish = steps(job)
+            chooser = [i for i, s in enumerate(publish) if "scripts/release-images.sh" in s.get("run", "")]
+            builder = [i for i, s in enumerate(publish) if s.get("id") == "publish"]
+            self.assertEqual(len(chooser), 1)
+            self.assertLess(chooser[0], builder[0])
+            choose, build = publish[chooser[0]], publish[builder[0]]
+            self.assertEqual(choose.get("id"), "images")
+            self.assertEqual(choose.get("if"), "steps.gate.outputs.publish == 'true'")
+            self.assertEqual(choose["env"]["SHA"], "${{ github.sha }}")
+            self.assertEqual(choose["env"]["DEPLOY_WORKFLOW"], "images.yaml")
+            self.assertEqual(choose["env"]["DEPLOY_ENVIRONMENT"], "image-handoff")
+            self.assertEqual(build["env"]["RELEASE_IMAGES"], "${{ steps.images.outputs.images }}")
+            self.assertIn("for name in $RELEASE_IMAGES; do", build["run"])
+            self.assertIn('[[ "$name" == "$IMAGE" ]] || continue', build["run"])
+            self.assertNotIn("$IMAGES", build["run"])
+        release = steps(self.workflow["jobs"]["release"])
+        chosen = next(s for s in release if s.get("id") == "images")
+        self.assertEqual(chosen["run"], 'scripts/release-images.sh "$SHA"')
+
+    def test_the_record_says_success_only_when_every_job_of_the_release_succeeded_or_skipped(self):
+        record = self.workflow["jobs"]["record"]
+        self.assertEqual(set(record["needs"]), {"release", *(f"publish-{n}" for n in IMAGES), *(f"hand-off-{n}" for n in IMAGES)})
+        state = next(s for s in steps(record) if "record-deploy.sh" in s.get("run", ""))["env"]["STATE"]
+        self.assertEqual(state, "${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && 'success' || 'failure' }}")
+        self.assertIn("needs.release.outputs.images == ''", record["if"], "a release that chose nothing is recorded")
+        for name in IMAGES:
+            self.assertIn(f"needs.publish-{name}.outputs.digests != '{{}}'", record["if"])
 
     def test_an_image_with_inputs_of_its_own_is_published_only_when_they_change(self):
         push = on(self.workflow)["push"]["paths"]
