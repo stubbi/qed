@@ -121,9 +121,16 @@ def commands(path):
     return [line for line in path.read_text().splitlines() if line.strip() and not line.strip().startswith("#")]
 
 
+# Jobs of CI that check nothing themselves: `tree` names the tested tree, `tested` repeats it once
+# every checking job passed (scripts/check-merged-pr.sh, rule 4).
+TREE_JOBS = {"tree", "tested"}
+
+
 def ci_job_names():
     names = set()
-    for job in WORKFLOWS["ci.yaml"]["jobs"].values():
+    for key, job in WORKFLOWS["ci.yaml"]["jobs"].items():
+        if key in TREE_JOBS:
+            continue
         matrix = job.get("strategy", {}).get("matrix", {})
         if matrix:
             ((key, values),) = matrix.items()
@@ -399,6 +406,16 @@ class Publishing(unittest.TestCase):
     def test_the_gate_requires_every_ci_job(self):
         for file in ("images.yaml", "merge-train.yaml"):
             self.assertEqual(set(json.loads(WORKFLOWS[file]["env"]["REQUIRED_JOBS"])), ci_job_names(), file)
+
+    def test_ci_names_the_tested_tree_only_after_every_job_passed(self):
+        jobs = WORKFLOWS["ci.yaml"]["jobs"]
+        tested = jobs["tested"]
+        self.assertEqual(tested["name"], "tested ${{ needs.tree.outputs.tree }}")
+        self.assertEqual(set(tested["needs"]), set(jobs) - {"tested"})
+        self.assertEqual(tested["permissions"], {})
+        tree = jobs["tree"]
+        self.assertEqual(steps(tree)[0]["with"]["ref"], "${{ github.sha }}")
+        self.assertIn("git rev-parse 'HEAD^{tree}'", steps(tree)[1]["run"])
 
     def test_ci_runs_on_every_pull_request_and_push_to_main(self):
         triggers = on(WORKFLOWS["ci.yaml"])

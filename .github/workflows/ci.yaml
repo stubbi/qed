@@ -221,3 +221,40 @@ jobs:
           SHA: ${{ github.sha }}
           TAG: ${{ steps.build.outputs.tag }}
         run: scripts/build-image.sh "$IMAGE" "$SHA" "$TAG" cache
+
+  # The tree every job of this run tested: on a pull request, GitHub's merge of its head onto main.
+  tree:
+    name: tree
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tree: ${{ steps.tree.outputs.tree }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Name the tree
+        id: tree
+        run: |
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          [[ "$tree" =~ ^[0-9a-f]{40}$ ]]
+          echo "tree=$tree" >>"$GITHUB_OUTPUT"
+
+  # Succeeds only when every job above did, and names the tree they tested. When main has not moved
+  # between this run and the merge, the merge commit has this tree, and the Images workflow
+  # publishes it without waiting for CI on main (scripts/check-merged-pr.sh, rule 4).
+  tested:
+    name: tested ${{ needs.tree.outputs.tree }}
+    needs: [tree, rust, pipeline, image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every job passed on this tree
+        env:
+          TREE: ${{ needs.tree.outputs.tree }}
+        run: echo "Every CI job passed on tree $TREE." >>"$GITHUB_STEP_SUMMARY"
