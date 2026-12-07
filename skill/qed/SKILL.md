@@ -56,6 +56,29 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
 3. Call `get_theorem` (`project`, `name`) before you depend on a result. Check `environment`
    (toolchain and package revisions) against your project, and `axioms`.
 
+## Compiled modules QED already checked
+
+A pair's challenge modules are compiled one at a time. When a QED run compiled a module and every
+counted kernel of that run replayed it, QED keeps the compiled module as a verified module, found
+by a key over its environment, its source and the modules compiled before it.
+
+- Call `find_module` with `environment` (an environment id such as `v4.33.1-core`), `module`, the
+  `source_sha256` of the file, and `imports`: the compiled SHA-256 (`compiled.sha256`) of each
+  module compiled before it in the same run, in build order, empty for the first. Add
+  `lean_sha256` if you know it. `module` is null when QED has none. `get_module` reads one by `key`.
+- A record gives `status`, `verified_at` (the date of the run behind it), the verification and
+  attestation whose build step compiled it, and `compiled.url` to download the file. Report the
+  status and that date with it.
+- A module is a building block, not a theorem. It may declare axioms or contain `sorry`, as a
+  statement module does. Never report a module record as a proof.
+- `status: unchecked` means the kernels replayed the module on top of a library QED has not
+  replayed. `verification.result` is the run's own result: the kernels accepted the module
+  whatever it was.
+- A verification client's credential in the Authorization header (`Bearer qedv_…`) also finds its
+  own private modules.
+- A run that reused a module says so: its build step has `reused_from` with the earlier
+  attestation, and its later steps exported and replayed the module again.
+
 ## Verify and publish a draft
 
 Upload a Lean file at https://qedsquare.com/workspace or run `qed push` with a QED access token
@@ -143,6 +166,7 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | Tool | Use |
 | --- | --- |
 | `find_statement` | Has this statement been proved already |
+| `find_module`, `get_module` | Has QED compiled and checked this module already, and the record |
 | `search_theorems` | Find theorems by name or words |
 | `get_theorem` | One theorem with statement, axioms, kernels, environment, runs, uses, used-by, `doi` and `model_reviews` |
 | `list_fields` | Field ids for `search_theorems` |

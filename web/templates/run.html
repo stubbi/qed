@@ -29,9 +29,12 @@
                 <i class="k {{ s.class }}" aria-hidden="true"></i>
                 <span class="sname">{{ s.index }}. {{ s.name }}</span>
                 <span class="sdur">{{ s.duration }}</span>
-                <span class="smeta"><span class="sstatus">{{ s.status }}</span>{% if let Some(c) = s.exit_code %}<span>exit {{ c }}</span>{% endif %}{% if !s.resources.is_empty() %}<span>{{ s.resources }}</span>{% endif %}</span>
+                <span class="smeta"><span class="sstatus">{{ s.status }}</span>{% if s.reused.is_some() %}<span>reused</span>{% endif %}{% if let Some(c) = s.exit_code %}<span>exit {{ c }}</span>{% endif %}{% if !s.resources.is_empty() %}<span>{{ s.resources }}</span>{% endif %}</span>
               </summary>
               <div class="stepbody">
+                {%- if let Some(r) = s.reused %}
+                <p class="rc-caption">Reused from attestation {% if let Some(h) = r.1 %}<a href="{{ h }}"><code>{{ r.0 }}</code></a>{% else %}<code>{{ r.0 }}</code>{% endif %}. That run compiled this module and every counted kernel of it accepted the module. This run compiled nothing here: its export, module check and kernels below read the module again.</p>
+                {%- endif %}
                 <dl class="rc-facts rc-facts-inline">
                   {%- if let Some(c) = s.command %}<dt>Command</dt><dd><code>{{ c }}</code></dd>{% endif %}
                   {%- if let Some(d) = s.image_digest %}<dt>Image</dt><dd><code>{{ d }}</code></dd>{% endif %}

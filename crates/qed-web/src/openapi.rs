@@ -8,6 +8,7 @@ use schemars::{JsonSchema, SchemaGenerator};
 use serde_json::{Value, json};
 
 use crate::api::FindBody;
+use crate::modules::FindModuleBody;
 use crate::responses as r;
 
 /// The paths the document describes, as `(method, path)`, for the route test and the docs.
@@ -24,6 +25,9 @@ pub const PATHS: &[(&str, &str)] = &[
     ("get", "/api/v1/suggest"),
     ("get", "/api/v1/statements/find"),
     ("post", "/api/v1/statements/find"),
+    ("get", "/api/v1/modules/{key}"),
+    ("get", "/api/v1/modules/{key}/compiled"),
+    ("post", "/api/v1/modules/find"),
     ("post", "/api/v1/witness-runs"),
     ("get", "/api/v1/status"),
     ("post", "/api/v1/verification-batches"),
@@ -151,6 +155,9 @@ pub fn document(origin: &str) -> Value {
     let status = s.out::<r::Status>();
     let version = s.out::<r::Version>();
     let find_body = s.inp::<FindBody>();
+    let module_record = s.out::<r::ModuleRecord>();
+    let module_match = s.out::<r::ModuleMatch>();
+    let find_module_body = s.inp::<FindModuleBody>();
     let hash = json!({"type": "string", "pattern": "^[0-9a-fA-F]{64}$"});
     let batch_request = s.inp::<qed_source::verification::Batch>();
     let batch_evidence = s.out::<qed_core::db::verification_batches::Evidence>();
@@ -234,6 +241,27 @@ pub fn document(origin: &str) -> Value {
                 "responses": with(json!({"200": ok("Exact matches and the closest verified statements", matches)}))
             }
         },
+        "/api/v1/modules/{key}": {"get": {
+            "tags": ["modules"], "operationId": "getModule", "summary": "A verified module: a compiled Lean module that a QED run built and every counted kernel of that run replayed",
+            "description": "The record, its status and the date of the run behind it, the verification and attestation whose build step compiled it, and where to download the compiled file. A verification client's credential (Bearer qedv_…) also finds its own private modules; any other request finds public ones. A private module another client owns answers 404, as a missing one does.",
+            "security": [{}, {"qedVerificationToken": []}],
+            "parameters": [path_param("key", "The module's key, 64 lowercase hexadecimal digits")],
+            "responses": with(json!({"200": ok("The module", module_record), "401": err("The verification client credential is not current"), "404": err("QED has no verified module with this key that the request may see")}))
+        }},
+        "/api/v1/modules/{key}/compiled": {"get": {
+            "tags": ["modules"], "operationId": "getModuleFile", "summary": "Download a verified module's compiled file",
+            "description": "The bytes the record's run sealed. X-QED-SHA256 is their SHA-256, the record's compiled.sha256.",
+            "security": [{}, {"qedVerificationToken": []}],
+            "parameters": [path_param("key", "The module's key, 64 lowercase hexadecimal digits")],
+            "responses": with(json!({"200": {"description": "The compiled module (a Lean .olean file)", "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}, "401": err("The verification client credential is not current"), "404": err("QED has no verified module with this key that the request may see")}))
+        }},
+        "/api/v1/modules/find": {"post": {
+            "tags": ["modules"], "operationId": "findModule", "summary": "Has QED compiled and checked this module already?",
+            "description": "Looks a module up by what its key is made from: the environment, the module name, its source's SHA-256 and the compiled SHA-256 of each module compiled before it. Without lean_sha256 it matches a record of any lean build of the environment. Counted against the read limit.",
+            "security": [{}, {"qedVerificationToken": []}],
+            "requestBody": request(find_module_body),
+            "responses": with(json!({"200": ok("The record, when QED has one the request may see", module_match), "401": err("The verification client credential is not current")}))
+        }},
         "/api/v1/witness-runs": {"post": {
             "tags": ["verifications"], "operationId": "postWitnessRun", "summary": "Post a signed witness run",
             "description": "The qed.witness-run/v1 file qed-verify writes, unchanged. QED verifies its signature against a registered key and compares it with its latest run of the same subject.",
@@ -345,7 +373,7 @@ pub fn document(origin: &str) -> Value {
         },
         "servers": [{"url": origin}],
         "tags": [
-            {"name": "theorems"}, {"name": "verifications"}, {"name": "log"}, {"name": "registry"}, {"name": "submissions"}, {"name": "checks"}
+            {"name": "theorems"}, {"name": "modules"}, {"name": "verifications"}, {"name": "log"}, {"name": "registry"}, {"name": "submissions"}, {"name": "checks"}
         ],
         "paths": paths,
         "components": {

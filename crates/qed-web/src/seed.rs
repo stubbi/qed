@@ -88,7 +88,7 @@ pub async fn run(pool: &PgPool, opts: &Options) -> anyhow::Result<Summary> {
     let mut tx = pool.begin().await?;
     if opts.reset {
         sqlx::query(
-            "truncate log_heads, log_entries, submissions, jobs, theorems, declarations, verifications,
+            "truncate log_heads, log_entries, submissions, jobs, theorems, declarations, verified_modules, verifications,
              candidates, builds, projects, environments, sources, native_collections restart identity cascade",
         )
         .execute(&mut *tx)
@@ -122,6 +122,7 @@ pub async fn run(pool: &PgPool, opts: &Options) -> anyhow::Result<Summary> {
     let (th, cand) = w.repository_pairs(&projects, &pairs).await?;
     s.theorems += th;
     s.candidates += cand;
+    w.verified_module().await?;
     s.verifications = w.runs.len();
     s.log_entries = w.log().await?;
     w.jobs_and_submissions().await?;
@@ -1321,6 +1322,47 @@ impl Writer {
     }
 
     /// Chain every verification into the log in the order it finished, and sign three heads.
+    /// One verified module (ADR 0023): the statement module of the first passing pair, as its
+    /// run would have recorded it. The compiled file is not in any blob store.
+    async fn verified_module(&mut self) -> anyhow::Result<()> {
+        let Some((vid, attestation_sha256)): Option<(Uuid, String)> = sqlx::query_as(
+            "select v.id, v.attestation_sha256 from verifications v
+             join candidates c on c.id = v.candidate_id
+             where c.source_id = 'open-math-agents' and v.result = 'pass'
+             order by v.finished_at, v.id limit 1",
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        else {
+            return Ok(());
+        };
+        let inputs = qed_core::module::KeyInputs {
+            environment: "v4.33.1-0df444a3".into(),
+            lean_sha256: fake_hash(&["lean", "v4.33.1"]),
+            module: "OMAStatements.Fixture".into(),
+            source_sha256: fake_hash(&["statement", "fixture"]),
+            imports: vec![],
+        };
+        sqlx::query(
+            "insert into verified_modules (key, environment_id, module, source_sha256, lean_sha256,
+                 imports, compiled_sha256, compiled_bytes, verification_id, attestation_sha256, step,
+                 status, visibility)
+             values ($1, $2, $3, $4, $5, '{}', $6, 2048, $7, $8, $9, 'verified', 'public')",
+        )
+        .bind(inputs.key())
+        .bind(&inputs.environment)
+        .bind(&inputs.module)
+        .bind(&inputs.source_sha256)
+        .bind(&inputs.lean_sha256)
+        .bind(fake_hash(&["olean", "fixture"]))
+        .bind(vid)
+        .bind(attestation_sha256)
+        .bind(format!("{}{}", qed_core::module::BUILD_STEP_PREFIX, inputs.module))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
     async fn log(&mut self) -> anyhow::Result<usize> {
         let mut runs = self.runs.clone();
         runs.sort_by_key(|r| r.0);

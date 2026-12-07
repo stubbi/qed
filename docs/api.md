@@ -15,7 +15,10 @@ verdicts are fixtures and their URLs start with `http://127.0.0.1:8791`.
 | `GET /api/v1/theorems` | Listed theorems. `q` searches names and words; `field` and `status` filter; `sort`, `first_verified_after` and `verified_after` order and narrow a list; `limit` (1 to 100) and `cursor` page |
 | `GET /api/v1/theorems/{project}/{name}` | One theorem: statement, type and statement hashes, docstring (the author's), axioms, each kernel's verdict and whether it counted, environment, runs, dependencies |
 | `GET /api/v1/statements/find`, `POST /api/v1/statements/find` | Whether a statement has been proved already: exact matches by statement hash and type hash. From a statement's text, candidates only: theorems with the same shape once the name, bound variable names and notation are set aside, close statements with a score from 0 to 1, and statements that read as its negation. QED compares text and does not elaborate. `limit` is 1 to 50 |
-| `GET /api/v1/verifications/{id}` | One run: subject, environment, kernels, steps, attestation, log entry, signed head, witnesses, and its `files` |
+| `GET /api/v1/modules/{key}` | One verified module: a compiled Lean module that a QED run built and every counted kernel of that run replayed, with its status, the date of that run, the verification and attestation that built it, and `compiled.url` |
+| `POST /api/v1/modules/find` | The same record, looked up by what its key is made from: `environment`, `module`, `source_sha256`, `imports` and, optionally, `lean_sha256` |
+| `GET /api/v1/modules/{key}/compiled` | The compiled module's bytes; `X-QED-SHA256` is their SHA-256 |
+| `GET /api/v1/verifications/{id}` | One run: subject, environment, kernels, steps, attestation, log entry, signed head, witnesses, and its `files`. A build step that used a module an earlier run compiled has `reused_from` |
 | `GET /api/v1/verifications/{id}/steps/{n}/log` | One step's log as text; `X-QED-Log-Truncated` says whether QED kept all of it |
 | `GET /api/v1/verifications/{id}/files/{name}` | A file of a run: `spec.json` (what the run checked) and `environment.json` (the toolchain, packages, images and kernels it used, read from its sealed attestation: each kernel's command, version and binary hash as it ran), which a witness needs, or a submitted pair's `Challenge.lean` and `Solution.lean`. A pair read from a repository links its files at the commit in the theorem's `pair_files` |
 | `GET /api/v1/log/head` | The newest signed head, the signed message, whether the signature checks out, the Rekor entry |
@@ -189,6 +192,49 @@ nothing answers "No match. QED lists no verified theorem with this hash." A stat
 brackets, `¬` and binders more than 400 levels deep is not compared (`parsed: false`). A `limit`
 outside 1 to 50 is refused with `bad_request`. The site asks the same at `/search?mode=statement`,
 and the MCP tool is `find_statement`.
+
+## Verified modules
+
+A pair's challenge modules are compiled one at a time. When a QED run compiled a module and every
+counted kernel of that run replayed it, QED records the compiled module under a key (ADR 0023).
+A later run that would compile the same module in the same environment, from the same source and
+against the same earlier modules, uses the record instead. It still exports the module and replays
+it in its own kernels, and the statement it lists comes from its own export. The run's build step
+says `reused` and names the earlier attestation in `reused_from`.
+
+The key is the SHA-256 of the RFC 8785 canonical JSON of `schema` (`qed.module-key/v1`),
+`environment`, `lean_sha256` (the `lean` tool's SHA-256 in the run's `environment.json`), `module`,
+`source_sha256` and `imports`: the compiled SHA-256 of each module compiled before it in the same
+run, in build order. A run records each key in its build step's `module_key`. With `jq`:
+
+```sh
+jq -cjS -n '{schema: "qed.module-key/v1", environment: $e, lean_sha256: $l, module: $m,
+  source_sha256: $s, imports: []}' --arg e "$ENV" --arg l "$LEAN" --arg m "$MODULE" --arg s "$SRC" | sha256sum
+```
+
+```console
+$ curl -s -X POST http://127.0.0.1:8791/api/v1/modules/find -H 'content-type: application/json' \
+    -d '{"environment": "v4.33.1-0df444a3", "module": "OMAStatements.Fixture", "source_sha256": "66ae78a7c7dbbf1120453399c1c88af8a88a81121b1e09d8e8a2c5c323912b63", "imports": []}' \
+    | jq -c '{key, status: .module.status, verified_at: .module.verified_at, compiled: .module.compiled.sha256, step: .module.verification.step}'
+{"key":"bd57b09d0f21c9fb567b2a666f02c9de4c68aace22da7c4848949e81f2f71621","status":"verified","verified_at":"2026-12-02T10:16:43Z","compiled":"b012143b4ec7f2d3a2caacd1cd9ac14463e5d4c073478f0e2773efff2d3eaf84","step":"build:challenge:OMAStatements.Fixture"}
+
+$ curl -s http://127.0.0.1:8791/api/v1/modules/bd57b09d0f21c9fb567b2a666f02c9de4c68aace22da7c4848949e81f2f71621 \
+    | jq -c '{module, environment, visibility, verification: .verification.result}'
+{"module":"OMAStatements.Fixture","environment":"v4.33.1-0df444a3","visibility":"public","verification":"pass"}
+```
+
+`status` is `verified` when the run's counted kernels met QED's listing rule, and `unchecked`
+when they replayed the module on top of a library QED has not replayed (ADR 0021). A module is a
+building block, not a theorem: it may declare axioms or contain `sorry`, as a statement module
+does. `verification.result` is that run's own result; its kernels accepted the module whatever
+the result. Without `lean_sha256`, `find` matches a record of any `lean` build of the
+environment. A miss answers `200` with `module: null` and an `answer` that says so.
+
+A private verification's modules are seen only by the verification client that requested it:
+send its credential (`Authorization: Bearer qedv_…`). Any other request reads public modules, and a
+private module of another client answers `404`, as a missing one does. A credential that is not
+current answers `401`. `POST /api/v1/modules/find` counts against the read limit. The MCP tools
+are `find_module` and `get_module`.
 
 ## A run and its logs
 

@@ -44,6 +44,9 @@ pub struct StepView {
     pub resources: String,
     pub open: bool,
     pub download: String,
+    /// A build step that used a module an earlier run compiled: that run's attestation SHA-256
+    /// and page (ADR 0023).
+    pub reused: Option<(String, Option<String>)>,
 }
 
 pub struct WitnessView {
@@ -213,6 +216,9 @@ fn step_view(s: &Step, log: Option<runs::StepLog>, vid: &Uuid) -> StepView {
             StepStatus::Failed | StepStatus::Fault | StepStatus::Running
         ),
         download: format!("/v/{vid}/steps/{}/log.txt", s.index),
+        reused: s
+            .reused_from()
+            .map(|(sha, v)| (sha, v.map(|v| format!("/v/{v}")))),
     }
 }
 

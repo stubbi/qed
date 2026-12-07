@@ -16,6 +16,7 @@ pub mod course;
 pub mod identity;
 pub mod mcp;
 pub mod metrics;
+pub mod modules;
 mod native;
 mod native_discovery;
 pub mod net;
@@ -69,6 +70,9 @@ pub fn app(st: Shared) -> Router {
             "/statements/find",
             get(api::get_find_statement).post(api::post_find_statement),
         )
+        .route("/modules/find", post(modules::find))
+        .route("/modules/{key}", get(modules::get))
+        .route("/modules/{key}/compiled", get(modules::compiled))
         .route("/witness-runs", post(api::post_witness))
         .route("/status", get(api::status))
         .route(

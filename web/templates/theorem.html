@@ -150,6 +150,9 @@
         <dt>Source</dt><dd>{% if !pair_files.is_empty() %}{% for f in pair_files %}{% if let Some(h) = f.2 %}<a href="{{ h }}">{{ f.0 }}</a>{% else %}{{ f.0 }}{% endif %}{% if !loop.last %}, {% endif %}{% endfor %}{% else if let Some(fl) = file_line %}{% if let Some(l) = source_link %}<a href="{{ l }}">{{ fl }}</a>{% else %}{{ fl }}{% endif %}{% else %}Not recorded{% endif %}</dd>
         {%- if let Some(c) = commit %}<dt>Commit</dt><dd>{% if let Some(h) = commit_href %}<a href="{{ h }}" title="{{ c }}"><code>{{ commit_short }}</code></a>{% else %}<code title="{{ c }}">{{ commit_short }}</code>{% endif %}</dd>{% endif %}
         {%- if let Some(m) = module %}<dt>Module</dt><dd><code>{{ m }}</code></dd>{% endif %}
+        {%- for r in reused %}
+        <dt>Reused</dt><dd><code>{{ r.0 }}</code>, compiled in an earlier run: {% if let Some(h) = r.2 %}<a href="{{ h }}">attestation <code>{{ r.1 }}</code></a>{% else %}attestation <code>{{ r.1 }}</code>{% endif %}. The latest run checked it again.</dd>
+        {%- endfor %}
         <dt>Licence</dt><dd>{{ licence }}</dd>
         {%- if let Some(c) = credit %}<dt>Credit</dt><dd>{{ c }} <span class="rc-muted">(the repository's record)</span></dd>{% endif %}
         <dt>Lean</dt><dd><code>{{ toolchain }}</code></dd>
