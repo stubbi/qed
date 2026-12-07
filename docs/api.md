@@ -57,6 +57,17 @@ qed submit --batch requests.json --json
 qed status --batch <batch-id> --json
 ```
 
+The operator issues a bounded credential with `qed-worker issue-verification-token`, an existing
+identity UUID, approved `--environment` IDs, and `--items-per-hour`, `--in-flight`,
+`--bytes-per-hour` limits. `--out` normally creates a new mode-0600 file. When running the command
+through a distroless worker's authenticated non-TTY exec connection, the operator may explicitly
+use `--out -` and redirect stdout into a new owner-only file on the client machine. Never pass
+`-t`, print the token, send it to an automation log, or overwrite an existing credential file.
+The credential ID (not the token) is written to stderr; revoke it with
+`qed-worker revoke-verification-token <id>` when the allocation is no longer needed.
+Issue credentials only once every replica and the worker have converged on the compatible
+admission release and its migrations, including during rollbacks.
+
 ## Drafts and published revisions
 
 Draft endpoints use a QED access token, made in `/settings`, in the Authorization header.

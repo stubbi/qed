@@ -46,6 +46,7 @@ enum Cmd {
         in_flight: i32,
         #[arg(long)]
         bytes_per_hour: i64,
+        /// New owner-only file, or `-` for explicitly redirected stdout (not a terminal).
         #[arg(long)]
         out: PathBuf,
     },
@@ -803,34 +804,123 @@ async fn issue_verification_token(
     use anyhow::Context;
     use qed_core::db::verification_batches as db;
     use rand::RngCore;
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::io::{IsTerminal, Write};
     let mut bytes = [0; 32];
     rand::rngs::OsRng.try_fill_bytes(&mut bytes)?;
     let token = format!("qedv_{}", hex::encode(bytes));
     let digest = qed_core::sha256_hex(token.as_bytes());
+    let redirected = out == std::path::Path::new("-");
+    anyhow::ensure!(
+        !redirected || !std::io::stdout().is_terminal(),
+        "redirect stdout to a new owner-only file; do not print a credential to a terminal"
+    );
     let pool = qed_core::db::connect(database_url, 2, 10_000).await?;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(out)
-        .with_context(|| format!("create token file {}", out.display()))?;
+    let mut file = verification_token_file(out, std::io::stdout().is_terminal())?;
     let (id, expires) = match db::issue(&pool, grant, &digest).await {
         Ok(value) => value,
         Err(error) => {
-            let _ = std::fs::remove_file(out);
+            if !redirected {
+                let _ = std::fs::remove_file(out);
+            }
             return Err(error.into());
         }
     };
-    if let Err(error) = writeln!(file, "{token}").and_then(|()| file.sync_all()) {
+    // A distroless worker has no `cat` or `tar`. An operator may explicitly
+    // redirect a non-TTY exec stream to a local owner-only file. Do not use
+    // this mode in automation logs, or send the credential to stderr.
+    let written = match &mut file {
+        Some(f) => writeln!(f, "{token}").and_then(|()| f.sync_all()),
+        None => {
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "{token}").and_then(|()| stdout.flush())
+        }
+    };
+    if let Err(error) = written {
         db::revoke(&pool, id).await?;
-        return Err(error).with_context(|| format!("write token file {}", out.display()));
+        if !redirected {
+            let _ = std::fs::remove_file(out);
+        }
+        return Err(error).with_context(|| format!("write credential output {}", out.display()));
     }
-    eprintln!(
-        "Saved verification credential {id} to {}. It expires on {}.",
-        out.display(),
-        expires.date_naive()
-    );
+    if redirected {
+        eprintln!(
+            "Issued verification credential {id} to redirected stdout. It expires on {}.",
+            expires.date_naive()
+        );
+    } else {
+        eprintln!(
+            "Saved verification credential {id} to {}. It expires on {}.",
+            out.display(),
+            expires.date_naive()
+        );
+    }
     Ok(())
+}
+
+fn verification_token_file(
+    out: &std::path::Path,
+    stdout_is_terminal: bool,
+) -> anyhow::Result<Option<std::fs::File>> {
+    use anyhow::Context;
+    use std::os::unix::fs::OpenOptionsExt;
+    if out == std::path::Path::new("-") {
+        anyhow::ensure!(
+            !stdout_is_terminal,
+            "redirect stdout to a new owner-only file; do not print a credential to a terminal"
+        );
+        return Ok(None);
+    }
+    Ok(Some(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(out)
+            .with_context(|| format!("create token file {}", out.display()))?,
+    ))
+}
+
+#[cfg(test)]
+mod verification_token_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn credential_output_requires_explicit_redirect_or_new_private_file() {
+        let stdout = std::path::Path::new("-");
+        assert!(verification_token_file(stdout, true).is_err());
+        assert!(verification_token_file(stdout, false).unwrap().is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credential");
+        assert!(verification_token_file(&path, true).unwrap().is_some());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(verification_token_file(&path, false).is_err());
+    }
+
+    #[test]
+    fn cli_can_explicitly_select_redirected_output() {
+        let cli = Cli::try_parse_from([
+            "qed-worker",
+            "issue-verification-token",
+            "--owner",
+            "00000000-0000-0000-0000-000000000001",
+            "--environment",
+            "test",
+            "--items-per-hour",
+            "100",
+            "--in-flight",
+            "100",
+            "--bytes-per-hour",
+            "16777216",
+            "--out",
+            "-",
+        ])
+        .unwrap();
+        assert!(
+            matches!(cli.cmd, Cmd::IssueVerificationToken { out, .. } if out == std::path::Path::new("-"))
+        );
+    }
 }
