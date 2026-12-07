@@ -32,6 +32,46 @@ const SIGNER_READS: [&str; 5] = [
     "signing_keys",
 ];
 const SIGNER_APPENDS: [&str; 3] = ["log_heads", "log_head_anchors", "signing_keys"];
+/// Every table the site writes, and how: what crates/qed-web and the qed-core functions it calls
+/// write, and what their triggers write. Anything else the site may only read.
+const WEB_WRITES: [(&str, &[&str]); 29] = [
+    ("account_emails", &["insert"]),
+    ("account_logins", &["insert", "update"]),
+    ("candidates", &["insert", "update"]),
+    ("certificates", &["insert", "update"]),
+    ("discussion_comments", &["insert"]),
+    ("discussions", &["insert", "update"]),
+    ("follows", &["insert", "delete"]),
+    ("identities", &["insert", "update"]),
+    ("jobs", &["insert", "update"]),
+    ("learner_checks", &["insert", "update"]),
+    ("learner_episodes", &["insert", "update", "delete"]),
+    ("learner_quizzes", &["insert", "update"]),
+    ("learner_solved", &["insert", "update"]),
+    ("learners", &["insert", "update", "delete"]),
+    ("native_proof_search", &["insert"]),
+    ("native_releases", &["insert"]),
+    ("native_sessions", &["insert", "delete"]),
+    ("native_tokens", &["insert", "update"]),
+    ("owner_claims", &["insert"]),
+    ("passkey_challenges", &["insert", "delete"]),
+    ("passkeys", &["insert", "update", "delete"]),
+    ("projects", &["insert", "update"]),
+    ("search_salts", &["insert", "delete"]),
+    ("search_visits", &["insert", "delete"]),
+    ("sign_in_codes", &["insert", "update", "delete"]),
+    ("sign_in_pending", &["insert", "delete"]),
+    ("sources", &["insert"]),
+    ("statement_shapes", &["update"]),
+    ("witness_runs", &["insert"]),
+];
+
+/// Whether the site may `privilege` on `table`.
+fn web_writes(table: &str, privilege: &str) -> bool {
+    WEB_WRITES
+        .iter()
+        .any(|(t, verbs)| *t == table && verbs.contains(&privilege))
+}
 
 /// A pool on the same schema whose connections act as `role`, as a login that is a member of it
 /// does in production.
@@ -136,6 +176,13 @@ async fn the_site_reads_evidence_and_never_writes_it() {
         "update verifications set result = 'fail'",
         "delete from log_entries",
         "insert into log_heads (seq, head, key_id, signature) values (1, 'h', 'k', 's')",
+        // The projection and the runs are the worker's to write.
+        "update theorems set status = 'failed'",
+        "update runs set result = 'pass'",
+        "delete from run_steps",
+        "update witnesses set url = null",
+        "update sources set name = 'x'",
+        "delete from projects",
     ] {
         assert_eq!(refused(&web, sql).await.as_deref(), DENIED, "{sql}");
     }
@@ -253,8 +300,7 @@ async fn every_relation_has_the_privileges_of_its_kind() {
                 "trigger",
                 "maintain",
             ] {
-                // MAINTAIN means nothing on a view.
-                if privilege == "maintain" && (!maintain || kind == "v") {
+                if privilege == "maintain" && !maintain {
                     continue;
                 }
                 let want = match (role, privilege) {
@@ -264,8 +310,13 @@ async fn every_relation_has_the_privileges_of_its_kind() {
                     (SIGNER, _) => false,
                     (_, "select") => true,
                     (WORKER, "insert") => ordinary || WORKER_APPENDS.contains(&table.as_str()),
-                    (_, "insert" | "update" | "delete") => ordinary,
-                    (WEB, "maintain") => ordinary || kind == "m",
+                    (WORKER, "update" | "delete") => ordinary,
+                    (WEB, "insert" | "update" | "delete") => web_writes(table, privilege),
+                    // Only the summary views it refreshes: MAINTAIN on a table allows LOCK TABLE.
+                    (WEB, "maintain") => crate::read::stats::VIEWS
+                        .iter()
+                        .chain(&crate::read::stats::SLOW_VIEWS)
+                        .any(|v| v == table),
                     _ => false,
                 };
                 let has: bool = sqlx::query_scalar(

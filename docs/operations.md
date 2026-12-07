@@ -179,7 +179,7 @@ privileges of the components ([ADR 0016](decisions/0016-database-roles.md),
 
 | Access role | Used by | May |
 | --- | --- | --- |
-| `qed_web_access` | `qed-web` | read every table; write the tables that are not evidence; refresh the summary views |
+| `qed_web_access` | `qed-web` | read every table; write only the tables its code writes (the list is in the migration); refresh the summary views |
 | `qed_worker_access` | `qed-worker serve`, `drain` and the one-off commands | read every table; write the tables that are not evidence; append to `verifications`, `declarations`, `statements` and `log_entries` |
 | `qed_signer_access` | `qed-worker sign`, `sign-head` | read the log, its heads, anchors and keys; append heads, anchors and keys |
 
@@ -187,8 +187,9 @@ CloudNativePG makes the roles and a login that is a member of each, with passwor
 1Password. Nobody but the owner may update or delete evidence. `qed-worker migrate` runs as the
 owner in a Job before a release's pods start. The site, the worker and the signer wait up to 90
 seconds for the migrations their binary embeds, then stop with an error that names the missing
-versions. A table added by a later migration gets the site's and the worker's privileges by
-default; a migration that adds an evidence table revokes them.
+versions. A table added by a later migration is readable by the site and writable by the
+worker by default. A migration that adds a table the site writes grants it there; one that adds
+an evidence table revokes the worker's writes.
 
 ## Metrics
 
