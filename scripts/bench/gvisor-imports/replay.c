@@ -1,4 +1,4 @@
-/* Replays the file lookups of one Lean import without mapping anything (ADR 0027, ADR 0029).
+/* Replays the file lookups of one Lean import without mapping anything (ADR 0027, ADR 0030).
  *
  * Each line of OPS is "S <path>" or "O <path>". "S" is a stat, as Lean's `pathExists` and
  * `isDir` do. "O" is open, fstat, a 64-byte read of the header and close, as

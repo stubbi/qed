@@ -1,6 +1,6 @@
 # Lean imports under gVisor
 
-The measurements of ADR 0027 (file access of step mounts) and ADR 0029 (one library directory) come
+The measurements of ADR 0027 (file access of step mounts) and ADR 0030 (one library directory) come
 from this harness. It runs `lean`, or a replay of the file calls of a Lean import, natively and
 under runsc with the mounts a QED step pod has, and reports system call counts, CPU time, wall time
 and memory per run.
@@ -46,7 +46,7 @@ Lean appends it once more after `LEAN_PATH` in every layout):
 
 | Layout | `LEAN_PATH` |
 | --- | --- |
-| `a` | `T`, then the library's nine directories in Lake's order: the worker's composition before ADR 0029 |
+| `a` | `T`, then the library's nine directories in Lake's order: the worker's composition before ADR 0030 |
 | `a-tlast` | the nine directories, then `T` |
 | `b` | `T`, then the nine ordered by how many modules of `import Mathlib` each holds |
 | `b-tsecond` | Mathlib's directory, `T`, then the other eight by size |
