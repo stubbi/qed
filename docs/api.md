@@ -233,16 +233,22 @@ a building block for theorems. It may declare axioms or contain `sorry`, as a st
 does, and neither status says otherwise. `verification.finished_at` is the date of the run behind
 the record, and `verification.result` that run's own result; its kernels accepted the module
 whatever the result. Without `lean_sha256` or `environment_image`, `find` matches a record of any
-`lean` build or library image of the environment. A key may be sent in capitals. A miss answers `200` with `module: null` and an
-`answer` that says so.
+`lean` build or library image of the environment. A key may be sent in capitals. A miss answers
+`200` with `module: null` and an `answer` that says so. An environment QED does not have answers
+`422 unknown_environment`, so that a typo is not taken for a miss.
 
 `GET /api/v1/modules/{key}/compiled` streams the file as stored, uncompressed, and checks it
 against its SHA-256 as it goes: a file that does not match ends in an error before its last
-chunk. `HEAD` answers with its size and reads nothing. `Range` is not supported, so a download
-cannot resume; the files are small, most under 1 MiB and none over 64 MiB. A server sends at most
-16 files at once (`503` beyond that) and 2 to one client address (`429 too_many_downloads`), each
-with `Retry-After`. A download that stalls for 60 seconds, or runs for 15 minutes, ends with an
-error. A record whose file is missing from storage answers `500 missing_file`.
+chunk. `HEAD` answers with its size and reads nothing. The `ETag` is the SHA-256, quoted. One byte
+range resumes a download: `Range: bytes=1048576-` with `If-Range` set to the `ETag` answers `206`
+with those bytes, unchecked, since a part cannot be checked against the whole's SHA-256. Check the
+whole file against `X-QED-SHA256`. Several ranges, or an `If-Range` that does not match, get the
+whole file; a range that starts past the end answers `416`. A server sends at most 16 files at
+once (`503` beyond that) and 2 to one client, an IPv4 address or an IPv6 /64
+(`429 too_many_downloads`), each with `Retry-After`. A download that stalls for 60 seconds, or
+runs for 15 minutes, ends with an error, and a connection whose client takes nothing for 60
+seconds is closed. A client slower than about 75 KB/s cannot fetch a 64 MiB file in 15 minutes;
+it resumes with a range. A record whose file is missing from storage answers `500 missing_file`.
 
 A private verification's module records are seen only by the verification client that requested it:
 send its credential (`Authorization: Bearer qedv_…`). A private record's `verification.api_url` is

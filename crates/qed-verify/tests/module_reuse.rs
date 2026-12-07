@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use qed_core::attestation::Attestation;
 use qed_core::blob::{BlobStore, LocalBlobStore};
@@ -352,11 +353,22 @@ fn pair(defs: &str, statement_b: bool, proves_b: bool) -> PairSpec {
     }
 }
 
-/// The registry as the worker keeps it, in memory: what [`reuse::store_built`] stored, keyed.
+/// Store every module of `a` that QED may record, as the worker does after a run.
+async fn store_built(blobs: &dyn BlobStore, work: &Path, a: &Attestation) -> Vec<reuse::Stored> {
+    let mut out = Vec::new();
+    for built in reuse::recordable_files(work, a) {
+        out.extend(reuse::store(blobs, built, reuse::STORE_TIMEOUT).await);
+    }
+    out
+}
+
+/// The registry as the worker keeps it, in memory: what [`store_built`] stored, keyed.
 #[derive(Default)]
 struct Registry {
     records: Mutex<HashMap<String, ReusableModule>>,
     asked: Mutex<Vec<String>>,
+    /// A read timeout other than the default.
+    read_timeout: Option<Duration>,
 }
 
 impl Registry {
@@ -367,7 +379,7 @@ impl Registry {
         a: &Attestation,
         verification: &str,
     ) {
-        for s in reuse::store_built(blobs, work, a).await {
+        for s in store_built(blobs, work, a).await {
             self.records.lock().unwrap().insert(
                 s.module.key.clone(),
                 ReusableModule {
@@ -394,6 +406,38 @@ impl ModuleRegistry for Registry {
     async fn find(&self, key: &str) -> Option<ReusableModule> {
         self.asked.lock().unwrap().push(key.into());
         self.records.lock().unwrap().get(key).cloned()
+    }
+
+    fn read_timeout(&self) -> Duration {
+        self.read_timeout.unwrap_or(reuse::READ_TIMEOUT)
+    }
+}
+
+/// A blob store that waits `delay` before it streams an object or stores a file: the calls that
+/// move compiled modules.
+struct Slow {
+    inner: LocalBlobStore,
+    delay: Duration,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for Slow {
+    async fn put(&self, bytes: Vec<u8>) -> anyhow::Result<String> {
+        self.inner.put(bytes).await
+    }
+    async fn get(&self, sha256: &str) -> anyhow::Result<Vec<u8>> {
+        self.inner.get(sha256).await
+    }
+    async fn exists(&self, sha256: &str) -> anyhow::Result<bool> {
+        self.inner.exists(sha256).await
+    }
+    async fn stream(&self, sha256: &str) -> anyhow::Result<qed_core::blob::BlobStream> {
+        tokio::time::sleep(self.delay).await;
+        self.inner.stream(sha256).await
+    }
+    async fn put_file(&self, path: &Path) -> anyhow::Result<String> {
+        tokio::time::sleep(self.delay).await;
+        self.inner.put_file(path).await
     }
 }
 
@@ -571,8 +615,8 @@ async fn a_record_its_attestation_does_not_back_is_refused() {
     let (b, work_b) = t
         .run(&pair("one", true, true), &blobs, Some(&registry))
         .await;
-    let stored_a = reuse::store_built(&blobs, &work_a, &a.attestation).await;
-    let stored_b = reuse::store_built(&blobs, &work_b, &b.attestation).await;
+    let stored_a = store_built(&blobs, &work_a, &a.attestation).await;
+    let stored_b = store_built(&blobs, &work_b, &b.attestation).await;
     // B's statement module, offered under A's key with B's own (honest) attestation.
     registry.put(
         &stored_a[1].module.key,
@@ -618,8 +662,8 @@ async fn a_wrong_module_cannot_pass_for_a_statement_it_does_not_hold() {
         .run(&pair("one", true, true), &blobs, Some(&registry))
         .await;
     assert_ne!(statement_sha256(&a), statement_sha256(&b));
-    let stored_a = reuse::store_built(&blobs, &work_a, &a.attestation).await;
-    let stored_b = reuse::store_built(&blobs, &work_b, &b.attestation).await;
+    let stored_a = store_built(&blobs, &work_a, &a.attestation).await;
+    let stored_b = store_built(&blobs, &work_b, &b.attestation).await;
     let wrong = &stored_b[1].module.compiled_sha256;
 
     // A's attestation, rewritten to say A's statement source compiled to B's module, and sealed
@@ -707,7 +751,7 @@ async fn a_record_whose_module_is_missing_is_refused() {
     let (a, work) = t
         .run(&pair("one", false, false), &blobs, Some(&registry))
         .await;
-    let stored = reuse::store_built(&blobs, &work, &a.attestation).await;
+    let stored = store_built(&blobs, &work, &a.attestation).await;
     // The same records, served from an empty blob store.
     let empty_dir = tempfile::tempdir().unwrap();
     let empty = LocalBlobStore::new(empty_dir.path());
@@ -728,9 +772,10 @@ async fn a_record_whose_module_is_missing_is_refused() {
         .await;
     assert_eq!(again.attestation.claim.result, RunResult::Pass);
     let s = step(&again.attestation, "build:challenge:QedDefs");
-    assert!(
-        out(s, REUSE_REFUSED).is_some_and(|r| r.contains("could not be read")),
-        "{:?}",
+    assert_eq!(
+        out(s, REUSE_REFUSED),
+        Some(reuse::REFUSED_UNREADABLE),
+        "what the store said goes to the log, not into the attestation: {:?}",
         s.outputs
     );
     assert_eq!(builds_of(&t.calls(), "QedDefs.lean"), 1);
@@ -829,8 +874,8 @@ async fn a_record_whose_module_is_not_what_its_attestation_sealed_is_refused() {
     let (b, work_b) = t
         .run(&pair("one", true, true), &blobs, Some(&registry))
         .await;
-    let stored_a = reuse::store_built(&blobs, &work_a, &a.attestation).await;
-    let stored_b = reuse::store_built(&blobs, &work_b, &b.attestation).await;
+    let stored_a = store_built(&blobs, &work_a, &a.attestation).await;
+    let stored_b = store_built(&blobs, &work_b, &b.attestation).await;
     registry.put(
         &stored_a[1].module.key,
         ReusableModule {
@@ -888,7 +933,7 @@ async fn a_module_with_an_unsealed_part_is_not_recorded() {
         .map(|m| m.inputs.module)
         .collect();
     assert_eq!(recorded, ["QedStatement"]);
-    let stored = reuse::store_built(&blobs, &work, a).await;
+    let stored = store_built(&blobs, &work, a).await;
     assert_eq!(stored.len(), 1);
     let defs_sha = out(defs, "olean_sha256").unwrap();
     assert!(!blobs.exists(defs_sha).await.unwrap(), "not stored");
@@ -920,8 +965,73 @@ async fn a_module_whose_stored_bytes_changed_is_refused() {
         .run(&pair("one", false, false), &blobs, Some(&registry))
         .await;
     let s = step(&again.attestation, "build:challenge:QedDefs");
-    assert!(out(s, REUSE_REFUSED).is_some(), "{:?}", s.outputs);
+    assert_eq!(
+        out(s, REUSE_REFUSED),
+        Some(reuse::REFUSED_WRONG_BYTES),
+        "{:?}",
+        s.outputs
+    );
     assert_ne!(s.sandbox, "trusted", "built, not reused");
     assert_eq!(out(s, "olean_sha256"), Some(defs.compiled_sha256.as_str()));
     assert_eq!(builds_of(&t.calls(), "QedDefs.lean"), 1);
+}
+
+/// A record whose module the store does not hand over within the registry's read timeout is
+/// refused, and the run builds the module.
+#[tokio::test]
+async fn a_module_the_store_reads_too_slowly_is_built() {
+    let t = Toolchain::new();
+    let blobs_dir = tempfile::tempdir().unwrap();
+    let blobs = LocalBlobStore::new(blobs_dir.path());
+    let first_registry = Registry::default();
+    let (first, work) = t
+        .run(&pair("one", false, false), &blobs, Some(&first_registry))
+        .await;
+    let registry = Registry {
+        read_timeout: Some(Duration::from_millis(100)),
+        ..Registry::default()
+    };
+    registry
+        .record(&blobs, &work, &first.attestation, "v1")
+        .await;
+    let slow = Slow {
+        inner: LocalBlobStore::new(blobs_dir.path()),
+        delay: Duration::from_millis(400),
+    };
+    t.forget_calls();
+    let (again, _) = t
+        .run(&pair("one", false, false), &slow, Some(&registry))
+        .await;
+    assert_eq!(again.attestation.claim.result, RunResult::Pass);
+    let s = step(&again.attestation, "build:challenge:QedDefs");
+    assert_eq!(
+        out(s, REUSE_REFUSED),
+        Some("reading the compiled module took longer than 0.1 s"),
+        "{:?}",
+        s.outputs
+    );
+    assert_eq!(builds_of(&t.calls(), "QedDefs.lean"), 1);
+}
+
+/// A module the store does not take within the timeout is left out, and one it takes in time is
+/// stored.
+#[tokio::test]
+async fn a_module_the_store_takes_too_slowly_is_left_out() {
+    let t = Toolchain::new();
+    let blobs_dir = tempfile::tempdir().unwrap();
+    let slow = Slow {
+        inner: LocalBlobStore::new(blobs_dir.path()),
+        delay: Duration::from_millis(400),
+    };
+    let (a, work) = t.run(&pair("one", false, false), &slow.inner, None).await;
+    let built = reuse::recordable_files(&work, &a.attestation);
+    assert_eq!(built.len(), 2);
+    let late = reuse::store(&slow, built[0].clone(), Duration::from_millis(100)).await;
+    assert!(late.is_none(), "past the timeout");
+    assert!(!slow.exists(&built[0].module.compiled_sha256).await.unwrap());
+    let stored = reuse::store(&slow, built[0].clone(), Duration::from_secs(5)).await;
+    assert_eq!(
+        stored.map(|s| s.module.compiled_sha256),
+        Some(built[0].module.compiled_sha256.clone())
+    );
 }

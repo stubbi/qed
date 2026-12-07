@@ -53,6 +53,9 @@ pub struct Config {
     /// `/metrics` and `/healthz` (`QED_METRICS`).
     pub metrics_addr: Option<String>,
     pub keep_exports_up_to: u64,
+    /// Seconds a run may spend storing and recording its compiled modules once its verdict is
+    /// recorded (ADR 0023).
+    pub module_cache_secs: u64,
     pub pisa_url: Option<String>,
     pub namespace: String,
     pub verify_image: String,
@@ -209,6 +212,10 @@ impl Config {
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(256 << 20),
+            module_cache_secs: var("QED_MODULE_CACHE_SECS")
+                .map(|s| s.parse())
+                .transpose()?
+                .unwrap_or(120),
             pisa_url: var("QED_PISA_URL"),
             namespace: var("QED_VERIFY_NAMESPACE").unwrap_or_else(|| "qed-verify".into()),
             verify_image: var("QED_VERIFY_IMAGE").unwrap_or_default(),

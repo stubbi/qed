@@ -14,7 +14,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 /// How long one lookup may take before the run builds the module instead.
-const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+pub const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The registry in the database, as one requester sees it.
 pub struct DbModules {
@@ -22,6 +22,7 @@ pub struct DbModules {
     viewer: Option<Uuid>,
     /// Keys whose lookup failed, so that their builds count as `error` and not as `built`.
     failed: Mutex<HashSet<String>>,
+    timeout: Duration,
 }
 
 impl DbModules {
@@ -38,7 +39,13 @@ impl DbModules {
             pool: pool.clone(),
             viewer: if visibility == "private" { owner } else { None },
             failed: Mutex::default(),
+            timeout: LOOKUP_TIMEOUT,
         })
+    }
+
+    /// The same registry, whose lookups give up after `timeout`.
+    pub fn with_lookup_timeout(self, timeout: Duration) -> DbModules {
+        DbModules { timeout, ..self }
     }
 
     /// The identity it looks up as, for a private run.
@@ -65,10 +72,10 @@ impl DbModules {
 #[async_trait]
 impl ModuleRegistry for DbModules {
     async fn find(&self, key: &str) -> Option<ReusableModule> {
-        let error = match tokio::time::timeout(LOOKUP_TIMEOUT, self.lookup(key)).await {
+        let error = match tokio::time::timeout(self.timeout, self.lookup(key)).await {
             Ok(Ok(found)) => return found,
             Ok(Err(error)) => error.to_string(),
-            Err(_) => format!("no answer within {} s", LOOKUP_TIMEOUT.as_secs()),
+            Err(_) => format!("no answer within {} s", self.timeout.as_secs_f64()),
         };
         tracing::warn!(key, %error, "the module registry could not be read; building the module");
         self.failed
@@ -80,8 +87,9 @@ impl ModuleRegistry for DbModules {
 }
 
 /// Count what became of each challenge module a run looked up through `registry`, once each:
-/// `reused`, `refused`, `error` (the lookup failed and the module was built) or `built`.
-pub fn count_outcomes(a: &Attestation, registry: Option<&DbModules>) {
+/// `reused`, `refused`, `error` (the lookup failed and the module was built) or `built`; or
+/// `rebuilt` for every module of a run that re-checks a verdict and looks nothing up.
+pub fn count_outcomes(a: &Attestation, registry: Option<&DbModules>, rechecks: bool) {
     let failed = registry
         .map(|r| r.failed.lock().unwrap_or_else(|e| e.into_inner()).clone())
         .unwrap_or_default();
@@ -93,7 +101,11 @@ pub fn count_outcomes(a: &Attestation, registry: Option<&DbModules>) {
             .get(MODULE_KEY)
             .and_then(|k| k.as_str())
             .unwrap_or("");
-        crate::metrics::module_lookup(outcome(s, failed.contains(key)));
+        crate::metrics::module_lookup(if rechecks {
+            "rebuilt"
+        } else {
+            outcome(s, failed.contains(key))
+        });
     }
 }
 

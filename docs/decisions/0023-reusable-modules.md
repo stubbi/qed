@@ -95,7 +95,8 @@ from (`db::roles`).
 ### 3. When a module is recorded
 
 After a run's verification is recorded and its job is done, the worker stores and records each
-challenge module that `qed_core::module::recordable` allows, in a transaction of its own:
+challenge module that `qed_core::module::recordable` allows, one at a time, each in a transaction
+of its own:
 
 - the run is QED's own (`runner: qed`) and its seal holds;
 - every counted kernel step is `ok` and read the run's compiled modules (`input` `module` or
@@ -114,10 +115,16 @@ accepted the statement modules. The record says the run's result beside it.
 Storing and recording come after the verdict, so the module cache can neither delay it nor cost
 the job its lease: an upload slower than the lease would otherwise let housekeeping release the
 job and abandon a completed run (test `a_slow_module_cache_never_costs_a_completed_run_its_verdict`
-in `qed-worker`). The whole phase has 120 s; what is not done by then is left out, and a failure
-is logged and records nothing. A worker that stops between the two leaves a verdict without its
-module records, which costs a later run a build and nothing else. The run's directory stays until
-the phase ends and is removed on every path.
+in `qed-worker`). Each module is recorded once its own upload is done. The whole phase has
+`QED_MODULE_CACHE_SECS` (120 s): the modules recorded by then stay, and the rest are left out
+(test `the_module_cache_budget_keeps_what_it_recorded_and_leaves_out_the_rest`). A failure is
+logged and records nothing for its module. A worker that stops between the verdict and a record
+leaves the verdict without that record, which costs a later run a build and nothing else. The
+run's directory stays until the phase ends and is removed on every path.
+
+A module built again under a key that already has a record is compared with it. Other bytes mean a
+build that is not reproducible or a record that is wrong; the worker logs it and counts it in
+`qed_module_rebuilds_total{bytes="different"}`. The first record stays either way.
 
 ### 4. One lookup for everyone
 
@@ -140,7 +147,12 @@ private one.
 
 Before each challenge module's build, `run_pair` asks the port on its `Context` for the module's
 key (`crates/qed-verify/src/reuse.rs`). The default is no port: local runs, witnesses and the
-existing tests build every module as before. On a record, the run checks it before it uses it:
+existing tests build every module as before. The worker gives no port to a run of inputs QED
+already gave a verdict, pass or fail: the daily sample, an environment sweep, another attempt after
+a fault. Such a run re-checks QED's own build, so it builds every module from source and reuses
+none, not even its own earlier run's (test
+`a_run_that_rechecks_a_verdict_builds_every_module_from_source`). On a record, the run checks it
+before it uses it:
 
 1. The record's attestation holds its seal, and `recordable` on it, recomputed by this run, holds
    this key with the record's compiled SHA-256. So the earlier run compiled this very module from
@@ -149,10 +161,11 @@ existing tests build every module as before. On a record, the run checks it befo
    its SHA-256 once sealed where the build would have sealed them.
 
 A record that fails a check is refused: the step builds the module and records why in
-`reuse_refused`. A record that passes makes the step a trusted step named
-`build:challenge:<M>` with the command `qed-verify reuse <key>`. It runs no pod and no process, and
-records `olean_sha256`, `module_key`, `reused_from` (the earlier attestation's SHA-256) and
-`reused_verification`.
+`reuse_refused`, one of a fixed set of reasons. The attestation never carries the worker's paths or
+the store's errors; those go to the worker's log. A record that passes makes the step a trusted
+step named `build:challenge:<M>` with the command `qed-verify reuse <key>`. It runs no pod and no
+process, and records `olean_sha256`, `module_key`, `reused_from` (the earlier attestation's
+SHA-256) and `reused_verification`.
 
 ### 6. Reuse never weakens a verdict
 
@@ -181,7 +194,10 @@ module's statement (test `a_wrong_module_cannot_pass_for_a_statement_it_does_not
 What they do not catch is the link from the source file to the module: that the module is what
 the file whose SHA-256 the run's inputs list compiles to. With a forged record, a theorem page
 would show the module's statement beside a source file that states something else. That link
-rests on QED's own build and on the record. It rests on the build without reuse too: a statement
+rests on QED's own build and on the record. Re-verification re-checks it: a run of inputs that
+already have a verdict builds every module from source, so the daily sample of listed results
+builds them again, and a forged or non-reproducible module shows as a rebuild to other bytes or
+fails the run. It rests on the build without reuse too: a statement
 file's code runs while Lean elaborates it, and QED shows what the compiled module holds. The run
 does not check that the earlier attestation is in the signed log. That check would detect a forged
 record only once a forged attestation is missing from the log, and would not prevent one: the
@@ -207,11 +223,17 @@ as reads do. A download streams from the blob store, checked against the SHA-256
 most two chunks held ahead of the client (test `a_download_streams_with_bounded_memory`). Each chunk
 of an object in the bucket is a ranged read of at most 256 KiB, made when the client asks for it, so
 no storage request waits on a slow client. A download is never compressed and `HEAD` reads nothing.
-A web process sends at most 16 at once, at most 2 to one client address, and a download that goes 60
-seconds without its client taking a chunk, or runs for 15 minutes, stops counting at once and ends
-with an error when next read (test `downloads_are_bounded_and_a_stalled_one_frees_its_slot`).
-Stalled downloads whose connections stay open are bounded too: at 32 of them, new downloads wait. A
-reusing run reads the module the same way, a chunk at a time. No request writes a record: a record
+A web process sends at most 16 at once, and a download that goes 60 seconds without its client
+taking a chunk, or runs for 15 minutes, gives up its place at once and ends with an error when next
+read (test `downloads_are_bounded_and_a_stalled_one_frees_its_slot`). One client, an IPv4 address or
+an IPv6 /64, has at most 2 open, stalled ones included, until their bodies are dropped (test
+`one_client_cannot_fill_the_stalled_bound`). The site closes a connection whose client takes
+nothing of a response for 60 seconds, as nginx's `send_timeout` does, which drops the body (tests
+in `send_timeout.rs`). Stalled downloads whose connections stay open are bounded too: at 32 of
+them, new downloads wait. A client that takes a few bytes every minute keeps its connection, and
+holds at most its 2. One byte range per request resumes a download, so a slow client is not cut off
+at 15 minutes for good; a range goes out unchecked and its client checks the whole. A reusing run
+reads the module the same way, a chunk at a time. No request writes a record: a record
 is what QED's own sandboxed build made from a source someone submitted, so a submitter can only
 reach the key of the same source. A statement file whose code makes its build differ from run to run
 is compiled once, and later runs use that compiled module.

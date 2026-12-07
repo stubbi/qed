@@ -31,6 +31,7 @@ pub mod render;
 pub mod responses;
 pub mod schema_check;
 pub mod seed;
+pub mod send_timeout;
 pub mod seo;
 pub mod shell;
 pub mod state;

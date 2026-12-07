@@ -274,6 +274,39 @@ async fn private_modules_are_seen_only_by_their_client() {
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(r.body.contains("source_sha256"), "{}", r.body);
+    // An environment QED does not have is an error over REST and MCP, never a miss.
+    let typo = json!({"environment": "v4.33.1-0df444a", "module": "Private.Statement", "source_sha256": "2".repeat(64), "imports": []});
+    let r = a
+        .req(
+            "POST",
+            "/api/v1/modules/find",
+            &[("content-type", "application/json")],
+            Some(&typo.to_string()),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    let v: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(v["error"]["code"], "unknown_environment", "{v}");
+    assert!(v["error"]["next"].as_str().unwrap().contains("environment"));
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "find_module", "arguments": typo}});
+    let r = a
+        .req(
+            "POST",
+            "/mcp",
+            &[
+                ("content-type", "application/json"),
+                ("accept", "application/json, text/event-stream"),
+                ("mcp-protocol-version", "2025-06-18"),
+            ],
+            Some(&call.to_string()),
+        )
+        .await;
+    let v: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(
+        v["result"]["structuredContent"]["error"]["code"], "unknown_environment",
+        "{v}"
+    );
     let r = a.get("/api/v1/modules/NOT-A-KEY").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(r.body.contains("find"), "{}", r.body);
@@ -609,13 +642,20 @@ async fn downloads_are_bounded_and_a_stalled_one_frees_its_slot() {
     );
     assert!(busy.headers().contains_key("retry-after"));
 
-    // Neither held body is read past the deadline: their slots free up by themselves.
+    // Neither held body is read past the deadline: their slots free up by themselves, while each
+    // still counts against its client until it is dropped.
     tokio::time::sleep(std::time::Duration::from_millis(450)).await;
     let late = a.router.clone().oneshot(from("192.0.2.3")).await.unwrap();
     assert_eq!(
         late.status(),
         StatusCode::OK,
         "a stalled download's slot is free"
+    );
+    let again_a = a.router.clone().oneshot(from("192.0.2.1")).await.unwrap();
+    assert_eq!(
+        again_a.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "a stalled download still counts against its client"
     );
     let late_body = late.into_body().collect().await.expect("a whole download");
     assert_eq!(late_body.to_bytes().len(), 4 << 20);
@@ -627,4 +667,202 @@ async fn downloads_are_bounded_and_a_stalled_one_frees_its_slot() {
     );
     drop(held_b);
     db.drop().await;
+}
+
+/// One byte range resumes a download: `206` with exactly those bytes and `Content-Range`, the
+/// `ETag` honoured in `If-Range`, `416` past the end, and the whole file for several ranges or an
+/// `If-Range` that does not match.
+#[tokio::test]
+async fn a_download_resumes_with_one_range() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    let dir = std::env::temp_dir().join(format!("qed-range-{}", Uuid::new_v4()));
+    let local = LocalBlobStore::new(&dir);
+    let bytes: Vec<u8> = (0..(600 << 10)).map(|i| (i % 241) as u8).collect();
+    let sha = local.put(bytes.clone()).await.unwrap();
+    let len = bytes.len();
+    let key = public_module(&db.pool, "Ranged.Module", &sha, len as i64).await;
+    let store: Arc<dyn BlobStore> = Arc::new(local);
+    let a = app_seeded(&db.pool, |st| st.blobs = Some(store.clone())).await;
+    let etag = format!("\"{sha}\"");
+    let get = |method: &str, headers: &[(&str, &str)]| {
+        let mut r = Request::builder()
+            .method(method)
+            .uri(format!("/api/v1/modules/{key}/compiled"))
+            .header("host", "qedsquare.com");
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        a.router.clone().oneshot(r.body(Body::empty()).unwrap())
+    };
+    let body = |resp: axum::response::Response| async move {
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec()
+    };
+
+    let head = get("HEAD", &[]).await.unwrap();
+    assert_eq!(head.headers()["accept-ranges"], "bytes");
+    assert_eq!(head.headers()["etag"], etag.as_str());
+
+    let part = get(
+        "GET",
+        &[("range", "bytes=262140-262150"), ("if-range", &etag)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        part.headers()["content-range"],
+        format!("bytes 262140-262150/{len}").as_str()
+    );
+    assert_eq!(part.headers()["content-length"], "11");
+    assert_eq!(part.headers()["x-qed-sha256"], sha.as_str());
+    assert_eq!(body(part).await, &bytes[262140..262151]);
+
+    let rest = get("GET", &[("range", "bytes=500000-")]).await.unwrap();
+    assert_eq!(rest.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body(rest).await, &bytes[500000..]);
+    let tail = get("GET", &[("range", "bytes=-7")]).await.unwrap();
+    assert_eq!(tail.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body(tail).await, &bytes[len - 7..]);
+
+    let past = get("GET", &[("range", &format!("bytes={len}-"))])
+        .await
+        .unwrap();
+    assert_eq!(past.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(
+        past.headers()["content-range"],
+        format!("bytes */{len}").as_str()
+    );
+    assert!(
+        String::from_utf8(body(past).await)
+            .unwrap()
+            .contains("range_not_satisfiable")
+    );
+
+    for headers in [
+        &[("range", "bytes=0-1,5-6")][..],
+        &[("range", "bytes=10-19"), ("if-range", "\"another\"")][..],
+    ] {
+        let whole = get("GET", headers).await.unwrap();
+        assert_eq!(whole.status(), StatusCode::OK, "{headers:?}");
+        assert_eq!(body(whole).await, bytes, "{headers:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    db.drop().await;
+}
+
+/// A client that opens a download and takes nothing of it loses its connection once the send
+/// timeout passes, which drops the body and frees the client's share for its next download.
+#[tokio::test]
+async fn a_connection_whose_client_takes_nothing_is_closed() {
+    use tokio::io::AsyncReadExt;
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    const CHUNKS: usize = 64;
+    let mut h = sha2::Sha256::new();
+    for i in 0..CHUNKS {
+        h.update(lazy_chunk(i));
+    }
+    let key = public_module(
+        &db.pool,
+        "Big.Module",
+        &hex::encode(h.finalize()),
+        (CHUNKS << 20) as i64,
+    )
+    .await;
+    let store: Arc<dyn BlobStore> = Arc::new(Lazy {
+        chunks: CHUNKS,
+        made: Arc::default(),
+        streams: Arc::default(),
+    });
+    let limits = qed_web::downloads::Limits {
+        per_client: 1,
+        ..qed_web::downloads::Limits::default()
+    };
+    let a = app_seeded(&db.pool, |st| {
+        st.blobs = Some(store.clone());
+        st.downloads = Arc::new(qed_web::downloads::Downloads::new(limits));
+    })
+    .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(qed_web::send_timeout::serve(
+        listener,
+        std::time::Duration::from_millis(300),
+        a.router.clone(),
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    let request = format!(
+        "GET /api/v1/modules/{key}/compiled HTTP/1.1\r\nhost: qedsquare.com\r\nx-forwarded-for: 198.51.100.7\r\n\r\n"
+    );
+    let mut stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
+    assert_eq!(status_of(&mut stalled, &request).await, "200");
+    let mut second = tokio::net::TcpStream::connect(addr).await.unwrap();
+    assert_eq!(
+        status_of(&mut second, &request).await,
+        "429",
+        "the stalled download holds the client's share"
+    );
+    drop(second);
+    // The server fills the socket buffers, waits 300 ms, and closes the connection.
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let mut buf = vec![0u8; 1 << 16];
+        let mut taken = 0usize;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            match stalled.read(&mut buf).await {
+                Ok(0) | Err(_) => break taken,
+                Ok(n) => taken += n,
+            }
+            // Drain what the buffers held, without waiting between reads.
+            loop {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    stalled.read(&mut buf),
+                )
+                .await
+                {
+                    Ok(Ok(0)) | Ok(Err(_)) => return taken,
+                    Ok(Ok(n)) => taken += n,
+                    Err(_) => break,
+                }
+            }
+        }
+    })
+    .await
+    .expect("the server closes a connection whose client takes nothing");
+    assert!(closed < CHUNKS << 20, "the download ended early");
+    let mut third = tokio::net::TcpStream::connect(addr).await.unwrap();
+    assert_eq!(
+        status_of(&mut third, &request).await,
+        "200",
+        "the closed download no longer counts against its client"
+    );
+    drop(third);
+    let _ = stop.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    db.drop().await;
+}
+
+/// Send `request` on `conn` and read the status code of its answer.
+async fn status_of(conn: &mut tokio::net::TcpStream, request: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    conn.write_all(request.as_bytes()).await.unwrap();
+    let mut head = vec![0u8; 12];
+    conn.read_exact(&mut head).await.unwrap();
+    String::from_utf8_lossy(&head[9..12]).into_owned()
 }

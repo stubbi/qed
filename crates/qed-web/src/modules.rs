@@ -169,7 +169,8 @@ pub async fn module_json(
     }
 }
 
-/// "Has QED compiled this module already?" Shared with MCP.
+/// "Has QED compiled this module already?" Shared with MCP. An environment QED does not have is
+/// an error, so that a typo is not taken for a miss.
 pub async fn find_json(
     st: &AppState,
     b: &FindModuleBody,
@@ -218,12 +219,31 @@ pub async fn find_json(
             key: Some(m.key.clone()),
             module: Some(record_json(st, m)),
         },
+        None if !environment_exists(st, &inputs.environment).await? => {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unknown_environment",
+                format!("QED has no environment {:.80}.", inputs.environment),
+                "Send the environment id a run names: environment.id in its attestation or environment.json, or environment in a module record, such as v4.33.1-core.",
+            )
+            .mcp("Call find_module with the environment id a run names, as in a module record's environment."));
+        }
         None => r::ModuleMatch {
             answer: "No. QED has no record of a module with these inputs that this request may see. QED records a module once one of its runs compiled it and every counted kernel of that run replayed it.".into(),
             key: (lean.is_some() && image.is_some()).then(|| inputs.key()),
             module: None,
         },
     })
+}
+
+/// Whether QED has run anything in environment `id`.
+async fn environment_exists(st: &AppState, id: &str) -> Result<bool, ApiError> {
+    Ok(
+        sqlx::query_scalar("select exists (select 1 from environments where id = $1)")
+            .bind(id)
+            .fetch_one(&st.db)
+            .await?,
+    )
 }
 
 /// `GET /api/v1/modules/{key}`
@@ -278,9 +298,11 @@ pub async fn find(
 
 /// `GET /api/v1/modules/{key}/compiled`: the compiled module's bytes, as the record's run sealed
 /// them, streamed from the blob store and checked against their SHA-256 as they pass, so that a
-/// wrong object ends in an error before its last chunk. `X-QED-SHA256` is the SHA-256. `HEAD`
-/// answers from the record and reads nothing. The bytes go out as stored, never compressed, and
-/// within the bounds of [`crate::downloads`].
+/// wrong object ends in an error before its last chunk. `X-QED-SHA256` is the SHA-256 and the
+/// `ETag`. One byte range (`Range`, with `If-Range`) goes out unchecked, since a part cannot be
+/// checked against the whole's SHA-256: its client checks the whole. `HEAD` answers from the
+/// record and reads nothing. The bytes go out as stored, never compressed, and within the bounds
+/// of [`crate::downloads`].
 pub async fn compiled(
     State(st): State<Shared>,
     Peer(peer): Peer,
@@ -298,6 +320,23 @@ pub async fn compiled(
     };
     let sha = m.compiled.sha256.clone();
     let bytes = u64::try_from(m.compiled.bytes).unwrap_or(0);
+    let part = match (method == Method::HEAD, wanted(&headers, &sha, bytes)) {
+        (true, _) | (false, Wanted::Whole) => None,
+        (false, Wanted::Part(from, to)) => Some((from, to)),
+        (false, Wanted::Unsatisfiable) => {
+            let mut e = ApiError::new(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "range_not_satisfiable",
+                format!("The range starts past the end of the module's {bytes} bytes."),
+                format!(
+                    "Ask for bytes within 0-{}, or leave Range out for the whole module.",
+                    bytes - 1
+                ),
+            );
+            e.header("content-range", format!("bytes */{bytes}"));
+            return Err(e);
+        }
+    };
     let mut resp = if method == Method::HEAD {
         Body::empty().into_response()
     } else {
@@ -316,7 +355,13 @@ pub async fn compiled(
                 5,
             ),
         })?;
-        let stream = match tokio::time::timeout(Duration::from_secs(30), blobs.stream(&sha)).await {
+        let open = async {
+            match part {
+                Some((from, to)) => blobs.stream_range(&sha, from, to).await,
+                None => blobs.stream(&sha).await,
+            }
+        };
+        let stream = match tokio::time::timeout(Duration::from_secs(30), open).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(e)) => return Err(unreadable(blobs.as_ref(), &m.key, &sha, e).await),
             Err(_) => {
@@ -328,9 +373,12 @@ pub async fn compiled(
                 ));
             }
         };
-        let checked = qed_core::blob::checked(stream, sha.clone(), bytes);
+        let stream = match part {
+            Some(_) => stream,
+            None => qed_core::blob::checked(stream, sha.clone(), bytes),
+        };
         let module_key = m.key.clone();
-        let body = downloads::bounded(checked, progress).map(move |chunk| {
+        let body = downloads::bounded(stream, progress).map(move |chunk| {
             chunk.inspect_err(|e| {
                 tracing::warn!(key = %module_key, error = %e, "a compiled module's download ended early");
             })
@@ -343,12 +391,30 @@ pub async fn compiled(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes));
+    match part {
+        Some((from, to)) => {
+            *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+            let h = resp.headers_mut();
+            h.insert(header::CONTENT_LENGTH, HeaderValue::from(to - from));
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes {from}-{}/{bytes}", to - 1)) {
+                h.insert(header::CONTENT_RANGE, v);
+            }
+        }
+        None => {
+            resp.headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes));
+        }
+    }
+    let h = resp.headers_mut();
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{file}\"")) {
         h.insert(header::CONTENT_DISPOSITION, v);
     }
     if let Ok(v) = HeaderValue::from_str(&sha) {
         h.insert("x-qed-sha256", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&etag(&sha)) {
+        h.insert(header::ETAG, v);
     }
     h.insert(
         header::CACHE_CONTROL,
@@ -359,6 +425,60 @@ pub async fn compiled(
         }),
     );
     Ok(resp)
+}
+
+/// A compiled module's entity tag: its SHA-256, quoted.
+fn etag(sha: &str) -> String {
+    format!("\"{sha}\"")
+}
+
+/// What a request's `Range` asks of a module of `len` bytes.
+#[derive(Debug, PartialEq, Eq)]
+enum Wanted {
+    /// The whole module: no `Range`, one that covers the whole, one for an `If-Range` that is not
+    /// this module, several ranges, or one QED cannot read, which RFC 9110 lets a server ignore.
+    Whole,
+    /// Bytes `from..to`.
+    Part(u64, u64),
+    /// A range that starts past the end.
+    Unsatisfiable,
+}
+
+fn wanted(headers: &HeaderMap, sha: &str, len: u64) -> Wanted {
+    let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) else {
+        return Wanted::Whole;
+    };
+    if let Some(v) = headers.get(header::IF_RANGE)
+        && v.to_str().ok().map(str::trim) != Some(etag(sha).as_str())
+    {
+        return Wanted::Whole;
+    }
+    let Some(spec) = range.trim().strip_prefix("bytes=") else {
+        return Wanted::Whole;
+    };
+    let Some((first, last)) = spec.split_once('-').filter(|_| !spec.contains(',')) else {
+        return Wanted::Whole;
+    };
+    let (first, last) = (first.trim(), last.trim());
+    let (from, to) = match (first.parse::<u64>(), last.parse::<u64>()) {
+        // The last `n` bytes.
+        (Err(_), Ok(n)) if first.is_empty() => {
+            if n == 0 {
+                return Wanted::Unsatisfiable;
+            }
+            (len.saturating_sub(n), len)
+        }
+        (Ok(from), Err(_)) if last.is_empty() => (from, len),
+        (Ok(from), Ok(last)) if last >= from => (from, last.saturating_add(1).min(len)),
+        _ => return Wanted::Whole,
+    };
+    if from >= len {
+        Wanted::Unsatisfiable
+    } else if from == 0 && to == len {
+        Wanted::Whole
+    } else {
+        Wanted::Part(from, to)
+    }
 }
 
 fn retry_later(status: StatusCode, code: &'static str, message: &str, secs: u32) -> ApiError {
@@ -396,4 +516,49 @@ async fn unreadable(blobs: &dyn BlobStore, key: &str, sha: &str, e: anyhow::Erro
         "QED could not read the compiled module from its storage.",
         60,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asked(range: &str, if_range: Option<&str>) -> Wanted {
+        let mut h = HeaderMap::new();
+        h.insert(header::RANGE, HeaderValue::from_str(range).unwrap());
+        if let Some(v) = if_range {
+            h.insert(header::IF_RANGE, HeaderValue::from_str(v).unwrap());
+        }
+        wanted(&h, &"a".repeat(64), 100)
+    }
+
+    #[test]
+    fn a_range_is_read_as_rfc_9110_says() {
+        let tag = etag(&"a".repeat(64));
+        assert_eq!(asked("bytes=10-19", None), Wanted::Part(10, 20));
+        assert_eq!(asked("bytes=90-", None), Wanted::Part(90, 100));
+        assert_eq!(asked("bytes=-5", None), Wanted::Part(95, 100));
+        assert_eq!(
+            asked("bytes=-500", None),
+            Wanted::Whole,
+            "a suffix longer than the whole"
+        );
+        assert_eq!(asked("bytes=50-5000", None), Wanted::Part(50, 100));
+        assert_eq!(asked("bytes=0-99", None), Wanted::Whole);
+        assert_eq!(asked("bytes=100-", None), Wanted::Unsatisfiable);
+        assert_eq!(asked("bytes=-0", None), Wanted::Unsatisfiable);
+        assert_eq!(
+            asked("bytes=0-1,5-6", None),
+            Wanted::Whole,
+            "several ranges"
+        );
+        assert_eq!(asked("bytes=9-3", None), Wanted::Whole, "not a range");
+        assert_eq!(asked("items=1-2", None), Wanted::Whole, "another unit");
+        assert_eq!(asked("bytes=10-19", Some(&tag)), Wanted::Part(10, 20));
+        assert_eq!(asked("bytes=10-19", Some("\"other\"")), Wanted::Whole);
+        assert_eq!(
+            asked("bytes=10-19", Some("Wed, 21 Oct 2015 07:28:00 GMT")),
+            Wanted::Whole
+        );
+        assert_eq!(wanted(&HeaderMap::new(), "x", 100), Wanted::Whole);
+    }
 }

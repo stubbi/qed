@@ -83,14 +83,16 @@ canonical JSON of `qed.module-key/v1`, the environment id, its library image, th
 SHA-256, the module name, the source file's SHA-256 and the compiled SHA-256 of every challenge module sealed before it
 (ADR 0023). The build step records it as `module_key`. With a registry on its `Context` (the
 worker's; local runs have none), the run asks for a record of that key, as the run's requester
-sees records: a public run sees public records, a private run also its requester's own.
+sees records: a public run sees public records, a private run also its requester's own. A run of
+inputs that already have a verdict gets no registry ([Re-verification](#re-verification)).
 
 The run uses a record only when the earlier run's sealed attestation holds its seal and, recomputed
 by this run, shows that run compiling this key to the record's SHA-256 with every counted kernel
 accepting its modules, and when the bytes from the blob store hash to that SHA-256 once placed
 where the build would have sealed them. The step is then a trusted step,
 `qed-verify reuse <key>`, with `reused_from` and `reused_verification`, and no pod runs. A record
-that fails a check is refused, the module is built, and the step says why in `reuse_refused`.
+that fails a check is refused, the module is built, and the step says why in `reuse_refused`, in
+one of a fixed set of reasons that name no path of the worker and no error of its store.
 
 Every later step runs as before: `export:challenge` exports the module, `check:modules` checks it,
 and every counted kernel replays it. The statement QED lists comes from this run's own export. A
@@ -694,6 +696,13 @@ hours, and once when a new worker or verifier starts, one more attempt for each 
 last run ended in a fault: a fault is no verdict, so a candidate gets one once the infrastructure
 works again. Idempotency keys make each sweep
 happen once however many workers run, and queue each candidate once per sweep.
+
+A run of inputs that QED already gave a verdict, pass or fail, builds every challenge module from
+source and reuses no module record, not even one its own earlier run made (ADR 0023). So the sample
+re-checks QED's build of each listed pair: a statement module that does not compile again, or
+compiles to a module whose kernels or statement differ, fails or changes the run as it would have
+without reuse. A rebuild to other bytes than the module's record is logged and counted in
+`qed_module_rebuilds_total{bytes="different"}`.
 
 A run chooses its environment by the toolchain the candidate's submission recorded (the site reads
 `lean-toolchain` at submission), or by the environment `submit-project --environment` or

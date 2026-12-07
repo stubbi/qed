@@ -6,7 +6,7 @@
 //! that run accepted it, and only once the bytes it placed hash to that SHA-256. Every later step
 //! of this run still runs on the module: the export, the module check and the kernels.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -21,6 +21,12 @@ pub trait ModuleRegistry: Send + Sync {
     /// The record of `key`, or `None` when there is none this run may use or it could not be read
     /// in time. A registry never fails a run: a run that finds nothing builds the module.
     async fn find(&self, key: &str) -> Option<ReusableModule>;
+
+    /// How long a run may take to read a record's compiled module from the blob store before it
+    /// builds the module instead.
+    fn read_timeout(&self) -> Duration {
+        READ_TIMEOUT
+    }
 }
 
 /// A record a run may reuse, with the sealed attestation of the run that built the module.
@@ -44,8 +50,8 @@ pub enum Reuse {
     Placed(Box<ReusableModule>),
 }
 
-/// How long reading a compiled module from the blob store may take.
-const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long reading a compiled module from the blob store may take, unless the registry says.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn short(sha: &str) -> &str {
     sha.get(..12).unwrap_or(sha)
@@ -99,27 +105,36 @@ pub async fn place(
     if let Some(why) = refusal(key, &found) {
         return Reuse::Refused(why);
     }
+    // A reason is sealed into the attestation, so it is one of a fixed set of texts; what the
+    // worker saw (paths, the store's errors) goes to its log.
     if dst.symlink_metadata().is_ok() {
-        return Reuse::Refused(format!("{} already holds a module", dst.display()));
+        tracing::warn!(key, path = %dst.display(), "the sealed module's path is already taken");
+        return Reuse::Refused(REFUSED_TAKEN.into());
     }
+    let limit = registry.read_timeout();
     let read = tokio::time::timeout(
-        READ_TIMEOUT,
+        limit,
         write_checked(blobs, &found.compiled_sha256, found.compiled_bytes, staged),
     )
     .await;
-    match read {
-        Ok(Ok(())) => {}
+    let read = match read {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) if e.is::<qed_core::blob::WrongBytes>() => {
+            tracing::warn!(key, error = %format!("{e:#}"), "a recorded module's stored bytes are not its own");
+            Some(REFUSED_WRONG_BYTES.to_string())
+        }
         Ok(Err(e)) => {
-            let _ = std::fs::remove_file(staged);
-            return Reuse::Refused(format!("the compiled module could not be read: {e:#}"));
+            tracing::warn!(key, error = %format!("{e:#}"), "a recorded module could not be read");
+            Some(REFUSED_UNREADABLE.to_string())
         }
-        Err(_) => {
-            let _ = std::fs::remove_file(staged);
-            return Reuse::Refused(format!(
-                "reading the compiled module took longer than {} s",
-                READ_TIMEOUT.as_secs()
-            ));
-        }
+        Err(_) => Some(format!(
+            "reading the compiled module took longer than {} s",
+            limit.as_secs_f64()
+        )),
+    };
+    if let Some(why) = read {
+        let _ = std::fs::remove_file(staged);
+        return Reuse::Refused(why);
     }
     let sealed = crate::local::seal_file(staged, dst, MAX_COMPILED_BYTES);
     let _ = std::fs::remove_file(staged);
@@ -135,10 +150,18 @@ pub async fn place(
         }
         Err(e) => {
             let _ = std::fs::remove_file(dst);
-            Reuse::Refused(format!("the compiled module could not be placed: {e}"))
+            tracing::warn!(key, error = %e, "a recorded module could not be placed");
+            Reuse::Refused(REFUSED_UNPLACED.into())
         }
     }
 }
+
+/// The reasons [`place`] gives besides those that name SHA-256s and times.
+pub const REFUSED_TAKEN: &str = "the module's sealed path already holds a file";
+pub const REFUSED_WRONG_BYTES: &str =
+    "the stored module is not the bytes its record names: its size or SHA-256 differs";
+pub const REFUSED_UNREADABLE: &str = "the compiled module could not be read from QED's storage";
+pub const REFUSED_UNPLACED: &str = "the compiled module could not be placed in the run's directory";
 
 /// Write the object `sha256` to `to` a chunk at a time, checked to hold `bytes` bytes that hash to
 /// `sha256`.
@@ -167,39 +190,54 @@ pub struct Stored {
 }
 
 /// How long storing one compiled module may take.
-const STORE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const STORE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Store each module that `a` lets QED record ([`module::recordable`]) from the run's directory
-/// `work`, where [`crate::pipeline::run_pair`] sealed it under `sealed/challenge`. The file is
-/// read again and must hash to what the attestation sealed. Call this before `work` is removed. A
-/// module that cannot be stored is left out: storing never fails a run.
-pub async fn store_built(blobs: &dyn BlobStore, work: &Path, a: &Attestation) -> Vec<Stored> {
-    let mut out = Vec::new();
-    for m in module::recordable(a) {
-        let Ok(rel) = crate::spec::module_path(&m.inputs.module) else {
-            continue;
-        };
-        let path = work
-            .join("sealed/challenge")
-            .join(rel.replace(".lean", ".olean"));
-        let bytes = match std::fs::symlink_metadata(&path) {
-            Ok(md) if md.is_file() && (1..=MAX_COMPILED_BYTES).contains(&md.len()) => md.len(),
-            _ => continue,
-        };
-        // Content-addressed: a file that changed since the run sealed it lands under another
-        // address, and its module is not recorded.
-        match tokio::time::timeout(STORE_TIMEOUT, blobs.put_file(&path)).await {
-            Ok(Ok(sha)) if sha == m.compiled_sha256 => out.push(Stored { module: m, bytes }),
-            Ok(Ok(_)) => {
-                tracing::warn!(module = %m.inputs.module, "a sealed module changed after the run sealed it");
-            }
-            Ok(Err(e)) => {
-                tracing::warn!(module = %m.inputs.module, error = %e, "a compiled module could not be stored");
-            }
-            Err(_) => {
-                tracing::warn!(module = %m.inputs.module, "storing a compiled module timed out");
-            }
+/// A module a run compiled that QED may record, and its sealed file in the run's directory.
+#[derive(Debug, Clone)]
+pub struct Built {
+    pub module: module::BuiltModule,
+    pub path: PathBuf,
+}
+
+/// The modules that `a` lets QED record ([`module::recordable`]), each with the file
+/// [`crate::pipeline::run_pair`] sealed under `sealed/challenge` in the run's directory `work`.
+pub fn recordable_files(work: &Path, a: &Attestation) -> Vec<Built> {
+    module::recordable(a)
+        .into_iter()
+        .filter_map(|m| {
+            let rel = crate::spec::module_path(&m.inputs.module).ok()?;
+            let path = work
+                .join("sealed/challenge")
+                .join(rel.replace(".lean", ".olean"));
+            Some(Built { module: m, path })
+        })
+        .collect()
+}
+
+/// Store one module's sealed file in the blob store within `timeout`. The file is read again and
+/// must hash to what the attestation sealed. Call this before the run's directory is removed. A
+/// module that cannot be stored is `None`: storing never fails a run.
+pub async fn store(blobs: &dyn BlobStore, built: Built, timeout: Duration) -> Option<Stored> {
+    let Built { module: m, path } = built;
+    let bytes = match std::fs::symlink_metadata(&path) {
+        Ok(md) if md.is_file() && (1..=MAX_COMPILED_BYTES).contains(&md.len()) => md.len(),
+        _ => return None,
+    };
+    // Content-addressed: a file that changed since the run sealed it lands under another
+    // address, and its module is not recorded.
+    match tokio::time::timeout(timeout, blobs.put_file(&path)).await {
+        Ok(Ok(sha)) if sha == m.compiled_sha256 => Some(Stored { module: m, bytes }),
+        Ok(Ok(_)) => {
+            tracing::warn!(module = %m.inputs.module, "a sealed module changed after the run sealed it");
+            None
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(module = %m.inputs.module, error = %e, "a compiled module could not be stored");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(module = %m.inputs.module, "storing a compiled module timed out");
+            None
         }
     }
-    out
 }

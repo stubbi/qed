@@ -205,6 +205,24 @@ pub async fn record(
     Ok(added)
 }
 
+/// The compiled SHA-256s, other than `compiled_sha256`, that records of `key` hold, whoever may
+/// see them. A key names everything its build reads, so another SHA-256 means a build that is not
+/// reproducible or a record that is wrong: a signal for QED's operators, never shown to readers.
+pub async fn other_builds(
+    pool: &PgPool,
+    key: &str,
+    compiled_sha256: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select distinct compiled_sha256 from module_records
+         where key = $1 and compiled_sha256 <> $2 limit 4",
+    )
+    .bind(key)
+    .bind(compiled_sha256)
+    .fetch_all(pool)
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::testdb;
@@ -385,6 +403,9 @@ mod tests {
             (found.verification_id, found.compiled_sha256.as_str()),
             (first, OLEAN)
         );
+        // The second build's other bytes are what `other_builds` reports.
+        assert_eq!(other_builds(&pool, &key, OTHER).await.unwrap(), [OLEAN]);
+        assert!(other_builds(&pool, &key, OLEAN).await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -1,7 +1,9 @@
 //! Bounds on compiled-module downloads (ADR 0023): how many one web process sends at once, how
-//! many one client address has under way, and how long one may run or stall. A download that
-//! stalls past its deadline stops counting against both bounds at once, whether or not its client
-//! ever reads again, and ends with an error the next time its body is read.
+//! many one client has open, and how long one may run or stall. A download that stalls past its
+//! deadline stops taking one of the process's slots at once, whether or not its client ever reads
+//! again, and ends with an error the next time its body is read. It counts against its client
+//! until its body is dropped, which [`crate::send_timeout`] makes happen: a connection whose
+//! client takes nothing for a minute is closed.
 
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -14,7 +16,8 @@ use qed_core::blob::BlobStream;
 pub struct Limits {
     /// Downloads under way at once.
     pub slots: usize,
-    /// Downloads under way at once from one client address.
+    /// Downloads open at once from one client: an IPv4 address or an IPv6 /64. A stalled one
+    /// counts until its body is dropped.
     pub per_client: usize,
     /// Downloads past their deadline whose connection is still open. Each holds at most two
     /// chunks of 256 KiB until its client reads or goes away.
@@ -86,28 +89,46 @@ impl Downloads {
         }
     }
 
-    /// A slot for a download to `client`, held until the returned value and its body are dropped
-    /// or the download passes its deadline.
+    /// A slot for a download to `client` (an address), held until the returned value and its
+    /// body are dropped or the download passes its deadline. The client's share is held until
+    /// they are dropped.
     pub fn start(&self, client: &str) -> Result<Arc<Progress>, Refused> {
         let now = Instant::now();
+        let client = client_group(client);
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
         open.retain(|w| w.strong_count() > 0);
         let live: Vec<Arc<Progress>> = open.iter().filter_map(Weak::upgrade).collect();
+        if live.iter().filter(|p| p.client == client).count() >= self.limits.per_client {
+            return Err(Refused::Client);
+        }
         let (stalled, active): (Vec<_>, Vec<_>) = live.iter().partition(|p| p.expired(now));
         if active.len() >= self.limits.slots || stalled.len() >= self.limits.stalled {
             return Err(Refused::Busy);
         }
-        if active.iter().filter(|p| p.client == client).count() >= self.limits.per_client {
-            return Err(Refused::Client);
-        }
         let p = Arc::new(Progress {
-            client: client.to_string(),
+            client,
             started: now,
             last: Mutex::new(now),
             limits: self.limits,
         });
         open.push(Arc::downgrade(&p));
         Ok(p)
+    }
+}
+
+/// The client a download counts against: an IPv4 address, or the /64 of an IPv6 address, which
+/// one subscriber usually holds whole. Anything else counts as itself.
+fn client_group(client: &str) -> String {
+    match client.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            }
+        },
+        Ok(ip) => ip.to_string(),
+        Err(_) => client.to_string(),
     }
 }
 
@@ -150,6 +171,10 @@ mod tests {
         }
     }
 
+    fn chunks(n: usize) -> BlobStream {
+        Box::pin(futures::stream::iter((0..n).map(|i| Ok(vec![i as u8; 4]))))
+    }
+
     #[test]
     fn a_client_gets_its_share_and_the_process_its_slots() {
         let d = Downloads::new(limits(60_000));
@@ -163,34 +188,109 @@ mod tests {
     }
 
     /// A download whose client stops reading frees its slot at its deadline, without being read
-    /// or dropped; stalled downloads that keep their connections open are bounded too.
+    /// or dropped, and keeps counting against its client until it is dropped. Stalled downloads
+    /// that keep their connections open are bounded too.
     #[test]
     fn a_stalled_download_frees_its_slot_at_its_deadline() {
         let d = Downloads::new(limits(50));
         let held1 = d.start("a").unwrap();
         let held2 = d.start("a").unwrap();
-        assert_eq!(d.start("a").err(), Some(Refused::Client));
         std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            d.start("a").err(),
+            Some(Refused::Client),
+            "stalled, still the client's"
+        );
         // Two stalled downloads reach the stalled bound of two.
         assert_eq!(d.start("b").err(), Some(Refused::Busy));
         drop(held2);
-        let again = d
-            .start("a")
+        let b = d
+            .start("b")
             .expect("one stalled download is within the bound");
-        drop((held1, again));
+        let again = d.start("a").expect("the client's dropped download is free");
+        drop((held1, again, b));
+    }
+
+    /// One client that opens downloads and stops reading them, again and again, never holds more
+    /// than its share, so the stalled bound stays open to everyone else.
+    #[test]
+    fn one_client_cannot_fill_the_stalled_bound() {
+        let d = Downloads::new(Limits {
+            idle: Duration::from_millis(20),
+            ..Limits::default()
+        });
+        let mut held = Vec::new();
+        for _ in 0..16 {
+            for _ in 0..2 {
+                held.extend(d.start("198.51.100.7").ok());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(held.len(), 2);
+        assert!(d.start("203.0.113.9").is_ok());
+    }
+
+    /// An IPv6 client is its /64; an IPv4-mapped address is its IPv4 address.
+    #[test]
+    fn an_ipv6_client_is_its_64() {
+        let d = Downloads::new(Limits::default());
+        let _a = d.start("2001:db8:1:2::1").unwrap();
+        let _b = d.start("2001:db8:1:2:ffff::9").unwrap();
+        assert_eq!(d.start("2001:db8:1:2:abcd::5").err(), Some(Refused::Client));
+        assert!(d.start("2001:db8:1:3::1").is_ok());
+        let _c = d.start("192.0.2.1").unwrap();
+        let _d = d.start("::ffff:192.0.2.1").unwrap();
+        assert_eq!(d.start("192.0.2.1").err(), Some(Refused::Client));
     }
 
     #[tokio::test]
     async fn a_stream_ends_with_an_error_past_its_deadline() {
         let d = Downloads::new(limits(50));
         let p = d.start("a").unwrap();
-        let chunks: BlobStream =
-            Box::pin(futures::stream::iter((0..3).map(|i| Ok(vec![i as u8; 4]))));
-        let mut s = Box::pin(bounded(chunks, p));
+        let mut s = Box::pin(bounded(chunks(3), p));
         assert!(s.next().await.unwrap().is_ok());
         tokio::time::sleep(Duration::from_millis(80)).await;
         let e = s.next().await.unwrap().unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
         assert!(s.next().await.is_none());
+    }
+
+    /// A client that keeps taking chunks, each within the idle limit, is never cut off for being
+    /// idle, however long the whole takes.
+    #[tokio::test]
+    async fn a_client_that_keeps_reading_is_not_idle() {
+        let d = Downloads::new(limits(60));
+        let p = d.start("a").unwrap();
+        let mut s = Box::pin(bounded(chunks(6), p));
+        let mut read = 0;
+        while let Some(chunk) = s.next().await {
+            chunk.expect("no deadline passes");
+            read += 1;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(read, 6, "180 ms in all, three times the idle limit");
+    }
+
+    /// A download ends at its total, however steadily its client reads.
+    #[tokio::test]
+    async fn a_download_ends_at_its_total() {
+        let d = Downloads::new(Limits {
+            idle: Duration::from_secs(60),
+            total: Duration::from_millis(100),
+            ..limits(0)
+        });
+        let p = d.start("a").unwrap();
+        let mut s = Box::pin(bounded(chunks(20), p));
+        let mut read = 0;
+        let e = loop {
+            match s.next().await {
+                Some(Ok(_)) => read += 1,
+                Some(Err(e)) => break e,
+                None => panic!("the whole was sent past the total"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!((3..20).contains(&read), "read {read} chunks");
     }
 }

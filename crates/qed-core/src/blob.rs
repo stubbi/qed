@@ -38,6 +38,15 @@ pub trait BlobStore: Send + Sync {
         let bytes = self.get(sha256).await?;
         Ok(Box::pin(futures::stream::once(async move { Ok(bytes) })))
     }
+    /// The bytes `from..to` of the object `sha256`, as a stream; `to` past the end stops at the
+    /// end. Nothing is checked, and a part cannot be checked against the object's SHA-256: its
+    /// reader checks the whole. The default reads the object whole.
+    async fn stream_range(&self, sha256: &str, from: u64, to: u64) -> anyhow::Result<BlobStream> {
+        let bytes = self.get(sha256).await?;
+        let len = bytes.len() as u64;
+        let part = bytes[from.min(len) as usize..to.clamp(from.min(len), len) as usize].to_vec();
+        Ok(Box::pin(futures::stream::once(async move { Ok(part) })))
+    }
     /// Store a file from disk without reading it into memory at once.
     async fn put_file(&self, path: &Path) -> anyhow::Result<String> {
         let bytes = tokio::fs::read(path).await?;
@@ -105,19 +114,25 @@ impl BlobStore for LocalBlobStore {
     }
 
     async fn stream(&self, sha256: &str) -> anyhow::Result<BlobStream> {
-        use tokio::io::AsyncReadExt;
+        self.stream_range(sha256, 0, u64::MAX).await
+    }
+
+    async fn stream_range(&self, sha256: &str, from: u64, to: u64) -> anyhow::Result<BlobStream> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
         check_hex(sha256)?;
-        let file = tokio::fs::File::open(self.path(sha256)).await?;
+        let mut file = tokio::fs::File::open(self.path(sha256)).await?;
+        file.seek(std::io::SeekFrom::Start(from)).await?;
+        let left = to.saturating_sub(from);
         Ok(Box::pin(futures::stream::unfold(
-            Some(file),
-            |file| async move {
-                let mut file = file?;
-                let mut buf = vec![0u8; CHUNK];
+            Some((file, left)),
+            |state| async move {
+                let (mut file, left) = state?;
+                let mut buf = vec![0u8; left.min(CHUNK as u64) as usize];
                 match file.read(&mut buf).await {
                     Ok(0) => None,
                     Ok(n) => {
                         buf.truncate(n);
-                        Some((Ok(buf), Some(file)))
+                        Some((Ok(buf), Some((file, left - n as u64))))
                     }
                     Err(e) => Some((Err(e.into()), None)),
                 }
@@ -212,15 +227,19 @@ impl BlobStore for S3BlobStore {
         }
     }
 
+    async fn stream(&self, sha256: &str) -> anyhow::Result<BlobStream> {
+        self.stream_range(sha256, 0, u64::MAX).await
+    }
+
     /// One ranged read of at most [`CHUNK`] bytes per chunk, made only when the reader asks for
     /// the chunk. A slow reader holds no request open, so the store's request timeout never
     /// depends on how fast the reader reads.
-    async fn stream(&self, sha256: &str) -> anyhow::Result<BlobStream> {
+    async fn stream_range(&self, sha256: &str, from: u64, to: u64) -> anyhow::Result<BlobStream> {
         check_hex(sha256)?;
         let path = self.path(sha256);
-        let size = self.store.head(&path).await?.size;
+        let size = self.store.head(&path).await?.size.min(to);
         let store = self.store.clone();
-        Ok(Box::pin(futures::stream::unfold(0u64, move |at| {
+        Ok(Box::pin(futures::stream::unfold(from, move |at| {
             let store = store.clone();
             let path = path.clone();
             async move {
@@ -237,6 +256,12 @@ impl BlobStore for S3BlobStore {
         })))
     }
 }
+
+/// The error [`checked`] ends a stream with when its bytes are not the object it names, as
+/// opposed to a store that could not be read.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct WrongBytes(String);
 
 /// `inner`, checked as it passes: it must hold exactly `bytes` bytes that hash to `sha256`. One
 /// chunk is held back until the next arrives, and the last one until the whole has been checked,
@@ -270,12 +295,11 @@ pub fn checked(inner: BlobStream, sha256: String, bytes: u64) -> BlobStream {
                     st.total += chunk.len() as u64;
                     if st.total > st.bytes {
                         st.done = true;
-                        let e = anyhow::anyhow!(
+                        let e = WrongBytes(format!(
                             "object {} holds more than {} bytes",
-                            st.sha256,
-                            st.bytes
-                        );
-                        return Some((Err(e), st));
+                            st.sha256, st.bytes
+                        ));
+                        return Some((Err(e.into()), st));
                     }
                     st.hasher.update(&chunk);
                     if chunk.is_empty() {
@@ -293,13 +317,11 @@ pub fn checked(inner: BlobStream, sha256: String, bytes: u64) -> BlobStream {
                     st.done = true;
                     let got = hex::encode(std::mem::take(&mut st.hasher).finalize());
                     if st.total != st.bytes || got != st.sha256 {
-                        let e = anyhow::anyhow!(
+                        let e = WrongBytes(format!(
                             "object {} is {} bytes hashing to {got}, not the {} bytes recorded",
-                            st.sha256,
-                            st.total,
-                            st.bytes
-                        );
-                        return Some((Err(e), st));
+                            st.sha256, st.total, st.bytes
+                        ));
+                        return Some((Err(e.into()), st));
                     }
                     return st.held.take().map(|last| (Ok(last), st));
                 }
@@ -466,6 +488,51 @@ mod tests {
         assert!(chunks.iter().all(|c| c.len() <= CHUNK));
         assert_eq!(chunks.concat(), bytes);
         assert!(s.stream(&"0".repeat(64)).await.is_err());
+    }
+
+    /// A range streams exactly its bytes, across chunk boundaries and up to the end, from a local
+    /// object, a bucket object and the default of the trait.
+    #[tokio::test]
+    async fn a_range_streams_exactly_its_bytes() {
+        struct Whole(Vec<u8>);
+        #[async_trait]
+        impl BlobStore for Whole {
+            async fn put(&self, _: Vec<u8>) -> anyhow::Result<String> {
+                anyhow::bail!("read only")
+            }
+            async fn get(&self, _: &str) -> anyhow::Result<Vec<u8>> {
+                Ok(self.0.clone())
+            }
+            async fn exists(&self, _: &str) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let bytes: Vec<u8> = (0..(CHUNK * 2 + 9)).map(|i| (i % 249) as u8).collect();
+        let len = bytes.len() as u64;
+        let local = LocalBlobStore::new(dir.path());
+        let bucket = S3BlobStore::on(Arc::new(object_store::memory::InMemory::new()), "b");
+        let sha = local.put(bytes.clone()).await.unwrap();
+        bucket.put(bytes.clone()).await.unwrap();
+        let whole = Whole(bytes.clone());
+        // The default reads the object whole, so only the others stream in chunks.
+        let stores: [(&dyn BlobStore, bool); 3] =
+            [(&local, true), (&bucket, true), (&whole, false)];
+        for (s, chunked) in stores {
+            for (from, to) in [
+                (0, 1),
+                (CHUNK as u64 - 3, CHUNK as u64 + 4),
+                (5, len),
+                (len - 2, u64::MAX),
+                (len, len + 10),
+            ] {
+                let (chunks, err) = collect(s.stream_range(&sha, from, to).await.unwrap()).await;
+                assert_eq!(err, None);
+                assert!(!chunked || chunks.iter().all(|c| c.len() <= CHUNK));
+                let want = &bytes[from.min(len) as usize..to.min(len) as usize];
+                assert_eq!(chunks.concat(), want, "bytes {from}..{to}");
+            }
+        }
     }
 
     /// An object in a bucket streams as ranged reads of at most 256 KiB, each made when the

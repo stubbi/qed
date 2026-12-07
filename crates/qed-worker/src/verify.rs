@@ -297,6 +297,14 @@ async fn run_created(
             None
         }
     };
+    // A run of inputs QED already gave a verdict (a sweep's sample, an environment sweep, another
+    // attempt) re-checks QED's own build of them, so it builds every module from source and
+    // reuses none, not even its own earlier run's (ADR 0023). When that cannot be read, the run
+    // builds.
+    let rechecks = registry::has_verdict(&app.pool, input)
+        .await
+        .inspect_err(|error| tracing::warn!(run = %run_id, %error, "could not tell whether the run re-checks a verdict; building every module"))
+        .unwrap_or(true);
     let ctx = Context {
         env,
         reference,
@@ -312,6 +320,7 @@ async fn run_created(
         limits: Default::default(),
         modules: module_registry
             .as_ref()
+            .filter(|_| !rechecks)
             .map(|r| r as &dyn qed_verify::reuse::ModuleRegistry),
     };
     let started = std::time::Instant::now();
@@ -359,7 +368,7 @@ async fn run_created(
     }
     tx.commit().await?;
     crate::metrics::run_finished(att.claim.result.as_str(), started.elapsed().as_secs_f64());
-    crate::modules::count_outcomes(att, module_registry.as_ref());
+    crate::modules::count_outcomes(att, module_registry.as_ref(), rechecks);
     tracing::info!(candidate = %external_id, run = %run_id, result = att.claim.result.as_str(), seq = recorded.log_entry.seq,
         attestation = %att.attestation_sha256, "recorded");
     // Only now, with the verdict recorded and the job done, the compiled modules a later run may
@@ -374,10 +383,6 @@ async fn run_created(
     }
     Ok(())
 }
-
-/// The longest storing and recording a run's compiled modules may take, after its verdict is
-/// recorded. What is not done by then is left out: a later run builds those modules again.
-pub const REUSE_BUDGET: Duration = Duration::from_secs(120);
 
 /// A run's work directory, removed when the run is over, on every path out of it.
 struct WorkDir(PathBuf);
@@ -400,42 +405,64 @@ impl Drop for WorkDir {
     }
 }
 
-/// Store the modules a run built and record them, in a transaction of their own, after the
-/// verification they come from is recorded, within [`REUSE_BUDGET`]. Returns how many were added;
-/// a failure is logged and adds none.
+/// Store each module a run built and record it, one module at a time, each in a transaction of
+/// its own, after the verification they come from is recorded. Storing takes at most
+/// `QED_MODULE_CACHE_SECS` in all; what is recorded by then stays, and the rest is left out. Only
+/// the uploads are timed: a transaction is never dropped part way, since sqlx can hand such a
+/// connection back to the pool inside its transaction. Returns how many records were added; a
+/// failure is logged and adds none.
 async fn record_reusable(
     app: &App,
     work: &Path,
     verification: Uuid,
     att: &qed_core::attestation::Attestation,
 ) -> u64 {
-    let result = tokio::time::timeout(REUSE_BUDGET, async {
-        let stored = reuse::store_built(app.blobs.as_ref(), work, att).await;
-        if stored.is_empty() {
-            return Ok(0);
+    let budget = Duration::from_secs(app.config.module_cache_secs);
+    let deadline = tokio::time::Instant::now() + budget;
+    let status = qed_core::module::status(att);
+    let mut added = 0;
+    for built in reuse::recordable_files(work, att) {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            tracing::warn!(%verification, recorded = added, "storing the run's compiled modules took longer than {} s; the rest are left out", budget.as_secs());
+            break;
         }
-        let modules = crate::modules::new_modules(&stored);
-        let mut tx = app.pool.begin().await?;
-        let n = qed_core::db::modules::record(
-            &mut tx,
-            verification,
-            qed_core::module::status(att),
-            &modules,
-        )
-        .await?;
-        tx.commit().await?;
-        Ok::<u64, anyhow::Error>(n)
-    })
-    .await;
-    match result {
-        Ok(Ok(n)) => n,
-        Ok(Err(error)) => {
-            tracing::warn!(%verification, %error, "the run's compiled modules could not be recorded");
-            0
-        }
-        Err(_) => {
-            tracing::warn!(%verification, "storing the run's compiled modules took longer than {} s; left out", REUSE_BUDGET.as_secs());
-            0
+        let module = built.module.inputs.module.clone();
+        let timeout = left.min(reuse::STORE_TIMEOUT);
+        let Some(stored) = reuse::store(app.blobs.as_ref(), built, timeout).await else {
+            continue;
+        };
+        match record_one(app, verification, status, &stored).await {
+            Ok(n) => added += n,
+            Err(error) => {
+                tracing::warn!(%verification, module, %error, "a compiled module could not be recorded");
+            }
         }
     }
+    added
+}
+
+/// Record one stored module in a transaction of its own. A key whose records hold other bytes
+/// is reported: QED's builds are meant to be reproducible, and a re-check that builds a recorded
+/// module again is how that is seen.
+async fn record_one(
+    app: &App,
+    verification: Uuid,
+    status: &str,
+    stored: &reuse::Stored,
+) -> anyhow::Result<u64> {
+    let modules = crate::modules::new_modules(std::slice::from_ref(stored));
+    let mut tx = app.pool.begin().await?;
+    let n = qed_core::db::modules::record(&mut tx, verification, status, &modules).await?;
+    tx.commit().await?;
+    let m = &stored.module;
+    let others = qed_core::db::modules::other_builds(&app.pool, &m.key, &m.compiled_sha256).await?;
+    if !others.is_empty() {
+        tracing::warn!(%verification, key = %m.key, module = %m.inputs.module, built = %m.compiled_sha256,
+            recorded = ?others, "a module built again to other bytes than its record");
+        crate::metrics::module_rebuilt("different");
+    } else if n == 0 {
+        crate::metrics::module_rebuilt("same");
+    }
+    Ok(n)
 }

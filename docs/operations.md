@@ -121,6 +121,7 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_HTTP` | none (off) | `/healthz`, for the kubelet, for example `0.0.0.0:8080` |
 | `QED_METRICS` | none (off) | `/metrics` and `/healthz`, for example `0.0.0.0:9090` |
 | `QED_KEEP_EXPORTS_UP_TO` | 256 MiB | Store exports up to this many bytes in the blob store |
+| `QED_MODULE_CACHE_SECS` | 120 | Seconds a run may spend storing its compiled modules for reuse, after its verdict is recorded |
 | `QED_PISA_URL` | none | PISA client, off when unset; never a verdict source |
 | `QED_VERIFY_NAMESPACE`, `QED_VERIFY_IMAGE`, `QED_VERIFY_RUNTIME_CLASS` | `qed-verify`, none, `gvisor-qed` | Kubernetes executor: where Jobs run, the verifier image by digest, the RuntimeClass |
 | `QED_VERIFY_PULL_SECRET` | none | Optional Secret name for kubelet image pulls from an authenticated registry |
@@ -206,8 +207,9 @@ an evidence table revokes the worker's writes.
 | `qed_log_head_signed_timestamp_seconds` | gauge | |
 | `qed_log_oldest_unsigned_timestamp_seconds` | gauge | |
 | `qed_log_oldest_unanchored_timestamp_seconds` | gauge | 0 when every signed head is anchored in Rekor |
-| `qed_module_reuse_total` | counter | `outcome`: `reused`, `built`, `refused`, `error` (ADR 0023) |
+| `qed_module_reuse_total` | counter | `outcome`: `reused`, `built`, `refused`, `error`, `rebuilt` (a run that re-checks a verdict) (ADR 0023) |
 | `qed_modules_recorded_total` | counter | `visibility` |
+| `qed_module_rebuilds_total` | counter | `bytes`: `same` or `different`. A module built again under a key that has a record; `different` is a build that is not reproducible or a wrong record, and the worker logs its key |
 
 Queue metrics cover cost classes with a positive `QED_CLASSES` slot count. The oldest queued
 job's age starts when it becomes eligible to run. The age is zero when no jobs are ready.

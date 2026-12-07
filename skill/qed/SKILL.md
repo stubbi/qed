@@ -168,7 +168,7 @@ For a record with `polarity: disproof`, say "a disproof of" and quote the negati
 | Tool | Use |
 | --- | --- |
 | `find_statement` | Has this statement been proved already |
-| `find_module`, `get_module` | Has QED compiled and checked this module already, and the record |
+| `find_module`, `get_module` | Has QED compiled this module already, and its module record |
 | `search_theorems` | Find theorems by name or words |
 | `get_theorem` | One theorem with statement, axioms, kernels, environment, runs, uses, used-by, `doi` and `model_reviews` |
 | `list_fields` | Field ids for `search_theorems` |

@@ -741,12 +741,13 @@ pub struct ModuleVerification {
     pub api_url: Option<String>,
 }
 
-/// The answer to "has QED compiled and checked this module already?".
+/// The answer to "has QED compiled this module already?".
 #[derive(Serialize, JsonSchema)]
 pub struct ModuleMatch {
     /// One sentence that answers the question.
     pub answer: String,
-    /// The module's key: the record's, or the one the inputs make when lean_sha256 was given.
+    /// The module's key: the record's, or the one the inputs make when both lean_sha256 and
+    /// environment_image were given.
     pub key: Option<String>,
     pub module: Option<ModuleRecord>,
 }

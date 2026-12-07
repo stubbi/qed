@@ -292,3 +292,41 @@ async fn a_lookup_that_cannot_reach_the_database_is_a_miss() {
     pool.close().await;
     assert!(registry.find(&"0".repeat(64)).await.is_none());
 }
+
+/// A lookup the database holds up past the registry's timeout is a miss, and the run goes on to
+/// build the module.
+#[tokio::test]
+async fn a_lookup_that_waits_past_its_timeout_is_a_miss() {
+    let Some(pool) = pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let att = pair(&"a".repeat(64), &"c".repeat(64));
+    let candidate = recorded(&pool, 1, None, &att).await;
+    let key = module::recordable(&att)[0].key.clone();
+    let registry = DbModules::for_candidate(&pool, candidate)
+        .await
+        .unwrap()
+        .with_lookup_timeout(std::time::Duration::from_millis(200));
+    assert!(
+        registry.find(&key).await.is_some(),
+        "found while nothing holds the table"
+    );
+    // Another session holds the table, so the lookup waits.
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("lock table module_records in access exclusive mode")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    assert!(
+        registry.find(&key).await.is_none(),
+        "a miss past the timeout"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the lookup gave up at its timeout, after {:?}",
+        started.elapsed()
+    );
+    holder.rollback().await.unwrap();
+}
