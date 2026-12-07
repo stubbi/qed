@@ -1,5 +1,9 @@
 # Build a separately versioned dependency environment only when requested on
 # reviewed main. No PR code or caller-provided recipe enters this workflow.
+# The build is split across the jobs of this one run (ADR 0020): the base, then
+# the problem modules in parallel shards, then one job that checks the whole
+# build and alone may push and sign. Jobs pass files only through this run's own
+# artifacts; every build step runs offline in the signed verifier.
 name: Library images
 
 on:
@@ -21,18 +25,23 @@ concurrency:
   group: qed-library-images
   cancel-in-progress: false
 
+env:
+  # The shards of the problem modules. The matrix of `fc` lists 0 to SHARDS - 1.
+  SHARDS: 6
+
 jobs:
-  publish:
+  mathlib:
+    name: base (fetch, Mathlib and the shared libraries)
     if: github.ref == 'refs/heads/main' && github.repository == 'stubbi/qed' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     permissions:
       contents: read
-      actions: read
-      pull-requests: read
-      deployments: read
-      packages: write
-      id-token: write
+      actions: read # the gate reads CI runs
+      pull-requests: read # and the pull request that merged the commit
+      deployments: read # and the last release
+    outputs:
+      publish: ${{ steps.gate.outputs.publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,6 +63,7 @@ jobs:
             deploy/environments/**
             .github/workflows/library-images.yaml
             scripts/build-library-image.sh
+            scripts/library-shards.py
             scripts/sign-library-image.sh
         run: scripts/check-merged-pr.sh "$SHA"
 
@@ -61,25 +71,120 @@ jobs:
         if: steps.gate.outputs.publish == 'true'
         run: scripts/free-runner-disk.sh
 
-      - name: Install pinned build and signing tools
+      - name: Install pinned Cosign
         if: steps.gate.outputs.publish == 'true'
+        run: scripts/install-ci-tools.sh cosign
+
+      - name: Fetch the pinned sources and build the base offline
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          ID: ${{ inputs.environment_id }}
+          VERIFY_IMAGE: ${{ inputs.verify_image }}
+          SHA: ${{ github.sha }}
+        run: scripts/build-library-image.sh base "$ID" "$VERIFY_IMAGE" "$SHA" "$SHARDS"
+
+      - name: Hand the base to the shards of this run
+        if: steps.gate.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workspace
+          path: ${{ runner.temp }}/library/workspace.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  fc:
+    name: shard ${{ matrix.shard }} of the problem modules
+    needs: mathlib
+    if: github.ref == 'refs/heads/main' && github.repository == 'stubbi/qed' && github.event_name == 'workflow_dispatch' && needs.mathlib.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Make room for the base
+        run: scripts/free-runner-disk.sh
+
+      - name: Install pinned Cosign
+        run: scripts/install-ci-tools.sh cosign
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: workspace
+          path: ${{ runner.temp }}/library
+
+      - name: Build this shard offline
+        env:
+          ID: ${{ inputs.environment_id }}
+          VERIFY_IMAGE: ${{ inputs.verify_image }}
+          SHA: ${{ github.sha }}
+          SHARD: ${{ matrix.shard }}
+        run: scripts/build-library-image.sh shard "$ID" "$VERIFY_IMAGE" "$SHA" "$SHARDS" "$SHARD"
+
+      - name: Hand this shard's outputs to the publish job of this run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/library/shard-${{ matrix.shard }}.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    name: check the whole build, publish and sign
+    needs: [mathlib, fc]
+    if: github.ref == 'refs/heads/main' && github.repository == 'stubbi/qed' && github.event_name == 'workflow_dispatch' && needs.mathlib.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Make room for the library and its image
+        run: scripts/free-runner-disk.sh
+
+      - name: Install pinned build and signing tools
         run: scripts/install-ci-tools.sh buildx cosign syft
 
       - name: Log in to ghcr.io
-        if: steps.gate.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
 
-      - name: Build from pinned source, publish and sign the library
-        if: steps.gate.outputs.publish == 'true'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: workspace
+          path: ${{ runner.temp }}/library
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: shard-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/library/shards
+
+      - name: Check the union of the shards, publish and sign the library
         env:
           ID: ${{ inputs.environment_id }}
           VERIFY_IMAGE: ${{ inputs.verify_image }}
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          digest="$(scripts/build-library-image.sh "$ID" "$VERIFY_IMAGE" "$SHA")"
+          digest="$(scripts/build-library-image.sh publish "$ID" "$VERIFY_IMAGE" "$SHA" "$SHARDS")"
           ref="ghcr.io/stubbi/qed-env@$digest"
           scripts/sign-library-image.sh "$ref" "$SHA"
-          printf 'Environment: %s\n\nSigned library image: %s\n\nVerifier base: %s\n' "$ID" "$ref" "$VERIFY_IMAGE" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Environment: %s\n\nSigned library image: %s\n\nVerifier base: %s\n\nShards: %s\n' "$ID" "$ref" "$VERIFY_IMAGE" "$SHARDS" >> "$GITHUB_STEP_SUMMARY"

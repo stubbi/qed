@@ -17,3 +17,8 @@ export npm_config_cache=/tmp/qed-widget-npm-cache
 export npm_config_audit=false
 export npm_config_fund=false
 WIDGET_LOCK_SHA256=3850e21b0823d6200db6da336ce1bd17a463db97ce314585ae47ed81a7327a7d
+# The base job builds these default targets, which hold Mathlib's import closure. The modules
+# under SHARD_DIR, the remaining default target, import only the base and each other; they
+# build in parallel shards (ADR 0020).
+BASE_TARGETS="FormalConjecturesForMathlib FormalConjecturesUtil"
+SHARD_DIR=FormalConjectures

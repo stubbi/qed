@@ -21,6 +21,10 @@ GATE = "scripts/check-merged-pr.sh"
 SIGN = "scripts/sign-image.sh"
 PRODUCTION = "scripts/check-production.sh"
 RELEASE = "scripts/release-images.sh"
+LIBRARY = ".github/workflows/library-images.yaml"
+LIBRARY_BUILD = "scripts/build-library-image.sh"
+SHARDS_TOOL = "scripts/library-shards.py"
+RECIPE_BUILD = "deploy/environments/v4.33.1-fc-9097e2f9/build.sh"
 REQUIRED = '\'["rust", "pipeline", "image (web)", "image (worker)", "image (verify)"]\''
 FEWER = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
 
@@ -210,6 +214,31 @@ MUTATIONS = [
      "    echo green\n  else\n    echo pending", "    echo green\n  else\n    echo green", "test_merge_train"),
     ("the merge train merges with a failed check", "scripts/merge-train.sh",
      '    completed/*) bad+=("$name") ;;\n', "", "test_merge_train"),
+    # Library images (ADR 0020)
+    ("a library shard hands on outputs of another shard's modules", SHARDS_TOOL,
+     'if owner is None or owner[0] not in mine:\n                fail(f"{path} is not an output',
+     'if owner is None:\n                fail(f"{path} is not an output', "test_library_shards"),
+    ("the library union takes a file from two shards", SHARDS_TOOL, "    if relative in owners:\n", "    if False:\n",
+     "test_library_shards"),
+    ("modules that import each other land in different shards", SHARDS_TOOL, "                    parent[b] = a\n",
+     "                    pass\n", "test_library_shards"),
+    ("a library shard changes what the base built", SHARDS_TOOL, "if not stat.S_ISDIR(new[0]) and old != new:",
+     "if False:", "test_library_shards"),
+    ("the library base builds with the network", LIBRARY_BUILD, 'in_verifier --network=none "${node[@]}"',
+     'in_verifier "${node[@]}"', "test_library_recipe"),
+    ("the library's final check builds what the shards left out", RECIPE_BUILD,
+     "    lake --no-cache --no-build build\n    snapshot()", "    snapshot()", "test_library_recipe"),
+    ("a library shard job can push packages", LIBRARY,
+     "    permissions:\n      contents: read\n    strategy:",
+     "    permissions:\n      contents: read\n      packages: write\n    strategy:", "test_pipeline"),
+    ("the library publishes before every shard passed", LIBRARY, "needs: [mathlib, fc]", "needs: [mathlib]",
+     "test_pipeline"),
+    ("the library matrix leaves out a shard", LIBRARY, "shard: [0, 1, 2, 3, 4, 5]", "shard: [0, 1, 2, 3, 4]",
+     "test_pipeline"),
+    ("a library shard reads the base of another run", LIBRARY,
+     "          name: workspace\n          path: ${{ runner.temp }}/library\n\n      - name: Build this shard",
+     "          name: workspace\n          path: ${{ runner.temp }}/library\n          run-id: '1'\n\n      - name: Build this shard",
+     "test_pipeline"),
     # Production check
     ("the production check never fails", PRODUCTION, '  say "FAIL: $*"\n  exit 1', '  say "FAIL: $*"\n  exit 0',
      "test_check_production"),
