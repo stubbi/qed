@@ -78,11 +78,37 @@ out="$(confined --tmpfs /tmp --env HOME=/tmp --entrypoint /bin/sh "$ref" -c "$ch
 [[ "$out" == *toolchains ]] || fail "the toolchain check in $ref ended early: $out"
 echo "ok: $ref has /bin/sh, git and both Lean toolchains with their kernels, exporters and module checkers"
 
+# The verifications below are independent, and each kernel uses one core: they run side by side,
+# at most one per core, the slowest first. Each is judged once all have finished, in a fixed order,
+# with its log.
+spec="$(mktemp -d)"
+trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$spec"' EXIT
+parallel="${SMOKE_JOBS:-$(nproc)}"
+[[ "$parallel" =~ ^[1-9][0-9]*$ ]] || fail "SMOKE_JOBS is '$parallel', not a positive number"
+runs=()
+
+# Starts `confined <arguments>` as the run <case>, writing its output, log and exit status to $spec.
+start() {
+  local case="$1"
+  shift
+  while (($(jobs -rp | wc -l) >= parallel)); do wait -n || true; done
+  (
+    status=0
+    confined "$@" >"$spec/$case.out" 2>"$spec/$case.log" || status=$?
+    echo "$status" >"$spec/$case.status"
+  ) &
+  runs+=("$case")
+}
+
+# Prints the log of <case> and succeeds when the run exited 0.
+finished() {
+  cat "$spec/$1.log" >&2
+  [[ "$(cat "$spec/$1.status")" == 0 ]]
+}
+
 # One verification in each core environment the image carries, as a step pod's user with a
 # read-only root: the corpus's good pair must pass. This also reads the environment files and
 # reference tables the worker loads from the image.
-spec="$(mktemp -d)"
-trap 'rm -rf "$spec"' EXIT
 good=crates/qed-verify/tests/fixtures/good
 jq -n --rawfile statement "$good/Statement.lean" --rawfile proof "$good/Proof.lean" '{
   kind: "pair", source: "smoke", external_id: "good",
@@ -91,13 +117,6 @@ jq -n --rawfile statement "$good/Statement.lean" --rawfile proof "$good/Proof.le
   target: "QED.Statement.main", target_module: "QedStatement",
   candidates: ["QED.solution", "QED.disproof"], style: "statement"}' >"$spec/pair.json"
 chmod -R a+rX "$spec"
-for env in v4.36.0-core v4.33.1-core; do
-  out="$(confined --tmpfs /tmp:rw,exec,size=4g --env HOME=/tmp --volume "$spec:/spec:ro" "$ref" \
-    run --env "/opt/qed/environments/env-$env.json" --spec /spec/pair.json --out /tmp/a.json \
-    --blobs /tmp/blobs --work /tmp/run --sandbox none)" || fail "the good pair did not pass in $env: $out"
-  [[ "$out" == pass\ * ]] || fail "the good pair did not pass in $env: $out"
-  echo "ok: the good pair passes in $env"
-done
 
 # A directory-scoped project can contain a challenge and solution that declare the
 # same theorem. Exercise the real kernels, export ownership and final comparison.
@@ -126,13 +145,46 @@ for env in v4.36.0-core v4.33.1-core; do
       '{kind:"project", source:"smoke", external_id:"project", $repo, $commit, $path,
         comparators: (if $case_name == "accepted" then ["comparator.json","second.json"] else [] end)}' >"$spec/$file"
     chmod -R a+rX "$repo" "$spec/$file"
-    # The image shell expands the profile and spec arguments.
-    # shellcheck disable=SC2016
-    out="$(confined --tmpfs /tmp:rw,exec,size=4g --env HOME=/tmp --volume "$spec:/spec:ro" \
-      --entrypoint /bin/sh "$ref" -c '
-        qed-verify run --env "/opt/qed/environments/env-$1.json" --spec "/spec/$2" \
-          --out /tmp/a.json --blobs /tmp/blobs --work /tmp/run --sandbox none >&2
-        cat /tmp/a.json' smoke "$env" "$file")" || fail "no project attestation for $env $case_name"
+  done
+done
+
+pair() {
+  start "pair-$1" --tmpfs /tmp:rw,exec,size=4g --env HOME=/tmp --volume "$spec:/spec:ro" "$ref" \
+    run --env "/opt/qed/environments/env-$1.json" --spec /spec/pair.json --out /tmp/a.json \
+    --blobs /tmp/blobs --work /tmp/run --sandbox none
+}
+project() {
+  # The image shell expands the profile and spec arguments.
+  # shellcheck disable=SC2016
+  start "project-$1-$2" --tmpfs /tmp:rw,exec,size=4g --env HOME=/tmp --volume "$spec:/spec:ro" \
+    --entrypoint /bin/sh "$ref" -c '
+      qed-verify run --env "/opt/qed/environments/env-$1.json" --spec "/spec/$2" \
+        --out /tmp/a.json --blobs /tmp/blobs --work /tmp/run --sandbox none >&2
+      cat /tmp/a.json' smoke "$1" "$1-$2.json"
+}
+# The kernels of v4.33.1 replay all of Init: those runs take minutes, the others seconds.
+project v4.33.1-core accepted
+project v4.33.1-core weaker
+pair v4.33.1-core
+project v4.36.0-core accepted
+project v4.36.0-core weaker
+pair v4.36.0-core
+project v4.33.1-core linked
+project v4.36.0-core linked
+wait
+[[ "${#runs[@]}" == 8 ]] || fail "started ${#runs[@]} verifications, not 8"
+
+for env in v4.36.0-core v4.33.1-core; do
+  out="$(cat "$spec/pair-$env.out")"
+  finished "pair-$env" || fail "the good pair did not pass in $env: $out"
+  [[ "$out" == pass\ * ]] || fail "the good pair did not pass in $env: $out"
+  echo "ok: the good pair passes in $env"
+done
+
+for env in v4.36.0-core v4.33.1-core; do
+  for case_name in accepted weaker linked; do
+    finished "project-$env-$case_name" || fail "no project attestation for $env $case_name"
+    out="$(cat "$spec/project-$env-$case_name.out")"
     case "$case_name" in
     accepted)
       jq -e '.claim.result == "pass" and (.claim.comparisons | length == 2) and

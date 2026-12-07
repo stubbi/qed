@@ -126,6 +126,15 @@ MUTATIONS = [
     ("the hand-off runs after a failed publish", IMAGES,
      "if: github.ref == 'refs/heads/main' && needs.publish.outputs.digests != ''",
      "if: github.ref == 'refs/heads/main' && always()", "test_pipeline"),
+    # The verify image's smoke test
+    ("the smoke test judges verifications before they end", "scripts/smoke-image.sh",
+     "project v4.36.0-core linked\nwait\n", "project v4.36.0-core linked\n", "test_smoke_image"),
+    ("the smoke test ignores a failed verification", "scripts/smoke-image.sh",
+     '  [[ "$(cat "$spec/$1.status")" == 0 ]]\n', "  true\n", "test_smoke_image"),
+    ("the smoke test starts every verification at once", "scripts/smoke-image.sh",
+     "  while (($(jobs -rp | wc -l) >= parallel)); do wait -n || true; done\n", "", "test_smoke_image"),
+    ("the smoke test runs one verification at a time", "scripts/smoke-image.sh",
+     'parallel="${SMOKE_JOBS:-$(nproc)}"', 'parallel=1', "test_smoke_image"),
     # What CI tested
     ("the gate forgets a CI job", IMAGES, f"REQUIRED_JOBS: {REQUIRED}", f"REQUIRED_JOBS: {FEWER}", "test_pipeline"),
     ("the merge train forgets a CI job", TRAIN, f"REQUIRED_JOBS: {REQUIRED}", f"REQUIRED_JOBS: {FEWER}",
@@ -180,6 +189,10 @@ def copy():
     for crate in ("qed-core", "qed-source", "qed-verify"):
         (scratch / "crates" / crate).mkdir(parents=True)
         shutil.copy(ROOT / "crates" / crate / "Cargo.toml", scratch / "crates" / crate / "Cargo.toml")
+    # The verify image's smoke test reads these.
+    fixtures = Path("crates/qed-verify/tests/fixtures")
+    for name in ("good", "projects"):
+        shutil.copytree(ROOT / fixtures / name, scratch / fixtures / name)
     return scratch
 
 
