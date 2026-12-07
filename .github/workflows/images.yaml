@@ -49,13 +49,16 @@ env:
   # The verify image's own inputs. Every attestation names its digest, so a release publishes it
   # only when one of these changed since the last successful release (scripts/release-images.sh,
   # docs/decisions/0007-verify-image-runtime.md). The verifier also uses qed-core and qed-source.
+  # qed-verify builds qed-core without its feature `db`, so the database code and the migrations
+  # it embeds are not inputs (docs/deployment.md, "Verifier inputs").
   VERIFY_PATHS: |
     Cargo.toml
     Cargo.lock
     crates/qed-core/**
+    !crates/qed-core/src/db/**
+    !crates/qed-core/src/read/**
     crates/qed-source/**
     crates/qed-verify/**
-    migrations/**
     deploy/verify/**
     deploy/lean/**
     .dockerignore

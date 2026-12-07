@@ -20,11 +20,17 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sqlx.workspace = true
+sqlx = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+# The database code: `db`, `read` and the migrations they embed. qed-verify builds without it, so
+# a change to them does not make a new verify image (VERIFY_PATHS in the Images workflow).
+[features]
+default = ["db"]
+db = ["dep:sqlx"]
 
 [dev-dependencies]
 libc.workspace = true

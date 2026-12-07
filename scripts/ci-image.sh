@@ -18,6 +18,15 @@ if [[ "$base" =~ ^[0-9a-f]{40}$ && "$head" =~ ^[0-9a-f]{40}$ ]] &&
     '$required - [.[] | select(.conclusion == "success") | .name] | length == 0' <<<"$jobs" >/dev/null; then
   scope="$(python3 "$root/scripts/web-change.py" "$base" "$head")"
   if [[ "$scope" == docs || ("$scope" == web && "$image" != web) ]]; then build=false; fi
+  # The verify image has inputs of its own (VERIFY_PATHS). When none changed, it is the image the
+  # ancestor tested, and Images does not publish a new one either.
+  if [[ "$build" == true && "$image" == verify && -n "${VERIFY_PATHS:-}" ]]; then
+    # shellcheck source=scripts/paths.sh
+    source "$root/scripts/paths.sh"
+    status=0
+    paths_changed "$VERIFY_PATHS" "$base" "$head" || status=$?
+    if ((status == 1)); then build=false; scope="$scope, no verify input changed"; fi
+  fi
 fi
 printf 'build=%s\n' "$build" >>"${GITHUB_OUTPUT:?set GITHUB_OUTPUT}"
 echo "$image: build=$build, input scope=$scope, ancestor baseline=$base"

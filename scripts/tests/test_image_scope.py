@@ -6,6 +6,8 @@ import yaml
 
 from support import ROOT, REQUIRED_JOBS, Scratch, jobs, workflow_run
 
+CI_VERIFY_PATHS = yaml.safe_load((ROOT / ".github/workflows/ci.yaml").read_text())["env"]["VERIFY_PATHS"]
+
 
 class Scope(unittest.TestCase):
     def setUp(self):
@@ -74,8 +76,8 @@ class CiImages(unittest.TestCase):
         run.update(head_branch="main", path=".github/workflows/ci.yaml")
         self.s.state = {"runs": [run], "jobs": {"11": jobs()}}
 
-    def needs(self, image="verify", base=None):
-        r = self.s.run("ci-image.sh", image, self.head, base or self.base)
+    def needs(self, image="verify", base=None, env=None):
+        r = self.s.run("ci-image.sh", image, self.head, base or self.base, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         return self.s.output.read_text()
 
@@ -120,6 +122,36 @@ class CiImages(unittest.TestCase):
     def test_web_manifest_changes_still_build_worker_after_a_green_base(self):
         self.head = self.s.commit({"crates/qed-web/Cargo.toml": "changed features"})
         self.assertEqual(self.needs("worker"), "build=true\n")
+
+    def test_database_code_alone_rebuilds_web_and_worker_but_not_the_verifier(self):
+        paths = {"VERIFY_PATHS": CI_VERIFY_PATHS}
+        for path in ("crates/qed-core/src/db/accounts.rs", "crates/qed-core/src/read/explore.rs",
+                     "migrations/0042_follows.sql", "crates/qed-core/src/db/README.md"):
+            with self.subTest(path=path):
+                self.s.git("checkout", "--detach", self.base)
+                self.head = self.s.commit({path: "changed"})
+                self.assertEqual(self.needs("verify", env=paths), "build=false\n")
+                self.assertEqual(self.needs("worker", env=paths), "build=true\n")
+                self.assertEqual(self.needs("web", env=paths), "build=true\n")
+
+    def test_code_the_verifier_compiles_rebuilds_it(self):
+        paths = {"VERIFY_PATHS": CI_VERIFY_PATHS}
+        for path in ("crates/qed-core/src/run.rs", "crates/qed-core/src/lib.rs", "crates/qed-core/Cargo.toml",
+                     "crates/qed-source/src/lib.rs", "crates/qed-verify/src/main.rs", "Cargo.lock",
+                     "deploy/lean/build.sh", "deploy/verify/Dockerfile", "scripts/build-image.sh"):
+            with self.subTest(path=path):
+                self.s.git("checkout", "--detach", self.base)
+                self.head = self.s.commit({"crates/qed-core/src/db/accounts.rs": "changed", path: "changed"})
+                self.assertEqual(self.needs("verify", env=paths), "build=true\n")
+
+    def test_without_its_inputs_the_verifier_is_rebuilt_for_any_shared_change(self):
+        self.head = self.s.commit({"crates/qed-core/src/db/accounts.rs": "changed"})
+        self.assertEqual(self.needs("verify"), "build=true\n")
+
+    def test_the_verifier_is_rebuilt_without_a_green_baseline_even_when_its_inputs_did_not_change(self):
+        self.head = self.s.commit({"crates/qed-core/src/db/accounts.rs": "changed"})
+        self.s.state["jobs"]["11"] = jobs({"image (verify)": "skipped"})
+        self.assertEqual(self.needs("verify", env={"VERIFY_PATHS": CI_VERIFY_PATHS}), "build=true\n")
 
     def test_unknown_image_is_rejected(self):
         r = self.s.run("ci-image.sh", "typo", self.head, self.base)

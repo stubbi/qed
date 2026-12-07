@@ -65,6 +65,18 @@ MUTATIONS = [
      "          for name in $RELEASE_IMAGES; do\n", "          for name in $IMAGES; do\n", "test_pipeline"),
     ("the verifier's inputs leave out its own crate", IMAGES, "    crates/qed-verify/**\n", "", "test_pipeline"),
     ("the verifier's inputs leave out the source crate", IMAGES, "    crates/qed-source/**\n", "", "test_pipeline"),
+    ("the verifier's inputs leave out code it compiles", IMAGES,
+     "    !crates/qed-core/src/read/**\n", "    !crates/qed-core/src/read/**\n    !crates/qed-core/src/run.rs\n",
+     "test_pipeline"),
+    ("the verifier builds with the database code its inputs leave out", "crates/qed-verify/Cargo.toml",
+     'default-features = false', 'default-features = true', "test_pipeline"),
+    ("the database code compiles without its feature", "crates/qed-core/src/lib.rs",
+     '#[cfg(feature = "db")]\npub mod read;', 'pub mod read;', "test_pipeline"),
+    ("CI and Images read different verify inputs", CI, "    crates/qed-verify/**\n", "", "test_pipeline"),
+    ("CI reuses the worker image when only the verifier's inputs are unchanged", "scripts/ci-image.sh",
+     '"$build" == true && "$image" == verify &&', '"$build" == true &&', "test_image_scope"),
+    ("CI reuses the verify image when its inputs changed", "scripts/ci-image.sh",
+     "if ((status == 1)); then build=false;", "if ((status <= 1)); then build=false;", "test_image_scope"),
     ("the choice of images ignores the verifier's inputs", RELEASE,
      'if [[ -n "$since" && -n "${!inputs:-}" ]]; then', "if false; then", "test_release_images"),
     ("the choice of images compares with a failed release", RELEASE,
@@ -215,6 +227,8 @@ def copy():
     for crate in ("qed-core", "qed-source", "qed-verify"):
         (scratch / "crates" / crate).mkdir(parents=True)
         shutil.copy(ROOT / "crates" / crate / "Cargo.toml", scratch / "crates" / crate / "Cargo.toml")
+    # Which qed-core modules the verifier builds without.
+    shutil.copytree(ROOT / "crates" / "qed-core" / "src", scratch / "crates" / "qed-core" / "src")
     # The verify image's smoke test reads these.
     fixtures = Path("crates/qed-verify/tests/fixtures")
     for name in ("good", "projects"):

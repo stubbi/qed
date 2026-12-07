@@ -22,6 +22,21 @@ env:
   # The compiler of deploy/*/Dockerfile, so CI tests what the images build.
   RUST_VERSION: 1.100.1
   CARGO_TERM_COLOR: always
+  # The verify image's own inputs, the same list as in images.yaml. A pull request that changes
+  # none of them reuses the verify image check of a green main ancestor (scripts/ci-image.sh).
+  VERIFY_PATHS: |
+    Cargo.toml
+    Cargo.lock
+    crates/qed-core/**
+    !crates/qed-core/src/db/**
+    !crates/qed-core/src/read/**
+    crates/qed-source/**
+    crates/qed-verify/**
+    deploy/verify/**
+    deploy/lean/**
+    .dockerignore
+    scripts/build-image.sh
+    !**/*.md
 
 jobs:
   rust:
