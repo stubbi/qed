@@ -13,8 +13,10 @@ batch benchmark (ADR 0017) to run now, not after that build.
 ## Decision
 
 Add the recipe `v4.33.1-fc-9097e2f9-mlcache`. Its fetch step takes Mathlib and its packages from
-Mathlib's published build cache (`lake exe cache get`) at the pinned Mathlib commit, then builds
-Formal Conjectures from source with network on. Its offline build step only checks that
+Mathlib's published build cache (`lake exe cache get`) at the pinned Mathlib commit, then builds from
+source, with network on, the Formal Conjectures modules its `targets.txt` lists: the shared
+libraries and the four problems the first benchmark cohort imports. A run that imports another
+problem fails in this environment; the source-built one has them all. Its offline build step only checks that
 `lake --no-build build` has nothing left to do and writes `library.json`. The image is built,
 published and signed by the same `Library images` workflow.
 

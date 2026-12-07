@@ -22,9 +22,12 @@ test "$expected" = "$actual"
 while read -r name rev; do
     test "$(git -C ".lake/packages/$name" rev-parse HEAD)" = "$rev"
 done < /recipe/pins.tsv
-# Mathlib's build cache for the pinned Mathlib, then the Formal Conjectures
-# libraries from source on top of it. Retry the downloads, which fail now and then.
+# Mathlib's build cache for the pinned Mathlib, then, from source on top of it,
+# the Formal Conjectures modules in targets.txt: the shared libraries and the
+# problems the first benchmark cohort imports (ADR 0020). Retry the downloads,
+# which fail now and then.
 for i in 1 2 3 4; do lake exe cache get && break; test "$i" -lt 4; sleep $((i * 20)); done
-lake build
+# shellcheck disable=SC2046
+lake build $(cat /recipe/targets.txt)
 printf '%s  %s\n' "$MANIFEST_SHA256" lake-manifest.json | sha256sum -c -
 rm -rf "$HOME"

@@ -7,7 +7,8 @@ mkdir -p "$HOME"
 cd "$WORKSPACE"
 printf '%s  %s\n' "$MANIFEST_SHA256" lake-manifest.json "$TOOLCHAIN_SHA256" lean-toolchain "$LAKEFILE_SHA256" lakefile.toml | sha256sum -c -
 test "$(git rev-parse HEAD)" = "$FC_COMMIT"
-lake --no-build build
+# shellcheck disable=SC2046
+lake --no-build build $(cat /recipe/targets.txt)
 lean_hash="$(lean --githash)"
 printf '%s' "$lean_hash" | grep -Eq '^[0-9a-f]{40}$'
 # Use Lake's actual ordered import path, omitting the core toolchain paths
