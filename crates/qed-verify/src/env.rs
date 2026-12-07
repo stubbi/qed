@@ -24,12 +24,12 @@ pub const ROOT_MODULE: &str = "QedRoot";
 pub enum KernelInput {
     /// The NDJSON export: every declaration the checked theorems depend on, library included.
     Export,
-    /// A compiled module, replayed on top of its imports' compiled modules (`leanchecker M`): checks
-    /// the module's own declarations. Used by library environments of toolchains whose own kernels
-    /// read no export (ADR 0021).
+    /// A compiled module, replayed on top of its imports' compiled modules
+    /// (`qed-leanchecker M`): checks the module's own declarations. Used by library environments of
+    /// toolchains whose own kernels read no export (ADR 0021).
     Module,
     /// Every constant Lean's import loads for the run's modules, replayed into an empty environment
-    /// (`leanchecker --fresh QedRoot`, where `QedRoot` imports the run's modules and declares
+    /// (`qed-leanchecker --fresh QedRoot`, where `QedRoot` imports the run's modules and declares
     /// nothing): the environment's library included, so nothing compiled is taken as given.
     Fresh,
 }
@@ -234,7 +234,7 @@ impl Environment {
 
     /// The kernel profile of a library environment built on this core profile (ADR 0021). Each
     /// kernel that replays the whole import closure (`fresh`) replays the run's own modules on top
-    /// of the library's compiled modules instead (`leanchecker M`): the same binary, without
+    /// of the library's compiled modules instead (`qed-leanchecker M`): the same binary, without
     /// `--fresh`, given the run's modules. Fresh replay of a Mathlib closure did not finish within
     /// a step's time limit. The library's modules are taken as given in the run. Other kernels
     /// are kept as they are.
@@ -475,10 +475,10 @@ mod tests {
         assert_eq!(Environment::load(&file).unwrap(), env);
     }
 
-    /// Upstream `leanchecker` and lean4lean list and resolve every `.olean` of the search path before
-    /// they replay a module: about 85 s per module under gVisor with Mathlib's (ADR 0022). The
-    /// replaying kernels must be QED's builds, which look a module up from its own file and
-    /// directory.
+    /// Upstream `leanchecker` and lean4lean list and resolve every `.olean` of the search path
+    /// before they replay a module: more than a minute per module under gVisor with Mathlib's
+    /// (ADR 0022). The replaying kernels must be QED's builds, which look a module up from its own
+    /// file and directory.
     #[test]
     fn module_replay_finds_modules_without_listing_the_search_path() {
         let core: Environment = serde_json::from_str(include_str!(

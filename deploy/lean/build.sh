@@ -66,7 +66,8 @@ root = "QedLeanchecker"
 supportInterpreter = true
 EOF
   cp "$here/replay/QedModules.lean" QedModules.lean
-  # git apply takes no fuzz: a toolchain whose LeanChecker.lean differs stops the build here.
+  # git apply refuses a hunk whose context lines changed: a toolchain that changed the code
+  # around the lookup stops the build here.
   cp "$(lean --print-prefix)/src/lean/LeanChecker.lean" QedLeanchecker.lean
   git apply -p0 "$here/replay/leanchecker.patch"
   checker=qed-leanchecker

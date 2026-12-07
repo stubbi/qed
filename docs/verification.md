@@ -541,7 +541,8 @@ v4.33 and v4.36. A kernel that accepts a foreign export may still be wrong about
   or every module of a project run, on top of their imports' compiled modules. Both run as QED's
   builds, `qed-leanchecker` and `qed-lean4lean`, which find the modules a name covers from that
   name's own file and directory instead of listing and resolving every file of the search path
-  (ADR 0022). Under gVisor the listing took about 85 s of each module's replay.
+  (ADR 0022). Under gVisor the listing took more than a minute of each module's replay in
+  production.
 - **Advisory:** the five v4.36 export kernels that start, and `lake comparator` from v4.36. It
   accepts the corpus's good pair on v4.33.1 exports. Its kernels are v4.36's, so it does not count
   here.

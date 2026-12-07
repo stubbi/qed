@@ -1,6 +1,7 @@
 # 0022: Module replay finds its modules without listing the search path
 
-Status: accepted, 7 Dec 2026. Amends ADR 0021, decision 1 ("the same binary").
+Status: accepted, 7 Dec 2026. Amends ADR 0021, decision 1 ("the same binary"), and ADR 0005: the
+core environment's `fresh` kernels run as the same builds.
 
 ## Context
 
@@ -12,7 +13,9 @@ path of each file against every directory of the search path (`SearchPath.findAl
 `v4.33.1-fc-9097e2f9` (Mathlib, Formal Conjectures and their dependencies) that is about a million
 `readlink` calls before the first declaration is checked.
 
-Natively those calls take about a second. Under gVisor each one is a trap into the sandbox's kernel.
+Natively those calls cost several seconds: the native rows below save 7.6 s and 8.8 s. Under
+gVisor each one is a trap into the sandbox's kernel. Issue #163 measured 121 to 133 s per replayed
+module in production, pod start included.
 Measured on 7 Dec 2026:
 
 | Where | Command | Wall time |
@@ -37,12 +40,17 @@ itself, about 4,400 fixed-address `mmap` calls, took under 3 s.
    search path. Everything else of the two programs stays: their flags, the prefix meaning of a
    target, `--fresh`, the replay code (`Lean.Replay`, `Lean4Lean.Replay`), the kernels, the output
    and the exit codes.
-2. The change is a patch per program (`deploy/lean/replay/*.patch`) that `git apply` applies without
-   fuzz, so a toolchain or lean4lean commit whose code moved stops the image build. The build then
-   runs `deploy/lean/replay/same-modules.sh` against the upstream program on the toolchain's own
-   modules: a target with modules under it, one whose name has only a directory, a single module, a
-   fresh replay and a name with no modules. The sorted output and the exit code must be the same, or
-   the build stops.
+2. The change is a patch per program (`deploy/lean/replay/*.patch`). `git apply` refuses a hunk
+   whose context lines changed, so a toolchain or lean4lean commit that changes the code around the
+   lookup stops the image build. Code that only moved within the file still applies. The build then
+   runs `deploy/lean/replay/same-modules.sh` against the upstream program: on the toolchain's own
+   modules (a name with modules under it, a name with only a directory, a single module, a fresh
+   replay), on two packages compiled into two search-path directories (one nested two deep in the
+   second directory), and on a name with no modules. The sorted output and the exit code must be the
+   same, upstream must succeed on every target but the last and fail on it, and each positive
+   target must replay at least one module. Otherwise the build stops.
+   `scripts/tests/test_replay_lookup.py` runs the comparison with stand-in programs and checks that
+   both call sites stay.
 3. The v4.36 profiles do not change. Their kernels read exports.
 
 ## Consequences
@@ -57,8 +65,11 @@ itself, about 4,400 fixed-address `mmap` calls, took under 3 s.
   name its modules from the outer one upstream. QED's search paths have neither: the toolchain, each
   package's build directory and the run's own directories.
 - The attestation's tools name the new binaries with their hashes, and each kernel's `from` says
-  the module lookup is QED's.
+  the module lookup is QED's. `qed-leanchecker` is a static Lake build against the toolchain's
+  libraries, where the release's `leanchecker` links their shared copies. The sources and the
+  release are the same. lean4lean was a static Lake build before.
 - The change sits in the counted kernels' programs, outside their kernels. A lookup that missed a
   module would replay fewer. A run names each of its modules exactly, and a name the lookup does not
   find fails the step as it did before. The environment replay uses prefixes, which the build-time
-  comparison covers.
+  comparison covers for the cases above. A name with a numeric component is refused: no module file
+  has one.
