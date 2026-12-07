@@ -36,9 +36,12 @@ Most of that work checks the same declarations in every run: the library's.
 ## Decision
 
 1. A library environment takes the core profile of its Lean build with each `fresh` counted kernel
-   in module replay (`Environment::library_profile`): the same binary, without `--fresh`, given the
-   run's modules (`leanchecker M…`, `lean4lean M…`). The kernel keeps its name, family and whether
-   it counts. The profile's name says so: `v4.33-fresh+v4.36-advisory` becomes
+   in module replay (`Environment::library_profile`): the same binary, without `--fresh`, run once
+   for each of the run's modules, one after another (`leanchecker M`, `lean4lean M`). Given several
+   modules, both replay them in one process at the same time, and each import after the first is
+   read into memory instead of mapped: two modules that import Formal Conjectures took more than
+   5.8 GiB and were killed, one took 5.3 GiB. The kernel keeps its name, family and whether it
+   counts. The profile's name says so: `v4.33-fresh+v4.36-advisory` becomes
    `v4.33-module-replay+v4.36-advisory`, and each kernel step records `input: module` and a note
    that the run took the library's compiled modules as given. Every other kernel, and every profile
    without a `fresh` kernel (v4.36), is unchanged. The core environment keeps `fresh`.
@@ -65,8 +68,15 @@ signing identity.
 ## Consequences
 
 - A pair's counted kernels load the library's compiled modules once per run module and replay that
-  module's own declarations. The pull request that adds this ADR records the time and memory on the
-  same pair.
+  module's own declarations. Measured outside the cluster (2 CPU, 8 GiB, no gVisor) on two pairs of
+  the batch, with the library image and the verifier image of production:
+
+  | Pair | Run modules | `leanchecker` | lean4lean | Peak memory of one process |
+  | --- | --- | --- | --- | --- |
+  | `mo-327780`, the pair above | 2 | 21 s | 9 s | 5.3 GiB |
+  | an Erdős 142 reduction | 8 | 2 min 36 s | 43 s | 5.1 GiB |
+
+  Most of that memory is the library's compiled modules, mapped from the image.
 - Pairs and projects in `v4.33.1-fc-9097e2f9` get a verdict within the step limit and are not
   listed. Earlier `fresh` runs in the library keep their attestations.
 - Listing needs an environment replay that the run can name. Today `qed-verify env-replay` cannot
