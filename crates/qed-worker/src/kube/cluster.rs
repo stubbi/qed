@@ -595,7 +595,7 @@ mod tests {
         use axum::{Json, Router, routing::get};
         use std::sync::{
             Arc,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         };
 
         let pod = move || {
@@ -617,6 +617,9 @@ mod tests {
                    "status": {}})
         };
         let listings = Arc::new(AtomicUsize::new(0));
+        // Deleting the Job takes its pod with it: later listings find nothing.
+        let deleted = Arc::new(AtomicBool::new(false));
+        let deleting = Arc::clone(&deleted);
         let api = Router::new()
             .route(
                 "/apis/batch/v1/namespaces/test/jobs",
@@ -624,12 +627,16 @@ mod tests {
             )
             .route(
                 "/apis/batch/v1/namespaces/test/jobs/step",
-                get(move || async move { Json(job()) }).delete(move || async move { Json(job()) }),
+                get(move || async move { Json(job()) }).delete(move || {
+                    deleting.store(true, Ordering::SeqCst);
+                    async move { Json(job()) }
+                }),
             )
             .route(
                 "/api/v1/namespaces/test/pods",
                 get(move || {
                     let first = listings.fetch_add(1, Ordering::SeqCst) == 0;
+                    let gone = deleted.load(Ordering::SeqCst);
                     async move {
                         let list = |items: Vec<serde_json::Value>| {
                             Json(
@@ -639,6 +646,7 @@ mod tests {
                             .into_response()
                         };
                         match (first, later) {
+                            _ if gone => list(vec![]),
                             (true, _) | (false, Later::Pod) => list(vec![pod()]),
                             (false, Later::Empty) => list(vec![]),
                             (false, Later::Error) => {
