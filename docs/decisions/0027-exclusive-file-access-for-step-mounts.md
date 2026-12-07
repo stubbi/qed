@@ -96,13 +96,14 @@ rounds at load averages of 4.0 to 5.6:
 median by as much as exclusive mounts did: at this load that is the noise. `directfs=false` makes
 every lookup a message to the gofer process and costs 1.8 times the CPU.
 
-A reviewer reran the comparison with `import Lean.Elab.Command` (978 modules, 28 failed probes per
-module) on separate mounts: the median CPU of six runs at load 6.7 to 9.4 was 3.77 s shared against
-3.44 s exclusive, and over eight rounds at load 2 to 4 the wall time showed no gain (5.06 s against
-5.58 s).
+A reviewer's rerun with `import Lean.Elab.Command` (978 modules) on separate mounts: the median
+CPU of six runs at load 6.7 to 9.4 was 3.77 s shared against 3.44 s exclusive, 9 % less, and over
+eight rounds at load 2 to 4 the wall time showed no gain (5.06 s against 5.58 s).
 
-So exclusive mounts take about 10 to 25 % of the CPU time out of the sandbox on these workloads,
-and no wall-time gain is detectable under load on this VM.
+So exclusive mounts took about 6 to 13 % of the CPU time out of the sandbox: 8 % on the lookups by
+the medians and 12 % by the median per-round ratio, 13 % and 6 % on the Ring import. The noise
+control, `overlay2=none`, moved the Ring import's CPU by 9 to 12 % the same ways. The setting's
+gain is not shown to exceed the noise, and no wall-time gain is detectable under load on this VM.
 
 **Memory.** The Sentry's memory file (`shmem` of the run's cgroup) peaked at 77 MiB for the Ring
 import with every setting, against 1.46 GiB of module files. The pages come from the node's page
@@ -126,13 +127,31 @@ VM read the same toolchain files, which is why the native cold run filled less t
 
 ## Decision
 
-1. **Exclusive file access for QED's mounts, proposed once measured on a QED Lean node's
-   hardware.** The setting is `file-access-mounts = "exclusive"` in `runsc.toml` on nodes of the
-   `qed-lean` pool only. It is proposed for rollout when the harness's `lean-mathlib` cells (the
-   whole import, which a node's open-file limit allows), run on a Hetzner server of the QED Lean
-   pool's type outside the cluster, show over ten interleaved rounds a median CPU gain of at least
-   15 % and a wall-time gain outside the cells' spread. Until then the cost of the rollout outweighs
-   the gain measured here:
+1. **Exclusive file access for QED's mounts, proposed only if it passes one gate.** The setting is
+   `file-access-mounts = "exclusive"` in `runsc.toml` on nodes of the `qed-lean` pool only. The
+   gate:
+   - Where: a Hetzner server of the QED Lean pool's type, outside the cluster, running nothing but
+     the harness. A node's open-file limit allows the whole import, so the cells are
+     `lean-mathlib`, in the layout ADR 0032 builds (`c-tlast`): #178 removes most of the failed
+     lookups that exclusive mode would cache, so the gate measures what is left.
+   - Runs: 20 rounds (`bench.py rounds`), each running `lean-mathlib:shared:c-tlast`,
+     `lean-mathlib:exclusive:c-tlast` and the control `lean-mathlib:overlay-none:c-tlast` in turn. A
+     round in which any run's `load_before` is 1.0 or more is dropped and replaced by another.
+   - Metric: the median over rounds of the ratio of sandbox CPU time (`cpu_s`), exclusive over
+     shared in the same round. On this VM the load moved between 2.4 and 8.4 within a session,
+     while the runs of one round ran within a minute of each other: a per-round ratio compares
+     runs under the same conditions.
+   - Pass: that median is 0.85 or less, and the control's median ratio over shared is between
+     0.95 and 1.05.
+     Wall time is reported and not gated.
+   - The threshold stays at 15 %: below it the gain does not pay for rolling a shared component.
+     After ADR 0032, 7,232 failed lookups remain of 269,316, and on this VM the per-round CPU ratio
+     of the lookups in that layout was 0.94 (0.38 to 2.18, 13 rounds). The gate is not expected to
+     pass; if it fails, the setting is dropped.
+   - Before a pass can lead to a rollout, #169 must keep the rule of decision 3 for parent
+     directories.
+
+   Until then the cost of the rollout outweighs the gain measured here:
    - Any edit to `install-gvisor.sh` changes the ConfigMap's hash and rolls the shared
      `gvisor-installer` DaemonSet on every kernels, Lean, Asm runtime and QED Lean node
      (stubbi/cloud `kustomization.yaml`, `daemonset.yaml`).
@@ -171,10 +190,20 @@ VM read the same toolchain files, which is why the native cold run filled less t
      step waits until no other step of the run writes what it reads or writes.
    - A `collect` pod mounts the whole run volume read-write. With #169, other pods of the run write
      their own paths while it runs, and the kubelet creates `subPath` directories there, so the
-     premise does not hold for the volume as a whole. It holds for what the pod touches: a
-     `collect` reads and writes only its plan's paths, and no live pod writes those (#169's claims:
-     a step's copy waits while a step that has its inputs reads a path the copy would change).
-     `docs/verification.md` states this as a rule that #169 and later changes must keep.
+     premise does not hold for the volume as a whole. It holds only for what the pod touches, and
+     only if two things are true. A `collect` reads and writes its plan's paths, and no live pod
+     writes those (#169's claims). It also looks up and creates their parent directories
+     (`transfer::parents`, `transfer.rs:317-331`), and #169's claims compare whole paths and their
+     subtrees (`places::overlaps`), so two copies onto `exports/challenge.ndjson` and
+     `exports/solution.ndjson`, or the kubelet's `subPath` setup for another step, can create
+     `exports` at the same time. In exclusive mode a failed lookup stays cached when the Sentry's
+     own creation then fails with the node's EEXIST (`doCreateAt`, `gofer/filesystem.go:458-520`):
+     the pod no longer finds the directory, and looking again does not help. So the parent
+     directories of every path a pod touches must exist before the pod starts. The #169 change this
+     needs: the worker creates on the volume every directory a run's pods mount or write under, with
+     its parents, before it starts pods that run at once. In shared mode the same race is a latent
+     #169 bug: `parents` fails on EEXIST; it should take an existing directory as made and look
+     again. `docs/verification.md` states the rule that #169 and later changes must keep.
    - `/tmp` is the pod's own `emptyDir`.
    - The admission policy (`qed-verify-sandboxed`) allows no volume the kubelet changes during a
      pod's life: no service account token, ConfigMap or Secret.
@@ -188,8 +217,8 @@ VM read the same toolchain files, which is why the native cold run filled less t
 
 ## Consequences
 
-- With today's measurements, exclusive mounts would save CPU in the sandbox and no detectable wall
-  time under load. Decision 1 names the measurement that would change that.
+- With today's measurements, exclusive mounts save CPU in the sandbox by no more than the noise,
+  and no detectable wall time under load. Decision 1 is the gate that would change that.
 - Most of the cost is the number of calls. An import under gVisor makes about 364,000 traps into
   the Sentry, and exclusive mode removes only the node's system calls behind them. ADR 0032 (#178)
   cuts the calls of `import Mathlib` to 101,743 by putting the library in one `LEAN_PATH`

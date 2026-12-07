@@ -339,8 +339,12 @@ hint on its pods: a hint that marks a volume as the pod's own puts an overlay on
 
 **What a pod may assume about its mounts.** While a pod of a run is live, no other pod writes a
 path it reads or writes on the run's volume, and a `collect` Job reads and writes only its plan's
-paths. Exclusive file access (ADR 0027) would rely on both: a pod's view of the files it touches
-stays true for its life. A change to how steps share a volume (ADR 0024 and later) keeps both rules.
+paths. The parent directories of every path a pod touches exist before the pod starts: no pod, and
+no `subPath` setup of the kubelet, creates a directory that another live pod of the run may look up.
+Exclusive file access (ADR 0027) would rely on all three, because gVisor then keeps a failed lookup
+cached even after its own creation of the directory fails with EEXIST. A change to how steps share
+a volume (ADR 0024 and later) keeps these rules. Under shared access, code that creates a parent
+directory takes an existing one as made and looks again.
 
 **Moving files without a credential.** Before a step, the worker compares what it has under the
 step's mounts with what it last put on the volume. When anything differs, it writes an archive of
