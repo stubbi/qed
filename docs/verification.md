@@ -363,7 +363,8 @@ object whose run is not running then belongs to a run that ended. The staging bu
 The cluster's room is finite. The quota of `qed-verify` limits claims, pods, memory and CPU, a run
 holds one claim and one pod at a time, and the QED Lean pool has a node limit (stubbi/cloud
 `deploy/apps/qed/namespaces.yaml` and `infra/cluster.tf` have the numbers). When there is no room,
-the cluster says "not now". That is no verdict and no fault, and it uses none of a job's attempts.
+the cluster says "not now". That is no verdict and no fault, and it uses none of a job's attempts
+(ADR 0029).
 
 **What counts as no room.** The executor (`crates/qed-worker/src/kube/cluster.rs`) maps these to
 `NoRoom` (`crates/qed-worker/src/room.rs`):
@@ -389,9 +390,9 @@ the run, puts the candidate back to `queued` with the reason `waiting for room i
 minutes. A wait lasts across every run it refuses, until the job ends or a run of it ends any other
 way; a trigger on `jobs` ends it then, whichever code moves the job
 (`migrations/0006_engine_room_waits.sql`). It counts only the time refusals took: each refused
-step's own wait for room, each backoff, and the time a hold kept the job back before the claim
-(below). The time a job then spends queued behind others does not count: a refused job queues behind
-the jobs that were ready before its backoff ended, as a faulted one does. A wait that reaches
+step's own wait for room and each backoff. The time a job spends queued does not count: a refused
+job queues behind the jobs that were ready before its backoff ended, as a faulted one does, and a
+job that a room of zero keeps back (below) was never refused. A wait that reaches
 `QED_ROOM_WAIT_SECS` (six hours) ends the job `failed`, and its candidate `fault` with the reason
 `QED waited 6 hours for room in its cluster to run this: <what was refused>`. The batch status shows
 a waiting item as `queued`, with `waiting_for_room_since` and the reason. A claim clears
@@ -415,18 +416,22 @@ not limited, and the wait for room still keeps refused runs from using attempts.
 more than a quota allows at all, the room is 0, no verify job is leased, and the worker logs it.
 
 **Held back by a room of zero.** When the quotas leave room for no run, no verify job is claimed, so
-none is refused. The room loop records the hold instead, and nothing else writes it: each reading of
-zero extends the current row of `room_holds` or starts one, and a reading with room ends it
-(`jobs::note_room`). A hold is current while the next reading is due; a worker that stops reading
-lets it lapse, so a gap counts for no job. A ready verify job of the hold's classes shows the hold
-while it is current: `waiting_for_room_since` and the reason `waiting for room in QED's cluster: the
-quotas leave room for no run (<each resource without room>)`. Nothing of it is written to the job,
-so it goes when the room comes back. A hold during which no QED verify job ran is `outside`:
-something else held the room, such as stuck volumes, other pods, or a quota smaller than one run.
-Its overlap with the time a job was ready in the queue counts toward the job's wait: the room loop
-ends the jobs whose wait reaches `QED_ROOM_WAIT_SECS` (`jobs::end_held_waits`), and a refusal adds
-the overlap of the queued period before its claim. While a QED verify job runs, the queued jobs are
-QED's own backlog: they show the hold, and its time does not count.
+none is refused. After each reading the room loop writes one row per cost class it takes to
+`room_readings`, and nothing else (`jobs::note_room`): since when the quotas have left room for no
+run, which resources lack it, and whether a QED verify job was running. A reading is current until
+the next one is due; a worker that stops reading lets it lapse. The batch status reads it at request
+time: a ready, queued verify job of a class with a current reading of no room shows
+`waiting_for_room_since` and the reason `waiting for room in QED's cluster: the quotas leave room
+for no run (<each resource without room>)`. Nothing is written to the job, so the cost of a reading
+does not grow with the queue, and the display goes when the room comes back.
+
+No job ends for such a wait, however long it lasts. While QED's own runs hold the room, the queued
+jobs are its backlog. When no QED verify job runs, something else holds the room: volumes or pods
+left behind, pods of other kinds, or a quota smaller than one run. The worker reports that as
+`qed_verify_room_held_outside_qed`, and the alert `QedVerificationRoomHeldOutsideQed` bounds it: an
+operator frees the room or changes the quota. A bound that ends jobs for held time has to count a
+hold only against the jobs it kept back, at a cost that does not grow with the hold's history; that
+is open in stubbi/qed#177.
 
 **When the worker stops.** On SIGTERM or SIGINT the worker stops leasing and gives its running jobs
 `QED_SHUTDOWN_GRACE_SECS` to end. Then it aborts the rest and puts their jobs back without using

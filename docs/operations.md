@@ -213,12 +213,13 @@ an evidence table revokes the worker's writes.
 | `qed_log_oldest_unsigned_timestamp_seconds` | gauge | |
 | `qed_log_oldest_unanchored_timestamp_seconds` | gauge | 0 when every signed head is anchored in Rekor |
 | `qed_room_waits_total` | counter | `outcome`: `queued` (put back without using an attempt) or `ended` (waited past `QED_ROOM_WAIT_SECS`) |
-| `qed_jobs_waiting_for_room` | gauge | Queued jobs that wait for room: put back by a refusal, or held back by a current hold |
-| `qed_jobs_waiting_for_room_longest_seconds` | gauge | The longest wait for room among them as the limit counts it: refused time, and time an `outside` hold kept the job back, the hold in progress included; 0 when none |
+| `qed_jobs_waiting_for_room` | gauge | Queued jobs that wait for room: put back by a refusal, or ready verify jobs of a class whose current reading has no room |
+| `qed_jobs_waiting_for_room_longest_seconds` | gauge | The longest wait for room among them as the limit counts it: the time refusals took; 0 when none |
 | `qed_verify_run_slots` | gauge | Verify jobs that may run at once across workers: the least the quotas of `qed-verify` leave over what a run needs; -1 when not known, and then leasing is not limited |
 | `qed_verify_run_slots_by_resource` | gauge | `resource`: the same for each quota resource a run needs |
 | `qed_verify_left_behind` | gauge | `resource`: what the quota counts that no running run holds; claims and pods by number, memory in bytes, CPU in millicores |
 | `qed_verify_room_read_timestamp_seconds` | gauge | When the worker last read the quotas; 0 before the first |
+| `qed_verify_room_held_outside_qed` | gauge | 1 when the quotas leave room for no run and no QED verify job runs (a sweep or ingest job does not count); 0 otherwise. Set after each reading is recorded |
 
 Queue metrics cover cost classes with a positive `QED_CLASSES` slot count. The oldest queued
 job's age starts when it becomes eligible to run. The age is zero when no jobs are ready.
@@ -230,10 +231,11 @@ timestamp is zero when the latest signed head covers the entire log or the log i
 Alerts to add in `stubbi/cloud`: no head signed for two intervals; `qed_jobs{state="queued"}`
 growing for an hour with no `qed_runs_total` increase; a run share of `fault` above 20 % over an
 hour; `verify-log` failing (run it as a CronJob); a job that waited for room for 30 minutes in all
-(`max_over_time(qed_jobs_waiting_for_room_longest_seconds[15m]) > 1800`); a room of zero with no
-QED verify job running and verify jobs queued for 15 minutes (`qed_verify_run_slots == 0`,
-`qed_jobs{kind="verify", state="running"}` absent or 0, `qed_jobs{kind="verify", state="queued"} >
-0`); a job that ended after waiting for room (`increase(qed_room_waits_total{outcome="ended"}[1h]) >
+(`max_over_time(qed_jobs_waiting_for_room_longest_seconds[15m]) > 1800`);
+`QedVerificationRoomHeldOutsideQed`, a room of zero with no QED verify job running and verify jobs
+queued, for 15 minutes (`max(qed_verify_room_held_outside_qed) == 1 and on()
+sum(qed_jobs{kind="verify", state="queued"}) > 0`, gated on a room read within the last minute as
+well), which is the only bound on such a wait: no job ends for it; a job that ended after waiting for room (`increase(qed_room_waits_total{outcome="ended"}[1h]) >
 0`: it records no run, so `qed_runs_total` does not see it); claims left behind for 15 minutes
 (`qed_verify_left_behind{resource="persistentvolumeclaims"} > 0`), which the reaper removes within
 a minute unless something holds them; the quotas unread for 15 minutes (`time() -
@@ -255,11 +257,19 @@ Logs are JSON lines from `tracing`. OpenTelemetry traces are not wired yet.
   reason `waiting for room in QED's cluster: …` names what the cluster refused. Check
   `qed_verify_left_behind` and `kubectl -n qed-verify get pvc,jobs,pods`: a claim or pod that stays
   after its run ended (a finalizer, a pod that does not go) holds a place until it is gone. A pod
-  that no node has room for needs the QED Lean pool to grow. Waiting uses no attempt; a job ends
-  only after `QED_ROOM_WAIT_SECS`. `qed_verify_run_slots` at 0 holds back every verify job:
+  that no node has room for needs the QED Lean pool to grow. Waiting uses no attempt; a refused job
+  ends only after `QED_ROOM_WAIT_SECS` of refusals. `qed_verify_run_slots` at 0 holds back every
+  verify job, and none of them ever ends for it:
   `qed_verify_run_slots_by_resource` says which resource has no room, and `qed_verify_left_behind`
   what holds it. With nothing left behind, a run needs more than a quota allows; the worker logs
   the resource when that starts, and the held-back jobs' reason names it.
+- **`QedVerificationRoomHeldOutsideQed`.** The quotas of `qed-verify` leave room for no run, no QED
+  verify job runs, and verify jobs are queued. They wait until the room is freed. Check, in order:
+  volumes left behind (`qed_verify_left_behind{resource="persistentvolumeclaims"}`,
+  `kubectl -n qed-verify get pvc`: a claim of a run that ended, held by a finalizer or a pod that
+  does not go); pods of other kinds in `qed-verify` (`kubectl -n qed-verify get pods`, and
+  `qed_verify_left_behind` for pods, memory and CPU); the quota itself (`kubectl -n qed-verify
+  describe resourcequota`), which may be smaller than one run, as the worker's log says.
 - **Many faults.** Look at the reason of the first faulted step. Exit 137 is the out-of-memory
   killer: lower the class concurrency or raise the pod limit. A time limit means the class is wrong
   for the job.

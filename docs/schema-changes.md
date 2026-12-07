@@ -7,16 +7,15 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
 - New columns on `jobs`: `waiting_since` (when the job last went back to wait for room after a
   refusal; cleared by a claim), `room_waits` (refusals in the wait, for the backoff) and
-  `room_waited_secs` (the time the wait took: each refused step's wait, each backoff, and the time
-  an `outside` hold kept the job back before a claim; never queue time). A wait uses no attempt. The
-  worker ends a job whose wait reaches its limit.
+  `room_waited_secs` (the time the refusals took: each refused step's wait and each backoff; never
+  queue time). A wait uses no attempt. The worker ends a job whose wait reaches its limit.
 - New trigger `jobs_room_wait_ends`: when a job ends (`done`, `failed`), or a run of it ends any
   other way (from `running` back to `queued` without a new refusal), its wait ends and the three
   columns are cleared.
-- New table `room_holds` (`since`, `seen_at`, `fresh_until`, `outside`, `classes`, `why`): the
-  times the quotas left room for no run, written only by the worker's room loop. The batch status
-  shows a current hold on the ready verify jobs it keeps back; an `outside` hold's overlap with a
-  job's time ready in the queue counts toward its wait. Rows older than 30 days are deleted.
+- New table `room_readings` (`cost_class`, `full_since`, `why`, `qed_runs`, `read_at`,
+  `fresh_until`): the worker's latest reading of the room, one row per cost class, written only by
+  its room loop. The batch status reads a current reading of no room on the ready verify jobs of
+  the class at request time. Nothing is written to a job, and no job ends for it.
 - New partial indexes: `jobs_running_kind` on `kind` of running jobs, which each claim within the
   room the quotas leave counts; `jobs_waiting_for_room` on `waiting_since` of queued jobs. Writer:
   worker.
