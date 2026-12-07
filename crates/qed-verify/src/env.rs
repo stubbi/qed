@@ -24,12 +24,12 @@ pub const ROOT_MODULE: &str = "QedRoot";
 pub enum KernelInput {
     /// The NDJSON export: every declaration the checked theorems depend on, library included.
     Export,
-    /// A compiled module, replayed on top of its imports' compiled modules (`leanchecker M`): checks
-    /// the module's own declarations. Used by library environments of toolchains whose own kernels
-    /// read no export (ADR 0021).
+    /// A compiled module, replayed on top of its imports' compiled modules
+    /// (`qed-leanchecker M`): checks the module's own declarations. Used by library environments of
+    /// toolchains whose own kernels read no export (ADR 0021).
     Module,
     /// Every constant Lean's import loads for the run's modules, replayed into an empty environment
-    /// (`leanchecker --fresh QedRoot`, where `QedRoot` imports the run's modules and declares
+    /// (`qed-leanchecker --fresh QedRoot`, where `QedRoot` imports the run's modules and declares
     /// nothing): the environment's library included, so nothing compiled is taken as given.
     Fresh,
 }
@@ -234,7 +234,7 @@ impl Environment {
 
     /// The kernel profile of a library environment built on this core profile (ADR 0021). Each
     /// kernel that replays the whole import closure (`fresh`) replays the run's own modules on top
-    /// of the library's compiled modules instead (`leanchecker M`): the same binary, without
+    /// of the library's compiled modules instead (`qed-leanchecker M`): the same binary, without
     /// `--fresh`, given the run's modules. Fresh replay of a Mathlib closure did not finish within
     /// a step's time limit. The library's modules are taken as given in the run. Other kernels
     /// are kept as they are.
@@ -475,6 +475,31 @@ mod tests {
         assert_eq!(Environment::load(&file).unwrap(), env);
     }
 
+    /// Upstream `leanchecker` and lean4lean list and resolve every `.olean` of the search path
+    /// before they replay a module: most of each module's replay time under gVisor with Mathlib's
+    /// (ADR 0022). The replaying kernels must be QED's builds, which look a module up from its own
+    /// file and directory.
+    #[test]
+    fn module_replay_finds_modules_without_listing_the_search_path() {
+        let core: Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.33.1-core.json"
+        ))
+        .unwrap();
+        let (_, kernels) = core.library_profile().unwrap();
+        let replaying: Vec<&str> = kernels
+            .iter()
+            .filter(|k| k.input == KernelInput::Module)
+            .map(|k| k.argv[0].as_str())
+            .collect();
+        assert_eq!(
+            replaying,
+            [
+                "/opt/qed-export/v4.33.1/bin/qed-leanchecker",
+                "/opt/lean4lean/v4.33.1/bin/qed-lean4lean"
+            ]
+        );
+    }
+
     #[test]
     fn a_library_replays_the_runs_modules_on_top_of_its_own() {
         let core: Environment = serde_json::from_str(include_str!(
@@ -591,10 +616,12 @@ mod tests {
             assert!(e.lean_path.is_empty() && e.packages.is_empty() && e.packages_dir.is_none());
             assert_eq!(e.roots, CORE_ROOTS.map(String::from).to_vec());
             assert!(e.kernels.iter().any(|k| k.counts && k.own));
+            // The toolchains, lean4lean, and QED's own builds of a checker (ADR 0022).
             for k in &e.kernels {
                 assert!(
                     k.argv[0].starts_with("/opt/lean/v")
-                        || k.argv[0].starts_with("/opt/lean4lean/"),
+                        || k.argv[0].starts_with("/opt/lean4lean/")
+                        || k.argv[0].starts_with(&format!("/opt/qed-export/v{version}/bin/")),
                     "{id}: {}",
                     k.argv[0]
                 );

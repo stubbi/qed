@@ -73,8 +73,8 @@ done
 for k in leanchecker leanchecker-paranoid lean4lean nanoda_bin con-leche con-ron; do
   test -x /opt/lean/v4.36.0/bin/$k
 done
-test -x /opt/lean/v4.33.1/bin/leanchecker
-test -x /opt/lean4lean/v4.33.1/bin/lean4lean
+test -x /opt/qed-export/v4.33.1/bin/qed-leanchecker
+test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean
 echo toolchains'
 out="$(confined --tmpfs /tmp --env HOME=/tmp --entrypoint /bin/sh "$ref" -c "$checks")" ||
   fail "the shell, git or a toolchain does not start in $ref: $out"

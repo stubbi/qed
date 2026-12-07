@@ -7,6 +7,9 @@
 # from leanprover/lean4export at the tag of the same release (pass its checkout as the third
 # argument; the Dockerfile clones it at a pinned commit). The results are <out dir>/bin/qed-export
 # and <out dir>/bin/qed-modcheck, the module check and root writer of the module-replay profile.
+# Before v4.36 there is also <out dir>/bin/qed-leanchecker: the toolchain's own LeanChecker.lean
+# with the module lookup of deploy/lean/replay, which these toolchains' profiles replay modules with
+# (docs/decisions/0022-module-lookup-without-a-scan.md).
 set -eu
 toolchain=$1
 out=$2
@@ -45,6 +48,9 @@ defaultTargets = ["qed-export"]
 [[lean_lib]]
 name = "Export"
 
+[[lean_lib]]
+name = "QedModules"
+
 [[lean_exe]]
 name = "qed-export"
 root = "QedExport"
@@ -53,11 +59,26 @@ supportInterpreter = true
 [[lean_exe]]
 name = "qed-modcheck"
 root = "QedModcheck"
+
+[[lean_exe]]
+name = "qed-leanchecker"
+root = "QedLeanchecker"
+supportInterpreter = true
 EOF
+  cp "$here/replay/QedModules.lean" QedModules.lean
+  # git apply refuses a hunk whose context lines changed: a toolchain that changed the code
+  # around the lookup stops the build here.
+  cp "$(lean --print-prefix)/src/lean/LeanChecker.lean" QedLeanchecker.lean
+  git apply -p0 "$here/replay/leanchecker.patch"
+  checker=qed-leanchecker
 fi
 cp "$here/qed-export/QedModcheck.lean" QedModcheck.lean
-lake build qed-export qed-modcheck
+lake build qed-export qed-modcheck ${checker:-}
 mkdir -p bin
 cp .lake/build/bin/qed-export bin/qed-export
 cp .lake/build/bin/qed-modcheck bin/qed-modcheck
-sha256sum bin/qed-export bin/qed-modcheck
+if [ -n "${checker:-}" ]; then
+  cp ".lake/build/bin/$checker" "bin/$checker"
+  sh "$here/replay/same-modules.sh" "$(lean --print-prefix)/bin/leanchecker" "bin/$checker"
+fi
+sha256sum bin/*
