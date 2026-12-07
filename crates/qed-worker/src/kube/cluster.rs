@@ -44,6 +44,11 @@ pub trait Cluster: Send + Sync {
         log: &Sender<Vec<u8>>,
     ) -> anyhow::Result<Ran>;
     async fn delete_job(&self, name: &str) -> anyhow::Result<()>;
+    /// The node the pod of the Job `job` is placed on, once it is. Read while the Job runs, so that
+    /// the run's other pods can go there too; `None` where the cluster cannot say.
+    async fn node_of(&self, _job: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
     /// Every Job and volume labelled with a run.
     async fn labelled(&self) -> anyhow::Result<Vec<Labelled>>;
 }
@@ -451,6 +456,7 @@ pub fn outcome_of(pod: &Pod, wall_ms: u64, log_eof: bool) -> Outcome {
                     Some(t.exit_code)
                 },
                 signal,
+                out_of_memory: oom.then_some(0),
                 timed_out: deadline,
                 wall_ms,
                 log_incomplete: true,
@@ -525,6 +531,14 @@ impl Cluster for KubeCluster {
             outcome: out?,
             node,
         })
+    }
+
+    async fn node_of(&self, job: &str) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .the_pod(job)
+            .await?
+            .and_then(|p| p.spec)
+            .and_then(|s| s.node_name))
     }
 
     async fn delete_job(&self, name: &str) -> anyhow::Result<()> {

@@ -2,7 +2,8 @@
 //! once the steps it reads from have finished; here a step waits for its share of the run's
 //! memory, then until no other step of the run writes what it reads or writes, or reads what it
 //! writes. A step's copy onto the volume also waits while a step that already has its inputs reads
-//! a path the copy would change.
+//! a path the copy would change. And while a pod of the run is live, every other pod of the run
+//! must go to its node: the run's ReadWriteOnce volume is attached there.
 
 use std::sync::Mutex;
 
@@ -137,6 +138,86 @@ impl Drop for Claimed<'_> {
     }
 }
 
+/// Where the run's live pods are. A pod is live from its Job's creation until the Job has ended.
+#[derive(Default)]
+pub(super) struct Placement {
+    live: Mutex<Live>,
+    changed: Notify,
+}
+
+#[derive(Default)]
+struct Live {
+    pods: usize,
+    /// The node of the run's live pods, once one of them is placed.
+    node: Option<String>,
+}
+
+/// Where a Job of the run may go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Place {
+    /// No other pod of the run is live: any node, the run's last one preferred.
+    Free,
+    /// The node of the run's live pods, where its volume is attached.
+    Required(String),
+}
+
+impl Placement {
+    /// Wait until a Job may be made, and count its pod as live until the returned guard is
+    /// dropped. While a live pod of the run is not placed yet, nobody knows where the volume will
+    /// be, so the Job waits until it is placed or has ended.
+    pub(super) async fn enter(&self) -> (Place, Entered<'_>) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+                let place = match (live.pods, &live.node) {
+                    (0, _) => Some(Place::Free),
+                    (_, Some(node)) => Some(Place::Required(node.clone())),
+                    _ => None,
+                };
+                if let Some(place) = place {
+                    live.pods += 1;
+                    return (place, Entered { placement: self });
+                }
+            }
+            changed.await;
+        }
+    }
+
+    /// A live pod of the run was placed on `node`.
+    pub(super) fn placed(&self, node: &str) {
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if live.pods > 0 && live.node.is_none() {
+            live.node = Some(node.to_string());
+        }
+        drop(live);
+        self.changed.notify_waiters();
+    }
+}
+
+/// A live pod of the run; dropping it says that its Job has ended.
+pub(super) struct Entered<'a> {
+    placement: &'a Placement,
+}
+
+impl Drop for Entered<'_> {
+    fn drop(&mut self) {
+        let mut live = self
+            .placement
+            .live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        live.pods = live.pods.saturating_sub(1);
+        if live.pods == 0 {
+            live.node = None;
+        }
+        drop(live);
+        self.placement.changed.notify_waiters();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,6 +292,49 @@ mod tests {
         assert!(!steps.read_while_running(&paths(&["scratch"]), &copier));
         drop(reader);
         assert!(!steps.read_while_running(&changed, &copier));
+    }
+
+    /// A Job made while a pod of the run is live goes to that pod's node, and waits while that pod
+    /// is not placed yet; with no live pod a Job may go anywhere.
+    #[tokio::test]
+    async fn a_jobs_place_is_the_node_of_the_runs_live_pods() {
+        let placement = Placement::default();
+        let (place, first) = placement.enter().await;
+        assert_eq!(place, Place::Free);
+        let waiting = tokio::time::timeout(Duration::from_millis(100), placement.enter()).await;
+        assert!(waiting.is_err(), "the first pod is not placed yet");
+        placement.placed("node-a");
+        let (place, second) = placement.enter().await;
+        assert_eq!(place, Place::Required("node-a".into()));
+        drop(first);
+        let (place, third) = placement.enter().await;
+        assert_eq!(
+            place,
+            Place::Required("node-a".into()),
+            "the second is still live there"
+        );
+        drop((second, third));
+        let (place, _) = placement.enter().await;
+        assert_eq!(place, Place::Free, "no pod of the run is live");
+    }
+
+    /// A pod that ends without being placed lets the Jobs waiting for its node go.
+    #[tokio::test]
+    async fn a_job_waiting_for_a_pod_that_ends_unplaced_goes_free() {
+        let placement = Placement::default();
+        let (_, first) = placement.enter().await;
+        let waiting = placement.enter();
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut waiting)
+                .await
+                .is_err()
+        );
+        drop(first);
+        let (place, _) = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("it goes once the unplaced pod has ended");
+        assert_eq!(place, Place::Free);
     }
 
     #[tokio::test]

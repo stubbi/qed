@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{
-    Affinity, NodeAffinity, NodeSelectorRequirement, NodeSelectorTerm, PersistentVolumeClaim,
-    PreferredSchedulingTerm,
+    Affinity, NodeAffinity, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm,
+    PersistentVolumeClaim, PreferredSchedulingTerm,
 };
 use qed_verify::local::{Command, Stage};
 use qed_verify::transfer::rel_under;
@@ -248,6 +248,31 @@ pub fn prefer_node(job: &mut Job, node: &str) {
                     },
                 },
             ]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+}
+
+/// Require the node of the run's live pods, where its volume is attached: a pod of the run on
+/// another node would wait until every pod of the run there has ended (ADR 0024). A pod that cannot
+/// get room there waits for it, within its Job's deadline.
+pub fn require_node(job: &mut Job, node: &str) {
+    let Some(pod) = job.spec.as_mut().and_then(|s| s.template.spec.as_mut()) else {
+        return;
+    };
+    pod.affinity = Some(Affinity {
+        node_affinity: Some(NodeAffinity {
+            required_during_scheduling_ignored_during_execution: Some(NodeSelector {
+                node_selector_terms: vec![NodeSelectorTerm {
+                    match_fields: Some(vec![NodeSelectorRequirement {
+                        key: "metadata.name".into(),
+                        operator: "In".into(),
+                        values: Some(vec![node.into()]),
+                    }]),
+                    ..Default::default()
+                }],
+            }),
             ..Default::default()
         }),
         ..Default::default()

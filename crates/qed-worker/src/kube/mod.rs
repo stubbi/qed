@@ -50,6 +50,7 @@ struct Run {
     /// One copy onto the volume at a time, so that two steps never copy the same file there.
     copying_in: tokio::sync::Mutex<()>,
     steps: places::Steps,
+    placement: places::Placement,
 }
 
 /// What the executor knows of one run's volume.
@@ -161,6 +162,12 @@ impl KubeExecutor {
             "QED_RUN_STEPS is {}; use 1 to 64 steps of one run at once",
             settings.run_steps
         );
+        anyhow::ensure!(
+            spec::bytes(&settings.run_memory)? >= spec::bytes(&settings.step_memory)?,
+            "QED_RUN_MEMORY ({}) is less than QED_STEP_MEMORY ({}), which one step may request",
+            settings.run_memory,
+            settings.step_memory
+        );
         // Refused at start-up, where the error names the setting; later a bad name would show only
         // as faulted steps.
         if let Some(name) = &settings.pull_secret {
@@ -208,17 +215,20 @@ impl KubeExecutor {
             }),
             copying_in: tokio::sync::Mutex::new(()),
             steps: places::Steps::new(spec::bytes(&self.settings.run_memory)?),
+            placement: places::Placement::default(),
         });
-        self.runs
+        // Two first steps of a run at once both get the one that went in first.
+        Ok(self
+            .runs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(dir.to_path_buf())
-            .or_insert(v.clone());
-        Ok(v)
+            .or_insert(v)
+            .clone())
     }
 
-    /// Run `job` for the run of `vol`, preferring the node of the run's last Job whose node is
-    /// known, and remember where it ran.
+    /// Run `job` for `run`: on the node of the run's live pods while it has any, and otherwise
+    /// preferring the node of its last Job whose node is known. Remember where it ran.
     async fn run_on_volume(
         &self,
         run: &Run,
@@ -226,11 +236,32 @@ impl KubeExecutor {
         wait: Duration,
         log: &Sender<Vec<u8>>,
     ) -> anyhow::Result<qed_verify::local::Outcome> {
-        let node = run.volume.lock().await.node.clone();
-        if let Some(node) = &node {
-            spec::prefer_node(&mut job, node);
+        let (place, _live) = run.placement.enter().await;
+        match &place {
+            places::Place::Required(node) => spec::require_node(&mut job, node),
+            places::Place::Free => {
+                if let Some(node) = run.volume.lock().await.node.clone() {
+                    spec::prefer_node(&mut job, &node);
+                }
+            }
         }
-        let ran = self.cluster.run_job(&job, wait, log).await?;
+        // Where this pod goes decides where the run's other pods go while it is live. One step at
+        // a time leaves no other pod to place.
+        let mut placed = place != places::Place::Free || self.settings.run_steps == 1;
+        let name = job.metadata.name.clone().unwrap_or_default();
+        let running = self.cluster.run_job(&job, wait, log);
+        tokio::pin!(running);
+        let ran = loop {
+            tokio::select! {
+                ran = &mut running => break ran?,
+                () = tokio::time::sleep(Duration::from_millis(250)), if !placed => {
+                    if let Ok(Some(node)) = self.cluster.node_of(&name).await {
+                        run.placement.placed(&node);
+                        placed = true;
+                    }
+                }
+            }
+        };
         if ran.node.is_some() {
             run.volume.lock().await.node = ran.node;
         }
@@ -514,40 +545,16 @@ impl KubeExecutor {
         }
         Ok(n)
     }
-}
 
-fn short(run: &str) -> String {
-    run.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(8)
-        .collect::<String>()
-        .to_ascii_lowercase()
-}
-
-fn file_sha256(p: &Path) -> anyhow::Result<String> {
-    let mut f = std::fs::File::open(p)?;
-    let mut h = Sha256::new();
-    std::io::copy(&mut f, &mut h)?;
-    Ok(hex::encode(h.finalize()))
-}
-
-fn fault(why: String) -> Outcome {
-    Outcome {
-        sandbox_error: Some(why),
-        ..Default::default()
-    }
-}
-
-#[async_trait]
-impl Executor for KubeExecutor {
-    async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
-        let dir = spec::run_dir(&self.settings.work_root, &cmd).ok_or_else(|| {
+    /// One attempt of a step: its inputs onto the volume, its Job, its outputs back.
+    async fn run_once(&self, cmd: &Command, log: &Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
+        let dir = spec::run_dir(&self.settings.work_root, cmd).ok_or_else(|| {
             anyhow::anyhow!(
                 "the step names no path under {}",
                 self.settings.work_root.display()
             )
         })?;
-        let mounts = spec::mounts(&dir, &cmd)?;
+        let mounts = spec::mounts(&dir, cmd)?;
         let run = self.volume_of(&dir).await?;
         let rels: Vec<String> = mounts
             .iter()
@@ -576,7 +583,7 @@ impl Executor for KubeExecutor {
             .map(|m| m.sub.clone())
             .collect();
         // The run's share of memory, then the paths: a step that waits for memory holds no path.
-        let _memory = run.steps.memory(self.settings.step_memory_of(&cmd)?).await;
+        let _memory = run.steps.memory(self.settings.step_memory_of(cmd)?).await;
         let claimed = run.steps.claim(reads, writes.clone()).await;
         let seq = {
             let mut vol = run.volume.lock().await;
@@ -590,9 +597,9 @@ impl Executor for KubeExecutor {
         }
         claimed.staged();
         let name = format!("qed-{}-{seq:04}-step", short(&run.id));
-        let job = spec::step_job(&self.settings, &name, &run.id, &run.claim, &dir, seq, &cmd)?;
+        let job = spec::step_job(&self.settings, &name, &run.id, &run.claim, &dir, seq, cmd)?;
         let outcome = self
-            .run_on_volume(&run, job, cmd.timeout + Duration::from_secs(900), &log)
+            .run_on_volume(&run, job, cmd.timeout + Duration::from_secs(900), log)
             .await?;
         let place: Vec<(String, String)> = stdout_to
             .into_iter()
@@ -617,6 +624,74 @@ impl Executor for KubeExecutor {
                 ..outcome
             }),
         }
+    }
+}
+
+fn short(run: &str) -> String {
+    run.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn file_sha256(p: &Path) -> anyhow::Result<String> {
+    let mut f = std::fs::File::open(p)?;
+    let mut h = Sha256::new();
+    std::io::copy(&mut f, &mut h)?;
+    Ok(hex::encode(h.finalize()))
+}
+
+fn fault(why: String) -> Outcome {
+    Outcome {
+        sandbox_error: Some(why),
+        ..Default::default()
+    }
+}
+
+#[async_trait]
+impl Executor for KubeExecutor {
+    async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
+        let asked = self.settings.step_memory_of(&cmd)?;
+        let most = spec::bytes(&self.settings.step_memory)?;
+        let first = self.run_once(&cmd, &log).await?;
+        if first.out_of_memory.is_none() {
+            return Ok(first);
+        }
+        if asked >= most {
+            return Ok(Outcome {
+                out_of_memory: Some(asked),
+                ..first
+            });
+        }
+        // A step that asked for less than a step may ask for, its measured need, and ran out of it
+        // runs once more with the most: what it asked for was too little, which says nothing about
+        // the step's inputs.
+        let _ = log
+            .send(
+                format!(
+                    "[qed: the step used all of its {} MiB; it runs again with {} MiB]\n",
+                    asked >> 20,
+                    most >> 20
+                )
+                .into_bytes(),
+            )
+            .await;
+        let again = self
+            .run_once(
+                &Command {
+                    memory: None,
+                    ..cmd
+                },
+                &log,
+            )
+            .await?;
+        Ok(Outcome {
+            out_of_memory: again.out_of_memory.map(|_| most),
+            ran_out_of_memory_at: Some(asked),
+            wall_ms: first.wall_ms + again.wall_ms,
+            ..again
+        })
     }
 
     async fn finish(&self, work: &Path) {

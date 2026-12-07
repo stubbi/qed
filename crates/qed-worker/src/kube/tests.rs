@@ -463,11 +463,76 @@ async fn a_run_prefers_the_node_its_volume_is_on() {
     assert_eq!(preferred_node(&jobs[3]).as_deref(), Some("node-b"));
 }
 
-/// Runs nothing: a step's Job takes 150 ms and succeeds; a `collect` Job succeeds at once. Records
-/// when each step's Job ran and the memory it asked for.
-#[derive(Default)]
+/// One Job a [`HoldingCluster`] ran.
+#[derive(Clone)]
+struct Held {
+    name: String,
+    start: std::time::Instant,
+    end: std::time::Instant,
+    job: Value,
+}
+
+impl Held {
+    fn is(&self, kind: &str) -> bool {
+        self.name.ends_with(&format!("-{kind}"))
+    }
+    fn memory(&self) -> Value {
+        self.job["spec"]["template"]["spec"]["containers"][0]["resources"]["requests"]["memory"]
+            .clone()
+    }
+    fn required_node(&self) -> Option<String> {
+        let a = &self.job["spec"]["template"]["spec"]["affinity"]["nodeAffinity"];
+        a["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]["matchFields"]
+            [0]["values"][0]
+            .as_str()
+            .map(String::from)
+    }
+}
+
+/// Runs nothing. A step's Job takes `step`, a `collect` Job `collect`; each succeeds on node-a,
+/// except that the first `out_of_memory` step Jobs are ended for their memory. A pod counts as
+/// placed on node-a 100 ms after its Job is made.
 struct HoldingCluster {
-    steps: Mutex<Vec<(String, std::time::Instant, std::time::Instant, Value)>>,
+    step: Duration,
+    collect: Duration,
+    out_of_memory: Mutex<usize>,
+    made: Mutex<BTreeMap<String, std::time::Instant>>,
+    jobs: Mutex<Vec<Held>>,
+}
+
+impl HoldingCluster {
+    fn new(step: Duration, collect: Duration) -> HoldingCluster {
+        HoldingCluster {
+            step,
+            collect,
+            out_of_memory: Mutex::new(0),
+            made: Mutex::default(),
+            jobs: Mutex::default(),
+        }
+    }
+
+    fn jobs(&self, kind: &str) -> Vec<Held> {
+        let mut jobs: Vec<Held> = self
+            .jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|j| j.is(kind))
+            .cloned()
+            .collect();
+        jobs.sort_by_key(|j| j.start);
+        jobs
+    }
+
+    /// Whether some two Jobs of a kind ran at the same time.
+    fn overlapped(&self, kind: &str) -> bool {
+        let jobs = self.jobs(kind);
+        jobs.iter().enumerate().any(|(i, a)| {
+            jobs[i + 1..]
+                .iter()
+                .any(|b| a.start < b.end && b.start < a.end)
+        })
+    }
 }
 
 #[async_trait]
@@ -485,20 +550,34 @@ impl Cluster for HoldingCluster {
         _log: &Sender<Vec<u8>>,
     ) -> anyhow::Result<Ran> {
         let name = job.metadata.name.clone().unwrap_or_default();
-        if name.ends_with("-step") {
-            let start = std::time::Instant::now();
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            let v = serde_json::to_value(job)?;
-            let resources = v["spec"]["template"]["spec"]["containers"][0]["resources"].clone();
-            self.steps
-                .lock()
-                .unwrap()
-                .push((name, start, std::time::Instant::now(), resources));
-        }
+        let start = std::time::Instant::now();
+        self.made.lock().unwrap().insert(name.clone(), start);
+        let step = name.ends_with("-step");
+        tokio::time::sleep(if step { self.step } else { self.collect }).await;
+        self.jobs.lock().unwrap().push(Held {
+            name,
+            start,
+            end: std::time::Instant::now(),
+            job: serde_json::to_value(job)?,
+        });
+        let oom = step && {
+            let mut left = self.out_of_memory.lock().unwrap();
+            let oom = *left > 0;
+            *left = left.saturating_sub(1);
+            oom
+        };
         Ok(Ran {
-            outcome: Outcome {
-                exit_code: Some(0),
-                ..Default::default()
+            outcome: if oom {
+                Outcome {
+                    signal: Some(9),
+                    out_of_memory: Some(0),
+                    ..Default::default()
+                }
+            } else {
+                Outcome {
+                    exit_code: Some(0),
+                    ..Default::default()
+                }
             },
             node: Some("node-a".into()),
         })
@@ -509,26 +588,19 @@ impl Cluster for HoldingCluster {
     async fn labelled(&self) -> anyhow::Result<Vec<Labelled>> {
         Ok(vec![])
     }
-}
-
-impl HoldingCluster {
-    /// Whether some two step Jobs ran at the same time.
-    fn overlapped(&self) -> bool {
-        let steps = self.steps.lock().unwrap();
-        steps
-            .iter()
-            .enumerate()
-            .any(|(i, a)| steps[i + 1..].iter().any(|b| a.1 < b.2 && b.1 < a.2))
+    async fn node_of(&self, job: &str) -> anyhow::Result<Option<String>> {
+        let made = self.made.lock().unwrap().get(job).copied();
+        Ok(made
+            .filter(|t| t.elapsed() >= Duration::from_millis(100))
+            .map(|_| "node-a".to_string()))
     }
 }
 
-/// Two steps of one run at once: `a` reads `a_reads` and writes `a_writes`, `b` likewise. Nothing
-/// needs copying in; the writers' copy-back fails in this fake, which does not matter here.
-async fn two_steps(
+/// An executor for one run on `cluster`, and the run's directory.
+fn holding(
+    cluster: Arc<HoldingCluster>,
     adjust: impl FnOnce(&mut JobSettings),
-    a: (&[&str], &[&str], Option<u64>),
-    b: (&[&str], &[&str], Option<u64>),
-) -> Arc<HoldingCluster> {
+) -> (tempfile::TempDir, KubeExecutor, PathBuf) {
     let root = tempfile::Builder::new()
         .prefix("qed-kube-")
         .tempdir_in("/var/tmp")
@@ -536,16 +608,15 @@ async fn two_steps(
     let work = root.path().join("work");
     let dir = work.join("qed-run-0f6b1d2e-6c7a-4e0c-9a51-2b3c4d5e6f70");
     std::fs::create_dir_all(&dir).unwrap();
-    let cluster = Arc::new(HoldingCluster::default());
     let mut settings = spec::test_settings(&work);
     adjust(&mut settings);
-    let exec = KubeExecutor::with(
-        cluster.clone(),
-        Arc::new(MemoryStaging::default()),
-        settings,
-    )
-    .unwrap();
-    let cmd = |(reads, writes, memory): (&[&str], &[&str], Option<u64>)| Command {
+    let exec = KubeExecutor::with(cluster, Arc::new(MemoryStaging::default()), settings).unwrap();
+    (root, exec, dir)
+}
+
+/// A step that reads `reads`, writes `writes` and needs `memory`, in `dir`.
+fn step_in(dir: &Path, reads: &[&str], writes: &[&str], memory: Option<u64>) -> Command {
+    Command {
         argv: vec!["/bin/true".into()],
         cwd: PathBuf::from("/tmp"),
         ro: reads.iter().map(|p| dir.join(p)).collect(),
@@ -553,8 +624,31 @@ async fn two_steps(
         timeout: Duration::from_secs(60),
         memory,
         ..Default::default()
-    };
-    tokio::join!(run(&exec, cmd(a)), run(&exec, cmd(b)));
+    }
+}
+
+fn many(s: &mut JobSettings) {
+    s.run_steps = 8;
+    s.run_memory = "28Gi".into();
+}
+
+/// Two steps of one run at once: `a` and `b`, each as `(reads, writes, memory)`. Nothing needs
+/// copying in; the writers' copy-back fails in this fake, which does not matter here.
+async fn two_steps(
+    adjust: impl FnOnce(&mut JobSettings),
+    a: (&[&str], &[&str], Option<u64>),
+    b: (&[&str], &[&str], Option<u64>),
+) -> Arc<HoldingCluster> {
+    // Longer than it takes to see where a pod is placed, so that the second can join the first.
+    let cluster = Arc::new(HoldingCluster::new(
+        Duration::from_millis(600),
+        Duration::ZERO,
+    ));
+    let (_root, exec, dir) = holding(cluster.clone(), adjust);
+    tokio::join!(
+        run(&exec, step_in(&dir, a.0, a.1, a.2)),
+        run(&exec, step_in(&dir, b.0, b.1, b.2))
+    );
     cluster
 }
 
@@ -562,10 +656,6 @@ async fn two_steps(
 /// waits for it, and so does a step for which the run has no memory left.
 #[tokio::test]
 async fn steps_of_one_run_wait_only_for_conflicting_paths_and_the_runs_memory() {
-    let many = |s: &mut JobSettings| {
-        s.run_steps = 8;
-        s.run_memory = "28Gi".into();
-    };
     let gib = Some(2 << 30);
     let c = two_steps(
         many,
@@ -574,7 +664,7 @@ async fn steps_of_one_run_wait_only_for_conflicting_paths_and_the_runs_memory() 
     )
     .await;
     assert!(
-        c.overlapped(),
+        c.overlapped("step"),
         "two readers of one path and a disjoint writer"
     );
     let c = two_steps(
@@ -583,14 +673,17 @@ async fn steps_of_one_run_wait_only_for_conflicting_paths_and_the_runs_memory() 
         (&[], &["sealed"], gib),
     )
     .await;
-    assert!(!c.overlapped(), "a writer of what a running step reads");
+    assert!(
+        !c.overlapped("step"),
+        "a writer of what a running step reads"
+    );
     let c = two_steps(
         many,
         (&[], &["exports/describe-challenge"], gib),
         (&[], &["exports/describe-solution"], gib),
     )
     .await;
-    assert!(c.overlapped(), "two writers of different directories");
+    assert!(c.overlapped("step"), "two writers of different directories");
     // 14Gi each, unmeasured, in a run of 14Gi: one after the other.
     let c = two_steps(
         |s| s.run_steps = 8,
@@ -599,17 +692,115 @@ async fn steps_of_one_run_wait_only_for_conflicting_paths_and_the_runs_memory() 
     )
     .await;
     assert!(
-        !c.overlapped(),
+        !c.overlapped("step"),
         "two steps the run's memory holds only one of"
     );
-    let asked = c.steps.lock().unwrap()[0].3["requests"]["memory"].clone();
-    assert_eq!(asked, "14336Mi");
+    assert_eq!(c.jobs("step")[0].memory(), "14336Mi");
     let c = two_steps(|s| s.run_steps = 8, (&["a"], &[], gib), (&["b"], &[], gib)).await;
     assert!(
-        c.overlapped(),
+        c.overlapped("step"),
         "two measured steps that fit the run together"
     );
-    assert_eq!(c.steps.lock().unwrap()[0].3["requests"]["memory"], "2048Mi");
+    assert_eq!(c.jobs("step")[0].memory(), "2048Mi");
+}
+
+/// Copies onto the run's volume go one at a time, and a copy that would change what a running
+/// step reads waits for that step to end.
+#[tokio::test]
+async fn copies_onto_the_volume_take_turns_and_wait_for_running_readers() {
+    let cluster = Arc::new(HoldingCluster::new(
+        Duration::from_millis(800),
+        Duration::from_millis(150),
+    ));
+    let (_root, exec, dir) = holding(cluster.clone(), many);
+    for d in ["in/a", "in/b"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+        std::fs::write(dir.join(d).join("f"), d).unwrap();
+    }
+    let gib = Some(2 << 30);
+    tokio::join!(
+        run(&exec, step_in(&dir, &["in/a"], &[], gib)),
+        run(&exec, step_in(&dir, &["in/b"], &[], gib))
+    );
+    assert_eq!(cluster.jobs("in").len(), 2);
+    assert!(
+        !cluster.overlapped("in"),
+        "two copies onto one volume at once"
+    );
+    assert!(cluster.overlapped("step"));
+
+    // A reader of `exports` runs; a file then appears there for another step.
+    let reader = run(&exec, step_in(&dir, &["exports"], &[], gib));
+    let writer = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::fs::create_dir_all(dir.join("exports")).unwrap();
+        std::fs::write(dir.join("exports/x.ndjson"), b"x").unwrap();
+        run(&exec, step_in(&dir, &["exports/x.ndjson"], &[], gib)).await
+    };
+    tokio::join!(reader, writer);
+    let steps = cluster.jobs("step");
+    let read = &steps[steps.len() - 2];
+    let copy = cluster.jobs("in").pop().unwrap();
+    assert!(
+        read.end <= copy.start,
+        "the copy changed exports while a step read it"
+    );
+}
+
+/// While a pod of the run is live, the run's next Job must go to its node, where the volume is
+/// attached; it waits until that pod is placed. With no pod live, a Job may go anywhere.
+#[tokio::test]
+async fn a_jobs_node_is_required_while_a_pod_of_its_run_is_live() {
+    let cluster = Arc::new(HoldingCluster::new(
+        Duration::from_millis(1500),
+        Duration::ZERO,
+    ));
+    let (_root, exec, dir) = holding(cluster.clone(), many);
+    let gib = Some(2 << 30);
+    tokio::join!(
+        run(&exec, step_in(&dir, &["a"], &[], gib)),
+        run(&exec, step_in(&dir, &["b"], &[], gib))
+    );
+    let steps = cluster.jobs("step");
+    assert_eq!(steps[0].required_node(), None);
+    assert_eq!(steps[1].required_node().as_deref(), Some("node-a"));
+    assert!(
+        steps[1].start.duration_since(steps[0].start) >= Duration::from_millis(100),
+        "the second Job was made before the first pod was placed"
+    );
+    run(&exec, step_in(&dir, &["c"], &[], gib)).await;
+    assert_eq!(
+        cluster.jobs("step")[2].required_node(),
+        None,
+        "no pod of the run was live"
+    );
+}
+
+/// A step that asked for its measured need and ran out of it runs once more with
+/// `QED_STEP_MEMORY`, and its log says so; a step that had `QED_STEP_MEMORY` is not run again.
+#[tokio::test]
+async fn a_measured_step_that_runs_out_of_memory_runs_again_with_the_most() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    *cluster.out_of_memory.lock().unwrap() = 1;
+    let (_root, exec, dir) = holding(cluster.clone(), |_| {});
+    let (o, log) = run(&exec, step_in(&dir, &["a"], &[], Some(2 << 30))).await;
+    assert_eq!(o.exit_code, Some(0), "{o:?}");
+    assert_eq!(
+        (o.out_of_memory, o.ran_out_of_memory_at),
+        (None, Some(2 << 30))
+    );
+    assert!(
+        log.contains("[qed: the step used all of its 2048 MiB; it runs again with 14336 MiB]"),
+        "{log}"
+    );
+    let asked: Vec<Value> = cluster.jobs("step").iter().map(Held::memory).collect();
+    assert_eq!(asked, ["2048Mi", "14336Mi"]);
+
+    *cluster.out_of_memory.lock().unwrap() = 1;
+    let (o, _) = run(&exec, step_in(&dir, &["b"], &[], None)).await;
+    assert_eq!(o.out_of_memory, Some(14 << 30));
+    assert_eq!(o.ran_out_of_memory_at, None);
+    assert_eq!(cluster.jobs("step").len(), 3);
 }
 
 /// What a step writes only to its scratch directories is not copied back: no Job but its own.
