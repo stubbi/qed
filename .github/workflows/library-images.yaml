@@ -1,0 +1,85 @@
+# Build a separately versioned dependency environment only when requested on
+# reviewed main. No PR code or caller-provided recipe enters this workflow.
+name: Library images
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment_id:
+        description: Reviewed library recipe
+        required: true
+        type: choice
+        options: [v4.33.1-fc-9097e2f9]
+      verify_image:
+        description: Signed QED verifier image by immutable digest
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: qed-library-images
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.repository == 'stubbi/qed' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      deployments: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Require tested main
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          REQUIRED_JOBS: '["rust", "pipeline", "image (web)", "image (worker)", "image (verify)"]'
+          DEPLOY_WORKFLOW: library-images.yaml
+          DEPLOY_ENVIRONMENT: library-image
+          DEPLOY_PATHS: |
+            deploy/environment/**
+            deploy/environments/**
+            .github/workflows/library-images.yaml
+            scripts/build-library-image.sh
+            scripts/sign-library-image.sh
+        run: scripts/check-merged-pr.sh "$SHA"
+
+      - name: Make room for a source build
+        if: steps.gate.outputs.publish == 'true'
+        run: scripts/free-runner-disk.sh
+
+      - name: Install pinned build and signing tools
+        if: steps.gate.outputs.publish == 'true'
+        run: scripts/install-ci-tools.sh buildx cosign syft
+
+      - name: Log in to ghcr.io
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+
+      - name: Build from pinned source, publish and sign the library
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          ID: ${{ inputs.environment_id }}
+          VERIFY_IMAGE: ${{ inputs.verify_image }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          digest="$(scripts/build-library-image.sh "$ID" "$VERIFY_IMAGE" "$SHA")"
+          ref="ghcr.io/stubbi/qed-env@$digest"
+          scripts/sign-library-image.sh "$ref" "$SHA"
+          printf 'Environment: %s\n\nSigned library image: %s\n\nVerifier base: %s\n' "$ID" "$ref" "$VERIFY_IMAGE" >> "$GITHUB_STEP_SUMMARY"
