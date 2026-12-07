@@ -755,4 +755,37 @@ mod tests {
         assert_eq!(v["spec"]["resources"]["requests"]["storage"], "20Gi");
         assert_eq!(v["metadata"]["labels"]["qed.so/run"], "1");
     }
+
+    /// ADR 0027: how gVisor caches a step's mounts is a setting of the QED Lean nodes. A
+    /// `dev.gvisor.spec.mount.*` hint that marks a volume as the pod's own puts an overlay on it:
+    /// a read-only library volume cannot carry one and the sandbox does not start, and on the run's
+    /// volume the step's writes would stay in the overlay where no `collect` Job finds them.
+    #[test]
+    fn no_pod_carries_a_gvisor_hint() {
+        let mut s = settings();
+        let id = "v4.33.1-fc-9097e2f9";
+        s.environment_images.insert(
+            id.into(),
+            format!("ghcr.io/stubbi/qed-env@sha256:{}", "a".repeat(64)),
+        );
+        let dir = s.work_root.join("qed-run-1");
+        let mut cmd = build_cmd(&dir);
+        cmd.ro
+            .push(crate::config::environment_root(id).join(".lake/build/lib/lean"));
+        let jobs = [
+            step_job(&s, "n", "1", "qed-run-1", &dir, 1, &cmd).unwrap(),
+            collect_job(&s, "n", "1", "qed-run-1", "https://h/p", &"a".repeat(64)).unwrap(),
+        ];
+        for j in jobs {
+            let j = serde_json::to_value(j).unwrap();
+            for meta in [&j["metadata"], &j["spec"]["template"]["metadata"]] {
+                let hints: Vec<&String> = meta
+                    .get("annotations")
+                    .and_then(Value::as_object)
+                    .map(|a| a.keys().filter(|k| k.starts_with("dev.gvisor.")).collect())
+                    .unwrap_or_default();
+                assert!(hints.is_empty(), "{hints:?}");
+            }
+        }
+    }
 }
