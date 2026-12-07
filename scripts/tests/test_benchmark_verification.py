@@ -2,6 +2,7 @@
 import copy
 import importlib.util
 import pathlib
+import tempfile
 import unittest
 
 spec = importlib.util.spec_from_file_location(
@@ -85,6 +86,110 @@ class VerificationBenchmarkTests(unittest.TestCase):
         self.assertFalse(rows[0]["comparable"])
         self.assertEqual(summary["all_attempts"]["qed_total_seconds"]["count"], 1)
         self.assertEqual(summary["matched_mathematical_verdicts"]["qed_total_seconds"]["count"], 0)
+
+    def test_client_observation_measures_first_terminal_response(self):
+        observed = {}
+        pending = {"items": [{"id": "item", "state": "running"}]}
+        finished = {"items": [{"id": "item", "state": "finished"}]}
+        benchmark.observe_finished(pending, observed, 2.0)
+        self.assertEqual(observed, {})
+        benchmark.observe_finished(finished, observed, 3.2)
+        benchmark.observe_finished(finished, observed, 4.3)
+        self.assertEqual(observed, {"item": 3.2})
+
+    def test_partition_retains_order_and_request_bounds(self):
+        _, batch = self.fixture()
+        batch.update(schema="qed.verification-batch/v1", request_id="12345678-1234-1234-1234-123456789012")
+        batch["items"] *= 3
+        parts = benchmark.partition_batch(batch, max_items=2)
+        self.assertEqual([len(p["items"]) for p in parts], [2, 1])
+        self.assertEqual(len({p["request_id"] for p in parts}), 2)
+        self.assertEqual([i for p in parts for i in p["items"]], batch["items"])
+        self.assertEqual(parts, benchmark.partition_batch(batch, max_items=2))
+        one = benchmark.partition_batch(batch, max_items=100)
+        self.assertEqual(one, [batch])
+        with self.assertRaises(ValueError):
+            benchmark.partition_batch(batch, max_source=1)
+        with self.assertRaises(ValueError):
+            benchmark.partition_batch(batch, max_body=1)
+
+    def test_two_part_burst_retries_evidence_and_preserves_item_addresses(self):
+        baseline, batch = self.fixture()
+        row0 = baseline[0]
+        row1 = copy.deepcopy(row0)
+        row1["key"] = "1"
+        row1["run_id"] = 2
+        item0 = batch["items"][0]
+        item1 = dict(item0, key="1")
+        parts = [{"items": [item0]}, {"items": [item1]}]
+        manifests = {"0": row0, "1": row1}
+        calls = []
+        evidence_retries = {}
+
+        def fake(_opener, _origin, _token, path, body=None, timeout=60):
+            calls.append(path)
+            self.assertGreater(timeout, 0)
+            if path == "verification-batches":
+                key = body["items"][0]["key"]
+                row = manifests[key]
+                return 202, {"id": "batch-" + key, "items": [{
+                    "key": key, "id": "item-" + key, "state": "finished", "verdict": "pass",
+                    "verification_id": "run-" + key, "environment": "test", "polarity": "proof",
+                    "accepted_at": row["created_at"], "started_at": row["started_at"],
+                    "finished_at": row["finished_at"],
+                }]}
+            key = path.split("/")[1].removeprefix("batch-")
+            self.assertEqual(path, f"verification-batches/batch-{key}/items/item-{key}/verification")
+            evidence_retries[key] = evidence_retries.get(key, 0) + 1
+            if key == "1" and evidence_retries[key] == 1:
+                return 429, {"retry_after": 0.0001}
+            row = manifests[key]
+            manifest = row["input_manifest"]
+            env = dict(manifest["environment"], images={"verify": "v", "environment": "e"})
+            return 200, {"verification_id": "run-" + key, "attestation_sha256": "e" * 64,
+                "attestation": {"attestation_sha256": "e" * 64, "environment": env,
+                    "subject": {"kind": "pair", "inputs": manifest["files"], "target": "x",
+                                "target_module": "Challenge", "candidates": ["y"]},
+                    "claim": {"result": "pass", "target": "x", "polarity": "proof", "theorem": "y"}}}
+
+        with tempfile.TemporaryDirectory() as td:
+            out = pathlib.Path(td) / "result.json"
+            result = benchmark.run_benchmark(None, "https://example.test", "token", [row0, row1],
+                                             manifests, parts, 0.001, 10, out, fake)
+        self.assertEqual(result["batch_ids"], ["batch-0", "batch-1"])
+        self.assertEqual(result["comparable_count"], 2)
+        self.assertEqual(evidence_retries, {"0": 1, "1": 2})
+        for r in result["rows"]:
+            self.assertEqual(r["batch_id"], "batch-" + r["key"])
+            self.assertEqual(r["evidence"]["item_id"], r["item_id"])
+            self.assertEqual(r["evidence"]["images"]["environment"], "e")
+            self.assertGreaterEqual(r["qed_client_total_seconds"], 0)
+
+    def test_submission_or_evidence_failure_retains_partial_state(self):
+        baseline, batch = self.fixture()
+        row = baseline[0]
+        status = {"id": "batch", "items": [{"key": "0", "id": "item", "state": "finished",
+                  "verdict": "pass", "verification_id": "v"}]}
+        for failure_phase, parts in [("submission", [batch, batch]), ("evidence", [batch])]:
+            calls = 0
+
+            def fake(_opener, _origin, _token, _path, _body=None, timeout=60):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return 202, status
+                raise RuntimeError("fixture transport error")
+
+            with tempfile.TemporaryDirectory() as td:
+                out = pathlib.Path(td) / "result.json"
+                with self.assertRaises(RuntimeError):
+                    benchmark.run_benchmark(None, "https://example.test", "token", [row], {"0": row},
+                                             parts, 0.001, 10, out, fake)
+                saved = benchmark.json.loads((out.with_name("result.json.incomplete.json")).read_text())
+                self.assertEqual(saved["phase"], failure_phase)
+                self.assertEqual(saved["submissions"][0]["id"], "batch")
+                self.assertTrue(saved["incomplete"])
+                self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ use crate::Revision;
 pub const SCHEMA: &str = "qed.verification-batch/v1";
 pub const MAX_ITEMS: usize = 100;
 pub const MAX_MODULES: usize = 16;
-pub const MAX_FILE_BYTES: usize = 256 * 1024;
+pub const MAX_FILE_BYTES: usize = 512 * 1024;
 pub const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
 
@@ -467,6 +467,33 @@ mod tests {
             panic!("fixture origin");
         };
         *path = "Other.lean".into();
+        assert!(batch.validate().is_err());
+    }
+
+    #[test]
+    fn pair_files_allow_larger_proofs_but_keep_strict_source_budget() {
+        let mut batch = valid();
+        let Input::Pair { solution, .. } = &mut batch.items[0].input else {
+            panic!("fixture pair");
+        };
+        solution.text = "x".repeat(MAX_FILE_BYTES);
+        batch.validate().unwrap();
+        let Input::Pair { solution, .. } = &mut batch.items[0].input else {
+            panic!("fixture pair");
+        };
+        solution.text.push('x');
+        assert!(batch.validate().is_err());
+        let Input::Pair { solution, .. } = &mut batch.items[0].input else {
+            panic!("fixture pair");
+        };
+        solution.text.pop();
+        let item = batch.items[0].clone();
+        batch.items = (0..17)
+            .map(|i| Item {
+                key: format!("item-{i}"),
+                ..item.clone()
+            })
+            .collect();
         assert!(batch.validate().is_err());
     }
 
