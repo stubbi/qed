@@ -181,6 +181,12 @@ pub struct RunOutput {
 pub const MAX_ANCESTRY: usize = 200_000;
 
 impl RunOutput {
+    /// A recorded input-policy refusal cannot be fixed by fetching the same
+    /// immutable input again. Unknown/operational faults keep the retry budget.
+    pub fn retryable_fault(&self) -> bool {
+        retryable_fault(&self.attestation.steps)
+    }
+
     pub fn declaration_hashes(&self) -> Vec<DeclarationHashes> {
         self.declarations.iter().map(|d| d.hashes.clone()).collect()
     }
@@ -2411,9 +2417,8 @@ async fn fetch_repository(
                 "the project asks for {toolchain_file}; this environment is {}",
                 ctx.env.toolchain
             );
-        } else if let Err(why) = libraries::refuse_compiled(fetched, None) {
-            s.verdict = StepVerdict::Fault;
-            s.reason = why;
+        } else if let Err(error) = libraries::refuse_compiled(fetched, None) {
+            record_admission_fault(s, error);
         } else {
             match comparator::read_project(&project_dir, &spec.comparators) {
                 Ok(read) => {
@@ -2669,9 +2674,7 @@ async fn run_project_input(
         if o.ok()
             && let Err(why) = libraries::refuse_compiled(&project_dir, Some(&provided))
         {
-            let s = &mut rec.steps[idx as usize];
-            s.verdict = StepVerdict::Fault;
-            s.reason = why;
+            record_admission_fault(&mut rec.steps[idx as usize], why);
         }
     }
     // A package the environment provides is read from the environment's own directory, never
@@ -3053,6 +3056,31 @@ async fn run_project_input(
         pair: None,
         ancestry,
     })
+}
+
+fn retryable_fault(steps: &[StepRecord]) -> bool {
+    !steps.iter().any(|step| {
+        step.counts
+            && step.verdict == StepVerdict::Fault
+            && matches!(step.name.as_str(), "fetch:source" | "fetch:dependencies")
+            && step
+                .outputs
+                .get("input_policy_fault")
+                .and_then(Value::as_bool)
+                == Some(true)
+    })
+}
+
+/// Set the marker only for a positive finding by the trusted input scanner.
+fn record_admission_fault(step: &mut StepRecord, error: libraries::AdmissionError) {
+    step.verdict = StepVerdict::Fault;
+    if matches!(&error, libraries::AdmissionError::Policy(_)) {
+        step.outputs
+            .insert("input_policy_fault".into(), json!(true));
+    } else {
+        step.outputs.remove("input_policy_fault");
+    }
+    step.reason = error.to_string();
 }
 
 /// A `lake build`'s verdict: a build that fails is the project's rejection; one that wrote into the
@@ -3517,6 +3545,49 @@ fn fetch_network_env(c: &mut Command, dir: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_counted_admission_policy_fault_suppresses_retries() {
+        let mut step = StepRecord {
+            idx: 0,
+            name: "fetch:dependencies".into(),
+            kind: StepKind::Fetch,
+            command: vec![],
+            image: String::new(),
+            sandbox: String::new(),
+            started_at: String::new(),
+            finished_at: String::new(),
+            wall_ms: 0,
+            cpu_ms: 0,
+            peak_memory_bytes: 0,
+            exit_code: Some(0),
+            signal: None,
+            verdict: StepVerdict::Ok,
+            counts: true,
+            reason: String::new(),
+            log: None,
+            outputs: BTreeMap::new(),
+        };
+        assert!(retryable_fault(std::slice::from_ref(&step)));
+        record_admission_fault(
+            &mut step,
+            libraries::AdmissionError::Inspection("unavailable".into()),
+        );
+        assert_eq!(step.verdict, StepVerdict::Fault);
+        assert!(retryable_fault(std::slice::from_ref(&step)));
+        assert!(!step.outputs.contains_key("input_policy_fault"));
+        record_admission_fault(
+            &mut step,
+            libraries::AdmissionError::Policy("refused build artifact".into()),
+        );
+        assert_eq!(step.verdict, StepVerdict::Fault);
+        assert!(!retryable_fault(std::slice::from_ref(&step)));
+        step.counts = false;
+        assert!(retryable_fault(std::slice::from_ref(&step)));
+        step.counts = true;
+        step.name = "build:project".into();
+        assert!(retryable_fault(std::slice::from_ref(&step)));
+    }
 
     #[test]
     fn a_fresh_kernel_must_accept_each_root() {

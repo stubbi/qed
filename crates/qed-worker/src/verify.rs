@@ -105,8 +105,9 @@ pub fn declaration_rows(out: &RunOutput) -> Vec<record::DeclarationRow> {
 }
 
 /// Run a verify job. Errors are infrastructure failures: the job is retried with backoff. Every run
-/// that finished is recorded. A pass or fail completes the job; a fault is recorded too, and the job
-/// is tried again after a backoff until its attempts run out.
+/// that finished is recorded. A pass, fail or positively identified input-policy fault completes
+/// this job. Other faults retry until its attempts run out. This does not change later submission
+/// or re-verification policy; private batch requests are excluded from the periodic fault sweep.
 pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     let candidate_id: Uuid = job.payload["candidate"]
         .as_str()
@@ -334,7 +335,14 @@ async fn run_created(
     )
     .await?;
     let finished = if att.claim.result == qed_core::run::RunResult::Fault {
-        jobs::retry_fault(&mut *tx, job.id, &app.config.worker_id, &att.claim.reason).await?
+        jobs::finish_fault(
+            &mut *tx,
+            job.id,
+            &app.config.worker_id,
+            &att.claim.reason,
+            out.retryable_fault(),
+        )
+        .await?
     } else {
         jobs::complete(&mut *tx, job.id, &app.config.worker_id).await?
     };
