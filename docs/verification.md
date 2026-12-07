@@ -46,6 +46,12 @@ A run is a list of ordered steps, like a CI job. Each step records its name, com
 secrets), image digest, sandbox, start and end, wall time, CPU time, peak memory, exit code or
 signal, verdict, whether it counts toward the result, a reason, and its full log.
 
+A step starts once the steps it reads from have finished, and steps that do not read each other's
+outputs may run at once, as many as the executor has places for (ADR 0024): one by default, and
+`QED_RUN_STEPS` in Kubernetes. Each step keeps its number below whenever it ran. A step is skipped
+when a step it reads from rejected or faulted, and only then: the kernels are independent checks,
+so none is skipped for another's verdict.
+
 ### A pair: a challenge and a solution
 
 A challenge is a statement file (`theorem main : … := sorry`). A solution is a Lean file that imports
@@ -55,13 +61,13 @@ the challenge's module and declares the expected theorem.
 | --- | --- | --- | --- |
 | 0 | `fetch:inputs` | Writes the challenge and solution files into the run's work directory | none |
 | 1 | `build:challenge:<module>` | `lean -o` for each challenge module in import order | none |
-| 2 | `export:challenge` | `qed-export` writes the challenge's environment as NDJSON, and the describe lines of its declarations | none |
+| 2 | `export:challenge` | `qed-export` writes the challenge's environment as NDJSON, and the describe lines of its declarations. Runs beside 3 | none |
 | 3 | `build:solution` | Compiles the solution; refuses a `module` header; seals the `.olean` | none |
-| 3b | `check:modules` | Where counted kernels read modules: `qed-modcheck` refuses a module whose names and constants disagree ([below](#the-names-and-constants-of-a-module)) | none |
-| 4 | `export:solution` | Exports the solution's environment and describes its declarations | none |
-| 5 | `analyze` | Trusted: parses both exports, checks the core, checks the statement, the axioms and the names | n/a |
-| 6.. | `kernel:<name>` | One step per kernel of the environment's profile | none |
-| n-1 | `compare:comparator` | `lake comparator` on the two exports, where the profile has it | none |
+| 3b | `check:modules` | Where counted kernels read modules: `qed-modcheck` refuses a module whose names and constants disagree ([below](#the-names-and-constants-of-a-module)). After 3, beside 4 | none |
+| 4 | `export:solution` | Exports the solution's environment and describes its declarations. After 3 | none |
+| 5 | `analyze` | Trusted: parses both exports, checks the core, checks the statement, the axioms and the names. After 2 and 4 | n/a |
+| 6.. | `kernel:<name>` | One step per kernel of the environment's profile, all at once: a module or fresh kernel after 3b, an export kernel after 5 | none |
+| n-1 | `compare:comparator` | `lake comparator` on the two exports, where the profile has it. After 5, beside the export kernels | none |
 | n | `seal` | Writes the attestation | n/a |
 
 ### A project at a commit
@@ -76,7 +82,7 @@ the challenge's module and declares the expected theorem.
 | 2 | `export:project` | Exports every module the build produced, the project's and its fetched packages', except challenge modules, and writes a describe line for each of their declarations | none |
 | 3 | `analyze` | Core check, the list of declarations, axioms per declaration | n/a |
 | 3b | `export:challenge:<config>`, `export:solution:<config>` | Export each comparator module with its declaration ownership table | none |
-| 4.. | `kernel:<name>` | One step per kernel, including the disjoint challenge inputs | none |
+| 4.. | `kernel:<name>` | One step per kernel, including the disjoint challenge inputs, all at once | none |
 | 5.. | `analyze:<config>`, `compare:comparator:<config>` | Per comparator configuration (below) | none |
 | n | `seal` | Writes the attestation | n/a |
 
@@ -305,6 +311,13 @@ last Job (`spec::prefer_node`, a preferred node affinity): when that node lacks 
 requests or is gone, the Job runs elsewhere and the volume follows it. While it has room, a run's
 steps share that node even when another node is idle.
 
+**Steps of a run at once.** Steps of one run that run at once share its volume, so they share a
+node. A step waits for its share of the run's memory (`QED_RUN_MEMORY`, `QED_STEP_MEMORY` by
+default), then until no other step of the run writes a path it reads or writes, or reads a path it
+writes (`kube/places.rs`). Copies onto the volume go one at a time, and one waits while a running
+step reads a path it would change. The worker holds what it knows of the volume only to read or
+change it, never for a Job.
+
 **Every Job.** RuntimeClass `gvisor-qed`; the QED Lean pool's node selector and toleration
 (`sciencehub.sh/pool=qed-lean`, `QED_VERIFY_POOL`) and priority class `qed-verify`. The pool starts
 with no node, and the cluster autoscaler starts one only for a pod at or above its expendable
@@ -314,7 +327,11 @@ digest. If `QED_VERIFY_PULL_SECRET` is set, only the kubelet uses that Secret (A
 Containers receive neither a service account token nor a Secret. They run as uid and gid 65534
 with `runAsNonRoot`, `fsGroup` 65534, a read-only root, no privilege escalation and all capabilities
 dropped. Pod Security requires `RuntimeDefault`. The pinned runsc handler measured in ADR 0006
-ignores OCI seccomp profiles with its configured flags. Memory is requested at its limit.
+ignores OCI seccomp profiles with its configured flags. Memory is requested at its limit:
+`QED_STEP_MEMORY` for a step that loads compiled modules (builds, exports, module and fresh
+kernels), and for a step that reads only exports or the run's own modules what QED measured for it,
+at least `QED_STEP_MEMORY_MIN` (ADR 0024). A step's temporary directories (`Command::scratch`, the
+comparator's `TMPDIR`) are empty directories of its own pod.
 The Job uses `restartPolicy: Never`,
 `backoffLimit: 0` and `ttlSecondsAfterFinished: 600`. The pod's `activeDeadlineSeconds` is the step's
 time limit. The Job's deadline is ten minutes longer for scheduling and the image pull.
@@ -329,7 +346,8 @@ step's mounts with what it last put on the volume. When anything differs, it wri
 the difference (`qed-archive/v1`, `crates/qed-verify/src/transfer.rs`), stores it in the staging
 bucket under `tmp/runs/<id>/` with its own key, and starts a `collect` Job. Set `QED_STAGING_BUCKET`
 to use a separate bucket for these transfers. It defaults to `QED_ARTIFACTS_BUCKET`. After a step
-that may write, a second `collect` Job packs exactly the paths the step could write and uploads them. A
+that may write, a second `collect` Job packs exactly the paths the step could write and uploads them;
+its scratch directories are not among them. A
 `collect` Job runs only `qed-verify collect`, with one argument that matters: a pre-signed GET URL
 of a plan the worker wrote, and the plan's SHA-256. The plan holds a URL for the input archive
 (with its SHA-256 and size), or one PUT URL per 64 MiB chunk of the outputs and one for their index.

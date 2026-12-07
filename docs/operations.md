@@ -127,6 +127,9 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_VERIFY_POOL`, `QED_VERIFY_PRIORITY_CLASS` | `sciencehub.sh/pool=qed-lean`, `qed-verify` | The node selector and toleration of the QED Lean pool; the Jobs' priority class, which must be at or above the cluster autoscaler's expendable cutoff (-10 by default) so that a waiting Job starts a node |
 | `QED_VERIFY_VOLUME_SIZE`, `QED_VERIFY_STORAGE_CLASS` | `20Gi`, the cluster's default | Each run's PersistentVolumeClaim |
 | `QED_STEP_MEMORY`, `QED_STEP_CPU` | `14Gi`, `1` | A step's memory (requested at the limit) and CPU request |
+| `QED_STEP_MEMORY_MIN` | `1Gi` | The least a step with a measured need requests (ADR 0024); set it to `QED_STEP_MEMORY` to give every step the same |
+| `QED_RUN_STEPS` | `1` | Steps of one run at once, where their inputs are ready (ADR 0024) |
+| `QED_RUN_MEMORY` | `QED_STEP_MEMORY` | What the steps of one run request together at most; they share its volume, so it must fit one node |
 | `QED_VERIFY_MAX_OUTPUT_BYTES` | 4 GiB | The most a step's outputs may weigh when they are copied back to the worker; fewer than 1,024 chunks of 64 MiB |
 | `QED_DOI_ENABLED` and the DataCite settings | off | [dois.md](dois.md) |
 | `QED_REVIEWS_ENABLED` and the provider settings | off | [reviews.md](reviews.md) |
