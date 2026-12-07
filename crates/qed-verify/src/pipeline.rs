@@ -797,6 +797,17 @@ fn open_export(path: &Path) -> Result<std::fs::File, String> {
     Ok(f)
 }
 
+/// The trusted side reads and parses exports, and stores them, one run at a time. One Formal
+/// Conjectures pair's two exports took 163 to 180 MiB each parsed, and keeping an export reads
+/// the whole file; a worker runs several runs at once (`QED_CLASSES`) in a fixed memory limit, and
+/// 512Mi was not enough for one pair. The steps that run in pods do not wait for this.
+static EXPORT_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// Hold [`EXPORT_READS`] while reading exports. The semaphore is never closed.
+async fn export_reads() -> Option<tokio::sync::SemaphorePermit<'static>> {
+    EXPORT_READS.acquire().await.ok()
+}
+
 fn read_export(path: &Path, limits: Limits) -> Result<Export, String> {
     Export::parse(open_export(path)?, limits).map_err(|e| format!("the export cannot be read: {e}"))
 }
@@ -1141,6 +1152,7 @@ async fn kernels(
                     continue;
                 }
                 let mut compared_evidence: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+                let exports = export_reads().await;
                 let commands: Result<Vec<_>, String> = inputs
                     .iter_mut()
                     .map(|input| {
@@ -1155,6 +1167,7 @@ async fn kernels(
                         Ok(argv)
                     })
                     .collect();
+                drop(exports);
                 let commands = match commands {
                     Ok(commands) => commands,
                     Err(reason) => {
@@ -1857,6 +1870,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         )
         .await;
     } else {
+        let _exports = export_reads().await;
         let limits = ctx.limits;
         let ce = read_export(&ch_export, limits);
         let se = read_export(&sol_export, limits);
@@ -2905,6 +2919,7 @@ async fn run_project_input(
         )
         .await;
     } else {
+        let _exports = export_reads().await;
         let pe = read_export(&export, ctx.limits);
         let keep = match &pe {
             Ok(e) => keep_export(ctx, &export, e.bytes).await,
@@ -3241,6 +3256,7 @@ async fn compare_config(
         cmp.theorems = skipped(why);
         return Ok((cmp, refs));
     }
+    let exports = export_reads().await;
     let ce = read_export(&x.export(w, "challenge"), ctx.limits);
     let se = read_export(&x.export(w, "solution"), ctx.limits);
     for (role, e) in [("challenge", &ce), ("solution", &se)] {
@@ -3363,6 +3379,7 @@ async fn compare_config(
     }
     cmp.verdict = verdict;
     cmp.theorems = theorems;
+    drop(exports);
     // `lake comparator` on the same two exports, as the pair pipeline runs it.
     if let Some(lc) = &ctx.env.comparator {
         let name = format!("compare:comparator:{rel}");
@@ -3560,6 +3577,20 @@ mod tests {
                 .unwrap();
             assert_eq!(status.code(), Some(expected));
         }
+    }
+
+    /// One run at a time reads exports on the trusted side; a second waits for the first.
+    #[tokio::test]
+    async fn exports_are_read_one_run_at_a_time() {
+        let first = export_reads().await.expect("the semaphore is never closed");
+        let second =
+            tokio::time::timeout(std::time::Duration::from_millis(50), export_reads()).await;
+        assert!(
+            second.is_err(),
+            "a second run read exports while the first held them"
+        );
+        drop(first);
+        assert!(export_reads().await.is_some());
     }
 
     /// Every module is replayed in a process of its own, and the step fails with the first module
