@@ -83,13 +83,14 @@ impl KubeCluster {
         ))
     }
 
-    /// What holds the Job's pod back, from the pod and its events.
-    async fn not_started(&self, job: &str) -> String {
-        let Ok(Some(pod)) = self.the_pod(job).await else {
-            return match self.create_failure(job).await {
-                Some(why) => format!("no pod was created: {why}"),
-                None => "no pod was created".into(),
-            };
+    /// What holds the Job's pod back, from the pod and its events. `seen` is the pod as last seen
+    /// waiting: the Job's own deadline deletes its pod, often just before the worker looks.
+    async fn not_started(&self, job: &str, seen: Option<&Pod>) -> String {
+        let pod = match (self.the_pod(job).await, seen) {
+            (Ok(Some(pod)), _) => pod,
+            (_, Some(pod)) => pod.clone(),
+            (Ok(None), None) => return self.no_pod(job, None).await,
+            (Err(e), None) => return self.no_pod(job, Some(e.to_string())).await,
         };
         let name = pod.metadata.name.clone().unwrap_or_default();
         let lp = ListParams::default().fields(&format!(
@@ -102,6 +103,33 @@ impl KubeCluster {
             .map(|l| l.items)
             .unwrap_or_default();
         held_by(&pod, &events)
+    }
+
+    /// What a Job without a pod says about it: its status, its newest events, and any error from
+    /// the API on the way, so a run page can name the cause without access to the cluster.
+    async fn no_pod(&self, job: &str, pods_error: Option<String>) -> String {
+        let mut parts = Vec::new();
+        if let Some(e) = pods_error {
+            parts.push(format!("its pods could not be listed: {}", clip(&e, 160)));
+        }
+        match self.jobs.get(job).await {
+            Ok(j) => parts.push(job_status(&j)),
+            Err(e) => parts.push(format!(
+                "the Job could not be read: {}",
+                clip(&e.to_string(), 160)
+            )),
+        }
+        let lp = ListParams::default().fields(&format!(
+            "involvedObject.kind=Job,involvedObject.name={job}"
+        ));
+        match self.events.list(&lp).await {
+            Ok(l) => parts.push(newest_events(&l.items, 2)),
+            Err(e) => parts.push(format!(
+                "its events could not be read: {}",
+                clip(&e.to_string(), 160)
+            )),
+        }
+        clip(&format!("no pod was created; {}", parts.join("; ")), 600)
     }
 
     async fn the_pod(&self, job: &str) -> anyhow::Result<Option<Pod>> {
@@ -117,11 +145,12 @@ impl KubeCluster {
     ) -> anyhow::Result<Outcome> {
         let started = Instant::now();
         let deadline = started + wait;
+        let mut waiting: Option<Pod> = None;
         // Waiting for a pod that runs (or already ended).
         let pod_name = loop {
             if Instant::now() > deadline {
                 // The step never ran, so this is the cluster's fault: say what held it.
-                let why = self.not_started(name).await;
+                let why = self.not_started(name, waiting.as_ref()).await;
                 return Ok(Outcome {
                     log_incomplete: true,
                     log_transport_interrupted: true,
@@ -168,6 +197,7 @@ impl KubeCluster {
                     if phase != "Pending" {
                         break p.metadata.name.unwrap_or_default();
                     }
+                    waiting = Some(p);
                 }
             }
             // The pod has not run, so the step did not either.
@@ -175,7 +205,7 @@ impl KubeCluster {
                 let error = if timed_out {
                     format!(
                         "its pod did not start before the Job's deadline: {}",
-                        self.not_started(name).await
+                        self.not_started(name, waiting.as_ref()).await
                     )
                 } else {
                     format!("the Job failed before its step ran: {why}")
@@ -253,6 +283,66 @@ async fn follow_pod_logs(stream: impl AsyncRead, log: &Sender<Vec<u8>>) -> bool 
     }
 }
 
+/// `s` cut to `n` characters, with an ellipsis when it was longer.
+fn clip(s: &str, n: usize) -> String {
+    let s = s.trim();
+    match s.char_indices().nth(n) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
+/// A Job's counts, conditions and suspension, in one line.
+fn job_status(j: &Job) -> String {
+    let st = j.status.as_ref();
+    let mut s = format!(
+        "the Job has {} active, {} succeeded, {} failed pods",
+        st.and_then(|s| s.active).unwrap_or(0),
+        st.and_then(|s| s.succeeded).unwrap_or(0),
+        st.and_then(|s| s.failed).unwrap_or(0)
+    );
+    if j.spec.as_ref().and_then(|s| s.suspend) == Some(true) {
+        s.push_str(" and is suspended");
+    }
+    let conditions: Vec<String> = st
+        .and_then(|s| s.conditions.as_ref())
+        .map(|c| {
+            c.iter()
+                .filter(|c| c.status == "True")
+                .map(|c| match c.reason.as_deref() {
+                    Some(r) => format!("{} ({r})", c.type_),
+                    None => c.type_.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !conditions.is_empty() {
+        s.push_str(&format!(", conditions {}", conditions.join(", ")));
+    }
+    s
+}
+
+/// The newest `n` events, newest first, as `reason: message`.
+fn newest_events(events: &[Event], n: usize) -> String {
+    if events.is_empty() {
+        return "the cluster recorded no event for it".into();
+    }
+    let mut e: Vec<&Event> = events.iter().collect();
+    e.sort_by_key(|e| std::cmp::Reverse(e.last_timestamp.as_ref().map(|t| t.0)));
+    let shown: Vec<String> = e
+        .iter()
+        .take(n)
+        .map(|e| {
+            format!(
+                "{}: {}",
+                e.reason.as_deref().unwrap_or("Event"),
+                clip(e.message.as_deref().unwrap_or(""), 200)
+            )
+        })
+        .collect();
+    format!("its events: {}", shown.join(" | "))
+}
+
 fn minutes(d: Duration) -> String {
     match d.as_secs().div_ceil(60) {
         1 => "1 minute".into(),
@@ -263,13 +353,6 @@ fn minutes(d: Duration) -> String {
 /// Why a pod that should have started has not: its scheduling condition, its container's waiting
 /// reason and its newest warning, for the run page. At most 600 characters.
 fn held_by(p: &Pod, events: &[Event]) -> String {
-    let clip = |s: &str, n: usize| -> String {
-        let s = s.trim();
-        match s.char_indices().nth(n) {
-            Some((i, _)) => format!("{}…", &s[..i]),
-            None => s.to_string(),
-        }
-    };
     let mut parts = Vec::new();
     let status = p.status.as_ref();
     if let Some(c) = status.and_then(|s| s.conditions.as_ref()).and_then(|c| {
@@ -608,6 +691,112 @@ mod tests {
         ]))
         .unwrap();
         assert!(held_by(&pod, &noisy).chars().count() <= 601);
+    }
+
+    #[tokio::test]
+    async fn a_job_without_a_pod_says_what_the_cluster_said() {
+        use axum::{Json, Router, http::StatusCode, routing::get};
+        let api = Router::new()
+            .route(
+                "/apis/batch/v1/namespaces/test/jobs/step",
+                get(|| async {
+                    Json(json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "step"},
+                        "spec": {"template": {}, "suspend": false},
+                        "status": {"conditions": [{"type": "FailureTarget", "status": "False"}]}}))
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/test/pods",
+                get(|| async {
+                    Json(json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": []}))
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/test/events",
+                get(|| async {
+                    Json(json!({"apiVersion": "v1", "kind": "EventList", "metadata": {}, "items": [
+                        {"metadata": {"name": "a"}, "involvedObject": {}, "type": "Warning", "reason": "FailedCreate",
+                         "message": "Error creating: pods \"step-x\" is forbidden: exceeded quota: qed-verify",
+                         "lastTimestamp": "2026-12-06T22:10:00Z"},
+                        {"metadata": {"name": "b"}, "involvedObject": {}, "type": "Normal", "reason": "Old",
+                         "message": "older", "lastTimestamp": "2026-12-06T22:00:00Z"}
+                    ]}))
+                }),
+            );
+        let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
+        let why = cluster.not_started("step", None).await;
+        assert!(
+            why.starts_with("no pod was created; the Job has 0 active, 0 succeeded, 0 failed pods; its events: FailedCreate: Error creating: pods \"step-x\" is forbidden: exceeded quota"),
+            "{why}"
+        );
+        assert!(why.ends_with("| Old: older"), "{why}");
+
+        // Without the right to read events, the page says that instead of nothing.
+        let api = Router::new()
+            .route(
+                "/apis/batch/v1/namespaces/test/jobs/step",
+                get(|| async {
+                    Json(json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "step"},
+                        "spec": {"template": {}, "suspend": true}, "status": {"active": 0}}))
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/test/pods",
+                get(|| async {
+                    Json(json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": []}))
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/test/events",
+                get(|| async {
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({"apiVersion": "v1", "kind": "Status", "status": "Failure",
+                            "message": "events is forbidden", "reason": "Forbidden", "code": 403})),
+                    )
+                }),
+            );
+        let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
+        let why = cluster.not_started("step", None).await;
+        assert!(why.contains("and is suspended"), "{why}");
+        assert!(why.contains("its events could not be read:"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_pod_the_deadline_removed_is_still_described() {
+        use axum::{Json, Router, routing::get};
+        // The Job's deadline has deleted the pod; its events remain.
+        let api = Router::new()
+            .route(
+                "/api/v1/namespaces/test/pods",
+                get(|| async {
+                    Json(json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": []}))
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/test/events",
+                get(|| async {
+                    Json(json!({"apiVersion": "v1", "kind": "EventList", "metadata": {}, "items": [
+                        {"metadata": {"name": "e"}, "involvedObject": {}, "type": "Warning", "reason": "FailedScheduling",
+                         "message": "0/3 nodes are available: 3 node(s) didn't match Pod's node affinity/selector"}
+                    ]}))
+                }),
+            );
+        let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
+        let seen: Pod = serde_json::from_value(json!({
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "step-x"},
+            "status": {"phase": "Pending", "conditions": [{
+                "type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+                "message": "0/3 nodes are available"
+            }]}
+        }))
+        .unwrap();
+        let why = cluster.not_started("step", Some(&seen)).await;
+        assert!(
+            why.starts_with("not scheduled (Unschedulable): 0/3 nodes are available"),
+            "{why}"
+        );
+        assert!(why.contains("FailedScheduling: 0/3 nodes"), "{why}");
     }
 
     #[tokio::test]
