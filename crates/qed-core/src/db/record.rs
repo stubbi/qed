@@ -1019,6 +1019,26 @@ mod tests {
         assert!(!crate::listing::took_library_as_given(&fresh));
         assert_eq!(crate::listing::counted_kernels(&fresh).len(), 2);
 
+        // An advisory module kernel would not decide the listing either.
+        let mut advisory = project_run("c1", "v4.33.1-fc", {
+            let mut steps = with_input("fresh");
+            for s in steps.iter_mut().filter(|s| !s.counts) {
+                s.outputs
+                    .insert("input".into(), serde_json::json!("module"));
+            }
+            steps
+        });
+        advisory.environment.packages = library.environment.packages.clone();
+        assert!(!crate::listing::took_library_as_given(&advisory));
+
+        // A counted kernel that does not say what it read is taken to have read modules.
+        let mut unsaid = project_run("c1", "v4.33.1-fc", v433(StepVerdict::Ok));
+        unsaid.environment.packages = library.environment.packages.clone();
+        assert!(crate::listing::took_library_as_given(&unsaid));
+        let mut export = project_run("c1", "v4.33.1-fc", with_input("export"));
+        export.environment.packages = library.environment.packages.clone();
+        assert!(!crate::listing::took_library_as_given(&export));
+
         let core = project_run("c1", "v4.33.1-core", with_input("module"));
         assert!(core.environment.packages.is_empty());
         assert!(!crate::listing::took_library_as_given(&core));

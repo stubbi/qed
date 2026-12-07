@@ -185,6 +185,15 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
             let Some((e, _, _)) = app.environments.by_id.get(env) else {
                 anyhow::bail!("the sweep names environment {env}, which this worker does not have");
             };
+            if !swept(e) {
+                tracing::info!(
+                    reason,
+                    environment = env,
+                    "sweep: not for an environment whose runs take a library as given"
+                );
+                jobs::complete(&app.pool, job.id, &app.config.worker_id).await?;
+                return Ok(());
+            }
             sqlx::query(
                 "select c.id from candidates c
                  join lateral (select v.environment_id from verifications v
@@ -222,12 +231,27 @@ pub async fn run(app: &App, job: &jobs::Job) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Queue the sweeps that are due: one per environment this worker has, the first time it sees
-/// it, and a sample every `QED_SWEEP_SAMPLE_SECS` (a day by default). Idempotency keys make each
+/// Whether a new environment gets an environment sweep. Not one whose counted kernels replay modules
+/// on top of a library's compiled modules (ADR 0021): its runs list nothing, and a pass there would
+/// become the candidate's pass environment (`registry::pass_environment`), so a rejection in the
+/// environment of its listing would no longer take the listing back.
+fn swept(env: &qed_verify::env::Environment) -> bool {
+    env.packages.is_empty()
+        || !env
+            .kernels
+            .iter()
+            .any(|k| k.counts && k.input == qed_verify::env::KernelInput::Module)
+}
+
+/// Queue the sweeps that are due: one per environment this worker has that [`swept`] allows, the
+/// first time it sees it, and a sample every `QED_SWEEP_SAMPLE_SECS` (a day by default). Idempotency keys make each
 /// one happen once however many workers call this.
 pub async fn schedule(app: &App) -> anyhow::Result<usize> {
     let mut n = 0;
-    for id in app.environments.by_id.keys() {
+    for (id, (env, _, _)) in &app.environments.by_id {
+        if !swept(env) {
+            continue;
+        }
         let mut j = NewJob::new("sweep", json!({"reason": "environment", "environment": id}));
         j.idempotency_key = Some(format!("sweep:environment:{id}"));
         j.cost_class = "S";
@@ -270,7 +294,34 @@ fn deploy_key(commit: Option<&str>, verify_image: &str) -> String {
 
 #[cfg(test)]
 mod deploy_tests {
-    use super::deploy_key;
+    use super::{deploy_key, swept};
+
+    #[test]
+    fn no_environment_sweep_where_runs_take_a_library_as_given() {
+        let core: qed_verify::env::Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.33.1-core.json"
+        ))
+        .unwrap();
+        assert!(swept(&core), "a core environment is swept");
+        let mut library = core.clone();
+        library.packages.insert("mathlib".into(), "a".repeat(40));
+        assert!(
+            swept(&library),
+            "fresh kernels check the library in the run"
+        );
+        (library.kernel_profile, library.kernels) = core.library_profile().unwrap();
+        assert!(!swept(&library));
+        let v436: qed_verify::env::Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.36.0-core.json"
+        ))
+        .unwrap();
+        let mut library = v436.clone();
+        library.packages.insert("mathlib".into(), "a".repeat(40));
+        assert!(
+            swept(&library),
+            "export kernels check the library in the run"
+        );
+    }
 
     #[test]
     fn a_new_worker_or_verifier_retries_faults_once() {

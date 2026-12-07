@@ -54,7 +54,11 @@ Most of that work checks the same declarations in every run: the library's.
    are `unchecked`. Its verdict, its attestation and its private batch evidence are recorded as for
    any run. A declaration in such an environment is listed only once QED records, in the run's
    attestation, a passing environment replay of that library image with the run's kernel profile.
-   That record does not exist yet.
+   That record does not exist yet. A counted kernel step in a library environment that does not
+   record `input: export` or `input: fresh` is treated the same way.
+4. Such an environment gets no environment sweep. Its runs list nothing, and a pass there would
+   become the candidate's pass environment, so a rejection in the environment of its listing would
+   no longer take the listing back.
 
 ## What the run takes as given
 
@@ -77,8 +81,15 @@ signing identity.
   | an Erdős 142 reduction | 8 | 2 min 36 s | 43 s | 5.1 GiB |
 
   Most of that memory is the library's compiled modules, mapped from the image.
-- Pairs and projects in `v4.33.1-fc-9097e2f9` get a verdict within the step limit and are not
-  listed. Earlier `fresh` runs in the library keep their attestations.
+- A pair in `v4.33.1-fc-9097e2f9` gets a verdict within the step limit and is not listed. Each run
+  module loads the library again, about 20 s for `leanchecker` on 2 CPU, so a project whose own and
+  fetched modules number more than about 80 reaches the 30-minute limit and faults. Earlier `fresh`
+  runs in the library keep their attestations.
+- Such a run's declarations are `unchecked`, and one whose proof is `sorry` is `incomplete`, since
+  an open statement also needs the listing rule's kernels. The theorem's page and the API's `note`
+  say that the library has not been replayed; `kernel_verdicts` shows what each kernel did.
+- A module kernel that cannot read a module (`leanchecker` exits 1 with "Could not find any oleans
+  for: M") is recorded as a rejection, as before this change; it fails closed.
 - Listing needs an environment replay that the run can name. Today `qed-verify env-replay` cannot
   provide one: it reads an environment file, while a library's profile exists only in the worker;
   it runs neither `qed-modcheck` nor the single-part check on library modules; its record names no

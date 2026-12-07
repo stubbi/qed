@@ -193,7 +193,8 @@ read modules and that has no `qed-modcheck` faults every run (ADR 0005, decision
 What is left is replayed by every counted module kernel: the project's modules and every fetched
 package's (`n10_dependency_adds_false`). Only the environment's own packages are taken as given;
 they were built from source into the environment image and rest on the environment replay (see
-[What module replay leaves out](#lean-v4331-the-catalogues-environment-v433-module-replayv436-advisory)).
+[What module replay leaves out](#lean-v4331-the-catalogues-environment-v433-module-replayv436-advisory)),
+which cannot yet replay a library image, so no run in one is listed (ADR 0021).
 
 An environment that is linked must be complete: Lake writes trace files next to compiled modules
 when they are missing, and the environment is read-only. `lake build --no-build` must succeed in it
@@ -211,7 +212,9 @@ kernel replays every module under the environment's roots (`leanchecker Mathlib`
 `Mathlib.*` module on top of its imports), and, when the profile has export kernels, one export of
 every declaration under the roots goes through each of them. `qed-worker record-env-replay` stores
 the result (its SHA-256, result, roots and each step) on the environment's row in
-`environments.profile`, and the full record in the blob store.
+`environments.profile`, and the full record in the blob store. It cannot yet replay a library image,
+and no attestation names a replay, so runs in a library environment are not listed (ADR 0021,
+stubbi/qed#158).
 
 ### Step verdicts and the run's result
 
@@ -548,8 +551,9 @@ does not have ([What a run may bring](#what-a-run-may-bring)), and binds each na
 the kernels check ([The names and constants of a module](#the-names-and-constants-of-a-module)).
 The declarations of the environment's own packages come from the environment's compiled modules,
 which QED builds from source into the environment image. The environment replay (see
-[Environment replay](#environment-replay)) checks them once; until it has passed for an environment,
-library declarations in this profile rest on that build. Lean's reader of compiled files does not
+[Environment replay](#environment-replay)) is meant to check them once; it cannot yet replay a
+library image, and until a passing replay is recorded, library declarations in this profile rest on
+that build and the run's declarations are not listed (ADR 0021). Lean's reader of compiled files does not
 validate them; the kernels use it for the run's modules too. The advisory export kernels re-check
 the full closure of each pair (about 1,200 declarations for a typical statement) in every run.
 
@@ -596,7 +600,9 @@ Each declaration is judged on its own, from a passing run (`crates/qed-core/src/
 Kernels of one family share an implementation: Lean's checker and its paranoid mode are one family,
 con-leche and con-ron another. Each environment file names every kernel's `family` and marks the
 toolchain's own checker (`own`). Every declaration row stores which counting kernels accepted or
-declined it (`declarations.kernels`), and the page and API show exactly that.
+declined it (`declarations.kernels`), and the page and API show exactly that. A run that took a
+library's compiled modules as given counts none; its page and the API's `note` say why, and
+`kernel_verdicts` still shows what each kernel of the run did.
 
 For a pair, only the three standard axioms pass at all, so a listed pair is verified.
 

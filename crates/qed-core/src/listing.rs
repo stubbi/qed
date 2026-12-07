@@ -77,17 +77,20 @@ pub fn counted_kernels(a: &Attestation) -> Vec<CountedKernel> {
         .collect()
 }
 
-/// Whether a counted kernel of the run replayed only the run's own modules (`input: module`) on top
-/// of an environment library's compiled modules. Those modules were checked by no kernel of the run,
-/// and QED records no environment replay in an attestation yet, so the run's declarations are judged
-/// as checked by no kernel and are not listed (ADR 0021). Export and fresh kernels check the
-/// library declarations a run uses in the run itself.
+/// Whether a counted kernel of a run in a library environment may have taken the library's
+/// compiled modules as given: its input is anything but `export` or `fresh`, which check the
+/// library declarations a run uses in the run itself. Module replay (`input: module`) checks only
+/// the run's own modules, and QED records no environment replay in an attestation yet, so the
+/// run's declarations are judged as checked by no kernel and are not listed (ADR 0021).
 pub fn took_library_as_given(a: &Attestation) -> bool {
     !a.environment.packages.is_empty()
         && a.steps.iter().any(|s| {
             s.kind == StepKind::Kernel
                 && s.counts
-                && s.outputs.get("input").and_then(|v| v.as_str()) == Some("module")
+                && !matches!(
+                    s.outputs.get("input").and_then(|v| v.as_str()),
+                    Some("export" | "fresh")
+                )
         })
 }
 
