@@ -10,9 +10,9 @@ is #175.
 
 - **Image volumes.** Every step of a run in a library environment mounts the library image
   read-only, and so does the worker (ADR 0008, section 3). Pod Security `restricted` allows `image`
-  volumes and refuses `hostPath` (Kubernetes v1.36.0 `check_restrictedVolumes.go:94-109`). The admission policy in
-  `qed-verify` admits only the library digests listed in its parameter (stubbi/cloud
-  `deploy/apps/qed/verify.yaml:33-34, 135-143`).
+  volumes and refuses `hostPath` (Kubernetes v1.36.0 `check_restrictedVolumes.go:94-109`). The
+  admission policy in `qed-verify` admits only the library digests listed in its parameter
+  (stubbi/cloud `deploy/apps/qed/verify.yaml:33-34, 135-143`).
 - **Lookups.** Lean finds a module in the first search-path entry that holds a directory `<Root>`
   or a file `<Root>.olean` (v4.33.1 `src/Lean/Util/Path.lean:61-65`). `import Mathlib` makes 269,316
   failed `statx` probes, 32 per module, each a trap into gVisor (#173).
