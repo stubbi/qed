@@ -13,6 +13,12 @@ spec.loader.exec_module(benchmark)
 
 
 class VerificationBenchmarkTests(unittest.TestCase):
+    def seal(self, evidence):
+        digest = benchmark.attestation_digest(evidence["attestation"])
+        evidence["attestation"]["attestation_sha256"] = digest
+        evidence["attestation_sha256"] = digest
+        return evidence
+
     def fixture(self):
         item = {"key": "0", "environment": "test", "origin": {
             "repository": "owner/repo", "number": 1, "head": "a" * 40, "path": "Proof.lean"
@@ -23,6 +29,7 @@ class VerificationBenchmarkTests(unittest.TestCase):
         row = {"key": "0", "run_id": 1, "attempt": 1, "job_id": 1, "verdict": "pass",
                **item["origin"], "equivalence": "exact", "created_at": "2026-12-07T00:00:00Z",
                "started_at": "2026-12-07T00:01:00Z", "finished_at": "2026-12-07T00:02:00Z",
+               "workflow_updated_at": "2026-12-07T00:02:04Z",
                "input_manifest": {"files": benchmark.pair_files(item["input"]),
                    "comparison": copy.deepcopy(item["input"]["comparison"]), "environment": {
                        "id": "test", "toolchain": "leanprover/lean4:v4.36.0", "lean_githash": "b" * 40, "packages": {"mathlib": "c" * 40}
@@ -53,15 +60,28 @@ class VerificationBenchmarkTests(unittest.TestCase):
         row = baseline[0]
         manifest = row["input_manifest"]
         item = {"environment": "test", "verification_id": "run", "verdict": "pass", "polarity": "proof"}
-        evidence = {"verification_id": "run", "attestation_sha256": "e" * 64, "attestation": {
+        step = {"idx": 0, "name": "kernel:lean", "kind": "kernel", "sandbox": "job:gvisor-qed", "verdict": "ok", "counts": True,
+                "started_at": row["started_at"], "finished_at": row["finished_at"],
+                "wall_ms": 59000, "cpu_ms": 100, "peak_memory_bytes": 0}
+        evidence = self.seal({"verification_id": "run", "attestation_sha256": "e" * 64, "attestation": {
             "attestation_sha256": "e" * 64, "environment": copy.deepcopy(manifest["environment"]),
             "subject": {"kind": "pair", "inputs": copy.deepcopy(manifest["files"]), "target": "x",
                         "target_module": "Challenge", "candidates": ["y"]},
-            "claim": {"result": "pass", "polarity": "proof", "theorem": "y", "target": "x"}}}
-        self.assertEqual(benchmark.validate_evidence(row, item, evidence)["verification_id"], "run")
+            "claim": {"result": "pass", "polarity": "proof", "theorem": "y", "target": "x"}, "steps": [step]}})
+        result = benchmark.validate_evidence(row, item, evidence)
+        self.assertEqual(result["verification_id"], "run")
+        self.assertTrue(result["digest_verified"])
+        self.assertEqual(result["step_timings"][0]["step_elapsed_seconds"], 60)
+        self.assertEqual(result["step_timings"][0]["sandbox_reported_ms"], 59000)
+        self.assertEqual(result["step_timings"][0]["sandbox"], "job:gvisor-qed")
+        tampered = copy.deepcopy(evidence)
+        tampered["attestation"]["steps"][0]["wall_ms"] = 0
+        with self.assertRaises(RuntimeError):
+            benchmark.validate_evidence(row, item, tampered)
         early_fault = copy.deepcopy(evidence)
         early_fault["attestation"]["environment"]["lean_githash"] = ""
         early_fault["attestation"]["claim"].update(result="fault", polarity=None, theorem=None)
+        self.seal(early_fault)
         failed_item = dict(item, verdict="fault", polarity=None)
         self.assertFalse(benchmark.validate_evidence(row, failed_item, early_fault)["environment_qualified"])
         with self.assertRaises(RuntimeError):
@@ -73,7 +93,15 @@ class VerificationBenchmarkTests(unittest.TestCase):
             altered = copy.deepcopy(evidence)
             altered["attestation"][group][key] = value
             with self.assertRaises(RuntimeError):
-                benchmark.validate_evidence(row, item, altered)
+                benchmark.validate_evidence(row, item, self.seal(altered))
+
+    def test_canonical_json_matches_qed_rules(self):
+        self.assertEqual(benchmark.canonical_json({"\uE000": 2, "\U0001F600": 1}), '{"😀":1,"\uE000":2}')
+        self.assertEqual(benchmark.canonical_json({'x': [True, None, 2**64 - 1, '\n\u0001é∀']}),
+                         '{"x":[true,null,18446744073709551615,"\\n\\u0001é∀"]}')
+        for value in (1.0, 2**64, -2**63 - 1):
+            with self.assertRaises(ValueError):
+                benchmark.canonical_json({"x": value})
 
     def test_fault_attempt_is_recorded_but_not_used_for_matched_latency(self):
         baseline, _ = self.fixture()
@@ -85,6 +113,7 @@ class VerificationBenchmarkTests(unittest.TestCase):
         })
         self.assertFalse(rows[0]["comparable"])
         self.assertEqual(summary["all_attempts"]["qed_total_seconds"]["count"], 1)
+        self.assertEqual(rows[0]["github_workflow_seconds"], 124)
         self.assertEqual(summary["matched_mathematical_verdicts"]["qed_total_seconds"]["count"], 0)
 
     def test_client_observation_measures_first_terminal_response(self):
@@ -146,11 +175,11 @@ class VerificationBenchmarkTests(unittest.TestCase):
             row = manifests[key]
             manifest = row["input_manifest"]
             env = dict(manifest["environment"], images={"verify": "v", "environment": "e"})
-            return 200, {"verification_id": "run-" + key, "attestation_sha256": "e" * 64,
+            return 200, self.seal({"verification_id": "run-" + key, "attestation_sha256": "e" * 64,
                 "attestation": {"attestation_sha256": "e" * 64, "environment": env,
                     "subject": {"kind": "pair", "inputs": manifest["files"], "target": "x",
                                 "target_module": "Challenge", "candidates": ["y"]},
-                    "claim": {"result": "pass", "target": "x", "polarity": "proof", "theorem": "y"}}}
+                    "claim": {"result": "pass", "target": "x", "polarity": "proof", "theorem": "y"}, "steps": []}})
 
         with tempfile.TemporaryDirectory() as td:
             out = pathlib.Path(td) / "result.json"

@@ -55,6 +55,40 @@ def commit(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
 
 
+def canonical_json(value):
+    """QED's canonical JSON subset: UTF-16 key order, integer numbers only."""
+    if isinstance(value, dict):
+        return "{" + ",".join(canonical_json(k) + ":" + canonical_json(value[k])
+                              for k in sorted(value, key=lambda k: k.encode("utf-16-be"))) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(canonical_json(v) for v in value) + "]"
+    if isinstance(value, int) and not isinstance(value, bool) and not -(1 << 63) <= value < (1 << 64):
+        raise ValueError("integer outside QED's canonical JSON range")
+    if isinstance(value, float):
+        raise ValueError("QED canonical JSON does not contain floating-point numbers")
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def attestation_digest(att):
+    return hashlib.sha256(canonical_json({k: v for k, v in att.items()
+                                         if k != "attestation_sha256"}).encode("utf-8")).hexdigest()
+
+
+def attested_step_timings(att):
+    """Keep the reported sandbox interval separate from the full step interval.
+
+    The latter includes setup, staging and evidence work; timestamps have
+    one-second granularity, so do not subtract them to claim exact overhead.
+    """
+    return [{"idx": s["idx"], "name": s["name"], "kind": s["kind"], "sandbox": s["sandbox"],
+             "verdict": s["verdict"], "counts": s["counts"],
+             "started_at": s["started_at"], "finished_at": s["finished_at"],
+             "step_elapsed_seconds": seconds(s["started_at"], s["finished_at"]),
+             "sandbox_reported_ms": s["wall_ms"], "cpu_ms": s["cpu_ms"],
+             "peak_memory_bytes": s["peak_memory_bytes"]}
+            for s in att["steps"]]
+
+
 def pair_files(payload):
     if payload["kind"] != "pair":
         raise ValueError("the paired benchmark requires statement/solution inputs")
@@ -119,6 +153,7 @@ def validate_evidence(row, item, value):
     if (value["verification_id"] != item["verification_id"]
             or att.get("attestation_sha256") != value["attestation_sha256"]
             or not digest(value["attestation_sha256"])
+            or attestation_digest(att) != value["attestation_sha256"]
             or att["claim"]["result"] != item["verdict"]):
         raise RuntimeError("sealed evidence disagrees with status")
     manifest = row["input_manifest"]
@@ -149,6 +184,7 @@ def validate_evidence(row, item, value):
     if item["verdict"] == "pass" and claim.get("theorem") != candidate:
         raise RuntimeError("sealed result theorem differs from the requested comparison")
     return {"verification_id": value["verification_id"], "attestation_sha256": value["attestation_sha256"],
+            "digest_verified": True, "step_timings": attested_step_timings(att),
             "environment_qualified": qualified, "images": env.get("images", {}),
             "verifier_sha256": env.get("verifier_sha256"), "kernel_profile": env.get("kernel_profile")}
 
@@ -256,13 +292,16 @@ def compare(baseline, status, evidence, observed=None, submitted=None):
                      "github_queue_seconds": seconds(source["created_at"], source["started_at"]),
                      "github_execution_seconds": seconds(source["started_at"], source["finished_at"]),
                      "github_total_seconds": seconds(source["created_at"], source["finished_at"]),
+                     # The source Actions workflow's API update timestamp is
+                     # a workflow-end proxy; the Job finish above is separate.
+                     "github_workflow_seconds": seconds(source["created_at"], source.get("workflow_updated_at")),
                      "qed_queue_seconds": seconds(item["accepted_at"], item["started_at"]),
                      "qed_execution_seconds": seconds(item["started_at"], item["finished_at"]),
                      "qed_total_seconds": seconds(item["accepted_at"], item["finished_at"]),
                      "qed_client_total_seconds": (observed[item["id"]] - submitted.get(item["id"], 0.0)
                                                   if item["id"] in observed else None),
                      "qed_burst_observed_seconds": observed.get(item["id"])})
-    fields = ("github_queue_seconds", "github_execution_seconds", "github_total_seconds",
+    fields = ("github_queue_seconds", "github_execution_seconds", "github_total_seconds", "github_workflow_seconds",
               "qed_queue_seconds", "qed_execution_seconds", "qed_total_seconds", "qed_client_total_seconds", "qed_burst_observed_seconds")
     return rows, {
         "all_attempts": {field: summarize([row[field] for row in rows]) for field in fields},
@@ -322,7 +361,10 @@ def run_benchmark(opener, origin, token, baseline, by_key, parts, poll_interval,
                         {item["key"]: item["id"] for item in response["items"]} != identities[batch_id]):
                     raise RuntimeError("QED status changed the accepted item identities")
                 statuses[batch_id] = response
+                prior = len(observed)
                 observe_finished(response, observed, time.monotonic() - began)
+                if len(observed) != prior:
+                    print(f"Finished {len(observed)}/{len(by_key)} items after {time.monotonic() - began:.1f} s", flush=True)
         final_time = time.monotonic() - began
         stage = "evidence"
         for batch_id, status in statuses.items():
