@@ -231,7 +231,8 @@ the counted steps only:
 
 The worker records every run, faults included, and queues a faulted job again after a backoff
 (30 s, doubling, capped at one hour) until its attempts run out. A fault never becomes a pass or a
-fail.
+fail. A run the cluster had no room for is not a fault and is not recorded: its job waits for room
+without using an attempt ("Waiting for room" below).
 
 ### Logs
 
@@ -345,14 +346,65 @@ API server, never from the step. The log is the pod's log, read through the API 
 and shown as before. The worker hashes and parses the files it got back itself, with the bounds it
 uses locally. A `collect` Job's own result is its exit code; its log is only a fault's reason.
 
-**Failures.** Every one ends in a recorded state. A Job the cluster refuses (the admission policy,
-the quota: its `FailedCreate` event), a container that cannot start, a pod past its deadline, a
-`collect` that fails, and outputs over the limit become a fault of the step with the reason, never
-a pass or a fail. A step that exits non-zero keeps its exit code even when its outputs cannot be
-copied back. The worker deletes each Job when it has read it, the run's volume and its staged
-objects when the run ends (`Executor::finish`), and every five minutes the Jobs and volumes of runs
-that are not running and are older than ten minutes (`KubeExecutor::reap`). The staging bucket
-expires `tmp/` after seven days.
+**Failures.** Every one ends in a recorded state. A Job the cluster refuses for any reason but
+room (the admission policy: its `FailedCreate` event), a container that cannot start, a pod past
+its deadline, a `collect` that fails, and outputs over the limit become a fault of the step with the
+reason, never a pass or a fail. A step that exits non-zero keeps its exit code even when its outputs
+cannot be copied back. When the cluster has no room for a step, the run is not judged at all
+("Waiting for room"). The worker deletes each Job when it has read it, and the run's volume and its
+staged objects when the run ends (`Executor::finish`). Every minute it also deletes the Jobs and
+volumes of runs that are not running, however new (`KubeExecutor::reap`). It lists them before it
+reads which runs are running: a run is recorded before its volume and Jobs are made, so a listed
+object whose run is not running then belongs to a run that ended. The staging bucket expires
+`tmp/` after seven days.
+
+### Waiting for room
+
+The cluster's room is finite. The quota of `qed-verify` holds 8 claims, one per run, and the QED
+Lean pool has at most four nodes. When there is no room, the cluster says "not now". That is no
+verdict and no fault, and it uses none of a job's attempts.
+
+**What counts as no room.** The executor (`crates/qed-worker/src/kube/cluster.rs`) maps these to
+`NoRoom` (`crates/qed-worker/src/room.rs`):
+
+- the API server refuses the run's volume or a step's Job with a 403 whose message says
+  `exceeded quota`;
+- a step's Job has a `FailedCreate` event that says `exceeded quota` for the whole startup margin
+  of ten minutes. Until then the executor waits, since the Job controller makes the pod once the
+  quota has room;
+- a step's pod stays unschedulable for the startup margin, and the scheduler says why in terms of
+  room: `Insufficient` CPU, memory or storage, `Too many pods`, or `exceed max volume count`.
+
+A pod that no node may take (a taint, a selector) and a `FailedCreate` for any other reason are
+faults, as before. Ten minutes is the Job's startup margin: a pod placed later would not get its
+full time.
+
+**What the worker does.** A run stops at the first step the cluster had no room for, and asks the
+cluster for nothing more (`room::Watched`). The worker records no attestation for it. It abandons
+the run, puts the candidate back to `queued` with the reason `waiting for room in QED's cluster:
+<what was refused>`, and queues the job again without counting the attempt it was claimed for
+(`jobs::wait_for_room`). The job waits 30 s, then twice as long after each refusal, at most five
+minutes. A wait starts at the first refusal. It starts again when a step of the run had room, and
+ends when a run of the job ends any other way. A wait that lasts `QED_ROOM_WAIT_SECS` (six hours)
+ends the job `failed`, and its candidate `fault` with the reason `QED waited 6 hours for room in
+its cluster to run this: <what was refused>`. The batch status shows a waiting item as `queued`,
+with `waiting_for_room_since` and the reason.
+
+**Leasing only what fits.** Every ten seconds the worker reads the claim quota (`ResourceQuota`
+in `qed-verify`), the run volumes, and the runs that are running. The claims the quota counts that
+no running run holds are left behind: volumes of runs that ended, until the reaper has removed
+them. The worker leases a verify job only while fewer verify jobs run, across all workers, than the
+quota's limit less what is left behind (`jobs::claim_within`). Each claim of a verify job takes a
+Postgres advisory lock first, so two workers cannot both take the last place. When the quota cannot
+be read, leasing is not limited, and the wait for room still keeps refused runs from using attempts.
+
+**When the worker stops.** On SIGTERM or SIGINT the worker stops leasing and gives its running jobs
+`QED_SHUTDOWN_GRACE_SECS` to end. Then it aborts the rest and puts their jobs back without using
+an attempt: queued at once, their runs abandoned, their candidates queued with the reason `the
+worker stopped before the run ended; the run starts again` (`jobs::release_held`). Last, it deletes
+those runs' Jobs and volumes, so that the next worker finds the quota free. A worker that dies
+without SIGTERM leaves its jobs to the lease expiry, which counts the attempt: a crash can be the
+run's own doing.
 
 **Cost.** Each step that runs a command is one Job. A step that needs inputs or writes outputs adds
 one or two `collect` Jobs. A project's build copies its build directory back to the worker. A run
@@ -809,7 +861,9 @@ whole library at a tag). Workers take classes by configuration (`QED_CLASSES=S=2
 with one semaphore per class. XL candidates are parked with a reason until a worker is configured
 for them. The queue is `jobs` with `FOR UPDATE SKIP LOCKED`, leases renewed by heartbeat, an
 idempotency key, backoff on errors, and `max_attempts`. When a lease runs out, the job is queued
-again and the run it left behind is marked abandoned in the same statement.
+again and the run it left behind is marked abandoned in the same statement. Verify jobs are leased
+only while the cluster's claim quota has room for their runs, and a run the cluster has no room for
+waits without using an attempt ("Waiting for room").
 
 ## Attacks
 
