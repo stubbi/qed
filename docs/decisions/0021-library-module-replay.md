@@ -63,8 +63,9 @@ Most of that work checks the same declarations in every run: the library's.
 
 ## What the run takes as given
 
-The library's compiled modules and the toolchain's (`Init`, `Std`, `Lean`), which `fresh` replayed
-in every run, and Lean's reader of compiled files. The library's modules come from the Library
+The library's compiled modules and the toolchain's (`Init`, `Std`, `Lean`, `Lake`), which `fresh`
+replayed in every run, and Lean's reader of compiled files. The toolchain's modules come from the
+checksum-pinned Lean release in the verifier image. The library's modules come from the Library
 images workflow's build from source (ADR 0019). That build runs the code of every pinned package and
 of ProofWidgets' npm tooling with write access to the build tree, so a module in the image rests on
 those sources at their pins, their build tooling and the build runner, as well as on the workflow's
@@ -87,8 +88,12 @@ signing identity.
   fetched modules number more than about 80 reaches the 30-minute limit and faults. Earlier `fresh`
   runs in the library keep their attestations.
 - Such a run's declarations are `unchecked`, and one whose proof is `sorry` is `incomplete`, since
-  an open statement also needs the listing rule's kernels. The theorem's page and the API's `note`
-  say that the library has not been replayed; `kernel_verdicts` shows what each kernel did.
+  an open statement also needs the listing rule's kernels. For an `unchecked` theorem, the page and
+  the API's `note` say that the library has not been replayed; `kernel_verdicts` shows what each
+  kernel did. An `incomplete` one says only that its proof uses `sorry`.
+- The daily sample re-checks a listing in the environment it was listed in. A listing made by a
+  `fresh` run in a library environment would be withdrawn by its next re-check there. None exists
+  in `v4.33.1-fc-9097e2f9`: every `fresh` run there faulted.
 - A module kernel that cannot read a module (`leanchecker` exits 1 with "Could not find any oleans
   for: M") is recorded as a rejection, as before this change; it fails closed.
 - Listing needs an environment replay that the run can name. Today `qed-verify env-replay` cannot
@@ -96,4 +101,6 @@ signing identity.
   it runs neither `qed-modcheck` nor the single-part check on library modules; its record names no
   image digest or kernel profile; and the environment's row keeps one replay, while Mathlib needs
   several steps, split by module root, to stay within the step limit. Each of these is follow-up
-  work (stubbi/qed#158). Until it is done, no declaration of a library run is listed.
+  work (stubbi/qed#158). Until it is done, no declaration of a run that took a library as given is
+  listed. Library environments whose kernels read exports (v4.36) check the library in each run and
+  list as before.

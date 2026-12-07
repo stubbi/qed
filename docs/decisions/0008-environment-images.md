@@ -1,6 +1,6 @@
 # 0008: Environment images: built from source, mounted as image volumes
 
-Status: proposed, 3 Dec 2026; amended 6 Dec. Core runtime volumes and digest admission exist. Library image loading and per-step mounts are a separate rollout; a library is not qualified until the signed build and production verification pass.
+Status: proposed, 3 Dec 2026; amended 6 Dec; amended by ADR 0021 on 7 Dec (a library's profile). Core runtime volumes and digest admission exist. Library image loading and per-step mounts are a separate rollout; a library is not qualified until the signed build and production verification pass.
 
 ## Context
 

@@ -180,7 +180,9 @@ DataCite's test system. Each step is done and recorded before the next.
    the DOI's metadata reads as intended and that `{origin}/doi/{doi}` redirects to the record.
 5. Aqora tells DataCite the expected volume (Mathlib alone about 194,000 theorem declarations)
    before production minting is switched on.
-6. A `stubbi/cloud` pull request sets `QED_DOI_ENABLED=true`,
+6. Project-version DOIs check the same listing rule as theorems: a build whose run took a library
+   as given (ADR 0021) gets no "verified" DOI (stubbi/qed#158).
+7. A `stubbi/cloud` pull request sets `QED_DOI_ENABLED=true`,
    `QED_DATACITE_ENDPOINT=https://api.datacite.org` and `QED_DOI_PREFIX=10.82995` for the worker.
 
 ## Not verified

@@ -192,11 +192,12 @@ read modules and that has no `qed-modcheck` faults every run (ADR 0005, decision
 
 What is left is replayed by every counted module kernel: the project's modules and every fetched
 package's (`n10_dependency_adds_false`). Only the environment's own packages and the toolchain's
-compiled modules are taken as given. The packages were built from source into the environment image
+compiled modules (`Init`, `Std`, `Lean`, `Lake`) are taken as given. The packages were built from
+source into the environment image
 and are meant to rest on the environment replay (see
 [What module replay leaves out](#lean-v4331-the-catalogues-environment-v433-module-replayv436-advisory)).
 That replay cannot yet replay a library image, so no run in one is listed (ADR 0021). The
-toolchain's modules (`Init`, `Std`, `Lean`) come from the Lean release in the verifier image.
+toolchain's modules come from the checksum-pinned Lean release in the verifier image.
 
 An environment that is linked must be complete: Lake writes trace files next to compiled modules
 when they are missing, and the environment is read-only. `lake build --no-build` must succeed in it
@@ -215,7 +216,8 @@ kernel replays every module under the environment's roots (`leanchecker Mathlib`
 every declaration under the roots goes through each of them. `qed-worker record-env-replay` stores
 the result (its SHA-256, result, roots and each step) on the environment's row in
 `environments.profile`, and the full record in the blob store. It cannot yet replay a library image,
-and no attestation names a replay, so runs in a library environment are not listed (ADR 0021,
+and no attestation names a replay, so runs in a library environment whose counted kernels replay
+modules (v4.33.1) are not listed (ADR 0021,
 stubbi/qed#158).
 
 ### Step verdicts and the run's result
@@ -830,7 +832,7 @@ Results are in [engine-status.md](engine-status.md).
 
 - Local runs do not limit memory (see above). Production relies on pod limits.
 - In the module-replay profile, library declarations rest on the environment's compiled modules. The
-  toolchain's (`Init`, `Std`, `Lean`) rest on the Lean release. No run in a library environment is
+  toolchain's (`Init`, `Std`, `Lean`, `Lake`) rest on the Lean release. No run in a library environment is
   listed until its attestation names a passing environment replay (ADR 0021). The counted kernels
   read the run's compiled modules with Lean's reader, which does not validate them. `qed-modcheck` makes the kernels and importers bind
   each name to the same constant; the `fresh` input of the core environment takes no compiled file
