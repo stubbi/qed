@@ -11,7 +11,8 @@
 //!   a claim nobody has proved: shown as such, never counted as verified and never indexed;
 //! - **incomplete**: it rests on `sorryAx` in any other way, such as through a lemma it uses that
 //!   is open. Never listed;
-//! - **unchecked**: fewer kernels accepted it than the rule needs. Never listed.
+//! - **unchecked**: fewer kernels accepted it than the rule needs, or its run took a library's
+//!   compiled modules as given and so counts no kernel ([`took_library_as_given`]). Never listed.
 //!
 //! Only a passing run is judged; a run that did not pass lists nothing.
 

@@ -241,7 +241,7 @@ fn unlisted(st: &Shared, t: &TheoremDetail, library_as_given: bool) -> Response 
         "open" => "An open statement: its proof is sorry. Lean's kernels accept it with sorry, so the statement is well formed, but nothing proves it yet.".to_string(),
         "incomplete" => "Its proof uses sorry, so QED does not list it.".to_string(),
         "unchecked" if library_as_given => {
-            "Lean's kernels accepted it on top of its library's compiled modules. QED has not replayed that library yet, so it does not list it."
+            "Its run checked only its own modules, on top of its library's compiled modules, and QED has not replayed that library, so QED does not list it."
                 .to_string()
         }
         "unchecked" => {

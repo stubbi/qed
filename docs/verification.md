@@ -191,7 +191,8 @@ exports the same way, as a second line, in every profile. An environment whose c
 read modules and that has no `qed-modcheck` faults every run (ADR 0005, decision 5).
 
 What is left is replayed by every counted module kernel: the project's modules and every fetched
-package's (`n10_dependency_adds_false`). Only the environment's own packages are taken as given;
+package's (`n10_dependency_adds_false`). Only the environment's own packages and the toolchain's
+compiled modules are taken as given;
 they were built from source into the environment image and rest on the environment replay (see
 [What module replay leaves out](#lean-v4331-the-catalogues-environment-v433-module-replayv436-advisory)),
 which cannot yet replay a library image, so no run in one is listed (ADR 0021).
@@ -635,7 +636,8 @@ line.
 
 Housekeeping in every worker queues the sweeps that are due (`sweep.rs`): once per environment
 the worker has, a sweep that re-verifies in that environment every verified or failed candidate
-whose latest QED run used another environment of the same toolchain; and every
+whose latest QED run used another environment of the same toolchain, except in an environment
+whose runs take a library's compiled modules as given (ADR 0021, decision 4); and every
 `QED_SWEEP_SAMPLE_SECS` (a day by default), a sample of `QED_SWEEP_SAMPLE_SIZE` (20) verified
 candidates that a listed theorem rests on, each in the environment of that listing. Every six
 hours, and once when a new worker or verifier starts, one more attempt for each candidate whose
@@ -826,9 +828,10 @@ Results are in [engine-status.md](engine-status.md).
 ## What cannot be made secure here
 
 - Local runs do not limit memory (see above). Production relies on pod limits.
-- In the module-replay profile, library declarations rest on the environment's compiled modules until
-  a passing environment replay is recorded, so no run in a library environment is listed before then
-  (ADR 0021), and the counted kernels read the run's compiled modules with
+- In the module-replay profile, library declarations rest on the environment's compiled modules, and
+  the toolchain's (`Init`, `Std`, `Lean`) on the Lean release, until a run's attestation names a
+  passing environment replay, so no run in a library environment is listed before then (ADR 0021),
+  and the counted kernels read the run's compiled modules with
   Lean's reader, which does not validate them. `qed-modcheck` makes the kernels and importers bind
   each name to the same constant; the `fresh` input of the core environment takes no compiled file
   as given (ADR 0005).

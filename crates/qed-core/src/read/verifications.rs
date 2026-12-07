@@ -70,13 +70,10 @@ pub async fn get(pool: &PgPool, id: Uuid) -> Result<Option<Verification>, sqlx::
     .await
 }
 
-/// A run the engine has not sealed yet (running, or abandoned by a worker that stopped), in the
-/// shape of a verification so that the run page can follow it. `result` is `running` or `fault`,
-/// and it has no attestation or log entry. A sealed run has a verification of its own.
 /// Whether the run took a library's compiled modules as given (ADR 0021,
 /// [`crate::listing::took_library_as_given`]), from its sealed attestation. Its declarations are
-/// then `unchecked` although its counted kernels accepted them, and a reader needs to know why.
-/// False for a verification QED has no attestation of.
+/// then `unchecked` for that reason, which the page and the API say. False for a verification QED
+/// has no attestation of.
 pub async fn took_library_as_given(pool: &PgPool, id: Uuid) -> Result<bool, sqlx::Error> {
     let attestation: Option<serde_json::Value> =
         sqlx::query_scalar("select attestation from verifications where id = $1")
@@ -88,6 +85,9 @@ pub async fn took_library_as_given(pool: &PgPool, id: Uuid) -> Result<bool, sqlx
         .is_some_and(|a| crate::listing::took_library_as_given(&a)))
 }
 
+/// A run the engine has not sealed yet (running, or abandoned by a worker that stopped), in the
+/// shape of a verification so that the run page can follow it. `result` is `running` or `fault`,
+/// and it has no attestation or log entry. A sealed run has a verification of its own.
 pub async fn unsealed_run(
     pool: &PgPool,
     run_id: Uuid,
