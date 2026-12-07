@@ -71,11 +71,16 @@ RUN git clone --quiet https://github.com/leanprover/lean4export /src/lean4export
     PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/build.sh leanprover/lean4:v4.33.1 /opt/qed-export/v4.33.1 /src/lean4export; \
     PATH="/opt/lean/v4.36.0/bin:$PATH" sh /src/deploy/lean/build.sh leanprover/lean4:v4.36.0 /opt/qed-export/v4.36.0; \
     rm -rf /src/lean4export
-# qed-lean4lean is lean4lean's Main.lean with QED's module lookup (deploy/lean/replay); the build
-# stops unless it replays the modules lean4lean does (docs/decisions/0022-module-lookup-without-a-scan.md).
+# qed-lean4lean is lean4lean's Main.lean with QED's module lookup and one import for several modules
+# (deploy/lean/replay). Its replay is a copy of replayFromImports from Lean4Lean/Replay.lean, so the
+# build first checks that this file is the one the copy was made from. The build stops unless
+# qed-lean4lean replays the modules lean4lean does and gives every run the verdict lean4lean gives
+# with a process per module (docs/decisions/0022-module-lookup-without-a-scan.md,
+# 0026-kernel-replay-imports-once.md).
 WORKDIR /opt/lean4lean/v4.33.1
 RUN git clone --quiet https://github.com/digama0/lean4lean .; \
     git checkout --quiet "${LEAN4LEAN_COMMIT}"; \
+    sha256sum -c /src/deploy/lean/replay/lean4lean-replay.sha256; \
     cp /src/deploy/lean/replay/QedModules.lean QedModules.lean; \
     cp Main.lean QedLean4lean.lean; \
     git apply -p0 /src/deploy/lean/replay/lean4lean.patch; \
@@ -84,6 +89,7 @@ RUN git clone --quiet https://github.com/digama0/lean4lean .; \
     install -D -m 0755 .lake/build/bin/lean4lean bin/lean4lean; \
     install -D -m 0755 .lake/build/bin/qed-lean4lean bin/qed-lean4lean; \
     PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/replay/same-modules.sh bin/lean4lean bin/qed-lean4lean; \
+    PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/replay/same-verdicts.sh bin/lean4lean bin/qed-lean4lean; \
     sha256sum bin/*; \
     rm -rf .git
 
