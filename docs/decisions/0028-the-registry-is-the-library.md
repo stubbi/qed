@@ -29,9 +29,10 @@ check is, and when a run may list on top of the records.
 
 1. **A package version** is a package at one commit, built with one toolchain against one version of
    each dependency. Its build key is the SHA-256 of the RFC 8785 JSON of `qed.package-build/v1`,
-   package, repository, commit, `lean_sha256` and each dependency's manifest SHA-256; a key with a
-   manifest is not built again. The toolchain's modules (`Init`, `Std`, `Lean`, `Lake`) are a
-   package version too, taken from the checksum-pinned release and checked like the rest.
+   package, repository, commit, `lean_sha256` and each dependency's manifest SHA-256. Every closure
+   that needs a build key shares the one package version built for it. The toolchain's modules
+   (`Init`, `Std`, `Lean`, `Lake`) are a package version too, taken from the checksum-pinned release
+   and checked like the rest.
 2. **The manifest** (`qed.package-version/v1`, RFC 8785 JSON, named by its SHA-256) holds the
    build's inputs and outputs: package, repository, commit, toolchain, `lean_sha256`, build key,
    dependency manifests, mount path; each file's path, mode, SHA-256, size, Lake hash and role
@@ -44,8 +45,8 @@ check is, and when a run may list on top of the records.
    list of every module of its closure with each part's SHA-256. Two builds of one key may differ in
    bytes; both are kept.
 4. **Checks.** A record holds `qed-modcheck`'s result and each counted kernel's, each with the
-   binary's SHA-256, the step and the package run. A replay by a new binary is a package run of its
-   own that adds checks to the same records.
+   binary's SHA-256 and arguments, the step and the package run. A replay by a new binary is a
+   package run of its own that adds checks to the same records.
 5. **Blobs** live in the artifacts bucket under `sha256/<two hex>/<hex>`, beside every log and
    export. Nothing removes them, so nothing enters unchecked, and the bucket gets a backup with a
    restore drill before any environment depends on it (stubbi/cloud
@@ -84,12 +85,18 @@ replay like any other.
    exactly the import state a process of its own would build (`Imports.state` in #174). Its modules
    count as accepted only when it exits 0; a failing batch is split until each failing module
    stands alone.
-3. **Reuse.** A kernel's result on a module is a function of its binary, the module's bytes and its
+3. **Reuse.** A kernel's result on a module is a function of its binary, its arguments (the
+   profile's argv for that kernel, `crates/qed-verify/src/env.rs:42-45`), the module's bytes and its
    closure's bytes, given that import state; `qed-modcheck`'s, of its binary and the module's
-   bytes. A check is reused exactly when these match. Builds are not reused. Keys cascade: the
-   median Mathlib module has 33 transitive dependents, and 10 random changed modules reach a median
-   66% of Mathlib, 50 reach 94% (headers' import graph, 200 draws); any change reaches all 1,901
-   problem modules. Whole package versions carry over.
+   bytes. A check is reused exactly when these match. Each package version is built from source in
+   full. Keys cascade: 10 random changed Mathlib modules reach a median 66% of Mathlib, 50 reach 94%
+   (headers' import graph, 200 draws), and any change reaches all 1,901 problem modules.
+4. **Stable kernel binaries.** Each verifier image builds lean4lean today, and nine verifier
+   releases were pinned between 6 and 7 Dec. A counted kernel's binary is built once per kernel
+   source and pinned by SHA-256 in the verifier recipe, so a release that does not change a
+   kernel's source keeps its SHA-256, and its checks keep counting; a test fails when a release
+   changes a counted kernel's SHA-256 without changing its source pin. A real kernel change replays
+   every held version (2.3 to 6.9 h for Mathlib, #175), and listings on the new kernel wait.
 
 ### 4. When a run lists
 
@@ -99,10 +106,10 @@ included, needs a `qed-modcheck` pass and an acceptance by each counted kernel. 
 when:
 
 - the module's part SHA-256s and `closure_sha256` equal those in the run's admitted manifests;
-- its binary's SHA-256 equals that tool's SHA-256 in the listing run's verifier release. Profiles
-  name kernels, not hashes (`crates/qed-verify/src/env.rs:38-70`), so the worker takes both from the
-  tool table of the verifier image digest each Job ran, which it recorded when it created the Job
-  (ADR 0030), never from a pod. A check by a binary that a later release changed no longer counts;
+- its binary's SHA-256 and arguments equal that tool's in the listing run's verifier release.
+  Profiles name kernels, not hashes (`crates/qed-verify/src/env.rs:38-70`), so the worker takes the
+  hashes from the tool table of the image digest each Job ran, recorded when the Job was created
+  (ADR 0030), never from a pod. A check by a binary a later release changed no longer counts;
 - its package run is sealed under a signed head; a batch result recorded earlier counts from then.
 
 The run's attestation names the package runs behind those checks, per kernel. A module a kernel
@@ -140,8 +147,7 @@ replayed, the builder is trusted for that link only.
 ### 8. The old path ends
 
 - **ADR 0019's builds** end once a registry environment replaces `v4.33.1-fc-9097e2f9`, after its
-  last image is compared byte for byte with the registry's files. Its pins stay in
-  `deploy/environments/<id>/`; ADR 0008, sections 2, 3 and 5, and ADR 0019 are amended then.
+  last image is compared byte for byte with the registry's files; ADR 0008 and 0019 are amended.
 - **ADR 0020, #152** stays a benchmark-only departure; nothing in the registry comes from it.
 - **#158** is superseded by records keyed by content and named per kernel in each attestation.
 
@@ -173,7 +179,7 @@ the process that reads it, and it now reads files any package build wrote; the k
 
 ## Consequences
 
-- Library runs list once #176's check exists, and ADR 0005, decision 2 holds without a departure
-  once the source-built image is withdrawn.
-- Every library module has a record with its checks; counts on the site come from these tables.
-- A change to a counted kernel replays every held version before listings resume.
+- Library runs list once #176's check exists; ADR 0005, decision 2 holds without a departure once
+  the source-built image is withdrawn. Counts on the site come from these records.
+- Only a change to a counted kernel's source replays the held versions; other verifier releases
+  keep every check.
