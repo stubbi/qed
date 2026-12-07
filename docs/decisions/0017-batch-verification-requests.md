@@ -158,7 +158,10 @@ observer, not the QED CLI, provides repository-specific discovery and submission
    actual checker, not regenerate it from the QED request. A mismatch stops the comparison.
 4. Compare GitHub run creation to job start (queue), job start to completion (execution), and
    creation to completion. Compare QED accepted request to start, start to final verdict, and
-   acceptance to verdict, plus the whole 100-item batch completion time. Report p50 and p95,
+   acceptance to verdict, plus the whole cohort completion time. The client records each HTTP POST
+   round trip, monotonic elapsed time to each first terminal status and all evidence retrieval.
+   Partition a large cohort into bounded requests without waiting for each request's verification;
+   record partition IDs and per-request/burst times. Report p50 and p95,
    throughput, faults, mismatches, CPU time, warm/cold hits and cost per completed verification.
    Record deployment and environment digests, times and concurrency. First run ordinary cold
    traffic, then a measured warm cohort under the same constraints. Keep evidence links and

@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
 
@@ -150,6 +151,43 @@ def validate_evidence(row, item, value):
             "environment_qualified": qualified}
 
 
+MAX_BATCH_ITEMS = 100
+MAX_BATCH_SOURCE_BYTES = 8 * 1024 * 1024
+MAX_BATCH_BODY_BYTES = 10 * 1024 * 1024
+
+
+def encoded(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def partition_batch(batch, max_items=MAX_BATCH_ITEMS, max_source=MAX_BATCH_SOURCE_BYTES,
+                    max_body=MAX_BATCH_BODY_BYTES):
+    """Keep each HTTP request within the server's bounded admission contract."""
+    if not batch.get("items"):
+        raise ValueError("benchmark contains no qualified items")
+    request_id = uuid.UUID(batch["request_id"])
+    empty = {"schema": batch["schema"], "request_id": str(request_id), "items": []}
+    overhead = len(encoded(empty))
+    parts, items, source_bytes, body_bytes = [], [], 0, overhead
+    for item in batch["items"]:
+        item_bytes = sum(f["bytes"] for f in pair_files(item["input"]))
+        item_body = len(encoded(item))
+        if item_bytes > max_source or overhead + item_body > max_body:
+            raise ValueError(f"item exceeds the bounded request budget: {item['key']}")
+        if items and (len(items) >= max_items or source_bytes + item_bytes > max_source
+                      or body_bytes + item_body + 1 > max_body):
+            parts.append({**empty, "items": items})
+            items, source_bytes, body_bytes = [], 0, overhead
+        body_bytes += item_body + bool(items)
+        source_bytes += item_bytes
+        items.append(item)
+    parts.append({**empty, "items": items})
+    if len(parts) > 1:
+        for i, part in enumerate(parts):
+            part["request_id"] = str(uuid.uuid5(request_id, f"part-{i}"))
+    return parts
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -159,7 +197,7 @@ def request(opener, origin, token, path, body=None):
     headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
     data = None
     if body is not None:
-        data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
+        data = encoded(body)
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(origin + "/api/v1/" + path, data=data, headers=headers)
     try:
@@ -177,8 +215,16 @@ def request(opener, origin, token, path, body=None):
         raise RuntimeError(f"QED HTTP {error.code} for {path}") from None
 
 
-def compare(baseline, status, evidence):
+def observe_finished(status, observed, elapsed):
+    for item in status["items"]:
+        if item["state"] == "finished":
+            observed.setdefault(item["id"], elapsed)
+
+
+def compare(baseline, status, evidence, observed=None, submitted=None):
     rows = []
+    observed = observed or {}
+    submitted = submitted or {}
     for item in status["items"]:
         source = baseline[item["key"]]
         matches = item["verdict"] == source["verdict"]
@@ -194,9 +240,12 @@ def compare(baseline, status, evidence):
                      "github_total_seconds": seconds(source["created_at"], source["finished_at"]),
                      "qed_queue_seconds": seconds(item["accepted_at"], item["started_at"]),
                      "qed_execution_seconds": seconds(item["started_at"], item["finished_at"]),
-                     "qed_total_seconds": seconds(item["accepted_at"], item["finished_at"])})
+                     "qed_total_seconds": seconds(item["accepted_at"], item["finished_at"]),
+                     "qed_client_total_seconds": (observed[item["id"]] - submitted.get(item["id"], 0.0)
+                                                  if item["id"] in observed else None),
+                     "qed_burst_observed_seconds": observed.get(item["id"])})
     fields = ("github_queue_seconds", "github_execution_seconds", "github_total_seconds",
-              "qed_queue_seconds", "qed_execution_seconds", "qed_total_seconds")
+              "qed_queue_seconds", "qed_execution_seconds", "qed_total_seconds", "qed_client_total_seconds", "qed_burst_observed_seconds")
     return rows, {
         "all_attempts": {field: summarize([row[field] for row in rows]) for field in fields},
         "matched_mathematical_verdicts": {
@@ -213,6 +262,7 @@ def main():
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=7200)
+    parser.add_argument("--poll-interval-seconds", type=float, default=1.0)
     args = parser.parse_args()
     origin = args.server.rstrip("/")
     url = urllib.parse.urlsplit(origin)
@@ -222,43 +272,85 @@ def main():
         parser.error("output already exists")
     if args.timeout <= 0:
         parser.error("timeout must be positive")
+    if not 0.25 <= args.poll_interval_seconds <= 5.0:
+        parser.error("poll interval must be between 0.25 and 5 seconds")
     baseline = json.loads(args.baseline.read_text())
     batch = json.loads(args.batch.read_text())
     by_key = validate(baseline, batch)
     token = args.token_file.read_text().strip()
     if not token.startswith("qedv_") or len(token) != 69:
         parser.error("use a scoped verification-client credential")
+    parts = partition_batch(batch)
     opener = urllib.request.build_opener(NoRedirect())
     began = time.monotonic()
-    code, status = request(opener, origin, token, "verification-batches", batch)
-    if code != 202:
-        raise RuntimeError("a fresh accepted batch is required; do not measure a replayed or throttled request")
-    batch_id = status["id"]
-    print(f"Accepted batch {batch_id}", flush=True)
-    while any(item["state"] != "finished" for item in status["items"]):
+    statuses, identities, observed, submitted, submissions = {}, {}, {}, {}, []
+    for part in parts:
+        part_start = time.monotonic() - began
+        while True:
+            if time.monotonic() - began >= args.timeout:
+                raise TimeoutError("submission deadline reached; no comparison is reported")
+            code, status = request(opener, origin, token, "verification-batches", part)
+            if code != 429:
+                break
+            time.sleep(min(status["retry_after"], args.timeout))
+        submit_end = time.monotonic() - began
+        if code != 202:
+            raise RuntimeError("a fresh accepted batch is required; do not measure a replayed request")
+        batch_id = status["id"]
+        ids = {item["key"]: item["id"] for item in status["items"]}
+        if batch_id in statuses or len(ids) != len(part["items"]) or set(ids) != {item["key"] for item in part["items"]}:
+            raise RuntimeError("QED accepted a different set of benchmark items")
+        statuses[batch_id], identities[batch_id] = status, ids
+        for item_id in ids.values():
+            if item_id in submitted:
+                raise RuntimeError("duplicate item identity across batches")
+            submitted[item_id] = part_start
+        observe_finished(status, observed, submit_end)
+        submissions.append({"id": batch_id, "items": len(ids), "submit_started_seconds": part_start,
+                            "submit_roundtrip_seconds": submit_end - part_start})
+        print(f"Accepted batch {batch_id} ({len(ids)} items) after {submit_end - part_start:.3f} s", flush=True)
+    submission_burst_seconds = time.monotonic() - began
+    while len(observed) != len(by_key):
         if time.monotonic() - began >= args.timeout:
-            raise TimeoutError(f"batch {batch_id} is not complete; no comparison is reported")
-        time.sleep(5)
-        code, response = request(opener, origin, token, "verification-batches/" + batch_id)
-        if code == 429:
-            time.sleep(min(response["retry_after"], args.timeout))
-            continue
-        status = response
+            partial = args.out.with_name(args.out.name + ".incomplete.json")
+            with partial.open("x") as f:
+                json.dump({"incomplete": True, "submissions": submissions,
+                           "observed": observed, "statuses": statuses}, f, indent=2)
+            raise TimeoutError(f"batch burst is not complete; retained partial status in {partial}")
+        time.sleep(args.poll_interval_seconds)
+        for batch_id, status in list(statuses.items()):
+            if all(item["state"] == "finished" for item in status["items"]):
+                continue
+            code, response = request(opener, origin, token, "verification-batches/" + batch_id)
+            if code == 429:
+                time.sleep(min(response["retry_after"], args.timeout))
+                continue
+            if response["id"] != batch_id or {item["key"]: item["id"] for item in response["items"]} != identities[batch_id]:
+                raise RuntimeError("QED status changed the accepted item identities")
+            statuses[batch_id] = response
+            observe_finished(response, observed, time.monotonic() - began)
     final_time = time.monotonic() - began
-    if len(status["items"]) != len(by_key) or {item["key"] for item in status["items"]} != set(by_key):
+    evidence, terminal = {}, []
+    for batch_id, status in statuses.items():
+        for item in status["items"]:
+            terminal.append(item)
+            if item["verdict"] in ("pass", "fail") and not item.get("verification_id"):
+                raise RuntimeError("terminal mathematical verdict lacks its evidence")
+            if item.get("verification_id"):
+                path = f"verification-batches/{batch_id}/items/{item['id']}/verification"
+                code, value = request(opener, origin, token, path)
+                if code != 200:
+                    raise RuntimeError("could not confirm the benchmark run's sealed evidence")
+                evidence[item["id"]] = validate_evidence(by_key[item["key"]], item, value)
+    if len(terminal) != len(by_key) or {item["key"] for item in terminal} != set(by_key):
         raise RuntimeError("QED returned a different set of benchmark items")
-    evidence = {}
-    for item in status["items"]:
-        if item["verdict"] in ("pass", "fail") and not item.get("verification_id"):
-            raise RuntimeError("terminal mathematical verdict lacks its evidence")
-        if item.get("verification_id"):
-            path = f"verification-batches/{batch_id}/items/{item['id']}/verification"
-            code, value = request(opener, origin, token, path)
-            if code != 200:
-                raise RuntimeError("could not confirm the benchmark run's sealed evidence")
-            evidence[item["id"]] = validate_evidence(by_key[item["key"]], item, value)
-    rows, summary = compare(by_key, status, evidence)
-    output = {"batch_id": batch_id, "server": origin, "observed_batch_seconds": final_time,
+    evidence_time = time.monotonic() - began
+    rows, summary = compare(by_key, {"items": terminal}, evidence, observed, submitted)
+    output = {"batch_ids": list(statuses), "server": origin, "observed_batch_seconds": final_time,
+              "submissions": submissions, "submission_burst_seconds": submission_burst_seconds,
+              "evidence_collection_seconds": evidence_time - final_time,
+              "all_evidence_observed_seconds": evidence_time,
+              "poll_interval_seconds": args.poll_interval_seconds,
               "source_cohort_count": len(baseline), "paired_count": len(rows),
               "comparable_count": sum(r["comparable"] for r in rows),
               "qed_fault_count": sum(r["qed"]["verdict"] == "fault" for r in rows),

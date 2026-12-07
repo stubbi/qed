@@ -47,7 +47,8 @@ The private pilot does not yet publish these results.
 
 Use the generated OpenAPI schema. Batch JSON uses `qed.verification-batch/v1` with a client UUID,
 items, an explicit environment ID and an input per item. A same-name pair checks exactly one
-theorem per item so the sealed target identifies the complete comparison. Quotas count jobs and bytes across replicas,
+theorem per item so the sealed target identifies the complete comparison. Each pair file is limited to 512 KiB,
+with an 8 MiB decoded-source and 10 MiB JSON body budget across one batch. Quotas count jobs and bytes across replicas,
 including queued and running items. `429` carries `Retry-After`; a changed body under the same
 request ID returns `409`. A fault is not a rejection. Poll batch status without resubmitting work.
 

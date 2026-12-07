@@ -86,6 +86,32 @@ class VerificationBenchmarkTests(unittest.TestCase):
         self.assertEqual(summary["all_attempts"]["qed_total_seconds"]["count"], 1)
         self.assertEqual(summary["matched_mathematical_verdicts"]["qed_total_seconds"]["count"], 0)
 
+    def test_client_observation_measures_first_terminal_response(self):
+        observed = {}
+        pending = {"items": [{"id": "item", "state": "running"}]}
+        finished = {"items": [{"id": "item", "state": "finished"}]}
+        benchmark.observe_finished(pending, observed, 2.0)
+        self.assertEqual(observed, {})
+        benchmark.observe_finished(finished, observed, 3.2)
+        benchmark.observe_finished(finished, observed, 4.3)
+        self.assertEqual(observed, {"item": 3.2})
+
+    def test_partition_retains_order_and_request_bounds(self):
+        _, batch = self.fixture()
+        batch.update(schema="qed.verification-batch/v1", request_id="12345678-1234-1234-1234-123456789012")
+        batch["items"] *= 3
+        parts = benchmark.partition_batch(batch, max_items=2)
+        self.assertEqual([len(p["items"]) for p in parts], [2, 1])
+        self.assertEqual(len({p["request_id"] for p in parts}), 2)
+        self.assertEqual([i for p in parts for i in p["items"]], batch["items"])
+        self.assertEqual(parts, benchmark.partition_batch(batch, max_items=2))
+        one = benchmark.partition_batch(batch, max_items=100)
+        self.assertEqual(one, [batch])
+        with self.assertRaises(ValueError):
+            benchmark.partition_batch(batch, max_source=1)
+        with self.assertRaises(ValueError):
+            benchmark.partition_batch(batch, max_body=1)
+
 
 if __name__ == "__main__":
     unittest.main()
