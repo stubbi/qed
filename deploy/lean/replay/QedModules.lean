@@ -8,8 +8,8 @@ The modules a kernel's command line names, found without listing the search path
 `leanchecker` and lean4lean take module names as prefixes: `Mathlib.Data` means every module under
 it. They find those modules by listing every `.olean` of the whole search path and resolving the
 real path of each one against every directory of it. With Mathlib's search path that is about a
-million `readlink` calls, which took several seconds natively and over a minute under gVisor in
-production, for each module a run replays (stubbi/qed#163, ADR 0022). `under` gives the same
+million `readlink` calls, which took several seconds natively and most of each module's replay
+time under gVisor (stubbi/qed#163, ADR 0022). `under` gives the same
 modules from the target's own file and directory in each search path directory, and leaves
 everything else of the two programs as it is.
 -/

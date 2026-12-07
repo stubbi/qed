@@ -58,8 +58,8 @@ itself, about 4,400 fixed-address `mmap` calls, took under 3 s.
 - Measured with the patched programs on the same machine: `Mathlib.Algebra.Group.Basic` under runsc
   takes 2.3 s (`qed-leanchecker`) and 2.0 s (`qed-lean4lean`). Natively, on the production pair's
   modules, `OMAStatements.S_mo_327780` takes 3.1 s and 3.2 s, and `QedSubmission` 2.5 s
-  (`qed-lean4lean`, from 3.8 s). Both report the same results and the same declaration counts as
-  upstream (8 and 31 declarations).
+  (`qed-lean4lean`, from 3.8 s). Both give the same results as upstream, and lean4lean's count of
+  checked declarations is the same (8 and 31). `leanchecker` prints no count.
 - Names come from paths without `realpath`. A module directory that is a symbolic link gets the name
   of the link, where upstream would resolve it, and a search path directory inside another would
   name its modules from the outer one upstream. QED's search paths have neither: the toolchain, each
@@ -68,6 +68,9 @@ itself, about 4,400 fixed-address `mmap` calls, took under 3 s.
   the module lookup is QED's. `qed-leanchecker` is a static Lake build against the toolchain's
   libraries, where the release's `leanchecker` links their shared copies. The sources and the
   release are the same. lean4lean was a static Lake build before.
+- The verify image grows by `qed-leanchecker`, a static 231 MB binary (about 58 MB compressed).
+  The release's `leanchecker` links the toolchain's shared libraries and is 50 KB.
+  `qed-lean4lean` takes the place of `lean4lean`, which was as large.
 - The change sits in the counted kernels' programs, outside their kernels. A lookup that missed a
   module would replay fewer. A run names each of its modules exactly, and a name the lookup does not
   find fails the step as it did before. The environment replay uses prefixes, which the build-time

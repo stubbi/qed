@@ -90,7 +90,9 @@ also records the inputs needed for an independent reproduction:
    commit it was built from. With access to the source repository, check out that commit and
    run `scripts/build-image.sh verify <commit> <tag> load`. The script builds the same Dockerfile.
    For a local build, `cargo build --locked --release -p qed-verify` and `deploy/lean/build.sh`
-   build QED's tools. Build lean4lean from its pinned commit. A witness then runs
+   build QED's tools, `qed-leanchecker` among them. Build lean4lean from its pinned commit, with
+   `deploy/lean/replay/lean4lean.patch` applied as `deploy/verify/Dockerfile` does, for
+   `qed-lean4lean`. A witness then runs
    `qed-verify witness run` with an environment file for its machine (docs/verification.md,
    "Witnesses").
 

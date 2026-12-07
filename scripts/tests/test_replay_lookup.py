@@ -1,9 +1,11 @@
 """deploy/lean/replay/same-modules.sh compares a checker built with QED's module lookup against its
 upstream program, and the image build stops when they differ (ADR 0022).
 
-Stand-ins answer like the programs: `lean` writes the file after `-o`, and each checker prints
-`replaying <module>` for the module it is given. The comparison must pass for programs that agree,
-and fail for programs that both fail and for a lookup that misses the second search-path directory.
+Stand-ins answer like the programs. `lean` writes the file after `-o`. Each checker prints
+`replaying <module>` for a module it finds: any module of the toolchain (no LEAN_PATH), or one
+whose `.olean` or directory is in a LEAN_PATH directory. The comparison must pass for programs that
+agree, run every target it names, and fail for programs that both fail, replay nothing, accept a
+name with no modules, or miss the second search-path directory.
 """
 
 import os
@@ -23,71 +25,124 @@ while [ "$#" -gt 0 ]; do
 done
 """
 
-# Replays the module it is given, and finds no module by the name that has none.
-AGREEING = """#!/bin/sh
+# `dirs` lists the directories the checker reads; it then finds a module the way Lean lays it out.
+CHECKER = """#!/bin/sh
 for last in "$@"; do :; done
+dirs=@DIRS@
 if [ "$last" = No.Such.Module ]; then
   echo "uncaught exception: Could not find any oleans for: $last"
   exit 1
 fi
-echo "replaying $last"
+if [ -z "${LEAN_PATH:-}" ]; then
+  echo "replaying $last"
+  exit 0
+fi
+path=$(printf '%s' "$last" | tr . /)
+old=$IFS; IFS=:
+for dir in $dirs; do
+  if [ -e "$dir/$path.olean" ] || [ -d "$dir/$path" ]; then
+    echo "replaying $last"
+    exit 0
+  fi
+done
+IFS=$old
+echo "uncaught exception: Could not find any oleans for: $last"
+exit 1
 """
+
+AGREEING = CHECKER.replace("@DIRS@", '"$LEAN_PATH"')
+FIRST_DIRECTORY_ONLY = CHECKER.replace("@DIRS@", '"${LEAN_PATH%%:*}"')
 
 FAILING = """#!/bin/sh
 echo "uncaught exception: the toolchain is not where it should be"
 exit 1
 """
 
-# Reads only the first search-path directory: it finds no module of the package in the second.
-FIRST_DIRECTORY_ONLY = AGREEING.replace(
-    'if [ "$last" = No.Such.Module ]; then',
-    'if [ "$last" = No.Such.Module ] || [ "${last#QedBeta}" != "$last" ]; then',
-)
+# Succeeds without replaying a module, and refuses the name with no modules as upstream does.
+REPLAYS_NOTHING = """#!/bin/sh
+for last in "$@"; do :; done
+if [ "$last" = No.Such.Module ]; then
+  echo "uncaught exception: Could not find any oleans for: $last"
+  exit 1
+fi
+"""
+
+ACCEPTS_ANY_NAME = """#!/bin/sh
+for last in "$@"; do :; done
+echo "replaying $last"
+"""
+
+# Every target the comparison must run, in order.
+TARGETS = [
+    "-v Init.Data.Array.Lex",
+    "-v Std.Data.DHashMap.Internal",
+    "-v Init.Prelude",
+    "-v --fresh Init.Data.Array.Lex.Basic",
+    "-v QedBeta",
+    "-v QedBeta.Two",
+    "-v QedAlpha.One",
+    "No.Such.Module",
+]
+
+
+def compare(upstream: str, ours: str, script: Path = SCRIPT) -> subprocess.CompletedProcess:
+    with tempfile.TemporaryDirectory() as tmp:
+        bin_dir = Path(tmp)
+        for name, text in (("lean", FAKE_LEAN), ("upstream", upstream), ("ours", ours)):
+            path = bin_dir / name
+            path.write_text(text)
+            path.chmod(0o755)
+        env = dict(os.environ, PATH=f"{bin_dir}:/usr/bin:/bin")
+        return subprocess.run(
+            ["sh", str(script), str(bin_dir / "upstream"), str(bin_dir / "ours")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
 
 
 class SameModules(unittest.TestCase):
-    def compare(self, upstream: str, ours: str) -> subprocess.CompletedProcess:
-        with tempfile.TemporaryDirectory() as tmp:
-            bin_dir = Path(tmp)
-            for name, text in (("lean", FAKE_LEAN), ("upstream", upstream), ("ours", ours)):
-                path = bin_dir / name
-                path.write_text(text)
-                path.chmod(0o755)
-            env = dict(os.environ, PATH=f"{bin_dir}:/usr/bin:/bin")
-            return subprocess.run(
-                ["sh", str(SCRIPT), str(bin_dir / "upstream"), str(bin_dir / "ours")],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-
-    def test_programs_that_agree_pass(self):
-        run = self.compare(AGREEING, AGREEING)
+    def test_programs_that_agree_pass_on_every_target(self):
+        run = compare(AGREEING, AGREEING)
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn("-v QedBeta: 1 modules", run.stdout)
+        ran = [line.split(": ")[1] for line in run.stdout.splitlines() if line.startswith("same-modules: ")]
+        self.assertEqual(ran, TARGETS)
 
     def test_programs_that_both_fail_do_not_pass(self):
-        run = self.compare(FAILING, FAILING)
-        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertNotEqual(compare(FAILING, FAILING).returncode, 0)
+
+    def test_programs_that_replay_nothing_do_not_pass(self):
+        run = compare(REPLAYS_NOTHING, REPLAYS_NOTHING)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("did not replay -v Init.Data.Array.Lex", run.stderr)
+
+    def test_programs_that_accept_a_name_with_no_modules_do_not_pass(self):
+        run = compare(ACCEPTS_ANY_NAME, ACCEPTS_ANY_NAME)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("accepted No.Such.Module", run.stderr)
 
     def test_a_lookup_that_misses_the_second_directory_does_not_pass(self):
-        run = self.compare(AGREEING, FIRST_DIRECTORY_ONLY)
+        run = compare(AGREEING, FIRST_DIRECTORY_ONLY)
         self.assertNotEqual(run.returncode, 0, run.stdout)
         self.assertIn("differ on -v QedBeta", run.stderr)
 
 
 class Wiring(unittest.TestCase):
     def test_the_image_build_applies_each_patch_and_compares_each_checker(self):
-        build = (ROOT / "deploy/lean/build.sh").read_text()
+        build = (ROOT / "deploy/lean/build.sh").read_text().splitlines()
         dockerfile = (ROOT / "deploy/verify/Dockerfile").read_text()
-        self.assertIn('git apply -p0 "$here/replay/leanchecker.patch"', build)
+        self.assertIn('  git apply -p0 "$here/replay/leanchecker.patch"', build)
         self.assertIn(
-            'sh "$here/replay/same-modules.sh" "$(lean --print-prefix)/bin/leanchecker" "bin/$checker"',
+            '  sh "$here/replay/same-modules.sh" "$(lean --print-prefix)/bin/leanchecker" "bin/$checker"',
             build,
         )
-        self.assertIn("git apply -p0 /src/deploy/lean/replay/lean4lean.patch;", dockerfile)
-        self.assertIn("sh /src/deploy/lean/replay/same-modules.sh bin/lean4lean bin/qed-lean4lean;", dockerfile)
+        self.assertIn("    git apply -p0 /src/deploy/lean/replay/lean4lean.patch; \\\n", dockerfile)
+        self.assertIn(
+            '    PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/replay/same-modules.sh'
+            " bin/lean4lean bin/qed-lean4lean; \\\n",
+            dockerfile,
+        )
 
 
 if __name__ == "__main__":

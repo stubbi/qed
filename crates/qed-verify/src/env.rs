@@ -476,7 +476,7 @@ mod tests {
     }
 
     /// Upstream `leanchecker` and lean4lean list and resolve every `.olean` of the search path
-    /// before they replay a module: more than a minute per module under gVisor with Mathlib's
+    /// before they replay a module: most of each module's replay time under gVisor with Mathlib's
     /// (ADR 0022). The replaying kernels must be QED's builds, which look a module up from its own
     /// file and directory.
     #[test]
