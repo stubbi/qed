@@ -1,6 +1,8 @@
 """Library recipe and publication contract; not a substitute for a real source build."""
+import json
 import pathlib
 import re
+import shlex
 import subprocess
 import unittest
 
@@ -59,6 +61,66 @@ class LibraryRecipeTests(unittest.TestCase):
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertIn("FAIL:", result.stderr)
+
+
+
+# stubbi/cloud mounts each top-level directory of the verifier image's /opt in
+# the worker on its own (deploy/apps/qed/worker.yaml), so that a library image
+# can mount at /opt/env/<id>: a mount point cannot be made inside a read-only
+# volume. A new directory here needs a mount there first, or the worker cannot
+# load an environment that names it and does not start.
+CLOUD_WORKER_OPT_DIRS = {"lean", "lean4lean", "qed", "qed-export"}
+
+
+def final_stage_instructions(dockerfile):
+    """The final stage's instructions, continuation lines joined and comments dropped."""
+    joined, current = [], ""
+    for line in dockerfile.splitlines():
+        if not current and line.lstrip().startswith("#"):
+            continue
+        current += line.rstrip("\\").rstrip() + " " if line.rstrip().endswith("\\") else line
+        if not line.rstrip().endswith("\\"):
+            joined.append(current.strip())
+            current = ""
+    starts = [i for i, ins in enumerate(joined) if re.match(r"(?i)FROM\s", ins)]
+    return [ins for ins in joined[starts[-1] + 1:] if ins]
+
+
+class VerifierOptLayoutTests(unittest.TestCase):
+    def test_final_image_opt_is_what_the_cloud_worker_mounts(self):
+        dockerfile = (ROOT / "deploy/verify/Dockerfile").read_text()
+        tops = set()
+        for ins in final_stage_instructions(dockerfile):
+            word = ins.split(None, 1)[0].upper()
+            if word in ("COPY", "ADD"):
+                destination = shlex.split(ins)[-1]
+                self.assertTrue(destination.startswith("/"), f"relative destination: {ins}")
+                if destination == "/opt" or destination.startswith("/opt/"):
+                    parts = destination.split("/")
+                    self.assertGreater(len(parts), 3, f"copies into /opt itself: {ins}")
+                    tops.add(parts[2])
+            else:
+                # Only COPY and ADD may write /opt in the final stage, so their
+                # destinations are the whole of it (the debian base has an empty /opt).
+                self.assertNotIn("/opt", ins, f"the final stage changes /opt another way: {ins}")
+        self.assertEqual(tops, CLOUD_WORKER_OPT_DIRS)
+
+    def test_environment_paths_are_under_the_mounted_directories(self):
+        def strings(value):
+            if isinstance(value, str):
+                yield value
+            elif isinstance(value, dict):
+                for v in value.values():
+                    yield from strings(v)
+            elif isinstance(value, list):
+                for v in value:
+                    yield from strings(v)
+        paths = [p for f in sorted((ROOT / "deploy/verify/environments").glob("*.json"))
+                 for p in strings(json.loads(f.read_text())) if p.startswith("/")]
+        self.assertTrue(paths)
+        for path in paths:
+            parts = path.split("/")
+            self.assertTrue(parts[1] == "opt" and len(parts) > 3 and parts[2] in CLOUD_WORKER_OPT_DIRS, path)
 
 
 if __name__ == "__main__":
