@@ -2,10 +2,11 @@
 upstream program, and the image build stops when they differ (ADR 0022).
 
 Stand-ins answer like the programs. `lean` writes the file after `-o`. Each checker prints
-`replaying <module>` for each module it finds. The comparison must pass for programs that agree and
-run every target it names. It must fail for programs that both fail, replay nothing, or accept a
-name with no modules, and for a lookup that misses nested modules or the second search-path
-directory.
+`replaying <module>` for each module it finds, and its errors to standard error. The comparison
+must pass for programs that agree and run every target it names. It must fail for programs that
+both fail, replay nothing, accept a name with no modules, fail with another error, or differ only
+in their exit code, and for a lookup that misses nested modules or the second search-path
+directory. Other tests check that both build steps call it and stop when it fails.
 """
 
 import os
@@ -162,17 +163,25 @@ class SameModules(unittest.TestCase):
 class Wiring(unittest.TestCase):
     def test_a_failed_comparison_stops_the_lean_stage(self):
         # Both comparisons sit in RUN lines joined with `;`: only `-e` in the stage's shell stops
-        # the build when one fails.
+        # the build when one fails. Every SHELL of the stage keeps it.
         dockerfile = (ROOT / "deploy/verify/Dockerfile").read_text()
         stage = dockerfile[dockerfile.index("FROM debian AS lean") :]
         stage = stage[: stage.index("\nFROM ")]
-        self.assertIn('SHELL ["/bin/bash", "-euo", "pipefail", "-c"]', stage)
-        self.assertLess(stage.index("SHELL "), stage.index("same-modules.sh"))
+        shells = [line for line in stage.splitlines() if line.startswith("SHELL ")]
+        self.assertEqual(shells[:1], ['SHELL ["/bin/bash", "-euo", "pipefail", "-c"]'])
+        self.assertEqual(set(shells), {'SHELL ["/bin/bash", "-euo", "pipefail", "-c"]'})
+        self.assertLess(stage.index("SHELL "), stage.index("deploy/lean/build.sh"))
+        # The build.sh call that runs the qed-leanchecker comparison, exactly.
+        self.assertIn(
+            '    PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/build.sh leanprover/lean4:v4.33.1'
+            " /opt/qed-export/v4.33.1 /src/lean4export; \\\n",
+            stage,
+        )
 
     def test_a_failed_comparison_stops_build_sh(self):
         text = (ROOT / "deploy/lean/build.sh").read_text()
         self.assertIn("\nset -eu\n", text)
-        self.assertNotRegex(text, r"set \+e|\|\| *true|\|\| *:")
+        self.assertNotRegex(text, r"set \+e|\|\| *true|\|\| *:|\btrap\b")
         self.assertIn(
             'if [ -n "${checker:-}" ]; then\n'
             '  cp ".lake/build/bin/$checker" "bin/$checker"\n'

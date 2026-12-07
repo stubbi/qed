@@ -81,11 +81,12 @@ also records the inputs needed for an independent reproduction:
    `lake` for the comparator); each step's command line, image digest and verdict; and the SHA-256
    of each export and of the reference table.
 2. **The published digests.** The toolchains come from Lean's release tarballs, which the
-   Dockerfile checks by SHA-256. In the core environments every tool except `qed-export` and the
-   v4.33.1 build of lean4lean is a file of those tarballs: `lean`, `lake`, `leanchecker`,
-   `leanchecker-paranoid`, `nanoda_bin`, `con-leche`, `con-ron`, and lean4lean of v4.36.0
-   (`deploy/verify/environments`). Anyone who downloads the same release can compare each file's
-   SHA-256 with `environment.tools`.
+   Dockerfile checks by SHA-256. In the core environments every tool except QED's own builds is a
+   file of those tarballs: `lean`, `lake`, `leanchecker-paranoid`, `nanoda_bin`, `con-leche`,
+   `con-ron`, and `leanchecker` and lean4lean of v4.36.0 (`deploy/verify/environments`). Anyone who
+   downloads the same release can compare each file's SHA-256 with `environment.tools`. QED's own
+   builds are `qed-export`, `qed-modcheck`, and the two counted v4.33.1 kernels `qed-leanchecker`
+   and `qed-lean4lean` (ADR 0022). Step 3 reproduces them.
 3. **The source build.** The image's tag, `main-<UTC yyyymmddhhmmss>-<7-char commit>`, names the
    commit it was built from. With access to the source repository, check out that commit and
    run `scripts/build-image.sh verify <commit> <tag> load`. The script builds the same Dockerfile.
