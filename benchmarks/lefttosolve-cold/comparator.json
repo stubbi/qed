@@ -1,0 +1,12 @@
+{
+  "challenge_module": "ColdChallenge",
+  "solution_module": "ColdSolution",
+  "theorem_names": [
+    "ColdBench.result"
+  ],
+  "permitted_axioms": [
+    "propext",
+    "Classical.choice",
+    "Quot.sound"
+  ]
+}
