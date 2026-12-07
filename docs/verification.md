@@ -389,12 +389,13 @@ the run, puts the candidate back to `queued` with the reason `waiting for room i
 minutes. A wait lasts across every run it refuses, until the job ends or a run of it ends any other
 way; a trigger on `jobs` ends it then, whichever code moves the job
 (`migrations/0006_engine_room_waits.sql`). It counts only the time refusals took: each refused
-step's own wait for room, and each backoff. The time a job then spends queued behind others does not
-count: a refused job queues behind the jobs that were ready before its backoff ended, as a faulted
-one does. A wait that reaches `QED_ROOM_WAIT_SECS` (six hours) ends the job `failed`, and its
-candidate `fault` with the reason `QED waited 6 hours for room in its cluster to run this: <what was
-refused>`. The batch status shows a waiting item as `queued`, with `waiting_for_room_since` and the
-reason; a claim clears both.
+step's own wait for room, each backoff, and the time a hold kept the job back before the claim
+(below). The time a job then spends queued behind others does not count: a refused job queues behind
+the jobs that were ready before its backoff ended, as a faulted one does. A wait that reaches
+`QED_ROOM_WAIT_SECS` (six hours) ends the job `failed`, and its candidate `fault` with the reason
+`QED waited 6 hours for room in its cluster to run this: <what was refused>`. The batch status shows
+a waiting item as `queued`, with `waiting_for_room_since` and the reason. A claim clears
+`waiting_for_room_since`, and the start of the next run clears the reason.
 
 **Leasing only what fits.** Every ten seconds the worker reads the quotas of `qed-verify`
 (`ResourceQuota`), the run volumes, the run pods, and the runs that are running, in that order. A
@@ -414,14 +415,18 @@ not limited, and the wait for room still keeps refused runs from using attempts.
 more than a quota allows at all, the room is 0, no verify job is leased, and the worker logs it.
 
 **Held back by a room of zero.** When the quotas leave room for no run, no verify job is claimed, so
-none is refused. After each measurement that finds no room, the worker marks each ready verify job
-of its classes as waiting, with the reason `waiting for room in QED's cluster: the quotas leave room
-for no run (<each resource without room>)` (`jobs::hold_for_room`). While no verify job runs
-anywhere, the room is held by something other than QED's own runs: stuck volumes, other pods, or a
-quota smaller than one run. That time counts toward each job's wait (`room_held_at`), and a job
-whose wait reaches `QED_ROOM_WAIT_SECS` ends as a refused one does. While a verify job runs, the
-queued jobs wait behind QED's own runs: they show the wait, and the time does not count. When the
-room is no longer zero, the time held so far is kept and no more counts.
+none is refused. The room loop records the hold instead, and nothing else writes it: each reading of
+zero extends the current row of `room_holds` or starts one, and a reading with room ends it
+(`jobs::note_room`). A hold is current while the next reading is due; a worker that stops reading
+lets it lapse, so a gap counts for no job. A ready verify job of the hold's classes shows the hold
+while it is current: `waiting_for_room_since` and the reason `waiting for room in QED's cluster: the
+quotas leave room for no run (<each resource without room>)`. Nothing of it is written to the job,
+so it goes when the room comes back. A hold during which no QED verify job ran is `outside`:
+something else held the room, such as stuck volumes, other pods, or a quota smaller than one run.
+Its overlap with the time a job was ready in the queue counts toward the job's wait: the room loop
+ends the jobs whose wait reaches `QED_ROOM_WAIT_SECS` (`jobs::end_held_waits`), and a refusal adds
+the overlap of the queued period before its claim. While a QED verify job runs, the queued jobs are
+QED's own backlog: they show the hold, and its time does not count.
 
 **When the worker stops.** On SIGTERM or SIGINT the worker stops leasing and gives its running jobs
 `QED_SHUTDOWN_GRACE_SECS` to end. Then it aborts the rest and puts their jobs back without using

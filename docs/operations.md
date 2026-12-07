@@ -213,8 +213,8 @@ an evidence table revokes the worker's writes.
 | `qed_log_oldest_unsigned_timestamp_seconds` | gauge | |
 | `qed_log_oldest_unanchored_timestamp_seconds` | gauge | 0 when every signed head is anchored in Rekor |
 | `qed_room_waits_total` | counter | `outcome`: `queued` (put back without using an attempt) or `ended` (waited past `QED_ROOM_WAIT_SECS`) |
-| `qed_jobs_waiting_for_room` | gauge | Queued jobs whose last run the cluster had no room for |
-| `qed_jobs_waiting_for_room_longest_seconds` | gauge | The longest wait for room among them, counting only the time refusals took; 0 when none |
+| `qed_jobs_waiting_for_room` | gauge | Queued jobs that wait for room: put back by a refusal, or held back by a current hold |
+| `qed_jobs_waiting_for_room_longest_seconds` | gauge | The longest wait for room among them as the limit counts it: refused time, and time an `outside` hold kept the job back, the hold in progress included; 0 when none |
 | `qed_verify_run_slots` | gauge | Verify jobs that may run at once across workers: the least the quotas of `qed-verify` leave over what a run needs; -1 when not known, and then leasing is not limited |
 | `qed_verify_run_slots_by_resource` | gauge | `resource`: the same for each quota resource a run needs |
 | `qed_verify_left_behind` | gauge | `resource`: what the quota counts that no running run holds; claims and pods by number, memory in bytes, CPU in millicores |
