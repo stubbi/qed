@@ -24,7 +24,8 @@ verifier must never accept a package cache merely because a source repository cl
 - `deploy/environment/Dockerfile` takes the signed verifier by digest and copies only
   the library directory into a scratch image. No toolchain duplication or runtime entrypoint.
   Its `library.json` records the exact Lean Git hash and the ordered import paths. The
-  worker binds those to the currently admitted core verifier profile.
+  worker binds those to the currently admitted core verifier profile, its `fresh` kernels in
+  module replay (ADR 0021).
 - The `Library images` workflow is manual, on reviewed and tested main only. It
   validates the exact tree through the same release gate as the application images,
   uses a fresh hosted runner, and checks the base verifier's existing Images-workflow

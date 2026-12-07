@@ -153,6 +153,10 @@ impl IntoResponse for ApiError {
 
 type ApiResult = Result<Response, ApiError>;
 
+/// The note of an `unchecked` theorem whose run took a library's compiled modules as given
+/// (ADR 0021): its counted kernels accepted it, so the generic note would contradict them.
+const UNCHECKED_LIBRARY: &str = "This theorem's run replayed only its own modules, on top of its library's compiled modules. QED has not replayed that library. So it counts none of the run's kernels and does not list the theorem (docs/decisions/0021-library-module-replay.md). A later run that names a passing replay of the library can list it. kernel_verdicts shows what each kernel of this run did.";
+
 fn ok(v: impl Serialize) -> ApiResult {
     let mut r = Json(v).into_response();
     r.headers_mut().insert(
@@ -797,7 +801,14 @@ pub async fn theorem_json(
         ),
         _ => (None, vec![]),
     };
+    let library_as_given = match t.verification_id {
+        Some(v) if t.status == "unchecked" => {
+            read::verifications::took_library_as_given(&st.db, v).await?
+        }
+        _ => false,
+    };
     let note = match t.status.as_str() {
+        "unchecked" if library_as_given => UNCHECKED_LIBRARY.to_string(),
         "verified" | "conditional" if disproof => format!(
             "This is a disproof of {}: QED checked the solution's theorem, which states the negation of {}'s statement, as `statement` shows. It did not check whether any statement means what its authors or any informal text say.",
             t.name, t.name

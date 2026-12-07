@@ -230,6 +230,50 @@ impl Environment {
             .join(":")
     }
 
+    /// The kernel profile of a library environment built on this core profile (ADR 0021). Each
+    /// kernel that replays the whole import closure (`fresh`) replays the run's own modules on top
+    /// of the library's compiled modules instead (`leanchecker M`): the same binary, without
+    /// `--fresh`, given the run's modules. Fresh replay of a Mathlib closure did not finish within
+    /// a step's time limit. The library's modules are taken as given in the run. Other kernels
+    /// are kept as they are.
+    pub fn library_profile(&self) -> anyhow::Result<(String, Vec<KernelSpec>)> {
+        let mut kernels = self.kernels.clone();
+        let mut fresh = 0;
+        for k in kernels.iter_mut().filter(|k| k.input == KernelInput::Fresh) {
+            let count = |s: &str| k.argv.iter().filter(|a| *a == s).count();
+            anyhow::ensure!(
+                count("--fresh") == 1 && count("{root}") == 1 && count("{module}") == 0,
+                "kernel {} of {}: a fresh kernel's command must have `--fresh` and `{{root}}` once",
+                k.name,
+                self.id
+            );
+            k.argv.retain(|a| a != "--fresh");
+            for a in &mut k.argv {
+                if a == "{root}" {
+                    *a = "{module}".into();
+                }
+            }
+            k.input = KernelInput::Module;
+            k.note = format!(
+                "{} replays the run's own modules on top of the library's compiled modules, which \
+                 this run takes as given",
+                k.name
+            );
+            fresh += 1;
+        }
+        if fresh == 0 {
+            return Ok((self.kernel_profile.clone(), kernels));
+        }
+        let profile = self.kernel_profile.replacen("-fresh", "-module-replay", 1);
+        anyhow::ensure!(
+            profile != self.kernel_profile,
+            "{}: the kernel profile {} does not say `-fresh`",
+            self.id,
+            self.kernel_profile
+        );
+        Ok((profile, kernels))
+    }
+
     /// Every module root the environment provides: the toolchain's four, the declared `roots`, and
     /// the name of each module file or directory at the top of its libraries and of `env_libs`. A
     /// module of a run under one of these would resolve to the environment's copy, or replace it.
@@ -427,6 +471,55 @@ mod tests {
 
         std::fs::write(checker, b"").unwrap();
         assert_eq!(Environment::load(&file).unwrap(), env);
+    }
+
+    #[test]
+    fn a_library_replays_the_runs_modules_on_top_of_its_own() {
+        let core: Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.33.1-core.json"
+        ))
+        .unwrap();
+        let (profile, kernels) = core.library_profile().unwrap();
+        assert_eq!(core.kernel_profile, "v4.33-fresh+v4.36-advisory");
+        assert_eq!(profile, "v4.33-module-replay+v4.36-advisory");
+        assert_eq!(kernels.len(), core.kernels.len());
+        for (k, c) in kernels.iter().zip(&core.kernels) {
+            assert_eq!(
+                (&k.name, k.counts, &k.family, k.own),
+                (&c.name, c.counts, &c.family, c.own)
+            );
+            if c.input == KernelInput::Fresh {
+                assert_eq!(k.input, KernelInput::Module);
+                assert_eq!(k.argv, [c.argv[0].clone(), "{module}".to_string()]);
+                assert!(k.note.ends_with("this run takes as given"), "{}", k.note);
+            } else {
+                assert_eq!(k, c);
+            }
+        }
+        assert_eq!(
+            kernels
+                .iter()
+                .filter(|k| k.counts)
+                .map(|k| k.input)
+                .collect::<Vec<_>>(),
+            [KernelInput::Module, KernelInput::Module]
+        );
+
+        let v436: Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.36.0-core.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            v436.library_profile().unwrap(),
+            (v436.kernel_profile.clone(), v436.kernels.clone())
+        );
+
+        let mut odd = core.clone();
+        odd.kernels[0].argv.push("{root}".into());
+        assert!(odd.library_profile().is_err());
+        let mut odd = core.clone();
+        odd.kernel_profile = "v4.33-closure".into();
+        assert!(odd.library_profile().is_err());
     }
 
     /// The trusted side lists the libraries for the module roots a run may not use, and the worker

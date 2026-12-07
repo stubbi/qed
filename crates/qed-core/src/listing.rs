@@ -11,7 +11,8 @@
 //!   a claim nobody has proved: shown as such, never counted as verified and never indexed;
 //! - **incomplete**: it rests on `sorryAx` in any other way, such as through a lemma it uses that
 //!   is open. Never listed;
-//! - **unchecked**: fewer kernels accepted it than the rule needs. Never listed.
+//! - **unchecked**: fewer kernels accepted it than the rule needs, or its run took a library's
+//!   compiled modules as given and so counts no kernel ([`took_library_as_given`]). Never listed.
 //!
 //! Only a passing run is judged; a run that did not pass lists nothing.
 
@@ -46,8 +47,12 @@ pub struct CountedKernel {
     pub standard_axioms_only: bool,
 }
 
-/// The counting kernels that accepted a passing run, read from its steps.
+/// The counting kernels that accepted a passing run, read from its steps. None, when the run took
+/// a library's compiled modules as given ([`took_library_as_given`]).
 pub fn counted_kernels(a: &Attestation) -> Vec<CountedKernel> {
+    if took_library_as_given(a) {
+        return Vec::new();
+    }
     a.steps
         .iter()
         .filter(|s| s.kind == StepKind::Kernel && s.counts && s.verdict == StepVerdict::Ok)
@@ -71,6 +76,23 @@ pub fn counted_kernels(a: &Attestation) -> Vec<CountedKernel> {
                 .unwrap_or(false),
         })
         .collect()
+}
+
+/// Whether a counted kernel of a run in a library environment may have taken the library's
+/// compiled modules as given: its input is anything but `export` or `fresh`, which check the
+/// library declarations a run uses in the run itself. Module replay (`input: module`) checks only
+/// the run's own modules, and QED records no environment replay in an attestation yet, so the
+/// run's declarations are judged as checked by no kernel and are not listed (ADR 0021).
+pub fn took_library_as_given(a: &Attestation) -> bool {
+    !a.environment.packages.is_empty()
+        && a.steps.iter().any(|s| {
+            s.kind == StepKind::Kernel
+                && s.counts
+                && !matches!(
+                    s.outputs.get("input").and_then(|v| v.as_str()),
+                    Some("export" | "fresh")
+                )
+        })
 }
 
 /// The judgement on one declaration.

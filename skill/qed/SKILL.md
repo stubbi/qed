@@ -75,7 +75,7 @@ code `rate_limited`.
 | `verified` | The latest run passed in every kernel that counts for its Lean version, and the theorem uses only `propext`, `Classical.choice` and `Quot.sound` | Yes |
 | `conditional` | The latest run passed, and the theorem uses another axiom, named in `nonstandard_axioms` (for example `Lean.ofReduceBool` from `native_decide`, or an axiom the project declares). A kernel that does not support it declines | Yes, labelled |
 | `incomplete` | The theorem uses `sorry` | No |
-| `unchecked` | Fewer kernels accepted it than QED's listing rule needs; `kernel_verdicts` shows each one | No |
+| `unchecked` | Fewer kernels accepted it than QED's listing rule needs; `kernel_verdicts` shows each one. Or its run took its library's compiled modules as given before QED replayed that library; `note` says so | No |
 | `failed` | The latest run failed; its steps say where | No |
 | `pending` | No run has finished | No |
 

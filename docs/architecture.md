@@ -65,7 +65,8 @@ image digests of every component.
 
 - `qed-web`: SSR pages, `/api/v1`, `/mcp`, sitemaps, Atom feeds, SVG badges, Open Graph images.
 - `qed-worker`: ingest adapters on schedules, the job queue in Postgres (`FOR UPDATE SKIP LOCKED`),
-  verification orchestration, re-verification sweeps (once per new environment, a daily sample,
+  verification orchestration, re-verification sweeps (once per new environment unless its runs
+  take a library as given, a daily sample,
   and a retry of faulted runs every six hours and when a new worker or verifier starts). It parses what verification steps return and, in
   production, holds no signing key.
 - `qed-signer` (`qed-worker sign`): signs the log head every hour and anchors it in Rekor. It is
