@@ -9,6 +9,7 @@
 //! API server, never from the step.
 
 pub mod cluster;
+mod places;
 pub mod spec;
 pub mod staging;
 
@@ -38,11 +39,21 @@ use crate::config::{Blobs, Config};
 /// never makes the autoscaler start a node, and the QED Lean pool starts at zero.
 pub(crate) const DEFAULT_PRIORITY_CLASS: &str = "qed-verify";
 
+/// What the executor knows of one run: its volume and the steps that use it.
+struct Run {
+    /// The run's id, as `qed.so/run` labels it.
+    id: String,
+    claim: String,
+    /// Held only while the worker reads or changes what it knows of the volume, never for a
+    /// step's Job: the run's steps may run at once (ADR 0024).
+    volume: tokio::sync::Mutex<RunVolume>,
+    /// One copy onto the volume at a time, so that two steps never copy the same file there.
+    copying_in: tokio::sync::Mutex<()>,
+    steps: places::Steps,
+}
+
 /// What the executor knows of one run's volume.
 struct RunVolume {
-    /// The run's id, as `qed.so/run` labels it.
-    run: String,
-    claim: String,
     /// What each path on the volume holds, as the worker last copied it there or back.
     on_volume: BTreeMap<String, Item>,
     seq: u32,
@@ -55,7 +66,7 @@ pub struct KubeExecutor {
     cluster: Arc<dyn Cluster>,
     staging: Arc<dyn Staging>,
     pub settings: JobSettings,
-    runs: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<RunVolume>>>>,
+    runs: Mutex<HashMap<PathBuf, Arc<Run>>>,
 }
 
 fn var(name: &str) -> Option<String> {
@@ -82,6 +93,7 @@ impl KubeExecutor {
         let (k, v) = pool
             .split_once('=')
             .ok_or_else(|| anyhow::anyhow!("QED_VERIFY_POOL is <label>=<value>"))?;
+        let step_memory = var("QED_STEP_MEMORY").unwrap_or_else(|| "14Gi".into());
         let settings = JobSettings {
             namespace: config.namespace.clone(),
             image: config.verify_image.clone(),
@@ -94,8 +106,14 @@ impl KubeExecutor {
             work_root: config.work_root.clone(),
             volume_size: var("QED_VERIFY_VOLUME_SIZE").unwrap_or_else(|| "20Gi".into()),
             storage_class: var("QED_VERIFY_STORAGE_CLASS"),
-            step_memory: var("QED_STEP_MEMORY").unwrap_or_else(|| "14Gi".into()),
+            step_memory: step_memory.clone(),
+            step_memory_min: var("QED_STEP_MEMORY_MIN").unwrap_or_else(|| "1Gi".into()),
             step_cpu: var("QED_STEP_CPU").unwrap_or_else(|| "1".into()),
+            run_steps: var("QED_RUN_STEPS")
+                .map(|v| v.parse())
+                .transpose()?
+                .unwrap_or(1),
+            run_memory: var("QED_RUN_MEMORY").unwrap_or(step_memory),
             ttl_after_finished: Duration::from_secs(600),
             collect_timeout: Duration::from_secs(900),
             max_output_bytes: var("QED_VERIFY_MAX_OUTPUT_BYTES")
@@ -131,6 +149,18 @@ impl KubeExecutor {
             "QED_VERIFY_MAX_OUTPUT_BYTES needs fewer than 1,024 chunks of {} bytes",
             settings.chunk_bytes
         );
+        for (name, value) in [
+            ("QED_STEP_MEMORY", &settings.step_memory),
+            ("QED_STEP_MEMORY_MIN", &settings.step_memory_min),
+            ("QED_RUN_MEMORY", &settings.run_memory),
+        ] {
+            spec::bytes(value).map_err(|e| anyhow::anyhow!("{name} is {value:?}: {e}"))?;
+        }
+        anyhow::ensure!(
+            (1..=64).contains(&settings.run_steps),
+            "QED_RUN_STEPS is {}; use 1 to 64 steps of one run at once",
+            settings.run_steps
+        );
         // Refused at start-up, where the error names the setting; later a bad name would show only
         // as faulted steps.
         if let Some(name) = &settings.pull_secret {
@@ -154,7 +184,7 @@ impl KubeExecutor {
         self.settings.work_root.join(".qed-staging")
     }
 
-    async fn volume_of(&self, dir: &Path) -> anyhow::Result<Arc<tokio::sync::Mutex<RunVolume>>> {
+    async fn volume_of(&self, dir: &Path) -> anyhow::Result<Arc<Run>> {
         if let Some(v) = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(dir) {
             return Ok(v.clone());
         }
@@ -168,13 +198,17 @@ impl KubeExecutor {
         self.cluster
             .create_volume(&spec::volume(&self.settings, &claim, &run)?)
             .await?;
-        let v = Arc::new(tokio::sync::Mutex::new(RunVolume {
-            run,
+        let v = Arc::new(Run {
+            id: run,
             claim,
-            on_volume: BTreeMap::new(),
-            seq: 0,
-            node: None,
-        }));
+            volume: tokio::sync::Mutex::new(RunVolume {
+                on_volume: BTreeMap::new(),
+                seq: 0,
+                node: None,
+            }),
+            copying_in: tokio::sync::Mutex::new(()),
+            steps: places::Steps::new(spec::bytes(&self.settings.run_memory)?),
+        });
         self.runs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -187,17 +221,18 @@ impl KubeExecutor {
     /// known, and remember where it ran.
     async fn run_on_volume(
         &self,
-        vol: &mut RunVolume,
+        run: &Run,
         mut job: k8s_openapi::api::batch::v1::Job,
         wait: Duration,
         log: &Sender<Vec<u8>>,
     ) -> anyhow::Result<qed_verify::local::Outcome> {
-        if let Some(node) = &vol.node {
+        let node = run.volume.lock().await.node.clone();
+        if let Some(node) = &node {
             spec::prefer_node(&mut job, node);
         }
         let ran = self.cluster.run_job(&job, wait, log).await?;
         if ran.node.is_some() {
-            vol.node = ran.node;
+            run.volume.lock().await.node = ran.node;
         }
         Ok(ran.outcome)
     }
@@ -205,22 +240,22 @@ impl KubeExecutor {
     /// Run a `collect` Job with `plan`. Returns its log when it did not succeed.
     async fn collect(
         &self,
-        vol: &mut RunVolume,
+        run: &Run,
         name: &str,
         plan: &Plan,
     ) -> anyhow::Result<Result<(), String>> {
         let bytes = serde_json::to_vec(plan)?;
         let sha = hex::encode(Sha256::digest(&bytes));
-        let key = format!("{}/{name}.plan", vol.run);
+        let key = format!("{}/{name}.plan", run.id);
         self.staging.put_bytes(&key, bytes).await?;
         let url = self
             .staging
             .url(Method::GET, &key, self.settings.collect_url_ttl())
             .await?;
-        let job = spec::collect_job(&self.settings, name, &vol.run, &vol.claim, &url, &sha)?;
+        let job = spec::collect_job(&self.settings, name, &run.id, &run.claim, &url, &sha)?;
         let (tx, mut rx) = channel(LOG_QUEUE_CHUNKS);
         let wait = spec::job_deadline(self.settings.collect_timeout);
-        let run = async move { self.run_on_volume(vol, job, wait, &tx).await };
+        let run = async move { self.run_on_volume(run, job, wait, &tx).await };
         const COLLECT_LOG_CAP: usize = 64 << 10;
         let mut tail = VecDeque::new();
         let mut clipped = false;
@@ -277,19 +312,33 @@ impl KubeExecutor {
     }
 
     /// Copy onto the volume what differs under `paths` between the run's directory and the volume.
+    /// Waits while a running step of the run reads a path the copy would change.
     async fn stage_in(
         &self,
         dir: &Path,
-        vol: &mut RunVolume,
+        run: &Run,
+        claimed: &places::Claimed<'_>,
         seq: u32,
         paths: &[String],
     ) -> anyhow::Result<Result<(), String>> {
-        let now = transfer::scan(dir, paths)?;
-        let (send, removed) = transfer::diff(&now, &vol.on_volume, paths);
+        let (_turn, send, removed) = loop {
+            let released = run.steps.released();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            let turn = run.copying_in.lock().await;
+            let now = transfer::scan(dir, paths)?;
+            let (send, removed) = transfer::diff(&now, &run.volume.lock().await.on_volume, paths);
+            let changed: Vec<String> = send.keys().chain(&removed).cloned().collect();
+            if !run.steps.read_while_running(&changed, claimed) {
+                break (turn, send, removed);
+            }
+            drop(turn);
+            released.await;
+        };
         if send.is_empty() && removed.is_empty() {
             return Ok(Ok(()));
         }
-        let name = format!("qed-{}-{seq:04}-in", short(&vol.run));
+        let name = format!("qed-{}-{seq:04}-in", short(&run.id));
         std::fs::create_dir_all(self.staging_dir())?;
         let local = self.staging_dir().join(&name);
         let limits = Limits {
@@ -305,7 +354,7 @@ impl KubeExecutor {
             std::fs::metadata(&local)?.len()
         };
         let sha = file_sha256(&local)?;
-        let key = format!("{}/{name}.archive", vol.run);
+        let key = format!("{}/{name}.archive", run.id);
         let put = self.staging.put_file(&key, &local).await;
         let _ = std::fs::remove_file(&local);
         put?;
@@ -322,8 +371,9 @@ impl KubeExecutor {
                 max_entries: limits.max_entries,
             },
         };
-        let r = self.collect(vol, &name, &plan).await?;
+        let r = self.collect(run, &name, &plan).await?;
         if r.is_ok() {
+            let mut vol = run.volume.lock().await;
             vol.on_volume.retain(|k, _| {
                 !removed
                     .iter()
@@ -339,13 +389,13 @@ impl KubeExecutor {
     async fn stage_out(
         &self,
         dir: &Path,
-        vol: &mut RunVolume,
+        run: &Run,
         seq: u32,
         paths: &[String],
         place: Vec<(String, String)>,
         max_file_bytes: u64,
     ) -> anyhow::Result<Result<(), String>> {
-        let name = format!("qed-{}-{seq:04}-out", short(&vol.run));
+        let name = format!("qed-{}-{seq:04}-out", short(&run.id));
         let chunks = self
             .settings
             .max_output_bytes
@@ -357,13 +407,13 @@ impl KubeExecutor {
                 self.staging
                     .url(
                         Method::PUT,
-                        &format!("{}/{name}/{i:06}", vol.run),
+                        &format!("{}/{name}/{i:06}", run.id),
                         self.settings.collect_url_ttl(),
                     )
                     .await?,
             );
         }
-        let index_key = format!("{}/{name}/index", vol.run);
+        let index_key = format!("{}/{name}/index", run.id);
         let plan = Plan::Out {
             place,
             paths: paths.to_vec(),
@@ -376,12 +426,12 @@ impl KubeExecutor {
                 .await?,
         };
         // Until the copy back succeeds, the worker does not know what the volume holds there.
-        vol.on_volume.retain(|k, _| {
+        run.volume.lock().await.on_volume.retain(|k, _| {
             !paths
                 .iter()
                 .any(|p| k == p || k.starts_with(&format!("{p}/")))
         });
-        if let Err(e) = self.collect(vol, &name, &plan).await? {
+        if let Err(e) = self.collect(run, &name, &plan).await? {
             return Ok(Err(e));
         }
         let index: Index =
@@ -394,7 +444,7 @@ impl KubeExecutor {
         );
         std::fs::create_dir_all(self.staging_dir())?;
         let local = self.staging_dir().join(&name);
-        let got = self.fetch_chunks(vol, &name, &index, &local).await;
+        let got = self.fetch_chunks(run, &name, &index, &local).await;
         let result = got.and_then(|()| {
             anyhow::ensure!(
                 file_sha256(&local)? == index.sha256,
@@ -413,13 +463,13 @@ impl KubeExecutor {
             Ok(transfer::read_archive(&mut r, dir, Some(paths), &limits)?)
         });
         let _ = std::fs::remove_file(&local);
-        vol.on_volume.extend(result?);
+        run.volume.lock().await.on_volume.extend(result?);
         Ok(Ok(()))
     }
 
     async fn fetch_chunks(
         &self,
-        vol: &RunVolume,
+        run: &Run,
         name: &str,
         index: &Index,
         local: &Path,
@@ -430,7 +480,7 @@ impl KubeExecutor {
             let n = self
                 .staging
                 .get_to_file(
-                    &format!("{}/{name}/{i:06}", vol.run),
+                    &format!("{}/{name}/{i:06}", run.id),
                     &part,
                     self.settings.chunk_bytes,
                 )
@@ -498,10 +548,7 @@ impl Executor for KubeExecutor {
             )
         })?;
         let mounts = spec::mounts(&dir, &cmd)?;
-        let vol = self.volume_of(&dir).await?;
-        let mut vol = vol.lock().await;
-        vol.seq += 1;
-        let seq = vol.seq;
+        let run = self.volume_of(&dir).await?;
         let rels: Vec<String> = mounts
             .iter()
             .map(|m| m.sub.clone())
@@ -511,34 +558,51 @@ impl Executor for KubeExecutor {
             rels.len() == mounts.len(),
             "a step may not mount the whole run directory; name the paths it reads and writes"
         );
-        if let Err(why) = self.stage_in(&dir, &mut vol, seq, &rels).await? {
-            return Ok(fault(format!(
-                "the step's inputs could not be copied to its volume: {why}"
-            )));
-        }
-        let name = format!("qed-{}-{seq:04}-step", short(&vol.run));
-        let job = spec::step_job(&self.settings, &name, &vol.run, &vol.claim, &dir, seq, &cmd)?;
-        let outcome = self
-            .run_on_volume(&mut vol, job, cmd.timeout + Duration::from_secs(900), &log)
-            .await?;
         let mut writes: Vec<String> = mounts
             .iter()
             .filter(|m| m.writable)
             .map(|m| m.sub.clone())
             .collect();
-        let mut place = Vec::new();
-        if let Some(out) = &cmd.stdout_to {
-            let to = transfer::rel_under(&dir, out).ok_or_else(|| {
+        let stdout_to = match &cmd.stdout_to {
+            Some(out) => Some(transfer::rel_under(&dir, out).ok_or_else(|| {
                 anyhow::anyhow!("standard output goes to {}, outside the run", out.display())
-            })?;
-            place.push((format!("{}/stdout", spec::step_dir(seq)), to.clone()));
-            writes.push(to);
+            })?),
+            None => None,
+        };
+        writes.extend(stdout_to.iter().cloned());
+        let reads: Vec<String> = mounts
+            .iter()
+            .filter(|m| !m.writable)
+            .map(|m| m.sub.clone())
+            .collect();
+        // The run's share of memory, then the paths: a step that waits for memory holds no path.
+        let _memory = run.steps.memory(self.settings.step_memory_of(&cmd)?).await;
+        let claimed = run.steps.claim(reads, writes.clone()).await;
+        let seq = {
+            let mut vol = run.volume.lock().await;
+            vol.seq += 1;
+            vol.seq
+        };
+        if let Err(why) = self.stage_in(&dir, &run, &claimed, seq, &rels).await? {
+            return Ok(fault(format!(
+                "the step's inputs could not be copied to its volume: {why}"
+            )));
         }
+        claimed.staged();
+        let name = format!("qed-{}-{seq:04}-step", short(&run.id));
+        let job = spec::step_job(&self.settings, &name, &run.id, &run.claim, &dir, seq, &cmd)?;
+        let outcome = self
+            .run_on_volume(&run, job, cmd.timeout + Duration::from_secs(900), &log)
+            .await?;
+        let place: Vec<(String, String)> = stdout_to
+            .into_iter()
+            .map(|to| (format!("{}/stdout", spec::step_dir(seq)), to))
+            .collect();
         if writes.is_empty() || outcome.timed_out || outcome.sandbox_error.is_some() {
             return Ok(outcome);
         }
         match self
-            .stage_out(&dir, &mut vol, seq, &writes, place, cmd.max_file_bytes)
+            .stage_out(&dir, &run, seq, &writes, place, cmd.max_file_bytes)
             .await
         {
             Ok(Ok(())) => Ok(outcome),
@@ -562,13 +626,17 @@ impl Executor for KubeExecutor {
             .unwrap_or_else(|e| e.into_inner())
             .remove(work);
         let Some(vol) = vol else { return };
-        let vol = vol.lock().await;
+        let _known = vol.volume.lock().await;
         if let Err(e) = self.cluster.delete_volume(&vol.claim).await {
             tracing::warn!(claim = %vol.claim, error = %e, "the run's volume stays until the reaper removes it");
         }
-        if let Err(e) = self.staging.delete_prefix(&format!("{}/", vol.run)).await {
-            tracing::warn!(run = %vol.run, error = %e, "staged files stay until the bucket expires them");
+        if let Err(e) = self.staging.delete_prefix(&format!("{}/", vol.id)).await {
+            tracing::warn!(run = %vol.id, error = %e, "staged files stay until the bucket expires them");
         }
+    }
+
+    fn steps_at_once(&self) -> usize {
+        self.settings.run_steps
     }
 
     fn sandbox(&self) -> String {

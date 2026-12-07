@@ -48,8 +48,18 @@ pub struct JobSettings {
     pub work_root: PathBuf,
     pub volume_size: String,
     pub storage_class: Option<String>,
+    /// What a step requests and may use, unless QED measured less for it (`Command::memory`).
     pub step_memory: String,
+    /// The least a step with a measured need requests (`QED_STEP_MEMORY_MIN`). Set it to
+    /// `step_memory` to give every step the same.
+    pub step_memory_min: String,
     pub step_cpu: String,
+    /// Steps of one run at once (`QED_RUN_STEPS`). One by default: a run takes one step pod at a
+    /// time, as before ADR 0024.
+    pub run_steps: usize,
+    /// What the steps of one run request together at most (`QED_RUN_MEMORY`); `step_memory` by
+    /// default. Steps of a run share its ReadWriteOnce volume, so they must fit one node together.
+    pub run_memory: String,
     /// Finished Jobs go away after this even when the worker is gone.
     pub ttl_after_finished: Duration,
     pub collect_timeout: Duration,
@@ -66,6 +76,40 @@ impl JobSettings {
         // Sign before submitting the Job. Allow a minute to prepare and submit the plan.
         job_deadline(self.collect_timeout) + Duration::from_secs(60)
     }
+
+    /// The memory a step requests and may use, in bytes: its measured need, at least
+    /// `step_memory_min` and at most `step_memory`; `step_memory` where QED measured nothing.
+    pub fn step_memory_of(&self, cmd: &Command) -> anyhow::Result<u64> {
+        let most = bytes(&self.step_memory)?;
+        Ok(match cmd.memory {
+            Some(need) => need.max(bytes(&self.step_memory_min)?).min(most),
+            None => most,
+        })
+    }
+}
+
+/// A Kubernetes memory quantity in bytes: a whole number with an optional suffix `Ki`, `Mi`, `Gi`,
+/// `Ti`, `k`, `M`, `G` or `T`.
+pub fn bytes(quantity: &str) -> anyhow::Result<u64> {
+    let digits = quantity.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit: u64 = match &quantity[digits.len()..] {
+        "" => 1,
+        "k" => 1_000,
+        "M" => 1_000_000,
+        "G" => 1_000_000_000,
+        "T" => 1_000_000_000_000,
+        "Ki" => 1 << 10,
+        "Mi" => 1 << 20,
+        "Gi" => 1 << 30,
+        "Ti" => 1 << 40,
+        other => anyhow::bail!("unknown unit {other:?}; use Mi or Gi"),
+    };
+    let n: u64 = digits
+        .parse()
+        .map_err(|_| anyhow::anyhow!("not a whole number of bytes, Mi or Gi"))?;
+    n.checked_mul(unit)
+        .filter(|&b| b > 0)
+        .ok_or_else(|| anyhow::anyhow!("out of range"))
 }
 
 /// Whether the API server accepts `name` as a Secret's name: a DNS-1123 subdomain
@@ -335,6 +379,14 @@ pub fn step_job(
             "subPath": format!("opt/env/{id}"), "readOnly": true
         }));
     }
+    // A step's temporary directories are empty directories of the pod's own, never copied back.
+    let mut volumes = Vec::new();
+    for (i, p) in cmd.scratch.iter().enumerate() {
+        let name = format!("scratch-{i}");
+        volume_mounts
+            .push(json!({"name": name, "mountPath": p.display().to_string(), "readOnly": false}));
+        volumes.push(json!({"name": name, "emptyDir": {"sizeLimit": "1Gi"}}));
+    }
     let mut argv = cmd.argv.clone();
     if cmd.stdout_to.is_some() {
         volume_mounts.push(json!({"name": "run", "mountPath": STEP_OUT, "subPath": step_dir(seq), "readOnly": false}));
@@ -355,6 +407,7 @@ pub fn step_job(
     if !cmd.env.iter().any(|(k, _)| k == "HOME") {
         env.push(json!({"name": "HOME", "value": "/tmp"}));
     }
+    let memory = format!("{}Mi", s.step_memory_of(cmd)?.div_ceil(1 << 20));
     let container = json!({
         "name": "step",
         "image": s.image,
@@ -362,19 +415,19 @@ pub fn step_job(
         "command": argv,
         "workingDir": cmd.cwd.display().to_string(),
         "env": env,
-        "resources": {"requests": {"cpu": s.step_cpu, "memory": s.step_memory, "ephemeral-storage": "1Gi"},
-                      "limits": {"memory": s.step_memory, "ephemeral-storage": "8Gi"}},
+        "resources": {"requests": {"cpu": s.step_cpu, "memory": memory, "ephemeral-storage": "1Gi"},
+                      "limits": {"memory": memory, "ephemeral-storage": "8Gi"}},
         "securityContext": container_security(),
         "volumeMounts": volume_mounts,
     });
-    let mut pod = pod_spec(s, cmd.timeout, container, claim, "4Gi");
     if let Some((_, image)) = library {
-        pod["volumes"]
-            .as_array_mut()
-            .expect("pod volumes")
-            .push(json!({
-                "name": "environment", "image": {"reference": image, "pullPolicy": "IfNotPresent"}
-            }));
+        volumes.push(json!({
+            "name": "environment", "image": {"reference": image, "pullPolicy": "IfNotPresent"}
+        }));
+    }
+    let mut pod = pod_spec(s, cmd.timeout, container, claim, "4Gi");
+    if let Some(all) = pod["volumes"].as_array_mut() {
+        all.extend(volumes);
     }
     job(s, name, run, step_label(cmd), cmd.timeout, pod)
 }
@@ -428,7 +481,10 @@ pub(crate) fn test_settings(work_root: &Path) -> JobSettings {
         volume_size: "20Gi".into(),
         storage_class: None,
         step_memory: "14Gi".into(),
+        step_memory_min: "1Gi".into(),
         step_cpu: "1".into(),
+        run_steps: 1,
+        run_memory: "14Gi".into(),
         ttl_after_finished: Duration::from_secs(600),
         collect_timeout: Duration::from_secs(900),
         max_output_bytes: 4 << 30,
@@ -711,6 +767,89 @@ mod tests {
         ] {
             assert!(!is_secret_name(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn memory_quantities_are_read_as_kubernetes_writes_them() {
+        assert_eq!(bytes("10Gi").unwrap(), 10 << 30);
+        assert_eq!(bytes("512Mi").unwrap(), 512 << 20);
+        assert_eq!(bytes("1G").unwrap(), 1_000_000_000);
+        assert_eq!(bytes("4096").unwrap(), 4096);
+        for bad in ["", "Gi", "0", "0Gi", "10GB", "-1Gi", "1.5Gi", "10 Gi"] {
+            assert!(bytes(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A step asks for what QED measured for it, at least `QED_STEP_MEMORY_MIN` and at most
+    /// `QED_STEP_MEMORY`; a step QED measured nothing for asks for `QED_STEP_MEMORY`.
+    #[test]
+    fn a_step_asks_for_the_memory_measured_for_it_within_its_bounds() {
+        let mut s = settings();
+        let dir = s.work_root.join("qed-run-1");
+        let mut cmd = build_cmd(&dir);
+        let asked = |s: &JobSettings, cmd: &Command| {
+            let j =
+                serde_json::to_value(step_job(s, "n", "1", "c", &dir, 1, cmd).unwrap()).unwrap();
+            let r = j["spec"]["template"]["spec"]["containers"][0]["resources"].clone();
+            assert_eq!(r["requests"]["memory"], r["limits"]["memory"]);
+            r["limits"]["memory"].as_str().unwrap().to_string()
+        };
+        assert_eq!(asked(&s, &cmd), "14336Mi");
+        for (need, asks) in [
+            (3 << 30, "3072Mi"),
+            (100 << 20, "1024Mi"),
+            (50 << 30, "14336Mi"),
+        ] {
+            cmd.memory = Some(need);
+            assert_eq!(asked(&s, &cmd), asks);
+        }
+        s.step_memory_min = s.step_memory.clone();
+        cmd.memory = Some(3 << 30);
+        assert_eq!(
+            asked(&s, &cmd),
+            "14336Mi",
+            "the minimum at the default gives every step the same"
+        );
+    }
+
+    /// The comparator's temporary files stay in the pod: an empty directory of its own, writable,
+    /// and no part of the run's volume.
+    #[test]
+    fn a_scratch_directory_is_the_pods_own() {
+        let s = settings();
+        let dir = s.work_root.join("qed-run-1");
+        let tmp = dir.join("comparator/tmp");
+        let cmd = Command {
+            cwd: dir.join("comparator"),
+            ro: vec![dir.join("comparator"), dir.join("exports")],
+            scratch: vec![tmp.clone()],
+            timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        assert!(
+            mounts(&dir, &cmd)
+                .unwrap()
+                .iter()
+                .all(|m| m.path != tmp && !m.writable)
+        );
+        let j = serde_json::to_value(step_job(&s, "n", "1", "c", &dir, 1, &cmd).unwrap()).unwrap();
+        let pod = &j["spec"]["template"]["spec"];
+        let m = pod["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["mountPath"] == tmp.to_str().unwrap())
+            .unwrap()
+            .clone();
+        assert_eq!(m["readOnly"], false);
+        assert!(m.get("subPath").is_none());
+        let v = pod["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == m["name"])
+            .unwrap();
+        assert!(v.get("emptyDir").is_some(), "{v}");
     }
 
     #[test]

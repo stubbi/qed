@@ -463,6 +463,199 @@ async fn a_run_prefers_the_node_its_volume_is_on() {
     assert_eq!(preferred_node(&jobs[3]).as_deref(), Some("node-b"));
 }
 
+/// Runs nothing: a step's Job takes 150 ms and succeeds; a `collect` Job succeeds at once. Records
+/// when each step's Job ran and the memory it asked for.
+#[derive(Default)]
+struct HoldingCluster {
+    steps: Mutex<Vec<(String, std::time::Instant, std::time::Instant, Value)>>,
+}
+
+#[async_trait]
+impl Cluster for HoldingCluster {
+    async fn create_volume(&self, _pvc: &PersistentVolumeClaim) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn delete_volume(&self, _name: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn run_job(
+        &self,
+        job: &Job,
+        _wait: Duration,
+        _log: &Sender<Vec<u8>>,
+    ) -> anyhow::Result<Ran> {
+        let name = job.metadata.name.clone().unwrap_or_default();
+        if name.ends_with("-step") {
+            let start = std::time::Instant::now();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let v = serde_json::to_value(job)?;
+            let resources = v["spec"]["template"]["spec"]["containers"][0]["resources"].clone();
+            self.steps
+                .lock()
+                .unwrap()
+                .push((name, start, std::time::Instant::now(), resources));
+        }
+        Ok(Ran {
+            outcome: Outcome {
+                exit_code: Some(0),
+                ..Default::default()
+            },
+            node: Some("node-a".into()),
+        })
+    }
+    async fn delete_job(&self, _name: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn labelled(&self) -> anyhow::Result<Vec<Labelled>> {
+        Ok(vec![])
+    }
+}
+
+impl HoldingCluster {
+    /// Whether some two step Jobs ran at the same time.
+    fn overlapped(&self) -> bool {
+        let steps = self.steps.lock().unwrap();
+        steps
+            .iter()
+            .enumerate()
+            .any(|(i, a)| steps[i + 1..].iter().any(|b| a.1 < b.2 && b.1 < a.2))
+    }
+}
+
+/// Two steps of one run at once: `a` reads `a_reads` and writes `a_writes`, `b` likewise. Nothing
+/// needs copying in; the writers' copy-back fails in this fake, which does not matter here.
+async fn two_steps(
+    adjust: impl FnOnce(&mut JobSettings),
+    a: (&[&str], &[&str], Option<u64>),
+    b: (&[&str], &[&str], Option<u64>),
+) -> Arc<HoldingCluster> {
+    let root = tempfile::Builder::new()
+        .prefix("qed-kube-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let work = root.path().join("work");
+    let dir = work.join("qed-run-0f6b1d2e-6c7a-4e0c-9a51-2b3c4d5e6f70");
+    std::fs::create_dir_all(&dir).unwrap();
+    let cluster = Arc::new(HoldingCluster::default());
+    let mut settings = spec::test_settings(&work);
+    adjust(&mut settings);
+    let exec = KubeExecutor::with(
+        cluster.clone(),
+        Arc::new(MemoryStaging::default()),
+        settings,
+    )
+    .unwrap();
+    let cmd = |(reads, writes, memory): (&[&str], &[&str], Option<u64>)| Command {
+        argv: vec!["/bin/true".into()],
+        cwd: PathBuf::from("/tmp"),
+        ro: reads.iter().map(|p| dir.join(p)).collect(),
+        rw: writes.iter().map(|p| dir.join(p)).collect(),
+        timeout: Duration::from_secs(60),
+        memory,
+        ..Default::default()
+    };
+    tokio::join!(run(&exec, cmd(a)), run(&exec, cmd(b)));
+    cluster
+}
+
+/// Steps of one run that use different paths run at once; a step that writes what another reads
+/// waits for it, and so does a step for which the run has no memory left.
+#[tokio::test]
+async fn steps_of_one_run_wait_only_for_conflicting_paths_and_the_runs_memory() {
+    let many = |s: &mut JobSettings| {
+        s.run_steps = 8;
+        s.run_memory = "28Gi".into();
+    };
+    let gib = Some(2 << 30);
+    let c = two_steps(
+        many,
+        (&["sealed/challenge"], &[], gib),
+        (&["sealed/challenge"], &["build/solution"], gib),
+    )
+    .await;
+    assert!(
+        c.overlapped(),
+        "two readers of one path and a disjoint writer"
+    );
+    let c = two_steps(
+        many,
+        (&["sealed/solution"], &[], gib),
+        (&[], &["sealed"], gib),
+    )
+    .await;
+    assert!(!c.overlapped(), "a writer of what a running step reads");
+    let c = two_steps(
+        many,
+        (&[], &["exports/describe-challenge"], gib),
+        (&[], &["exports/describe-solution"], gib),
+    )
+    .await;
+    assert!(c.overlapped(), "two writers of different directories");
+    // 14Gi each, unmeasured, in a run of 14Gi: one after the other.
+    let c = two_steps(
+        |s| s.run_steps = 8,
+        (&["a"], &[], None),
+        (&["b"], &[], None),
+    )
+    .await;
+    assert!(
+        !c.overlapped(),
+        "two steps the run's memory holds only one of"
+    );
+    let asked = c.steps.lock().unwrap()[0].3["requests"]["memory"].clone();
+    assert_eq!(asked, "14336Mi");
+    let c = two_steps(|s| s.run_steps = 8, (&["a"], &[], gib), (&["b"], &[], gib)).await;
+    assert!(
+        c.overlapped(),
+        "two measured steps that fit the run together"
+    );
+    assert_eq!(c.steps.lock().unwrap()[0].3["requests"]["memory"], "2048Mi");
+}
+
+/// What a step writes only to its scratch directories is not copied back: no Job but its own.
+#[tokio::test]
+async fn a_step_with_only_scratch_to_write_copies_nothing_back() {
+    let root = tempfile::Builder::new()
+        .prefix("qed-kube-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let work = root.path().join("work");
+    let dir = work.join("qed-run-0f6b1d2e-6c7a-4e0c-9a51-2b3c4d5e6f70");
+    std::fs::create_dir_all(dir.join("comparator/tmp")).unwrap();
+    let cluster = Arc::new(PlacingCluster {
+        jobs: Mutex::new(vec![]),
+        nodes: Mutex::new(vec![None; 4]),
+    });
+    let exec = KubeExecutor::with(
+        cluster.clone(),
+        Arc::new(MemoryStaging::default()),
+        spec::test_settings(&work),
+    )
+    .unwrap();
+    let cmd = Command {
+        argv: vec!["/bin/true".into()],
+        cwd: dir.join("comparator"),
+        ro: vec![dir.join("comparator")],
+        scratch: vec![dir.join("comparator/tmp")],
+        timeout: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let (o, _) = run(&exec, cmd).await;
+    assert_eq!(o.exit_code, Some(0), "{o:?}");
+    let names: Vec<String> = cluster
+        .jobs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|j| j.metadata.name.clone().unwrap())
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(
+        names[0].ends_with("-in") && names[1].ends_with("-step"),
+        "{names:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_step_reads_its_inputs_and_its_outputs_come_back() {
     let Some(s) = setup(1 << 20, vec![]) else {
