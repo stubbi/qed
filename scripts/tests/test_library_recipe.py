@@ -29,6 +29,24 @@ class LibraryRecipeTests(unittest.TestCase):
         self.assertNotIn("lake exe cache get", fetch + build)
         self.assertIn("lean --githash", build)
         self.assertIn("qed.library/v1", build)
+        self.assertIn("MATHLIB_NO_CACHE_ON_UPDATE=1", inputs)
+        self.assertIn("WIDGET_LOCK_SHA256=3850e21b0823d6200db6da336ce1bd17a463db97ce314585ae47ed81a7327a7d", inputs)
+        self.assertIn("npm ci --ignore-scripts", fetch)
+        self.assertIn("npm_config_offline=true", build)
+        self.assertLess(build.index("lake --no-cache build widgetJsAll"), build.index("lake --no-cache --no-build build"))
+        self.assertIn("test -f widget/js/lake.trace", build)
+        self.assertIn("rm -rf widget/node_modules", build)
+
+    def test_docker_context_includes_only_recipe_and_build_file(self):
+        ignore = (ROOT / "deploy/environment/Dockerfile.dockerignore").read_text().splitlines()
+        self.assertEqual(ignore[0], "**")
+        self.assertIn("!deploy/environments/**", ignore)
+        self.assertNotIn("!**", ignore)
+        dockerfile = (ROOT / "deploy/environment/Dockerfile").read_text()
+        self.assertIn("https://nodejs.org/dist/v22.23.5/node-v22.23.5-linux-x64.tar.gz", dockerfile)
+        self.assertIn("ADD --checksum=sha256:c54118104acc524633b5abe106bbf44a53126ec8b4e5fa105cb92b5d7de8a1a1", dockerfile)
+        final = dockerfile[dockerfile.index("FROM scratch"):]
+        self.assertNotIn("qed-build-node", final)
 
     def test_builder_refuses_unreviewed_recipe_or_mutable_base(self):
         script = ROOT / "scripts/build-library-image.sh"

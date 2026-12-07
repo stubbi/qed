@@ -30,5 +30,14 @@ git reset --hard -q "$FC_COMMIT"
 git clean -fdx -q -e .lake/
 find .lake -mindepth 1 -maxdepth 1 ! -name packages -exec rm -rf -- {} +
 test -z "$(git ls-files '*.olean' '*.ilean' '*.so' '*.a' '*.o')"
+# ProofWidgets has an integrity-pinned npm lockfile. Fetch its package
+# tarballs only, without lifecycle scripts or generated widget output.
+cd "$WORKSPACE/.lake/packages/proofwidgets/widget"
+printf '%s  %s\n' "$WIDGET_LOCK_SHA256" package-lock.json | sha256sum -c -
+node -e 'const p=require("./package-lock.json").packages; if(!Object.entries(p).every(([k,v])=>!k||(v.resolved?.startsWith("https://registry.npmjs.org/")&&v.integrity)))process.exit(1)'
+npm ci --ignore-scripts
+rm -rf node_modules
+printf '%s  %s\n' "$WIDGET_LOCK_SHA256" package-lock.json | sha256sum -c -
 # A source fetch must not supply a Lake artifact cache to the next layer.
+# npm's integrity-pinned source/package cache is separate from HOME.
 rm -rf "$HOME"

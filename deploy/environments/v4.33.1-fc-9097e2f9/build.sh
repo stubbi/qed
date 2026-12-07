@@ -7,6 +7,18 @@ mkdir -p "$HOME"
 cd "$WORKSPACE"
 printf '%s  %s\n' "$MANIFEST_SHA256" lake-manifest.json "$TOOLCHAIN_SHA256" lean-toolchain "$LAKEFILE_SHA256" lakefile.toml | sha256sum -c -
 test "$(git rev-parse HEAD)" = "$FC_COMMIT"
+# Mathlib refuses to build missing ProofWidgets JS as a dependency. Build it
+# from the same pinned source first, with offline npm, then let the normal
+# dependency trace prove it is already current.
+export npm_config_offline=true
+(
+    cd "$WORKSPACE/.lake/packages/proofwidgets"
+    printf '%s  %s\n' "$WIDGET_LOCK_SHA256" widget/package-lock.json | sha256sum -c -
+    lake --no-cache build widgetJsAll
+    printf '%s  %s\n' "$WIDGET_LOCK_SHA256" widget/package-lock.json | sha256sum -c -
+    test -f widget/js/lake.trace
+    rm -rf widget/node_modules
+)
 # The default targets build the pinned FC libraries from source. Verify that a
 # second build would need no work; the deployed image is read-only.
 lake --no-cache build

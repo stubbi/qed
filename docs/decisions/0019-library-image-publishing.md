@@ -17,6 +17,10 @@ verifier must never accept a package cache merely because a source repository cl
   dependency manifest is the only networked build phase. Refuse changed pins; discard
   generated caches/artifacts before the offline source build. Run Lake with `--no-cache`
   and `--network=none` for build; the same build's `--no-build` check must pass.
+  ProofWidgets' reviewed npm lockfile is verified against its source commit; only
+  integrity-pinned packages are prefetched with lifecycle scripts disabled. Build JS
+  from source offline before Mathlib, with a checksum-pinned Node.js binary that
+  is not copied into the final image. No prebuilt widget bundle is downloaded.
 - `deploy/environment/Dockerfile` takes the signed verifier by digest and copies only
   the library directory into a scratch image. No toolchain duplication or runtime entrypoint.
   Its `library.json` records the exact Lean Git hash and the ordered import paths. The
