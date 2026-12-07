@@ -610,8 +610,8 @@ fn good_proof_passes_with_every_counted_kernel() {
     assert!(a.evidence.exports.iter().all(|e| e.sha256.len() == 64));
 }
 
-/// The good pair's record is the same whether its steps run one after another or at once
-/// (ADR 0024): the same steps in the same places, with the same verdicts.
+/// The good pair's attestation is the same whether its steps run one after another or at once
+/// (ADR 0024), but for times, logs and resource use and the seal over them.
 #[test]
 fn the_good_pair_records_the_same_steps_at_once() {
     let dir = fixtures().join("good");
@@ -620,27 +620,27 @@ fn the_good_pair_records_the_same_steps_at_once() {
         return;
     };
     let many = attempt_at_once(&statement, &proof, None, 8).unwrap();
-    let said = |a: &Attestation| -> Vec<_> {
-        a.steps
-            .iter()
-            .map(|s| {
-                (
-                    s.idx,
-                    s.name.clone(),
-                    s.kind,
-                    s.verdict,
-                    s.counts,
-                    s.reason.clone(),
-                )
-            })
-            .collect()
+    let blanked = |a: &Attestation| {
+        let mut v = serde_json::to_value(a).unwrap();
+        v["attestation_sha256"] = serde_json::json!("");
+        v["run"]["started_at"] = serde_json::json!("");
+        v["run"]["finished_at"] = serde_json::json!("");
+        for s in v["steps"].as_array_mut().unwrap() {
+            for key in [
+                "started_at",
+                "finished_at",
+                "wall_ms",
+                "cpu_ms",
+                "peak_memory_bytes",
+                "log",
+            ] {
+                s[key] = serde_json::Value::Null;
+            }
+        }
+        v
     };
-    assert_eq!(said(&one.attestation), said(&many.attestation));
+    assert_eq!(blanked(&one.attestation), blanked(&many.attestation));
     assert_eq!(many.attestation.claim.result, RunResult::Pass);
-    assert_eq!(
-        one.attestation.claim.kernels,
-        many.attestation.claim.kernels
-    );
 }
 
 /// The comparator accepts the good pair on every toolchain it runs on. On v4.36.0 it counts, so a

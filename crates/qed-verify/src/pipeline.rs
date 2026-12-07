@@ -466,6 +466,8 @@ impl<'a> Recorder<'a> {
                             self.ctx.env.step_timeout_secs
                         ),
                     )
+                } else if let Some(limit) = o.out_of_memory {
+                    (StepVerdict::Fault, out_of_memory(limit))
                 } else {
                     let recent;
                     let diagnostic = if kind == StepKind::Compare {
@@ -509,6 +511,12 @@ impl<'a> Recorder<'a> {
         }
         if let Some(sig) = outcome.signal {
             outputs.insert("signal_name".into(), json!(signal_name(sig)));
+        }
+        if let Some(limit) = outcome.out_of_memory {
+            outputs.insert("out_of_memory_limit_bytes".into(), json!(limit));
+        }
+        if let Some(limit) = outcome.ran_out_of_memory_at {
+            outputs.insert("earlier_attempt_out_of_memory_bytes".into(), json!(limit));
         }
         let record = StepRecord {
             idx,
@@ -663,6 +671,17 @@ impl<'a> Recorder<'a> {
 
     fn decided(&self) -> bool {
         self.steps.iter().any(decides)
+    }
+}
+
+/// Why a step that used all of its memory has no verdict.
+fn out_of_memory(limit: u64) -> String {
+    match limit {
+        0 => "out of memory: the step used all the memory it may use".into(),
+        l => format!(
+            "out of memory: the step used all of the {} MiB it may use",
+            l.div_ceil(1 << 20)
+        ),
     }
 }
 
@@ -1394,7 +1413,11 @@ async fn kernels(
                     .collect();
                 c.ro.extend(mounts);
                 c.ro.push(scratch.to_path_buf());
-                c.memory = Some(export_memory);
+                // Measured for the v4.36 kernels on a 96 MB export (ADR 0024). A kernel that
+                // counts asks for the executor's default until it is measured where it counts.
+                if !k.counts {
+                    c.memory = Some(export_memory);
+                }
                 c
             }
             KernelInput::Module => {
@@ -1650,7 +1673,6 @@ async fn check_modules_at(
     if fresh {
         c.rw.push(dir.clone());
     }
-    c.memory = Some(MODULE_CHECK_MEMORY);
     let ran = rec
         .run(
             idx,
@@ -2051,7 +2073,6 @@ fn comparator_command(
     ];
     c.ro.extend([w.join("exports"), dir.clone()]);
     c.scratch.push(tmp);
-    c.memory = Some(export_reader_memory(&[ch_export, &sol]));
     let mut outputs = BTreeMap::new();
     outputs.insert("from".into(), json!(cmp.from));
     outputs.insert("note".into(), json!(cmp.note));
@@ -2062,20 +2083,16 @@ fn comparator_command(
     Ok(CompareStep::Run(Box::new(c), outputs))
 }
 
-/// The memory a step that reads exports and no compiled module is expected to need: 512 MiB and
-/// eight times the exports' size. Measured natively on a 96 MB Formal Conjectures export, the
-/// v4.36 kernels peaked at 156 to 369 MiB (ADR 0024); this asks for 1.3 GiB there.
+/// The memory a kernel that reads exports is expected to need: 512 MiB and eight times the
+/// exports' size. Measured natively on a 96 MB Formal Conjectures export, the v4.36 kernels peaked
+/// at 156 to 369 MiB (ADR 0024); this asks for 1.3 GiB there.
 fn export_reader_memory(exports: &[&Path]) -> u64 {
-    let bytes: u64 = exports
+    let bytes = exports
         .iter()
         .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
-        .sum();
-    (512 << 20) + bytes.saturating_mul(8)
+        .fold(0u64, u64::saturating_add);
+    (512u64 << 20).saturating_add(bytes.saturating_mul(8))
 }
-
-/// The memory `check:modules` is expected to need: `qed-modcheck` reads the run's own modules and
-/// none of their imports.
-const MODULE_CHECK_MEMORY: u64 = 1 << 30;
 
 /// Verify a pair.
 pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunOutput> {
@@ -3916,7 +3933,8 @@ async fn compare_config(
                 ("TMPDIR".into(), tmp.display().to_string()),
             ];
             c.ro.extend([w.join("exports"), dir.clone()]);
-            c.rw.push(tmp);
+            // Nothing reads the comparator's temporary files afterwards.
+            c.scratch.push(tmp);
             let mut outputs = BTreeMap::new();
             outputs.insert("from".into(), json!(lc.from));
             outputs.insert("note".into(), json!(lc.note));

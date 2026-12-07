@@ -71,6 +71,12 @@ pub struct Outcome {
     pub log_transport_interrupted: bool,
     /// Set when the sandbox itself could not be started (bubblewrap's own error).
     pub sandbox_error: Option<String>,
+    /// Set when the step was ended for using all the memory it may use: that limit, in bytes, or 0
+    /// where the executor does not know it.
+    pub out_of_memory: Option<u64>,
+    /// An earlier attempt of the step was ended for using all of this much memory, and the step ran
+    /// again with more; this outcome is the second attempt's.
+    pub ran_out_of_memory_at: Option<u64>,
 }
 
 impl Outcome {
@@ -810,6 +816,9 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         log_incomplete,
         log_transport_interrupted: log_incomplete,
         sandbox_error,
+        // A local sandbox has no memory limit of its own.
+        out_of_memory: None,
+        ran_out_of_memory_at: None,
     })
 }
 
