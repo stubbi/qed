@@ -28,10 +28,12 @@ pub enum Error {
 
 impl Error {
     /// The message for the client: a refused request's whole chain, so it reads the cause
-    /// ("origin of k: use an owner/repository locator") with the item it concerns.
+    /// ("origin of k: use an owner/repository locator") with the item it concerns. A database
+    /// error's text stays on the server.
     pub fn client_message(&self) -> String {
         match self {
             Error::Invalid(e) => format!("{e:#}"),
+            Error::Database(_) => "QED could not complete the request".into(),
             other => other.to_string(),
         }
     }
@@ -628,6 +630,8 @@ mod tests {
             message,
             "origin of example: use an owner/repository locator"
         );
+        let database = Error::from(sqlx::Error::Protocol("relation secret_table".into()));
+        assert!(!database.client_message().contains("secret_table"));
     }
 
     #[test]
