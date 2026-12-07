@@ -1,4 +1,4 @@
-//! Verified modules: compiled Lean modules that a QED run built and every counted kernel of that
+//! Module records: compiled Lean modules that a QED run built and every counted kernel of that
 //! run replayed, found by a key over what went into the build (ADR 0023).
 //!
 //! Everything here is a function of a sealed attestation or of the build's inputs, so anyone can
@@ -44,6 +44,11 @@ pub const REUSE_REFUSED: &str = "reuse_refused";
 pub struct KeyInputs {
     /// The environment id: the toolchain, its libraries and their revisions.
     pub environment: String,
+    /// The environment's library image, by digest (`images.environment` in the attestation), or
+    /// empty when the environment has none. Its compiled modules are what an import of the library
+    /// reads, and the environment id names only the library's revisions.
+    #[serde(default)]
+    pub environment_image: String,
     /// SHA-256 of the `lean` binary that compiled it, as the attestation's tool `lean` names it.
     pub lean_sha256: String,
     /// The Lean module name, such as `Statements.S_1`.
@@ -66,6 +71,7 @@ impl KeyInputs {
         let v = json!({
             "schema": KEY_SCHEMA,
             "environment": self.environment,
+            "environment_image": self.environment_image,
             "lean_sha256": self.lean_sha256,
             "module": self.module,
             "source_sha256": self.source_sha256,
@@ -80,6 +86,11 @@ impl KeyInputs {
         if self.environment.is_empty() || self.environment.len() > MAX_NAME_BYTES {
             return Some(format!(
                 "environment must be an environment id of 1 to {MAX_NAME_BYTES} bytes"
+            ));
+        }
+        if self.environment_image.len() > MAX_NAME_BYTES {
+            return Some(format!(
+                "environment_image must be an image reference of at most {MAX_NAME_BYTES} bytes"
             ));
         }
         if self.module.is_empty()
@@ -128,6 +139,9 @@ pub struct BuiltModule {
     pub reused_from: Option<String>,
     /// The compiler wrote files besides the module the run sealed.
     pub unsealed_parts: bool,
+    /// The build ran where it could read nothing of the run but its own source and the modules
+    /// sealed before it ([`JOB_SANDBOX_PREFIX`]).
+    pub isolated: bool,
 }
 
 fn output_str<'a>(s: &'a StepRecord, k: &str) -> Option<&'a str> {
@@ -143,6 +157,23 @@ pub fn lean_sha256(a: &Attestation) -> Option<&str> {
         .map(|t| t.sha256.as_str())
         .filter(|s| is_sha256(s))
 }
+
+/// The library image an attestation's environment names, or "" when it has none.
+pub fn environment_image(a: &Attestation) -> &str {
+    a.environment
+        .images
+        .get(ENVIRONMENT_IMAGE)
+        .map(String::as_str)
+        .unwrap_or("")
+}
+
+/// The role of an environment's library image in `images`.
+pub const ENVIRONMENT_IMAGE: &str = "environment";
+
+/// The sandbox of a step the Kubernetes executor ran: a Job that mounts the step's own paths and
+/// nothing else of the run. A local sandbox (`bwrap`, `none`) shows a build the whole run, so its
+/// modules are never recorded.
+pub const JOB_SANDBOX_PREFIX: &str = "job:";
 
 /// The challenge modules a pair's run sealed, in build order, each with its key. The list ends at
 /// the first module that was not sealed: a later module's key needs every earlier one's.
@@ -167,6 +198,7 @@ pub fn challenge_modules(a: &Attestation) -> Vec<BuiltModule> {
         }
         let inputs = KeyInputs {
             environment: a.environment.id.clone(),
+            environment_image: environment_image(a).to_string(),
             lean_sha256: lean.to_string(),
             module: input.module.clone(),
             source_sha256: input.sha256.clone(),
@@ -180,6 +212,7 @@ pub fn challenge_modules(a: &Attestation) -> Vec<BuiltModule> {
             compiled_sha256: compiled.to_string(),
             reused_from: output_str(s, REUSED_FROM).map(String::from),
             unsealed_parts: s.outputs.contains_key(UNSEALED_PARTS),
+            isolated: s.sandbox.starts_with(JOB_SANDBOX_PREFIX),
         });
     }
     out
@@ -206,15 +239,15 @@ pub fn kernels_accepted_modules(a: &Attestation) -> bool {
         })
 }
 
-/// The modules QED records from a run: those it built itself, with nothing left unsealed, in a
-/// run of QED's own whose counted kernels all accepted them.
+/// The modules QED records from a run: those it built itself, as Kubernetes Jobs, with nothing
+/// left unsealed, in a run of QED's own whose counted kernels all accepted them.
 pub fn recordable(a: &Attestation) -> Vec<BuiltModule> {
     if a.run.runner != "qed" || !a.check_seal() || !kernels_accepted_modules(a) {
         return vec![];
     }
     challenge_modules(a)
         .into_iter()
-        .filter(|m| m.reused_from.is_none() && !m.unsealed_parts)
+        .filter(|m| m.reused_from.is_none() && !m.unsealed_parts && m.isolated)
         .collect()
 }
 
@@ -252,6 +285,7 @@ mod tests {
     fn inputs() -> KeyInputs {
         KeyInputs {
             environment: "v4.33.1-fc-9097e2f9".into(),
+            environment_image: String::new(),
             lean_sha256: LEAN.into(),
             module: "Statements.A".into(),
             source_sha256: SRC_A.into(),
@@ -268,7 +302,7 @@ mod tests {
             ..inputs()
         };
         let text = format!(
-            r#"{{"environment":"v4.33.1-fc-9097e2f9","imports":["{OLEAN_A}"],"lean_sha256":"{LEAN}","module":"Statements.A","schema":"qed.module-key/v1","source_sha256":"{SRC_A}"}}"#
+            r#"{{"environment":"v4.33.1-fc-9097e2f9","environment_image":"","imports":["{OLEAN_A}"],"lean_sha256":"{LEAN}","module":"Statements.A","schema":"qed.module-key/v1","source_sha256":"{SRC_A}"}}"#
         );
         assert_eq!(i.key(), crate::sha256_hex(text.as_bytes()));
         assert!(is_sha256(&i.key()));
@@ -282,6 +316,10 @@ mod tests {
         let changed = [
             KeyInputs {
                 environment: "v4.33.1-core".into(),
+                ..inputs()
+            },
+            KeyInputs {
+                environment_image: "ghcr.io/stubbi/qed-env@sha256:1".into(),
                 ..inputs()
             },
             KeyInputs {
@@ -374,7 +412,7 @@ mod tests {
             kind,
             command: vec![],
             image: "local:x".into(),
-            sandbox: "none".into(),
+            sandbox: "job:gvisor-qed".into(),
             started_at: "2026-12-07T00:00:00Z".into(),
             finished_at: "2026-12-07T00:00:01Z".into(),
             wall_ms: 1,
@@ -575,6 +613,34 @@ mod tests {
             .outputs
             .insert("olean_sha256".into(), json!(OLEAN_B));
         assert!(recordable(&broken).is_empty(), "the seal must hold");
+    }
+
+    /// A local sandbox shows a build the whole run, so nothing built there is recorded; the key
+    /// names the library image.
+    #[test]
+    fn only_modules_built_as_jobs_are_recorded() {
+        let mut s = steps(json!({"olean_sha256": OLEAN_B}));
+        s[2].sandbox = "bwrap".into();
+        let a = pair(s);
+        let r = recordable(&a);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].inputs.module, "Statements.A");
+        let mut b = pair(steps(json!({"olean_sha256": OLEAN_B})));
+        b.environment.images.insert(
+            ENVIRONMENT_IMAGE.into(),
+            "ghcr.io/stubbi/qed-env@sha256:1".into(),
+        );
+        let b = Attestation {
+            attestation_sha256: String::new(),
+            ..b
+        }
+        .seal()
+        .unwrap();
+        assert_eq!(
+            challenge_modules(&b)[0].inputs.environment_image,
+            "ghcr.io/stubbi/qed-env@sha256:1"
+        );
+        assert_ne!(challenge_modules(&b)[0].key, challenge_modules(&a)[0].key);
     }
 
     #[test]

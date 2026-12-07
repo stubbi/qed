@@ -22,7 +22,7 @@ pub fn key_for(sha256: &str) -> String {
 /// An object's bytes as they arrive, a chunk at a time.
 pub type BlobStream = Pin<Box<dyn Stream<Item = anyhow::Result<Vec<u8>>> + Send>>;
 
-/// The most bytes one chunk of a [`BlobStream`] from a local store holds.
+/// The most bytes one chunk of a [`BlobStream`] holds.
 const CHUNK: usize = 256 << 10;
 
 #[async_trait]
@@ -156,6 +156,14 @@ impl S3BlobStore {
         })
     }
 
+    #[cfg(test)]
+    fn on(store: Arc<dyn object_store::ObjectStore>, prefix: &str) -> S3BlobStore {
+        S3BlobStore {
+            store,
+            prefix: prefix.into(),
+        }
+    }
+
     fn path(&self, sha256: &str) -> object_store::path::Path {
         if self.prefix.is_empty() {
             object_store::path::Path::from(key_for(sha256))
@@ -204,11 +212,28 @@ impl BlobStore for S3BlobStore {
         }
     }
 
+    /// One ranged read of at most [`CHUNK`] bytes per chunk, made only when the reader asks for
+    /// the chunk. A slow reader holds no request open, so the store's request timeout never
+    /// depends on how fast the reader reads.
     async fn stream(&self, sha256: &str) -> anyhow::Result<BlobStream> {
         check_hex(sha256)?;
-        let got = self.store.get(&self.path(sha256)).await?;
-        Ok(Box::pin(got.into_stream().map(|chunk| {
-            chunk.map(|b| b.to_vec()).map_err(anyhow::Error::from)
+        let path = self.path(sha256);
+        let size = self.store.head(&path).await?.size;
+        let store = self.store.clone();
+        Ok(Box::pin(futures::stream::unfold(0u64, move |at| {
+            let store = store.clone();
+            let path = path.clone();
+            async move {
+                if at >= size {
+                    return None;
+                }
+                let end = (at + CHUNK as u64).min(size);
+                match store.get_range(&path, at..end).await {
+                    Ok(b) => Some((Ok(b.to_vec()), end)),
+                    // Ends the stream: the reader sees the error once.
+                    Err(e) => Some((Err(e.into()), size)),
+                }
+            }
         })))
     }
 }
@@ -441,6 +466,28 @@ mod tests {
         assert!(chunks.iter().all(|c| c.len() <= CHUNK));
         assert_eq!(chunks.concat(), bytes);
         assert!(s.stream(&"0".repeat(64)).await.is_err());
+    }
+
+    /// An object in a bucket streams as ranged reads of at most 256 KiB, each made when the
+    /// reader asks for its chunk.
+    #[tokio::test]
+    async fn a_bucket_object_streams_as_ranged_reads() {
+        let s = S3BlobStore::on(Arc::new(object_store::memory::InMemory::new()), "blobs");
+        let bytes: Vec<u8> = (0..(CHUNK * 2 + 5)).map(|i| (i % 253) as u8).collect();
+        let sha = s.put(bytes.clone()).await.unwrap();
+        let (chunks, err) = collect(checked(
+            s.stream(&sha).await.unwrap(),
+            sha.clone(),
+            bytes.len() as u64,
+        ))
+        .await;
+        assert_eq!(err, None);
+        assert_eq!(
+            chunks.iter().map(Vec::len).collect::<Vec<_>>(),
+            [CHUNK, CHUNK, 5]
+        );
+        assert_eq!(chunks.concat(), bytes);
+        assert!(s.stream(&"0".repeat(64)).await.is_err(), "a missing object");
     }
 
     /// Wrong bytes end in an error in place of the last chunk, so the whole is never passed on;

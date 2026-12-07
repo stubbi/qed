@@ -13,6 +13,7 @@ mod auth;
 mod auth_passkey;
 pub mod config;
 pub mod course;
+pub mod downloads;
 pub mod identity;
 pub mod mcp;
 pub mod metrics;

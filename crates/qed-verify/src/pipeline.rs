@@ -1691,6 +1691,12 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
         let dst = sealed_c.join(rel.replace(".lean", ".olean"));
         let key_inputs = module::KeyInputs {
             environment: ctx.env.id.clone(),
+            environment_image: ctx
+                .env
+                .images
+                .get(module::ENVIRONMENT_IMAGE)
+                .cloned()
+                .unwrap_or_default(),
             lean_sha256: lean_sha256.clone(),
             module: f.module.clone(),
             source_sha256: qed_core::sha256_hex(f.text.as_bytes()),

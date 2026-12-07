@@ -56,16 +56,16 @@ Other clients: `mcp.json` next to this file. Without MCP, the REST API at
 3. Call `get_theorem` (`project`, `name`) before you depend on a result. Check `environment`
    (toolchain and package revisions) against your project, and `axioms`.
 
-## Compiled modules QED already checked
+## Modules QED already compiled
 
 A pair's challenge modules are compiled one at a time. When a QED run compiled a module and every
-counted kernel of that run replayed it, QED keeps the compiled module as a verified module, found
+counted kernel of that run replayed it, QED keeps the compiled module as a module record, found
 by a key over its environment, its source and the modules compiled before it.
 
 - Call `find_module` with `environment` (an environment id such as `v4.33.1-core`), `module`, the
   `source_sha256` of the file, and `imports`: the compiled SHA-256 (`compiled.sha256`) of each
   module compiled before it in the same run, in build order, empty for the first. Add
-  `lean_sha256` if you know it. `module` is null when QED has none. `get_module` reads one by `key`.
+  `lean_sha256` and `environment_image` if you know them. `module` is null when QED has none. `get_module` reads one by `key`.
 - A record gives `status`, the verification and attestation whose build step compiled it with
   `verification.finished_at` (the date of the run behind it), and `compiled.url` to download the
   file. Report the status and that date with it.
@@ -73,7 +73,8 @@ by a key over its environment, its source and the modules compiled before it.
   statement module does. Never report a module record as a proof.
 - `status` says what the kernels did and nothing about axioms or `sorry`: `kernels_accepted`
   means every counted kernel of that run accepted the module, as many kernels as QED's listing
-  rule needs; `unchecked` means they replayed it on top of a library QED has not replayed.
+  rule needs; `unchecked` means they replayed it on top of a library QED has not replayed, or
+  were fewer than the rule needs.
   `verification.result` is the run's own result: the kernels accepted the module whatever it was.
 - A verification client's credential in the Authorization header (`Bearer qedv_…`) also finds its
   own private modules.

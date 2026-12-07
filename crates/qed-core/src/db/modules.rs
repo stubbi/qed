@@ -1,5 +1,5 @@
-//! The verified-module registry (ADR 0023): what the worker records from a run, and the one lookup
-//! that the API, MCP and the worker's own runs read through.
+//! Module records (ADR 0023): what the worker records from a run, and the one lookup that the API,
+//! MCP and the worker's own runs read through.
 //!
 //! A record is seen by everyone when its verification is public, and only by the identity that
 //! requested it when the verification is private. A lookup that finds nothing it may see answers
@@ -12,11 +12,13 @@ use uuid::Uuid;
 
 use crate::module::{KeyInputs, MAX_COMPILED_BYTES};
 
-/// A verified module as a reader sees it, with the verification behind it.
+/// A module record as a reader sees it, with the verification behind it.
 #[derive(Debug, Clone, PartialEq, Eq, FromRow)]
-pub struct VerifiedModule {
+pub struct Record {
     pub key: String,
     pub environment_id: String,
+    /// The environment's library image, or empty when it has none.
+    pub environment_image: String,
     pub module: String,
     pub source_sha256: String,
     pub lean_sha256: String,
@@ -40,8 +42,9 @@ pub struct VerifiedModule {
     pub batch_item: Option<Uuid>,
 }
 
-/// What a lookup asks for: a key, or the inputs a key is made from. Without `lean_sha256`, inputs
-/// match a record of any `lean` build of the environment, the newest first.
+/// What a lookup asks for: a key, or the inputs a key is made from. Inputs without
+/// `lean_sha256` or `environment_image` match a record of any `lean` build or library image of the
+/// environment, the newest first.
 #[derive(Debug, Clone)]
 pub enum Lookup<'a> {
     Key(&'a str),
@@ -51,15 +54,16 @@ pub enum Lookup<'a> {
         source_sha256: &'a str,
         imports: &'a [String],
         lean_sha256: Option<&'a str>,
+        environment_image: Option<&'a str>,
     },
 }
 
 const COLUMNS: &str =
-    "m.key, m.environment_id, m.module, m.source_sha256, m.lean_sha256, m.imports,
-     m.compiled_sha256, m.compiled_bytes, m.verification_id, m.attestation_sha256, m.step, m.status,
-     m.visibility, v.result as verification_result, v.finished_at,
+    "m.key, m.environment_id, m.environment_image, m.module, m.source_sha256, m.lean_sha256,
+     m.imports, m.compiled_sha256, m.compiled_bytes, m.verification_id, m.attestation_sha256, m.step,
+     m.status, m.visibility, v.result as verification_result, v.finished_at,
      i.batch_id, i.candidate_id as batch_item
-     from verified_modules m join verifications v on v.id = m.verification_id
+     from module_records m join verifications v on v.id = m.verification_id
      left join verification_batch_items i
        on i.candidate_id = v.candidate_id and m.visibility = 'private'";
 
@@ -69,37 +73,33 @@ pub async fn find(
     pool: &PgPool,
     lookup: &Lookup<'_>,
     viewer: Option<Uuid>,
-) -> Result<Option<VerifiedModule>, sqlx::Error> {
+) -> Result<Option<Record>, sqlx::Error> {
     match lookup {
-        Lookup::Key(key) => by_key(pool, key, viewer).await,
-        Lookup::Inputs {
-            environment,
-            module,
-            source_sha256,
-            imports,
-            lean_sha256: Some(lean),
-        } => {
-            let key = KeyInputs {
-                environment: environment.to_string(),
-                lean_sha256: lean.to_string(),
-                module: module.to_string(),
-                source_sha256: source_sha256.to_string(),
-                imports: imports.to_vec(),
-            }
-            .key();
-            by_key(pool, &key, viewer).await
+        Lookup::Key(key) => {
+            sqlx::query_as(&format!(
+                "select {COLUMNS}
+                 where m.key = $1 and (m.owner_id is null or m.owner_id = $2)
+                 order by m.owner_id is not null, m.created_at limit 1"
+            ))
+            .bind(key)
+            .bind(viewer)
+            .fetch_optional(pool)
+            .await
         }
         Lookup::Inputs {
             environment,
             module,
             source_sha256,
             imports,
-            lean_sha256: None,
+            lean_sha256,
+            environment_image,
         } => {
             sqlx::query_as(&format!(
                 "select {COLUMNS}
                  where m.environment_id = $1 and m.source_sha256 = $2 and m.module = $3
                    and m.imports = $4 and (m.owner_id is null or m.owner_id = $5)
+                   and ($6::text is null or m.lean_sha256 = $6)
+                   and ($7::text is null or m.environment_image = $7)
                  order by m.owner_id is not null, m.created_at desc limit 1"
             ))
             .bind(environment)
@@ -107,26 +107,12 @@ pub async fn find(
             .bind(module)
             .bind(imports)
             .bind(viewer)
+            .bind(lean_sha256)
+            .bind(environment_image)
             .fetch_optional(pool)
             .await
         }
     }
-}
-
-async fn by_key(
-    pool: &PgPool,
-    key: &str,
-    viewer: Option<Uuid>,
-) -> Result<Option<VerifiedModule>, sqlx::Error> {
-    sqlx::query_as(&format!(
-        "select {COLUMNS}
-         where m.key = $1 and (m.owner_id is null or m.owner_id = $2)
-         order by m.owner_id is not null, m.created_at limit 1"
-    ))
-    .bind(key)
-    .bind(viewer)
-    .fetch_optional(pool)
-    .await
 }
 
 /// The sealed attestation of a verification, as recorded.
@@ -173,6 +159,7 @@ pub async fn record(
     let col = |f: &dyn Fn(&NewModule) -> String| modules.iter().map(|m| f(m)).collect::<Vec<_>>();
     let keys = col(&|m| m.inputs.key());
     let environments = col(&|m| m.inputs.environment.clone());
+    let images = col(&|m| m.inputs.environment_image.clone());
     let names = col(&|m| m.inputs.module.clone());
     let sources = col(&|m| m.inputs.source_sha256.clone());
     let leans = col(&|m| m.inputs.lean_sha256.clone());
@@ -184,18 +171,18 @@ pub async fn record(
     let bytes: Vec<i64> = modules.iter().map(|m| m.compiled_bytes as i64).collect();
     let steps = col(&|m| m.step.clone());
     let added = sqlx::query(
-        "insert into verified_modules (key, environment_id, module, source_sha256, lean_sha256,
-             imports, compiled_sha256, compiled_bytes, verification_id, attestation_sha256, step,
-             status, visibility, owner_id)
-         select u.key, v.environment_id, u.module, u.source, u.lean,
+        "insert into module_records (key, environment_id, environment_image, module, source_sha256,
+             lean_sha256, imports, compiled_sha256, compiled_bytes, verification_id,
+             attestation_sha256, step, status, visibility, owner_id)
+         select u.key, v.environment_id, u.image, u.module, u.source, u.lean,
                 array(select jsonb_array_elements_text(u.imports)), u.compiled, u.bytes, v.id,
                 v.attestation_sha256, u.step, $2, v.visibility,
                 case when v.visibility = 'private' then c.owner_id end
          from verifications v
          left join candidates c on c.id = v.candidate_id
          cross join unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
-                           $8::jsonb[], $9::text[], $10::bigint[], $11::text[])
-              as u(key, environment, module, source, lean, imports, compiled, bytes, step)
+                           $8::jsonb[], $9::text[], $10::bigint[], $11::text[], $12::text[])
+              as u(key, environment, module, source, lean, imports, compiled, bytes, step, image)
          where v.id = $1 and v.runner = 'qed' and u.environment = v.environment_id
            and (v.visibility = 'public' or c.owner_id is not null)
          on conflict do nothing",
@@ -211,6 +198,7 @@ pub async fn record(
     .bind(&compiled)
     .bind(&bytes)
     .bind(&steps)
+    .bind(&images)
     .execute(&mut **tx)
     .await?
     .rows_affected();
@@ -232,6 +220,7 @@ mod tests {
         NewModule {
             inputs: KeyInputs {
                 environment: ENV.into(),
+                environment_image: "ghcr.io/stubbi/qed-env@sha256:1".into(),
                 lean_sha256: LEAN.into(),
                 module: module.into(),
                 source_sha256: SRC.into(),
@@ -323,7 +312,15 @@ mod tests {
         assert_eq!(found.visibility, "public");
         assert_eq!(found.status, "kernels_accepted");
         assert_eq!(found.verification_result, "pass");
-        for lean in [Some(LEAN), None] {
+        assert_eq!(found.environment_image, "ghcr.io/stubbi/qed-env@sha256:1");
+        let image = Some("ghcr.io/stubbi/qed-env@sha256:1");
+        for (lean, environment_image, hit) in [
+            (Some(LEAN), image, true),
+            (None, None, true),
+            (Some(LEAN), None, true),
+            (Some(OTHER), image, false),
+            (None, Some("ghcr.io/stubbi/qed-env@sha256:2"), false),
+        ] {
             let by_inputs = find(
                 &pool,
                 &Lookup::Inputs {
@@ -332,12 +329,17 @@ mod tests {
                     source_sha256: SRC,
                     imports: &[],
                     lean_sha256: lean,
+                    environment_image,
                 },
                 None,
             )
             .await
             .unwrap();
-            assert_eq!(by_inputs.as_ref(), Some(&found), "lean {lean:?}");
+            assert_eq!(
+                by_inputs.as_ref(),
+                hit.then_some(&found),
+                "lean {lean:?}, image {environment_image:?}"
+            );
         }
         let other_imports = [OLEAN.to_string()];
         let miss = find(
@@ -348,6 +350,7 @@ mod tests {
                 source_sha256: SRC,
                 imports: &other_imports,
                 lean_sha256: None,
+                environment_image: None,
             },
             None,
         )
@@ -413,6 +416,7 @@ mod tests {
                 source_sha256: SRC,
                 imports: &[],
                 lean_sha256: None,
+                environment_image: None,
             },
             Some(bob),
         )
@@ -471,9 +475,9 @@ mod tests {
                 .is_some()
         );
         for (p, sql) in [
-            (&worker, "update verified_modules set status = 'unchecked'"),
-            (&worker, "delete from verified_modules"),
-            (&web, "delete from verified_modules"),
+            (&worker, "update module_records set status = 'unchecked'"),
+            (&worker, "delete from module_records"),
+            (&web, "delete from module_records"),
         ] {
             let e = sqlx::query(sql).execute(p).await.unwrap_err();
             let code = e
@@ -493,7 +497,7 @@ mod tests {
         };
         let vid = verification(&pool, 1, "public", None).await;
         sqlx::query(
-            "insert into verified_modules (key, environment_id, module, source_sha256, lean_sha256,
+            "insert into module_records (key, environment_id, module, source_sha256, lean_sha256,
                  compiled_sha256, compiled_bytes, verification_id, attestation_sha256, step, status,
                  visibility)
              select encode(sha256(i::text::bytea), 'hex'), $1, 'M' || i, $2, $2, $2, 1, $3, $2,
@@ -506,7 +510,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query("analyze verified_modules")
+        sqlx::query("analyze module_records")
             .execute(&pool)
             .await
             .unwrap();
@@ -534,7 +538,7 @@ mod tests {
             };
             let plan = q.fetch_all(&pool).await.unwrap().join("\n");
             assert!(
-                plan.contains("Index") && !plan.contains("Seq Scan on verified_modules"),
+                plan.contains("Index") && !plan.contains("Seq Scan on module_records"),
                 "{plan}"
             );
         }

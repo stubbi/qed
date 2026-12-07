@@ -183,28 +183,16 @@ pub async fn store_built(blobs: &dyn BlobStore, work: &Path, a: &Attestation) ->
             .join("sealed/challenge")
             .join(rel.replace(".lean", ".olean"));
         let bytes = match std::fs::symlink_metadata(&path) {
-            Ok(md) if md.is_file() && (1..=MAX_COMPILED_BYTES).contains(&md.len()) => {
-                match std::fs::read(&path) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        tracing::warn!(module = %m.inputs.module, error = %e, "a compiled module could not be read");
-                        continue;
-                    }
-                }
-            }
+            Ok(md) if md.is_file() && (1..=MAX_COMPILED_BYTES).contains(&md.len()) => md.len(),
             _ => continue,
         };
-        if qed_core::sha256_hex(&bytes) != m.compiled_sha256 {
-            tracing::warn!(module = %m.inputs.module, "a sealed module changed after the run sealed it");
-            continue;
-        }
-        let n = bytes.len() as u64;
-        match tokio::time::timeout(STORE_TIMEOUT, blobs.put(bytes)).await {
-            Ok(Ok(sha)) if sha == m.compiled_sha256 => out.push(Stored {
-                module: m,
-                bytes: n,
-            }),
-            Ok(Ok(_)) => {}
+        // Content-addressed: a file that changed since the run sealed it lands under another
+        // address, and its module is not recorded.
+        match tokio::time::timeout(STORE_TIMEOUT, blobs.put_file(&path)).await {
+            Ok(Ok(sha)) if sha == m.compiled_sha256 => out.push(Stored { module: m, bytes }),
+            Ok(Ok(_)) => {
+                tracing::warn!(module = %m.inputs.module, "a sealed module changed after the run sealed it");
+            }
             Ok(Err(e)) => {
                 tracing::warn!(module = %m.inputs.module, error = %e, "a compiled module could not be stored");
             }

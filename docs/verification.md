@@ -72,13 +72,15 @@ the challenge's module and declares the expected theorem.
 ### Reused modules
 
 Each challenge source is staged in a directory of its own, `in/challenge/c<k>`, and module k's
-build mounts that directory and the modules sealed before it, and no other challenge source. So
-everything of the run that a build can read is in its key, and a statement file cannot read the
-other challenge files of its pair (`include_str`, `IO.FS.readFile`).
+build mounts that directory and the modules sealed before it, and no other challenge source. So,
+as a Kubernetes Job, a build reads nothing of the run that its key does not name, and a statement
+file cannot read the other challenge files of its pair (`include_str`, `IO.FS.readFile`). The
+local `bwrap` sandbox binds `/` read-only, so there a build can read them; modules built locally
+are never recorded.
 
 Before each challenge module's build, the run computes the module's key: the SHA-256 of the
-canonical JSON of `qed.module-key/v1`, the environment id, the `lean` binary's SHA-256, the module
-name, the source file's SHA-256 and the compiled SHA-256 of every challenge module sealed before it
+canonical JSON of `qed.module-key/v1`, the environment id, its library image, the `lean` binary's
+SHA-256, the module name, the source file's SHA-256 and the compiled SHA-256 of every challenge module sealed before it
 (ADR 0023). The build step records it as `module_key`. With a registry on its `Context` (the
 worker's; local runs have none), the run asks for a record of that key, as the run's requester
 sees records: a public run sees public records, a private run also its requester's own.
@@ -96,8 +98,8 @@ wrong module therefore cannot make a pass for a statement it does not hold. What
 check is that the module is what the source file compiles to; ADR 0023 says what that link rests
 on.
 
-After a run, the worker records each challenge module the run built itself, in the transaction
-that records the verification, when every counted kernel step is `ok` and read the run's modules,
+After a run, the worker records each challenge module the run built itself as a Kubernetes Job,
+in the transaction that records the verification, when every counted kernel step is `ok` and read the run's modules,
 `check:modules` passed, and the build wrote nothing besides `out.olean`. It stores the sealed file
 in the blob store first, after hashing it again. A run whose counted kernels read exports records
 nothing.

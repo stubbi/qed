@@ -1,8 +1,7 @@
-//! Verified modules over REST and MCP (ADR 0023): `GET /api/v1/modules/{key}`,
+//! Module records over REST and MCP (ADR 0023): `GET /api/v1/modules/{key}`,
 //! `POST /api/v1/modules/find` and `GET /api/v1/modules/{key}/compiled`. Every answer comes from
 //! `qed_core::db::modules::find`, the lookup the worker's runs make too.
 
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::Json;
@@ -12,14 +11,16 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
-use qed_core::db::modules::{self, Lookup, VerifiedModule};
+use qed_core::db::modules::{self, Lookup, Record};
 use qed_core::module::{KeyInputs, is_sha256};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+use qed_core::blob::BlobStore;
+
 use crate::api::ApiError;
+use crate::downloads;
 use crate::net::{Peer, client_ip};
 use crate::ratelimit;
 use crate::responses as r;
@@ -48,6 +49,10 @@ pub struct FindModuleBody {
     /// record of any lean build of the environment.
     #[schemars(regex(pattern = r"^[0-9a-fA-F]{64}$"))]
     pub lean_sha256: Option<String>,
+    /// The environment's library image by digest, as a run's environment.json names it in
+    /// images.environment. Leave it out to match a record of any image of the environment.
+    #[schemars(length(max = 512))]
+    pub environment_image: Option<String>,
 }
 
 const NOTE_ACCEPTED: &str = "QED compiled this module in a sandboxed build, and every counted kernel of that run replayed it and accepted it, as many kernels as QED's listing rule needs. The status says what the kernels did, and nothing of what the module proves: it may declare axioms or contain sorry, as a statement module does. A run that reuses the module exports it and replays it in its own kernels.";
@@ -86,7 +91,7 @@ pub async fn viewer(st: &AppState, headers: Option<&HeaderMap>) -> Result<Option
     }
 }
 
-fn record_json(st: &AppState, m: VerifiedModule) -> r::ModuleRecord {
+fn record_json(st: &AppState, m: Record) -> r::ModuleRecord {
     let public = m.visibility == "public";
     let key = m.key.clone();
     let api_url = if public {
@@ -125,6 +130,7 @@ fn record_json(st: &AppState, m: VerifiedModule) -> r::ModuleRecord {
         key,
         module: m.module,
         environment: m.environment_id,
+        environment_image: m.environment_image,
         source_sha256: m.source_sha256,
         lean_sha256: m.lean_sha256,
         imports: m.imports,
@@ -156,14 +162,14 @@ pub async fn module_json(
     match modules::find(&st.db, &Lookup::Key(key), viewer).await? {
         Some(m) => Ok(record_json(st, m)),
         None => Err(ApiError::not_found(
-            format!("QED has no verified module with key {key}."),
+            format!("QED has no module record with key {key}."),
             "QED records a module once one of its runs compiled it and every counted kernel of that run replayed it. POST /api/v1/modules/find looks a module up by its environment, name, source SHA-256 and imports.",
         )
         .mcp("Call find_module with the module's environment, name, source SHA-256 and imports.")),
     }
 }
 
-/// "Has QED compiled and checked this module already?" Shared with MCP.
+/// "Has QED compiled this module already?" Shared with MCP.
 pub async fn find_json(
     st: &AppState,
     b: &FindModuleBody,
@@ -171,8 +177,10 @@ pub async fn find_json(
 ) -> Result<r::ModuleMatch, ApiError> {
     let lower = |s: &str| s.trim().to_ascii_lowercase();
     let lean = b.lean_sha256.as_deref().map(lower);
+    let image = b.environment_image.as_deref().map(str::trim);
     let inputs = KeyInputs {
         environment: b.environment.trim().to_string(),
+        environment_image: image.unwrap_or_default().to_string(),
         // A placeholder that passes the check when the caller left lean_sha256 out.
         lean_sha256: lean.clone().unwrap_or_else(|| "0".repeat(64)),
         module: b.module.trim().to_string(),
@@ -182,7 +190,7 @@ pub async fn find_json(
     if let Some(problem) = inputs.problem() {
         return Err(ApiError::bad_request(
             format!("The inputs do not name a module: {problem}."),
-            "Send environment, module and source_sha256, the compiled SHA-256 of each module compiled before it in imports, and lean_sha256 if you know it.",
+            "Send environment, module and source_sha256, the compiled SHA-256 of each module compiled before it in imports, and lean_sha256 and environment_image if you know them.",
         ));
     }
     let found = modules::find(
@@ -193,6 +201,7 @@ pub async fn find_json(
             source_sha256: &inputs.source_sha256,
             imports: &inputs.imports,
             lean_sha256: lean.as_deref(),
+            environment_image: image,
         },
         viewer,
     )
@@ -210,8 +219,8 @@ pub async fn find_json(
             module: Some(record_json(st, m)),
         },
         None => r::ModuleMatch {
-            answer: "No. QED has no verified module with these inputs that this request may see. QED records a module once one of its runs compiled it and every counted kernel of that run replayed it.".into(),
-            key: lean.map(|_| inputs.key()),
+            answer: "No. QED has no record of a module with these inputs that this request may see. QED records a module once one of its runs compiled it and every counted kernel of that run replayed it.".into(),
+            key: (lean.is_some() && image.is_some()).then(|| inputs.key()),
             module: None,
         },
     })
@@ -252,7 +261,7 @@ pub async fn find(
     let Json(b) = body.map_err(|e| {
         ApiError::bad_request(
             format!("The body is not the JSON QED expects: {}", e.body_text()),
-            "Send {\"environment\", \"module\", \"source_sha256\", \"imports\"} and optionally \"lean_sha256\", with Content-Type: application/json.",
+            "Send {\"environment\", \"module\", \"source_sha256\", \"imports\"} and optionally \"lean_sha256\" and \"environment_image\", with Content-Type: application/json.",
         )
     })?;
     let viewer = viewer(&st, Some(&headers)).await?;
@@ -267,23 +276,14 @@ pub async fn find(
     Ok(resp)
 }
 
-/// Downloads under way at once in one web process. Each holds an object-store connection and at
-/// most two chunks while its client reads.
-const DOWNLOADS: usize = 16;
-
-fn downloads() -> Arc<Semaphore> {
-    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SLOTS
-        .get_or_init(|| Arc::new(Semaphore::new(DOWNLOADS)))
-        .clone()
-}
-
 /// `GET /api/v1/modules/{key}/compiled`: the compiled module's bytes, as the record's run sealed
 /// them, streamed from the blob store and checked against their SHA-256 as they pass, so that a
 /// wrong object ends in an error before its last chunk. `X-QED-SHA256` is the SHA-256. `HEAD`
-/// answers from the record and reads nothing. The bytes go out as stored, never compressed.
+/// answers from the record and reads nothing. The bytes go out as stored, never compressed, and
+/// within the bounds of [`crate::downloads`].
 pub async fn compiled(
     State(st): State<Shared>,
+    Peer(peer): Peer,
     method: Method,
     headers: HeaderMap,
     Path(key): Path<String>,
@@ -301,34 +301,38 @@ pub async fn compiled(
     let mut resp = if method == Method::HEAD {
         Body::empty().into_response()
     } else {
-        let busy = || {
-            let mut a = ApiError::unavailable(
+        let client = client_ip(&headers, peer, st.cfg.trust_proxy);
+        let progress = st.downloads.start(&client).map_err(|r| match r {
+            downloads::Refused::Busy => retry_later(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
                 "QED is sending as many compiled modules as it sends at once.",
-                "Send the request again in a few seconds.",
-            );
-            a.header("retry-after", "5".into());
-            a
+                5,
+            ),
+            downloads::Refused::Client => retry_later(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_downloads",
+                "This address has as many downloads of compiled modules under way as it may.",
+                5,
+            ),
+        })?;
+        let stream = match tokio::time::timeout(Duration::from_secs(30), blobs.stream(&sha)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => return Err(unreadable(blobs.as_ref(), &m.key, &sha, e).await),
+            Err(_) => {
+                return Err(retry_later(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
+                    "QED's storage did not answer within 30 seconds.",
+                    30,
+                ));
+            }
         };
-        let permit = downloads().try_acquire_owned().map_err(|_| busy())?;
-        let stream = tokio::time::timeout(Duration::from_secs(30), blobs.stream(&sha))
-            .await
-            .map_err(|_| busy())?
-            .map_err(|e| {
-                tracing::error!(key = %m.key, error = %e, "a recorded module's compiled file could not be read");
-                let mut a = ApiError::unavailable(
-                    "QED could not read the compiled module from its storage.",
-                    "Send the request again in a minute.",
-                );
-                a.header("retry-after", "60".into());
-                a
-            })?;
+        let checked = qed_core::blob::checked(stream, sha.clone(), bytes);
         let module_key = m.key.clone();
-        let body = qed_core::blob::checked(stream, sha.clone(), bytes).map(move |chunk| {
-            // The permit is the download's slot until the body is dropped.
-            let _slot = &permit;
-            chunk.map_err(|e| {
-                tracing::error!(key = %module_key, error = %e, "a compiled module failed its check while it was sent");
-                std::io::Error::other(e.to_string())
+        let body = downloads::bounded(checked, progress).map(move |chunk| {
+            chunk.inspect_err(|e| {
+                tracing::warn!(key = %module_key, error = %e, "a compiled module's download ended early");
             })
         });
         Body::from_stream(body).into_response()
@@ -355,4 +359,41 @@ pub async fn compiled(
         }),
     );
     Ok(resp)
+}
+
+fn retry_later(status: StatusCode, code: &'static str, message: &str, secs: u32) -> ApiError {
+    let mut a = ApiError::new(
+        status,
+        code,
+        message,
+        format!("Send the request again in {secs} seconds."),
+    );
+    a.header("retry-after", secs.to_string());
+    a
+}
+
+/// The error for a recorded module whose file storage cannot serve: missing, which retrying
+/// cannot mend, or unreadable for now.
+async fn unreadable(blobs: &dyn BlobStore, key: &str, sha: &str, e: anyhow::Error) -> ApiError {
+    let exists = tokio::time::timeout(Duration::from_secs(10), blobs.exists(sha)).await;
+    if matches!(exists, Ok(Ok(false))) {
+        tracing::error!(
+            key,
+            sha,
+            "a recorded module's compiled file is missing from storage"
+        );
+        return ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "missing_file",
+            "QED recorded this module, but its storage has no file under the record's SHA-256.",
+            "Sending the request again will not help. The record and its attestation stand; QED logs the missing file for its operators.",
+        );
+    }
+    tracing::error!(key, error = %e, "a recorded module's compiled file could not be read");
+    retry_later(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "QED could not read the compiled module from its storage.",
+        60,
+    )
 }

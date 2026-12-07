@@ -675,18 +675,20 @@ pub struct Version {
     pub images: BTreeMap<String, String>,
 }
 
-/// A verified module: a compiled Lean module that a QED run built in a sandbox and every counted
+/// A module record: a compiled Lean module that a QED run built in a sandbox and every counted
 /// kernel of that run replayed (ADR 0023). A later run in the same environment that compiles the
 /// same source against the same imports reuses it, and checks it again.
 #[derive(Serialize, JsonSchema)]
 pub struct ModuleRecord {
     /// SHA-256 of the canonical JSON (RFC 8785) of schema `qed.module-key/v1`, environment,
-    /// lean_sha256, module, source_sha256 and imports.
+    /// environment_image, lean_sha256, module, source_sha256 and imports.
     pub key: String,
     /// The Lean module name.
     pub module: String,
     /// The environment id: the toolchain and the libraries it was compiled against.
     pub environment: String,
+    /// The environment's library image by digest, or empty when the environment has none.
+    pub environment_image: String,
     /// SHA-256 of the module's source file.
     pub source_sha256: String,
     /// SHA-256 of the lean binary that compiled it.

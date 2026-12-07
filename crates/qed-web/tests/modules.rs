@@ -1,4 +1,4 @@
-//! Verified modules over REST and MCP (ADR 0023): a private module is seen only by the
+//! Module records over REST and MCP (ADR 0023): a private module is seen only by the
 //! verification client whose run recorded it, the compiled file downloads with its hash, and a run
 //! that reused a module says so on its page, in its API answer and on its theorem's page. Needs
 //! `DATABASE_URL`; without it the test prints a note and passes.
@@ -102,6 +102,7 @@ async fn private_module(pool: &PgPool, owner: Uuid, compiled: &[u8]) -> (String,
     .unwrap();
     let inputs = KeyInputs {
         environment: ENV.into(),
+        environment_image: String::new(),
         lean_sha256: "1".repeat(64),
         module: "Private.Statement".into(),
         source_sha256: "2".repeat(64),
@@ -416,6 +417,7 @@ async fn public_module(pool: &PgPool, module: &str, sha: &str, bytes: i64) -> St
     .unwrap();
     let key = KeyInputs {
         environment: ENV.into(),
+        environment_image: String::new(),
         lean_sha256: "1".repeat(64),
         module: module.into(),
         source_sha256: "4".repeat(64),
@@ -423,7 +425,7 @@ async fn public_module(pool: &PgPool, module: &str, sha: &str, bytes: i64) -> St
     }
     .key();
     sqlx::query(
-        "insert into verified_modules (key, environment_id, module, source_sha256, lean_sha256,
+        "insert into module_records (key, environment_id, module, source_sha256, lean_sha256,
              compiled_sha256, compiled_bytes, verification_id, attestation_sha256, step, status,
              visibility)
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'build:challenge:M', 'kernels_accepted', 'public')",
@@ -542,5 +544,87 @@ async fn a_download_streams_with_bounded_memory() {
         "a module that does not hash to its record ends in an error"
     );
     assert!(read < CHUNKS << 20, "and is never sent whole");
+    db.drop().await;
+}
+
+/// Downloads are bounded per process and per client address, and a client that stops reading
+/// loses its slot at the deadline without reading again; its body then ends with an error.
+#[tokio::test]
+async fn downloads_are_bounded_and_a_stalled_one_frees_its_slot() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    let mut h = sha2::Sha256::new();
+    for i in 0..4 {
+        h.update(lazy_chunk(i));
+    }
+    let key = public_module(
+        &db.pool,
+        "Small.Module",
+        &hex::encode(h.finalize()),
+        4 << 20,
+    )
+    .await;
+    let store: Arc<dyn BlobStore> = Arc::new(Lazy {
+        chunks: 4,
+        made: Arc::default(),
+        streams: Arc::default(),
+    });
+    let limits = qed_web::downloads::Limits {
+        slots: 2,
+        per_client: 1,
+        stalled: 4,
+        idle: std::time::Duration::from_millis(300),
+        total: std::time::Duration::from_secs(60),
+    };
+    let a = app_seeded(&db.pool, |st| {
+        st.blobs = Some(store.clone());
+        st.downloads = Arc::new(qed_web::downloads::Downloads::new(limits));
+    })
+    .await;
+    let from = |ip: &str| {
+        Request::builder()
+            .uri(format!("/api/v1/modules/{key}/compiled"))
+            .header("host", "qedsquare.com")
+            .header("x-forwarded-for", ip)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let held_a = a.router.clone().oneshot(from("192.0.2.1")).await.unwrap();
+    assert_eq!(held_a.status(), StatusCode::OK);
+    let again_a = a.router.clone().oneshot(from("192.0.2.1")).await.unwrap();
+    assert_eq!(again_a.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(again_a.headers().contains_key("retry-after"));
+    let body = again_a.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&body).contains("too_many_downloads"));
+    let held_b = a.router.clone().oneshot(from("192.0.2.2")).await.unwrap();
+    assert_eq!(held_b.status(), StatusCode::OK);
+    let busy = a.router.clone().oneshot(from("192.0.2.3")).await.unwrap();
+    assert_eq!(
+        busy.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "every slot is taken"
+    );
+    assert!(busy.headers().contains_key("retry-after"));
+
+    // Neither held body is read past the deadline: their slots free up by themselves.
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    let late = a.router.clone().oneshot(from("192.0.2.3")).await.unwrap();
+    assert_eq!(
+        late.status(),
+        StatusCode::OK,
+        "a stalled download's slot is free"
+    );
+    let late_body = late.into_body().collect().await.expect("a whole download");
+    assert_eq!(late_body.to_bytes().len(), 4 << 20);
+    let mut stalled = held_a.into_body();
+    let first = stalled.frame().await.expect("a frame");
+    assert!(
+        first.is_err(),
+        "a download past its deadline ends with an error"
+    );
+    drop(held_b);
     db.drop().await;
 }

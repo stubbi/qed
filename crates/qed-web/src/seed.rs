@@ -88,7 +88,7 @@ pub async fn run(pool: &PgPool, opts: &Options) -> anyhow::Result<Summary> {
     let mut tx = pool.begin().await?;
     if opts.reset {
         sqlx::query(
-            "truncate log_heads, log_entries, submissions, jobs, theorems, declarations, verified_modules, verifications,
+            "truncate log_heads, log_entries, submissions, jobs, theorems, declarations, module_records, verifications,
              candidates, builds, projects, environments, sources, native_collections restart identity cascade",
         )
         .execute(&mut *tx)
@@ -122,7 +122,7 @@ pub async fn run(pool: &PgPool, opts: &Options) -> anyhow::Result<Summary> {
     let (th, cand) = w.repository_pairs(&projects, &pairs).await?;
     s.theorems += th;
     s.candidates += cand;
-    w.verified_module().await?;
+    w.module_record().await?;
     s.verifications = w.runs.len();
     s.log_entries = w.log().await?;
     w.jobs_and_submissions().await?;
@@ -1321,9 +1321,9 @@ impl Writer {
         Ok((theorems, rows.len()))
     }
 
-    /// One verified module (ADR 0023): the statement module of the first passing pair, as its
+    /// One module record (ADR 0023): the statement module of the first passing pair, as its
     /// run would have recorded it. The compiled file is not in any blob store.
-    async fn verified_module(&mut self) -> anyhow::Result<()> {
+    async fn module_record(&mut self) -> anyhow::Result<()> {
         let Some((vid, attestation_sha256)): Option<(Uuid, String)> = sqlx::query_as(
             "select v.id, v.attestation_sha256 from verifications v
              join candidates c on c.id = v.candidate_id
@@ -1337,13 +1337,14 @@ impl Writer {
         };
         let inputs = qed_core::module::KeyInputs {
             environment: "v4.33.1-0df444a3".into(),
+            environment_image: String::new(),
             lean_sha256: fake_hash(&["lean", "v4.33.1"]),
             module: "OMAStatements.Fixture".into(),
             source_sha256: fake_hash(&["statement", "fixture"]),
             imports: vec![],
         };
         sqlx::query(
-            "insert into verified_modules (key, environment_id, module, source_sha256, lean_sha256,
+            "insert into module_records (key, environment_id, module, source_sha256, lean_sha256,
                  imports, compiled_sha256, compiled_bytes, verification_id, attestation_sha256, step,
                  status, visibility)
              values ($1, $2, $3, $4, $5, '{}', $6, 2048, $7, $8, $9, 'kernels_accepted', 'public')",

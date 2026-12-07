@@ -1,4 +1,4 @@
-# 0023: Verified modules, recorded once and reused by later runs
+# 0023: Module records, made once and reused by later runs
 
 Status: proposed, 7 Dec 2026. Builds on ADR 0005 (the modules QED builds), ADR 0017
 (verification batches) and ADR 0021 (library environments replay the run's modules).
@@ -23,20 +23,25 @@ Attestations already hold each input file's SHA-256 (`fetch:inputs` outputs
 compiled modules.
 
 Verifiers are stateless pods. They start from the same checkpoint every time: the pinned
-environment image. They may need modules QED has already verified, and they should find them as an
-external user would, through the registry, and keep nothing themselves.
+environment image. They may need modules QED has already compiled and checked, and they should
+find them as an external user would, through the registry, and keep nothing themselves.
 
 ## Decision
 
-### 1. A verified module and its key
+### 1. A module record and its key
 
-A verified module is a compiled challenge module that a QED run built in its sandbox, in a run
-whose counted kernels all accepted it.
+A module record is a compiled challenge module that a QED run built in its sandbox, in a run whose
+counted kernels all accepted it. It is no theorem: the module may declare axioms or contain
+`sorry`, and nothing in the record is called verified, since on QED that word means the listing
+rule passed, the axiom check included. The table holding records is `module_records`.
 
 Its key is the SHA-256 of the RFC 8785 canonical JSON of:
 
 - `schema`: `qed.module-key/v1`;
-- `environment`: the environment id;
+- `environment`: the environment id, which names the toolchain and the libraries' revisions;
+- `environment_image`: the environment's library image by digest (`images.environment` in the
+  attestation), or `""` when it has none. It holds the libraries' compiled modules, which an import
+  reads, and a library image rebuilt at the same revisions keeps the environment id;
 - `lean_sha256`: the SHA-256 of the `lean` binary, as the attestation's tool `lean` names it;
 - `module`: the Lean module name;
 - `source_sha256`: the SHA-256 of the module's source file;
@@ -44,9 +49,12 @@ Its key is the SHA-256 of the RFC 8785 canonical JSON of:
   order. For challenge module k that is modules 0 to k-1, whether module k imports them or not,
   since the build can read all of them.
 
-The key holds everything of the run that the build can read. Each challenge source is staged in a
+Of the run, the key names everything the build can read. Each challenge source is staged in a
 directory of its own (`in/challenge/c<k>`), and module k's build mounts that directory and the
-sealed modules, and no other challenge source. A build that could read a later challenge file,
+sealed modules, and no other challenge source. Of the environment, it names the environment id, the
+library image and the `lean` binary. The toolchain's own compiled modules (`Init`, `Std`, `Lean`)
+come from the checksum-pinned release that binary belongs to, and the key does not hash them
+separately. A build that could read a later challenge file,
 through `include_str` or `IO.FS.readFile` in an `elab`, could compile to bytes that depend on a
 file the key does not name, and a run's verdict would then depend on what earlier runs recorded
 (test `a_build_reads_no_other_challenge_file_so_reuse_cannot_change_a_verdict`). A statement file
@@ -63,9 +71,9 @@ Every input is in the attestation, so anyone can recompute every key of a run fr
 
 ### 2. What a record stores
 
-The table `verified_modules` (migration 0403) holds, for each record:
+The table `module_records` (migration 0403) holds, for each record:
 
-- the key and the five inputs;
+- the key and its inputs;
 - the compiled module's SHA-256 and size. The bytes are in the blob store under that SHA-256.
   The build seals only `out.olean`. A build that wrote any other file (`out.olean.server`,
   `out.olean.private`) records `unsealed_parts`, and its module is never recorded, so a record
@@ -93,7 +101,10 @@ module that `qed_core::module::recordable` allows:
 - every counted kernel step is `ok` and read the run's compiled modules (`input` `module` or
   `fresh`), and `check:modules` passed. An export kernel checks only what the solution's export
   reaches, never a whole module, so a run whose counted kernels read exports records nothing;
-- the run built the module itself: a reused module is not recorded again;
+- the run built the module itself, as a Kubernetes Job (step `sandbox` `job:…`): a reused module is
+  not recorded again. The Kubernetes executor mounts a step's own paths and nothing else of the
+  run. A local sandbox (`bwrap`, which binds `/` read-only, or `none`) shows a build the other
+  challenge sources, so nothing built there is recorded;
 - its sealed file, read again from the run's directory, hashes to the step's `olean_sha256`, is at
   most 64 MiB, and is stored in the blob store.
 
@@ -106,7 +117,7 @@ the verdict from being recorded.
 ### 4. One lookup for everyone
 
 `qed_core::db::modules::find` answers every lookup: a key, or the inputs (with or without
-`lean_sha256`). It returns a public record first, else the viewer's own private one.
+`lean_sha256` and `environment_image`). It returns a public record first, else the viewer's own private one.
 
 - REST: `GET /api/v1/modules/{key}`, `POST /api/v1/modules/find` and
   `GET /api/v1/modules/{key}/compiled`. A record gives its status, the date of the run behind it,
@@ -188,10 +199,14 @@ its imports at most 64, each checked in the code and by the table. A key lookup 
 (test `a_lookup_by_key_uses_its_index`). `POST /api/v1/modules/find` counts against the read
 limit, as reads do. A download streams from the blob store, checked against the SHA-256 as it
 goes, with at most two chunks held ahead of the client (test
-`a_download_streams_with_bounded_memory`); it is never compressed, `HEAD` reads nothing, and a web
-process sends at most 16 at once, answering `503` with `Retry-After` beyond that. A client that
-stops reading holds one of the 16 until its connection ends. A reusing run reads the module the
-same way, a chunk at a time. No request writes a record: a record is what QED's own sandboxed build made
+`a_download_streams_with_bounded_memory`). Each chunk of an object in the bucket is a ranged read
+of at most 256 KiB, made when the client asks for it, so no storage request waits on a slow
+client. A download is never compressed and `HEAD` reads nothing. A web process sends at most 16
+at once, at most 2 to one client address, and a download that goes 60 seconds without its client
+taking a chunk, or runs for 15 minutes, stops counting at once and ends with an error when next
+read (test `downloads_are_bounded_and_a_stalled_one_frees_its_slot`). Stalled downloads whose
+connections stay open are bounded too: at 32 of them, new downloads wait. A reusing run reads the
+module the same way, a chunk at a time. No request writes a record: a record is what QED's own sandboxed build made
 from a source someone submitted, so a submitter can only reach the key of the same source. A
 statement file whose code makes its build differ from run to run is compiled once, and later runs
 use that compiled module.

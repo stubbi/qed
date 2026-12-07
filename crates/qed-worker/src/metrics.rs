@@ -127,7 +127,7 @@ static MODULES: LazyLock<IntCounterVec> = LazyLock::new(|| {
         IntCounterVec::new(
             Opts::new(
                 "qed_module_reuse_total",
-                "Challenge modules a run looked up in the verified-module registry, by outcome: \
+                "Challenge modules a run looked up in the module registry, by outcome: \
                  reused, built (no record), refused (a record the run did not use) or error",
             ),
             &["outcome"],
@@ -140,7 +140,7 @@ static MODULES_RECORDED: LazyLock<IntCounterVec> = LazyLock::new(|| {
         IntCounterVec::new(
             Opts::new(
                 "qed_modules_recorded_total",
-                "Compiled modules recorded in the verified-module registry, by visibility",
+                "Compiled modules recorded in the module registry, by visibility",
             ),
             &["visibility"],
         )

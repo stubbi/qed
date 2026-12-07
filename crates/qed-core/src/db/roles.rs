@@ -21,7 +21,7 @@ const EVIDENCE: [&str; 8] = [
     "log_heads",
     "log_head_anchors",
     "signing_keys",
-    "verified_modules",
+    "module_records",
 ];
 /// What the worker appends when it records a run.
 const WORKER_APPENDS: [&str; 5] = [
@@ -29,7 +29,7 @@ const WORKER_APPENDS: [&str; 5] = [
     "declarations",
     "statements",
     "log_entries",
-    "verified_modules",
+    "module_records",
 ];
 /// What the signer reads, and what it appends.
 const SIGNER_READS: [&str; 5] = [
@@ -139,8 +139,8 @@ async fn the_worker_appends_evidence_and_never_changes_it() {
         "delete from verifications",
         "update declarations set name = 'x'",
         "delete from statements",
-        "update verified_modules set compiled_sha256 = key",
-        "delete from verified_modules",
+        "update module_records set compiled_sha256 = key",
+        "delete from module_records",
         "truncate verifications cascade",
         "insert into log_heads (seq, head, key_id, signature) values (1, 'h', 'k', 's')",
         "insert into signing_keys (key_id, public_key, public_key_pem) values ('k', 'p', 'p')",

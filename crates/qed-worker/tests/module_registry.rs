@@ -1,4 +1,4 @@
-//! The worker's lookup of verified modules (ADR 0023): a run finds what an earlier run recorded,
+//! The worker's lookup of module records (ADR 0023): a run finds what an earlier run recorded,
 //! as its requester sees it, with an attestation the pipeline accepts. Needs `DATABASE_URL`;
 //! skipped without it.
 
@@ -50,7 +50,7 @@ fn step(idx: u32, name: &str, kind: StepKind, outputs: serde_json::Value) -> Ste
         kind,
         command: vec![],
         image: "local:x".into(),
-        sandbox: "none".into(),
+        sandbox: "job:gvisor-qed".into(),
         started_at: "2026-12-07T00:00:00Z".into(),
         finished_at: "2026-12-07T00:00:01Z".into(),
         wall_ms: 1,

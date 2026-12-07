@@ -301,8 +301,10 @@ impl Executor for Recording {
         self.commands.lock().unwrap().push(cmd.clone());
         self.inner.run(cmd, log).await
     }
+    /// Recorded like the Kubernetes executor's steps, which are the only builds QED records.
+    /// The scripts run unsandboxed: these tests check what QED does with what a step wrote.
     fn sandbox(&self) -> String {
-        self.inner.sandbox()
+        "job:fake".into()
     }
     fn image(&self) -> String {
         self.inner.image()
@@ -440,7 +442,7 @@ async fn a_second_run_reuses_the_first_runs_modules_and_the_kernels_replay_them(
     );
     for m in ["QedDefs", "QedStatement"] {
         let s = step(a1, &format!("build:challenge:{m}"));
-        assert_eq!(s.sandbox, "none", "{m} was built in this run");
+        assert_eq!(s.sandbox, "job:fake", "{m} was built in this run");
         assert!(out(s, REUSED_FROM).is_none());
         assert!(module::is_sha256(out(s, module::MODULE_KEY).unwrap()));
     }
@@ -588,7 +590,7 @@ async fn a_record_its_attestation_does_not_back_is_refused() {
     let a2 = &again.attestation;
     assert_eq!(a2.claim.result, RunResult::Pass, "{}", a2.claim.reason);
     let s = step(a2, "build:challenge:QedStatement");
-    assert_eq!(s.sandbox, "none", "built, not reused");
+    assert_eq!(s.sandbox, "job:fake", "built, not reused");
     assert!(
         out(s, REUSE_REFUSED).is_some_and(|r| r.contains("records no accepted build")),
         "{:?}",
@@ -845,7 +847,7 @@ async fn a_record_whose_module_is_not_what_its_attestation_sealed_is_refused() {
     let att = &again.attestation;
     assert_eq!(att.claim.result, RunResult::Pass, "{}", att.claim.reason);
     let s = step(att, "build:challenge:QedStatement");
-    assert_eq!(s.sandbox, "none", "built, not reused");
+    assert_eq!(s.sandbox, "job:fake", "built, not reused");
     assert!(
         out(s, REUSE_REFUSED)
             .is_some_and(|r| r.contains("sealed") && r.contains("not the record's")),
@@ -890,4 +892,36 @@ async fn a_module_with_an_unsealed_part_is_not_recorded() {
     assert_eq!(stored.len(), 1);
     let defs_sha = out(defs, "olean_sha256").unwrap();
     assert!(!blobs.exists(defs_sha).await.unwrap(), "not stored");
+}
+
+/// A store that hands back other bytes under a record's SHA-256 gets them refused: the run checks
+/// the bytes it places, and the attestation never names bytes the kernels did not read.
+#[tokio::test]
+async fn a_module_whose_stored_bytes_changed_is_refused() {
+    let t = Toolchain::new();
+    let blobs_dir = tempfile::tempdir().unwrap();
+    let blobs = LocalBlobStore::new(blobs_dir.path());
+    let registry = Registry::default();
+    let (first, work) = t
+        .run(&pair("one", false, false), &blobs, Some(&registry))
+        .await;
+    registry
+        .record(&blobs, &work, &first.attestation, "v1")
+        .await;
+    let defs = &module::recordable(&first.attestation)[0];
+    let stored = blobs_dir
+        .path()
+        .join(qed_core::blob::key_for(&defs.compiled_sha256));
+    let mut bytes = std::fs::read(&stored).unwrap();
+    bytes[0] ^= 0xff;
+    std::fs::write(&stored, &bytes).unwrap();
+    t.forget_calls();
+    let (again, _) = t
+        .run(&pair("one", false, false), &blobs, Some(&registry))
+        .await;
+    let s = step(&again.attestation, "build:challenge:QedDefs");
+    assert!(out(s, REUSE_REFUSED).is_some(), "{:?}", s.outputs);
+    assert_ne!(s.sandbox, "trusted", "built, not reused");
+    assert_eq!(out(s, "olean_sha256"), Some(defs.compiled_sha256.as_str()));
+    assert_eq!(builds_of(&t.calls(), "QedDefs.lean"), 1);
 }

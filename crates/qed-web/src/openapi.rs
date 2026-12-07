@@ -242,22 +242,32 @@ pub fn document(origin: &str) -> Value {
             }
         },
         "/api/v1/modules/{key}": {"get": {
-            "tags": ["modules"], "operationId": "getModule", "summary": "A verified module: a compiled Lean module that a QED run built and every counted kernel of that run replayed",
-            "description": "The record, its status and the date of the run behind it, the verification and attestation whose build step compiled it, and where to download the compiled file. A verification client's credential (Bearer qedv_…) also finds its own private modules; any other request finds public ones. A private module another client owns answers 404, as a missing one does.",
+            "tags": ["modules"], "operationId": "getModule", "summary": "A module record: a compiled Lean module that a QED run built and every counted kernel of that run replayed",
+            "description": "The record, its status (what the kernels did, nothing about axioms or sorry) and the date of the run behind it, the verification and attestation whose build step compiled it, and where to download the compiled file. A verification client's credential (Bearer qedv_…) also finds its own private records; any other request finds public ones. A private record another client owns answers 404, as a missing one does. A key may be sent in capitals.",
             "security": [{}, {"qedVerificationToken": []}],
-            "parameters": [path_param("key", "The module's key, 64 lowercase hexadecimal digits")],
-            "responses": with(json!({"200": ok("The module", module_record), "401": err("The verification client credential is not current"), "404": err("QED has no verified module with this key that the request may see")}))
+            "parameters": [path_param("key", "The module's key, 64 hexadecimal digits")],
+            "responses": with(json!({"200": ok("The module record", module_record), "401": err("The verification client credential is not current"), "404": err("QED has no module record with this key that the request may see")}))
         }},
         "/api/v1/modules/{key}/compiled": {"get": {
-            "tags": ["modules"], "operationId": "getModuleFile", "summary": "Download a verified module's compiled file",
-            "description": "The bytes the record's run sealed. X-QED-SHA256 is their SHA-256, the record's compiled.sha256.",
+            "tags": ["modules"], "operationId": "getModuleFile", "summary": "Download a recorded module's compiled file",
+            "description": "The bytes the record's run sealed, streamed as stored and never compressed, and checked against their SHA-256 as they go: a file that does not match ends in an error before its last chunk. HEAD answers with the size and reads nothing. Range is not supported: a download cannot resume. A server sends at most 16 files at once and 2 to one client address; a download that stalls for 60 seconds or runs for 15 minutes ends.",
             "security": [{}, {"qedVerificationToken": []}],
-            "parameters": [path_param("key", "The module's key, 64 lowercase hexadecimal digits")],
-            "responses": with(json!({"200": {"description": "The compiled module (a Lean .olean file)", "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}, "401": err("The verification client credential is not current"), "404": err("QED has no verified module with this key that the request may see")}))
+            "parameters": [path_param("key", "The module's key, 64 hexadecimal digits")],
+            "responses": with(json!({
+                "200": {"description": "The compiled module (a Lean .olean file)",
+                        "headers": {"X-QED-SHA256": {"description": "The file's SHA-256, the record's compiled.sha256", "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+                                    "Content-Length": {"description": "The file's size in bytes, the record's compiled.bytes", "schema": {"type": "integer"}}},
+                        "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}},
+                "401": err("The verification client credential is not current"),
+                "404": err("QED has no module record with this key that the request may see"),
+                "429": err("This address has 2 downloads under way (too_many_downloads), or used its reads for this window (rate_limited). Retry-After says when to send again."),
+                "500": err("The record stands, but storage has no file under its SHA-256 (missing_file). Sending again will not help."),
+                "503": err("Every download slot is taken, storage did not answer, or this server keeps no compiled modules. Retry-After says when to send again.")
+            }))
         }},
         "/api/v1/modules/find": {"post": {
-            "tags": ["modules"], "operationId": "findModule", "summary": "Has QED compiled and checked this module already?",
-            "description": "Looks a module up by what its key is made from: the environment, the module name, its source's SHA-256 and the compiled SHA-256 of each module compiled before it. Without lean_sha256 it matches a record of any lean build of the environment. Counted against the read limit.",
+            "tags": ["modules"], "operationId": "findModule", "summary": "Has QED compiled this module already?",
+            "description": "Looks a module up by what its key is made from: the environment, the module name, its source's SHA-256 and the compiled SHA-256 of each module compiled before it. Without lean_sha256 or environment_image it matches a record of any lean build or library image of the environment. Counted against the read limit.",
             "security": [{}, {"qedVerificationToken": []}],
             "requestBody": request(find_module_body),
             "responses": with(json!({"200": ok("The record, when QED has one the request may see", module_match), "401": err("The verification client credential is not current")}))

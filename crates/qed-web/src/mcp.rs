@@ -262,20 +262,20 @@ pub fn tools() -> Vec<Tool> {
         .with_annotations(read_only("Has this been proved already?")),
         Tool::new(
             "find_module",
-            "Has QED compiled and checked this Lean module already? Give the environment id, the module name, the SHA-256 of its source file, and imports: the compiled SHA-256 of each module compiled before it in the same run, in build order (empty for the first). lean_sha256 is optional. module holds the record when QED has one: a compiled module that a QED run built in a sandbox and every counted kernel of that run replayed, with its status (kernels_accepted or unchecked: what the kernels did, nothing more), the date of that run in verification.finished_at, its attestation and compiled.url to download the file. A module is a building block for theorems: it may declare axioms or contain sorry, and a module record proves nothing by itself. A verification client credential in the HTTP Authorization header (Bearer qedv_…) also finds its own private modules.",
+            "Has QED compiled this Lean module already? Give the environment id, the module name, the SHA-256 of its source file, and imports: the compiled SHA-256 of each module compiled before it in the same run, in build order (empty for the first). lean_sha256 and environment_image are optional. module holds the record when QED has one: a compiled module that a QED run built in a sandbox and every counted kernel of that run replayed, with its status (kernels_accepted or unchecked: what the kernels did, nothing more), the date of that run in verification.finished_at, its attestation and compiled.url to download the file. A module is a building block for theorems: it may declare axioms or contain sorry, and a module record proves nothing by itself. A verification client credential in the HTTP Authorization header (Bearer qedv_…) also finds its own private modules.",
             input::<crate::modules::FindModuleBody>(),
         )
-        .with_title("Has this module been compiled and checked?")
+        .with_title("Has QED compiled this module?")
         .with_raw_output_schema(output::<r::ModuleMatch>())
-        .with_annotations(read_only("Has this module been compiled and checked?")),
+        .with_annotations(read_only("Has QED compiled this module?")),
         Tool::new(
             "get_module",
-            "One verified module by its key: the compiled module's SHA-256, size and download URL, its status, the date of the run behind it, and the verification and attestation whose build step compiled it. A verification client credential in the HTTP Authorization header (Bearer qedv_…) also finds its own private modules.",
+            "One module record by its key: the compiled module's SHA-256, size and download URL, its status, the date of the run behind it, and the verification and attestation whose build step compiled it. A verification client credential in the HTTP Authorization header (Bearer qedv_…) also finds its own private modules.",
             input::<ModuleArgs>(),
         )
-        .with_title("Get a verified module")
+        .with_title("Get a module record")
         .with_raw_output_schema(output::<r::ModuleRecord>())
-        .with_annotations(read_only("Get a verified module")),
+        .with_annotations(read_only("Get a module record")),
         Tool::new(
             "get_theorem",
             "One theorem: the fields search_theorems returns, and the exact Lean statement QED checked, each kernel's verdict and whether it counted, the axioms, the environment, its runs, the constants it uses and the listed theorems that use it. Every reference carries project and name. For polarity: disproof, statement is the negation of the named statement, and the record is a disproof of it. QED checked the Lean statement only.",

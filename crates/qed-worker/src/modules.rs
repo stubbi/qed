@@ -1,4 +1,4 @@
-//! The worker's side of the verified-module registry (ADR 0023): the lookup a run makes as its
+//! The worker's side of the module registry (ADR 0023): the lookup a run makes as its
 //! requester, through the same function the API answers with, and the records of what a run built.
 
 use std::collections::HashSet;

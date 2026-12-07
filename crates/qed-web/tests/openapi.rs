@@ -104,10 +104,10 @@ async fn answers_match_the_generated_schemas() {
     .expect("an unlisted theorem");
 
     let (module_key, module_source): (String, String) =
-        sqlx::query_as("select key, source_sha256 from verified_modules limit 1")
+        sqlx::query_as("select key, source_sha256 from module_records limit 1")
             .fetch_one(&db.pool)
             .await
-            .expect("a seeded verified module");
+            .expect("a seeded module record");
     let get = |p: &str| ("GET", p.to_string(), None::<String>);
     let post = |p: &str, b: Value| ("POST", p.to_string(), Some(b.to_string()));
     let mut calls = vec![

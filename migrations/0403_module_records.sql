@@ -1,12 +1,14 @@
--- Verified modules: compiled Lean modules that a QED run built and every counted kernel of that
--- run replayed, found by a key over what went into the build (docs/decisions/0023-reusable-modules.md).
+-- Module records: compiled Lean modules that a QED run built and every counted kernel of that run
+-- replayed, found by a key over what went into the build (docs/decisions/0023-reusable-modules.md).
 -- Additive: one new table. The compiled bytes are in the blob store under compiled_sha256.
 --
 -- A row is evidence derived from a sealed verification: the worker appends it in the transaction
 -- that records the verification, and nobody but the owner changes or removes it.
-create table verified_modules (
+create table module_records (
     key                 text not null check (key ~ '^[0-9a-f]{64}$'),
     environment_id      text not null references environments(id),
+    -- The environment's library image by digest, or '' when it has none.
+    environment_image   text not null default '' check (length(environment_image) <= 512),
     module              text not null check (length(module) between 1 and 512),
     source_sha256       text not null check (source_sha256 ~ '^[0-9a-f]{64}$'),
     lean_sha256         text not null check (lean_sha256 ~ '^[0-9a-f]{64}$'),
@@ -31,11 +33,11 @@ create table verified_modules (
 
 -- One public record per key (no owner), and one private record per key and owner: the first one
 -- recorded stays. A lookup by key reads this index's rows of that key.
-create unique index verified_modules_key on verified_modules (key, owner_id) nulls not distinct;
+create unique index module_records_key on module_records (key, owner_id) nulls not distinct;
 -- POST /api/v1/modules/find without lean_sha256: the inputs other than the compiler.
-create index verified_modules_inputs on verified_modules (environment_id, source_sha256, module);
-create index verified_modules_verification on verified_modules (verification_id);
+create index module_records_inputs on module_records (environment_id, source_sha256, module);
+create index module_records_verification on module_records (verification_id);
 
 -- The worker appends; it never changes or removes a record (0401_access_roles.sql gave it every
 -- verb on later tables by default).
-revoke update, delete on verified_modules from qed_worker_access;
+revoke update, delete on module_records from qed_worker_access;
