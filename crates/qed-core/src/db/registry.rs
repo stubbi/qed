@@ -161,11 +161,12 @@ pub struct EnvironmentRow<'a> {
 
 /// Record an environment and its measured kernel profile.
 pub async fn upsert_environment(pool: &PgPool, e: &EnvironmentRow<'_>) -> anyhow::Result<()> {
-    sqlx::query(
+    let result = sqlx::query(
         "insert into environments (id, toolchain, packages, image_digest, kernels, kernel_profile, reference_sha256)
          values ($1, $2, $3, $4, $5, $6, $7)
          on conflict (id) do update set kernels = excluded.kernels, kernel_profile = excluded.kernel_profile,
-             reference_sha256 = excluded.reference_sha256, image_digest = coalesce(excluded.image_digest, environments.image_digest)",
+             reference_sha256 = excluded.reference_sha256, image_digest = coalesce(excluded.image_digest, environments.image_digest)
+         where environments.toolchain = excluded.toolchain and environments.packages = excluded.packages",
     )
     .bind(e.id)
     .bind(e.toolchain)
@@ -176,6 +177,11 @@ pub async fn upsert_environment(pool: &PgPool, e: &EnvironmentRow<'_>) -> anyhow
     .bind(e.reference_sha256)
     .execute(pool)
     .await?;
+    anyhow::ensure!(
+        result.rows_affected() == 1,
+        "environment {} already identifies a different toolchain or package set; use a new ID",
+        e.id
+    );
     Ok(())
 }
 
@@ -529,6 +535,73 @@ mod tests {
                 ("e".into(), None),
                 ("f".into(), None),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_environment_id_cannot_change_its_toolchain_or_packages() {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let packages = serde_json::json!({"library": "a".repeat(40)});
+        let different = serde_json::json!({"library": "b".repeat(40)});
+        let kernels = serde_json::json!([]);
+        let row = EnvironmentRow {
+            id: "test-library",
+            toolchain: "leanprover/lean4:v4.33.1",
+            packages: &packages,
+            image_digest: Some("sha256:first"),
+            kernels: &kernels,
+            kernel_profile: "p",
+            reference_sha256: "r",
+        };
+        upsert_environment(&pool, &row).await.unwrap();
+        upsert_environment(
+            &pool,
+            &EnvironmentRow {
+                image_digest: Some("sha256:new"),
+                ..row
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            upsert_environment(
+                &pool,
+                &EnvironmentRow {
+                    packages: &different,
+                    ..row
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            upsert_environment(
+                &pool,
+                &EnvironmentRow {
+                    toolchain: "leanprover/lean4:v4.36.0",
+                    ..row
+                }
+            )
+            .await
+            .is_err()
+        );
+        let actual: (String, serde_json::Value, Option<String>) = sqlx::query_as(
+            "select toolchain, packages, image_digest from environments where id = $1",
+        )
+        .bind(row.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            actual,
+            (
+                row.toolchain.to_string(),
+                packages,
+                Some("sha256:new".into())
+            )
         );
     }
 

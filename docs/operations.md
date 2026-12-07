@@ -101,6 +101,7 @@ and keeps the minimum fixed across retries of the same version.
 | `DATABASE_URL` | required | Postgres |
 | `QED_WORKER_ID` | `worker-<random>` | Lease owner name; unique per replica |
 | `QED_ENVIRONMENTS` | `/opt/qed/environments` | Directory of `env-*.json` files (toolchain, packages, kernels, profile, image digests) |
+| `QED_ENVIRONMENT_IMAGES` | none | Kubernetes-only comma-separated `<id>=ghcr.io/stubbi/qed-env@sha256:<digest>` pins. Mount each signed image's `opt/env/<id>` subpath at `/opt/env/<id>` in the worker, and admit the same digest for steps. Worker refuses missing or incompatible library descriptors. |
 | `QED_DEFAULT_ENVIRONMENT` | none | Environment for candidates that name none |
 | `QED_PROJECTS` | none | Repositories to verify at pinned commits, one per line: `<repository> <commit> <environment> [<cost class>]`. At start the worker stores them under the source `repositories` and queues runs for the new or changed ones. A malformed line stops the worker at start |
 | `QED_BLOB_DIR` | `/var/lib/qed/blobs` | Local blob store directory |

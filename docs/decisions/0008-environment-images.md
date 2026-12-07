@@ -1,6 +1,6 @@
 # 0008: Environment images: built from source, mounted as image volumes
 
-Status: proposed, 3 Dec 2026. A design; nothing here is built yet.
+Status: proposed, 3 Dec 2026; amended 6 Dec. Core runtime volumes and digest admission exist. Library image loading and per-step mounts are a separate rollout; a library is not qualified until the signed build and production verification pass.
 
 ## Context
 
@@ -45,10 +45,13 @@ So the code a step runs comes from one admitted image, and an environment image 
 modules only. The two release apart: a verifier release does not rebuild Mathlib, and a new Mathlib
 does not change the verifier.
 
-`env-<id>.json`, beside the workspace, is the environment file with the image's paths. It records
-the toolchain it was built with, which the verify image must have at the same path, and the SHA-256
-of the sorted list of every file under `/opt/env/<id>` with its size and SHA-256, so that an
-environment replay names exactly the bytes it checked.
+`library.json`, beside the workspace, has schema `qed.library/v1`: id, toolchain, exact Lean Git
+hash, pinned package revisions, ordered library directories and an optional packages directory.
+Paths are relative to the image's environment directory; the worker resolves them within the
+immutable image volume. The library's OCI digest binds all its bytes. The worker combines this
+metadata with the **current** verified core profile for that same Lean Git hash, and records
+both verifier and library image digests in the attestation. Metadata from an older library image
+cannot override the current kernel profile, reference table or executable paths.
 
 ### 2. Built from source, by the Images workflow's identity
 
@@ -87,9 +90,11 @@ the paths they have in the image:
   image's build writes (`deploy/verify/Dockerfile`, stage `environments`);
 - each environment image at `/opt/env/<id>`.
 
-`QED_ENVIRONMENTS` names `/opt/qed/environments` and, once environment images exist, each
-`/opt/env/<id>` (a list of directories, a change to `qed-worker`'s configuration). The pin of the
-verify image moves the worker's mount and the steps' image together.
+`QED_ENVIRONMENTS` names `/opt/qed/environments` as before. `QED_ENVIRONMENT_IMAGES` lists
+`id=ghcr.io/stubbi/qed-env@sha256:<digest>` entries. The worker mounts the image's
+`opt/env/<id>` subpath at `/opt/env/<id>` and uses that same immutable pin for steps that reference
+it. A step refuses unknown, multiple or writable environment paths; collect jobs mount no library.
+The pin of the verify image moves the worker's mount and the steps' image together.
 
 `Environment::load` refuses an environment when any library directory, the packages directory, the
 exporter, a kernel, the comparator or `lean` is missing, and names the path. A worker without the

@@ -1,9 +1,11 @@
 //! The Kubernetes objects of a run: its volume, one Job per step, and the `collect` Jobs that move
 //! its files. Each fits stubbi/cloud's rules for namespace `qed-verify` (deploy/apps/qed/verify.yaml):
 //! RuntimeClass `gvisor-qed` on the QED Lean pool, no service account token, no Secret in a volume
-//! or the environment (a pull secret is for the kubelet alone), only emptyDir and claimed volumes,
+//! or the environment (a pull secret is for the kubelet alone), only emptyDir, claimed volumes,
+//! and the pinned environment image referenced by the step,
 //! the pinned verifier image, and a `qed.so/step` label.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -33,6 +35,7 @@ pub struct JobSettings {
     pub namespace: String,
     /// The verifier image by digest, as the admission policy's parameter names it.
     pub image: String,
+    pub environment_images: BTreeMap<String, String>,
     pub runtime_class: String,
     /// Label and value of the QED Lean pool: its node selector and its taint.
     pub pool: (String, String),
@@ -235,6 +238,43 @@ pub fn mounts(dir: &Path, cmd: &Command) -> anyhow::Result<Vec<Mount>> {
     Ok(out)
 }
 
+/// The one environment image a step reads, if any. Paths come from the
+/// loaded profile. Reject an unknown or writable library path rather than
+/// silently running without the pinned dependency environment.
+fn step_environment<'a>(
+    s: &'a JobSettings,
+    cmd: &Command,
+) -> anyhow::Result<Option<(&'a str, &'a str)>> {
+    let prefix = Path::new("/opt/env");
+    anyhow::ensure!(
+        !cmd.rw.iter().any(|p| p.starts_with(prefix)),
+        "a step cannot write the qualified environment"
+    );
+    let mut selected: Option<(&str, &str)> = None;
+    for p in cmd.ro.iter().filter(|p| p.starts_with(prefix)) {
+        anyhow::ensure!(
+            !p.components().any(|c| c == std::path::Component::ParentDir),
+            "environment path must not traverse directories"
+        );
+        let (id, image) = s
+            .environment_images
+            .iter()
+            .find(|(id, _)| p.starts_with(crate::config::environment_root(id)))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "step names an unconfigured environment path {}",
+                    p.display()
+                )
+            })?;
+        anyhow::ensure!(
+            selected.is_none_or(|(other, _)| other == id.as_str()),
+            "step names more than one environment"
+        );
+        selected = Some((id.as_str(), image.as_str()));
+    }
+    Ok(selected)
+}
+
 /// The Job of one step.
 pub fn step_job(
     s: &JobSettings,
@@ -256,6 +296,13 @@ pub fn step_job(
         })
         .collect();
     volume_mounts.push(json!({"name": "tmp", "mountPath": "/tmp"}));
+    let library = step_environment(s, cmd)?;
+    if let Some((id, _)) = library {
+        volume_mounts.push(json!({
+            "name": "environment", "mountPath": crate::config::environment_root(id),
+            "subPath": format!("opt/env/{id}"), "readOnly": true
+        }));
+    }
     let mut argv = cmd.argv.clone();
     if cmd.stdout_to.is_some() {
         volume_mounts.push(json!({"name": "run", "mountPath": STEP_OUT, "subPath": step_dir(seq), "readOnly": false}));
@@ -288,7 +335,15 @@ pub fn step_job(
         "securityContext": container_security(),
         "volumeMounts": volume_mounts,
     });
-    let pod = pod_spec(s, cmd.timeout, container, claim, "4Gi");
+    let mut pod = pod_spec(s, cmd.timeout, container, claim, "4Gi");
+    if let Some((_, image)) = library {
+        pod["volumes"]
+            .as_array_mut()
+            .expect("pod volumes")
+            .push(json!({
+                "name": "environment", "image": {"reference": image, "pullPolicy": "IfNotPresent"}
+            }));
+    }
     job(s, name, run, step_label(cmd), cmd.timeout, pod)
 }
 
@@ -333,6 +388,7 @@ pub(crate) fn test_settings(work_root: &Path) -> JobSettings {
     JobSettings {
         namespace: "qed-verify".into(),
         image: "ghcr.io/stubbi/qed-verify@sha256:00".into(),
+        environment_images: BTreeMap::new(),
         runtime_class: "gvisor-qed".into(),
         pool: ("sciencehub.sh/pool".into(), "qed-lean".into()),
         priority_class: Some(crate::kube::DEFAULT_PRIORITY_CLASS.into()),
@@ -474,6 +530,45 @@ mod tests {
             "the image's own paths are not mounted"
         );
         assert!(find(STEP_OUT).is_none());
+    }
+
+    #[test]
+    fn a_step_mounts_only_its_pinned_environment_read_only() {
+        let mut s = settings();
+        let id = "v4.33.1-fc-9097e2f9";
+        let pin = format!("ghcr.io/stubbi/qed-env@sha256:{}", "a".repeat(64));
+        s.environment_images.insert(id.into(), pin.clone());
+        s.environment_images.insert(
+            "other".into(),
+            format!("ghcr.io/stubbi/qed-env@sha256:{}", "b".repeat(64)),
+        );
+        let dir = s.work_root.join("qed-run-1");
+        let mut cmd = build_cmd(&dir);
+        let env = crate::config::environment_root(id);
+        cmd.ro.push(env.join(".lake/build/lib/lean"));
+        let j = serde_json::to_value(step_job(&s, "n", "1", "c", &dir, 1, &cmd).unwrap()).unwrap();
+        let pod = &j["spec"]["template"]["spec"];
+        assert_eq!(
+            pod["volumes"].as_array().unwrap().last().unwrap()["image"]["reference"],
+            pin
+        );
+        let m = pod["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "environment")
+            .unwrap();
+        assert_eq!(m["mountPath"], env.to_str().unwrap());
+        assert_eq!(m["subPath"], format!("opt/env/{id}"));
+        assert_eq!(m["readOnly"], true);
+        cmd.ro.push(PathBuf::from("/opt/env/other/lib"));
+        assert!(step_job(&s, "n", "1", "c", &dir, 1, &cmd).is_err());
+        cmd.ro.pop();
+        cmd.rw.push(env.join("bad"));
+        assert!(step_job(&s, "n", "1", "c", &dir, 1, &cmd).is_err());
+        cmd.rw.pop();
+        cmd.ro.push(PathBuf::from("/opt/env/not-admitted/lib"));
+        assert!(step_job(&s, "n", "1", "c", &dir, 1, &cmd).is_err());
     }
 
     #[test]
