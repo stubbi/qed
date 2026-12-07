@@ -3,7 +3,7 @@
 #
 # Puts every entry of the library directories DIR... (relative to ROOT, in Lake's order) into
 # ROOT/lib/lean as hard links, so that LEAN_PATH needs one directory for the whole library
-# (docs/decisions/0030-one-library-directory.md). Lean v4.33.1 probes every LEAN_PATH entry before
+# (docs/decisions/0032-one-library-directory.md). Lean v4.33.1 probes every LEAN_PATH entry before
 # the one that holds a module's root, for each module it imports.
 #
 # A module's root is the part of a top-level name before its first dot: `Mathlib` for the directory

@@ -70,7 +70,7 @@ MERGE = ROOT / "deploy/environments/merge-libraries.sh"
 
 
 class OneLibraryDirectoryTests(unittest.TestCase):
-    """ADR 0030: the library is one directory on LEAN_PATH, and no module root is in two places."""
+    """ADR 0032: the library is one directory on LEAN_PATH, and no module root is in two places."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

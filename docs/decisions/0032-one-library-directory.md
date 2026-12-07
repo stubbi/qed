@@ -1,4 +1,4 @@
-# 0030: A library is one directory on LEAN_PATH
+# 0032: A library is one directory on LEAN_PATH
 
 Status: proposed, 7 Dec 2026. Takes effect when the library image is rebuilt from this recipe and
 stubbi/cloud pins the new digest. Measured with the harness in `scripts/bench/gvisor-imports`

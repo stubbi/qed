@@ -157,7 +157,7 @@ The counted kernels of the module-replay profile read compiled modules, so the r
 environment's packages the run links, then the run's own libraries: the project's build and each
 fetched package's build. Lean takes a module root from the first directory that has it, so a run
 cannot put its copy of an environment module in front of the environment's. A library image has one
-library directory, `lib/lean`, which holds every package's modules as hard links (ADR 0030). The
+library directory, `lib/lean`, which holds every package's modules as hard links (ADR 0032). The
 worker refuses an environment in which a module root is in two of its directories, the toolchain's
 included (`Environment::check_one_dir_per_root`), so the order of the environment's directories
 does not change the file a name resolves to. After the build the
