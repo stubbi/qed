@@ -172,6 +172,7 @@ impl Environment {
                 )
             })?);
         }
+        env.check_one_dir_per_root()?;
         let mut files = vec![env.lean(), env.exporter.clone()];
         if env
             .kernels
@@ -218,18 +219,48 @@ impl Environment {
         v
     }
 
-    /// `LEAN_PATH` for a run: the environment's libraries, then `env_libs` (its packages a project
-    /// links), then the run's own libraries. Lean takes a module root from the first directory that
-    /// has it, so with the environment first a run can never put its copy in place of one of the
-    /// environment's modules; [`Environment::module_roots`] faults a run that tries.
+    /// `LEAN_PATH` for a run: the environment's library, then the toolchain's, then `env_libs`
+    /// (its packages a project links), then the run's own libraries. Lean takes a module root from
+    /// the first directory that has it, so with the environment first a run can never put its copy
+    /// in place of one of the environment's modules; [`Environment::module_roots`] faults a run
+    /// that tries. Lean v4.33.1 tries every directory before the one with a module's root, for each
+    /// module, and a library closure has more of the library's modules than of the toolchain's, so
+    /// the library goes first (ADR 0029). Each root is in one of the environment's directories
+    /// ([`Environment::check_one_dir_per_root`]), so this order resolves every name to the file the
+    /// toolchain-first order did.
     pub fn lean_path(&self, env_libs: &[PathBuf], run: &[PathBuf]) -> String {
-        self.library_dirs()
+        self.lean_path
             .iter()
+            .chain(std::iter::once(&self.toolchain_dir.join("lib/lean")))
             .chain(env_libs)
             .chain(run)
             .map(|p| p.display().to_string())
             .collect::<Vec<_>>()
             .join(":")
+    }
+
+    /// Fails when a module root is in two of the environment's own library directories, the
+    /// toolchain's included (ADR 0029). Lean resolves a module by its root alone
+    /// (`SearchPath.findWithExt`): the first directory with a directory `<root>` or a file
+    /// `<root>.olean` gives the path. With every root in one directory, no order of these
+    /// directories changes the file a module name resolves to.
+    pub fn check_one_dir_per_root(&self) -> anyhow::Result<()> {
+        let mut owner: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for dir in self.library_dirs() {
+            for root in roots_in(&dir)? {
+                if let Some(first) = owner.get(&root) {
+                    anyhow::bail!(
+                        "environment {}: module root {root} is in {} and in {}; each root must be \
+                         in one library directory",
+                        self.id,
+                        first.display(),
+                        dir.display()
+                    );
+                }
+                owner.insert(root, dir.clone());
+            }
+        }
+        Ok(())
     }
 
     /// The kernel profile of a library environment built on this core profile (ADR 0021). Each
@@ -283,23 +314,7 @@ impl Environment {
         let mut out: BTreeSet<String> = CORE_ROOTS.iter().map(|r| r.to_string()).collect();
         out.extend(self.roots.iter().cloned());
         for dir in self.library_dirs().iter().chain(env_libs) {
-            let entries = std::fs::read_dir(dir)
-                .with_context(|| format!("list module roots in {}", dir.display()))?;
-            for e in entries {
-                let e = e.with_context(|| format!("read module root in {}", dir.display()))?;
-                let name = e.file_name().to_string_lossy().to_string();
-                let is_dir = e
-                    .file_type()
-                    .with_context(|| format!("inspect module root {}", e.path().display()))?
-                    .is_dir();
-                if let Some((root, ext)) = name.split_once('.') {
-                    if !is_dir && ext.starts_with("olean") && !root.is_empty() {
-                        out.insert(root.to_string());
-                    }
-                } else if is_dir {
-                    out.insert(name);
-                }
-            }
+            out.extend(roots_in(dir)?);
         }
         Ok(out)
     }
@@ -339,6 +354,30 @@ impl Environment {
             .iter()
             .any(|r| module == r || module.starts_with(&format!("{r}.")))
     }
+}
+
+/// The module roots at the top of a library directory: the name of each directory, and of each
+/// file `<root>.olean…`.
+fn roots_in(dir: &Path) -> anyhow::Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    let entries = std::fs::read_dir(dir)
+        .with_context(|| format!("list module roots in {}", dir.display()))?;
+    for e in entries {
+        let e = e.with_context(|| format!("read module root in {}", dir.display()))?;
+        let name = e.file_name().to_string_lossy().to_string();
+        let is_dir = e
+            .file_type()
+            .with_context(|| format!("inspect module root {}", e.path().display()))?
+            .is_dir();
+        if let Some((root, ext)) = name.split_once('.') {
+            if !is_dir && ext.starts_with("olean") && !root.is_empty() {
+                out.insert(root.to_string());
+            }
+        } else if is_dir {
+            out.insert(name);
+        }
+    }
+    Ok(out)
 }
 
 /// The reference table of a toolchain: name to local hash ([`crate::export::Export::local_hash`])
@@ -634,12 +673,64 @@ mod tests {
         assert_eq!(seen, 2, "the two core environments");
     }
 
+    /// ADR 0029: the library's one directory holds most of an import closure's modules, so it is
+    /// tried first; the run's own libraries come after everything the environment has.
     #[test]
-    fn the_environment_comes_first_on_the_module_path() {
-        let e = env_at(Path::new("/tc"), vec![PathBuf::from("/env/mathlib")]);
+    fn the_library_comes_first_then_the_toolchain_then_the_run() {
+        let e = env_at(Path::new("/tc"), vec![PathBuf::from("/env/lib/lean")]);
         assert_eq!(
             e.lean_path(&[PathBuf::from("/env/pkg")], &[PathBuf::from("/run/lib")]),
-            "/tc/lib/lean:/env/mathlib:/env/pkg:/run/lib"
+            "/env/lib/lean:/tc/lib/lean:/env/pkg:/run/lib"
+        );
+        let core = env_at(Path::new("/tc"), vec![]);
+        assert_eq!(core.lean_path(&[], &[]), "/tc/lib/lean");
+    }
+
+    /// ADR 0029: with each root in one directory, the order of `LEAN_PATH` cannot change the file a
+    /// module name resolves to.
+    #[test]
+    fn a_module_root_is_in_one_library_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let tc = t.path().join("tc");
+        std::fs::create_dir_all(tc.join("lib/lean/Init")).unwrap();
+        std::fs::write(tc.join("lib/lean/Lean.olean"), b"").unwrap();
+        let lib = |name: &str, entries: &[&str]| {
+            let d = t.path().join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            for e in entries {
+                if let Some(dir) = e.strip_suffix('/') {
+                    std::fs::create_dir_all(d.join(dir)).unwrap();
+                } else {
+                    std::fs::write(d.join(e), b"").unwrap();
+                }
+            }
+            d
+        };
+        let merged = lib(
+            "merged",
+            &["Mathlib/", "Mathlib.olean", "Aesop.olean.server"],
+        );
+        assert!(
+            env_at(&tc, vec![merged.clone()])
+                .check_one_dir_per_root()
+                .is_ok()
+        );
+        for (name, entries) in [
+            ("again-dir", &["Mathlib/"][..]),
+            ("again-file", &["Aesop.olean"][..]),
+            ("toolchain-dir", &["Init/"][..]),
+            ("toolchain-file", &["Lean.olean.private"][..]),
+        ] {
+            let other = lib(name, entries);
+            let e = env_at(&tc, vec![merged.clone(), other]);
+            let err = e.check_one_dir_per_root().unwrap_err().to_string();
+            assert!(err.contains("is in"), "{name}: {err}");
+        }
+        let unrelated = lib("unrelated", &["Mathlib.ilean", "libMathlib.a"]);
+        assert!(
+            env_at(&tc, vec![merged, unrelated])
+                .check_one_dir_per_root()
+                .is_ok()
         );
     }
 

@@ -344,6 +344,7 @@ impl Environments {
                 .as_ref()
                 .map(|p| library_dir(&root, p))
                 .transpose()?;
+            env.check_one_dir_per_root()?;
             env.read_only.push(root);
             env.packages = library.packages;
             env.roots = env.module_roots(&[])?.into_iter().collect();
@@ -471,7 +472,8 @@ mod tests {
         std::fs::create_dir_all(root.join("packages"))?;
         // The module-root scan uses the primary toolchain library as well.
         let tc = temp.path().join("lean");
-        std::fs::create_dir_all(tc.join("lib/lean"))?;
+        let tc_lib = tc.join("lib/lean");
+        std::fs::create_dir_all(&tc_lib)?;
         std::fs::write(root.join("lib/Example.olean"), b"fixture")?;
         let mut core: Environment = serde_json::from_str(core_json)?;
         core.toolchain_dir = tc;
@@ -511,6 +513,20 @@ mod tests {
         descriptor["lean_path"] = serde_json::json!(["../lean/lib/lean"]);
         std::fs::write(&p, serde_json::to_vec(&descriptor)?)?;
         assert!(envs.load_images_at(temp.path(), &pins).is_err());
+        // ADR 0029: a module root in two library directories, or the toolchain's, is refused.
+        for (dir, entry) in [("lib2", "Example"), ("lib3", "Init.olean")] {
+            std::fs::create_dir_all(root.join(dir))?;
+            if entry.ends_with(".olean") {
+                std::fs::create_dir_all(tc_lib.join("Init"))?;
+                std::fs::write(root.join(dir).join(entry), b"fixture")?;
+            } else {
+                std::fs::create_dir_all(root.join(dir).join(entry))?;
+            }
+            descriptor["lean_path"] = serde_json::json!(["lib", dir]);
+            std::fs::write(&p, serde_json::to_vec(&descriptor)?)?;
+            let err = envs.load_images_at(temp.path(), &pins).unwrap_err();
+            assert!(err.to_string().contains("is in"), "{err}");
+        }
         Ok(())
     }
 
