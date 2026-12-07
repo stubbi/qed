@@ -566,8 +566,10 @@ Measured on 2 shared vCPU:
 | `Lean` | 195,376 | 124 s CPU (4 min 36 s wall) | 178 s CPU (5 min 24 s wall) |
 
 The cost grows with the whole import closure, in every run. The core v4.33.1 environment uses
-`fresh` for both counted kernels. The Mathlib environment keeps module replay with the module check,
-because `fresh` would replay Mathlib in every run and was not measured there (ADR 0005, decision 6).
+`fresh` for both counted kernels. A library environment takes the same profile with both counted
+kernels in module replay, `v4.33-module-replay+v4.36-advisory`, with the module check (ADR 0021):
+`fresh` replays the library in every run, and on the Formal Conjectures library `leanchecker --fresh`
+alone ran for more than 22 minutes of a step's 30.
 
 ## Mathlib cache safety
 

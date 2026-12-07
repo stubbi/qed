@@ -288,7 +288,8 @@ impl Environments {
     }
 
     /// Load libraries from the same immutable volumes the step pods will
-    /// mount. Bind each to the current core profile for the same Lean build.
+    /// mount. Bind each to the current core profile for the same Lean build,
+    /// its fresh kernels in module replay (ADR 0021).
     pub(crate) fn load_images(&mut self, images: &BTreeMap<String, String>) -> anyhow::Result<()> {
         self.load_images_at(Path::new("/opt/env"), images)
     }
@@ -331,6 +332,7 @@ impl Environments {
                 "environment {id} was built with a different Lean build"
             );
             let mut env = core.clone();
+            (env.kernel_profile, env.kernels) = core.library_profile()?;
             env.id = id.clone();
             env.lean_path = library
                 .lean_path
@@ -412,6 +414,7 @@ impl Environments {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qed_verify::env::KernelInput;
 
     #[test]
     fn classes() {
@@ -445,6 +448,22 @@ mod tests {
 
     #[test]
     fn mounted_library_inherits_current_kernel_policy_and_exact_lean_build() -> anyhow::Result<()> {
+        for (core_json, library_profile) in [
+            (
+                include_str!("../../../deploy/verify/environments/env-v4.36.0-core.json"),
+                "v4.36-six",
+            ),
+            (
+                include_str!("../../../deploy/verify/environments/env-v4.33.1-core.json"),
+                "v4.33-module-replay+v4.36-advisory",
+            ),
+        ] {
+            mounted_library(core_json, library_profile)?;
+        }
+        Ok(())
+    }
+
+    fn mounted_library(core_json: &str, library_profile: &str) -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let id = "v4.36.0-library";
         let root = temp.path().join(id);
@@ -454,9 +473,7 @@ mod tests {
         let tc = temp.path().join("lean");
         std::fs::create_dir_all(tc.join("lib/lean"))?;
         std::fs::write(root.join("lib/Example.olean"), b"fixture")?;
-        let mut core: Environment = serde_json::from_str(include_str!(
-            "../../../deploy/verify/environments/env-v4.36.0-core.json"
-        ))?;
+        let mut core: Environment = serde_json::from_str(core_json)?;
         core.toolchain_dir = tc;
         let reference = Reference {
             toolchain: core.toolchain.clone(),
@@ -464,7 +481,7 @@ mod tests {
             export_sha256: "test".into(),
             constants: BTreeMap::new(),
         };
-        let profile = core.kernels.clone();
+        let (_, profile) = core.library_profile()?;
         let mut envs = Environments {
             by_id: BTreeMap::from([(core.id.clone(), (core.clone(), reference, "ref".into()))]),
         };
@@ -482,6 +499,8 @@ mod tests {
         envs.load_images_at(temp.path(), &pins)?;
         let (loaded, _, _) = &envs.by_id[id];
         assert_eq!(loaded.kernels, profile);
+        assert_eq!(loaded.kernel_profile, library_profile);
+        assert!(loaded.kernels.iter().all(|k| k.input != KernelInput::Fresh));
         assert_eq!(loaded.images["environment"], pins[id]);
         assert!(loaded.provides("Example"));
         envs.by_id.remove(id);

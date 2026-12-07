@@ -49,7 +49,8 @@ does not change the verifier.
 hash, pinned package revisions, ordered library directories and an optional packages directory.
 Paths are relative to the image's environment directory; the worker resolves them within the
 immutable image volume. The library's OCI digest binds all its bytes. The worker combines this
-metadata with the **current** verified core profile for that same Lean Git hash, and records
+metadata with the **current** verified core profile for that same Lean Git hash, its `fresh`
+kernels in module replay (ADR 0021), and records
 both verifier and library image digests in the attestation. Metadata from an older library image
 cannot override the current kernel profile, reference table or executable paths.
 
