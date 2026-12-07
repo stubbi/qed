@@ -49,7 +49,7 @@ done < /tmp/qed-library-paths
 [ -n "$dirs" ]
 # One directory for the whole library on LEAN_PATH: every package's modules as
 # hard links in lib/lean, each module root in one package and none of the
-# toolchain's (docs/decisions/0029-one-library-directory.md). The packages keep
+# toolchain's (docs/decisions/0030-one-library-directory.md). The packages keep
 # their own directories for projects that link them.
 # shellcheck disable=SC2086 # the paths are checked above to have no spaces
 /bin/sh "/recipe/merge-libraries.sh" "$ROOT" "$TOOLCHAIN_DIR/lib/lean" $dirs

@@ -513,7 +513,7 @@ mod tests {
         descriptor["lean_path"] = serde_json::json!(["../lean/lib/lean"]);
         std::fs::write(&p, serde_json::to_vec(&descriptor)?)?;
         assert!(envs.load_images_at(temp.path(), &pins).is_err());
-        // ADR 0029: a module root in two library directories, or the toolchain's, is refused.
+        // ADR 0030: a module root in two library directories, or the toolchain's, is refused.
         for (dir, entry) in [("lib2", "Example"), ("lib3", "Init.olean")] {
             std::fs::create_dir_all(root.join(dir))?;
             if entry.ends_with(".olean") {

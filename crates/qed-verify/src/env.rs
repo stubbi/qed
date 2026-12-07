@@ -225,7 +225,7 @@ impl Environment {
     /// in place of one of the environment's modules; [`Environment::module_roots`] faults a run
     /// that tries. Lean v4.33.1 tries every directory before the one with a module's root, for each
     /// module, and a library closure has more of the library's modules than of the toolchain's, so
-    /// the library goes first (ADR 0029). Each root is in one of the environment's directories
+    /// the library goes first (ADR 0030). Each root is in one of the environment's directories
     /// ([`Environment::check_one_dir_per_root`]), so this order resolves every name to the file the
     /// toolchain-first order did.
     pub fn lean_path(&self, env_libs: &[PathBuf], run: &[PathBuf]) -> String {
@@ -240,7 +240,7 @@ impl Environment {
     }
 
     /// Fails when a module root is in two of the environment's own library directories, the
-    /// toolchain's included (ADR 0029). Lean resolves a module by its root alone
+    /// toolchain's included (ADR 0030). Lean resolves a module by its root alone
     /// (`SearchPath.findWithExt`): the first directory with a directory `<root>` or a file
     /// `<root>.olean` gives the path. With every root in one directory, no order of these
     /// directories changes the file a module name resolves to.
@@ -673,7 +673,7 @@ mod tests {
         assert_eq!(seen, 2, "the two core environments");
     }
 
-    /// ADR 0029: the library's one directory holds most of an import closure's modules, so it is
+    /// ADR 0030: the library's one directory holds most of an import closure's modules, so it is
     /// tried first; the run's own libraries come after everything the environment has.
     #[test]
     fn the_library_comes_first_then_the_toolchain_then_the_run() {
@@ -686,7 +686,7 @@ mod tests {
         assert_eq!(core.lean_path(&[], &[]), "/tc/lib/lean");
     }
 
-    /// ADR 0029: with each root in one directory, the order of `LEAN_PATH` cannot change the file a
+    /// ADR 0030: with each root in one directory, the order of `LEAN_PATH` cannot change the file a
     /// module name resolves to.
     #[test]
     fn a_module_root_is_in_one_library_directory() {

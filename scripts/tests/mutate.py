@@ -26,14 +26,14 @@ FEWER = '\'["rust", "pipeline", "image (web)", "image (worker)"]\''
 
 # (what it weakens, file, text, replacement, test module that must fail)
 MUTATIONS = [
-    ("a module root in two library directories is merged (ADR 0029)", "deploy/environments/merge-libraries.sh",
+    ("a module root in two library directories is merged (ADR 0030)", "deploy/environments/merge-libraries.sh",
      'if grep -Fxq -- "$module_root" "$seen"; then', "if false; then", "test_library_recipe"),
-    ("a library takes a root of the toolchain (ADR 0029)", "deploy/environments/merge-libraries.sh",
+    ("a library takes a root of the toolchain (ADR 0030)", "deploy/environments/merge-libraries.sh",
      'if [ -e "$toolchain_lib/$module_root" ] || [ -e "$toolchain_lib/$module_root.olean" ]; then',
      "if false; then", "test_library_recipe"),
-    ("the merged library copies the packages' files (ADR 0029)", "deploy/environments/merge-libraries.sh",
+    ("the merged library copies the packages' files (ADR 0030)", "deploy/environments/merge-libraries.sh",
      'cp -al "$entry" "$out/$name"', 'cp -a "$entry" "$out/$name"', "test_library_recipe"),
-    ("the recipe puts every package directory on LEAN_PATH again (ADR 0029)",
+    ("the recipe puts every package directory on LEAN_PATH again (ADR 0030)",
      "deploy/environments/v4.33.1-fc-9097e2f9/build.sh",
      '"lean_path":["lib/lean"]', '"lean_path":["lib/lean","workspace/.lake/build/lib/lean"]', "test_library_recipe"),
     ("superseded main CI holds the queue", CI,
