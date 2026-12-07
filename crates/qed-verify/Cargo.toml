@@ -23,7 +23,8 @@ clap.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 libc.workspace = true
-qed-core.workspace = true
+# Without the database code (qed-core's feature `db`): docs/deployment.md, "Verifier inputs".
+qed-core = { path = "../qed-core", default-features = false }
 qed-source = { path = "../qed-source" }
 reqwest.workspace = true
 serde.workspace = true

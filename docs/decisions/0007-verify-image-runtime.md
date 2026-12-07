@@ -37,8 +37,9 @@ even one that changes only the site, every release would look like a new verifie
    kernels the environments name are there.
 3. The Images workflow publishes the verify image only when one of its own inputs changed since the
    last successful release: `VERIFY_PATHS` in `.github/workflows/images.yaml` (the workspace
-   manifests and lock file, `crates/qed-core`, `crates/qed-source`, `crates/qed-verify`,
-   `migrations`, `deploy/verify`, `deploy/lean`, `.dockerignore` and `scripts/build-image.sh`). `scripts/release-images.sh`
+   manifests and lock file, `crates/qed-core` without its database modules `db` and `read`,
+   `crates/qed-source`, `crates/qed-verify`, `deploy/verify`, `deploy/lean`, `.dockerignore` and
+   `scripts/build-image.sh`; docs/deployment.md, "Verifier inputs"). `scripts/release-images.sh`
    decides. With no successful release recorded, records it cannot read, or a recorded commit that
    is not an ancestor, it publishes the image. A run started by hand follows the same rule. The
    hand-off sends exactly the images the release published.

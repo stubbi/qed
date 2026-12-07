@@ -150,6 +150,23 @@ The verifier contains the supported Lean toolchains, kernels, and reference tabl
 QED publishes it after changes to its build inputs. Environment images and their
 dependencies are described in [ADR 0008](decisions/0008-environment-images.md).
 
+### Verifier inputs
+
+`VERIFY_PATHS`, in both `images.yaml` and `ci.yaml`, lists what the verify image is
+built from. Images publishes the verify image only when one of them changed since the
+last successful release. CI builds and smoke tests it only when one of them changed
+since a main ancestor whose CI passed every job. Otherwise the image is the one that
+ancestor tested.
+
+The site's database code is not an input. `qed-core` keeps it in the modules `db`
+and `read`, behind its default feature `db`, which also brings in sqlx and the
+migrations that `db` embeds. `qed-verify` depends on `qed-core` without default
+features, and the image builds `-p qed-verify` alone. A module that the verifier
+compiles therefore cannot use the database code: the verify image would not build.
+A change confined to `db`, `read` or `migrations` publishes web and worker and leaves
+the verifier as it is. `test_pipeline.py` checks that the left-out paths are exactly
+the modules behind the feature, and that both workflows list the same inputs.
+
 ## Actions minutes
 
 Use the CI results on the current head when marking a draft ready. Rebuild the

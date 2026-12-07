@@ -35,7 +35,6 @@ OWN_INPUTS = {
             "crates/qed-core/**",
             "crates/qed-source/**",
             "crates/qed-verify/**",
-            "migrations/**",
             "deploy/verify/**",
             "deploy/lean/**",
             ".dockerignore",
@@ -525,6 +524,47 @@ class Publishing(unittest.TestCase):
                     self.assertTrue(filtered_in(push, example), f"{name}: {path} does not start the workflow")
             for other in ("crates/**", "crates/qed-web/**", "crates/qed-worker/**", "web/**", "deploy/**"):
                 self.assertNotIn(other, paths, f"{name}: {other} is not an input of the image alone")
+
+    def test_the_verifier_inputs_leave_out_only_code_it_builds_without(self):
+        paths = self.workflow["env"]["VERIFY_PATHS"].split()
+        self.assertEqual(WORKFLOWS["ci.yaml"]["env"]["VERIFY_PATHS"], self.workflow["env"]["VERIFY_PATHS"],
+                         "CI and Images read the same verify inputs")
+        left_out = [p for p in paths if p.startswith("!crates/")]
+        modules = [re.fullmatch(r"!crates/qed-core/src/([a-z_]+)/\*\*", p) for p in left_out]
+        self.assertTrue(all(modules), left_out)
+        modules = {m.group(1) for m in modules}
+        self.assertEqual(modules, {"db", "read"})
+        # Each module left out compiles only with qed-core's feature `db`, which qed-verify does not
+        # turn on: a module the verifier builds cannot use them, or its image build fails.
+        lib = (ROOT / "crates/qed-core/src/lib.rs").read_text()
+        self.assertEqual(set(re.findall(r'#\[cfg\(feature = "db"\)\]\npub mod ([a-z_]+);', lib)), modules)
+        for module in modules:
+            self.assertEqual(len(re.findall(rf"^\s*(pub )?mod {module}\b", lib, re.M)), 1, module)
+        core = tomllib.loads((ROOT / "crates/qed-core/Cargo.toml").read_text())
+        self.assertEqual(core["features"]["db"], ["dep:sqlx"])
+        self.assertIn("db", core["features"]["default"])
+        self.assertTrue(core["dependencies"]["sqlx"]["optional"])
+        for feature, enables in core["features"].items():
+            if feature not in ("db", "default"):
+                self.assertNotIn("db", enables, feature)
+        verify = tomllib.loads((ROOT / "crates/qed-verify/Cargo.toml").read_text())
+        for section in ("dependencies", "build-dependencies"):
+            dependency = verify.get(section, {}).get("qed-core")
+            if dependency is not None:
+                self.assertIs(dependency.get("default-features"), False, section)
+                self.assertNotIn("db", dependency.get("features", []), section)
+                self.assertNotIn("workspace", dependency, "a workspace dependency keeps its default features")
+        source = tomllib.loads((ROOT / "crates/qed-source/Cargo.toml").read_text())
+        self.assertNotIn("qed-core", source.get("dependencies", {}))
+        # The image builds qed-verify alone, so no other crate unifies `db` into its qed-core.
+        dockerfile = (ROOT / "deploy/verify/Dockerfile").read_text()
+        builds = re.findall(r"cargo build [^;\n]*", dockerfile)
+        self.assertEqual(builds, ["cargo build --locked --release -p qed-verify"])
+        # The migrations leave the inputs because only the database code embeds them.
+        self.assertNotIn("migrations/**", paths)
+        for path in (ROOT / "crates/qed-core/src").rglob("*.rs"):
+            if "sqlx" in path.read_text():
+                self.assertIn(path.relative_to(ROOT / "crates/qed-core/src").parts[0], modules, path)
 
     def test_verifier_workspace_dependencies_are_covered_by_the_rebuild_filter(self):
         # Adding another dependency can change the image without triggering a rebuild.

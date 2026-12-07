@@ -6,6 +6,7 @@
 pub mod attestation;
 pub mod blob;
 pub mod canonical;
+#[cfg(feature = "db")]
 pub mod db;
 pub mod listing;
 pub mod log;
@@ -15,6 +16,7 @@ pub mod run;
 pub mod shutdown;
 pub mod witness;
 
+#[cfg(feature = "db")]
 pub mod read;
 
 pub mod build;
