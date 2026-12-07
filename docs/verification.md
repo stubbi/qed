@@ -98,11 +98,12 @@ wrong module therefore cannot make a pass for a statement it does not hold. What
 check is that the module is what the source file compiles to; ADR 0023 says what that link rests
 on.
 
-After a run, the worker records each challenge module the run built itself as a Kubernetes Job,
-in the transaction that records the verification, when every counted kernel step is `ok` and read the run's modules,
-`check:modules` passed, and the build wrote nothing besides `out.olean`. It stores the sealed file
-in the blob store first, after hashing it again. A run whose counted kernels read exports records
-nothing.
+After a run's verification is recorded and its job is done, the worker records each challenge
+module the run built itself as a Kubernetes Job, in a transaction of its own, when every counted
+kernel step is `ok` and read the run's modules, `check:modules` passed, and the build wrote
+nothing besides `out.olean`. It stores the sealed file in the blob store first; the file must hash
+to what the run sealed. The phase has 120 s and never delays the verdict. A run whose counted
+kernels read exports records nothing.
 
 ### A project at a commit
 

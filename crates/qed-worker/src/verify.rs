@@ -1,5 +1,6 @@
 //! Running one verify job: candidate → run → steps → sealed attestation → recorded verdict.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -9,7 +10,7 @@ use qed_core::db::registry::CandidateInput;
 use qed_core::db::{jobs, record, registry, runs};
 use qed_core::run::{StepKind, StepRecord};
 use qed_verify::pipeline::{self, Context, Observer, RunOutput};
-use qed_verify::reuse::{self, Stored};
+use qed_verify::reuse;
 use qed_verify::spec::Spec;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -259,9 +260,8 @@ async fn run_created(
     reference_sha256: &str,
     run_id: Uuid,
 ) -> anyhow::Result<()> {
-    let work = app.config.work_root.join(format!("qed-run-{run_id}"));
-    std::fs::create_dir_all(&work)?;
-    std::fs::set_permissions(&work, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    let work_dir = WorkDir::create(app.config.work_root.join(format!("qed-run-{run_id}")))?;
+    let work = work_dir.path().to_path_buf();
     // Renew the lease while the run goes on; if it is lost, nothing is written.
     let lost = Arc::new(AtomicBool::new(false));
     let hb = {
@@ -322,12 +322,6 @@ async fn run_created(
     };
     hb.abort();
     app.executor.finish(&work).await;
-    // The compiled modules a later run may reuse, from the run's directory before it goes.
-    let stored = match &out {
-        Ok(o) => reuse::store_built(app.blobs.as_ref(), &work, &o.attestation).await,
-        Err(_) => Vec::new(),
-    };
-    let _ = std::fs::remove_dir_all(&work);
     let out = out?;
     if lost.load(Ordering::SeqCst) {
         anyhow::bail!("the job's lease was lost during the run; another worker has it");
@@ -351,7 +345,6 @@ async fn run_created(
         &out.ancestry,
     )
     .await?;
-    let recorded_modules = record_modules(&mut tx, recorded.verification_id, att, &stored).await;
     let finished = if att.claim.result == qed_core::run::RunResult::Fault {
         jobs::retry_fault(&mut *tx, job.id, &app.config.worker_id, &att.claim.reason).await?
     } else {
@@ -367,42 +360,81 @@ async fn run_created(
     tx.commit().await?;
     crate::metrics::run_finished(att.claim.result.as_str(), started.elapsed().as_secs_f64());
     crate::modules::count_outcomes(att, module_registry.as_ref());
-    if recorded_modules > 0 {
+    tracing::info!(candidate = %external_id, run = %run_id, result = att.claim.result.as_str(), seq = recorded.log_entry.seq,
+        attestation = %att.attestation_sha256, "recorded");
+    // Only now, with the verdict recorded and the job done, the compiled modules a later run may
+    // reuse: storing them can neither delay the verdict nor cost the job its lease.
+    let n = record_reusable(app, &work, recorded.verification_id, att).await;
+    if n > 0 {
         let visibility = match module_registry.as_ref().and_then(DbModules::viewer) {
             Some(_) => "private",
             None => "public",
         };
-        crate::metrics::modules_recorded(visibility, recorded_modules);
+        crate::metrics::modules_recorded(visibility, n);
     }
-    tracing::info!(candidate = %external_id, run = %run_id, result = att.claim.result.as_str(), seq = recorded.log_entry.seq,
-        attestation = %att.attestation_sha256, "recorded");
     Ok(())
 }
 
-/// Record the modules a run built, in the transaction that records its verdict, inside a savepoint:
-/// a record that cannot be written is left out and never keeps the verdict from being recorded.
-async fn record_modules(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+/// The longest storing and recording a run's compiled modules may take, after its verdict is
+/// recorded. What is not done by then is left out: a later run builds those modules again.
+pub const REUSE_BUDGET: Duration = Duration::from_secs(120);
+
+/// A run's work directory, removed when the run is over, on every path out of it.
+struct WorkDir(PathBuf);
+
+impl WorkDir {
+    fn create(path: PathBuf) -> anyhow::Result<WorkDir> {
+        std::fs::create_dir_all(&path)?;
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        Ok(WorkDir(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Store the modules a run built and record them, in a transaction of their own, after the
+/// verification they come from is recorded, within [`REUSE_BUDGET`]. Returns how many were added;
+/// a failure is logged and adds none.
+async fn record_reusable(
+    app: &App,
+    work: &Path,
     verification: Uuid,
     att: &qed_core::attestation::Attestation,
-    stored: &[Stored],
 ) -> u64 {
-    if stored.is_empty() {
-        return 0;
-    }
-    let status = qed_core::module::status(att);
-    let modules = crate::modules::new_modules(stored);
-    let result = async {
-        let mut sp = sqlx::Connection::begin(&mut **tx).await?;
-        let n = qed_core::db::modules::record(&mut sp, verification, status, &modules).await?;
-        sp.commit().await?;
+    let result = tokio::time::timeout(REUSE_BUDGET, async {
+        let stored = reuse::store_built(app.blobs.as_ref(), work, att).await;
+        if stored.is_empty() {
+            return Ok(0);
+        }
+        let modules = crate::modules::new_modules(&stored);
+        let mut tx = app.pool.begin().await?;
+        let n = qed_core::db::modules::record(
+            &mut tx,
+            verification,
+            qed_core::module::status(att),
+            &modules,
+        )
+        .await?;
+        tx.commit().await?;
         Ok::<u64, anyhow::Error>(n)
-    }
+    })
     .await;
     match result {
-        Ok(n) => n,
-        Err(error) => {
+        Ok(Ok(n)) => n,
+        Ok(Err(error)) => {
             tracing::warn!(%verification, %error, "the run's compiled modules could not be recorded");
+            0
+        }
+        Err(_) => {
+            tracing::warn!(%verification, "storing the run's compiled modules took longer than {} s; left out", REUSE_BUDGET.as_secs());
             0
         }
     }

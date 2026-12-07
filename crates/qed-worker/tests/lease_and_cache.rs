@@ -1,0 +1,387 @@
+//! A run's verdict never waits for the module cache. A completed pair whose compiled modules take
+//! longer to store than the job's lease is recorded exactly once, while housekeeping releases
+//! expired leases throughout; the modules are stored and recorded after it. Needs
+//! `DATABASE_URL`; skipped without it.
+//!
+//! Shell scripts stand in for `lean`, `qed-export`, `qed-modcheck` and two counted module
+//! kernels, as in `qed-verify/tests/module_reuse.rs`, so the test runs without Lean.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use qed_core::blob::{BlobStore, LocalBlobStore};
+use qed_core::db::jobs;
+use qed_verify::env::{Environment, KernelInput, KernelSpec, Reference};
+use qed_verify::local::{Command, Outcome, Sandbox};
+use qed_verify::pipeline::{Executor, LocalExecutor};
+use qed_worker::app::App;
+use qed_worker::config::{Blobs, Config, Environments};
+use serde_json::json;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+async fn pool() -> Option<PgPool> {
+    let url = std::env::var("DATABASE_URL").ok()?;
+    let admin = qed_core::db::connect(&url, 2, 60_000)
+        .await
+        .expect("DATABASE_URL is set, so the database must answer");
+    qed_core::db::create_trgm(&admin).await.unwrap();
+    let schema = format!("t_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("create schema {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let pool = qed_core::db::connect(
+        &format!("{url}{sep}options=-csearch_path%3D{schema},public"),
+        8,
+        60_000,
+    )
+    .await
+    .unwrap();
+    qed_core::db::migrate(&pool).await.unwrap();
+    Some(pool)
+}
+
+const META: &str = r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"fake","version":"4.33.1"}}}"#;
+
+/// `QED.Statement.main : ∀ p : Prop, p → p`, as an axiom.
+const CHALLENGE: &str = r#"{"in":1,"str":{"pre":0,"str":"QED"}}
+{"in":2,"str":{"pre":1,"str":"Statement"}}
+{"in":3,"str":{"pre":2,"str":"main"}}
+{"in":4,"str":{"pre":0,"str":"p"}}
+{"in":5,"str":{"pre":0,"str":"h"}}
+{"ie":0,"sort":0}
+{"ie":1,"bvar":0}
+{"ie":2,"bvar":1}
+{"ie":3,"forallE":{"name":5,"type":1,"body":2,"binderInfo":"default"}}
+{"ie":4,"forallE":{"name":4,"type":0,"body":3,"binderInfo":"default"}}
+{"axiom":{"name":3,"levelParams":[],"type":4,"isUnsafe":false}}"#;
+
+/// `QED.solution : ∀ p : Prop, p → p := fun p h => h`.
+const SOLUTION: &str = r#"{"in":1,"str":{"pre":0,"str":"QED"}}
+{"in":2,"str":{"pre":1,"str":"solution"}}
+{"in":3,"str":{"pre":0,"str":"p"}}
+{"in":4,"str":{"pre":0,"str":"h"}}
+{"ie":0,"sort":0}
+{"ie":1,"bvar":0}
+{"ie":2,"bvar":1}
+{"ie":3,"forallE":{"name":4,"type":1,"body":2,"binderInfo":"default"}}
+{"ie":4,"forallE":{"name":3,"type":0,"body":3,"binderInfo":"default"}}
+{"ie":5,"lam":{"name":4,"type":1,"body":1,"binderInfo":"default"}}
+{"ie":6,"lam":{"name":3,"type":0,"body":5,"binderInfo":"default"}}
+{"thm":{"name":2,"levelParams":[],"type":4,"value":6,"all":[2]}}"#;
+
+const FIND: &str = r#"find_olean() {
+  rel=$(printf '%s' "$1" | tr . /).olean
+  old=$IFS; IFS=:
+  for d in $LEAN_PATH; do
+    if [ -f "$d/$rel" ]; then IFS=$old; printf '%s\n' "$d/$rel"; return 0; fi
+  done
+  IFS=$old; return 1
+}"#;
+
+fn script(path: &Path, body: &str) {
+    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+/// A fake toolchain under `root` and its environment.
+fn environment(root: &Path) -> (Environment, Reference) {
+    let tc = root.join("tc");
+    std::fs::create_dir_all(tc.join("bin")).unwrap();
+    std::fs::create_dir_all(tc.join("lib/lean")).unwrap();
+    std::fs::create_dir_all(root.join("tools")).unwrap();
+    std::fs::write(root.join("ch.ndjson"), format!("{META}\n{CHALLENGE}\n")).unwrap();
+    std::fs::write(root.join("sol.ndjson"), format!("{META}\n{SOLUTION}\n")).unwrap();
+    script(
+        &tc.join("bin/lean"),
+        "{ echo compiled; cat \"$5\"; } > \"$4\"",
+    );
+    let r = root.display();
+    script(
+        &root.join("tools/qed-export"),
+        &format!(
+            r#"while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --describe-out) describe="$2"; shift 2 ;;
+    --also) shift 2 ;;
+    *) last="$1"; shift ;;
+  esac
+done
+: > "$describe"
+if [ "$last" = QedSubmission ]; then cat {r}/sol.ndjson; else cat {r}/ch.ndjson; fi"#
+        ),
+    );
+    script(&root.join("tools/qed-modcheck"), "exit 0");
+    for k in ["kernel-a", "kernel-b"] {
+        script(
+            &root.join("tools").join(k),
+            &format!("{FIND}\nfind_olean \"$1\" > /dev/null"),
+        );
+    }
+    let kernel = |name: &str, own: bool| KernelSpec {
+        name: name.into(),
+        input: KernelInput::Module,
+        argv: vec![
+            root.join("tools").join(name).display().to_string(),
+            "{module}".into(),
+        ],
+        from: "fake".into(),
+        version: "1".into(),
+        counts: true,
+        note: String::new(),
+        toolchain_dir: None,
+        standard_axioms_only: false,
+        family: Some(name.into()),
+        own,
+    };
+    let env = Environment {
+        id: "v4.33.1-fake".into(),
+        toolchain: "leanprover/lean4:v4.33.1".into(),
+        toolchain_dir: tc,
+        lean_path: vec![],
+        read_only: vec![],
+        packages: BTreeMap::new(),
+        packages_dir: None,
+        roots: vec![],
+        exporter: root.join("tools/qed-export"),
+        module_check: Some(root.join("tools/qed-modcheck")),
+        reference: root.join("reference.json"),
+        kernel_profile: "fake-module-replay".into(),
+        kernels: vec![kernel("kernel-a", true), kernel("kernel-b", false)],
+        comparator: None,
+        images: BTreeMap::new(),
+        step_timeout_secs: 60,
+    };
+    let reference = Reference {
+        toolchain: env.toolchain.clone(),
+        lean_githash: "fake".into(),
+        export_sha256: String::new(),
+        constants: BTreeMap::new(),
+    };
+    (env, reference)
+}
+
+/// The local executor, recorded as the Kubernetes executor's Jobs are, whose builds QED records.
+struct AsJobs(LocalExecutor);
+
+#[async_trait::async_trait]
+impl Executor for AsJobs {
+    async fn run(
+        &self,
+        cmd: Command,
+        log: tokio::sync::mpsc::Sender<Vec<u8>>,
+    ) -> anyhow::Result<Outcome> {
+        self.0.run(cmd, log).await
+    }
+    fn sandbox(&self) -> String {
+        "job:fake".into()
+    }
+    fn image(&self) -> String {
+        self.0.image()
+    }
+    fn host(&self) -> String {
+        self.0.host()
+    }
+}
+
+/// A blob store whose module uploads (`put_file`) each take `delay`.
+struct SlowUploads {
+    inner: LocalBlobStore,
+    delay: Duration,
+    uploads: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for SlowUploads {
+    async fn put(&self, bytes: Vec<u8>) -> anyhow::Result<String> {
+        self.inner.put(bytes).await
+    }
+    async fn get(&self, sha256: &str) -> anyhow::Result<Vec<u8>> {
+        self.inner.get(sha256).await
+    }
+    async fn exists(&self, sha256: &str) -> anyhow::Result<bool> {
+        self.inner.exists(sha256).await
+    }
+    async fn put_file(&self, path: &Path) -> anyhow::Result<String> {
+        tokio::time::sleep(self.delay).await;
+        self.uploads.fetch_add(1, Ordering::SeqCst);
+        self.inner.put_file(path).await
+    }
+}
+
+fn config(work_root: PathBuf, blobs: PathBuf, lease_secs: i64) -> Config {
+    Config {
+        database_url: String::new(),
+        worker_id: "worker-test".into(),
+        environments_dir: PathBuf::new(),
+        environment_images: BTreeMap::new(),
+        default_environment: None,
+        projects: vec![],
+        sweep_sample_secs: 86_400,
+        sweep_sample_size: 20,
+        blobs: Blobs::Local(blobs),
+        log_key: None,
+        rekor: None,
+        executor: "local".into(),
+        sandbox: "none".into(),
+        work_root,
+        classes: BTreeMap::from([("M".to_string(), 1)]),
+        lease_secs,
+        shutdown_grace_secs: 1,
+        head_interval_secs: 3_600,
+        http_addr: None,
+        metrics_addr: None,
+        keep_exports_up_to: 0,
+        pisa_url: None,
+        namespace: "qed".into(),
+        verify_image: String::new(),
+        runtime_class: String::new(),
+    }
+}
+
+fn file(module: &str, text: &str) -> serde_json::Value {
+    json!({"module": module, "path": format!("{module}.lean"), "text": text})
+}
+
+#[tokio::test]
+async fn a_slow_module_cache_never_costs_a_completed_run_its_verdict() {
+    let Some(pool) = pool().await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let dir = tempfile::Builder::new()
+        .prefix("qed-lease-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let root = dir.path();
+    let (env, reference) = environment(root);
+    let lease_secs = 2;
+    // Two challenge modules, each upload slower than the whole lease.
+    let blobs = Arc::new(SlowUploads {
+        inner: LocalBlobStore::new(root.join("blobs")),
+        delay: Duration::from_millis(2_500),
+        uploads: AtomicUsize::new(0),
+    });
+    std::fs::create_dir_all(root.join("work")).unwrap();
+    let app = App {
+        pool: pool.clone(),
+        config: config(root.join("work"), root.join("blobs"), lease_secs),
+        environments: Environments {
+            by_id: BTreeMap::from([(env.id.clone(), (env.clone(), reference, "fake".into()))]),
+        },
+        executor: Arc::new(AsJobs(LocalExecutor::new(Sandbox::None))),
+        kube: None,
+        blobs: blobs.clone(),
+        signer: None,
+        rekor: None,
+    };
+
+    let spec = json!({"kind": "pair", "source": "s", "external_id": "pair", "origin": null,
+        "challenge": [file("QedDefs", "-- definitions\n"),
+                      file("QedStatement", "import QedDefs\n-- statement: A\n")],
+        "solution": file("QedSubmission", "import QedStatement\n-- proves: A\n"),
+        "target": "QED.Statement.main", "target_module": "QedStatement",
+        "candidates": ["QED.solution"], "style": "statement", "theorem_names": []});
+    sqlx::query("insert into sources (id, name, kind) values ('s', 's', 'library')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let candidate: Uuid = sqlx::query_scalar(
+        "insert into candidates (source_id, external_id, kind, payload, state)
+         values ('s', 'pair', 'pair', $1, 'queued') returning id",
+    )
+    .bind(json!({"spec": spec}))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("insert into jobs (kind, payload) values ('verify', $1)")
+        .bind(json!({"candidate": candidate.to_string(), "environment": env.id}))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let job = jobs::claim(
+        &pool,
+        &app.config.worker_id,
+        &["verify".to_string()],
+        &["M".to_string()],
+        lease_secs,
+    )
+    .await
+    .unwrap()
+    .expect("the job");
+
+    // Housekeeping releases expired leases all the while, as the worker's loop does.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let released = Arc::new(AtomicUsize::new(0));
+    let housekeeping = {
+        let (pool, stop, released) = (pool.clone(), stop.clone(), released.clone());
+        tokio::spawn(async move {
+            while !stop.load(Ordering::SeqCst) {
+                if let Ok(n) = jobs::release_expired(&pool).await {
+                    released.fetch_add(n as usize, Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+    };
+    let result = qed_worker::verify::run(&app, &job).await;
+    stop.store(true, Ordering::SeqCst);
+    housekeeping.await.unwrap();
+    result.expect("the run is recorded");
+
+    let count = |sql: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(sql)
+                .bind(candidate)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(released.load(Ordering::SeqCst), 0, "no lease ran out");
+    assert_eq!(
+        count("select count(*) from verifications where candidate_id = $1 and result = 'pass'")
+            .await,
+        1,
+        "the verdict is recorded exactly once"
+    );
+    assert_eq!(
+        count("select count(*) from log_entries l join verifications v on v.id = l.verification_id where v.candidate_id = $1").await,
+        1
+    );
+    assert_eq!(
+        count("select count(*) from runs where candidate_id = $1 and state = 'finished'").await,
+        1
+    );
+    assert_eq!(
+        count("select count(*) from runs where candidate_id = $1 and state <> 'finished'").await,
+        0,
+        "no run abandoned"
+    );
+    let (state, attempts): (String, i32) =
+        sqlx::query_as("select state, attempts from jobs where id = $1")
+            .bind(job.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((state.as_str(), attempts), ("done", 1));
+    assert_eq!(blobs.uploads.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        count("select count(*) from module_records m join verifications v on v.id = m.verification_id where v.candidate_id = $1").await,
+        2,
+        "the modules are recorded after the verdict"
+    );
+    assert!(
+        std::fs::read_dir(root.join("work"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "the run's directory is gone"
+    );
+}

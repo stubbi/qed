@@ -94,8 +94,8 @@ from (`db::roles`).
 
 ### 3. When a module is recorded
 
-After a run, in the transaction that records its verification, the worker records each challenge
-module that `qed_core::module::recordable` allows:
+After a run's verification is recorded and its job is done, the worker stores and records each
+challenge module that `qed_core::module::recordable` allows, in a transaction of its own:
 
 - the run is QED's own (`runner: qed`) and its seal holds;
 - every counted kernel step is `ok` and read the run's compiled modules (`input` `module` or
@@ -111,13 +111,19 @@ module that `qed_core::module::recordable` allows:
 The run's overall result does not matter: a pair can fail on its solution after its kernels
 accepted the statement modules. The record says the run's result beside it.
 
-Recording goes through a savepoint. A record that cannot be written is left out and never keeps
-the verdict from being recorded.
+Storing and recording come after the verdict, so the module cache can neither delay it nor cost
+the job its lease: an upload slower than the lease would otherwise let housekeeping release the
+job and abandon a completed run (test `a_slow_module_cache_never_costs_a_completed_run_its_verdict`
+in `qed-worker`). The whole phase has 120 s; what is not done by then is left out, and a failure
+is logged and records nothing. A worker that stops between the two leaves a verdict without its
+module records, which costs a later run a build and nothing else. The run's directory stays until
+the phase ends and is removed on every path.
 
 ### 4. One lookup for everyone
 
 `qed_core::db::modules::find` answers every lookup: a key, or the inputs (with or without
-`lean_sha256` and `environment_image`). It returns a public record first, else the viewer's own private one.
+`lean_sha256` and `environment_image`). It returns a public record first, else the viewer's own
+private one.
 
 - REST: `GET /api/v1/modules/{key}`, `POST /api/v1/modules/find` and
   `GET /api/v1/modules/{key}/compiled`. A record gives its status, the date of the run behind it,
@@ -157,20 +163,20 @@ API answer and the theorem page and record say "reused from" the earlier attesta
 
 ## Threat model
 
-**A poisoned or wrong record.** Only the worker writes records, from its own runs, in the
-transaction of the verification they come from, and nobody but the database owner changes them.
+**A poisoned or wrong record.** Only the worker writes records, from its own runs, after the
+verification they come from is recorded, and nobody but the database owner changes them.
 A reusing run checks the record against the earlier sealed attestation and the bytes against
 their SHA-256 (tests `a_record_its_attestation_does_not_back_is_refused` and
 `a_record_whose_module_is_missing_is_refused`).
 
 **What the kernels and the statement hash catch.** Say a record names a wrong compiled module and
-passes the checks above, because a database writer forged a matching attestation (a seal is a
-digest anyone can recompute, with no signature). The kernels replay that module, so every declaration in it is
-well typed on its imports. The statement QED lists, and its `statement_sha256`, come from this
+passes the checks above, because a database writer forged a matching attestation (a seal is a digest
+anyone can recompute, with no signature). The kernels replay that module, so every declaration in it
+is well typed on its imports. The statement QED lists, and its `statement_sha256`, come from this
 run's export of that same module, and the solution must prove exactly that statement. So the run
 cannot pass for a statement the module does not hold: a solution of the source's statement is
-rejected as a statement mismatch, and a solution of the module's statement passes as a proof of
-the module's statement (test `a_wrong_module_cannot_pass_for_a_statement_it_does_not_hold`).
+rejected as a statement mismatch, and a solution of the module's statement passes as a proof of the
+module's statement (test `a_wrong_module_cannot_pass_for_a_statement_it_does_not_hold`).
 
 What they do not catch is the link from the source file to the module: that the module is what
 the file whose SHA-256 the run's inputs list compiles to. With a forged record, a theorem page
@@ -196,20 +202,19 @@ of runs at once (`QED_CLASSES`), and a lookup is one index read.
 
 **Size and abuse.** A record's compiled module is 1 byte to 64 MiB, its name at most 512 bytes and
 its imports at most 64, each checked in the code and by the table. A key lookup reads one index
-(test `a_lookup_by_key_uses_its_index`). `POST /api/v1/modules/find` counts against the read
-limit, as reads do. A download streams from the blob store, checked against the SHA-256 as it
-goes, with at most two chunks held ahead of the client (test
-`a_download_streams_with_bounded_memory`). Each chunk of an object in the bucket is a ranged read
-of at most 256 KiB, made when the client asks for it, so no storage request waits on a slow
-client. A download is never compressed and `HEAD` reads nothing. A web process sends at most 16
-at once, at most 2 to one client address, and a download that goes 60 seconds without its client
-taking a chunk, or runs for 15 minutes, stops counting at once and ends with an error when next
-read (test `downloads_are_bounded_and_a_stalled_one_frees_its_slot`). Stalled downloads whose
-connections stay open are bounded too: at 32 of them, new downloads wait. A reusing run reads the
-module the same way, a chunk at a time. No request writes a record: a record is what QED's own sandboxed build made
-from a source someone submitted, so a submitter can only reach the key of the same source. A
-statement file whose code makes its build differ from run to run is compiled once, and later runs
-use that compiled module.
+(test `a_lookup_by_key_uses_its_index`). `POST /api/v1/modules/find` counts against the read limit,
+as reads do. A download streams from the blob store, checked against the SHA-256 as it goes, with at
+most two chunks held ahead of the client (test `a_download_streams_with_bounded_memory`). Each chunk
+of an object in the bucket is a ranged read of at most 256 KiB, made when the client asks for it, so
+no storage request waits on a slow client. A download is never compressed and `HEAD` reads nothing.
+A web process sends at most 16 at once, at most 2 to one client address, and a download that goes 60
+seconds without its client taking a chunk, or runs for 15 minutes, stops counting at once and ends
+with an error when next read (test `downloads_are_bounded_and_a_stalled_one_frees_its_slot`).
+Stalled downloads whose connections stay open are bounded too: at 32 of them, new downloads wait. A
+reusing run reads the module the same way, a chunk at a time. No request writes a record: a record
+is what QED's own sandboxed build made from a source someone submitted, so a submitter can only
+reach the key of the same source. A statement file whose code makes its build differ from run to run
+is compiled once, and later runs use that compiled module.
 
 ## Consequences
 

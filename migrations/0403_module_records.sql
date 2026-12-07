@@ -2,8 +2,8 @@
 -- replayed, found by a key over what went into the build (docs/decisions/0023-reusable-modules.md).
 -- Additive: one new table. The compiled bytes are in the blob store under compiled_sha256.
 --
--- A row is evidence derived from a sealed verification: the worker appends it in the transaction
--- that records the verification, and nobody but the owner changes or removes it.
+-- A row is evidence derived from a sealed verification: the worker appends it once the
+-- verification is recorded, and nobody but the owner changes or removes it.
 create table module_records (
     key                 text not null check (key ~ '^[0-9a-f]{64}$'),
     environment_id      text not null references environments(id),

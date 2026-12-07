@@ -136,7 +136,7 @@ pub struct NewModule {
     pub step: String,
 }
 
-/// Record the modules a run built, in the transaction that records its verification. The record
+/// Record the modules a run built, once its verification is recorded. The record
 /// takes the verification's visibility, and a private one the owner of its candidate. A key that
 /// already has a record the same reader sees keeps the first one. Returns how many were added.
 pub async fn record(
