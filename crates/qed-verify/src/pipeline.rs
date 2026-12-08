@@ -1716,8 +1716,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                             format!(
                                 "{} compiled to {compiled} ({} bytes) in verification {} \
                                  (attestation {from}), whose counted kernels accepted it.\n\
-                                 This run checks it again: the export, the module check and the \
-                                 kernels read this module.\n",
+                                 Later checks use the reused module if they run. See their separate results.\n",
                                 f.module, found.compiled_bytes, found.verification_id
                             )
                             .as_bytes(),

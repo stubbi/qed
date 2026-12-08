@@ -117,10 +117,14 @@ the job its lease: an upload slower than the lease would otherwise let housekeep
 job and abandon a completed run (test `a_slow_module_cache_never_costs_a_completed_run_its_verdict`
 in `qed-worker`). Each module is recorded once its own upload is done. The whole phase has
 `QED_MODULE_CACHE_SECS` (120 s): the modules recorded by then stay, and the rest are left out
-(test `the_module_cache_budget_keeps_what_it_recorded_and_leaves_out_the_rest`). A failure is
-logged and records nothing for its module. A worker that stops between the verdict and a record
-leaves the verdict without that record, which costs a later run a build and nothing else. The
-run's directory stays until the phase ends and is removed on every path.
+(test `the_module_cache_budget_keeps_what_it_recorded_and_leaves_out_the_rest`). The remaining
+budget bounds uploads, database acquisition and statements (test
+`the_module_cache_budget_bounds_database_recording`). The worker waits for any transaction to
+commit or roll back before returning its connection. A failed insert is logged and records
+nothing for its module. A failed or timed-out rebuild comparison does not change the record
+count. A worker that stops between the verdict and a record leaves the verdict without that
+record, which costs a later run a build and nothing else. The run's directory stays until the
+phase ends and is removed on every path.
 
 A module built again under a key that already has a record is compared with it. Other bytes mean a
 build that is not reproducible or a record that is wrong; the worker logs it and counts it in

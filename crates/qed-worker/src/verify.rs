@@ -13,7 +13,8 @@ use qed_verify::pipeline::{self, Context, Observer, RunOutput};
 use qed_verify::reuse;
 use qed_verify::spec::Spec;
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{Acquire, PgPool, Postgres, Transaction};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::app::App;
@@ -407,10 +408,10 @@ impl Drop for WorkDir {
 
 /// Store each module a run built and record it, one module at a time, each in a transaction of
 /// its own, after the verification they come from is recorded. Storing takes at most
-/// `QED_MODULE_CACHE_SECS` in all; what is recorded by then stays, and the rest is left out. Only
-/// the uploads are timed: a transaction is never dropped part way, since sqlx can hand such a
-/// connection back to the pool inside its transaction. Returns how many records were added; a
-/// failure is logged and adds none.
+/// `QED_MODULE_CACHE_SECS` in all; what is recorded by then stays, and the rest is left out. Uploads
+/// and connection acquisition use the remaining budget. PostgreSQL bounds the insert and commit
+/// with transaction-local statement timeouts, and the worker waits for transaction cleanup.
+/// Returns how many records were added; a failed insert is logged and adds none.
 async fn record_reusable(
     app: &App,
     work: &Path,
@@ -418,11 +419,11 @@ async fn record_reusable(
     att: &qed_core::attestation::Attestation,
 ) -> u64 {
     let budget = Duration::from_secs(app.config.module_cache_secs);
-    let deadline = tokio::time::Instant::now() + budget;
+    let deadline = Instant::now() + budget;
     let status = qed_core::module::status(att);
     let mut added = 0;
     for built in reuse::recordable_files(work, att) {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             tracing::warn!(%verification, recorded = added, "storing the run's compiled modules took longer than {} s; the rest are left out", budget.as_secs());
             break;
@@ -432,7 +433,7 @@ async fn record_reusable(
         let Some(stored) = reuse::store(app.blobs.as_ref(), built, timeout).await else {
             continue;
         };
-        match record_one(app, verification, status, &stored).await {
+        match record_one(app, verification, status, &stored, deadline).await {
             Ok(n) => added += n,
             Err(error) => {
                 tracing::warn!(%verification, module, %error, "a compiled module could not be recorded");
@@ -450,13 +451,51 @@ async fn record_one(
     verification: Uuid,
     status: &str,
     stored: &reuse::Stored,
+    deadline: Instant,
 ) -> anyhow::Result<u64> {
     let modules = crate::modules::new_modules(std::slice::from_ref(stored));
-    let mut tx = app.pool.begin().await?;
-    let n = qed_core::db::modules::record(&mut tx, verification, status, &modules).await?;
-    tx.commit().await?;
+    // Bound acquisition separately: never drop a BEGIN, INSERT, COMMIT or ROLLBACK future to
+    // enforce the deadline, since sqlx can return a connection with its transaction still open.
+    let mut conn = tokio::time::timeout_at(deadline, app.pool.acquire()).await??;
+    anyhow::ensure!(Instant::now() < deadline, "module cache budget elapsed");
+    let mut tx = conn.begin().await?;
+    let result: anyhow::Result<u64> = async {
+        cache_statement_timeout(&mut tx, deadline).await?;
+        let n = qed_core::db::modules::record(&mut tx, verification, status, &modules).await?;
+        cache_statement_timeout(&mut tx, deadline).await?;
+        Ok(n)
+    }
+    .await;
+    let n = match result {
+        Ok(n) => {
+            tx.commit().await?;
+            n
+        }
+        Err(e) => {
+            tx.rollback().await?;
+            return Err(e);
+        }
+    };
+    drop(conn);
     let m = &stored.module;
-    let others = qed_core::db::modules::other_builds(&app.pool, &m.key, &m.compiled_sha256).await?;
+    // Rebuild diagnostics are optional. A committed row counts even when the diagnostic read
+    // fails or its time is up. This read is outside a transaction.
+    let others = match tokio::time::timeout_at(
+        deadline,
+        qed_core::db::modules::other_builds(&app.pool, &m.key, &m.compiled_sha256),
+    )
+    .await
+    {
+        Ok(Ok(others)) => others,
+        Ok(Err(error)) => {
+            tracing::warn!(%verification, key = %m.key, %error, "could not compare module rebuilds");
+            return Ok(n);
+        }
+        Err(_) => {
+            tracing::warn!(%verification, key = %m.key, "module rebuild comparison exceeded the cache budget");
+            return Ok(n);
+        }
+    };
     if !others.is_empty() {
         tracing::warn!(%verification, key = %m.key, module = %m.inputs.module, built = %m.compiled_sha256,
             recorded = ?others, "a module built again to other bytes than its record");
@@ -465,4 +504,22 @@ async fn record_one(
         crate::metrics::module_rebuilt("same");
     }
     Ok(n)
+}
+
+/// Limit the next statement by the budget left. The timeout is local to this transaction and
+/// PostgreSQL resets it on commit or rollback, before the connection returns to the pool.
+async fn cache_statement_timeout(
+    tx: &mut Transaction<'_, Postgres>,
+    deadline: Instant,
+) -> anyhow::Result<()> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    anyhow::ensure!(!left.is_zero(), "module cache budget elapsed");
+    // PostgreSQL measures statement_timeout in milliseconds. Zero would turn it off.
+    let ms = left.as_millis().clamp(1, i32::MAX as u128);
+    sqlx::query("select set_config('statement_timeout', $1, true)")
+        .bind(format!("{ms}ms"))
+        .execute(&mut **tx)
+        .await?;
+    anyhow::ensure!(Instant::now() < deadline, "module cache budget elapsed");
+    Ok(())
 }

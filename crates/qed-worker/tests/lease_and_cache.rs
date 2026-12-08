@@ -518,6 +518,78 @@ async fn the_module_cache_budget_keeps_what_it_recorded_and_leaves_out_the_rest(
     );
 }
 
+/// A database lock may delay the optional module insert, but never the recorded verdict or
+/// the cache phase past its budget.
+#[tokio::test]
+async fn the_module_cache_budget_bounds_database_recording() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(h) = Harness::new(60, Duration::ZERO, 1).await else {
+        eprintln!("DATABASE_URL not set; skipped");
+        return;
+    };
+    let candidate = h.candidate("pair").await;
+    let job = h.queue_and_claim(candidate).await;
+    // A regular maintenance lock allows lookups but delays module inserts until it is released.
+    let mut maintenance = h.pool.begin().await.unwrap();
+    sqlx::query("lock table module_records in share mode")
+        .execute(&mut *maintenance)
+        .await
+        .unwrap();
+    let release = async {
+        // Wait until the pipeline has recorded the verdict and started its cache phase.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while h.blobs.uploads.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the cache phase began");
+        let cache_started = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        maintenance.rollback().await.unwrap();
+        cache_started
+    };
+    let run = async {
+        let result = qed_worker::verify::run(&h.app, &job).await;
+        (result, tokio::time::Instant::now())
+    };
+    let ((result, finished), cache_started) = tokio::join!(run, release);
+    result.expect("the verdict is recorded");
+    assert!(
+        finished.saturating_duration_since(cache_started) < Duration::from_secs(2),
+        "the worker must stop well before the maintenance lock is released"
+    );
+    assert_eq!(
+        h.records(candidate).await,
+        0,
+        "the insert exceeded its budget"
+    );
+    assert_eq!(
+        h.count(
+            "select count(*) from verifications where candidate_id = $1 and result = 'pass'",
+            candidate
+        )
+        .await,
+        1
+    );
+    assert_eq!(h.blobs.uploads.load(Ordering::SeqCst), 1);
+    assert!(h.work_is_empty());
+    // Check every currently open connection, including the one whose insert timed out.
+    let mut connections = Vec::new();
+    for _ in 0..h.pool.size() {
+        let mut conn = h.pool.acquire().await.unwrap();
+        let timeout: String = sqlx::query_scalar("show statement_timeout")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            timeout, "1min",
+            "the cache timeout is not retained in the pool"
+        );
+        connections.push(conn);
+    }
+}
+
 /// A run of inputs that already have a verdict, as a sweep queues it, builds every module from
 /// source and reuses none, not even its own earlier run's; another candidate with the same
 /// challenge still reuses them. A rebuild to other bytes is reported.

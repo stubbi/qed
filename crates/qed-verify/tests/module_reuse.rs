@@ -564,6 +564,34 @@ async fn a_second_run_reuses_the_first_runs_modules_and_the_kernels_replay_them(
     );
 }
 
+/// The log of a reused build describes later checks as conditional, since a mismatched
+/// solution can stop a run before the kernels.
+#[tokio::test]
+async fn a_reused_build_does_not_claim_that_skipped_checks_ran() {
+    let t = Toolchain::new();
+    let blobs_dir = tempfile::tempdir().unwrap();
+    let blobs = LocalBlobStore::new(blobs_dir.path());
+    let registry = Registry::default();
+    let (first, work) = t.run(&pair("one", false, false), &blobs, None).await;
+    registry
+        .record(&blobs, &work, &first.attestation, "v1")
+        .await;
+    let (failed, _) = t
+        .run(&pair("one", false, true), &blobs, Some(&registry))
+        .await;
+    let a = &failed.attestation;
+    assert_eq!(a.claim.result, RunResult::Fail);
+    assert_eq!(step(a, "kernel:kernel-a").verdict, StepVerdict::Skipped);
+    let s = step(a, "build:challenge:QedStatement");
+    assert_eq!(s.sandbox, "trusted");
+    let log = blobs.get(&s.log.as_ref().unwrap().sha256).await.unwrap();
+    let log = String::from_utf8(log).unwrap();
+    assert!(
+        log.contains("Later checks use the reused module if they run."),
+        "{log}"
+    );
+}
+
 /// A run without a registry builds every module and asks nothing: local runs are unchanged.
 #[tokio::test]
 async fn a_run_without_a_registry_builds_every_module() {

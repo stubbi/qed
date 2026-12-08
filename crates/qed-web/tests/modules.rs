@@ -615,6 +615,10 @@ async fn a_reused_step_is_shown_with_the_attestation_it_came_from() {
         "{}",
         page.body
     );
+    assert!(
+        page.body
+            .contains("Later checks use the reused module if they run.")
+    );
     let r = a.get(&format!("/api/v1/verifications/{vid}")).await;
     let v: Value = serde_json::from_str(&r.body).unwrap();
     let reused: Vec<&Value> = v["steps"]
