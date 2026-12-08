@@ -716,7 +716,8 @@ pub struct CompiledModule {
     /// SHA-256 of the file, as the run sealed it.
     pub sha256: String,
     pub bytes: i64,
-    /// Where to download it. The response's X-QED-SHA256 header repeats sha256.
+    /// Where to download these exact bytes, including the record's verification id. The
+    /// response's X-QED-SHA256 header repeats sha256.
     pub url: String,
 }
 

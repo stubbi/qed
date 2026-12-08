@@ -237,7 +237,10 @@ whatever the result. Without `lean_sha256` or `environment_image`, `find` matche
 `200` with `module: null` and an `answer` that says so. An environment QED does not have answers
 `422 unknown_environment`, so that a typo is not taken for a miss.
 
-`GET /api/v1/modules/{key}/compiled` streams the file as stored, uncompressed, and checks it
+`compiled.url` includes `verification_id` so it always names the bytes in that record, even when
+another run records the same key. `GET /api/v1/modules/{key}/compiled` without `verification_id`
+prefers the public record, else the client's own. With it, the request reads only the named
+record if it may see it, or gets `404`. The endpoint streams the file as stored, uncompressed, and checks it
 against its SHA-256 as it goes: a file that does not match ends in an error before its last
 chunk. `HEAD` answers with its size and reads nothing. The `ETag` is the SHA-256, quoted. One byte
 range resumes a download: `Range: bytes=1048576-` with `If-Range` set to the `ETag` answers `206`

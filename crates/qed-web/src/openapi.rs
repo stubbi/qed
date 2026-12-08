@@ -253,6 +253,7 @@ pub fn document(origin: &str) -> Value {
             "description": "The bytes the record's run sealed, streamed as stored and never compressed, and checked against their SHA-256 as they go: a file that does not match ends in an error before its last chunk. HEAD answers with the size and reads nothing. One byte range (Range: bytes=…, with If-Range set to the ETag) resumes a download: a part goes out unchecked, so check the whole file against X-QED-SHA256. Several ranges, or an If-Range that does not match, get the whole file. A server sends at most 16 files at once and 2 to one client (an IPv4 address or an IPv6 /64); a download that stalls for 60 seconds or runs for 15 minutes ends, and so does a connection whose client takes nothing for 60 seconds.",
             "security": [{}, {"qedVerificationToken": []}],
             "parameters": [path_param("key", "The module's key, 64 hexadecimal digits"),
+                           query("verification_id", "Download only the record from this verification, if the request may see it. Omit to prefer the public record, else the client's own.", json!({"type": "string", "format": "uuid"})),
                            {"name": "Range", "in": "header", "required": false, "description": "One byte range, such as bytes=1048576-", "schema": {"type": "string"}},
                            {"name": "If-Range", "in": "header", "required": false, "description": "The ETag of the file a range continues", "schema": {"type": "string"}}],
             "responses": with(json!({
@@ -268,8 +269,9 @@ pub fn document(origin: &str) -> Value {
                                     "ETag": {"description": "The file's SHA-256, quoted", "schema": {"type": "string"}},
                                     "Content-Length": {"description": "The range's size in bytes", "schema": {"type": "integer"}}},
                         "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}},
+                "400": err("Invalid key or verification ID"),
                 "401": err("The verification client credential is not current"),
-                "404": err("QED has no module record with this key that the request may see"),
+                "404": err("QED has no matching module record that the request may see"),
                 "429": err("This client has 2 downloads open (too_many_downloads), or used its reads for this window (rate_limited). Retry-After says when to send again."),
                 "416": err("The range starts past the end of the file (range_not_satisfiable). Content-Range gives the size."),
                 "500": err("The record stands, but storage has no file under its SHA-256 (missing_file). Sending again will not help."),

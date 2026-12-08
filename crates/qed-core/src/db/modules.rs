@@ -48,6 +48,11 @@ pub struct Record {
 #[derive(Debug, Clone)]
 pub enum Lookup<'a> {
     Key(&'a str),
+    /// One immutable record rather than whichever record is preferred for the key today.
+    KeyVerification {
+        key: &'a str,
+        verification_id: Uuid,
+    },
     Inputs {
         environment: &'a str,
         module: &'a str,
@@ -99,7 +104,8 @@ fn inputs_sql() -> String {
 }
 
 /// The record `lookup` names that `viewer` may see: a public one first, else the viewer's own
-/// private one. `viewer` is the identity of a verification client, or `None` for everyone else.
+/// private one. An exact verification selects only that record. `viewer` is the identity of a
+/// verification client, or `None` for everyone else.
 pub async fn find(
     pool: &PgPool,
     lookup: &Lookup<'_>,
@@ -112,6 +118,21 @@ pub async fn find(
                 .bind(viewer)
                 .fetch_optional(pool)
                 .await
+        }
+        Lookup::KeyVerification {
+            key,
+            verification_id,
+        } => {
+            sqlx::query_as(&lookup_sql(
+                "m.key = $1 and m.verification_id = $3",
+                2,
+                "asc",
+            ))
+            .bind(key)
+            .bind(viewer)
+            .bind(verification_id)
+            .fetch_optional(pool)
+            .await
         }
         Lookup::Inputs {
             environment,

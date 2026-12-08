@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use qed_core::blob::BlobStore;
 
-use crate::api::ApiError;
+use crate::api::{ApiError, ApiQuery};
 use crate::downloads;
 use crate::net::{Peer, client_ip};
 use crate::ratelimit;
@@ -117,7 +117,10 @@ fn record_json(st: &AppState, m: Record) -> r::ModuleRecord {
         compiled: r::CompiledModule {
             sha256: m.compiled_sha256,
             bytes: m.compiled_bytes,
-            url: st.cfg.url(&format!("/api/v1/modules/{key}/compiled")),
+            url: st.cfg.url(&format!(
+                "/api/v1/modules/{key}/compiled?verification_id={}",
+                m.verification_id
+            )),
         },
         verification: r::ModuleVerification {
             id: m.verification_id,
@@ -156,14 +159,34 @@ pub async fn module_json(
     key: &str,
     viewer: Option<Uuid>,
 ) -> Result<r::ModuleRecord, ApiError> {
+    module_json_for_verification(st, key, viewer, None).await
+}
+
+/// Look up the key with an optional exact verification selector; the same visibility rules apply.
+async fn module_json_for_verification(
+    st: &AppState,
+    key: &str,
+    viewer: Option<Uuid>,
+    verification_id: Option<Uuid>,
+) -> Result<r::ModuleRecord, ApiError> {
     let key = &key.trim().to_ascii_lowercase();
     if let Some(e) = bad_key(key) {
         return Err(e);
     }
-    match modules::find(&st.db, &Lookup::Key(key), viewer).await? {
+    let lookup = match verification_id {
+        Some(verification_id) => Lookup::KeyVerification {
+            key,
+            verification_id,
+        },
+        None => Lookup::Key(key),
+    };
+    match modules::find(&st.db, &lookup, viewer).await? {
         Some(m) => Ok(record_json(st, m)),
         None => Err(ApiError::not_found(
-            format!("QED has no module record with key {key}."),
+            match verification_id {
+                Some(id) => format!("QED has no module record with key {key} from verification {id} that this request may see."),
+                None => format!("QED has no module record with key {key}."),
+            },
             "QED records a module once one of its runs compiled it and every counted kernel of that run replayed it. POST /api/v1/modules/find looks a module up by its environment, name, source SHA-256 and imports.",
         )
         .mcp("Call find_module with the module's environment, name, source SHA-256 and imports.")),
@@ -297,6 +320,11 @@ pub async fn find(
     Ok(resp)
 }
 
+#[derive(Deserialize)]
+pub struct CompiledQuery {
+    verification_id: Option<Uuid>,
+}
+
 /// `GET /api/v1/modules/{key}/compiled`: the compiled module's bytes, as the record's run sealed
 /// them, streamed from the blob store and checked against their SHA-256 as they pass, so that a
 /// wrong object ends in an error before its last chunk. `X-QED-SHA256` is the SHA-256 and the
@@ -310,9 +338,10 @@ pub async fn compiled(
     method: Method,
     headers: HeaderMap,
     Path(key): Path<String>,
+    ApiQuery(query): ApiQuery<CompiledQuery>,
 ) -> Result<Response, ApiError> {
     let viewer = viewer(&st, Some(&headers)).await?;
-    let m = module_json(&st, &key, viewer).await?;
+    let m = module_json_for_verification(&st, &key, viewer, query.verification_id).await?;
     let Some(blobs) = st.blobs.clone() else {
         return Err(ApiError::unavailable(
             "This server keeps no compiled modules: it runs without object storage.",

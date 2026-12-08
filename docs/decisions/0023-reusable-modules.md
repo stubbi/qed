@@ -136,7 +136,9 @@ private one.
   `GET /api/v1/modules/{key}/compiled`. A record gives its status, the date of the run behind it,
   the verification, the attestation and the build step, and the URL of the compiled file. A
   verification client's credential (`Bearer qedv_…`) is the viewer for its own private modules.
-  A private record links to its exact finished verification, even when the item's job retries.
+  A record's compiled URL includes its exact verification ID, so it still downloads the same
+  bytes when another run records the same key. A private record links to its exact finished
+  verification, even when the item's job retries.
   Any other request reads public modules.
 - MCP: `find_module` and `get_module`, the same answers.
 - The worker: `qed_worker::modules::DbModules` implements the pipeline's `ModuleRegistry` port

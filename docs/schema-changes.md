@@ -22,7 +22,8 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
   `unsealed_parts` lists files the build wrote besides `out.olean`. Challenge sources are staged
   in `in/challenge/c<k>`, one directory each, and a build mounts only its own.
 - API: `GET /api/v1/modules/{key}`, `POST /api/v1/modules/find`,
-  `GET /api/v1/modules/{key}/compiled`; a step in `GET /api/v1/verifications/{id}` has
+  `GET /api/v1/modules/{key}/compiled` (the optional `verification_id` selects the exact record
+  shown in `compiled.url`); a step in `GET /api/v1/verifications/{id}` has
   `reused_from`, and a theorem record has `reused_modules`. The batch-item evidence endpoint takes
   an optional `verification_id` to read the exact finished attempt, including the one a private
   module record names. MCP: `find_module`, `get_module`.

@@ -451,6 +451,120 @@ async fn private_modules_are_seen_only_by_their_client() {
 
 /// A run that reused a statement module says so: on its page, in the API's steps, and on its
 /// theorem's page and record, each naming the earlier attestation.
+/// A record's compiled URL keeps naming its own bytes after another run records the same key.
+#[tokio::test]
+async fn a_compiled_url_names_the_records_bytes_after_a_later_public_build() {
+    let Some(db) = fresh_db().await else {
+        eprintln!("DATABASE_URL is not set: skipping the database tests");
+        return;
+    };
+    seed(&db.pool).await;
+    let (owner, token) = client(&db.pool, "agent:owner", 0xa).await;
+    let (_, other_token) = client(&db.pool, "agent:other", 0xb).await;
+    let private_bytes = b"first compiled module".to_vec();
+    let (inputs, private_sha, _, _) = private_module(&db.pool, owner, &private_bytes).await;
+    let blobs_dir = std::env::temp_dir().join(format!("qed-modules-{}", Uuid::new_v4().simple()));
+    let blobs: Arc<dyn BlobStore> = Arc::new(LocalBlobStore::new(&blobs_dir));
+    blobs.put(private_bytes.clone()).await.unwrap();
+    let a = app_seeded(&db.pool, |st| st.blobs = Some(blobs.clone())).await;
+    let auth = bearer(&token);
+    let headers = [("authorization", auth.as_str())];
+    let lookup = format!("/api/v1/modules/{}", inputs.key());
+    let r = a.req("GET", &lookup, &headers, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let private: Value = serde_json::from_str(&r.body).unwrap();
+    let private_url = private["compiled"]["url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("https://qedsquare.com")
+        .unwrap();
+    let r = a.req("GET", private_url, &headers, None).await;
+    assert_eq!(r.body.as_bytes(), private_bytes);
+
+    // An independent public run of the same inputs compiles to different bytes.
+    let candidate: Uuid = sqlx::query_scalar("insert into candidates (source_id, external_id, kind, visibility) values ('submissions', 'public-pair', 'pair', 'public') returning id")
+        .fetch_one(&db.pool).await.unwrap();
+    let job: Uuid = sqlx::query_scalar("insert into jobs (kind, state, locked_by, attempts) values ('verify', 'running', 'test', 1) returning id")
+        .fetch_one(&db.pool).await.unwrap();
+    let public_bytes = b"another compiled module".to_vec();
+    let public_sha = blobs.put(public_bytes.clone()).await.unwrap();
+    let vid = record_batch_attempt(&db.pool, candidate, job, &inputs, &public_sha, false).await;
+    let mut tx = db.pool.begin().await.unwrap();
+    assert_eq!(
+        qed_core::db::modules::record(
+            &mut tx,
+            vid,
+            "unchecked",
+            &[qed_core::db::modules::NewModule {
+                inputs: inputs.clone(),
+                compiled_sha256: public_sha.clone(),
+                compiled_bytes: public_bytes.len() as u64,
+                step: "build:challenge:Private.Statement".into(),
+            }]
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    tx.commit().await.unwrap();
+
+    // The saved link still names the first record, while an unqualified lookup prefers public.
+    let r = a.req("GET", private_url, &headers, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body.as_bytes(), private_bytes);
+    assert_eq!(r.headers["x-qed-sha256"], private_sha.as_str());
+    assert_eq!(r.headers["cache-control"], "private, no-store");
+    let r = a.req("HEAD", private_url, &headers, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.headers["content-length"], private_bytes.len().to_string());
+    assert_eq!(r.headers["x-qed-sha256"], private_sha.as_str());
+    let r = a
+        .req(
+            "GET",
+            private_url,
+            &[("authorization", auth.as_str()), ("range", "bytes=0-4")],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r.body.as_bytes(), &private_bytes[..5]);
+    let other = bearer(&other_token);
+    for h in [&[][..], &[("authorization", other.as_str())][..]] {
+        assert_eq!(
+            a.req("GET", private_url, h, None).await.status,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let default_url = format!("{lookup}/compiled");
+    let r = a.req("GET", &default_url, &headers, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body.as_bytes(), public_bytes);
+    assert_eq!(r.headers["x-qed-sha256"], public_sha.as_str());
+    let r = a.req("GET", &lookup, &[], None).await;
+    let public: Value = serde_json::from_str(&r.body).unwrap();
+    let public_url = public["compiled"]["url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("https://qedsquare.com")
+        .unwrap();
+    let r = a.req("GET", public_url, &[], None).await;
+    assert_eq!(r.body.as_bytes(), public_bytes);
+    assert_eq!(r.headers["x-qed-sha256"], public_sha.as_str());
+    assert_eq!(
+        a.req(
+            "GET",
+            &format!("{default_url}?verification_id=not-a-uuid"),
+            &headers,
+            None
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+    let _ = std::fs::remove_dir_all(&blobs_dir);
+    db.drop().await;
+}
+
 #[tokio::test]
 async fn a_reused_step_is_shown_with_the_attestation_it_came_from() {
     let Some(db) = fresh_db().await else {
