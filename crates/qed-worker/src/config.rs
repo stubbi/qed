@@ -45,8 +45,12 @@ pub struct Config {
     /// Concurrent verify jobs per cost class; a class with 0 is parked.
     pub classes: BTreeMap<String, usize>,
     pub lease_secs: i64,
-    /// Seconds for running jobs to finish after SIGTERM or SIGINT.
+    /// Seconds for running jobs to finish after SIGTERM or SIGINT. The worker then puts back the
+    /// jobs it still holds.
     pub shutdown_grace_secs: u64,
+    /// A job's budget for waiting for room in the cluster; it ends if the next backoff would
+    /// exhaust it (`QED_ROOM_WAIT_SECS`, six hours by default).
+    pub room_wait_secs: i64,
     pub head_interval_secs: u64,
     /// `/healthz`, for the kubelet (`QED_HTTP`).
     pub http_addr: Option<String>,
@@ -137,7 +141,7 @@ impl Config {
         Self::from_env_values(var)
     }
 
-    fn from_env_values(var: impl Fn(&str) -> Option<String>) -> anyhow::Result<Config> {
+    pub(crate) fn from_env_values(var: impl Fn(&str) -> Option<String>) -> anyhow::Result<Config> {
         // The artifacts bucket; credentials come from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
         let blobs = match var("QED_ARTIFACTS_BUCKET") {
             Some(bucket) => Blobs::S3 {
@@ -199,6 +203,10 @@ impl Config {
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(25),
+            room_wait_secs: var("QED_ROOM_WAIT_SECS")
+                .map(|s| s.parse())
+                .transpose()?
+                .unwrap_or(6 * 3600),
             head_interval_secs: var("QED_HEAD_INTERVAL_SECS")
                 .map(|s| s.parse())
                 .transpose()?

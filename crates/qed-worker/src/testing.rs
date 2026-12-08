@@ -1,0 +1,117 @@
+//! What the worker's database tests share: a fresh schema, an environment that is never run, a
+//! pair to verify, and an App around them.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use qed_core::db::jobs;
+use qed_verify::pipeline::Executor;
+use serde_json::json;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::app::App;
+
+/// A pool on a fresh, migrated schema of the database at `DATABASE_URL`, or `None` without it.
+pub async fn pool() -> Option<PgPool> {
+    let url = std::env::var("DATABASE_URL").ok()?;
+    let admin = qed_core::db::connect(&url, 2, 60_000).await.unwrap();
+    qed_core::db::create_trgm(&admin).await.unwrap();
+    let schema = format!("t_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("create schema {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let url = format!("{url}{sep}options=-csearch_path%3D{schema},public");
+    let pool = qed_core::db::connect(&url, 4, 60_000).await.unwrap();
+    qed_core::db::migrate(&pool).await.unwrap();
+    Some(pool)
+}
+
+/// An environment `room-test` whose toolchain is never run.
+fn environment(root: &Path) -> crate::config::Environments {
+    let env = root.join("environments");
+    let toolchain = root.join("toolchain");
+    std::fs::create_dir_all(&env).unwrap();
+    std::fs::create_dir_all(toolchain.join("bin")).unwrap();
+    std::fs::create_dir_all(toolchain.join("lib/lean")).unwrap();
+    std::fs::write(toolchain.join("bin/lean"), "").unwrap();
+    let reference = env.join("reference.json");
+    std::fs::write(
+        &reference,
+        r#"{"toolchain":"test","lean_githash":"","export_sha256":"","constants":{}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        env.join("env-room-test.json"),
+        json!({"id": "room-test", "toolchain": "test", "toolchain_dir": toolchain,
+            "exporter": toolchain.join("bin/lean"), "reference": reference,
+            "kernel_profile": "test", "kernels": []})
+        .to_string(),
+    )
+    .unwrap();
+    crate::config::Environments::load(&env, false).unwrap()
+}
+
+/// An App of worker `w` on `pool` whose steps go to `executor`, with the Kubernetes executor
+/// `kube` when there is one, and the cost classes `classes` (`M=4`).
+pub fn app(
+    pool: &PgPool,
+    root: &Path,
+    executor: Arc<dyn Executor>,
+    kube: Option<Arc<crate::kube::KubeExecutor>>,
+    classes: &str,
+) -> App {
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let config = crate::config::Config::from_env_values(|name| match name {
+        "DATABASE_URL" => Some("postgresql://localhost/unused".to_string()),
+        "QED_WORKER_ID" => Some("w".into()),
+        "QED_WORK_ROOT" => Some(work.display().to_string()),
+        "QED_CLASSES" => Some(classes.into()),
+        _ => None,
+    })
+    .unwrap();
+    App {
+        pool: pool.clone(),
+        config,
+        environments: environment(root),
+        executor,
+        kube,
+        blobs: Arc::new(qed_core::blob::LocalBlobStore::new(root.join("blobs"))),
+        signer: None,
+        rekor: None,
+    }
+}
+
+/// A queued pair candidate in environment `room-test` with a verify job; returns the candidate
+/// and the job.
+pub async fn pair(pool: &PgPool, name: &str) -> (Uuid, Uuid) {
+    sqlx::query(
+        "insert into sources (id, name, kind) values ('s', 's', 'library') on conflict do nothing",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let candidate: Uuid = sqlx::query_scalar(
+        "insert into candidates (source_id, external_id, kind, payload, state)
+         values ('s', $1, 'pair', $2, 'queued') returning id",
+    )
+    .bind(name)
+    .bind(json!({"environment": "room-test", "spec": {
+        "kind": "pair", "source": "s", "external_id": name,
+        "challenge": [{"module": "Challenge", "path": "Challenge.lean", "text": ""}],
+        "solution": {"module": "QedSubmission", "path": "Solution.lean", "text": ""},
+        "target": "target", "target_module": "Challenge"}}))
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let job = jobs::enqueue(
+        pool,
+        jobs::NewJob::new("verify", json!({"candidate": candidate})),
+    )
+    .await
+    .unwrap();
+    (candidate, job)
+}
