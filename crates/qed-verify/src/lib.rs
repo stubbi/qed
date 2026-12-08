@@ -15,4 +15,5 @@ pub mod pipeline;
 pub mod pretty;
 pub mod reuse;
 pub mod spec;
+pub mod telemetry;
 pub mod transfer;

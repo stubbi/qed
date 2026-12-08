@@ -1,0 +1,168 @@
+//! Optional measurements supplied by trusted executors. They are evidence for operations and
+//! performance analysis, never inputs to a verdict.
+
+use serde::{Deserialize, Serialize};
+
+/// Observed phases of one Kubernetes step attempt, in order of execution. A value of zero
+/// is a measurement below a millisecond. Null means the measurement is not available or the
+/// phase was not attempted. The recorded phase intervals can be shorter than the total.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct KubernetesAttemptTiming {
+    pub memory_limit_bytes: u64,
+    pub total_elapsed_ms: u64,
+    /// Worker lookup or creation of the run's volume, not actual storage attachment time.
+    pub volume_elapsed_ms: Option<u64>,
+    pub memory_wait_ms: Option<u64>,
+    pub path_wait_ms: Option<u64>,
+    /// Includes waits for transfers and the copy-in Job, when needed.
+    pub stage_in_elapsed_ms: Option<u64>,
+    /// Wait at the worker for the node of the run's live pods, before submitting the step Job.
+    pub placement_wait_ms: Option<u64>,
+    /// Inclusive main step Job operation, including API calls, logs and cleanup; excludes
+    /// the preceding placement wait. This is not a container runtime measurement.
+    pub job_elapsed_ms: Option<u64>,
+    /// The legacy wall_ms of this attempt: from the API's post-create wait until its result.
+    pub api_wait_elapsed_ms: Option<u64>,
+    /// Runtime-reported container finish less start, when both timestamps exist and are ordered.
+    /// Does not include waiting for a node, pulls, mounts, or log retrieval.
+    pub container_wall_ms: Option<u64>,
+    /// Inclusive output transfer, if attempted.
+    pub stage_out_elapsed_ms: Option<u64>,
+    /// Main step Job status, not the verdict of the step including staging.
+    pub job_exit_code: Option<i32>,
+    pub job_signal: Option<i32>,
+    pub job_timed_out: Option<bool>,
+    pub job_out_of_memory: Option<bool>,
+}
+
+impl KubernetesAttemptTiming {
+    /// A fixed set of labels. Inclusive job, API wait and container wall intervals overlap;
+    /// they must not be added together.
+    pub fn phase_samples(&self) -> [(&'static str, Option<u64>); 10] {
+        [
+            ("attempt", Some(self.total_elapsed_ms)),
+            ("volume", self.volume_elapsed_ms),
+            ("memory_wait", self.memory_wait_ms),
+            ("path_wait", self.path_wait_ms),
+            ("stage_in", self.stage_in_elapsed_ms),
+            ("placement_wait", self.placement_wait_ms),
+            ("job", self.job_elapsed_ms),
+            ("api_wait", self.api_wait_elapsed_ms),
+            ("container_wall", self.container_wall_ms),
+            ("stage_out", self.stage_out_elapsed_ms),
+        ]
+    }
+}
+
+/// Timing evidence for a logical step. Each memory retry has its own ordered attempt.
+/// Kubernetes currently supplies no trusted CPU or peak cgroup memory measurement; the
+/// optional values remain null rather than translating legacy zero fields into samples.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct KubernetesStepTiming {
+    pub attempts: Vec<KubernetesAttemptTiming>,
+    pub cpu_ms: Option<u64>,
+    pub peak_memory_bytes: Option<u64>,
+}
+
+impl KubernetesStepTiming {
+    /// Preserve both attempt lists in order if a caller reruns a whole logical step.
+    pub fn append_attempts(&mut self, later: Self) {
+        self.attempts.extend(later.attempts);
+        self.cpu_ms = self
+            .cpu_ms
+            .zip(later.cpu_ms)
+            .map(|(a, b)| a.saturating_add(b));
+        self.peak_memory_bytes = self
+            .peak_memory_bytes
+            .zip(later.peak_memory_bytes)
+            .map(|(a, b)| a.max(b));
+    }
+}
+
+/// Keep the phases of a step that could not produce an outcome, retaining the original error
+/// in its chain. In particular, the worker still sees a refusal for lack of room.
+#[derive(Debug)]
+pub struct KubernetesTimingError {
+    timing: KubernetesStepTiming,
+    source: anyhow::Error,
+}
+
+impl KubernetesTimingError {
+    pub fn new(source: anyhow::Error, timing: KubernetesStepTiming) -> Self {
+        Self { timing, source }
+    }
+
+    pub fn timing(error: &anyhow::Error) -> Option<&KubernetesStepTiming> {
+        error
+            .chain()
+            .find_map(|e| e.downcast_ref::<Self>().map(|e| &e.timing))
+    }
+}
+
+impl std::fmt::Display for KubernetesTimingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.source, f)
+    }
+}
+
+impl std::error::Error for KubernetesTimingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timing_errors_keep_the_original_error_and_its_display() {
+        let cause = std::io::Error::other("the cluster refused the Job");
+        let error: anyhow::Error = KubernetesTimingError::new(
+            cause.into(),
+            KubernetesStepTiming {
+                attempts: vec![KubernetesAttemptTiming {
+                    volume_elapsed_ms: Some(2),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .into();
+        assert_eq!(error.to_string(), "the cluster refused the Job");
+        assert!(error.chain().any(|e| e.is::<std::io::Error>()));
+        let timing = KubernetesTimingError::timing(&error).unwrap();
+        assert_eq!(timing.attempts[0].volume_elapsed_ms, Some(2));
+    }
+
+    #[test]
+    fn attempt_lists_remain_ordered_and_missing_resource_samples_remain_null() {
+        let mut first = KubernetesStepTiming {
+            attempts: vec![KubernetesAttemptTiming {
+                memory_limit_bytes: 1,
+                ..Default::default()
+            }],
+            cpu_ms: Some(1),
+            peak_memory_bytes: Some(2),
+        };
+        first.append_attempts(KubernetesStepTiming {
+            attempts: vec![KubernetesAttemptTiming {
+                memory_limit_bytes: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            first
+                .attempts
+                .iter()
+                .map(|a| a.memory_limit_bytes)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        let json = serde_json::to_value(first).unwrap();
+        assert!(json["cpu_ms"].is_null());
+        assert!(json["peak_memory_bytes"].is_null());
+        assert!(json["attempts"][0]["stage_out_elapsed_ms"].is_null());
+    }
+}

@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::Sender;
 
 use super::{Command, Executor, Outcome};
+use crate::telemetry::{KubernetesStepTiming, KubernetesTimingError};
 
 /// The bounded second attempt. Its arguments come from the same trusted kernel profile, expanded
 /// once per module in the same order.
@@ -24,8 +25,9 @@ pub(super) struct Replay {
     pub prior_usage: Outcome,
 }
 
-fn attempt(outcome: &Outcome) -> Value {
+fn attempt(outcome: &Outcome, mode: &str) -> Value {
     json!({
+        "module_replay_mode": mode,
         "exit_code": outcome.exit_code,
         "signal": outcome.signal,
         "out_of_memory_limit_bytes": outcome.out_of_memory,
@@ -35,6 +37,46 @@ fn attempt(outcome: &Outcome) -> Value {
         "peak_memory_bytes": outcome.peak_memory_bytes,
         "log_incomplete": outcome.log_incomplete,
     })
+}
+
+fn combined_timings(
+    first: Option<KubernetesStepTiming>,
+    later: Option<KubernetesStepTiming>,
+) -> Option<KubernetesStepTiming> {
+    match (first, later) {
+        (Some(mut first), Some(later)) => {
+            first.append_attempts(later);
+            Some(first)
+        }
+        (Some(mut known), None) | (None, Some(mut known)) => {
+            // Preserve known phases, but do not claim aggregate samples for both invocations.
+            known.cpu_ms = None;
+            known.peak_memory_bytes = None;
+            Some(known)
+        }
+        (None, None) => None,
+    }
+}
+
+/// Build the recorder's outcome for an executor error, without consuming or replacing the
+/// original typed error. An attempted fallback may have phases even if it cannot return a
+/// process outcome. Keep those phases after the first invocation's phases and retain the
+/// first invocation's known legacy usage.
+pub(super) fn fault_outcome(prior: Outcome, retried: bool, error: &anyhow::Error) -> Outcome {
+    let timing = KubernetesTimingError::timing(error).cloned();
+    Outcome {
+        wall_ms: prior.wall_ms,
+        cpu_ms: prior.cpu_ms,
+        peak_memory_bytes: prior.peak_memory_bytes,
+        log_incomplete: true,
+        log_transport_interrupted: true,
+        kubernetes_timing: if retried {
+            combined_timings(prior.kubernetes_timing, timing)
+        } else {
+            timing
+        },
+        ..Outcome::default()
+    }
 }
 
 pub(super) async fn run(
@@ -67,10 +109,15 @@ pub(super) async fn run(
     let elapsed = start.elapsed().max(Duration::from_millis(first.wall_ms));
     let remaining = cmd.timeout.saturating_sub(elapsed).as_secs();
     let mut evidence = json!({
-        "first": attempt(&first),
+        "first": attempt(&first, "shared"),
         "fallback_command": fallback.recorded_argv,
+        "fallback_mode": "per-module",
         "timeout_remaining_secs": remaining,
         "second": null,
+        "kubernetes_attempt_counts": {
+            "shared": first.kubernetes_timing.as_ref().map(|t| t.attempts.len()),
+            "per_module": null,
+        },
     });
     let minimum = executor.minimum_step_timeout();
     if remaining == 0 || Duration::from_secs(remaining) < minimum {
@@ -106,8 +153,14 @@ pub(super) async fn run(
         )
         .await;
     let outcome = match result {
-        Ok(second) => {
-            evidence["second"] = attempt(&second);
+        Ok(mut second) => {
+            evidence["second"] = attempt(&second, "per-module");
+            evidence["kubernetes_attempt_counts"]["per_module"] =
+                json!(second.kubernetes_timing.as_ref().map(|t| t.attempts.len()));
+            let kubernetes_timing = combined_timings(
+                first.kubernetes_timing.clone(),
+                second.kubernetes_timing.take(),
+            );
             Ok(Outcome {
                 wall_ms: first.wall_ms.saturating_add(second.wall_ms),
                 cpu_ms: first.cpu_ms.saturating_add(second.cpu_ms),
@@ -115,12 +168,17 @@ pub(super) async fn run(
                 log_incomplete: first.log_incomplete || second.log_incomplete,
                 log_transport_interrupted: first.log_transport_interrupted
                     || second.log_transport_interrupted,
+                kubernetes_timing,
                 ..second
             })
         }
         // In particular preserve NoRoom, so the worker defers the entire run rather than
         // persisting a verdict based on the first, incomplete attempt.
-        Err(err) => Err(err),
+        Err(err) => {
+            evidence["kubernetes_attempt_counts"]["per_module"] =
+                json!(KubernetesTimingError::timing(&err).map(|t| t.attempts.len()));
+            Err(err)
+        }
     };
     Replay {
         outcome,
@@ -141,7 +199,7 @@ mod tests {
     use super::*;
 
     struct Fake {
-        outcomes: Mutex<VecDeque<Outcome>>,
+        outcomes: Mutex<VecDeque<anyhow::Result<Outcome>>>,
         commands: Mutex<Vec<Command>>,
         minimum: Duration,
     }
@@ -154,7 +212,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .pop_front()
-                .ok_or_else(|| anyhow::anyhow!("unexpected attempt"))
+                .unwrap_or_else(|| Err(anyhow::anyhow!("unexpected attempt")))
         }
 
         fn minimum_step_timeout(&self) -> Duration {
@@ -204,6 +262,14 @@ mod tests {
         capable: bool,
         minimum: Duration,
     ) -> (Replay, Vec<Command>) {
+        execute_results(outcomes.into_iter().map(Ok).collect(), capable, minimum).await
+    }
+
+    async fn execute_results(
+        outcomes: Vec<anyhow::Result<Outcome>>,
+        capable: bool,
+        minimum: Duration,
+    ) -> (Replay, Vec<Command>) {
         let fake = Fake {
             outcomes: Mutex::new(outcomes.into()),
             commands: Mutex::new(vec![]),
@@ -250,6 +316,96 @@ mod tests {
         let evidence = run.evidence.unwrap();
         assert_eq!(evidence["first"]["out_of_memory_limit_bytes"], 10u64 << 30);
         assert_eq!(evidence["second"]["exit_code"], 0);
+    }
+
+    fn timing(limits: &[u64], cpu_ms: Option<u64>) -> crate::telemetry::KubernetesStepTiming {
+        crate::telemetry::KubernetesStepTiming {
+            attempts: limits
+                .iter()
+                .map(|&limit| crate::telemetry::KubernetesAttemptTiming {
+                    memory_limit_bytes: limit,
+                    ..Default::default()
+                })
+                .collect(),
+            cpu_ms,
+            peak_memory_bytes: cpu_ms.map(|_| 12),
+        }
+    }
+
+    fn limits(timing: &crate::telemetry::KubernetesStepTiming) -> Vec<u64> {
+        timing
+            .attempts
+            .iter()
+            .map(|attempt| attempt.memory_limit_bytes)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn shared_then_singleton_appends_all_kubernetes_attempts_in_order() {
+        let mut first = oom(3000);
+        first.kubernetes_timing = Some(timing(&[1, 2], Some(3)));
+        let mut second = complete(0);
+        second.kubernetes_timing = Some(timing(&[3, 4], None));
+        second.container_wall_ms = Some(100);
+        let (run, _) = execute(vec![first, second], true).await;
+        let outcome = run.outcome.unwrap();
+        assert_eq!(outcome.container_wall_ms, Some(100));
+        assert_eq!(outcome.wall_ms, 3500);
+        let timing = outcome.kubernetes_timing.unwrap();
+        assert_eq!(limits(&timing), [1, 2, 3, 4]);
+        assert_eq!(timing.cpu_ms, None);
+        assert_eq!(timing.peak_memory_bytes, None);
+        let ev = run.evidence.unwrap();
+        assert_eq!(ev["first"]["module_replay_mode"], "shared");
+        assert_eq!(ev["second"]["module_replay_mode"], "per-module");
+        assert_eq!(
+            ev["kubernetes_attempt_counts"],
+            json!({"shared":2,"per_module":2})
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_singleton_invocation_keeps_first_usage_error_chain_and_both_timings() {
+        use crate::telemetry::KubernetesTimingError;
+        let mut first = oom(3000);
+        first.kubernetes_timing = Some(timing(&[1, 2], Some(3)));
+        let error: anyhow::Error = KubernetesTimingError::new(
+            std::io::Error::other("the cluster refused the Job").into(),
+            timing(&[3], None),
+        )
+        .into();
+        let (run, _) = execute_results(vec![Ok(first), Err(error)], true, Duration::ZERO).await;
+        let error = run.outcome.unwrap_err();
+        assert!(error.chain().any(|cause| cause.is::<std::io::Error>()));
+        assert_eq!(error.to_string(), "the cluster refused the Job");
+        assert_eq!(
+            run.evidence.unwrap()["kubernetes_attempt_counts"],
+            json!({"shared":2,"per_module":1})
+        );
+        let outcome = fault_outcome(run.prior_usage, run.retried, &error);
+        assert_eq!(outcome.wall_ms, 3000);
+        assert_eq!(outcome.cpu_ms, 1200);
+        assert_eq!(outcome.peak_memory_bytes, 10 << 30);
+        assert!(outcome.log_incomplete && outcome.log_transport_interrupted);
+        let timing = outcome.kubernetes_timing.unwrap();
+        assert_eq!(limits(&timing), [1, 2, 3]);
+        assert_eq!(timing.cpu_ms, None);
+        assert_eq!(timing.peak_memory_bytes, None);
+    }
+
+    #[test]
+    fn missing_invocation_timing_remains_unavailable_without_discarding_known_phases() {
+        let first = Some(timing(&[1], Some(3)));
+        for combined in [
+            combined_timings(first.clone(), None),
+            combined_timings(None, first),
+        ] {
+            let timing = combined.unwrap();
+            assert_eq!(limits(&timing), [1]);
+            assert_eq!(timing.cpu_ms, None);
+            assert_eq!(timing.peak_memory_bytes, None);
+        }
+        assert!(combined_timings(None, None).is_none());
     }
 
     #[tokio::test]

@@ -264,9 +264,18 @@ attempt satisfies a check. A kernel rejection, timeout or unrelated fault is fin
 The step's command records the first attempt. Its outputs record `module_replay_mode` and,
 where a memory-limit fault triggered the fallback, `shared_module_fallback`: the first attempt's
 result and resource use, the fallback command and remaining whole-second budget, and the
-second attempt's result and resource use when it ran. The log contains the output of both
-attempts in order. The step's verdict and exit code are those of the second attempt, if run;
-CPU and wall time sum the attempts, and peak memory is their maximum. If the executor
+second attempt's result and resource use when it ran. The modes are explicitly named
+`shared` and `per-module`. Kubernetes phase evidence lists all of the initial invocation's
+attempts, followed by all of the fallback invocation's attempts, even when the latter
+cannot return a process outcome. The fallback evidence records the corresponding attempt
+counts in `kubernetes_attempt_counts` (`shared`, `per_module`), with null for unavailable
+timings or an invocation that did not run. Partial phase evidence does not establish an
+aggregate CPU or peak memory sample. The log contains the output of both attempts in order. When the fallback
+runs, its result or executor fault determines the step verdict. The legacy usage fields
+sum CPU and wall time and keep the maximum peak memory when both invocations return
+an outcome. On a fallback executor error they retain the first invocation's usage.
+Use the optional Kubernetes samples to distinguish unavailable resource measurements
+from actual zero values. If the executor
 refuses an attempt for lack of room, ADR 0029 defers the whole run without sealing or
 registering a verdict. The older descriptor never retries a per-module replay in this way.
 

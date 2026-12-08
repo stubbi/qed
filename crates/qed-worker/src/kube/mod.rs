@@ -17,13 +17,14 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use object_store::signer::Method;
 use qed_verify::collect::{Index, Plan, PlanLimits};
 use qed_verify::local::{Command, LOG_QUEUE_CHUNKS, Outcome};
 use qed_verify::pipeline::Executor;
+use qed_verify::telemetry::{KubernetesAttemptTiming, KubernetesStepTiming, KubernetesTimingError};
 use qed_verify::transfer::{self, Item, Limits};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::{Sender, channel};
@@ -237,9 +238,15 @@ impl KubeExecutor {
         job: k8s_openapi::api::batch::v1::Job,
         wait: Duration,
         log: &Sender<Vec<u8>>,
-    ) -> anyhow::Result<qed_verify::local::Outcome> {
+        timing: &mut KubernetesAttemptTiming,
+    ) -> anyhow::Result<Outcome> {
+        let start = Instant::now();
         let (place, _live) = run.placement.enter().await;
-        self.run_placed(run, job, wait, log, place).await
+        timing.placement_wait_ms = Some(elapsed_ms(start));
+        let start = Instant::now();
+        let result = self.run_placed(run, job, wait, log, place).await;
+        timing.job_elapsed_ms = Some(elapsed_ms(start));
+        result
     }
 
     /// Run a Job for which the caller already holds a placement guard.
@@ -588,8 +595,32 @@ impl KubeExecutor {
         Ok(crate::room::room(&quotas, &need, &listed, &pods, &running))
     }
 
+    /// Retain the phases of every attempt, including attempts that return an error.
+    async fn run_once(
+        &self,
+        cmd: &Command,
+        log: &Sender<Vec<u8>>,
+        memory_limit_bytes: u64,
+        timings: &mut KubernetesStepTiming,
+    ) -> anyhow::Result<Outcome> {
+        let start = Instant::now();
+        let mut timing = KubernetesAttemptTiming {
+            memory_limit_bytes,
+            ..Default::default()
+        };
+        let result = self.run_measured(cmd, log, &mut timing).await;
+        timing.total_elapsed_ms = elapsed_ms(start);
+        timings.attempts.push(timing);
+        result
+    }
+
     /// One attempt of a step: its inputs onto the volume, its Job, its outputs back.
-    async fn run_once(&self, cmd: &Command, log: &Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
+    async fn run_measured(
+        &self,
+        cmd: &Command,
+        log: &Sender<Vec<u8>>,
+        timing: &mut KubernetesAttemptTiming,
+    ) -> anyhow::Result<Outcome> {
         let dir = spec::run_dir(&self.settings.work_root, cmd).ok_or_else(|| {
             anyhow::anyhow!(
                 "the step names no path under {}",
@@ -597,7 +628,10 @@ impl KubeExecutor {
             )
         })?;
         let mounts = spec::mounts(&dir, cmd)?;
-        let run = self.volume_of(&dir).await?;
+        let start = Instant::now();
+        let volume = self.volume_of(&dir).await;
+        timing.volume_elapsed_ms = Some(elapsed_ms(start));
+        let run = volume?;
         let rels: Vec<String> = mounts
             .iter()
             .map(|m| m.sub.clone())
@@ -625,17 +659,22 @@ impl KubeExecutor {
             .map(|m| m.sub.clone())
             .collect();
         // The run's share of memory, then the paths: a step that waits for memory holds no path.
-        let _memory = run
-            .steps
-            .memory(self.settings.step_reservation_of(cmd)?)
-            .await;
+        let memory = self.settings.step_reservation_of(cmd)?;
+        let start = Instant::now();
+        let _memory = run.steps.memory(memory).await;
+        timing.memory_wait_ms = Some(elapsed_ms(start));
+        let start = Instant::now();
         let claimed = run.steps.claim(reads, writes.clone()).await;
+        timing.path_wait_ms = Some(elapsed_ms(start));
         let seq = {
             let mut vol = run.volume.lock().await;
             vol.seq += 1;
             vol.seq
         };
-        if let Err(why) = self.stage_in(&dir, &run, &claimed, seq, &rels).await? {
+        let start = Instant::now();
+        let staged = self.stage_in(&dir, &run, &claimed, seq, &rels).await;
+        timing.stage_in_elapsed_ms = Some(elapsed_ms(start));
+        if let Err(why) = staged? {
             return Ok(fault(format!(
                 "the step's inputs could not be copied to its volume: {why}"
             )));
@@ -644,8 +683,20 @@ impl KubeExecutor {
         let name = format!("qed-{}-{seq:04}-step", short(&run.id));
         let job = spec::step_job(&self.settings, &name, &run.id, &run.claim, &dir, seq, cmd)?;
         let outcome = self
-            .run_on_volume(&run, job, cmd.timeout + Duration::from_secs(900), log)
+            .run_on_volume(
+                &run,
+                job,
+                cmd.timeout + Duration::from_secs(900),
+                log,
+                timing,
+            )
             .await?;
+        timing.api_wait_elapsed_ms = Some(outcome.wall_ms);
+        timing.container_wall_ms = outcome.container_wall_ms;
+        timing.job_exit_code = outcome.exit_code;
+        timing.job_signal = outcome.signal;
+        timing.job_timed_out = Some(outcome.timed_out);
+        timing.job_out_of_memory = Some(outcome.out_of_memory.is_some());
         let place: Vec<(String, String)> = stdout_to
             .into_iter()
             .map(|to| (format!("{}/stdout", spec::step_dir(seq)), to))
@@ -653,10 +704,12 @@ impl KubeExecutor {
         if writes.is_empty() || outcome.timed_out || outcome.sandbox_error.is_some() {
             return Ok(outcome);
         }
-        match self
+        let start = Instant::now();
+        let staged = self
             .stage_out(&dir, &run, seq, &writes, place, cmd.max_file_bytes)
-            .await
-        {
+            .await;
+        timing.stage_out_elapsed_ms = Some(elapsed_ms(start));
+        match staged {
             Ok(Ok(())) => Ok(outcome),
             // A step that failed is judged by its exit code; its outputs are not read.
             Ok(Err(_)) | Err(_) if outcome.exit_code != Some(0) => Ok(outcome),
@@ -671,6 +724,60 @@ impl KubeExecutor {
             }),
         }
     }
+
+    async fn run_with_memory_retry(
+        &self,
+        cmd: Command,
+        log: &Sender<Vec<u8>>,
+        asked: u64,
+        most: u64,
+        timings: &mut KubernetesStepTiming,
+    ) -> anyhow::Result<Outcome> {
+        let first = self.run_once(&cmd, log, asked, timings).await?;
+        if first.out_of_memory.is_none() {
+            return Ok(first);
+        }
+        if asked >= most {
+            return Ok(Outcome {
+                out_of_memory: Some(asked),
+                ..first
+            });
+        }
+        // A step that asked for less than a step may ask for, its measured need, and ran out of it
+        // runs once more with the most: what it asked for was too little, which says nothing about
+        // the step's inputs.
+        let _ = log
+            .send(
+                format!(
+                    "[qed: the step used all of its {} MiB; it runs again with {} MiB]\n",
+                    asked >> 20,
+                    most >> 20
+                )
+                .into_bytes(),
+            )
+            .await;
+        let again = self
+            .run_once(
+                &Command {
+                    memory: None,
+                    ..cmd
+                },
+                log,
+                most,
+                timings,
+            )
+            .await?;
+        Ok(Outcome {
+            out_of_memory: again.out_of_memory.map(|_| most),
+            ran_out_of_memory_at: Some(asked),
+            wall_ms: first.wall_ms + again.wall_ms,
+            ..again
+        })
+    }
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn short(run: &str) -> String {
@@ -700,44 +807,17 @@ impl Executor for KubeExecutor {
     async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
         let asked = self.settings.step_memory_of(&cmd)?;
         let most = spec::memory_bytes(&self.settings.step_memory)?;
-        let first = self.run_once(&cmd, &log).await?;
-        if first.out_of_memory.is_none() {
-            return Ok(first);
-        }
-        if asked >= most {
-            return Ok(Outcome {
-                out_of_memory: Some(asked),
-                ..first
-            });
-        }
-        // A step that asked for less than a step may ask for, its measured need, and ran out of it
-        // runs once more with the most: what it asked for was too little, which says nothing about
-        // the step's inputs.
-        let _ = log
-            .send(
-                format!(
-                    "[qed: the step used all of its {} MiB; it runs again with {} MiB]\n",
-                    asked >> 20,
-                    most >> 20
-                )
-                .into_bytes(),
-            )
+        let mut timings = KubernetesStepTiming::default();
+        let result = self
+            .run_with_memory_retry(cmd, &log, asked, most, &mut timings)
             .await;
-        let again = self
-            .run_once(
-                &Command {
-                    memory: None,
-                    ..cmd
-                },
-                &log,
-            )
-            .await?;
-        Ok(Outcome {
-            out_of_memory: again.out_of_memory.map(|_| most),
-            ran_out_of_memory_at: Some(asked),
-            wall_ms: first.wall_ms + again.wall_ms,
-            ..again
-        })
+        match result {
+            Ok(mut outcome) => {
+                outcome.kubernetes_timing = Some(timings);
+                Ok(outcome)
+            }
+            Err(error) => Err(KubernetesTimingError::new(error, timings).into()),
+        }
     }
 
     async fn finish(&self, work: &Path) {

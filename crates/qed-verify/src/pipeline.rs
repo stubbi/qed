@@ -535,14 +535,7 @@ impl<'a> Recorder<'a> {
                 (o, v, r)
             }
             Err(e) => (
-                Outcome {
-                    wall_ms: prior_usage.wall_ms,
-                    cpu_ms: prior_usage.cpu_ms,
-                    peak_memory_bytes: prior_usage.peak_memory_bytes,
-                    log_incomplete: true,
-                    log_transport_interrupted: true,
-                    ..Outcome::default()
-                },
+                replay_fallback::fault_outcome(prior_usage, retried, &e),
                 StepVerdict::Fault,
                 format!("the step could not be run: {e}"),
             ),
@@ -566,6 +559,9 @@ impl<'a> Recorder<'a> {
         }
         if let Some(limit) = outcome.ran_out_of_memory_at {
             outputs.insert("earlier_attempt_out_of_memory_bytes".into(), json!(limit));
+        }
+        if let Some(timing) = &outcome.kubernetes_timing {
+            outputs.insert("kubernetes_timing".into(), json!(timing));
         }
         let record = StepRecord {
             idx,

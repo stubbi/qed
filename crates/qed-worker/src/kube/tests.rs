@@ -857,6 +857,49 @@ async fn oom_evidence_reports_the_actual_pod_limit() {
     assert_eq!(o.out_of_memory, Some(limit(&asked[1])));
 }
 
+#[tokio::test]
+async fn step_timings_separate_worker_phases_without_inventing_container_time() {
+    let cluster = Arc::new(HoldingCluster::new(
+        Duration::from_millis(35),
+        Duration::from_millis(25),
+    ));
+    let (_root, exec, dir) = holding(cluster, |_| {});
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    std::fs::write(dir.join("in/f"), b"input").unwrap();
+    let (o, _) = run(&exec, step_in(&dir, &["in"], &[], None)).await;
+    assert!(o.ok());
+    let timing = o.kubernetes_timing.as_ref().unwrap();
+    let [attempt] = timing.attempts.as_slice() else {
+        panic!("expected one attempt, got {timing:?}");
+    };
+    assert!(attempt.volume_elapsed_ms.is_some());
+    assert!(attempt.memory_wait_ms.is_some());
+    assert!(attempt.path_wait_ms.is_some());
+    assert!(attempt.placement_wait_ms.is_some());
+    assert!(attempt.stage_in_elapsed_ms.unwrap() >= 20);
+    assert!(attempt.job_elapsed_ms.unwrap() >= 30);
+    assert_eq!(attempt.stage_out_elapsed_ms, None);
+    assert_eq!(attempt.api_wait_elapsed_ms, Some(o.wall_ms));
+    assert_eq!(attempt.container_wall_ms, None);
+    assert!(attempt.total_elapsed_ms >= attempt.job_elapsed_ms.unwrap());
+}
+
+#[tokio::test]
+async fn step_timings_include_attempted_output_collection_even_if_it_fails() {
+    let cluster = Arc::new(HoldingCluster::new(
+        Duration::from_millis(35),
+        Duration::from_millis(25),
+    ));
+    let (_root, exec, dir) = holding(cluster, |_| {});
+    std::fs::create_dir_all(dir.join("out")).unwrap();
+    // HoldingCluster succeeds its Jobs but writes no output index.
+    let (o, _) = run(&exec, step_in(&dir, &[], &["out"], None)).await;
+    assert!(o.sandbox_error.is_some());
+    let attempt = &o.kubernetes_timing.as_ref().unwrap().attempts[0];
+    assert_eq!(attempt.job_exit_code, Some(0));
+    assert!(attempt.stage_out_elapsed_ms.unwrap() >= 20);
+}
+
 /// A step that asked for its measured need and ran out of it runs once more with
 /// `QED_STEP_MEMORY`, and its log says so; a step that had `QED_STEP_MEMORY` is not run again.
 #[tokio::test]
@@ -876,6 +919,22 @@ async fn a_measured_step_that_runs_out_of_memory_runs_again_with_the_most() {
     );
     let asked: Vec<Value> = cluster.jobs("step").iter().map(Held::memory).collect();
     assert_eq!(asked, ["2048Mi", "14336Mi"]);
+
+    let timing = o.kubernetes_timing.as_ref().unwrap();
+    assert_eq!(timing.attempts.len(), 2);
+    let (first, second) = (&timing.attempts[0], &timing.attempts[1]);
+    assert_eq!(first.memory_limit_bytes, 2 << 30);
+    assert_eq!(first.job_out_of_memory, Some(true));
+    assert_eq!(second.memory_limit_bytes, 14 << 30);
+    assert_eq!(second.job_out_of_memory, Some(false));
+    assert_eq!(second.job_exit_code, Some(0));
+    for attempt in &timing.attempts {
+        assert!(attempt.job_elapsed_ms.is_some());
+        assert_eq!(attempt.container_wall_ms, None);
+    }
+    let evidence = serde_json::to_value(timing).unwrap();
+    assert_eq!(evidence["cpu_ms"], Value::Null);
+    assert_eq!(evidence["peak_memory_bytes"], Value::Null);
 
     *cluster.out_of_memory.lock().unwrap() = 1;
     let (o, _) = run(&exec, step_in(&dir, &["b"], &[], None)).await;
@@ -1303,6 +1362,7 @@ struct RoomCluster {
     listings: std::sync::atomic::AtomicUsize,
     refuse_volume: bool,
     refuse_jobs: Option<&'static str>,
+    oom_first_step: bool,
     successful_step_delay: Duration,
     jobs: Mutex<Vec<String>>,
     deleted: Mutex<Vec<String>>,
@@ -1345,9 +1405,17 @@ impl Cluster for RoomCluster {
             tokio::time::sleep(self.successful_step_delay).await;
         }
         Ok(Ran {
-            outcome: Outcome {
-                exit_code: Some(0),
-                ..Default::default()
+            outcome: if self.oom_first_step && name.ends_with("-0001-step") {
+                Outcome {
+                    out_of_memory: Some(0),
+                    signal: Some(9),
+                    ..Default::default()
+                }
+            } else {
+                Outcome {
+                    exit_code: Some(0),
+                    ..Default::default()
+                }
             },
             node: None,
         })
@@ -1420,6 +1488,11 @@ async fn a_step_the_cluster_has_no_room_for_ends_with_the_refusal() {
         crate::room::no_room(&e).map(|n| n.why.as_str()),
         Some(QUOTA_REFUSAL)
     );
+    let timing = qed_verify::telemetry::KubernetesTimingError::timing(&e).unwrap();
+    let attempt = &timing.attempts[0];
+    assert!(attempt.volume_elapsed_ms.is_some());
+    assert_eq!(attempt.job_elapsed_ms, None);
+
     assert!(
         cluster.jobs.lock().unwrap().is_empty(),
         "no Job without a volume"
@@ -1438,6 +1511,32 @@ async fn a_step_the_cluster_has_no_room_for_ends_with_the_refusal() {
     let jobs = cluster.jobs.lock().unwrap();
     let kinds: Vec<&str> = jobs.iter().map(|j| j.rsplit('-').next().unwrap()).collect();
     assert_eq!(kinds, ["in", "step", "out"]);
+}
+
+#[tokio::test]
+async fn a_memory_retry_refusal_retains_both_attempts_and_the_original_no_room_error() {
+    let (_root, _, _, exec, dir) = room_executor(RoomCluster {
+        refuse_jobs: Some("-0002-step"),
+        oom_first_step: true,
+        ..Default::default()
+    });
+    let watched = crate::room::Watched::new(&exec);
+    let (log, _rx) = tokio::sync::mpsc::channel(8);
+    let error = watched
+        .run(step_in(&dir, &["in"], &[], Some(2 << 30)), log)
+        .await
+        .unwrap_err();
+    let refusal = crate::room::no_room(&error).unwrap();
+    assert!(refusal.why.ends_with("-0002-step"));
+    assert_eq!(watched.refused().unwrap(), *refusal);
+    assert_eq!(error.to_string(), refusal.why);
+    let timings = qed_verify::telemetry::KubernetesTimingError::timing(&error).unwrap();
+    assert_eq!(timings.attempts.len(), 2);
+    assert_eq!(timings.attempts[0].job_out_of_memory, Some(true));
+    assert_eq!(timings.attempts[0].memory_limit_bytes, 2 << 30);
+    assert_eq!(timings.attempts[1].memory_limit_bytes, 14 << 30);
+    assert_eq!(timings.attempts[1].job_out_of_memory, None);
+    assert!(timings.attempts[1].job_elapsed_ms.is_some());
 }
 
 /// Successful work does not count toward the limit on time refused for room.
