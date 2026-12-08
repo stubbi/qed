@@ -11,6 +11,7 @@
 mod assignment_observation;
 pub mod cluster;
 pub(crate) mod early_reader_seed;
+mod first_spread;
 mod places;
 mod prestage;
 mod replay_memory;
@@ -24,6 +25,7 @@ mod warm_placement;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -63,6 +65,8 @@ struct Run {
     codec: Codec,
     /// Trusted optional scheduling hint, fixed for the run.
     warm_placement_canary: bool,
+    first_placement_spread: bool,
+    first_spread_submitted: AtomicBool,
     /// Trusted terminal polling policy fixed across steps and memory retries.
     fast_terminal_poll: bool,
     early_seed: Option<early_reader_seed::Seed>,
@@ -106,6 +110,7 @@ struct JobPlacement<'a> {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct RunPolicy {
     fast_terminal_poll: bool,
+    first_placement_spread: bool,
     early_seed: Option<early_reader_seed::Seed>,
 }
 
@@ -267,19 +272,21 @@ impl KubeExecutor {
         &self,
         fast_terminal_poll: bool,
         early_seed: Option<early_reader_seed::Seed>,
+        first_placement_spread: bool,
     ) -> RunPolicyExecutor<'_> {
         RunPolicyExecutor {
             inner: self,
             policy: RunPolicy {
                 fast_terminal_poll,
                 early_seed,
+                first_placement_spread,
             },
         }
     }
 
     #[cfg(test)]
     fn fast_terminal_poll(&self) -> RunPolicyExecutor<'_> {
-        self.run_policy(true, None)
+        self.run_policy(true, None, false)
     }
 
     fn staging_dir(&self) -> PathBuf {
@@ -295,6 +302,10 @@ impl KubeExecutor {
     ) -> anyhow::Result<Arc<Run>> {
         if let Some(v) = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(dir) {
             stage_codec::check_fixed(v.codec, codec)?;
+            anyhow::ensure!(
+                v.first_placement_spread == policy.first_placement_spread,
+                "first placement spread policy cannot change during a run"
+            );
             anyhow::ensure!(
                 v.fast_terminal_poll == policy.fast_terminal_poll,
                 "terminal polling policy cannot change during a run"
@@ -320,6 +331,8 @@ impl KubeExecutor {
             claim,
             codec,
             warm_placement_canary: warm_placement_canary && self.settings.warm_library.is_some(),
+            first_placement_spread: policy.first_placement_spread,
+            first_spread_submitted: AtomicBool::new(false),
             fast_terminal_poll: policy.fast_terminal_poll,
             early_seed: policy.early_seed.clone(),
             volume: tokio::sync::Mutex::new(RunVolume {
@@ -342,6 +355,10 @@ impl KubeExecutor {
             run
         };
         stage_codec::check_fixed(run.codec, codec)?;
+        anyhow::ensure!(
+            run.first_placement_spread == policy.first_placement_spread,
+            "first placement spread policy cannot change during a run"
+        );
         anyhow::ensure!(
             run.fast_terminal_poll == policy.fast_terminal_poll,
             "terminal polling policy cannot change during a run"
@@ -454,6 +471,7 @@ impl KubeExecutor {
             assignment_evidence,
         } = placement;
         let mut warm_snapshot = None;
+        let mut spread_first = false;
         match &place {
             places::Place::Required(node) => spec::require_node(&mut job, node),
             places::Place::Free => {
@@ -467,6 +485,9 @@ impl KubeExecutor {
                     }
                     (volume.node.clone(), observe)
                 };
+                spread_first = run.first_placement_spread
+                    && node.is_none()
+                    && !run.first_spread_submitted.load(Ordering::Relaxed);
                 if let Some(node) = node {
                     spec::prefer_node(&mut job, &node);
                 } else if observe {
@@ -480,6 +501,9 @@ impl KubeExecutor {
                     }
                 }
             }
+        }
+        if run.first_placement_spread {
+            first_spread::apply(&mut job, &run.id, spread_first)?;
         }
         // Where this pod goes decides where the run's other pods go while it is live. One step at
         // a time leaves no other pod to place.
@@ -519,6 +543,11 @@ impl KubeExecutor {
                     .map_or(job_seconds, |old| old.min(job_seconds)),
             );
             wait = wait.min(remaining.saturating_add(Duration::from_secs(900)));
+        }
+        if spread_first {
+            // The placement guard serializes unknown first Jobs. Do not spend this attempt
+            // before the retry budget check, or reapply it after a gap or missing readback.
+            run.first_spread_submitted.store(true, Ordering::Relaxed);
         }
         // Observations never change the placement or the result of a Job. Use the readbacks we
         // already make, including the late readback when a Job ended before polling saw a node.

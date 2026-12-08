@@ -1305,7 +1305,7 @@ async fn early_reader_seed_uses_existing_initial_archive_and_later_checks_actual
             "target":"T","target_module":"Statement","candidates":["S"]
         })).unwrap();
         let seed = early_reader_seed::Seed::for_pair(&dir, &env, &pair).unwrap();
-        let policy = exec.run_policy(true, Some(seed));
+        let policy = exec.run_policy(true, Some(seed), false);
         let volume = exec
             .volume_of(&dir, codec, false, &policy.policy)
             .await
@@ -1433,7 +1433,8 @@ async fn early_reader_seed_uses_existing_initial_archive_and_later_checks_actual
                 false,
                 &RunPolicy {
                     fast_terminal_poll: true,
-                    early_seed: None
+                    early_seed: None,
+                    ..Default::default()
                 }
             )
             .await
@@ -1778,6 +1779,119 @@ async fn assignment_overlap_retains_late_collector_readback_and_unknown_step() {
     assert_eq!(observation.terminal.unwrap().other_runs_on_node, None);
 }
 
+#[tokio::test]
+async fn spread_marks_all_selected_jobs_but_constrains_only_first_collector() {
+    let id = "env";
+    let pin = "ghcr.io/stubbi/qed-env@sha256:abc";
+    let settings = spec::test_settings(Path::new("/var/lib/qed"));
+    let pods = vec![
+        warm_placement::ready_fixture(
+            &settings,
+            "qed-verify-warm",
+            "node-a",
+            &settings.image,
+            true,
+            None,
+        ),
+        warm_placement::ready_fixture(
+            &settings,
+            "qed-library-warm",
+            "node-a",
+            &settings.image,
+            true,
+            Some((id, pin)),
+        ),
+    ];
+    for selected in [true, false] {
+        let mut cluster = HoldingCluster::new(Duration::ZERO, Duration::ZERO);
+        cluster.placement_fixture = Some(pods.clone());
+        let cluster = Arc::new(cluster);
+        let (_root, exec, dir) = holding(cluster.clone(), |s| {
+            s.environment_images.insert(id.into(), pin.into());
+            s.warm_library = Some((id.into(), pin.into()));
+        });
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        std::fs::write(dir.join("in/data"), b"first ordinary input").unwrap();
+        let mut command = step_in(&dir, &["in"], &[], None);
+        command.warm_placement_canary = true;
+        let policy = exec.run_policy(false, None, selected);
+        assert!(run(&policy, command.clone()).await.0.ok());
+        std::fs::write(dir.join("in/data"), b"next ordinary input").unwrap();
+        assert!(run(&policy, command).await.0.ok());
+        let mut jobs = cluster.jobs("in");
+        jobs.extend(cluster.jobs("step"));
+        jobs.sort_by_key(|j| j.start);
+        assert_eq!(jobs.len(), 4);
+        assert!(jobs[0].is("in"));
+        for (i, held) in jobs.iter().enumerate() {
+            let pod = &held.job["spec"]["template"];
+            assert_eq!(
+                pod["metadata"]["labels"][first_spread::LABEL].as_str(),
+                selected.then_some(first_spread::VALUE)
+            );
+            assert_eq!(
+                held.job["metadata"]["labels"][first_spread::LABEL].as_str(),
+                selected.then_some(first_spread::VALUE)
+            );
+            let spec = &pod["spec"];
+            assert_eq!(spec["affinity"]["podAntiAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"].is_array(),
+                selected && i == 0);
+            assert_eq!(spec["runtimeClassName"], "gvisor-qed");
+            assert_eq!(spec["nodeSelector"]["sciencehub.sh/pool"], "qed-lean");
+            assert_eq!(spec["automountServiceAccountToken"], false);
+        }
+        let first: Job = serde_json::from_value(jobs[0].job.clone()).unwrap();
+        assert_eq!(preferred_node(&first).as_deref(), Some("node-a"));
+        let other = exec.run_policy(false, None, !selected);
+        let (log, _rx) = channel(8);
+        let error = other
+            .run(step_in(&dir, &["in"], &[], None), log)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("first placement spread policy cannot change"));
+    }
+}
+
+#[tokio::test]
+async fn spread_is_once_even_when_first_job_returns_no_node() {
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let work = root.path().join("work");
+    let dir = work.join("qed-run-0f6b1d2e-6c7a-4e0c-9a51-2b3c4d5e6f70");
+    std::fs::create_dir_all(&dir).unwrap();
+    let cluster = Arc::new(PlacingCluster {
+        jobs: Mutex::new(vec![]),
+        nodes: Mutex::new(vec![None, Some("node-a"), Some("node-a")]),
+    });
+    let exec = KubeExecutor::with(
+        cluster.clone(),
+        Arc::new(MemoryStaging::default()),
+        spec::test_settings(&work),
+    )
+    .unwrap();
+    let policy = exec.run_policy(false, None, true);
+    for _ in 0..3 {
+        assert!(
+            run(&policy, step_in(&dir, &["missing"], &[], None))
+                .await
+                .0
+                .ok()
+        );
+    }
+    let jobs = cluster.jobs.lock().unwrap();
+    assert_eq!(jobs.len(), 3);
+    for (i, j) in jobs.iter().enumerate() {
+        let job = serde_json::to_value(j).unwrap();
+        assert_eq!(
+            job["spec"]["template"]["metadata"]["labels"][first_spread::LABEL],
+            first_spread::VALUE
+        );
+        assert_eq!(
+            job["spec"]["template"]["spec"]["affinity"]["podAntiAffinity"].is_object(),
+            i == 0
+        );
+    }
+}
+
 /// The first collection, rather than the step that follows, owns this observation.
 #[tokio::test]
 async fn warm_placement_is_one_soft_hint_and_preserves_unknown_evidence() {
@@ -2115,59 +2229,67 @@ async fn counted_memory_canary_without_enough_time_faults_without_a_rejection() 
 /// The final volume lock can consume the last enforceable seconds after placement.
 #[tokio::test]
 async fn the_full_retry_checks_its_budget_after_the_last_volume_lock() {
-    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
-    let (_root, exec, dir) = holding(cluster.clone(), |s| {
-        s.step_memory = "10Gi".into();
-        s.run_memory = "20Gi".into();
-    });
-    std::fs::create_dir_all(dir.join("sealed")).unwrap();
-    let mut cmd = step_in(&dir, &["sealed"], &[], None);
-    cmd.timeout = Duration::from_secs(120);
-    let run = exec
-        .volume_of(
+    for selected in [false, true] {
+        let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+        let (_root, exec, dir) = holding(cluster.clone(), |s| {
+            s.step_memory = "10Gi".into();
+            s.run_memory = "20Gi".into();
+        });
+        std::fs::create_dir_all(dir.join("sealed")).unwrap();
+        let mut cmd = step_in(&dir, &["sealed"], &[], None);
+        cmd.timeout = Duration::from_secs(120);
+        let run = exec
+            .volume_of(
+                &dir,
+                exec.settings.stage_codec,
+                false,
+                &RunPolicy {
+                    first_placement_spread: selected,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let lock = run.volume.lock().await;
+        let job = spec::step_job(
+            &exec.settings,
+            "fixture-step",
+            &run.id,
+            &run.claim,
             &dir,
-            exec.settings.stage_codec,
-            false,
-            &RunPolicy::default(),
+            1,
+            &cmd,
         )
-        .await
         .unwrap();
-    let lock = run.volume.lock().await;
-    let job = spec::step_job(
-        &exec.settings,
-        "fixture-step",
-        &run.id,
-        &run.claim,
-        &dir,
-        1,
-        &cmd,
-    )
-    .unwrap();
-    let (log, _rx) = tokio::sync::mpsc::channel(8);
-    let mut timing = KubernetesAttemptTiming::default();
-    let deadline = Instant::now() + spec::MIN_POD_DEADLINE + Duration::from_millis(200);
-    let outcome = {
-        let result = exec.run_on_volume(
-            &run,
-            job,
-            Duration::from_secs(1200),
-            &log,
-            &mut timing,
-            Some(deadline),
-        );
-        tokio::pin!(result);
+        let (log, _rx) = tokio::sync::mpsc::channel(8);
+        let mut timing = KubernetesAttemptTiming::default();
+        let deadline = Instant::now() + spec::MIN_POD_DEADLINE + Duration::from_millis(200);
+        let outcome = {
+            let result = exec.run_on_volume(
+                &run,
+                job,
+                Duration::from_secs(1200),
+                &log,
+                &mut timing,
+                Some(deadline),
+            );
+            tokio::pin!(result);
+            assert!(
+                futures::poll!(&mut result).is_pending(),
+                "the Job is still waiting on the volume lock"
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(lock);
+            result.await.unwrap()
+        };
+        assert!(outcome.sandbox_error.is_some());
+        assert!(cluster.jobs("step").is_empty());
         assert!(
-            futures::poll!(&mut result).is_pending(),
-            "the Job is still waiting on the volume lock"
+            timing.full_retry_timeout_remaining_secs.unwrap() < spec::MIN_POD_DEADLINE.as_secs()
         );
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        drop(lock);
-        result.await.unwrap()
-    };
-    assert!(outcome.sandbox_error.is_some());
-    assert!(cluster.jobs("step").is_empty());
-    assert!(timing.full_retry_timeout_remaining_secs.unwrap() < spec::MIN_POD_DEADLINE.as_secs());
-    assert_eq!(timing.job_elapsed_ms, None);
+        assert_eq!(timing.job_elapsed_ms, None);
+        assert!(!run.first_spread_submitted.load(Ordering::Relaxed));
+    }
 }
 
 #[tokio::test]

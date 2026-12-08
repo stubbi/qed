@@ -205,15 +205,24 @@ impl KubeCluster {
         name: &str,
         wait: Duration,
         log: &Sender<Vec<u8>>,
-        created: Option<&Job>,
+        submission: Option<(&Job, &Job)>,
         fast_terminal_poll: bool,
     ) -> anyhow::Result<Outcome> {
         let mut observed = super::timing::Observed::default();
-        if let Some(job) = created {
-            observed.job(job);
+        if let Some((_, created)) = submission {
+            observed.job(created);
         }
+        let spread = submission
+            .and_then(|(sent, created)| super::first_spread::Readback::new(sent, created));
         let mut outcome = self
-            .wait_observed(name, wait, log, &mut observed, fast_terminal_poll)
+            .wait_observed(
+                name,
+                wait,
+                log,
+                &mut observed,
+                fast_terminal_poll,
+                spread.as_ref(),
+            )
             .await?;
         outcome.kubernetes_pod_timing = Some(observed.finish());
         Ok(outcome)
@@ -226,6 +235,7 @@ impl KubeCluster {
         log: &Sender<Vec<u8>>,
         observed: &mut super::timing::Observed,
         fast_terminal_poll: bool,
+        spread: Option<&super::first_spread::Readback>,
     ) -> anyhow::Result<Outcome> {
         let started = Instant::now();
         let deadline = started + wait;
@@ -305,7 +315,11 @@ impl KubeCluster {
                         break p.metadata.name.unwrap_or_default();
                     }
                     if started.elapsed() > self.patience.placement
-                        && let Some(why) = no_node(&p)
+                        && let Some(why) = no_node(&p).or_else(|| {
+                            spread
+                                .and_then(|rule| rule.blocked(&p))
+                                .map(|message| clip(message, 240))
+                        })
                     {
                         return Err(NoRoom::new(
                             format!(
@@ -788,7 +802,7 @@ impl Cluster for KubeCluster {
             .await
             .map_err(|e| refused(e, "the step's Job"))?;
         let out = self
-            .wait(&name, wait, log, Some(&created), fast_terminal_poll)
+            .wait(&name, wait, log, Some((job, &created)), fast_terminal_poll)
             .await;
         // Read before the Job goes: its pod goes with it. Not knowing the node costs a later step
         // a move of the volume, nothing more.
@@ -1637,6 +1651,112 @@ mod tests {
             outcome.sandbox_error,
             Some(format!("the cluster refused the step's pod: {policy}"))
         );
+    }
+
+    #[tokio::test]
+    async fn only_confirmed_first_spread_refusal_waits_for_room_after_margin() {
+        use axum::{Json, Router, routing::get};
+        let settings = super::super::spec::test_settings(std::path::Path::new("/var/lib/qed"));
+        let mut sent = super::super::spec::collect_job(
+            &settings,
+            "step",
+            "a",
+            "qed-run-a",
+            "https://example.test",
+            "sha",
+        )
+        .unwrap();
+        super::super::first_spread::apply(&mut sent, "a", true).unwrap();
+        let mut created = sent.clone();
+        created.metadata.uid = Some("exact-job-uid".into());
+        let template = serde_json::to_value(&created.spec.as_ref().unwrap().template).unwrap();
+        let message = "0/2 nodes are available: 2 node(s) didn't match pod anti-affinity rules.";
+        let pod = |owner: &str, why: &str| {
+            let mut meta = template["metadata"].clone();
+            meta["name"] = json!("step-pod");
+            meta["ownerReferences"] = json!([{
+                "apiVersion":"batch/v1","kind":"Job","name":"step","uid":owner,"controller":true
+            }]);
+            json!({
+                "apiVersion":"v1","kind":"Pod","metadata":meta,
+                "spec":template["spec"],
+                "status":{"phase":"Pending","conditions":[{"type":"PodScheduled","status":"False",
+                    "reason":"Unschedulable","message":why}]}
+            })
+        };
+        let api = |pod: serde_json::Value| {
+            Router::new()
+                .route("/apis/batch/v1/namespaces/test/jobs/step", get(|| async {
+                    Json(json!({"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"step"},"status":{}}))
+                }))
+                .route("/api/v1/namespaces/test/pods", get(move || {
+                    let pod = pod.clone();
+                    async move { Json(json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":[pod]})) }
+                }))
+                .route("/api/v1/namespaces/test/events", get(|| async {
+                    Json(json!({"apiVersion":"v1","kind":"EventList","metadata":{},"items":[]}))
+                }))
+        };
+        let (log, _rx) = tokio::sync::mpsc::channel(1);
+        let margin = Duration::from_millis(100);
+        let started = Instant::now();
+        let error = quick(api(pod("exact-job-uid", message)), margin)
+            .wait(
+                "step",
+                Duration::from_secs(2),
+                &log,
+                Some((&sent, &created)),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(crate::room::no_room(&error).unwrap().waited >= margin);
+        assert!(started.elapsed() >= margin);
+        let wrong_owner = pod("other-job", message);
+        let wrong_reason = pod(
+            "exact-job-uid",
+            "0/2 nodes are available: 2 node(s) didn't match Pod's node affinity/selector.",
+        );
+        let existing_only = pod(
+            "exact-job-uid",
+            "0/2 nodes are available: 2 node(s) didn't satisfy existing pods anti-affinity rules.",
+        );
+        let mut wrong_term = pod("exact-job-uid", message);
+        wrong_term["spec"]["affinity"]["podAntiAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+            [0]["topologyKey"] = json!("topology.kubernetes.io/zone");
+        for pod in [wrong_owner, wrong_reason, existing_only, wrong_term] {
+            let outcome = quick(api(pod), margin)
+                .wait(
+                    "step",
+                    Duration::from_millis(250),
+                    &log,
+                    Some((&sent, &created)),
+                    false,
+                )
+                .await
+                .unwrap();
+            assert!(outcome.sandbox_error.unwrap().contains("did not start"));
+        }
+        let unselected = super::super::spec::collect_job(
+            &settings,
+            "step",
+            "a",
+            "qed-run-a",
+            "https://example.test",
+            "sha",
+        )
+        .unwrap();
+        let outcome = quick(api(pod("exact-job-uid", message)), margin)
+            .wait(
+                "step",
+                Duration::from_millis(250),
+                &log,
+                Some((&unselected, &created)),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(outcome.sandbox_error.unwrap().contains("did not start"));
     }
 
     /// A pod that no node has room for waits for the autoscaler, and its run goes back to the

@@ -1,7 +1,7 @@
 //! The worker's configuration, read once at start-up from the environment.
 //! `docs/operations.md` lists every variable.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use qed_verify::env::{Environment, Reference};
@@ -36,6 +36,8 @@ pub struct Config {
     pub comparator_derive_canary: Option<String>,
     /// Exact operator-selected first-placement observation and soft hint.
     pub warm_placement_canary: bool,
+    /// Independent exact first-placement spread experiment.
+    pub first_placement_spread: SpreadAllowlist,
     /// Operator-only batching of prepared advisory export-reader inputs.
     pub pair_readers_prestage_canary: bool,
     /// Operator-only bounded terminal observation for the exact Kubernetes pair.
@@ -156,6 +158,78 @@ impl SharedModuleReplay {
                         if pair.replay_input_sha256().is_ok_and(|sha| sha == *pair_input_sha256))
             }
         }
+    }
+}
+
+/// Independent placement-only selector. No other canary uses this allowlist.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpreadAllowlist(BTreeSet<(String, String, String)>);
+
+impl SpreadAllowlist {
+    pub fn parse(value: &str) -> anyhow::Result<Self> {
+        if value.is_empty() || value == "off" {
+            return Ok(Self::default());
+        }
+        let mut entries = BTreeSet::new();
+        for entry in value.split(',') {
+            anyhow::ensure!(
+                entries.len() < 3,
+                "QED_FIRST_PLACEMENT_SPREAD_CANARY accepts at most three distinct exact tuples"
+            );
+            let invalid = || {
+                anyhow::anyhow!(
+                    "QED_FIRST_PLACEMENT_SPREAD_CANARY expects environment-id:library-image-sha256:pair-input-sha256[,tuple]"
+                )
+            };
+            let (environment, rest) = entry.split_once(':').ok_or_else(invalid)?;
+            let (digest, pair) = rest.split_once(':').ok_or_else(invalid)?;
+            anyhow::ensure!(
+                pair.len() == 64
+                    && pair
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                "QED_FIRST_PLACEMENT_SPREAD_CANARY: pair fingerprint must be lowercase SHA-256"
+            );
+            let image = format!("ghcr.io/stubbi/qed-env@sha256:{digest}");
+            let images = parse_environment_images(&format!("{environment}={image}"))
+                .map_err(|e| anyhow::anyhow!("QED_FIRST_PLACEMENT_SPREAD_CANARY: {e}"))?;
+            anyhow::ensure!(
+                images.len() == 1 && images.get(environment) == Some(&image),
+                "QED_FIRST_PLACEMENT_SPREAD_CANARY: specify exactly one environment and image digest"
+            );
+            anyhow::ensure!(
+                entries.insert((environment.into(), image, pair.into())),
+                "QED_FIRST_PLACEMENT_SPREAD_CANARY: duplicate exact tuple"
+            );
+        }
+        Ok(Self(entries))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Select only after matching the trusted resolved environment and canonical pair fingerprint.
+    pub fn allows(&self, env: &Environment, spec: &Spec) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let Spec::Pair(pair) = spec else { return false };
+        let Some(image) = env.images.get("environment") else {
+            return false;
+        };
+        if !self
+            .0
+            .iter()
+            .any(|(id, pin, _)| id == &env.id && pin == image)
+        {
+            return false;
+        }
+        pair.replay_input_sha256().is_ok_and(|sha| {
+            self.0
+                .iter()
+                .any(|(id, pin, input)| id == &env.id && pin == image && input == &sha)
+        })
     }
 }
 
@@ -331,6 +405,12 @@ impl Config {
                 "local".into()
             }
         });
+        let first_placement_spread =
+            SpreadAllowlist::parse(&var("QED_FIRST_PLACEMENT_SPREAD_CANARY").unwrap_or_default())?;
+        anyhow::ensure!(
+            first_placement_spread.is_empty() || executor == "kube",
+            "QED_FIRST_PLACEMENT_SPREAD_CANARY requires the kube executor"
+        );
         let shared_module_replay =
             SharedModuleReplay::parse(&var("QED_SHARED_MODULE_REPLAY").unwrap_or_default())?;
         let replay_memory_canary = match var("QED_REPLAY_MEMORY_CANARY").as_deref() {
@@ -443,6 +523,7 @@ impl Config {
             stage_codec_canary,
             comparator_derive_canary,
             warm_placement_canary,
+            first_placement_spread,
             pair_readers_prestage_canary,
             fast_terminal_poll_canary,
             early_reader_seed_canary,
@@ -1178,6 +1259,108 @@ mod tests {
         ] {
             assert!(config(Some(malformed)).is_err(), "{malformed}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn first_spread_allowlist_is_exact_bounded_and_independent() -> anyhow::Result<()> {
+        use qed_verify::spec::PairSpec;
+        let mut env: Environment = serde_json::from_str(include_str!(
+            "../../../deploy/verify/environments/env-v4.33.1-core.json"
+        ))?;
+        let digest = "a".repeat(64);
+        env.id = "qualification-env".into();
+        env.images.insert(
+            "environment".into(),
+            format!("ghcr.io/stubbi/qed-env@sha256:{digest}"),
+        );
+        let pair: PairSpec = serde_json::from_value(serde_json::json!({
+            "source":"requests","external_id":"one",
+            "challenge":[{"module":"Statement","path":"Statement.lean","text":"theorem T : True := by trivial"}],
+            "solution":{"module":"QedSubmission","path":"Proof.lean","text":"import Statement\ntheorem S : True := T"},
+            "target":"T","target_module":"Statement","candidates":["S"]
+        }))?;
+        let pairs: Vec<_> = (0..4)
+            .map(|n| {
+                let mut p = pair.clone();
+                p.solution.text.push_str(&" ".repeat(n));
+                p
+            })
+            .collect();
+        let keys: Vec<_> = pairs
+            .iter()
+            .map(|p| {
+                p.replay_input_sha256()
+                    .map(|sha| format!("{}:{digest}:{sha}", env.id))
+            })
+            .collect::<Result<_, _>>()?;
+        let list = SpreadAllowlist::parse(&keys[..3].join(","))?;
+        assert!(SpreadAllowlist::parse("")?.is_empty());
+        assert!(SpreadAllowlist::parse("off")?.is_empty());
+        for p in &pairs[..3] {
+            assert!(list.allows(&env, &Spec::Pair(p.clone())));
+        }
+        assert!(!list.allows(&env, &Spec::Pair(pairs[3].clone())));
+        let mut other = env.clone();
+        other.id.push_str("-other");
+        assert!(!list.allows(&other, &Spec::Pair(pair.clone())));
+        other.id = env.id.clone();
+        other.images.remove("environment");
+        assert!(!list.allows(&other, &Spec::Pair(pair.clone())));
+        other.images.insert(
+            "environment".into(),
+            format!("ghcr.io/stubbi/qed-env@sha256:{}", "b".repeat(64)),
+        );
+        assert!(!list.allows(&other, &Spec::Pair(pair.clone())));
+        for bad in [
+            "all".into(),
+            keys.join(","),
+            format!("{},{}", keys[0], keys[0]),
+            format!("{},", keys[0]),
+            keys[0].to_ascii_uppercase(),
+            "bad/id:a:b".into(),
+        ] {
+            assert!(SpreadAllowlist::parse(&bad).is_err(), "{bad}");
+        }
+        let config = |placement: Option<&str>, shared: &str, executor: &str| {
+            Config::from_env_values(|name| match name {
+                "DATABASE_URL" => Some("postgresql://localhost/qed".to_string()),
+                "QED_EXECUTOR" => Some(executor.into()),
+                "QED_FIRST_PLACEMENT_SPREAD_CANARY" => placement.map(str::to_owned),
+                "QED_SHARED_MODULE_REPLAY" => Some(shared.into()),
+                _ => None,
+            })
+        };
+        assert!(
+            config(None, "off", "kube")?
+                .first_placement_spread
+                .is_empty()
+        );
+        assert!(
+            config(Some("off"), "all", "kube")?
+                .first_placement_spread
+                .is_empty()
+        );
+        let selected = config(Some(&keys[..3].join(",")), "off", "kube")?;
+        assert_eq!(selected.shared_module_replay, SharedModuleReplay::Off);
+        for pair in &pairs[..3] {
+            assert!(
+                selected
+                    .first_placement_spread
+                    .allows(&env, &Spec::Pair(pair.clone()))
+            );
+            assert!(
+                !selected
+                    .shared_module_replay
+                    .allows(&env, &Spec::Pair(pair.clone()))
+            );
+        }
+        assert!(
+            config(Some(&keys[0]), "all", "kube")?
+                .first_placement_spread
+                .allows(&env, &Spec::Pair(pair))
+        );
+        assert!(config(Some(&keys[0]), "off", "local").is_err());
         Ok(())
     }
 

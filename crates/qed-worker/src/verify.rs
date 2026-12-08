@@ -316,11 +316,12 @@ async fn run_created(
     } else {
         None
     };
+    let spread = app.config.first_placement_spread.allows(env, spec);
     let selected = app
         .kube
         .as_ref()
-        .filter(|_| fast_terminal || seed.is_some())
-        .map(|kube| kube.run_policy(fast_terminal, seed));
+        .filter(|_| fast_terminal || seed.is_some() || spread)
+        .map(|kube| kube.run_policy(fast_terminal, seed, spread));
     let inner: &dyn pipeline::Executor = match &selected {
         Some(selected) => selected,
         None => app.executor.as_ref(),
