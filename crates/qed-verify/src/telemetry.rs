@@ -12,6 +12,24 @@ pub struct StageArchiveSize {
     pub wire_bytes: u64,
 }
 
+/// Additional intervals from the already-read Job and Pod status and the worker's API wait.
+/// Status intervals may span different clocks. Report only ordered, non-sentinel endpoints;
+/// these are observations, not a measurement of image pull or volume setup in isolation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct KubernetesPodTiming {
+    pub job_created_to_pod_created_ms: Option<u64>,
+    pub pod_created_to_scheduled_ms: Option<u64>,
+    pub pod_scheduled_to_start_ms: Option<u64>,
+    pub pod_start_to_container_start_ms: Option<u64>,
+    pub container_finish_to_job_completion_ms: Option<u64>,
+    /// From the start of API wait to the first observed non-Pending Pod.
+    pub api_wait_until_non_pending_ms: Option<u64>,
+    /// Includes opening the log stream, the running container's output and transport waits.
+    pub log_follow_elapsed_ms: Option<u64>,
+    /// From the end of log follow to observing terminal Pod status or reaching the deadline.
+    pub terminal_status_poll_elapsed_ms: Option<u64>,
+}
+
 /// Observed phases of one Kubernetes step attempt, in order of execution. A value of zero
 /// is a measurement below a millisecond. Null means the measurement is not available or the
 /// phase was not attempted. The recorded phase intervals can be shorter than the total.
@@ -35,6 +53,9 @@ pub struct KubernetesAttemptTiming {
     /// Runtime-reported container finish less start, when both timestamps exist and are ordered.
     /// Does not include waiting for a node, pulls, mounts, or log retrieval.
     pub container_wall_ms: Option<u64>,
+    /// More detail for the main step's API wait, when supplied by its cluster adapter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_timing: Option<KubernetesPodTiming>,
     /// Inclusive output transfer, if attempted.
     pub stage_out_elapsed_ms: Option<u64>,
     /// Completed input copies, including a shared pair preparation by this attempt.

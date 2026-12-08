@@ -91,6 +91,8 @@ pub struct Outcome {
     /// when either timestamp is unavailable; not the legacy worker/API wall interval. After a
     /// retry, this is the last attempt's value; see `kubernetes_timing` for all attempts.
     pub container_wall_ms: Option<u64>,
+    /// Extra Job and Pod timing observed by the Kubernetes adapter for this attempt only.
+    pub kubernetes_pod_timing: Option<crate::telemetry::KubernetesPodTiming>,
     /// Trusted worker phase measurements, including every attempt of a Kubernetes step.
     pub kubernetes_timing: Option<crate::telemetry::KubernetesStepTiming>,
 }
@@ -836,6 +838,7 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         out_of_memory: None,
         ran_out_of_memory_at: None,
         container_wall_ms: None,
+        kubernetes_pod_timing: None,
         kubernetes_timing: None,
     })
 }

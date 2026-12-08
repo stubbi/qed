@@ -392,7 +392,22 @@ the sum of these intervals when memory is retried. Each attempt also records
 present and ordered, `container_wall_ms`. The latter is the runtime-reported container
 duration, with the timestamp resolution of the API. It is not a separate measurement of
 scheduler, image pull or mount latency. The worker does not subtract these overlapping
-intervals to estimate a startup time. The Kubernetes API does not supply a trusted sample of
+intervals to estimate a startup time.
+
+The main step's optional `pod_timing` records additional observations from the same API reads.
+They separate Job creation to Pod creation, Pod creation to `PodScheduled=True`, that condition
+to the kubelet's `status.startTime`, and `status.startTime` to the terminated container's
+`startedAt`. The latter interval can include image pulls, volume preparation and container
+startup; it cannot isolate any one of them. Container finish to Job `completionTime` is present
+only if an existing Job read reported completion. The worker does not wait for completion or
+issue another read to obtain it. Status timestamps may come from different clocks. Missing,
+sentinel and reversed endpoints yield null; ordered intervals are still subject to clock skew
+and timestamp resolution. The worker also measures the time until it observes a non-Pending
+Pod, the log-follow interval (which includes running time), and polling after log follow until
+terminal status or the deadline. These are monotonic worker measurements, within the existing
+API wait; they are not extra time to add to it. No guest log supplies these timings.
+
+The Kubernetes API does not supply a trusted sample of
 CPU time or peak cgroup memory, which remain null in the timing output. The legacy top-level
 CPU and peak memory fields remain zero for compatibility; they are not measurements. The
 worker does not read resource figures from a step's output, and these timings do not

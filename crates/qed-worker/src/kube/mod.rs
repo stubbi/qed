@@ -13,6 +13,7 @@ mod places;
 mod prestage;
 pub mod spec;
 pub mod staging;
+mod timing;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -796,6 +797,7 @@ impl KubeExecutor {
             .await?;
         timing.api_wait_elapsed_ms = Some(outcome.wall_ms);
         timing.container_wall_ms = outcome.container_wall_ms;
+        timing.pod_timing = outcome.kubernetes_pod_timing;
         timing.job_exit_code = outcome.exit_code;
         timing.job_signal = outcome.signal;
         timing.job_timed_out = Some(outcome.timed_out);
