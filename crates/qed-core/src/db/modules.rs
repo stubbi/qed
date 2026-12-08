@@ -225,6 +225,7 @@ pub async fn record(
                            $8::jsonb[], $9::text[], $10::bigint[], $11::text[], $12::text[])
               as u(key, environment, module, source, lean, imports, compiled, bytes, step, image)
          where v.id = $1 and v.runner = 'qed' and u.environment = v.environment_id
+           and not (v.attestation ? 'research_dependency')
            and (v.visibility = 'public' or c.owner_id is not null)
          on conflict do nothing",
     )
@@ -371,6 +372,29 @@ mod tests {
             .unwrap();
         tx.commit().await.unwrap();
         n
+    }
+
+    #[tokio::test]
+    async fn research_dependency_marker_excludes_v1_module_persistence() {
+        let Some(pool) = testdb::pool().await else {
+            return;
+        };
+        let vid = verification(&pool, 1, "public", None).await;
+        let mut raw = serde_json::json!({});
+        raw["research_dependency"] = serde_json::json!({
+            "schema": "qed.research-dependency/v1",
+            "bundle_sha256": "a".repeat(64),
+            "check_report_sha256": "b".repeat(64),
+        });
+        // A disposable inconsistent fixture tests the independent v1 DB write guard.
+        sqlx::query("update verifications set attestation=$1 where id=$2")
+            .bind(raw)
+            .bind(vid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let m = new_module("Statements.A", OLEAN);
+        assert_eq!(record_one(&pool, vid, &m).await, 0);
     }
 
     #[tokio::test]

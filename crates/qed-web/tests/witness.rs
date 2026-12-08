@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 fn attestation() -> Attestation {
     Attestation {
         schema: SCHEMA.into(),
+        research_dependency: None,
         subject: Subject::Pair(PairSubject {
             source: "witness-test".into(),
             external_id: "x-1".into(),

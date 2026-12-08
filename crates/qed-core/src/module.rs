@@ -240,9 +240,14 @@ pub fn kernels_accepted_modules(a: &Attestation) -> bool {
 }
 
 /// The modules QED records from a run: those it built itself, as Kubernetes Jobs, with nothing
-/// left unsealed, in a run of QED's own whose counted kernels all accepted them.
+/// left unsealed, in an ordinary run of QED's own whose counted kernels all accepted them.
+/// Private research dependency trials use a separate identity and record no v1 modules.
 pub fn recordable(a: &Attestation) -> Vec<BuiltModule> {
-    if a.run.runner != "qed" || !a.check_seal() || !kernels_accepted_modules(a) {
+    if a.research_dependency.is_some()
+        || a.run.runner != "qed"
+        || !a.check_seal()
+        || !kernels_accepted_modules(a)
+    {
         return vec![];
     }
     challenge_modules(a)
@@ -450,6 +455,7 @@ mod tests {
         let result = RunResult::of_steps(&steps);
         Attestation {
             schema: SCHEMA.into(),
+            research_dependency: None,
             subject: Subject::Pair(PairSubject {
                 source: "s".into(),
                 external_id: "e".into(),
@@ -548,6 +554,28 @@ mod tests {
         assert_eq!(m[1].key, m[1].inputs.key());
         assert_eq!(recordable(&a).len(), 2);
         assert_eq!(status(&a), KERNELS_ACCEPTED);
+    }
+
+    #[test]
+    fn research_dependency_trial_cannot_list_or_supply_v1_modules_even_in_core() {
+        let ordinary = pair(steps(json!({"olean_sha256": OLEAN_B})));
+        assert!(ordinary.environment.packages.is_empty());
+        assert_eq!(status(&ordinary), KERNELS_ACCEPTED);
+        assert_eq!(recordable(&ordinary).len(), 2);
+        let mut raw = serde_json::to_value(ordinary).unwrap();
+        raw["research_dependency"] = json!({
+            "schema": "qed.research-dependency/v1",
+            "bundle_sha256": "a".repeat(64),
+            "check_report_sha256": "b".repeat(64),
+        });
+        let marked: Attestation = serde_json::from_value(raw).unwrap();
+        let marked = marked.seal().unwrap();
+        let kernels = listing::counted_kernels(&marked);
+        assert!(kernels.is_empty());
+        assert_eq!(listing::judge(&[], &kernels).status, "unchecked");
+        assert!(!listing::judge_declaration(&[], false, false, &kernels).listed());
+        assert_eq!(status(&marked), "unchecked");
+        assert!(recordable(&marked).is_empty());
     }
 
     #[test]

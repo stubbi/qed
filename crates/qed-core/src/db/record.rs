@@ -5,7 +5,7 @@ use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use super::registry::{self, CandidateInput};
-use crate::attestation::{Attestation, Subject};
+use crate::attestation::{Attestation, ResearchDependencyEvidence, SCHEMA, Subject};
 use crate::listing;
 use crate::log::Entry;
 use crate::run::RunResult;
@@ -160,6 +160,107 @@ async fn insert_declarations(
     Ok(ids)
 }
 
+/// Selected by the trusted worker, independently of any fields in an attestation. Selection
+/// remains a trial even when its separately qualified report is missing.
+#[derive(Debug, Clone, Copy)]
+pub enum RecordIntent<'a> {
+    Ordinary,
+    PrivateDependencyTrial {
+        owner_id: Uuid,
+        job_id: Uuid,
+        expected: Option<&'a ResearchDependencyEvidence>,
+    },
+}
+
+impl RecordIntent<'_> {
+    /// A missing or unexpected marker is an infrastructure fault, never a mathematical verdict.
+    /// The worker checks this before storing the attestation; the DB writer checks it again.
+    pub fn check_attestation(self, a: &Attestation) -> anyhow::Result<()> {
+        match self {
+            Self::Ordinary => anyhow::ensure!(
+                a.research_dependency.is_none(),
+                "ordinary recording cannot contain research dependency evidence"
+            ),
+            Self::PrivateDependencyTrial { expected, .. } => {
+                let expected = expected.ok_or_else(|| {
+                    anyhow::anyhow!("the selected dependency trial has no qualified report")
+                })?;
+                anyhow::ensure!(
+                    expected.valid() && a.research_dependency.as_ref() == Some(expected),
+                    "the selected dependency trial does not have its exact evidence marker"
+                );
+                anyhow::ensure!(
+                    a.schema == SCHEMA
+                        && matches!(a.subject, Subject::Pair(_))
+                        && a.run.runner == "qed"
+                        && a.run.operated_by == "qed"
+                        && RunResult::of_steps(&a.steps) == a.claim.result,
+                    "the selected dependency trial is not a sealed QED pair result"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Match the existing private batch association before writing any evidence. The candidate row
+/// is already locked by `lock_candidate_input` and the worker already holds its job lease fence.
+async fn trial_owner(
+    tx: &mut Transaction<'_, Postgres>,
+    intent: RecordIntent<'_>,
+    a: &Attestation,
+    run_id: Uuid,
+    candidate_id: Option<Uuid>,
+    project_id: Option<Uuid>,
+    current: bool,
+) -> anyhow::Result<Option<Uuid>> {
+    let RecordIntent::PrivateDependencyTrial {
+        owner_id, job_id, ..
+    } = intent
+    else {
+        return Ok(None);
+    };
+    let (Some(candidate_id), Subject::Pair(pair)) = (candidate_id, &a.subject) else {
+        anyhow::bail!("the selected dependency trial needs a private batch pair")
+    };
+    anyhow::ensure!(
+        current
+            && project_id.is_none()
+            && pair.source == "verification-requests"
+            && pair.external_id == candidate_id.to_string()
+            && a.run.run_id == run_id.to_string(),
+        "the selected dependency trial's candidate or run identity differs"
+    );
+    let found: Option<Uuid> = sqlx::query_scalar(
+        "select c.id from candidates c
+         join verification_batch_items i on i.candidate_id = c.id and i.job_id = $3
+         join verification_batches b on b.id = i.batch_id and b.owner_id = $2
+         join jobs j on j.id = i.job_id and j.state = 'running' and j.kind = 'verify'
+              and j.payload->>'candidate' = c.id::text and j.payload->>'via' = 'verification-batch'
+         join runs r on r.id = $4 and r.candidate_id = c.id and r.job_id = j.id
+              and r.state = 'running' and r.verification_id is null and r.kind = 'pair'
+              and r.runner = 'qed' and r.visibility = 'private' and r.environment_id = $5
+              and (r.owner_id is null or r.owner_id = $2)
+         where c.id = $1 and c.owner_id = $2 and c.visibility = 'private'
+           and c.source_id = 'verification-requests' and c.kind = 'pair' and c.state = 'running'
+           and c.project_id is null and c.external_id = $6 and c.payload->>'environment' = $5
+         for share of i, b, j, r",
+    )
+    .bind(candidate_id)
+    .bind(owner_id)
+    .bind(job_id)
+    .bind(run_id)
+    .bind(&a.environment.id)
+    .bind(&pair.external_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    anyhow::ensure!(
+        found == Some(candidate_id),
+        "the selected dependency trial has no matching private owner, batch, job and run"
+    );
+    Ok(Some(owner_id))
+}
+
 /// Record a sealed run. `project_id` is the project the candidate belongs to (for a pair, the
 /// project of the repository the pair comes from). The caller passes its transaction so that the job
 /// can be completed in it: a worker that lost its lease writes nothing.
@@ -173,6 +274,32 @@ pub async fn record(
     declarations: &[DeclarationRow],
     ancestry: &[String],
 ) -> anyhow::Result<Recorded> {
+    record_with_intent(
+        tx,
+        run_id,
+        candidate_input,
+        project_id,
+        attestation,
+        declarations,
+        ancestry,
+        RecordIntent::Ordinary,
+    )
+    .await
+}
+
+/// The job-fenced writer with explicit independently selected recording intent.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_with_intent(
+    tx: &mut Transaction<'_, Postgres>,
+    run_id: Uuid,
+    candidate_input: Option<CandidateInput>,
+    project_id: Option<Uuid>,
+    attestation: &Attestation,
+    declarations: &[DeclarationRow],
+    ancestry: &[String],
+    intent: RecordIntent<'_>,
+) -> anyhow::Result<Recorded> {
+    intent.check_attestation(attestation)?;
     anyhow::ensure!(
         attestation.check_seal(),
         "the attestation's seal does not hold"
@@ -192,6 +319,16 @@ pub async fn record(
     };
     let update_projection = current && !elsewhere;
     let candidate_id = candidate_input.map(|input| input.id);
+    let trial_owner = trial_owner(
+        tx,
+        intent,
+        a,
+        run_id,
+        candidate_id,
+        project_id,
+        update_projection,
+    )
+    .await?;
     anyhow::ensure!(
         !matches!(&a.subject, Subject::Source(_)) || visibility == "private",
         "native source evidence belongs to a private candidate"
@@ -240,9 +377,9 @@ pub async fn record(
     let vid: Uuid = sqlx::query_scalar(
         "insert into verifications (candidate_id, build_id, environment_id, verifier_version, started_at, finished_at, result,
                                     reason, kernels, stats, attestation, attestation_sha256, kind, runner, subject_sha256,
-                                    run_id, visibility, candidate_input_generation)
+                                    run_id, visibility, candidate_input_generation, owner_id)
          values ($1, $2, $3, $4, $5::timestamptz, $6::timestamptz, $7, $8, $9, $10, $11,
-                 $12, $13, $14, $15, $16, $17, $18)
+                 $12, $13, $14, $15, $16, $17, $18, $19)
          returning id",
     )
     .bind(candidate_id)
@@ -263,6 +400,7 @@ pub async fn record(
     .bind(run_id)
     .bind(&visibility)
     .bind(candidate_input.map_or(0, |input| input.generation))
+    .bind(trial_owner)
     .fetch_one(&mut **tx)
     .await?;
     // Each declaration is judged on its own (crate::listing); a run that did not pass judges none.
@@ -293,6 +431,7 @@ pub async fn record(
     // Theorems: a passing run lists what it proved; a run that did not pass, or ran elsewhere,
     // changes no listing.
     if a.claim.result == RunResult::Pass
+        && trial_owner.is_none()
         && update_projection
         && let Some(pid) = project_id
     {
@@ -363,7 +502,11 @@ pub async fn record(
     } else {
         false
     };
-    if a.claim.result == RunResult::Fail && update_projection && !batch_only {
+    if a.claim.result == RunResult::Fail
+        && trial_owner.is_none()
+        && update_projection
+        && !batch_only
+    {
         sqlx::query(
             "update theorems t set status = 'failed', latest_verification_id = $1
              from verifications v
@@ -378,11 +521,12 @@ pub async fn record(
         .await?;
     }
     let entry = append_log(tx, vid, &a.attestation_sha256).await?;
-    sqlx::query("update runs set state = 'finished', result = $2, verification_id = $3, subject_sha256 = $4, finished_at = now(), updated_at = now() where id = $1")
+    sqlx::query("update runs set state = 'finished', result = $2, verification_id = $3, subject_sha256 = $4, owner_id = coalesce($5, owner_id), finished_at = now(), updated_at = now() where id = $1")
         .bind(run_id)
         .bind(a.claim.result.as_str())
         .bind(vid)
         .bind(a.subject.digest()?)
+        .bind(trial_owner)
         .execute(&mut **tx)
         .await?;
     if let Some(c) = candidate_id.filter(|_| update_projection) {
@@ -563,6 +707,9 @@ pub async fn check_log(pool: &sqlx::PgPool) -> anyhow::Result<LogCheck> {
         head: head.map(|h| h.entry_sha256),
     })
 }
+
+#[cfg(test)]
+mod research_dependency_tests;
 
 #[cfg(test)]
 mod tests {

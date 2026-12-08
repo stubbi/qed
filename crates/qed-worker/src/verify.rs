@@ -355,6 +355,9 @@ async fn run_created(
             .filter(|_| !rechecks)
             .map(|r| r as &dyn qed_verify::reuse::ModuleRegistry),
     };
+    // The recording intent must come from trusted selection, independently of the attestation.
+    // The private dependency trial has no selector or activation path yet.
+    let record_intent = record::RecordIntent::Ordinary;
     let started = std::time::Instant::now();
     let out = match spec {
         Spec::Pair(p) => pipeline::run_pair(&ctx, p).await,
@@ -371,6 +374,7 @@ async fn run_created(
         anyhow::bail!("the job's lease was lost during the run; another worker has it");
     }
     let att = &out.attestation;
+    record_intent.check_attestation(att)?;
     let bytes = att.canonical_bytes()?;
     app.blobs.put(bytes).await?;
     let mut tx = app.pool.begin().await?;
@@ -379,7 +383,7 @@ async fn run_created(
         "the job's lease was lost before the result was recorded"
     );
     let rows = declaration_rows(&out);
-    let recorded = record::record(
+    let recorded = record::record_with_intent(
         &mut tx,
         run_id,
         Some(input),
@@ -387,6 +391,7 @@ async fn run_created(
         att,
         &rows,
         &out.ancestry,
+        record_intent,
     )
     .await?;
     let finished = if att.claim.result == qed_core::run::RunResult::Fault {

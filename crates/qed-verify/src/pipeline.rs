@@ -3047,6 +3047,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
     let lean_githash = exports_githash(w);
     let attestation = Attestation {
         schema: SCHEMA.into(),
+        research_dependency: None,
         subject: Subject::Pair(PairSubject {
             source: spec.source.clone(),
             external_id: spec.external_id.clone(),
@@ -3971,6 +3972,7 @@ async fn run_project_input(
     let lean_githash = exports_githash(w);
     let attestation = Attestation {
         schema: SCHEMA.into(),
+        research_dependency: None,
         subject,
         environment: ctx.environment_record(&lean_githash),
         evidence: Evidence {

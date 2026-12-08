@@ -244,12 +244,45 @@ pub struct RunInfo {
     pub limits: BTreeMap<String, u64>,
 }
 
+/// Identity of the separately qualified private dependency evidence. The marker itself is not a
+/// coverage or admission decision. A trusted recording intent must independently match it.
+pub const RESEARCH_DEPENDENCY_SCHEMA: &str = "qed.research-dependency/v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResearchDependencyEvidence {
+    pub schema: String,
+    pub bundle_sha256: String,
+    pub check_report_sha256: String,
+}
+
+impl ResearchDependencyEvidence {
+    pub fn valid(&self) -> bool {
+        self.schema == RESEARCH_DEPENDENCY_SCHEMA
+            && crate::module::is_sha256(&self.bundle_sha256)
+            && crate::module::is_sha256(&self.check_report_sha256)
+    }
+}
+
+fn deserialize_research_dependency<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ResearchDependencyEvidence>, D::Error> {
+    // The absent field is the ordinary form; an explicit null is not a research marker.
+    ResearchDependencyEvidence::deserialize(deserializer).map(Some)
+}
+
 /// A sealed attestation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attestation {
     pub schema: String,
     pub subject: Subject,
     pub environment: EnvironmentRecord,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_research_dependency"
+    )]
+    pub research_dependency: Option<ResearchDependencyEvidence>,
     pub steps: Vec<StepRecord>,
     pub evidence: Evidence,
     pub claim: Claim,
@@ -281,13 +314,23 @@ impl Attestation {
         if self.schema != SCHEMA {
             return Err(SealError::Schema(self.schema));
         }
+        if self
+            .research_dependency
+            .as_ref()
+            .is_some_and(|e| !e.valid())
+        {
+            return Err(SealError::ResearchDependency);
+        }
         self.attestation_sha256 = self.compute_digest()?;
         Ok(self)
     }
 
     /// True when the record's digest is the one it carries.
     pub fn check_seal(&self) -> bool {
-        matches!(self.compute_digest(), Ok(d) if d == self.attestation_sha256)
+        self.research_dependency
+            .as_ref()
+            .is_none_or(ResearchDependencyEvidence::valid)
+            && matches!(self.compute_digest(), Ok(d) if d == self.attestation_sha256)
     }
 
     /// The canonical bytes of the sealed record, as stored and published.
@@ -305,6 +348,8 @@ pub enum SealError {
     },
     #[error("unknown schema {0}")]
     Schema(String),
+    #[error("the research dependency evidence identity is invalid")]
+    ResearchDependency,
     #[error(transparent)]
     Canonical(#[from] CanonicalError),
 }
@@ -337,6 +382,7 @@ pub(crate) mod tests {
         };
         Attestation {
             schema: SCHEMA.into(),
+            research_dependency: None,
             subject: Subject::Pair(PairSubject {
                 source: "catalogue".into(),
                 external_id: "x-1".into(),
@@ -389,6 +435,59 @@ pub(crate) mod tests {
             },
             attestation_sha256: String::new(),
         }
+    }
+
+    #[test]
+    fn research_dependency_marker_is_sealed_without_changing_old_seals() {
+        let ordinary = sample().seal().unwrap();
+        let mut raw = serde_json::to_value(&ordinary).unwrap();
+        assert!(raw.get("research_dependency").is_none());
+        let old: Attestation = serde_json::from_value(raw.clone()).unwrap();
+        assert!(old.check_seal());
+        assert_eq!(
+            old.canonical_bytes().unwrap(),
+            ordinary.canonical_bytes().unwrap()
+        );
+        raw["research_dependency"] = serde_json::json!({
+            "schema": "qed.research-dependency/v1",
+            "bundle_sha256": "a".repeat(64),
+            "check_report_sha256": "b".repeat(64),
+        });
+        let marked: Attestation = serde_json::from_value(raw).unwrap();
+        assert!(!marked.check_seal(), "adding the marker changes the seal");
+        let sealed = marked.seal().unwrap();
+        assert!(sealed.check_seal());
+        assert_ne!(sealed.attestation_sha256, ordinary.attestation_sha256);
+        let mut raw = serde_json::to_value(&sealed).unwrap();
+        raw.as_object_mut().unwrap().remove("research_dependency");
+        let missing: Attestation = serde_json::from_value(raw).unwrap();
+        assert!(!missing.check_seal());
+    }
+
+    #[test]
+    fn research_dependency_marker_requires_exact_schema_and_digests() {
+        for (schema, bundle, report) in [
+            ("qed.research-dependency/v2", "a".repeat(64), "b".repeat(64)),
+            ("qed.research-dependency/v1", "a".repeat(63), "b".repeat(64)),
+            ("qed.research-dependency/v1", "a".repeat(64), "B".repeat(64)),
+        ] {
+            let mut raw = serde_json::to_value(sample()).unwrap();
+            raw["research_dependency"] = serde_json::json!({
+                "schema": schema, "bundle_sha256": bundle, "check_report_sha256": report,
+            });
+            let mut marked: Attestation = serde_json::from_value(raw).unwrap();
+            marked.attestation_sha256 = marked.compute_digest().unwrap();
+            assert!(!marked.check_seal());
+            assert!(marked.seal().is_err());
+        }
+        let mut raw = serde_json::to_value(sample()).unwrap();
+        raw["research_dependency"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<Attestation>(raw.clone()).is_err());
+        raw["research_dependency"] = serde_json::json!({
+            "schema": "qed.research-dependency/v1", "bundle_sha256": "a".repeat(64),
+            "check_report_sha256": "b".repeat(64), "unknown": true,
+        });
+        assert!(serde_json::from_value::<Attestation>(raw).is_err());
     }
 
     #[test]
