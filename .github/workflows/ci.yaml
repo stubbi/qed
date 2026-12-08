@@ -169,7 +169,7 @@ jobs:
         run: shellcheck scripts/*.sh scripts/tests/fakes/curl scripts/bench/kernel-replay/*.sh
 
       - name: Lint the Dockerfiles
-        run: hadolint deploy/*/Dockerfile
+        run: hadolint deploy/*/Dockerfile deploy/environment/Repack.Dockerfile
 
       - name: Test the pipeline
         run: python-ci -m unittest discover --start-directory scripts/tests --top-level-directory scripts/tests --verbose
