@@ -55,12 +55,13 @@ pub trait Cluster: Send + Sync {
     async fn delete_volume(&self, name: &str) -> anyhow::Result<()>;
     /// Create the Job, send its pod's log to `log` while it runs, wait at most `wait`, and return
     /// how its container ended, from the API server, with the pod's node. The Job and its pod are
-    /// deleted afterwards.
+    /// deleted afterwards. The trusted fast-terminal flag changes only post-log polling.
     async fn run_job(
         &self,
         job: &Job,
         wait: Duration,
         log: &Sender<Vec<u8>>,
+        fast_terminal_poll: bool,
     ) -> anyhow::Result<Ran>;
     async fn delete_job(&self, name: &str) -> anyhow::Result<()>;
     /// The node the pod of the Job `job` is placed on, once it is. Read while the Job runs, so that
@@ -205,12 +206,15 @@ impl KubeCluster {
         wait: Duration,
         log: &Sender<Vec<u8>>,
         created: Option<&Job>,
+        fast_terminal_poll: bool,
     ) -> anyhow::Result<Outcome> {
         let mut observed = super::timing::Observed::default();
         if let Some(job) = created {
             observed.job(job);
         }
-        let mut outcome = self.wait_observed(name, wait, log, &mut observed).await?;
+        let mut outcome = self
+            .wait_observed(name, wait, log, &mut observed, fast_terminal_poll)
+            .await?;
         outcome.kubernetes_pod_timing = Some(observed.finish());
         Ok(outcome)
     }
@@ -221,6 +225,7 @@ impl KubeCluster {
         wait: Duration,
         log: &Sender<Vec<u8>>,
         observed: &mut super::timing::Observed,
+        fast_terminal_poll: bool,
     ) -> anyhow::Result<Outcome> {
         let started = Instant::now();
         let deadline = started + wait;
@@ -352,6 +357,7 @@ impl KubeCluster {
             .unwrap_or(false);
         observed.log_follow_elapsed_ms = Some(log_started.elapsed().as_millis() as u64);
         let status_poll_started = Instant::now();
+        let mut rapid_sleeps = 0;
         loop {
             let p = self.pods.get(&pod_name).await?;
             observed.pod(&p);
@@ -380,7 +386,12 @@ impl KubeCluster {
                     ..Default::default()
                 });
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(super::terminal_poll::delay(
+                fast_terminal_poll && log_eof,
+                &mut rapid_sleeps,
+                status_poll_started.elapsed(),
+            ))
+            .await;
         }
     }
 }
@@ -764,6 +775,7 @@ impl Cluster for KubeCluster {
         job: &Job,
         wait: Duration,
         log: &Sender<Vec<u8>>,
+        fast_terminal_poll: bool,
     ) -> anyhow::Result<Ran> {
         let name = job
             .metadata
@@ -775,7 +787,9 @@ impl Cluster for KubeCluster {
             .create(&PostParams::default(), job)
             .await
             .map_err(|e| refused(e, "the step's Job"))?;
-        let out = self.wait(&name, wait, log, Some(&created)).await;
+        let out = self
+            .wait(&name, wait, log, Some(&created), fast_terminal_poll)
+            .await;
         // Read before the Job goes: its pod goes with it. Not knowing the node costs a later step
         // a move of the volume, nothing more.
         let node = match self.the_pod(&name).await {
@@ -968,7 +982,7 @@ mod tests {
         let job: Job = serde_json::from_value(job()).unwrap();
         let (log, _messages) = tokio::sync::mpsc::channel(8);
         let ran = cluster
-            .run_job(&job, Duration::from_secs(5), &log)
+            .run_job(&job, Duration::from_secs(5), &log, false)
             .await
             .unwrap();
         assert_eq!(ran.outcome.exit_code, Some(0));
@@ -986,6 +1000,107 @@ mod tests {
         assert_eq!(node_of_run(None, Later::Pod).await, None);
         assert_eq!(node_of_run(Some("node-7"), Later::Empty).await, None);
         assert_eq!(node_of_run(Some("node-7"), Later::Error).await, None);
+    }
+
+    #[tokio::test]
+    async fn only_selected_clean_log_eof_accelerates_terminal_status_reads() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::{Json, Router, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        async fn observed(fast: bool, clean_log: bool) -> (u64, usize) {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let read_pods = reads.clone();
+            let api = Router::new()
+                .route(
+                    "/apis/batch/v1/namespaces/test/jobs/step",
+                    get(|| async {
+                        Json(json!({
+                            "apiVersion":"batch/v1", "kind":"Job",
+                            "metadata":{"name":"step"}, "status":{}
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/v1/namespaces/test/pods",
+                    get(|| async {
+                        Json(json!({
+                            "apiVersion":"v1", "kind":"PodList", "metadata":{},
+                            "items":[{"metadata":{"name":"step-pod"},"status":{"phase":"Running"}}]
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/v1/namespaces/test/pods/step-pod/log",
+                    get(move || async move {
+                        if clean_log {
+                            "ordinary diagnostic\n".into_response()
+                        } else {
+                            (StatusCode::INTERNAL_SERVER_ERROR, "log unavailable").into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/api/v1/namespaces/test/pods/step-pod",
+                    get(move || {
+                        let terminal = read_pods.fetch_add(1, Ordering::SeqCst) != 0;
+                        async move {
+                            Json(if terminal {
+                                json!({
+                                    "metadata":{"name":"step-pod"},
+                                    "status":{"phase":"Failed", "containerStatuses":[{
+                                        "name":"step", "ready":false, "restartCount":0, "image":"i",
+                                        "imageID":"", "state":{"terminated":{"exitCode":7}}
+                                    }]}
+                                })
+                            } else {
+                                json!({"metadata":{"name":"step-pod"},"status":{"phase":"Running"}})
+                            })
+                        }
+                    }),
+                );
+            let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
+            let (log, mut messages) = tokio::sync::mpsc::channel(8);
+            let outcome = cluster
+                .wait("step", Duration::from_secs(10), &log, None, fast)
+                .await
+                .unwrap();
+            assert_eq!(outcome.exit_code, Some(7));
+            assert!(!outcome.timed_out);
+            assert_eq!(outcome.log_transport_interrupted, !clean_log);
+            if clean_log {
+                let mut captured = Vec::new();
+                while let Ok(chunk) = messages.try_recv() {
+                    captured.extend(chunk);
+                }
+                assert_eq!(captured, b"ordinary diagnostic\n");
+            }
+            (
+                outcome
+                    .kubernetes_pod_timing
+                    .unwrap()
+                    .terminal_status_poll_elapsed_ms
+                    .unwrap(),
+                reads.load(Ordering::SeqCst),
+            )
+        }
+
+        let (fast, default, broken) = tokio::join!(
+            observed(true, true),
+            observed(false, true),
+            observed(true, false),
+        );
+        assert_eq!((fast.1, default.1, broken.1), (2, 2, 2));
+        assert!(
+            fast.0 >= 200 && fast.0 < default.0,
+            "{fast:?} vs {default:?}"
+        );
+        assert!(default.0 >= 1800, "{default:?}");
+        assert!(broken.0 >= 1800, "{broken:?}");
     }
 
     #[tokio::test]
@@ -1053,7 +1168,7 @@ mod tests {
         let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
         let (log, mut messages) = tokio::sync::mpsc::channel(2);
         let outcome = cluster
-            .wait("step", Duration::from_secs(3), &log, None)
+            .wait("step", Duration::from_secs(3), &log, None, false)
             .await
             .unwrap();
         assert_eq!(outcome.exit_code, Some(1));
@@ -1277,7 +1392,7 @@ mod tests {
         let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
         let (log, _messages) = tokio::sync::mpsc::channel(2);
         let outcome = cluster
-            .wait("step", Duration::from_secs(1), &log, None)
+            .wait("step", Duration::from_secs(1), &log, None, false)
             .await
             .unwrap();
         assert!(!outcome.timed_out);
@@ -1439,7 +1554,7 @@ mod tests {
         .unwrap();
         let (log, _) = tokio::sync::mpsc::channel(1);
         let e = cluster
-            .run_job(&job, Duration::from_secs(5), &log)
+            .run_job(&job, Duration::from_secs(5), &log, false)
             .await
             .unwrap_err();
         assert!(crate::room::no_room(&e).is_none(), "{e:#}");
@@ -1453,7 +1568,7 @@ mod tests {
         );
         let cluster = KubeCluster::new(kube::Client::new(api, "test"), "test");
         let e = cluster
-            .run_job(&job, Duration::from_secs(5), &log)
+            .run_job(&job, Duration::from_secs(5), &log, false)
             .await
             .unwrap_err();
         assert_eq!(
@@ -1498,7 +1613,7 @@ mod tests {
         let (log, _) = tokio::sync::mpsc::channel(1);
         let started = Instant::now();
         let e = quick(api(quota), placement)
-            .wait("step", Duration::from_secs(30), &log, None)
+            .wait("step", Duration::from_secs(30), &log, None, false)
             .await
             .unwrap_err();
         assert!(started.elapsed() >= placement, "it waited for room");
@@ -1515,7 +1630,7 @@ mod tests {
             'qed-verify-sandboxed' denied request: Pods in qed-verify must use the gvisor-qed \
             runtime class.";
         let outcome = quick(api(policy), Duration::from_secs(600))
-            .wait("step", Duration::from_secs(30), &log, None)
+            .wait("step", Duration::from_secs(30), &log, None, false)
             .await
             .unwrap();
         assert_eq!(
@@ -1564,7 +1679,7 @@ mod tests {
         let placement = Duration::from_millis(400);
         let started = Instant::now();
         let e = quick(api(full), placement)
-            .wait("step", Duration::from_secs(30), &log, None)
+            .wait("step", Duration::from_secs(30), &log, None, false)
             .await
             .unwrap_err();
         assert!(started.elapsed() >= placement, "it waited for a node");
@@ -1579,7 +1694,7 @@ mod tests {
 
         let tainted = "0/3 nodes are available: 3 node(s) had untolerated taint.";
         let outcome = quick(api(tainted), Duration::from_millis(100))
-            .wait("step", Duration::from_millis(600), &log, None)
+            .wait("step", Duration::from_millis(600), &log, None, false)
             .await
             .unwrap();
         let fault = outcome.sandbox_error.expect("a fault");
