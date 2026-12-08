@@ -401,32 +401,9 @@ pub enum RoomWait {
     Ended,
 }
 
-/// Put back a job whose run the cluster had no room for; `why` says what it refused, and the
-/// refused step waited `refused_secs` for room. Nothing was judged, so the attempt the job was
-/// claimed for does not count. The run is abandoned and the candidate queued again. The job waits
-/// 30 s, then twice as long after each refusal, at most 5 minutes.
-///
-/// A wait counts only the time refusals took: each refused step's own wait and each backoff, never
-/// the time the job spent queued. It lasts until a run of the job ends any other way or the job is
-/// put back. If the next backoff would reach or exceed `limit_secs`, the job ends `failed`
-/// and its candidate `fault`, without charging that backoff. A job may end up to five minutes
-/// before the limit. Returns `None` when the lease was lost.
-pub async fn wait_for_room(
-    pool: &PgPool,
-    id: Uuid,
-    worker: &str,
-    why: &str,
-    refused_secs: i64,
-    limit_secs: i64,
-) -> anyhow::Result<Option<RoomWait>> {
-    let why: String = why.chars().take(3800).collect();
-    let waiting = format!("waiting for room in QED's cluster: {why}");
-    let ended = format!(
-        "QED cannot retry within its limit of {} spent waiting for room in its cluster: {why}",
-        span(limit_secs)
-    );
-    let row: Option<(String, i64)> = sqlx::query_as(
-        "with next as (
+// Look up candidates by their UUID primary key. A job need not name a candidate, and an
+// older payload may contain an invalid id, so only cast a value PostgreSQL accepts as a UUID.
+const WAIT_FOR_ROOM_SQL: &str = "with next as (
             update jobs j set
                 state = case when w.ended then 'failed' else 'queued' end,
                 attempts = greatest(j.attempts - 1, 0),
@@ -458,20 +435,48 @@ pub async fn wait_for_room(
                state = case when n.state = 'failed' then 'fault' else 'queued' end,
                reason = case when n.state = 'failed' then $6 else $5 end, updated_at = now()
             from next n
-            where c.id::text = n.payload->>'candidate' and c.state in ('queued', 'running')
+            where c.id = case
+                      when pg_input_is_valid(n.payload->>'candidate', 'uuid')
+                      then (n.payload->>'candidate')::uuid end
+              and c.state in ('queued', 'running')
               and c.input_generation::text = coalesce(n.payload->>'input_generation', '0')
             returning c.id
          )
-         select state, ceil(extract(epoch from run_after - now()))::bigint from next",
-    )
-    .bind(id)
-    .bind(worker)
-    .bind(refused_secs.max(0))
-    .bind(limit_secs)
-    .bind(&waiting)
-    .bind(&ended)
-    .fetch_optional(pool)
-    .await?;
+         select state, ceil(extract(epoch from run_after - now()))::bigint from next";
+
+/// Put back a job whose run the cluster had no room for; `why` says what it refused, and the
+/// refused step waited `refused_secs` for room. Nothing was judged, so the attempt the job was
+/// claimed for does not count. The run is abandoned and the candidate queued again. The job waits
+/// 30 s, then twice as long after each refusal, at most 5 minutes.
+///
+/// A wait counts only the time refusals took: each refused step's own wait and each backoff, never
+/// the time the job spent queued. It lasts until a run of the job ends any other way or the job is
+/// put back. If the next backoff would reach or exceed `limit_secs`, the job ends `failed`
+/// and its candidate `fault`, without charging that backoff. A job may end up to five minutes
+/// before the limit. Returns `None` when the lease was lost.
+pub async fn wait_for_room(
+    pool: &PgPool,
+    id: Uuid,
+    worker: &str,
+    why: &str,
+    refused_secs: i64,
+    limit_secs: i64,
+) -> anyhow::Result<Option<RoomWait>> {
+    let why: String = why.chars().take(3800).collect();
+    let waiting = format!("waiting for room in QED's cluster: {why}");
+    let ended = format!(
+        "QED cannot retry within its limit of {} spent waiting for room in its cluster: {why}",
+        span(limit_secs)
+    );
+    let row: Option<(String, i64)> = sqlx::query_as(WAIT_FOR_ROOM_SQL)
+        .bind(id)
+        .bind(worker)
+        .bind(refused_secs.max(0))
+        .bind(limit_secs)
+        .bind(&waiting)
+        .bind(&ended)
+        .fetch_optional(pool)
+        .await?;
     Ok(row.map(|(state, after_secs)| match state.as_str() {
         "failed" => RoomWait::Ended,
         _ => RoomWait::Queued { after_secs },
@@ -551,12 +556,8 @@ fn span(secs: i64) -> String {
     }
 }
 
-/// Put back every job `worker` holds, without counting the attempts they were claimed for: the
-/// worker is stopping, and its runs did not end. Their runs are abandoned and their candidates
-/// queued again with `why`. Returns how many jobs went back.
-pub async fn release_held(pool: &PgPool, worker: &str, why: &str) -> anyhow::Result<u64> {
-    let n: i64 = sqlx::query_scalar(
-        "with released as (
+// As in WAIT_FOR_ROOM_SQL, a guarded UUID cast keeps candidate lookups indexed.
+const RELEASE_HELD_SQL: &str = "with released as (
             update jobs set state = 'queued', attempts = greatest(attempts - 1, 0), run_after = now(),
                    locked_by = null, lease_expires_at = null, last_error = $2, updated_at = now()
             where locked_by = $1 and state = 'running'
@@ -568,16 +569,24 @@ pub async fn release_held(pool: &PgPool, worker: &str, why: &str) -> anyhow::Res
          ), candidates_left as (
             update candidates c set state = 'queued', reason = $2, updated_at = now()
             from released r
-            where c.id::text = r.payload->>'candidate' and c.state in ('queued', 'running')
+            where c.id = case
+                      when pg_input_is_valid(r.payload->>'candidate', 'uuid')
+                      then (r.payload->>'candidate')::uuid end
+              and c.state in ('queued', 'running')
               and c.input_generation::text = coalesce(r.payload->>'input_generation', '0')
             returning c.id
          )
-         select count(*) from released",
-    )
-    .bind(worker)
-    .bind(why)
-    .fetch_one(pool)
-    .await?;
+         select count(*) from released";
+
+/// Put back every job `worker` holds, without counting the attempts they were claimed for: the
+/// worker is stopping, and its runs did not end. Their runs are abandoned and their candidates
+/// queued again with `why`. Returns how many jobs went back.
+pub async fn release_held(pool: &PgPool, worker: &str, why: &str) -> anyhow::Result<u64> {
+    let n: i64 = sqlx::query_scalar(RELEASE_HELD_SQL)
+        .bind(worker)
+        .bind(why)
+        .fetch_one(pool)
+        .await?;
     Ok(n as u64)
 }
 
@@ -1168,6 +1177,114 @@ mod tests {
             reason.starts_with("QED cannot retry within its limit of 6 hours spent waiting for room in its cluster: "),
             "{reason}"
         );
+    }
+
+    /// Returning a refused run or a stopped worker's run must find its candidate by id,
+    /// independently of how many other candidates are waiting.
+    #[tokio::test]
+    async fn returning_jobs_does_not_scan_the_candidate_backlog() -> anyhow::Result<()> {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            return Ok(());
+        };
+        let [(refused_candidate, refused), (released_candidate, released)] =
+            verify_jobs(&pool, &["refused", "released"]).await[..]
+        else {
+            unreachable!()
+        };
+        sqlx::query(
+            "insert into candidates (source_id, external_id, kind, payload, state)
+             select 's', 'waiting-' || n, 'pair', '{}', 'queued' from generate_series(1, 100000) n",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query("analyze candidates").execute(&pool).await?;
+
+        let kinds = ["verify".into()];
+        let classes = ["M".into()];
+        assert_eq!(
+            claim(&pool, "w", &kinds, &classes, 60).await?.unwrap().id,
+            refused
+        );
+        let refusal_plan: Value = sqlx::query_scalar(&format!(
+            "explain (analyze, buffers, format json) {WAIT_FOR_ROOM_SQL}"
+        ))
+        .bind(refused)
+        .bind("w")
+        .bind(0_i64)
+        .bind(3600_i64)
+        .bind("waiting for room")
+        .bind("room wait budget exhausted")
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(candidate_row(&pool, refused_candidate).await.0, "queued");
+
+        assert_eq!(
+            claim(&pool, "w", &kinds, &classes, 60).await?.unwrap().id,
+            released
+        );
+        let release_plan: Value = sqlx::query_scalar(&format!(
+            "explain (analyze, buffers, format json) {RELEASE_HELD_SQL}"
+        ))
+        .bind("w")
+        .bind("worker stopped")
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(candidate_row(&pool, released_candidate).await.0, "queued");
+        // The top-level CTE scan excludes buffer accesses by the sibling update CTE.
+        let buffers = |plan: &Value| {
+            let update = plan[0]["Plan"]["Plans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["Relation Name"] == "candidates" && p["Operation"] == "Update")
+                .expect("candidate update CTE");
+            update["Shared Hit Blocks"].as_u64().unwrap()
+                + update["Shared Read Blocks"].as_u64().unwrap()
+        };
+        let (refusal_buffers, release_buffers) = (buffers(&refusal_plan), buffers(&release_plan));
+        eprintln!(
+            "returning jobs: refusal {refusal_buffers} buffers, release {release_buffers} buffers"
+        );
+        assert!(
+            refusal_buffers < 200 && release_buffers < 200,
+            "refusal {refusal_buffers}, release {release_buffers}: {refusal_plan}; {release_plan}"
+        );
+        Ok(())
+    }
+
+    /// Older payloads without a usable candidate id did not update any candidate. A UUID lookup
+    /// must preserve that behavior and still return the job itself.
+    #[tokio::test]
+    async fn returning_jobs_tolerates_missing_or_malformed_candidate_ids() -> anyhow::Result<()> {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            return Ok(());
+        };
+        let [(candidate, _)] = verify_jobs(&pool, &["unrelated"]).await[..] else {
+            unreachable!()
+        };
+        for payload in [json!({}), json!({"candidate": "not a uuid"})] {
+            let refuse: Uuid = sqlx::query_scalar(
+                "insert into jobs (kind, state, locked_by, attempts, payload)
+                 values ('verify', 'running', 'w', 1, $1) returning id",
+            )
+            .bind(&payload)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                wait_for_room(&pool, refuse, "w", QUOTA, 0, 3600).await?,
+                Some(RoomWait::Queued { after_secs: 30 })
+            );
+            sqlx::query(
+                "insert into jobs (kind, state, locked_by, attempts, payload)
+                 values ('verify', 'running', 'w', 1, $1)",
+            )
+            .bind(&payload)
+            .execute(&pool)
+            .await?;
+        }
+        assert_eq!(release_held(&pool, "w", "worker stopped").await?, 2);
+        assert_eq!(candidate_row(&pool, candidate).await.0, "running");
+        Ok(())
     }
 
     /// A refusal must not queue another retry whose backoff would exhaust the wait budget.
