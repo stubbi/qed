@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 pub const SCHEMA: &str = "qed.module-import-observation/v1";
+pub const LEAN4LEAN_SCHEMA: &str = "qed.lean4lean-module-import-observation/v1";
+pub const LEAN4LEAN_PIN: &str = "61ff34ddcc852e9cec61a73f3e688b6b2011b78e";
 pub const LEAN_PIN: &str = "819816b2e0a3bf405af45ae5c7af2491d8f5bee6";
 const MAX_REPORT: u64 = 16 << 20;
 const MAX_REGIONS: usize = 10240;
@@ -23,6 +25,13 @@ const MAX_BYTES: u64 = 512 << 20;
 pub enum Mode {
     Fresh,
     Module,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Observer {
+    Lean,
+    Lean4Lean,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -74,8 +83,11 @@ pub struct EffectiveModule {
     pub oleans: Vec<Region>,
     pub ir_parts: Vec<Region>,
     pub main_data_candidates: Vec<usize>,
-    pub ir_data_candidates: Vec<usize>,
-    pub server_data_candidates: Vec<usize>,
+    #[serde(deserialize_with = "required_option")]
+    pub ir_data_candidates: Option<Vec<usize>>,
+    #[serde(deserialize_with = "required_option")]
+    pub server_data_candidates: Option<Vec<usize>>,
+    #[serde(deserialize_with = "required_option")]
     pub run_declared_names: Option<Vec<String>>,
 }
 
@@ -84,6 +96,10 @@ pub struct EffectiveModule {
 pub struct Observation {
     pub schema: String,
     pub lean_githash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lean4lean_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finalized_main_module: Option<String>,
     pub mode: Mode,
     pub target: String,
     pub roots: Vec<PathBuf>,
@@ -97,7 +113,9 @@ pub struct Observation {
     pub trust_level: u64,
     pub direct_imports: Vec<Import>,
     pub target_loaded_oleans: Vec<Region>,
+    #[serde(deserialize_with = "required_option")]
     pub target_replay_part_index: Option<usize>,
+    #[serde(deserialize_with = "required_option")]
     pub target_run_declared_names: Option<Vec<String>>,
     pub modules: Vec<EffectiveModule>,
     pub finalized_regions: Vec<Region>,
@@ -116,8 +134,17 @@ pub struct BoundPart {
 #[serde(deny_unknown_fields)]
 pub struct BoundObservation {
     pub observation: Observation,
-    /// Finalized regions in their actual order, then the standalone module target's region.
+    /// All loaded olean/IR regions in group order, then the standalone module target.
+    /// Lean4Lean module finalization does not place the loaded IR regions in its header.
     pub parts: Vec<BoundPart>,
+}
+
+fn required_option<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d)
 }
 
 pub fn read(path: &Path) -> anyhow::Result<Observation> {
@@ -129,7 +156,19 @@ pub fn read(path: &Path) -> anyhow::Result<Observation> {
         (bytes.len() as u64) <= MAX_REPORT,
         "import observation exceeds its size bound"
     );
-    serde_json::from_slice(&bytes).context("read the bounded import observation")
+    let report: Observation =
+        serde_json::from_slice(&bytes).context("read the bounded import observation")?;
+    let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let has_lean4lean_fields =
+        raw.get("lean4lean_commit").is_some() && raw.get("finalized_main_module").is_some();
+    let no_lean4lean_fields =
+        raw.get("lean4lean_commit").is_none() && raw.get("finalized_main_module").is_none();
+    ensure!(
+        (report.schema == SCHEMA && no_lean4lean_fields)
+            || (report.schema == LEAN4LEAN_SCHEMA && has_lean4lean_fields),
+        "import observation schema-specific fields differ"
+    );
+    Ok(report)
 }
 
 fn portable(name: &str) -> bool {
@@ -257,17 +296,45 @@ pub fn bind(
     mode: Mode,
     target: &str,
 ) -> anyhow::Result<BoundObservation> {
+    bind_with(report, roots, mode, target, Observer::Lean)
+}
+
+pub fn bind_with(
+    report: Observation,
+    roots: &[Root],
+    mode: Mode,
+    target: &str,
+    observer: Observer,
+) -> anyhow::Result<BoundObservation> {
+    let l4_module = observer == Observer::Lean4Lean && mode == Mode::Module;
+    let schema_ok = match observer {
+        Observer::Lean => {
+            report.schema == SCHEMA
+                && report.lean4lean_commit.is_none()
+                && report.finalized_main_module.is_none()
+        }
+        Observer::Lean4Lean => {
+            report.schema == LEAN4LEAN_SCHEMA
+                && report.lean4lean_commit.as_deref() == Some(LEAN4LEAN_PIN)
+                && report.finalized_main_module.as_deref() == l4_module.then_some(target)
+        }
+    };
     ensure!(
-        report.schema == SCHEMA
+        schema_ok
             && report.lean_githash == LEAN_PIN
             && report.mode == mode
             && report.target == target
             && portable(target)
             && report.global_level == "private"
             && report.import_state == "isolated-core"
-            && report.finalizer == "Lean.Environment.finalizeImport"
+            && report.finalizer
+                == if l4_module {
+                    "Lean.Kernel.Environment.finalizeImport"
+                } else {
+                    "Lean.Environment.finalizeImport"
+                }
             && !report.load_ir_sig
-            && report.finalized_is_module == (mode == Mode::Module)
+            && report.finalized_is_module == (mode == Mode::Module && !l4_module)
             && report.trust_level == 0,
         "import observation profile differs from the qualified mode"
     );
@@ -344,14 +411,19 @@ pub fn bind(
                 .all(|r| r.root_index == root),
             "imported module regions belong to different roots"
         );
-        for possibilities in [
-            &m.main_data_candidates,
-            &m.ir_data_candidates,
-            &m.server_data_candidates,
-        ] {
+        ensure!(
+            m.ir_data_candidates.is_none() == l4_module
+                && m.server_data_candidates.is_none() == l4_module,
+            "import observation finalizer candidate applicability differs"
+        );
+        for possibilities in std::iter::once(&m.main_data_candidates)
+            .chain(m.ir_data_candidates.iter())
+            .chain(m.server_data_candidates.iter())
+        {
+            let candidate_count = if l4_module { m.oleans.len() } else { count };
             ensure!(
                 !possibilities.is_empty()
-                    && possibilities.iter().all(|i| *i < count)
+                    && possibilities.iter().all(|i| *i < candidate_count)
                     && possibilities.windows(2).all(|w| w[0] < w[1]),
                 "import observation has invalid data candidates"
             );
@@ -368,8 +440,8 @@ pub fn bind(
                     && m.ir_parts.is_empty()
                     && !m.data_is_module
                     && m.main_data_candidates == [0]
-                    && m.ir_data_candidates == [0]
-                    && m.server_data_candidates == [0],
+                    && (l4_module || m.ir_data_candidates.as_deref() == Some(&[0]))
+                    && (l4_module || m.server_data_candidates.as_deref() == Some(&[0])),
                 "ordinary module has an unsupported data view"
             );
             ordinary_part(&m.module, &m.oleans[0], roots)?;
@@ -401,33 +473,51 @@ pub fn bind(
         );
     }
     let mut reachable = BTreeSet::new();
+    let mut ordered = Vec::new();
     let mut todo: Vec<_> = report
         .direct_imports
         .iter()
-        .map(|e| e.module.as_str())
+        .rev()
+        .map(|e| (e.module.as_str(), false))
         .collect();
-    while let Some(name) = todo.pop() {
-        if reachable.insert(name) {
-            let i = *indices
-                .get(name)
-                .context("import observation is missing a direct dependency")?;
+    while let Some((name, expanded)) = todo.pop() {
+        let i = *indices
+            .get(name)
+            .context("import observation is missing a direct dependency")?;
+        if expanded {
+            ordered.push(i);
+        } else if reachable.insert(name) {
+            todo.push((name, true));
             todo.extend(
                 report.modules[i]
                     .declared_imports
                     .iter()
-                    .map(|e| e.module.as_str()),
+                    .rev()
+                    .map(|e| (e.module.as_str(), false)),
             );
         }
     }
     ensure!(
-        reachable.len() == report.modules.len(),
-        "import observation includes an unreachable module"
+        ordered == (0..report.modules.len()).collect::<Vec<_>>(),
+        "import observation is not the full ordered reachable closure"
     );
 
-    oleans.extend(ir_parts);
+    if l4_module {
+        ensure!(
+            oleans == report.finalized_regions,
+            "Lean4Lean finalized a different olean region order"
+        );
+        oleans.extend(ir_parts);
+    } else {
+        oleans.extend(ir_parts);
+        ensure!(
+            oleans == report.finalized_regions,
+            "Lean finalized a different region order"
+        );
+    }
     ensure!(
-        oleans == report.finalized_regions && ambiguous == report.ambiguous_loaded_data_choices,
-        "import observation finalized region order or data candidates disagree"
+        ambiguous == report.ambiguous_loaded_data_choices,
+        "import observation data candidates disagree"
     );
     match mode {
         Mode::Fresh => {
@@ -525,8 +615,8 @@ mod tests {
         };
         let row = |module, r: serde_json::Value, names: serde_json::Value| {
             json!({
-                "module":module,"import_all":true,"is_exported":true,"is_meta":false,
-                "has_data":true,"ir_phases":"runtime","needs_ir_trans":false,
+                "module":module,"import_all":true,"is_exported":false,"is_meta":false,
+                "has_data":true,"ir_phases":"all","needs_ir_trans":false,
                 "data_is_module":false,"declared_imports":[],"oleans":[r],"ir_parts":[],
                 "main_data_candidates":[0],"ir_data_candidates":[0],"server_data_candidates":[0],
                 "run_declared_names":names
@@ -565,29 +655,41 @@ mod tests {
     #[ignore = "requires QED_OBSERVATION_SAMPLE from the pinned Lean reader"]
     fn binds_measured_native_reports() {
         let dir = std::path::PathBuf::from(std::env::var("QED_OBSERVATION_SAMPLE").unwrap());
-        for (target, mode) in [
-            ("A", Mode::Module),
-            ("B", Mode::Module),
-            ("QedRoot", Mode::Fresh),
-        ] {
-            let observed = read(&dir.join(format!("{target}.json"))).unwrap();
-            let roles = [
-                RootRole::Toolchain,
-                RootRole::Dependency,
-                RootRole::Solution,
-                RootRole::Synthetic,
-            ];
-            let roots: Vec<_> = observed
-                .roots
-                .iter()
-                .cloned()
-                .zip(roles)
-                .map(|(path, role)| Root { path, role })
-                .collect();
-            let count = observed.finalized_regions.len() + observed.target_loaded_oleans.len();
-            let bound = bind(observed, &roots, mode, target).unwrap();
-            assert_eq!(bound.parts.len(), count);
-            assert!(bound.observation.ambiguous_loaded_data_choices);
+        for observer in [Observer::Lean, Observer::Lean4Lean] {
+            for (target, mode) in [
+                ("A", Mode::Module),
+                ("B", Mode::Module),
+                ("QedRoot", Mode::Fresh),
+            ] {
+                let prefix = if observer == Observer::Lean4Lean {
+                    "lean4lean-"
+                } else {
+                    ""
+                };
+                let observed = read(&dir.join(format!("{prefix}{target}.json"))).unwrap();
+                let roles = [
+                    RootRole::Toolchain,
+                    RootRole::Dependency,
+                    RootRole::Solution,
+                    RootRole::Synthetic,
+                ];
+                let roots: Vec<_> = observed
+                    .roots
+                    .iter()
+                    .cloned()
+                    .zip(roles)
+                    .map(|(path, role)| Root { path, role })
+                    .collect();
+                let count = observed
+                    .modules
+                    .iter()
+                    .map(|m| m.oleans.len() + m.ir_parts.len())
+                    .sum::<usize>()
+                    + observed.target_loaded_oleans.len();
+                let bound = bind_with(observed, &roots, mode, target, observer).unwrap();
+                assert_eq!(bound.parts.len(), count);
+                assert!(bound.observation.ambiguous_loaded_data_choices);
+            }
         }
     }
 
@@ -601,6 +703,24 @@ mod tests {
         assert_eq!(result.parts[0].sha256, qed_core::sha256_hex(b"init"));
         assert_eq!(result.parts[1].sha256, qed_core::sha256_hex(b"base"));
         assert_eq!(result.parts[1].role, RootRole::Dependency);
+    }
+
+    #[test]
+    fn lean4lean_module_finalizer_does_not_claim_ir_or_server_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().canonicalize().unwrap();
+        let (mut r, roots) = fixture(&path);
+        r.schema = LEAN4LEAN_SCHEMA.into();
+        r.lean4lean_commit = Some(LEAN4LEAN_PIN.into());
+        r.finalized_main_module = Some("Base".into());
+        r.finalized_is_module = false;
+        r.finalizer = "Lean.Kernel.Environment.finalizeImport".into();
+        r.modules[0].ir_data_candidates = None;
+        r.modules[0].server_data_candidates = None;
+        assert!(bind_with(r.clone(), &roots, Mode::Module, "Base", Observer::Lean4Lean).is_ok());
+        assert!(bind(r.clone(), &roots, Mode::Module, "Base").is_err());
+        r.modules[0].ir_data_candidates = Some(vec![0]);
+        assert!(bind_with(r, &roots, Mode::Module, "Base", Observer::Lean4Lean).is_err());
     }
 
     #[test]
@@ -625,6 +745,9 @@ mod tests {
         let mut unreachable = r.clone();
         unreachable.direct_imports.clear();
         assert!(bind(unreachable, &roots, Mode::Module, "Base").is_err());
+        let mut flags = r.clone();
+        flags.modules[0].is_exported = true;
+        assert!(bind(flags, &roots, Mode::Module, "Base").is_err());
         let mut order = r.clone();
         order.effective_search_order = vec![1, 0, 0];
         assert!(bind(order, &roots, Mode::Module, "Base").is_err());
