@@ -30,6 +30,38 @@ pub struct KubernetesPodTiming {
     pub terminal_status_poll_elapsed_ms: Option<u64>,
 }
 
+/// Why a reduced-memory counted replay must be retried at the full limit. Only the API's
+/// memory-limit status is labelled out of memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanaryFailure {
+    OutOfMemory,
+    Timeout,
+    Fault,
+    ExitCode,
+    Signal,
+    MissingExitCode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanaryDisposition {
+    NoOutcome,
+    Accepted,
+    RetryFull,
+    InsufficientBudget,
+}
+
+/// Evidence on the reduced-limit attempt. The subsequent full-limit attempt (if tried) has
+/// its own ordinary ordered status and timing. NoOutcome preserves typed executor errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ReplayMemoryCanaryTiming {
+    pub full_limit_bytes: u64,
+    pub failure: Option<CanaryFailure>,
+    pub retry_timeout_remaining_secs: Option<u64>,
+    pub disposition: CanaryDisposition,
+}
+
 /// Observed phases of one Kubernetes step attempt, in order of execution. A value of zero
 /// is a measurement below a millisecond. Null means the measurement is not available or the
 /// phase was not attempted. The recorded phase intervals can be shorter than the total.
@@ -56,6 +88,11 @@ pub struct KubernetesAttemptTiming {
     /// More detail for the main step's API wait, when supplied by its cluster adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_timing: Option<KubernetesPodTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_memory_canary: Option<ReplayMemoryCanaryTiming>,
+    /// Recomputed full retry budget before the main Job would be submitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_retry_timeout_remaining_secs: Option<u64>,
     /// Inclusive output transfer, if attempted.
     pub stage_out_elapsed_ms: Option<u64>,
     /// Completed input copies, including a shared pair preparation by this attempt.

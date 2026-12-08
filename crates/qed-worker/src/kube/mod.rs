@@ -11,6 +11,7 @@
 pub mod cluster;
 mod places;
 mod prestage;
+mod replay_memory;
 pub mod spec;
 pub mod staging;
 mod timing;
@@ -23,10 +24,11 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use object_store::signer::Method;
 use qed_verify::collect::{Index, Plan, PlanLimits};
-use qed_verify::local::{Command, LOG_QUEUE_CHUNKS, Outcome, Prestage};
+use qed_verify::local::{self, Command, LOG_QUEUE_CHUNKS, Outcome, Prestage, Stage};
 use qed_verify::pipeline::Executor;
 use qed_verify::telemetry::{
-    KubernetesAttemptTiming, KubernetesStepTiming, KubernetesTimingError, StageArchiveSize,
+    CanaryDisposition, KubernetesAttemptTiming, KubernetesStepTiming, KubernetesTimingError,
+    ReplayMemoryCanaryTiming, StageArchiveSize,
 };
 use qed_verify::transfer::{self, Item, Limits};
 use qed_verify::wire::{self, Codec};
@@ -137,6 +139,14 @@ impl KubeExecutor {
             },
             pull_secret: var("QED_VERIFY_PULL_SECRET"),
         };
+        if config.replay_memory_canary {
+            anyhow::ensure!(
+                spec::memory_bytes(&settings.step_memory)? == local::REPLAY_MEMORY_FULL_BYTES
+                    && spec::memory_bytes(&settings.step_memory_min)?
+                        <= local::REPLAY_MEMORY_CANARY_BYTES,
+                "QED_REPLAY_MEMORY_CANARY requires a 10Gi full limit and a minimum at most 5Gi"
+            );
+        }
         let client = kube::Client::try_default().await?;
         let cluster = Arc::new(KubeCluster::new(client, &settings.namespace));
         KubeExecutor::with(cluster, staging, settings)
@@ -248,14 +258,37 @@ impl KubeExecutor {
     async fn run_on_volume(
         &self,
         run: &Run,
-        job: k8s_openapi::api::batch::v1::Job,
-        wait: Duration,
+        mut job: k8s_openapi::api::batch::v1::Job,
+        mut wait: Duration,
         log: &Sender<Vec<u8>>,
         timing: &mut KubernetesAttemptTiming,
+        retry_deadline: Option<Instant>,
     ) -> anyhow::Result<Outcome> {
         let start = Instant::now();
         let (place, _live) = run.placement.enter().await;
         timing.placement_wait_ms = Some(elapsed_ms(start));
+        // Recompute after memory, path, staging and placement waits, before submitting a Job.
+        if let Some(deadline) = retry_deadline {
+            let remaining =
+                Duration::from_secs(deadline.saturating_duration_since(Instant::now()).as_secs());
+            timing.full_retry_timeout_remaining_secs = Some(remaining.as_secs());
+            if remaining < spec::MIN_POD_DEADLINE {
+                return Ok(fault("the counted replay's full-limit retry has insufficient enforceable time remaining".into()));
+            }
+            let job_spec = job
+                .spec
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("the retry Job has no spec"))?;
+            let pod = job_spec
+                .template
+                .spec
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("the retry Job has no pod spec"))?;
+            pod.active_deadline_seconds = Some(i64::try_from(remaining.as_secs())?);
+            job_spec.active_deadline_seconds =
+                Some(i64::try_from(spec::job_deadline(remaining).as_secs())?);
+            wait = wait.min(remaining.saturating_add(Duration::from_secs(900)));
+        }
         let start = Instant::now();
         let result = self.run_placed(run, job, wait, log, place).await;
         timing.job_elapsed_ms = Some(elapsed_ms(start));
@@ -685,13 +718,24 @@ impl KubeExecutor {
         log: &Sender<Vec<u8>>,
         memory_limit_bytes: u64,
         timings: &mut KubernetesStepTiming,
+        retry_deadline: Option<Instant>,
     ) -> anyhow::Result<Outcome> {
         let start = Instant::now();
         let mut timing = KubernetesAttemptTiming {
             memory_limit_bytes,
+            replay_memory_canary: cmd
+                .replay_memory_canary
+                .then_some(ReplayMemoryCanaryTiming {
+                    full_limit_bytes: local::REPLAY_MEMORY_FULL_BYTES,
+                    failure: None,
+                    retry_timeout_remaining_secs: None,
+                    disposition: CanaryDisposition::NoOutcome,
+                }),
             ..Default::default()
         };
-        let result = self.run_measured(cmd, log, &mut timing).await;
+        let result = self
+            .run_measured(cmd, log, &mut timing, retry_deadline)
+            .await;
         timing.total_elapsed_ms = elapsed_ms(start);
         timings.attempts.push(timing);
         result
@@ -703,6 +747,7 @@ impl KubeExecutor {
         cmd: &Command,
         log: &Sender<Vec<u8>>,
         timing: &mut KubernetesAttemptTiming,
+        retry_deadline: Option<Instant>,
     ) -> anyhow::Result<Outcome> {
         let dir = spec::run_dir(&self.settings.work_root, cmd).ok_or_else(|| {
             anyhow::anyhow!(
@@ -793,8 +838,13 @@ impl KubeExecutor {
                 cmd.timeout + Duration::from_secs(900),
                 log,
                 timing,
+                retry_deadline,
             )
             .await?;
+        if timing.job_elapsed_ms.is_none() {
+            // The full retry had insufficient time before submission; no process ran.
+            return Ok(outcome);
+        }
         timing.api_wait_elapsed_ms = Some(outcome.wall_ms);
         timing.container_wall_ms = outcome.container_wall_ms;
         timing.pod_timing = outcome.kubernetes_pod_timing;
@@ -841,7 +891,22 @@ impl KubeExecutor {
         most: u64,
         timings: &mut KubernetesStepTiming,
     ) -> anyhow::Result<Outcome> {
-        let first = self.run_once(&cmd, log, asked, timings).await?;
+        if cmd.replay_memory_canary {
+            anyhow::ensure!(
+                asked == local::REPLAY_MEMORY_CANARY_BYTES
+                    && most == local::REPLAY_MEMORY_FULL_BYTES
+                    && cmd.stage == Stage::Replay
+                    && cmd.rw.is_empty()
+                    && cmd.stdout_to.is_none()
+                    && cmd.prestage.is_none()
+                    && !cmd.network,
+                "the counted replay memory canary requires a read-only replay at 5Gi with a 10Gi full limit"
+            );
+            return self
+                .run_counted_replay_canary(cmd, log, asked, most, timings)
+                .await;
+        }
+        let first = self.run_once(&cmd, log, asked, timings, None).await?;
         if first.out_of_memory.is_none() {
             return Ok(first);
         }
@@ -873,12 +938,97 @@ impl KubeExecutor {
                 log,
                 most,
                 timings,
+                None,
             )
             .await?;
         Ok(Outcome {
             out_of_memory: again.out_of_memory.map(|_| most),
             ran_out_of_memory_at: Some(asked),
             wall_ms: first.wall_ms + again.wall_ms,
+            ..again
+        })
+    }
+
+    async fn run_counted_replay_canary(
+        &self,
+        cmd: Command,
+        log: &Sender<Vec<u8>>,
+        asked: u64,
+        most: u64,
+        timings: &mut KubernetesStepTiming,
+    ) -> anyhow::Result<Outcome> {
+        let started = Instant::now();
+        // A typed error (including NoRoom) is not a process outcome and must propagate.
+        let first = self.run_once(&cmd, log, asked, timings, None).await?;
+        let evidence = timings
+            .attempts
+            .last_mut()
+            .and_then(|a| a.replay_memory_canary.as_mut())
+            .ok_or_else(|| anyhow::anyhow!("the reduced replay attempt has no timing record"))?;
+        let Some(failure) = replay_memory::failure(&first) else {
+            evidence.disposition = CanaryDisposition::Accepted;
+            return Ok(first);
+        };
+        evidence.failure = Some(failure);
+        let _ = log.send(format!("\n[qed: the counted replay at {} MiB did not succeed ({failure:?}); it needs a full-limit retry]\n", asked >> 20).into_bytes()).await;
+        let remaining = replay_memory::remaining(cmd.timeout, started.elapsed(), first.wall_ms);
+        evidence.retry_timeout_remaining_secs = Some(remaining.as_secs());
+        if remaining < spec::MIN_POD_DEADLINE {
+            evidence.disposition = CanaryDisposition::InsufficientBudget;
+            return Ok(Outcome {
+                exit_code: None,
+                signal: None,
+                out_of_memory: None,
+                timed_out: false,
+                sandbox_error: Some("the counted replay at 5Gi did not succeed and has insufficient enforceable time for its full-limit retry".into()),
+                ..first
+            });
+        }
+        evidence.disposition = CanaryDisposition::RetryFull;
+        let deadline = Instant::now()
+            .checked_add(remaining)
+            .ok_or_else(|| anyhow::anyhow!("the retry deadline is out of range"))?;
+        let retry = Command {
+            memory: None,
+            replay_memory_canary: false,
+            timeout: remaining,
+            ..cmd
+        };
+        let retry_timings = &mut *timings;
+        let again = local::capture_retry_log(log, |retry_log| async move {
+            self.run_once(&retry, &retry_log, most, retry_timings, Some(deadline))
+                .await
+        })
+        .await?;
+        let submitted = timings
+            .attempts
+            .last()
+            .is_some_and(|t| t.job_elapsed_ms.is_some());
+        if timings
+            .attempts
+            .last()
+            .and_then(|t| t.full_retry_timeout_remaining_secs)
+            .is_some_and(|remaining| remaining < spec::MIN_POD_DEADLINE.as_secs())
+        {
+            // The retry attempted setup but could not submit its Job within the budget.
+            let first_index = timings.attempts.len().saturating_sub(2);
+            if let Some(evidence) = timings
+                .attempts
+                .get_mut(first_index)
+                .and_then(|t| t.replay_memory_canary.as_mut())
+            {
+                evidence.disposition = CanaryDisposition::InsufficientBudget;
+            }
+        }
+        Ok(Outcome {
+            out_of_memory: again.out_of_memory.map(|_| most),
+            ran_out_of_memory_at: (first.out_of_memory.is_some() && submitted).then_some(asked),
+            wall_ms: first.wall_ms.saturating_add(again.wall_ms),
+            cpu_ms: first.cpu_ms.saturating_add(again.cpu_ms),
+            peak_memory_bytes: first.peak_memory_bytes.max(again.peak_memory_bytes),
+            log_incomplete: first.log_incomplete || again.log_incomplete,
+            log_transport_interrupted: first.log_transport_interrupted
+                || again.log_transport_interrupted,
             ..again
         })
     }

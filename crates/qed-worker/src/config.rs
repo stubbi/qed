@@ -28,6 +28,8 @@ pub struct Config {
     pub environment_images: BTreeMap<String, String>,
     /// Operator-only rollout policy. Capable module kernels are independent of this opt-in.
     pub shared_module_replay: SharedModuleReplay,
+    /// Operator-only experiment at 5Gi on the same exact shared replay canary.
+    pub replay_memory_canary: bool,
     pub default_environment: Option<String>,
     /// Repositories QED verifies at pinned commits (`QED_PROJECTS`, crate::declared).
     pub projects: Vec<crate::declared::Declared>,
@@ -213,6 +215,16 @@ pub(crate) fn environment_root(id: &str) -> PathBuf {
 }
 
 impl Config {
+    pub fn allows_replay_memory_canary(&self, env: &Environment, spec: &Spec) -> bool {
+        self.replay_memory_canary
+            && self.executor == "kube"
+            && matches!(
+                &self.shared_module_replay,
+                SharedModuleReplay::Canary { .. }
+            )
+            && self.shared_module_replay.allows(env, spec)
+    }
+
     pub fn from_env() -> anyhow::Result<Config> {
         Self::from_env_values(var)
     }
@@ -231,6 +243,27 @@ impl Config {
                 var("QED_BLOB_DIR").unwrap_or_else(|| "/var/lib/qed/blobs".into()),
             )),
         };
+        let executor = var("QED_EXECUTOR").unwrap_or_else(|| {
+            if var("KUBERNETES_SERVICE_HOST").is_some() {
+                "kube".into()
+            } else {
+                "local".into()
+            }
+        });
+        let shared_module_replay =
+            SharedModuleReplay::parse(&var("QED_SHARED_MODULE_REPLAY").unwrap_or_default())?;
+        let replay_memory_canary = match var("QED_REPLAY_MEMORY_CANARY").as_deref() {
+            None => false,
+            Some("5Gi") => {
+                anyhow::ensure!(
+                    executor == "kube"
+                        && matches!(&shared_module_replay, SharedModuleReplay::Canary { .. }),
+                    "QED_REPLAY_MEMORY_CANARY requires the kube executor and exact QED_SHARED_MODULE_REPLAY canary"
+                );
+                true
+            }
+            Some(_) => anyhow::bail!("QED_REPLAY_MEMORY_CANARY must be unset or 5Gi"),
+        };
         Ok(Config {
             database_url: var("DATABASE_URL")
                 .ok_or_else(|| anyhow::anyhow!("DATABASE_URL is not set"))?,
@@ -242,9 +275,8 @@ impl Config {
             environment_images: parse_environment_images(
                 &var("QED_ENVIRONMENT_IMAGES").unwrap_or_default(),
             )?,
-            shared_module_replay: SharedModuleReplay::parse(
-                &var("QED_SHARED_MODULE_REPLAY").unwrap_or_default(),
-            )?,
+            shared_module_replay,
+            replay_memory_canary,
             default_environment: var("QED_DEFAULT_ENVIRONMENT"),
             projects: crate::declared::parse(&var("QED_PROJECTS").unwrap_or_default())?,
             sweep_sample_secs: var("QED_SWEEP_SAMPLE_SECS")
@@ -262,13 +294,7 @@ impl Config {
             rekor: var("QED_REKOR_URL"),
             // Inside a cluster the steps run as pods; a local sandbox there would run submitted
             // code in the worker's own pod.
-            executor: var("QED_EXECUTOR").unwrap_or_else(|| {
-                if var("KUBERNETES_SERVICE_HOST").is_some() {
-                    "kube".into()
-                } else {
-                    "local".into()
-                }
-            }),
+            executor,
             sandbox: var("QED_SANDBOX").unwrap_or_else(|| "bwrap".into()),
             work_root: PathBuf::from(var("QED_WORK_ROOT").unwrap_or_else(|| "/var/tmp".into())),
             classes: parse_classes(
@@ -683,6 +709,34 @@ mod tests {
         let canary = format!("canary:{}:{digest}:{fingerprint}", env.id);
         let policy = config(Some(&canary))?.shared_module_replay;
         assert!(policy.allows(&env, &spec));
+        let memory = |setting: &str, tier: Option<&str>, executor: &str| {
+            Config::from_env_values(|name| {
+                match name {
+                    "DATABASE_URL" => Some("postgresql://localhost/qed"),
+                    "QED_SHARED_MODULE_REPLAY" => Some(setting),
+                    "QED_REPLAY_MEMORY_CANARY" => tier,
+                    "QED_EXECUTOR" => Some(executor),
+                    _ => None,
+                }
+                .map(str::to_owned)
+            })
+        };
+        assert!(!memory(&canary, None, "kube")?.allows_replay_memory_canary(&env, &spec));
+        let tier = memory(&canary, Some("5Gi"), "kube")?;
+        assert!(tier.allows_replay_memory_canary(&env, &spec));
+        for policy in ["off", "all"] {
+            assert!(memory(policy, Some("5Gi"), "kube").is_err());
+        }
+        assert!(memory(&canary, Some("5Gi"), "local").is_err());
+        for limit in ["4Gi", "10Gi", "all"] {
+            assert!(memory(&canary, Some(limit), "kube").is_err());
+        }
+        let mut changed = p.clone();
+        changed.solution.text.push(' ');
+        assert!(!tier.allows_replay_memory_canary(&env, &Spec::Pair(changed)));
+        let mut changed_env = env.clone();
+        changed_env.images.remove("environment");
+        assert!(!tier.allows_replay_memory_canary(&changed_env, &spec));
         let mut repeat = p.clone();
         repeat.external_id = "request-two".into();
         assert!(policy.allows(&env, &Spec::Pair(repeat)));

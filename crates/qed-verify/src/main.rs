@@ -197,6 +197,7 @@ async fn run(
         keep_exports_up_to: args.keep_exports_up_to,
         limits: Limits::default(),
         allow_shared_module_replay: false,
+        replay_memory_canary: false,
         modules: None,
     };
     let out = match &spec {
@@ -268,6 +269,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 keep_exports_up_to: 0,
                 limits: Limits::default(),
                 allow_shared_module_replay: false,
+                replay_memory_canary: false,
                 modules: None,
             };
             let roots = if roots.is_empty() {

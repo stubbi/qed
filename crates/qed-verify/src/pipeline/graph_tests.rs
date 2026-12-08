@@ -319,6 +319,7 @@ async fn run_in_mode(
         replay_fallback,
         allow_shared_module_replay,
         false,
+        false,
     )
     .await
 }
@@ -330,9 +331,10 @@ async fn run_with_comparator(
     exports: bool,
     counts: bool,
 ) -> Run {
-    run_with_options(root, places, script, exports, None, false, counts).await
+    run_with_options(root, places, script, exports, None, false, counts, false).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_with_options(
     root: &Path,
     places: usize,
@@ -341,6 +343,7 @@ async fn run_with_options(
     replay_fallback: Option<i32>,
     allow_shared_module_replay: bool,
     counts: bool,
+    replay_memory_canary: bool,
 ) -> Run {
     let mut env = environment(root);
     env.comparator.as_mut().unwrap().counts = counts;
@@ -384,6 +387,7 @@ async fn run_with_options(
         keep_exports_up_to: 0,
         limits: Default::default(),
         allow_shared_module_replay,
+        replay_memory_canary,
         modules: None,
     };
     let attestation = run_pair(&ctx, &pair()).await.unwrap().attestation;
@@ -723,6 +727,30 @@ async fn a_step_that_ran_out_of_memory_says_so() {
     );
 }
 
+/// Only the selected counted capable module uses the tier. If its executor returns full-limit
+/// OOM after the tier attempt, the singleton fallback clears the tier and memory hint.
+#[tokio::test]
+async fn replay_memory_canary_never_sizes_other_commands_or_the_singleton_fallback() {
+    let root = tempfile::tempdir().unwrap();
+    let r = run_with_options(root.path(), 8, all_exit_0, true, Some(0), true, false, true).await;
+    let module: Vec<_> = r
+        .commands
+        .iter()
+        .filter(|c| step_of(c) == "kernel:module-a")
+        .collect();
+    assert_eq!(module.len(), 2);
+    assert!(module[0].replay_memory_canary);
+    assert_eq!(module[0].memory, Some(local::REPLAY_MEMORY_CANARY_BYTES));
+    assert!(!module[1].replay_memory_canary);
+    assert_eq!(module[1].memory, None);
+    for c in &r.commands {
+        if step_of(c) != "kernel:module-a" {
+            assert!(!c.replay_memory_canary);
+        }
+    }
+    assert_eq!(r.verdict("kernel:module-a"), StepVerdict::Ok);
+}
+
 /// Only the two initial, independent pair steps request shared file preparation.
 #[tokio::test]
 async fn pair_preparation_does_not_change_step_mounts() {
@@ -857,6 +885,7 @@ async fn kernels_run_at_once_in_their_places() {
         keep_exports_up_to: 0,
         limits: Default::default(),
         allow_shared_module_replay: false,
+        replay_memory_canary: false,
         modules: None,
     };
     let rec = Recorder::new(&ctx);

@@ -545,6 +545,7 @@ struct HoldingCluster {
     step: Duration,
     collect: Duration,
     out_of_memory: Mutex<usize>,
+    exit_codes: Mutex<std::collections::VecDeque<i32>>,
     made: Mutex<BTreeMap<String, std::time::Instant>>,
     jobs: Mutex<Vec<Held>>,
 }
@@ -555,6 +556,7 @@ impl HoldingCluster {
             step,
             collect,
             out_of_memory: Mutex::new(0),
+            exit_codes: Mutex::default(),
             made: Mutex::default(),
             jobs: Mutex::default(),
         }
@@ -596,7 +598,7 @@ impl Cluster for HoldingCluster {
         &self,
         job: &Job,
         _wait: Duration,
-        _log: &Sender<Vec<u8>>,
+        log: &Sender<Vec<u8>>,
     ) -> anyhow::Result<Ran> {
         let name = job.metadata.name.clone().unwrap_or_default();
         let start = std::time::Instant::now();
@@ -615,6 +617,16 @@ impl Cluster for HoldingCluster {
             *left = left.saturating_sub(1);
             oom
         };
+        let code = if step {
+            self.exit_codes.lock().unwrap().pop_front()
+        } else {
+            None
+        };
+        if let Some(code) = code {
+            let _ = log
+                .send(format!("fixture exit {code}\n").into_bytes())
+                .await;
+        }
         Ok(Ran {
             outcome: if oom {
                 Outcome {
@@ -624,7 +636,7 @@ impl Cluster for HoldingCluster {
                 }
             } else {
                 Outcome {
-                    exit_code: Some(0),
+                    exit_code: Some(code.unwrap_or(0)),
                     ..Default::default()
                 }
             },
@@ -1110,6 +1122,145 @@ async fn step_timings_include_attempted_output_collection_even_if_it_fails() {
 /// A step that asked for its measured need and ran out of it runs once more with
 /// `QED_STEP_MEMORY`, and its log says so; a step that had `QED_STEP_MEMORY` is not run again.
 #[tokio::test]
+async fn counted_memory_canary_retries_every_unsuccessful_outcome_at_full_limit() {
+    for (first, final_code, expected_limits) in [
+        (0, 0, vec!["5120Mi"]),
+        (1, 0, vec!["5120Mi", "10240Mi"]),
+        (1, 1, vec!["5120Mi", "10240Mi"]),
+        (2, 0, vec!["5120Mi", "10240Mi"]),
+    ] {
+        let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+        *cluster.exit_codes.lock().unwrap() = [first, final_code].into();
+        let (_root, exec, dir) = holding(cluster.clone(), |s| {
+            s.step_memory = "10Gi".into();
+            s.run_memory = "20Gi".into();
+        });
+        std::fs::create_dir_all(dir.join("sealed")).unwrap();
+        let mut cmd = step_in(&dir, &["sealed"], &[], Some(5 << 30));
+        cmd.timeout = Duration::from_secs(150);
+        cmd.replay_memory_canary = true;
+        let (outcome, log) = run(&exec, cmd).await;
+        assert_eq!(outcome.exit_code, Some(final_code));
+        let jobs = cluster.jobs("step");
+        let actual: Vec<_> = jobs
+            .iter()
+            .map(|j| {
+                j.job["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["memory"]
+                    .as_str()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(actual, expected_limits);
+        let timing = outcome.kubernetes_timing.as_ref().unwrap();
+        assert_eq!(timing.attempts.len(), jobs.len());
+        assert_eq!(timing.attempts[0].job_exit_code, Some(first));
+        if first != 0 {
+            assert_eq!(timing.attempts[1].job_exit_code, Some(final_code));
+            let first_pod = &jobs[0].job["spec"]["template"]["spec"];
+            let second_pod = &jobs[1].job["spec"]["template"]["spec"];
+            for field in ["command", "env", "volumeMounts"] {
+                assert_eq!(
+                    first_pod["containers"][0][field],
+                    second_pod["containers"][0][field]
+                );
+            }
+            assert!(second_pod["activeDeadlineSeconds"].as_u64().unwrap() < 150);
+            assert!(
+                timing.attempts[1]
+                    .full_retry_timeout_remaining_secs
+                    .is_some()
+            );
+            assert!(log.contains("fixture exit 1") || log.contains("fixture exit 2"));
+            assert!(
+                String::from_utf8_lossy(outcome.retry_log_head.as_ref().unwrap())
+                    .contains(&format!("fixture exit {final_code}"))
+            );
+        }
+        assert_eq!(outcome.ran_out_of_memory_at, None);
+    }
+}
+
+#[tokio::test]
+async fn counted_memory_canary_reports_only_full_limit_oom_after_two_memory_failures() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    *cluster.out_of_memory.lock().unwrap() = 2;
+    let (_root, exec, dir) = holding(cluster.clone(), |s| {
+        s.step_memory = "10Gi".into();
+        s.run_memory = "20Gi".into();
+    });
+    std::fs::create_dir_all(dir.join("sealed")).unwrap();
+    let mut cmd = step_in(&dir, &["sealed"], &[], Some(5 << 30));
+    cmd.timeout = Duration::from_secs(150);
+    cmd.replay_memory_canary = true;
+    let (outcome, _) = run(&exec, cmd).await;
+    assert_eq!(outcome.out_of_memory, Some(10 << 30));
+    assert_eq!(outcome.ran_out_of_memory_at, Some(5 << 30));
+    let timing = outcome.kubernetes_timing.unwrap();
+    assert_eq!(timing.attempts.len(), 2);
+    assert_eq!(timing.attempts[0].memory_limit_bytes, 5 << 30);
+    assert_eq!(timing.attempts[1].memory_limit_bytes, 10 << 30);
+    assert!(
+        timing
+            .attempts
+            .iter()
+            .all(|a| a.job_out_of_memory == Some(true))
+    );
+    assert_eq!(
+        timing.attempts[0].replay_memory_canary.unwrap().failure,
+        Some(qed_verify::telemetry::CanaryFailure::OutOfMemory)
+    );
+}
+
+#[tokio::test]
+async fn counted_memory_canary_without_enough_time_faults_without_a_rejection() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    *cluster.exit_codes.lock().unwrap() = [1].into();
+    let (_root, exec, dir) = holding(cluster.clone(), |s| {
+        s.step_memory = "10Gi".into();
+        s.run_memory = "20Gi".into();
+    });
+    std::fs::create_dir_all(dir.join("sealed")).unwrap();
+    let mut cmd = step_in(&dir, &["sealed"], &[], Some(5 << 30));
+    cmd.timeout = Duration::from_secs(60);
+    cmd.replay_memory_canary = true;
+    let (outcome, _) = run(&exec, cmd).await;
+    assert_eq!(cluster.jobs("step").len(), 1);
+    assert_eq!(outcome.exit_code, None);
+    assert!(outcome.sandbox_error.is_some());
+    let timing = &outcome.kubernetes_timing.unwrap().attempts[0];
+    assert_eq!(timing.job_exit_code, Some(1));
+    assert_eq!(
+        timing.replay_memory_canary.unwrap().disposition,
+        qed_verify::telemetry::CanaryDisposition::InsufficientBudget
+    );
+}
+
+#[tokio::test]
+async fn a_full_retry_which_expires_during_setup_submits_no_main_job() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    let (_root, exec, dir) = holding(cluster.clone(), |s| {
+        s.step_memory = "10Gi".into();
+        s.run_memory = "20Gi".into();
+    });
+    std::fs::create_dir_all(dir.join("sealed")).unwrap();
+    let cmd = step_in(&dir, &["sealed"], &[], None);
+    let (log, _rx) = tokio::sync::mpsc::channel(8);
+    let mut timing = KubernetesStepTiming::default();
+    let outcome = exec
+        .run_once(&cmd, &log, 10 << 30, &mut timing, Some(Instant::now()))
+        .await
+        .unwrap();
+    assert!(cluster.jobs("step").is_empty());
+    assert!(outcome.sandbox_error.is_some());
+    assert_eq!(
+        timing.attempts[0].full_retry_timeout_remaining_secs,
+        Some(0)
+    );
+    assert_eq!(timing.attempts[0].job_elapsed_ms, None);
+    assert_eq!(timing.attempts[0].job_exit_code, None);
+}
+
+#[tokio::test]
 async fn a_measured_step_that_runs_out_of_memory_runs_again_with_the_most() {
     let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
     *cluster.out_of_memory.lock().unwrap() = 1;
@@ -1512,6 +1663,7 @@ async fn the_good_pair_passes_when_every_step_is_a_job() {
         keep_exports_up_to: 0,
         limits: Default::default(),
         allow_shared_module_replay: false,
+        replay_memory_canary: false,
         modules: None,
     };
     let a = pipeline::run_pair(&ctx, &spec).await.unwrap().attestation;
@@ -1667,6 +1819,37 @@ fn room_executor(
     let exec =
         KubeExecutor::with(cluster.clone(), staging.clone(), spec::test_settings(&work)).unwrap();
     (root, cluster, staging, exec, dir)
+}
+
+#[tokio::test]
+async fn counted_memory_canary_preserves_typed_room_refusals_at_both_tiers() {
+    for refuse_volume in [true, false] {
+        let (_root, cluster, _, mut exec, dir) = room_executor(RoomCluster {
+            refuse_volume,
+            oom_first_step: !refuse_volume,
+            refuse_jobs: (!refuse_volume).then_some("-0002-step"),
+            ..Default::default()
+        });
+        exec.settings.step_memory = "10Gi".into();
+        exec.settings.run_memory = "20Gi".into();
+        let mut cmd = step_in(&dir, &["in"], &[], Some(5 << 30));
+        cmd.timeout = Duration::from_secs(150);
+        cmd.replay_memory_canary = true;
+        let (log, _rx) = tokio::sync::mpsc::channel(8);
+        let e = exec.run(cmd, log).await.unwrap_err();
+        assert!(crate::room::no_room(&e).is_some());
+        let timing = KubernetesTimingError::timing(&e).unwrap();
+        let first = timing.attempts[0].replay_memory_canary.unwrap();
+        if refuse_volume {
+            assert_eq!(timing.attempts.len(), 1);
+            assert_eq!(first.disposition, CanaryDisposition::NoOutcome);
+            assert!(cluster.jobs.lock().unwrap().is_empty());
+        } else {
+            assert_eq!(timing.attempts.len(), 2);
+            assert_eq!(first.disposition, CanaryDisposition::RetryFull);
+            assert_eq!(timing.attempts[1].memory_limit_bytes, 10 << 30);
+        }
+    }
 }
 
 fn in_and_out(dir: &Path) -> Command {

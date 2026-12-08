@@ -140,18 +140,22 @@ pub(super) async fn run(
             .into_bytes(),
         )
         .await;
-    // Only argv and the remaining time differ. The same read-only sealed inputs, isolation,
-    // environment, stage, binary and memory limit apply to the complete second attempt.
-    let result = executor
-        .run(
-            Command {
-                argv: fallback.argv,
-                timeout: Duration::from_secs(remaining),
-                ..cmd
-            },
-            log,
-        )
-        .await;
+    // The read-only sealed inputs, isolation, environment, stage and binary stay the same.
+    // A reduced-tier trial has already been followed by a full-tier invocation if it failed.
+    // Any subsequent singleton fallback must run at the full limit too.
+    let tier = cmd.replay_memory_canary;
+    let retry = Command {
+        argv: fallback.argv,
+        timeout: Duration::from_secs(remaining),
+        memory: if tier { None } else { cmd.memory },
+        replay_memory_canary: false,
+        ..cmd
+    };
+    let result = if tier {
+        crate::local::capture_retry_log(&log, |retry_log| executor.run(retry, retry_log)).await
+    } else {
+        executor.run(retry, log).await
+    };
     let outcome = match result {
         Ok(mut second) => {
             evidence["second"] = attempt(&second, "per-module");
@@ -338,6 +342,46 @@ mod tests {
             .iter()
             .map(|attempt| attempt.memory_limit_bytes)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn tier_then_full_shared_oom_falls_back_at_full_memory() {
+        // The Kube worker returns the final full shared OOM, retaining both earlier timings.
+        let mut first = oom(3000);
+        first.kubernetes_timing = Some(timing(&[5 << 30, 10 << 30], None));
+        let mut second = complete(0);
+        second.kubernetes_timing = Some(timing(&[10 << 30], None));
+        let fake = Fake {
+            outcomes: Mutex::new([Ok(first), Ok(second)].into()),
+            commands: Mutex::new(vec![]),
+            minimum: Duration::ZERO,
+        };
+        let command = Command {
+            argv: vec!["kernel".into(), "One".into(), "Two".into()],
+            memory: Some(crate::local::REPLAY_MEMORY_CANARY_BYTES),
+            replay_memory_canary: true,
+            timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let fallback = Fallback {
+            argv: vec!["single-module-loop".into(), "One".into(), "Two".into()],
+            recorded_argv: vec!["single-module-loop".into(), "One".into(), "Two".into()],
+        };
+        let (log, mut rx) = tokio::sync::mpsc::channel(8);
+        let (run, ()) = tokio::join!(run(&fake, command, Some(fallback), log), async {
+            while rx.recv().await.is_some() {}
+        });
+        let commands = fake.commands.into_inner().unwrap();
+        assert_eq!(commands[0].memory, Some(5 << 30));
+        assert!(commands[0].replay_memory_canary);
+        assert_eq!(commands[1].memory, None);
+        assert!(!commands[1].replay_memory_canary);
+        let final_outcome = run.outcome.unwrap();
+        assert_eq!(final_outcome.exit_code, Some(0));
+        assert_eq!(
+            limits(&final_outcome.kubernetes_timing.unwrap()),
+            [5 << 30, 10 << 30, 10 << 30]
+        );
     }
 
     #[tokio::test]
