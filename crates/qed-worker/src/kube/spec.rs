@@ -500,7 +500,7 @@ pub fn step_job(
         env.push(json!({"name": "HOME", "value": "/tmp"}));
     }
     let memory = format!("{}Mi", s.step_memory_of(cmd)? / (1 << 20));
-    let container = json!({
+    let mut container = json!({
         "name": "step",
         "image": s.image,
         "imagePullPolicy": "IfNotPresent",
@@ -512,6 +512,13 @@ pub fn step_job(
         "securityContext": container_security(),
         "volumeMounts": volume_mounts,
     });
+    // The qed-verify LimitRange already applies this CPU limit to every step
+    // without one. Declare it in the exact pilot Job to prevent the Pod-only
+    // LimitRanger mutation and annotation from invalidating strict readback.
+    // Ordinary Jobs retain their existing defaults.
+    if cmd.strict_dependency_readback {
+        container["resources"]["limits"]["cpu"] = json!("2");
+    }
     if let Some((_, image)) = library {
         volumes.push(json!({
             "name": "environment", "image": {"reference": image, "pullPolicy": "IfNotPresent"}
@@ -765,6 +772,11 @@ mod tests {
                 .get("qed.so/strict-dependency-readback")
                 .is_none()
         );
+        assert!(
+            ordinary["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]
+                .get("cpu")
+                .is_none()
+        );
         cmd.strict_dependency_readback = true;
         let selected = step_job(&s, "qed-x-001-step", "1", "qed-run-1", &dir, 1, &cmd).unwrap();
         let selected = serde_json::to_value(selected).unwrap();
@@ -775,6 +787,10 @@ mod tests {
         assert_eq!(
             selected["spec"]["template"]["metadata"]["labels"]["qed.so/strict-dependency-readback"],
             "required"
+        );
+        assert_eq!(
+            selected["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["cpu"],
+            "2"
         );
         cmd.network = true;
         assert!(step_job(&s, "qed-x-001-step", "1", "qed-run-1", &dir, 1, &cmd).is_err());
