@@ -350,6 +350,44 @@ async fn run(exec: &KubeExecutor, cmd: Command) -> (Outcome, String) {
     (outcome.unwrap(), String::from_utf8_lossy(&log).to_string())
 }
 
+/// Compare the same ordinary step in raw and gzip mode through both collectors.
+#[tokio::test]
+async fn staging_codec_preserves_files_and_reports_completed_payload_sizes() {
+    let data = b"ordinary proof export\n".repeat(3000);
+    let mut sizes = Vec::new();
+    for codec in [Codec::Raw, Codec::Gzip1] {
+        let Some(setup) = setup_with(1 << 20, vec![], |s| s.stage_codec = codec) else {
+            return;
+        };
+        std::fs::create_dir_all(setup.dir.join("in")).unwrap();
+        std::fs::create_dir_all(setup.dir.join("out")).unwrap();
+        std::fs::write(setup.dir.join("in/proof.txt"), &data).unwrap();
+        let cmd = sh(&setup.dir, "cat ../in/proof.txt > proof.txt");
+        let (out, _) = run(&setup.exec, cmd).await;
+        assert_eq!(out.exit_code, Some(0));
+        assert!(out.sandbox_error.is_none(), "{:?}", out.sandbox_error);
+        assert_eq!(
+            std::fs::read(setup.dir.join("out/proof.txt")).unwrap(),
+            data
+        );
+        let timing = out.kubernetes_timing.unwrap();
+        let attempt = &timing.attempts[0];
+        let input = attempt.stage_in_archive.unwrap();
+        let output = attempt.stage_out_archive.unwrap();
+        for archive in [input, output] {
+            assert_eq!(archive.codec, codec);
+            assert!(archive.raw_bytes >= data.len() as u64);
+            if codec == Codec::Raw {
+                assert_eq!(archive.raw_bytes, archive.wire_bytes);
+            } else {
+                assert!(archive.wire_bytes < archive.raw_bytes);
+            }
+        }
+        sizes.push([input.raw_bytes, output.raw_bytes]);
+    }
+    assert_eq!(sizes[0], sizes[1]);
+}
+
 /// Runs nothing: each Job succeeds, on the next node of `nodes` (`None`: the node is not known).
 struct PlacingCluster {
     jobs: Mutex<Vec<Job>>,

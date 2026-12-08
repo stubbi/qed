@@ -17,3 +17,4 @@ pub mod reuse;
 pub mod spec;
 pub mod telemetry;
 pub mod transfer;
+pub mod wire;

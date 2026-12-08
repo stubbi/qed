@@ -128,6 +128,7 @@ and keeps the minimum fixed across retries of the same version.
 | `QED_VERIFY_PULL_SECRET` | none | Optional Secret name for kubelet image pulls from an authenticated registry |
 | `QED_VERIFY_POOL`, `QED_VERIFY_PRIORITY_CLASS` | `sciencehub.sh/pool=qed-lean`, `qed-verify` | The node selector and toleration of the QED Lean pool; the Jobs' priority class, which must be at or above the cluster autoscaler's expendable cutoff (-10 by default) so that a waiting Job starts a node |
 | `QED_VERIFY_VOLUME_SIZE`, `QED_VERIFY_STORAGE_CLASS` | `20Gi`, the cluster's default | Each run's PersistentVolumeClaim |
+| `QED_STAGE_CODEC` | `raw` | Staging wire encoding; keep raw until the matching verifier image and gzip mode have been qualified (ADR 0034). Only trusted worker configuration can select `gzip1` |
 | `QED_STEP_MEMORY`, `QED_STEP_CPU` | `14Gi`, `1` | A step's memory (requested at the limit) and CPU request. Every step requests `QED_STEP_MEMORY` except the advisory export kernels, which request their measured need (ADR 0024) |
 | `QED_STEP_MEMORY_MIN` | `1Gi` | The least a step with a measured need requests; set it to `QED_STEP_MEMORY` to give every step the same |
 | `QED_SHARED_MODULE_REPLAY` | `off` | Operator-only shared replay rollout (ADR 0026). `canary:<environment-id>:<library-image-sha256>:<pair-input-sha256>` matches one exact pair and pinned library; `all` only after documented qualification. Older kernels always replay per module. |

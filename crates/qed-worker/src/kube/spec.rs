@@ -100,6 +100,8 @@ pub struct JobSettings {
     /// The most a step's outputs may weigh, packed.
     pub max_output_bytes: u64,
     pub chunk_bytes: u64,
+    /// Staging wire encoding, raw unless explicitly enabled by the worker operator.
+    pub stage_codec: qed_verify::wire::Codec,
     /// The Secret the kubelet pulls the private verifier image with (`QED_VERIFY_PULL_SECRET`,
     /// ADR 0007). Pods name it in `imagePullSecrets` only, so no container can read it.
     pub pull_secret: Option<String>,
@@ -565,6 +567,7 @@ pub(crate) fn test_settings(work_root: &Path) -> JobSettings {
         collect_timeout: Duration::from_secs(900),
         max_output_bytes: 4 << 30,
         chunk_bytes: 64 << 20,
+        stage_codec: qed_verify::wire::Codec::Raw,
         pull_secret: None,
     }
 }

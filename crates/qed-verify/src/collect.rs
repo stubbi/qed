@@ -6,7 +6,7 @@
 //! made into the run's volume (`in`), or packs the paths a step may have written and uploads them
 //! in chunks, with an index the worker reads (`out`). See `docs/verification.md`, "Kubernetes".
 
-use std::io::{BufReader, Read, Seek, Write};
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::transfer::{self, Limits};
+use crate::wire::{self, ArchiveDigest, Codec, Digest as WireDigest};
 
 /// Largest plan the Job reads.
 pub const MAX_PLAN_BYTES: u64 = 1 << 20;
@@ -27,6 +28,10 @@ pub enum Plan {
         archive_url: String,
         archive_sha256: String,
         archive_size: u64,
+        #[serde(default, skip_serializing_if = "Codec::is_raw")]
+        codec: Codec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wire: Option<WireDigest>,
         limits: PlanLimits,
     },
     /// Move each `place` pair, pack `paths`, upload the archive in chunks of `chunk_bytes`, then
@@ -36,6 +41,8 @@ pub enum Plan {
         paths: Vec<String>,
         limits: PlanLimits,
         chunk_bytes: u64,
+        #[serde(default, skip_serializing_if = "Codec::is_raw")]
+        codec: Codec,
         chunk_urls: Vec<String>,
         index_url: String,
     },
@@ -65,6 +72,43 @@ pub struct Index {
     pub chunks: u64,
     pub size: u64,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Codec::is_raw")]
+    pub codec: Codec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<WireDigest>,
+}
+
+impl Index {
+    /// A worker checks this bounded envelope against the plan it submitted before fetching
+    /// any chunks. Raw and gzip are never interchangeable.
+    pub fn checked(
+        &self,
+        expected: Codec,
+        max: u64,
+        chunk_bytes: u64,
+    ) -> anyhow::Result<ArchiveDigest> {
+        anyhow::ensure!(
+            self.format == transfer::FORMAT && self.codec == expected && chunk_bytes > 0,
+            "the outputs' index is not one this worker reads"
+        );
+        let digest = self.archive_digest();
+        let wire = digest.wire_digest(expected, max)?;
+        anyhow::ensure!(
+            wire.size > 0 && self.chunks == wire.size.div_ceil(chunk_bytes),
+            "the outputs' index has the wrong chunk count"
+        );
+        Ok(digest)
+    }
+
+    pub fn archive_digest(&self) -> ArchiveDigest {
+        ArchiveDigest {
+            raw: WireDigest {
+                size: self.size,
+                sha256: self.sha256.clone(),
+            },
+            wire: self.wire.clone(),
+        }
+    }
 }
 
 /// The requests a collect Job makes.
@@ -202,23 +246,38 @@ pub async fn carry_out(
             archive_url,
             archive_sha256,
             archive_size,
+            codec,
+            wire,
             limits,
         } => {
+            let digest = ArchiveDigest {
+                raw: WireDigest {
+                    size: *archive_size,
+                    sha256: archive_sha256.clone(),
+                },
+                wire: wire.clone(),
+            };
+            // Both lengths are part of the worker's integrity-checked plan. Bound the GET
+            // by the exact named wire length, and the decode by the exact named raw length.
+            let max = (*archive_size).max(wire.as_ref().map_or(0, |w| w.size));
+            let wire_size = digest.wire_digest(*codec, max)?.size;
             let mut f = tempfile::tempfile_in(scratch)?;
-            let n = http.get(archive_url, &mut f, *archive_size).await?;
-            anyhow::ensure!(
-                n == *archive_size && sha256_file(&mut f)? == *archive_sha256,
-                "the archive is not the one the plan names"
-            );
-            let items =
-                transfer::read_archive(&mut BufReader::new(f), root, None, &Limits::from(*limits))?;
-            Ok(format!("unpacked {} entries ({n} bytes)", items.len()))
+            let n = http.get(archive_url, &mut f, wire_size).await?;
+            anyhow::ensure!(n == wire_size, "the archive is not the named length");
+            let mut reader = wire::verified(&mut f, *codec, &digest, max)?;
+            let items = transfer::read_archive(&mut reader, root, None, &Limits::from(*limits))?;
+            Ok(format!(
+                "unpacked {} entries ({} archive bytes, {n} wire bytes)",
+                items.len(),
+                archive_size
+            ))
         }
         Plan::Out {
             place,
             paths,
             limits,
             chunk_bytes,
+            codec,
             chunk_urls,
             index_url,
         } => {
@@ -228,14 +287,26 @@ pub async fn carry_out(
             }
             let items = transfer::scan(root, paths)?;
             let mut f = tempfile::tempfile_in(scratch)?;
-            {
-                let mut w = std::io::BufWriter::new(&mut f);
-                transfer::write_archive(root, &items, &[], &Limits::from(*limits), &mut w)?;
-                w.flush()?;
-            }
-            let size = f.metadata()?.len();
-            let sha256 = sha256_file(&mut f)?;
-            let chunks = size.div_ceil(*chunk_bytes);
+            // Keep the raw plan's behaviour for old workers. Gzip plans additionally cap
+            // the entire raw and wire archives at the worker's packed output limit.
+            let max = if codec.is_raw() {
+                u64::MAX
+            } else {
+                limits.max_total_bytes
+            };
+            let digest = wire::pack(
+                std::io::BufWriter::new(&mut f),
+                *codec,
+                max,
+                max,
+                |mut w| {
+                    transfer::write_archive(root, &items, &[], &Limits::from(*limits), &mut w)?;
+                    Ok(())
+                },
+            )?;
+            f.rewind()?;
+            let wire_size = digest.wire_digest(*codec, max)?.size;
+            let chunks = wire_size.div_ceil(*chunk_bytes);
             anyhow::ensure!(
                 chunks <= chunk_urls.len() as u64,
                 "the outputs need {chunks} chunks; the plan has {}",
@@ -249,13 +320,16 @@ pub async fn carry_out(
             let index = Index {
                 format: transfer::FORMAT.into(),
                 chunks,
-                size,
-                sha256,
+                size: digest.raw.size,
+                sha256: digest.raw.sha256,
+                codec: *codec,
+                wire: digest.wire,
             };
             http.put(index_url, serde_json::to_vec(&index)?).await?;
             Ok(format!(
-                "packed {} entries ({size} bytes, {chunks} chunks)",
-                items.len()
+                "packed {} entries ({} archive bytes, {wire_size} wire bytes, {chunks} chunks)",
+                items.len(),
+                index.size
             ))
         }
     }
@@ -316,6 +390,13 @@ mod tests {
 
     #[tokio::test]
     async fn out_then_in_moves_a_steps_outputs() {
+        let raw = out_then_in(Codec::Raw).await;
+        let gzip = out_then_in(Codec::Gzip1).await;
+        assert_eq!(raw.archive_digest().raw, gzip.archive_digest().raw);
+        assert!(gzip.wire.unwrap().size < gzip.size);
+    }
+
+    async fn out_then_in(codec: Codec) -> Index {
         let vol = tempfile::tempdir().unwrap();
         let scratch = tempfile::tempdir().unwrap();
         let v = vol.path();
@@ -329,7 +410,8 @@ mod tests {
             place: vec![(".qed/steps/3/stdout".into(), "exports/c.ndjson".into())],
             paths: vec!["build/x".into(), "exports/c.ndjson".into()],
             limits: limits(),
-            chunk_bytes: 1000,
+            chunk_bytes: if codec == Codec::Raw { 1000 } else { 100 },
+            codec,
             chunk_urls: (0..8).map(|i| format!("mem://out/{i}")).collect(),
             index_url: "mem://out/index".into(),
         };
@@ -342,12 +424,26 @@ mod tests {
         assert!(v.join("exports/c.ndjson").exists(), "placed on the volume");
         let objects = http.0.lock().unwrap().clone();
         let index: Index = serde_json::from_slice(&objects["mem://out/index"]).unwrap();
-        assert_eq!(index.chunks, 4);
+        assert_eq!(index.codec, codec);
+        let chunk_bytes = if codec == Codec::Raw { 1000 } else { 100 };
+        assert!(index.checked(codec, 1 << 20, chunk_bytes).is_ok());
+        if codec == Codec::Raw {
+            assert_eq!(index.chunks, 4);
+        } else {
+            assert!(index.chunks > 1);
+        }
         let mut archive = Vec::new();
         for i in 0..index.chunks {
             archive.extend(&objects[&format!("mem://out/{i}")]);
         }
-        assert_eq!(hex::encode(Sha256::digest(&archive)), index.sha256);
+        assert_eq!(
+            hex::encode(Sha256::digest(&archive)),
+            index
+                .archive_digest()
+                .wire_digest(codec, 1 << 20)
+                .unwrap()
+                .sha256
+        );
 
         // And back in, onto another volume.
         let other = tempfile::tempdir().unwrap();
@@ -355,7 +451,9 @@ mod tests {
         let plan = Plan::In {
             archive_url: "mem://in".into(),
             archive_sha256: index.sha256.clone(),
-            archive_size: archive.len() as u64,
+            archive_size: index.size,
+            codec,
+            wire: index.wire.clone(),
             limits: limits(),
         };
         carry_out(&http, &plan, other.path(), scratch.path())
@@ -369,6 +467,29 @@ mod tests {
             std::fs::read(other.path().join("exports/c.ndjson")).unwrap(),
             b"{\"export\":1}\n"
         );
+        index
+    }
+
+    #[test]
+    fn legacy_raw_plan_and_index_keep_their_wire_shape() {
+        let value = serde_json::json!({
+            "op": "in", "archive_url": "mem://archive", "archive_sha256": "abc",
+            "archive_size": 123, "limits": limits(),
+        });
+        let plan: Plan = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(plan).unwrap(), value);
+        let value = serde_json::json!({
+            "op": "out", "place": [], "paths": ["output"], "limits": limits(),
+            "chunk_bytes": 1000, "chunk_urls": ["mem://chunk"], "index_url": "mem://index"
+        });
+        let plan: Plan = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(plan).unwrap(), value);
+        let value = serde_json::json!({"format": transfer::FORMAT, "chunks": 1, "size": 123, "sha256": "abc"});
+        let index: Index = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(index.codec, Codec::Raw);
+        assert_eq!(serde_json::to_value(&index).unwrap(), value);
+        assert!(index.checked(Codec::Raw, 123, 123).is_ok());
+        assert!(index.checked(Codec::Gzip1, 123, 123).is_err());
     }
 
     #[tokio::test]
@@ -393,6 +514,8 @@ mod tests {
             archive_url: "mem://a".into(),
             archive_sha256: "0".repeat(64),
             archive_size: 1,
+            codec: Codec::Raw,
+            wire: None,
             limits: limits(),
         };
         assert!(
@@ -407,6 +530,7 @@ mod tests {
             paths: vec!["big".into()],
             limits: limits(),
             chunk_bytes: 1000,
+            codec: Codec::Raw,
             chunk_urls: vec!["mem://c0".into()],
             index_url: "mem://i".into(),
         };
