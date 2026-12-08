@@ -86,6 +86,16 @@ fn attempt_output(
     proof: &Path,
     timeout: Option<u64>,
 ) -> Option<pipeline::RunOutput> {
+    attempt_at_once(statement, proof, timeout, 1)
+}
+
+/// [`attempt_output`] with up to `places` steps of the run at once.
+fn attempt_at_once(
+    statement: &Path,
+    proof: &Path,
+    timeout: Option<u64>,
+    places: usize,
+) -> Option<pipeline::RunOutput> {
     let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let (mut env, reference, reference_sha256, sandbox) = setup()?;
     if let Some(t) = timeout {
@@ -122,7 +132,8 @@ fn attempt_output(
         std::os::unix::fs::PermissionsExt::from_mode(0o755),
     )
     .unwrap();
-    let executor = LocalExecutor::new(sandbox);
+    let mut executor = LocalExecutor::new(sandbox);
+    executor.steps_at_once = places;
     let live = Live::default();
     let ctx = Context {
         env: &env,
@@ -137,6 +148,7 @@ fn attempt_output(
         operated_by: "qed".into(),
         keep_exports_up_to: 0,
         limits: Default::default(),
+        modules: None,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
     let out = rt.block_on(pipeline::run_pair(&ctx, &spec)).unwrap();
@@ -599,6 +611,39 @@ fn good_proof_passes_with_every_counted_kernel() {
     assert!(a.evidence.exports.iter().all(|e| e.sha256.len() == 64));
 }
 
+/// The good pair's attestation is the same whether its steps run one after another or at once
+/// (ADR 0024), but for times, logs and resource use and the seal over them.
+#[test]
+fn the_good_pair_records_the_same_steps_at_once() {
+    let dir = fixtures().join("good");
+    let (statement, proof) = (dir.join("Statement.lean"), dir.join("Proof.lean"));
+    let Some(one) = attempt_at_once(&statement, &proof, None, 1) else {
+        return;
+    };
+    let many = attempt_at_once(&statement, &proof, None, 8).unwrap();
+    let blanked = |a: &Attestation| {
+        let mut v = serde_json::to_value(a).unwrap();
+        v["attestation_sha256"] = serde_json::json!("");
+        v["run"]["started_at"] = serde_json::json!("");
+        v["run"]["finished_at"] = serde_json::json!("");
+        for s in v["steps"].as_array_mut().unwrap() {
+            for key in [
+                "started_at",
+                "finished_at",
+                "wall_ms",
+                "cpu_ms",
+                "peak_memory_bytes",
+                "log",
+            ] {
+                s[key] = serde_json::Value::Null;
+            }
+        }
+        v
+    };
+    assert_eq!(blanked(&one.attestation), blanked(&many.attestation));
+    assert_eq!(many.attestation.claim.result, RunResult::Pass);
+}
+
 /// The comparator accepts the good pair on every toolchain it runs on. On v4.36.0 it counts, so a
 /// comparator that cannot read QED's exports fails every pair there.
 #[test]
@@ -888,6 +933,7 @@ fn attempt_project_at(
         operated_by: "qed".into(),
         keep_exports_up_to: 0,
         limits: Default::default(),
+        modules: None,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
     let out = rt.block_on(pipeline::run_project(&ctx, &spec)).unwrap();

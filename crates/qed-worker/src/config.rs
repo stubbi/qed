@@ -45,14 +45,21 @@ pub struct Config {
     /// Concurrent verify jobs per cost class; a class with 0 is parked.
     pub classes: BTreeMap<String, usize>,
     pub lease_secs: i64,
-    /// Seconds for running jobs to finish after SIGTERM or SIGINT.
+    /// Seconds for running jobs to finish after SIGTERM or SIGINT. The worker then puts back the
+    /// jobs it still holds.
     pub shutdown_grace_secs: u64,
+    /// A job's budget for waiting for room in the cluster; it ends if the next backoff would
+    /// exhaust it (`QED_ROOM_WAIT_SECS`, six hours by default).
+    pub room_wait_secs: i64,
     pub head_interval_secs: u64,
     /// `/healthz`, for the kubelet (`QED_HTTP`).
     pub http_addr: Option<String>,
     /// `/metrics` and `/healthz` (`QED_METRICS`).
     pub metrics_addr: Option<String>,
     pub keep_exports_up_to: u64,
+    /// Seconds a run may spend storing and recording its compiled modules once its verdict is
+    /// recorded (ADR 0023).
+    pub module_cache_secs: u64,
     pub pisa_url: Option<String>,
     pub namespace: String,
     pub verify_image: String,
@@ -137,7 +144,7 @@ impl Config {
         Self::from_env_values(var)
     }
 
-    fn from_env_values(var: impl Fn(&str) -> Option<String>) -> anyhow::Result<Config> {
+    pub(crate) fn from_env_values(var: impl Fn(&str) -> Option<String>) -> anyhow::Result<Config> {
         // The artifacts bucket; credentials come from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
         let blobs = match var("QED_ARTIFACTS_BUCKET") {
             Some(bucket) => Blobs::S3 {
@@ -199,6 +206,10 @@ impl Config {
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(25),
+            room_wait_secs: var("QED_ROOM_WAIT_SECS")
+                .map(|s| s.parse())
+                .transpose()?
+                .unwrap_or(6 * 3600),
             head_interval_secs: var("QED_HEAD_INTERVAL_SECS")
                 .map(|s| s.parse())
                 .transpose()?
@@ -209,6 +220,10 @@ impl Config {
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(256 << 20),
+            module_cache_secs: var("QED_MODULE_CACHE_SECS")
+                .map(|s| s.parse())
+                .transpose()?
+                .unwrap_or(120),
             pisa_url: var("QED_PISA_URL"),
             namespace: var("QED_VERIFY_NAMESPACE").unwrap_or_else(|| "qed-verify".into()),
             verify_image: var("QED_VERIFY_IMAGE").unwrap_or_default(),
@@ -344,6 +359,7 @@ impl Environments {
                 .as_ref()
                 .map(|p| library_dir(&root, p))
                 .transpose()?;
+            env.check_one_dir_per_root()?;
             env.read_only.push(root);
             env.packages = library.packages;
             env.roots = env.module_roots(&[])?.into_iter().collect();
@@ -471,7 +487,8 @@ mod tests {
         std::fs::create_dir_all(root.join("packages"))?;
         // The module-root scan uses the primary toolchain library as well.
         let tc = temp.path().join("lean");
-        std::fs::create_dir_all(tc.join("lib/lean"))?;
+        let tc_lib = tc.join("lib/lean");
+        std::fs::create_dir_all(&tc_lib)?;
         std::fs::write(root.join("lib/Example.olean"), b"fixture")?;
         let mut core: Environment = serde_json::from_str(core_json)?;
         core.toolchain_dir = tc;
@@ -504,6 +521,23 @@ mod tests {
         assert_eq!(loaded.images["environment"], pins[id]);
         assert!(loaded.provides("Example"));
         envs.by_id.remove(id);
+        // Older descriptors list several disjoint library directories in Lake's order.
+        std::fs::create_dir_all(root.join("other-lib/Other"))?;
+        descriptor["lean_path"] = serde_json::json!(["lib", "other-lib"]);
+        std::fs::write(&p, serde_json::to_vec(&descriptor)?)?;
+        envs.load_images_at(temp.path(), &pins)?;
+        let (loaded, _, _) = &envs.by_id[id];
+        assert!(loaded.provides("Example") && loaded.provides("Other"));
+        assert_eq!(
+            loaded.lean_path(&[], &[]),
+            format!(
+                "{}:{}:{}",
+                tc_lib.display(),
+                root.join("lib").display(),
+                root.join("other-lib").display()
+            )
+        );
+        envs.by_id.remove(id);
         descriptor["lean_githash"] = "d".repeat(40).into();
         std::fs::write(&p, serde_json::to_vec(&descriptor)?)?;
         assert!(envs.load_images_at(temp.path(), &pins).is_err());
@@ -511,6 +545,20 @@ mod tests {
         descriptor["lean_path"] = serde_json::json!(["../lean/lib/lean"]);
         std::fs::write(&p, serde_json::to_vec(&descriptor)?)?;
         assert!(envs.load_images_at(temp.path(), &pins).is_err());
+        // ADR 0032: a module root in two library directories, or the toolchain's, is refused.
+        for (dir, entry) in [("lib2", "Example"), ("lib3", "Init.olean")] {
+            std::fs::create_dir_all(root.join(dir))?;
+            if entry.ends_with(".olean") {
+                std::fs::create_dir_all(tc_lib.join("Init"))?;
+                std::fs::write(root.join(dir).join(entry), b"fixture")?;
+            } else {
+                std::fs::create_dir_all(root.join(dir).join(entry))?;
+            }
+            descriptor["lean_path"] = serde_json::json!(["lib", dir]);
+            std::fs::write(&p, serde_json::to_vec(&descriptor)?)?;
+            let err = envs.load_images_at(temp.path(), &pins).unwrap_err();
+            assert!(err.to_string().contains("is in"), "{err}");
+        }
         Ok(())
     }
 

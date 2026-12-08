@@ -361,8 +361,19 @@ pub struct TheoremRecord {
     pub uses_listed: Vec<TheoremRef>,
     pub used_by: UsedBy,
     pub runs: Vec<TheoremRun>,
+    /// Statement modules the latest run used instead of compiling them: an earlier run compiled
+    /// each and its counted kernels accepted it. Later checks use the reused module if they run
+    /// (ADR 0023).
+    pub reused_modules: Vec<ReusedModule>,
     /// The SVG badge of the theorem's status.
     pub badge: String,
+}
+
+/// A module a run reused, and where it came from.
+#[derive(Serialize, JsonSchema)]
+pub struct ReusedModule {
+    pub module: String,
+    pub reused_from: ReusedFrom,
 }
 
 /// What a run checked.
@@ -392,6 +403,9 @@ pub struct Step {
     pub log_truncated: bool,
     pub log_sha256: Option<String>,
     pub log_url: String,
+    /// For a build step that ran no build: the earlier run whose build compiled the module this
+    /// run used. Later checks use the reused module if they run (ADR 0023).
+    pub reused_from: Option<ReusedFrom>,
 }
 
 /// Where a run sits in the log.
@@ -660,4 +674,95 @@ pub struct Version {
     pub tag: Option<String>,
     /// The images the deployment runs, by role.
     pub images: BTreeMap<String, String>,
+}
+
+/// A module record: a compiled Lean module that a QED run built in a sandbox and every counted
+/// kernel of that run replayed (ADR 0023). A later run of the same source and imports in that
+/// environment may reuse it. Later checks use the reused module if they run.
+#[derive(Serialize, JsonSchema)]
+pub struct ModuleRecord {
+    /// SHA-256 of the canonical JSON (RFC 8785) of schema `qed.module-key/v1`, environment,
+    /// environment_image, lean_sha256, module, source_sha256 and imports.
+    pub key: String,
+    /// The Lean module name.
+    pub module: String,
+    /// The environment id: the toolchain and the libraries it was compiled against.
+    pub environment: String,
+    /// The environment's library image by digest, or empty when the environment has none.
+    pub environment_image: String,
+    /// SHA-256 of the module's source file.
+    pub source_sha256: String,
+    /// SHA-256 of the lean binary that compiled it.
+    pub lean_sha256: String,
+    /// The compiled SHA-256 of each module the run compiled before it, in build order.
+    pub imports: Vec<String>,
+    /// What the kernels did, and nothing more. kernels_accepted: every counted kernel of the run
+    /// replayed the module and accepted it, and they meet the kernel count of QED's listing rule.
+    /// unchecked: they replayed it on top of a library QED has not replayed, or were fewer than
+    /// the rule needs. Neither says anything of the axioms or sorry the module holds.
+    #[schemars(extend("enum" = ["kernels_accepted", "unchecked"]))]
+    pub status: String,
+    pub compiled: CompiledModule,
+    pub verification: ModuleVerification,
+    /// public, or private: seen only by the verification client whose run recorded it.
+    #[schemars(extend("enum" = ["public", "private"]))]
+    pub visibility: String,
+    /// What the record means, in a few sentences.
+    pub note: String,
+}
+
+/// The compiled module's file.
+#[derive(Serialize, JsonSchema)]
+pub struct CompiledModule {
+    /// SHA-256 of the file, as the run sealed it.
+    pub sha256: String,
+    pub bytes: i64,
+    /// Where to download these exact bytes, including the record's verification id. The
+    /// response's X-QED-SHA256 header repeats sha256.
+    pub url: String,
+}
+
+/// The verification whose build compiled a module.
+#[derive(Serialize, JsonSchema)]
+pub struct ModuleVerification {
+    #[schemars(with = "String", extend("format" = "uuid"))]
+    pub id: Uuid,
+    /// pass, fail or fault: the run's own result. Its counted kernels accepted the module whatever
+    /// the result, since a run can fail on its solution after that.
+    #[schemars(extend("enum" = ["pass", "fail", "fault"]))]
+    pub result: String,
+    pub attestation_sha256: String,
+    /// When the run finished, in RFC 3339: the date of the run behind the record.
+    pub finished_at: String,
+    /// The build step that compiled the module, such as build:challenge:Statements.S_1.
+    pub step: String,
+    /// The run's page, for a public run.
+    pub url: Option<String>,
+    /// The run's JSON: for a public run its verification, for a private batch run the batch
+    /// item's evidence for this exact verification id, which the same credential reads.
+    pub api_url: Option<String>,
+}
+
+/// The answer to "has QED compiled this module already?".
+#[derive(Serialize, JsonSchema)]
+pub struct ModuleMatch {
+    /// One sentence that answers the question.
+    pub answer: String,
+    /// The module's key: the record's, or the one the inputs make when both lean_sha256 and
+    /// environment_image were given.
+    pub key: Option<String>,
+    pub module: Option<ModuleRecord>,
+}
+
+/// A build step that used a module an earlier run compiled, instead of compiling it.
+#[derive(Serialize, JsonSchema, Clone)]
+pub struct ReusedFrom {
+    /// The attestation of the earlier run, whose build step compiled the module.
+    pub attestation_sha256: String,
+    /// That run's verification, for links.
+    #[schemars(with = "Option<String>", extend("format" = "uuid"))]
+    pub verification: Option<Uuid>,
+    /// Its page and JSON, when the earlier run is public.
+    pub url: Option<String>,
+    pub api_url: Option<String>,
 }

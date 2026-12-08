@@ -3,7 +3,9 @@ import json
 import pathlib
 import re
 import shlex
+import shutil
 import subprocess
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -62,6 +64,83 @@ class LibraryRecipeTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stderr)
             self.assertIn("FAIL:", result.stderr)
 
+
+
+MERGE = ROOT / "deploy/environments/merge-libraries.sh"
+
+
+class OneLibraryDirectoryTests(unittest.TestCase):
+    """ADR 0032: the library is one directory on LEAN_PATH, and no module root is in two places."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self._tmp.name) / "env"
+        self.toolchain = pathlib.Path(self._tmp.name) / "toolchain"
+        (self.toolchain / "Lean").mkdir(parents=True)
+        (self.toolchain / "Init.olean").write_bytes(b"init")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def library(self, rel, files):
+        for name, data in files.items():
+            path = self.root / rel / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+    def merge(self, *dirs):
+        return subprocess.run(["sh", str(MERGE), str(self.root), str(self.toolchain), *dirs],
+                              capture_output=True, text=True)
+
+    def test_every_directory_is_merged_as_hard_links(self):
+        self.library("pkg/a/lib", {"Foo.olean": b"f", "Foo.olean.server": b"s", "Foo/X.olean": b"x"})
+        self.library("pkg/b/lib", {"Bar.ir": b"i", "Bar/Y/Z.olean.private": b"z"})
+        r = self.merge("pkg/a/lib", "pkg/b/lib")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        merged = self.root / "lib/lean"
+        self.assertEqual(sorted(p.name for p in merged.iterdir()),
+                         ["Bar", "Bar.ir", "Foo", "Foo.olean", "Foo.olean.server"])
+        for rel, source in (("Foo/X.olean", "pkg/a/lib/Foo/X.olean"),
+                            ("Bar/Y/Z.olean.private", "pkg/b/lib/Bar/Y/Z.olean.private"),
+                            ("Foo.olean", "pkg/a/lib/Foo.olean")):
+            self.assertEqual((merged / rel).stat().st_ino, (self.root / source).stat().st_ino, rel)
+        self.assertTrue((self.root / "pkg/a/lib/Foo/X.olean").is_file(), "the package keeps its files")
+
+    def test_a_root_in_two_directories_is_refused(self):
+        self.library("a", {"Foo/X.olean": b"x"})
+        self.library("b", {"Foo.olean": b"f"})
+        r = self.merge("a", "b")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("module root Foo", r.stderr)
+
+    def test_a_root_of_the_toolchain_is_refused(self):
+        for files in ({"Lean.olean": b"l"}, {"Init/X.olean": b"x"}):
+            with self.subTest(files=files):
+                shutil.rmtree(self.root, ignore_errors=True)
+                self.library("a", files)
+                r = self.merge("a")
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("the toolchain's own", r.stderr)
+
+    def test_links_hidden_names_and_paths_outside_are_refused(self):
+        self.library("a", {"Foo.olean": b"f"})
+        (self.root / "a" / "Bar").symlink_to(self.root / "a" / "Foo.olean")
+        self.assertNotEqual(self.merge("a").returncode, 0)
+        shutil.rmtree(self.root)
+        self.library("a", {".hidden.olean": b"h"})
+        self.assertNotEqual(self.merge("a").returncode, 0)
+        for bad in ("../a", "/a", ""):
+            shutil.rmtree(self.root, ignore_errors=True)
+            self.library("a", {"Foo.olean": b"f"})
+            self.assertNotEqual(self.merge(bad).returncode, 0, bad)
+
+    def test_the_recipe_puts_one_library_directory_on_the_module_path(self):
+        build = (RECIPE / "build.sh").read_text()
+        self.assertIn('"/recipe/merge-libraries.sh" "$ROOT" "$TOOLCHAIN_DIR/lib/lean"', build)
+        self.assertIn('printf \'},"lean_path":["lib/lean"],"packages_dir"', build)
+        self.assertEqual(build.count('"lean_path":['), 1)
+        dockerfile = (ROOT / "deploy/environment/Dockerfile").read_text()
+        self.assertIn("COPY deploy/environments/merge-libraries.sh /recipe/merge-libraries.sh", dockerfile)
 
 
 # stubbi/cloud mounts each top-level directory of the verifier image's /opt in

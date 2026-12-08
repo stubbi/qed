@@ -1,5 +1,6 @@
 //! The worker's adapters, chosen once at start-up, and its loops.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -131,13 +132,16 @@ pub fn transparency_log(config: &Config) -> anyhow::Result<Option<Arc<dyn Transp
     })
 }
 
-/// Take and run jobs of `class` until `stop`, `slots` at a time. Wait for the jobs already
-/// claimed before returning.
+/// Take and run jobs of `class` until `stop`, `slots` at a time, and verify jobs only within the
+/// latest `room` (`crate::room::Lease`). Wait for the jobs already claimed
+/// before returning, or abort them once `cancel` is set: the caller then puts them back.
 pub async fn job_loop(
     app: Arc<App>,
     class: String,
     slots: usize,
     mut stop: tokio::sync::watch::Receiver<bool>,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+    mut room: tokio::sync::watch::Receiver<crate::room::Lease>,
 ) {
     let mut running = JoinSet::new();
     let kinds = vec![
@@ -160,13 +164,15 @@ pub async fn job_loop(
         if *stop.borrow() {
             break;
         }
+        let budget = room.borrow().budget();
         // Let a claim already sent to Postgres return its result. It may have set a lease.
-        let delay = match jobs::claim(
+        let delay = match jobs::claim_within(
             &app.pool,
             &app.config.worker_id,
             &kinds,
             std::slice::from_ref(&class),
             app.config.lease_secs,
+            budget,
         )
         .await
         {
@@ -180,13 +186,32 @@ pub async fn job_loop(
                 Duration::from_secs(5)
             }
         };
+        // A new room is a reason to look again at once; a closed channel (no room is measured)
+        // is none.
+        let room_changed = async {
+            if room.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
         tokio::select! {
             _ = stop.changed() => break,
+            _ = room_changed => {}
             _ = tokio::time::sleep(delay) => {}
         }
     }
-    while let Some(result) = running.join_next().await {
-        report_job_exit(result);
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => {
+                running.abort_all();
+                while running.join_next().await.is_some() {}
+                return;
+            }
+            next = running.join_next() => match next {
+                Some(result) => report_job_exit(result),
+                None => return,
+            },
+        }
     }
 }
 
@@ -211,17 +236,199 @@ async fn run_job(app: Arc<App>, job: jobs::Job) {
     }
 }
 
-/// Release expired leases and sign the log head, every `interval`.
-/// Delete the Jobs and volumes of runs that are not running any more, ten minutes after they were
-/// made: what a worker that stopped mid-run left behind. A run's own end deletes them first.
-async fn reap(app: &App, k: &crate::kube::KubeExecutor) -> anyhow::Result<usize> {
-    let running: std::collections::HashSet<String> =
-        sqlx::query_scalar("select id::text from runs where state = 'running'")
-            .fetch_all(&app.pool)
-            .await?
-            .into_iter()
+const RUNNING_RUNS_SQL: &str = "select id::text from runs where state = 'running'";
+
+/// The runs that are running, by id.
+async fn running_runs(pool: &sqlx::PgPool) -> anyhow::Result<HashSet<String>> {
+    Ok(sqlx::query_scalar(RUNNING_RUNS_SQL)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect())
+}
+
+/// Delete the Jobs and volumes of runs that are not running: what a worker that stopped mid-run
+/// left behind. A run's own end deletes them first.
+pub async fn reap(app: &App, k: &crate::kube::KubeExecutor) -> anyhow::Result<usize> {
+    k.reap(|| running_runs(&app.pool)).await
+}
+
+/// How long one read of the quotas may take; a read that takes longer counts as failed.
+const ROOM_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Start taking jobs: one job loop per class with slots, and the room's measurement every ten
+/// seconds until `stop`. The loops start at once and take every kind of job, but no verify job
+/// until the first measurement has ended: a worker that starts while an earlier one's runs still
+/// hold the quota leases only what is left, and one whose API server does not answer leases verify
+/// jobs without a limit after `ROOM_READ_TIMEOUT`. The set ends when the loops have finished their
+/// jobs, or aborted them after `cancel`.
+pub fn take_jobs(
+    app: &Arc<App>,
+    stop: tokio::sync::watch::Receiver<bool>,
+    cancel: tokio::sync::watch::Receiver<bool>,
+) -> JoinSet<()> {
+    take_jobs_reading(app, stop, cancel, ROOM_READ_EVERY, ROOM_READ_TIMEOUT)
+}
+
+/// How often the worker reads the quotas.
+const ROOM_READ_EVERY: Duration = Duration::from_secs(10);
+
+fn take_jobs_reading(
+    app: &Arc<App>,
+    stop: tokio::sync::watch::Receiver<bool>,
+    cancel: tokio::sync::watch::Receiver<bool>,
+    every: Duration,
+    read_timeout: Duration,
+) -> JoinSet<()> {
+    use crate::room::Lease;
+    let mut loops = JoinSet::new();
+    let first = if app.kube.is_some() {
+        Lease::Unread
+    } else {
+        Lease::Any
+    };
+    let (room, rooms) = tokio::sync::watch::channel(first);
+    if let Some(k) = app.kube.clone() {
+        loops.spawn(room_loop(
+            app.clone(),
+            k,
+            room,
+            every,
+            read_timeout,
+            stop.clone(),
+        ));
+    }
+    for (class, slots) in &app.config.classes {
+        if *slots > 0 {
+            loops.spawn(job_loop(
+                app.clone(),
+                class.clone(),
+                *slots,
+                stop.clone(),
+                cancel.clone(),
+                rooms.clone(),
+            ));
+        }
+    }
+    tracing::info!(classes = ?app.config.classes, "taking jobs");
+    loops
+}
+
+/// Measure what the quotas leave for runs at once and then `every` until `stop`, send it to the job
+/// loops, and record the reading for the jobs a room of zero keeps waiting.
+async fn room_loop(
+    app: Arc<App>,
+    k: Arc<crate::kube::KubeExecutor>,
+    room: tokio::sync::watch::Sender<crate::room::Lease>,
+    every: Duration,
+    read_timeout: Duration,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut reading = crate::room::Reading::default();
+    let mut poll = tokio::time::interval(every);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut too_big = std::collections::BTreeSet::new();
+    loop {
+        tokio::select! {
+            _ = poll.tick() => {}
+            result = stop.changed() => {
+                if result.is_err() {
+                    return;
+                }
+            }
+        }
+        if *stop.borrow() {
+            return;
+        }
+        // A stop does not wait for a read in flight.
+        let measured = tokio::select! {
+            measured = measure_room(&app, &k, &mut reading, &room, read_timeout) => measured,
+            _ = stop.changed() => return,
+        };
+        // Logged when it starts, not on every read.
+        let now_too_big: std::collections::BTreeSet<String> = measured
+            .iter()
+            .flat_map(|m| &m.by_resource)
+            .filter(|(_, r)| r.need > r.hard)
+            .map(|(resource, _)| resource.clone())
             .collect();
-    k.reap(&running, Duration::from_secs(600)).await
+        for resource in now_too_big.difference(&too_big) {
+            let r = &measured.as_ref().map(|m| m.by_resource[resource]);
+            tracing::error!(%resource, room = ?r,
+                "a run needs more than the quota allows; no verify job is leased");
+        }
+        too_big = now_too_big;
+        // A reading stays current a little past the next one, and lapses without it.
+        match note_room(&app, measured.as_ref(), every.mul_f64(2.5)).await {
+            Ok(held) => crate::metrics::room_held_outside_qed(held),
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "recording the room's reading failed")
+            }
+        }
+    }
+}
+
+/// Record what the room loop read for each class this worker takes (`jobs::note_room`): no room
+/// for a run, and why, or room. The reading stays current for `fresh_for`, and the batch status
+/// shows it on the jobs it keeps back. No job is ended for it. Returns whether something other
+/// than a QED verify job holds the room: no room, and no verify job runs.
+async fn note_room(
+    app: &App,
+    measured: Option<&crate::room::Room>,
+    fresh_for: Duration,
+) -> anyhow::Result<bool> {
+    let classes: Vec<String> = app
+        .config
+        .classes
+        .iter()
+        .filter(|(_, slots)| **slots > 0)
+        .map(|(class, _)| class.clone())
+        .collect();
+    let why = measured
+        .filter(|r| r.runs == 0)
+        .map(crate::room::no_room_why);
+    let qed_runs =
+        jobs::note_room(&app.pool, &classes, why.as_deref(), fresh_for.as_secs_f64()).await?;
+    Ok(why.is_some() && !qed_runs)
+}
+
+/// Measure the room once, within `read_timeout`, and send the job loops what `reading` makes of
+/// it (`room::Reading`): no limit when no quota limits what a run needs, or when no read has
+/// succeeded for a minute. The wait for room then keeps refused runs from using attempts.
+async fn measure_room(
+    app: &App,
+    k: &crate::kube::KubeExecutor,
+    reading: &mut crate::room::Reading,
+    room: &tokio::sync::watch::Sender<crate::room::Lease>,
+    read_timeout: Duration,
+) -> Option<crate::room::Room> {
+    let now = std::time::Instant::now();
+    let read = tokio::time::timeout(read_timeout, k.room(|| running_runs(&app.pool))).await;
+    let measured = match read.unwrap_or_else(|_| {
+        Err(anyhow::anyhow!(
+            "no answer within {} s",
+            read_timeout.as_secs_f64()
+        ))
+    }) {
+        Ok(measured) => {
+            crate::metrics::room_read(chrono::Utc::now().timestamp());
+            reading.read(now, measured)
+        }
+        Err(error) => {
+            let room = reading.failed(now);
+            if reading.failures() == 1 {
+                tracing::warn!(error = %format!("{error:#}"),
+                    "reading the quotas failed; leasing keeps the last room for a minute, then is not limited");
+            }
+            room
+        }
+    };
+    crate::metrics::room(measured.as_ref());
+    room.send_replace(match &measured {
+        Some(r) => crate::room::Lease::Within(r.runs),
+        None => crate::room::Lease::Any,
+    });
+    measured
 }
 
 /// Read metrics on a fixed cadence independent of signing and anchoring the log.
@@ -251,12 +458,16 @@ pub async fn metrics_loop(app: Arc<App>, mut stop: tokio::sync::watch::Receiver<
     }
 }
 
-/// `sweeps`: also queue the re-verification sweeps that are due (`serve` does; `drain`, which
-/// stops when the queue is empty, does not).
+/// How often housekeeping removes what ended runs left in the cluster.
+const REAP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Release expired leases every 15 seconds, sign the log head when due, and remove what ended runs
+/// left in the cluster every minute. `sweeps`: also queue the re-verification sweeps that are due
+/// (`serve` does; `drain`, which stops when the queue is empty, does not).
 pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool>, sweeps: bool) {
     let mut last_sign =
         std::time::Instant::now() - Duration::from_secs(app.config.head_interval_secs);
-    let mut last_reap = std::time::Instant::now() - Duration::from_secs(300);
+    let mut last_reap = std::time::Instant::now() - REAP_INTERVAL;
     loop {
         if *stop.borrow() {
             break;
@@ -280,7 +491,7 @@ pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool
             }
         }
         if let Some(k) = &app.kube
-            && last_reap.elapsed() >= Duration::from_secs(300)
+            && last_reap.elapsed() >= REAP_INTERVAL
         {
             last_reap = std::time::Instant::now();
             match reap(&app, k).await {
@@ -294,5 +505,531 @@ pub async fn housekeeping(app: Arc<App>, stop: tokio::sync::watch::Receiver<bool
             }
         }
         tokio::time::sleep(Duration::from_secs(15)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kube::{Cluster, KubeExecutor, Labelled, Quota, Ran, RunPod, Staging};
+    use async_trait::async_trait;
+    use k8s_openapi::api::batch::v1::Job;
+    use k8s_openapi::api::core::v1::PersistentVolumeClaim;
+    use object_store::signer::Method;
+    use qed_verify::local::{Command, Outcome};
+    use std::path::Path;
+
+    /// Reading the room must cost only what is running, even after many runs have ended.
+    #[tokio::test]
+    async fn running_runs_do_not_scan_history() -> anyhow::Result<()> {
+        let Some(pool) = crate::testing::pool().await else {
+            return Ok(());
+        };
+        sqlx::query(
+            "insert into runs (id, kind, state)
+             select gen_random_uuid(), 'pair', 'abandoned' from generate_series(1, 100000)",
+        )
+        .execute(&pool)
+        .await?;
+        let active: uuid::Uuid = sqlx::query_scalar(
+            "insert into runs (id, kind, state) values (gen_random_uuid(), 'pair', 'running')
+             returning id",
+        )
+        .fetch_one(&pool)
+        .await?;
+        sqlx::query("analyze runs").execute(&pool).await?;
+        let plan: serde_json::Value = sqlx::query_scalar(&format!(
+            "explain (analyze, buffers, format json) {RUNNING_RUNS_SQL}"
+        ))
+        .fetch_one(&pool)
+        .await?;
+        let root = &plan[0]["Plan"];
+        let buffers = root["Shared Hit Blocks"].as_u64().unwrap()
+            + root["Shared Read Blocks"].as_u64().unwrap();
+        assert!(buffers < 100, "{buffers} buffers: {plan}");
+        assert_eq!(
+            running_runs(&pool).await?,
+            HashSet::from([active.to_string()])
+        );
+        Ok(())
+    }
+
+    /// Never finishes a step, so that a claimed job stays running.
+    struct Stuck;
+
+    #[async_trait]
+    impl Executor for Stuck {
+        async fn run(
+            &self,
+            _cmd: Command,
+            _log: tokio::sync::mpsc::Sender<Vec<u8>>,
+        ) -> anyhow::Result<Outcome> {
+            std::future::pending().await
+        }
+        fn sandbox(&self) -> String {
+            "stuck".into()
+        }
+        fn image(&self) -> String {
+            "image".into()
+        }
+        fn host(&self) -> String {
+            "host".into()
+        }
+    }
+
+    /// A namespace whose only quota is `quota`, with nothing labelled with a run.
+    struct Quoted(Quota);
+
+    #[async_trait]
+    impl Cluster for Quoted {
+        async fn create_volume(&self, _pvc: &PersistentVolumeClaim) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn delete_volume(&self, _name: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn run_job(
+            &self,
+            _job: &Job,
+            _wait: Duration,
+            _log: &tokio::sync::mpsc::Sender<Vec<u8>>,
+        ) -> anyhow::Result<Ran> {
+            anyhow::bail!("the steps run elsewhere in this test")
+        }
+        async fn delete_job(&self, _name: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn labelled(&self) -> anyhow::Result<Vec<Labelled>> {
+            Ok(vec![])
+        }
+        async fn quotas(&self) -> anyhow::Result<Vec<Quota>> {
+            Ok(vec![self.0.clone()])
+        }
+        async fn run_pods(&self) -> anyhow::Result<Vec<RunPod>> {
+            Ok(vec![])
+        }
+    }
+
+    /// A namespace whose API server never answers a read of the quotas.
+    struct Hanging;
+
+    #[async_trait]
+    impl Cluster for Hanging {
+        async fn create_volume(&self, _pvc: &PersistentVolumeClaim) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn delete_volume(&self, _name: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn run_job(
+            &self,
+            _job: &Job,
+            _wait: Duration,
+            _log: &tokio::sync::mpsc::Sender<Vec<u8>>,
+        ) -> anyhow::Result<Ran> {
+            anyhow::bail!("the steps run elsewhere in this test")
+        }
+        async fn delete_job(&self, _name: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn labelled(&self) -> anyhow::Result<Vec<Labelled>> {
+            Ok(vec![])
+        }
+        async fn quotas(&self) -> anyhow::Result<Vec<Quota>> {
+            std::future::pending().await
+        }
+        async fn run_pods(&self) -> anyhow::Result<Vec<RunPod>> {
+            Ok(vec![])
+        }
+    }
+
+    struct NoStaging;
+
+    #[async_trait]
+    impl Staging for NoStaging {
+        async fn put_file(&self, _key: &str, _file: &Path) -> anyhow::Result<()> {
+            anyhow::bail!("no staging in this test")
+        }
+        async fn put_bytes(&self, _key: &str, _bytes: Vec<u8>) -> anyhow::Result<()> {
+            anyhow::bail!("no staging in this test")
+        }
+        async fn get_to_file(&self, _key: &str, _to: &Path, _max: u64) -> anyhow::Result<u64> {
+            anyhow::bail!("no staging in this test")
+        }
+        async fn get_bytes(&self, _key: &str, _max: u64) -> anyhow::Result<Vec<u8>> {
+            anyhow::bail!("no staging in this test")
+        }
+        async fn url(&self, _method: Method, _key: &str, _ttl: Duration) -> anyhow::Result<String> {
+            anyhow::bail!("no staging in this test")
+        }
+        async fn delete_prefix(&self, _prefix: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 7 Dec 2026, 16:23: a new worker started while volumes of the old one's runs held the claim
+    /// quota, leased as many runs as it had slots, and the quota refused them. The job loops lease
+    /// within the room from their first claim on: here the quota allows 2 claims, a run that ended
+    /// holds 1, so of three queued pairs one runs, though the class has four slots.
+    #[tokio::test]
+    async fn the_job_loops_lease_within_the_room_from_the_first_claim() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::Builder::new()
+            .prefix("qed-room-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let quota = Quota {
+            hard: [("persistentvolumeclaims".to_string(), 2)].into(),
+            used: [("persistentvolumeclaims".to_string(), 1)].into(),
+        };
+        let settings = crate::kube::spec::test_settings(&root.path().join("work"));
+        let kube = KubeExecutor::with(Arc::new(Quoted(quota)), Arc::new(NoStaging), settings);
+        let app = Arc::new(crate::testing::app(
+            &pool,
+            root.path(),
+            Arc::new(Stuck),
+            Some(Arc::new(kube.unwrap())),
+            "M=4",
+        ));
+        for name in ["a", "b", "c"] {
+            crate::testing::pair(&pool, name).await;
+        }
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let mut loops = take_jobs(&app, stopped, cancelled);
+        // The loops claim at once, and look again every two seconds.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let states: Vec<String> =
+            sqlx::query_scalar("select state from jobs where kind = 'verify' order by state")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        // A room of one keeps nothing back: the queued jobs wait behind QED's own run and show
+        // nothing.
+        let ids: Vec<uuid::Uuid> = sqlx::query_scalar("select id from jobs where state = 'queued'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        for id in ids {
+            assert_eq!(jobs::room_wait_shown(&pool, id).await.unwrap(), None);
+        }
+        let _ = stop.send(true);
+        let _ = cancel.send(true);
+        while loops.join_next().await.is_some() {}
+        assert_eq!(states, ["queued", "queued", "running"]);
+    }
+
+    /// A read of the quotas that never returns holds back nothing but verify jobs, and those only
+    /// until it times out: then leasing is not limited, as when the quota cannot be read.
+    #[tokio::test]
+    async fn a_quota_read_that_hangs_holds_back_only_verify_jobs_and_only_for_a_while() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = tempfile::Builder::new()
+            .prefix("qed-room-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let settings = crate::kube::spec::test_settings(&root.path().join("work"));
+        let kube = KubeExecutor::with(Arc::new(Hanging), Arc::new(NoStaging), settings);
+        let app = Arc::new(crate::testing::app(
+            &pool,
+            root.path(),
+            Arc::new(Stuck),
+            Some(Arc::new(kube.unwrap())),
+            "M=4",
+        ));
+        let (_, verify) = crate::testing::pair(&pool, "a").await;
+        let other = jobs::enqueue(&pool, jobs::NewJob::new("ingest", serde_json::json!({})))
+            .await
+            .unwrap();
+        let attempts = |id: uuid::Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i32>("select attempts from jobs where id = $1")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let mut loops = take_jobs_reading(
+            &app,
+            stopped,
+            cancelled,
+            ROOM_READ_EVERY,
+            Duration::from_millis(500),
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = (attempts(other).await, attempts(verify).await);
+        // The loops look again every two seconds; the read has timed out by then.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let after = attempts(verify).await;
+        let _ = stop.send(true);
+        let _ = cancel.send(true);
+        while loops.join_next().await.is_some() {}
+        assert_eq!(
+            before,
+            (1, 0),
+            "the other job is taken while the read hangs"
+        );
+        assert_eq!(
+            after, 1,
+            "the verify job is taken once the read has timed out"
+        );
+    }
+
+    /// An App whose only quota is `quota`, with the job loops' steps stuck once they start.
+    fn quoted_app(pool: &sqlx::PgPool, root: &Path, quota: Quota) -> Arc<App> {
+        let settings = crate::kube::spec::test_settings(&root.join("work"));
+        let kube = KubeExecutor::with(Arc::new(Quoted(quota)), Arc::new(NoStaging), settings);
+        Arc::new(crate::testing::app(
+            pool,
+            root,
+            Arc::new(Stuck),
+            Some(Arc::new(kube.unwrap())),
+            "M=4",
+        ))
+    }
+
+    /// One claim allowed, one held by something that is not a running run: room for no run.
+    fn full() -> Quota {
+        Quota {
+            hard: [("persistentvolumeclaims".to_string(), 1)].into(),
+            used: [("persistentvolumeclaims".to_string(), 1)].into(),
+        }
+    }
+
+    /// The job loops and the room loop of an App, reading the room every 100 ms.
+    struct Running {
+        stop: tokio::sync::watch::Sender<bool>,
+        cancel: tokio::sync::watch::Sender<bool>,
+        loops: JoinSet<()>,
+    }
+
+    impl Running {
+        fn start(app: &Arc<App>) -> Running {
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            let (cancel, cancelled) = tokio::sync::watch::channel(false);
+            let every = Duration::from_millis(100);
+            let loops = take_jobs_reading(app, stopped, cancelled, every, Duration::from_secs(5));
+            Running {
+                stop,
+                cancel,
+                loops,
+            }
+        }
+
+        async fn stop(mut self) {
+            let _ = self.stop.send(true);
+            let _ = self.cancel.send(true);
+            while self.loops.join_next().await.is_some() {}
+        }
+    }
+
+    /// The job's state, attempts and counted wait, and its candidate's state and reason.
+    async fn job_and_candidate(
+        pool: &sqlx::PgPool,
+        job: uuid::Uuid,
+    ) -> (String, i32, i64, String, String) {
+        sqlx::query_as(
+            "select j.state, j.attempts, j.room_waited_secs, c.state, coalesce(c.reason, '')
+             from jobs j join candidates c on c.id::text = j.payload->>'candidate'
+             where j.id = $1",
+        )
+        .bind(job)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    const NO_ROOM: &str = "the quotas leave room for no run (persistentvolumeclaims: 1 of 1 left \
+        behind, 1 needed per run)";
+
+    fn temp() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("qed-room-")
+            .tempdir_in("/var/tmp")
+            .unwrap()
+    }
+
+    /// The owner's review of 7 Dec 2026, and round 5: a room of zero held by something that is not
+    /// a QED run keeps every verify job back. They show why, and no job ends for it however long it
+    /// lasts, so that a stuck quota cannot fault a backlog; an alert bounds it instead.
+    #[tokio::test]
+    async fn a_room_held_by_something_else_shows_the_wait_and_ends_nothing() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = temp();
+        let app = quoted_app(&pool, root.path(), full());
+        let (_, a) = crate::testing::pair(&pool, "a").await;
+        let (_, b) = crate::testing::pair(&pool, "b").await;
+        // Refused for almost six hours already.
+        sqlx::query("update jobs set room_waited_secs = 6 * 3600 - 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let running = Running::start(&app);
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let shown = jobs::room_wait_shown(&pool, a).await.unwrap();
+        running.stop().await;
+        for job in [a, b] {
+            let (state, attempts, waited, candidate, _) = job_and_candidate(&pool, job).await;
+            assert_eq!(
+                (state.as_str(), attempts, waited),
+                ("queued", 0, 6 * 3600 - 1)
+            );
+            assert_eq!(candidate, "queued");
+        }
+        let why = shown.and_then(|s| s.why);
+        assert_eq!(
+            why,
+            Some(format!("waiting for room in QED's cluster: {NO_ROOM}"))
+        );
+    }
+
+    /// The alert's signal: no room and no QED verify job running. A running sweep or ingest job
+    /// holds no run's room, so it does not count as QED's; a running verify job does; and with
+    /// room, nothing is held.
+    #[tokio::test]
+    async fn the_room_counts_as_held_outside_qed_only_while_no_verify_job_runs() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = temp();
+        let app = quoted_app(&pool, root.path(), full());
+        let no_room = crate::room::Room {
+            runs: 0,
+            by_resource: [(
+                "persistentvolumeclaims".to_string(),
+                crate::room::ResourceRoom {
+                    hard: 1,
+                    left_behind: 1,
+                    need: 1,
+                    runs: 0,
+                },
+            )]
+            .into(),
+        };
+        let fresh = Duration::from_secs(25);
+        let (_, verify) = crate::testing::pair(&pool, "verify").await;
+        let sweep = jobs::enqueue(&pool, jobs::NewJob::new("sweep", serde_json::json!({})))
+            .await
+            .unwrap();
+        let run = |id: uuid::Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "update jobs set state = 'running', locked_by = 'w', attempts = 1,
+                            locked_at = now(), lease_expires_at = now() + interval '1 hour'
+                     where id = $1",
+                )
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        run(sweep).await;
+        assert!(
+            note_room(&app, Some(&no_room), fresh).await.unwrap(),
+            "a sweep is no run"
+        );
+        run(verify).await;
+        assert!(
+            !note_room(&app, Some(&no_room), fresh).await.unwrap(),
+            "a verify job is"
+        );
+        sqlx::query("update jobs set state = 'queued', locked_by = null where id = $1")
+            .bind(verify)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(note_room(&app, Some(&no_room), fresh).await.unwrap());
+        assert!(
+            !note_room(&app, None, fresh).await.unwrap(),
+            "no reading holds nothing"
+        );
+    }
+
+    /// When QED's own runs hold the room, the queued jobs are its backlog: they show the wait, and
+    /// no time is counted for it.
+    #[tokio::test]
+    async fn a_room_held_by_qed_runs_shows_the_wait_and_ends_nothing() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = temp();
+        let app = quoted_app(&pool, root.path(), full());
+        let (_, running) = crate::testing::pair(&pool, "running").await;
+        sqlx::query(
+            "update jobs set state = 'running', locked_by = 'an earlier worker', attempts = 1,
+                    locked_at = now(), lease_expires_at = now() + interval '1 hour'
+             where id = $1",
+        )
+        .bind(running)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (_, queued) = crate::testing::pair(&pool, "queued").await;
+        sqlx::query("update jobs set room_waited_secs = 6 * 3600 - 1 where id = $1")
+            .bind(queued)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let loops = Running::start(&app);
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let shown = jobs::room_wait_shown(&pool, queued).await.unwrap();
+        loops.stop().await;
+        let (state, attempts, waited, candidate, _) = job_and_candidate(&pool, queued).await;
+        assert_eq!(
+            (state.as_str(), attempts, candidate.as_str()),
+            ("queued", 0, "queued")
+        );
+        assert_eq!(waited, 6 * 3600 - 1, "time behind QED's own run is no wait");
+        let why = shown.and_then(|s| s.why);
+        assert_eq!(
+            why,
+            Some(format!("waiting for room in QED's cluster: {NO_ROOM}"))
+        );
+    }
+
+    /// A job the room holds back says why it is queued while the reading lasts, and uses no
+    /// attempt. When no worker reads the room any more, the reading lapses and shows nothing.
+    #[tokio::test]
+    async fn a_job_held_back_by_a_room_of_zero_says_why() {
+        let Some(pool) = crate::testing::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let root = temp();
+        let app = quoted_app(&pool, root.path(), full());
+        let (_, job) = crate::testing::pair(&pool, "a").await;
+        let loops = Running::start(&app);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let shown = jobs::room_wait_shown(&pool, job).await.unwrap();
+        loops.stop().await;
+        let why = shown.and_then(|s| s.why);
+        assert_eq!(
+            why,
+            Some(format!("waiting for room in QED's cluster: {NO_ROOM}"))
+        );
+        let (state, attempts, _, candidate, _) = job_and_candidate(&pool, job).await;
+        assert_eq!(
+            (state.as_str(), attempts, candidate.as_str()),
+            ("queued", 0, "queued")
+        );
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(jobs::room_wait_shown(&pool, job).await.unwrap(), None);
     }
 }

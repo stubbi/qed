@@ -51,6 +51,11 @@ struct RunArgs {
     /// Exports up to this many bytes are kept in the blob store.
     #[arg(long, default_value_t = 256 << 20)]
     keep_exports_up_to: u64,
+    /// Steps of the run that may run at once, where their inputs are ready. Each keeps its place
+    /// in the record. A local sandbox has no memory limit: raise this only where the machine holds
+    /// that many steps.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
+    steps_at_once: u16,
 }
 
 #[derive(Subcommand)]
@@ -166,7 +171,8 @@ async fn run(
         serde_json::from_slice(&std::fs::read(path)?)?
     };
     let sandbox = sandbox_of(&args.sandbox)?;
-    let executor = LocalExecutor::new(sandbox);
+    let mut executor = LocalExecutor::new(sandbox);
+    executor.steps_at_once = args.steps_at_once.into();
     let blobs = LocalBlobStore::new(&args.blobs);
     let run_id = uuid::Uuid::new_v4().to_string();
     let work = match &args.work {
@@ -188,6 +194,7 @@ async fn run(
         operated_by: operated_by.into(),
         keep_exports_up_to: args.keep_exports_up_to,
         limits: Limits::default(),
+        modules: None,
     };
     let out = match &spec {
         Spec::Pair(p) => pipeline::run_pair(&ctx, p).await,
@@ -257,6 +264,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 operated_by: "qed".into(),
                 keep_exports_up_to: 0,
                 limits: Limits::default(),
+                modules: None,
             };
             let roots = if roots.is_empty() {
                 env.roots.clone()
@@ -335,6 +343,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 timeout: std::time::Duration::from_secs(3600),
                 max_file_bytes: 8 << 30,
                 stage: qed_verify::local::Stage::Replay,
+                scratch: vec![],
+                memory: None,
             };
             let o = qed_verify::local::run(sandbox, &cmd, &mut |b| {
                 eprint!("{}", String::from_utf8_lossy(b))

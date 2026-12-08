@@ -3,6 +3,54 @@
 Newest first. Every migration is additive; `0001_registry.sql` is never edited. Engine migrations
 are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 
+## 0403_module_records.sql (engine, 7 Dec 2026)
+
+- New table `module_records` (`key`, `environment_id`, `environment_image`, `module`,
+  `source_sha256`, `lean_sha256`, `imports`, `imports_digest`, `compiled_sha256`, `compiled_bytes`, `verification_id`,
+  `attestation_sha256`, `step`, `status`, `visibility`, `owner_id`, `created_at`): a compiled
+  challenge module that a QED run built and every counted kernel of that run replayed, under the key
+  of ADR 0023. The bytes are in the blob store under `compiled_sha256`. `status` is
+  `kernels_accepted` or `unchecked`: what the run's kernels did, nothing about axioms or `sorry`.
+  One public record per key and one private record per key and owner (unique `(key, owner_id) nulls
+  not distinct`); separate public and private indexes on the inputs, with the private index
+  beginning at `owner_id`. Both use a generated 32-byte digest of the ordered imports, with
+  the array also compared exactly. The `(key, compiled_sha256)` index serves distinct
+  differing-digest range reads; an index on `verification_id` serves evidence.
+  Writer: worker, insert only,
+  after the transaction that records the verification. The site reads it.
+- A pair's `build:challenge:<M>` step has new outputs: `module_key` (its key), and, when the run
+  used a record instead of building, `reused_from` (the earlier attestation's SHA-256) and
+  `reused_verification`; such a step has `sandbox: trusted` and the command
+  `qed-verify reuse <key>`. `reuse_refused` says why a record was not used, and
+  `unsealed_parts` lists files the build wrote besides `out.olean`. Challenge sources are staged
+  in `in/challenge/c<k>`, one directory each, and a build mounts only its own.
+- API: `GET /api/v1/modules/{key}`, `POST /api/v1/modules/find`,
+  `GET /api/v1/modules/{key}/compiled` (the optional `verification_id` selects the exact record
+  shown in `compiled.url`); a step in `GET /api/v1/verifications/{id}` has
+  `reused_from`, and a theorem record has `reused_modules`. The batch-item evidence endpoint takes
+  an optional `verification_id` to read the exact finished attempt, including the one a private
+  module record names. MCP: `find_module`, `get_module`.
+
+## 0006_engine_room_waits.sql (engine, 7 Dec 2026)
+
+- New columns on `jobs`: `waiting_since` (when the job last went back to wait for room after a
+  refusal; cleared by a claim), `room_waits` (refusals in the wait, for the backoff) and
+  `room_waited_secs` (the time the refusals took: each refused step's wait and each backoff; never
+  queue time). A wait uses no attempt. The worker ends a job if the next backoff would exhaust
+  its wait budget.
+- New trigger `jobs_room_wait_ends`: when a job ends (`done`, `failed`), or a run of it ends any
+  other way (from `running` back to `queued` without a new refusal), its wait ends and the three
+  columns are cleared.
+- New table `room_readings` (`cost_class`, `full_since`, `why`, `qed_runs`, `read_at`,
+  `fresh_until`): the worker's latest reading of the room, one row per cost class, written only by
+  its room loop. The batch status reads a current reading of no room on the ready verify jobs of
+  the class at request time. Nothing is written to a job, and no job ends for it.
+- New partial indexes: `jobs_running_kind` on `kind` of running jobs, which each claim within the
+  room the quotas leave counts; `jobs_waiting_for_room` on `waiting_since` of queued jobs. Writer:
+  worker.
+- New partial indexes: `jobs_ready_without_verify` on ready other work when at the verify budget,
+  and `runs_running` on active runs for room measurements.
+
 ## 0314_native_learn.sql (native, 6 Dec 2026)
 
 - New table `learners` (`id`, `account_id` or `guest_sha256`, `created_at`, `seen_at`): someone

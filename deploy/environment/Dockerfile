@@ -13,6 +13,7 @@ RUN mkdir -p /opt/qed-build-node \
 ENV PATH=/opt/qed-build-node/bin:$PATH
 ARG ENVIRONMENT_ID
 COPY deploy/environments/${ENVIRONMENT_ID}/ /recipe/
+COPY deploy/environments/merge-libraries.sh /recipe/merge-libraries.sh
 RUN install -d -o 65534 -g 65534 "/opt/env/${ENVIRONMENT_ID}"
 USER 65534:65534
 WORKDIR /opt/env/${ENVIRONMENT_ID}
