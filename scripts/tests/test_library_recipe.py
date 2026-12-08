@@ -8,6 +8,21 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RECIPE = ROOT / "deploy/environments/v4.33.1-fc-9097e2f9"
+BUILDER = ROOT / "scripts/build-library-image.sh"
+
+
+def phase(script, name):
+    """The body of one `name)` branch of the case statement of a recipe script."""
+    return script.split(f"\n{name})\n", 1)[1].split("\n    ;;\n", 1)[0]
+
+
+def verifier_runs(builder):
+    """Each call of in_verifier in the builder: its docker options and its command."""
+    runs = []
+    for line in re.findall(r"^\s*in_verifier (.*)$", builder.replace("\\\n", " "), re.M):
+        options, command = line.split(" -- ", 1)
+        runs.append((options, command.strip()))
+    return runs
 
 
 class LibraryRecipeTests(unittest.TestCase):
@@ -29,6 +44,7 @@ class LibraryRecipeTests(unittest.TestCase):
         self.assertIn("lake --no-cache build", build)
         self.assertIn("lake --no-cache --no-build build", build)
         self.assertNotIn("lake exe cache get", fetch + build)
+        self.assertNotRegex(build, r"lake (?!--no-cache)\S+ ")
         self.assertIn("lean --githash", build)
         self.assertIn("qed.library/v1", build)
         self.assertIn("MATHLIB_NO_CACHE_ON_UPDATE=1", inputs)
@@ -39,27 +55,90 @@ class LibraryRecipeTests(unittest.TestCase):
         self.assertIn("test -f widget/js/lake.trace", build)
         self.assertIn("rm -rf widget/node_modules", build)
 
-    def test_docker_context_includes_only_recipe_and_build_file(self):
-        ignore = (ROOT / "deploy/environment/Dockerfile.dockerignore").read_text().splitlines()
-        self.assertEqual(ignore[0], "**")
-        self.assertIn("!deploy/environments/**", ignore)
-        self.assertNotIn("!**", ignore)
+    def test_the_phases_together_are_the_whole_default_build(self):
+        inputs = (RECIPE / "inputs.sh").read_text()
+        self.assertIn('BASE_TARGETS="FormalConjecturesForMathlib FormalConjecturesUtil"', inputs)
+        self.assertIn("SHARD_DIR=FormalConjectures\n", inputs)
+        build = (RECIPE / "build.sh").read_text()
+        base, shard, final = (phase(build, p) for p in ("base", "shard", "final"))
+        self.assertIn("lake --no-cache build $BASE_TARGETS $list", base)
+        self.assertIn('test ! -e "$WORKSPACE/.lake/build/lib/lean/$SHARD_DIR"', base, "the base builds no problem module")
+        self.assertIn("lake --no-cache build $list", shard)
+        self.assertNotIn("widgetJsAll", shard + final)
+        for body in (base, shard):
+            self.assertIn('list="$(sources "$2")"', body, "a failed check of the list stops the phase")
+        self.assertIn("test -s", build.split("sources() {", 1)[1].split("}", 1)[0], "an empty list would build everything")
+        # Nothing is left to build, and a full build writes nothing.
+        order = ["lake --no-cache --no-build build", 'before="$(snapshot)"', "lake --no-cache build\n",
+                 'test "$(snapshot)" = "$before"', "library.json"]
+        positions = [final.index(step) for step in order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("restored", shard)
+        self.assertIn("restored", final)
+
+    def test_the_builder_fetches_once_and_builds_offline(self):
+        builder = BUILDER.read_text()
+        runs = verifier_runs(builder)
+        commands = [command for _, command in runs]
+        self.assertEqual(len(runs), 4)
+        self.assertIn("/recipe/fetch.sh", commands[0])
+        self.assertNotIn("--network", runs[0][0], "the fetch is the one networked step")
+        for options, command in runs[1:]:
+            self.assertIn("--network=none", options, command)
+        self.assertEqual([re.search(r"build\.sh (\w+)", c).group(1) for c in commands[1:]], ["base", "shard", "final"])
+        runner = builder.split("in_verifier() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("--user 65534:65534", runner)
+        self.assertIn("--cap-drop ALL", runner)
+        self.assertIn('--volume "$recipe:/recipe:ro" --volume "$root:$root"', runner)
+        self.assertIn('root="/opt/env/$id"', builder)
+        # Node.js is checked before it is unpacked, and reaches only the fetch and the base.
+        self.assertIn("NODE_URL=https://nodejs.org/dist/v22.23.5/node-v22.23.5-linux-x64.tar.gz", builder)
+        self.assertIn("NODE_SHA256=c54118104acc524633b5abe106bbf44a53126ec8b4e5fa105cb92b5d7de8a1a1", builder)
+        self.assertLess(builder.index("sha256sum --check"), builder.index('tar -xzf "$work/node.tar.gz"'))
+        self.assertEqual([("node[@]" in options) for options, _ in runs], [True, True, False, False])
+        self.assertNotIn("/opt/env", builder.split('node=(', 1)[1].split(")", 1)[0])
+
+    def test_the_builder_hands_on_only_checked_files(self):
+        builder = BUILDER.read_text()
+        shard = builder.split("\nshard)\n", 1)[1].split("\n  ;;\n", 1)[0]
+        steps = [' plan "$root"', ' snapshot "$root"', "build.sh shard", ' outputs "$root"', 'pack "$work/shard-$shard.tar.zst"']
+        positions = [shard.index(s) for s in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn('--no-recursion --null --verbatim-files-from --files-from "$work/outputs"', shard)
+        publish = builder.split("\npublish)\n", 1)[1].split("\n  ;;\n", 1)[0]
+        steps = ["restore", "union", "--keep-old-files", "build.sh final", "readable", "docker buildx build"]
+        positions = [publish.index(s) for s in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn('--build-context "library=$root"', publish)
+        self.assertNotRegex(builder, r"--cache-(from|to)", "no build cache from outside the run")
+        self.assertIn("--format=posix --numeric-owner", builder.split("pack() {", 1)[1])
+        self.assertLess(builder.index("cosign verify"), builder.index("docker pull"))
+        self.assertLess(builder.index("docker pull"), builder.index("\ncase \"$phase\" in\nbase)"))
+
+    def test_the_image_holds_only_the_checked_directory(self):
         dockerfile = (ROOT / "deploy/environment/Dockerfile").read_text()
-        self.assertIn("https://nodejs.org/dist/v22.23.5/node-v22.23.5-linux-x64.tar.gz", dockerfile)
-        self.assertIn("ADD --checksum=sha256:c54118104acc524633b5abe106bbf44a53126ec8b4e5fa105cb92b5d7de8a1a1", dockerfile)
-        final = dockerfile[dockerfile.index("FROM scratch"):]
-        self.assertNotIn("qed-build-node", final)
+        instructions = [line.split()[0] for line in dockerfile.splitlines() if line and not line.startswith("#")]
+        self.assertEqual(instructions, ["FROM", "ARG", "COPY"])
+        self.assertIn("\nFROM scratch\n", dockerfile)
+        self.assertIn("COPY --from=library --chown=65534:65534 . /opt/env/${ENVIRONMENT_ID}/", dockerfile)
+        self.assertFalse((ROOT / "deploy/environment/Dockerfile.dockerignore").exists())
+        builder = BUILDER.read_text()
+        self.assertIn('context="$(mktemp -d)"', builder, "the main build context is empty")
 
     def test_builder_refuses_unreviewed_recipe_or_mutable_base(self):
-        script = ROOT / "scripts/build-library-image.sh"
-        for recipe, base in (
-            ("../unreviewed", "ghcr.io/stubbi/qed-verify@sha256:" + "a" * 64),
-            ("v4.33.1-fc-9097e2f9", "ghcr.io/stubbi/qed-verify:latest"),
-            ("v4.33.1-fc-9097e2f9", "ghcr.io/other/qed-verify@sha256:" + "a" * 64),
+        digest = "ghcr.io/stubbi/qed-verify@sha256:" + "a" * 64
+        for args in (
+            ["base", "../unreviewed", digest, "a" * 40, "6"],
+            ["base", "v4.33.1-fc-9097e2f9", "ghcr.io/stubbi/qed-verify:latest", "a" * 40, "6"],
+            ["base", "v4.33.1-fc-9097e2f9", "ghcr.io/other/qed-verify@sha256:" + "a" * 64, "a" * 40, "6"],
+            ["build", "v4.33.1-fc-9097e2f9", digest, "a" * 40, "6"],
+            ["shard", "v4.33.1-fc-9097e2f9", digest, "a" * 40, "6", "6"],
+            ["shard", "v4.33.1-fc-9097e2f9", digest, "a" * 40, "6"],
+            ["publish", "v4.33.1-fc-9097e2f9", digest, "a" * 40, "0"],
+            ["base", "v4.33.1-fc-9097e2f9", digest, "a" * 40],
         ):
-            result = subprocess.run(["bash", str(script), recipe, base, "a" * 40], cwd=ROOT,
-                                    capture_output=True, text=True)
-            self.assertEqual(result.returncode, 2, result.stderr)
+            result = subprocess.run(["bash", str(BUILDER), *args], cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, f"{args}: {result.stderr}")
             self.assertIn("FAIL:", result.stderr)
 
 

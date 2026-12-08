@@ -188,30 +188,76 @@ class Actions(unittest.TestCase):
     def test_library_publishes_only_from_reviewed_main_and_a_signed_verifier(self):
         workflow = WORKFLOWS["library-images.yaml"]
         self.assertEqual(set(on(workflow)), {"workflow_dispatch"})
-        self.assertEqual(set(workflow["jobs"]), {"publish"})
-        publish = workflow["jobs"]["publish"]
-        self.assertTrue(only_on_main(publish["if"]))
-        self.assertIn("github.event_name == 'workflow_dispatch'", publish["if"])
-        self.assertIn("github.repository == 'stubbi/qed'", publish["if"])
-        self.assertEqual(publish["runs-on"], "ubuntu-24.04")
-        self.assertEqual(publish["permissions"], {
-            "contents": "read", "actions": "read", "pull-requests": "read",
-            "deployments": "read", "packages": "write", "id-token": "write",
+        jobs = workflow["jobs"]
+        self.assertEqual(set(jobs), {"mathlib", "fc", "publish"})
+        for name, job in jobs.items():
+            self.assertTrue(only_on_main(job["if"]), name)
+            self.assertIn("github.event_name == 'workflow_dispatch'", job["if"], name)
+            self.assertIn("github.repository == 'stubbi/qed'", job["if"], name)
+            self.assertEqual(job["runs-on"], "ubuntu-24.04", name)
+            self.assertLessEqual(job["timeout-minutes"], 350, name)
+            for step in steps(job):
+                if step.get("uses", "").startswith("actions/checkout@"):
+                    self.assertEqual(step["with"]["ref"], "${{ github.sha }}", name)
+        mathlib, fc, publish = jobs["mathlib"], jobs["fc"], jobs["publish"]
+        # The gate runs first; the other jobs follow its word and the main commit it judged.
+        self.assertEqual(mathlib["permissions"], {
+            "contents": "read", "actions": "read", "pull-requests": "read", "deployments": "read",
         })
-        checkout, gate, *later = steps(publish)
-        self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
+        checkout, gate, *later = steps(mathlib)
         self.assertIn("scripts/check-merged-pr.sh", gate["run"])
+        self.assertEqual(gate["env"]["SHA"], "${{ github.sha }}")
         self.assertEqual(set(json.loads(gate["env"]["REQUIRED_JOBS"])), ci_job_names())
         self.assertTrue(all(step["if"] == "steps.gate.outputs.publish == 'true'" for step in later))
-        build = later[-1]["run"]
-        self.assertLess(build.index("scripts/build-library-image.sh"), build.index("scripts/sign-library-image.sh"))
+        self.assertEqual(mathlib["outputs"], {"publish": "${{ steps.gate.outputs.publish }}"})
+        for job in (fc, publish):
+            self.assertIn("needs.mathlib.outputs.publish == 'true'", job["if"])
+            for word in ("always()", "failure()", "cancelled()"):
+                self.assertNotIn(word, job["if"])
+        self.assertEqual(fc["needs"], "mathlib")
+        self.assertEqual(publish["needs"], ["mathlib", "fc"])
+        # Only the job that checks the whole build can push and sign.
+        self.assertEqual(fc["permissions"], {"contents": "read"})
+        self.assertEqual(publish["permissions"], {"contents": "read", "packages": "write", "id-token": "write"})
+        runs = {name: "\n".join(s.get("run", "") for s in steps(job)) for name, job in jobs.items()}
+        self.assertIn('scripts/build-library-image.sh base "$ID" "$VERIFY_IMAGE" "$SHA" "$SHARDS"', runs["mathlib"])
+        self.assertIn('scripts/build-library-image.sh shard "$ID" "$VERIFY_IMAGE" "$SHA" "$SHARDS" "$SHARD"', runs["fc"])
+        build = runs["publish"]
+        self.assertLess(build.index("scripts/build-library-image.sh publish"), build.index("scripts/sign-library-image.sh"))
+        for name in ("mathlib", "fc"):
+            self.assertNotIn("sign-library-image.sh", runs[name])
+            self.assertNotIn("docker login", runs[name])
         script = (ROOT / "scripts/build-library-image.sh").read_text()
-        self.assertLess(script.index("cosign verify"), script.index("docker buildx build"))
+        self.assertLess(script.index("cosign verify"), script.index("docker run"))
         self.assertIn("ghcr\\.io/stubbi/qed-verify@sha256:[0-9a-f]{64}", script)
         self.assertIn(IDENTITY, script)
         sign = (ROOT / "scripts/sign-library-image.sh").read_text()
         self.assertIn("https://github.com/stubbi/qed/.github/workflows/library-images.yaml@refs/heads/main", sign)
         self.assertIn('--certificate-github-workflow-sha "$commit"', sign)
+
+    def test_library_jobs_pass_files_only_through_artifacts_of_their_own_run(self):
+        workflow = WORKFLOWS["library-images.yaml"]
+        jobs = workflow["jobs"]
+        shards = int(workflow["env"]["SHARDS"])
+        self.assertEqual(jobs["fc"]["strategy"]["matrix"], {"shard": list(range(shards))})
+        self.assertIs(jobs["fc"]["strategy"]["fail-fast"], True)
+        uploads, downloads = {}, {}
+        for name, job in jobs.items():
+            for step in steps(job):
+                use = step.get("uses", "")
+                self.assertFalse(use.startswith("actions/cache"), name)
+                if use.startswith("actions/upload-artifact@"):
+                    uploads.setdefault(name, []).append(step["with"]["name"])
+                    self.assertEqual(step["with"]["if-no-files-found"], "error")
+                    self.assertEqual(step["with"]["retention-days"], 1)
+                if use.startswith("actions/download-artifact@"):
+                    # No token, repository or run: the artifacts of this run only.
+                    self.assertLessEqual(set(step["with"]), {"name", "pattern", "merge-multiple", "path"}, name)
+                    downloads.setdefault(name, []).append(step["with"].get("name") or step["with"]["pattern"])
+        self.assertEqual(uploads, {"mathlib": ["workspace"], "fc": ["shard-${{ matrix.shard }}"]})
+        self.assertEqual(downloads, {"fc": ["workspace"], "publish": ["workspace", "shard-*"]})
+        text = (WORKFLOW_DIR / "library-images.yaml").read_text()
+        self.assertNotRegex(text, r"cache-(from|to)|run-id|github-token")
 
     def test_cli_publishes_only_from_a_reviewed_main_dispatch(self):
         workflow = WORKFLOWS["cli-release.yaml"]
@@ -630,11 +676,13 @@ class Dockerfiles(unittest.TestCase):
         path = ROOT / "deploy/environment/Dockerfile"
         text = path.read_text()
         self.assertRegex(text.splitlines()[0], r"^# syntax=docker/dockerfile:[0-9.]+@sha256:[0-9a-f]{64}$")
-        self.assertIn("FROM ${QED_VERIFY_IMAGE} AS library", text)
-        self.assertLess(text.index("RUN /bin/sh /recipe/fetch.sh"), text.index("RUN --network=none /bin/sh /recipe/build.sh"))
-        final = text[text.index("FROM scratch"):]
-        self.assertNotRegex(final, r"(?m)^(RUN|ENTRYPOINT|CMD|ADD) ")
-        self.assertIn("COPY --from=library /opt/env/", final)
+        self.assertEqual(re.findall(r"(?m)^FROM .*", text), ["FROM scratch"])
+        self.assertNotRegex(text, r"(?m)^(RUN|ENTRYPOINT|CMD|ADD|USER) ")
+        self.assertIn("COPY --from=library --chown=65534:65534 . /opt/env/", text)
+        # The library is built offline in the verifier, before the image is.
+        script = (ROOT / "scripts/build-library-image.sh").read_text()
+        self.assertEqual(script.count("--network=none"), 3)
+        self.assertLess(script.index("/recipe/fetch.sh"), script.index("build.sh base"))
 
     def test_the_image_runs_as_uid_65532_on_a_base_without_a_shell(self):
         for path in self.files:

@@ -1,6 +1,0 @@
-**
-!deploy/
-!deploy/environments/
-!deploy/environments/**
-!deploy/environment/
-!deploy/environment/Dockerfile
