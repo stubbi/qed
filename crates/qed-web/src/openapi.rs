@@ -310,11 +310,18 @@ pub fn document(origin: &str) -> Value {
         }},
         "/api/v1/verification-batches/{id}/items/{item}/verification": {"get": {
             "tags": ["submissions"], "operationId": "getVerificationBatchEvidence",
-            "summary": "Read the sealed evidence of a private verification attempt",
+            "summary": "Read sealed private evidence or its captured dependency report",
             "security": [{"qedVerificationToken": []}],
             "parameters": [path_param("id", "Batch ID"), path_param("item", "Item ID"),
-                query("verification_id", "Exact finished verification of this item, even while its job retries. Omit to read the latest finished verification of a completed item.", json!({"type": "string", "format": "uuid"}))],
-            "responses": with(json!({"200": json_body("Private evidence", batch_evidence), "400": err("Invalid verification ID"), "401": err("Verification client credential required"), "404": err("Evidence not found")}))
+                query("verification_id", "Exact finished verification of this item, even while its job retries. Required with report=dependency. Otherwise omit to read the latest finished verification of a completed item.", json!({"type": "string", "format": "uuid"})),
+                query("report", "Use dependency to download the exact canonical JSON report named by the private sealed attempt, when it captured one. Omit for the ordinary evidence response.", json!({"type": "string", "enum": ["dependency"]}))],
+            "responses": with(json!({"200": {"description": "Private sealed evidence as JSON, or the exact canonical dependency report bytes (up to 32 MiB), checked against the sealed digest before download.",
+                "headers": {"X-QED-SHA256": {"description": "SHA-256 of the report bytes when report=dependency", "schema": {"type": "string"}},
+                            "Content-Length": {"description": "Exact report byte length when report=dependency", "schema": {"type": "integer"}}},
+                "content": {"application/json": {"schema": batch_evidence},
+                            "application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}},
+                "400": err("Invalid verification ID or report query"), "401": err("Verification client credential required"),
+                "404": err("Evidence or dependency report not found"), "429": err("A dependency report download is already under way")}))
         }},
         "/api/v1/native/projects/{project}/drafts": {"post": {
             "tags": ["drafts"], "operationId": "pushNativeDraft",

@@ -1,4 +1,5 @@
 //! Owner-scoped batch ingress. No source integration has repository write authority.
+mod dependency_report;
 use axum::Json;
 use axum::extract::{ConnectInfo, FromRequestParts, Path, State, rejection::JsonRejection};
 use axum::http::{HeaderMap, StatusCode, header, request::Parts};
@@ -147,8 +148,15 @@ pub(crate) async fn get(
 }
 
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReportQuery {
+    Dependency,
+}
+
+#[derive(serde::Deserialize)]
 pub(crate) struct EvidenceQuery {
     verification_id: Option<Uuid>,
+    report: Option<ReportQuery>,
 }
 
 pub(crate) async fn evidence(
@@ -158,6 +166,21 @@ pub(crate) async fn evidence(
     ApiQuery(query): ApiQuery<EvidenceQuery>,
 ) -> Result<Response, ApiError> {
     let token = token(&headers)?;
+    if let Some(ReportQuery::Dependency) = query.report {
+        let verification = query.verification_id.ok_or_else(|| {
+            ApiError::bad_request(
+                "A dependency report needs an exact verification ID.",
+                "Pass verification_id with report=dependency.",
+            )
+        })?;
+        let evidence = db::evidence_for_attempt(&state.db, token, batch, item, Some(verification))
+            .await
+            .map_err(|error| match error {
+                db::Error::Missing | db::Error::Invalid(_) => dependency_report::missing(),
+                other => api_error(other),
+            })?;
+        return dependency_report::response(&state, evidence, verification, item).await;
+    }
     Ok(no_store(
         StatusCode::OK,
         db::evidence_for_attempt(&state.db, token, batch, item, query.verification_id)

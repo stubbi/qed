@@ -28,6 +28,8 @@ pub struct AppState {
     pub blobs: Option<Arc<dyn BlobStore>>,
     /// The compiled-module downloads under way, and their bounds.
     pub downloads: Arc<crate::downloads::Downloads>,
+    /// One verified, bounded private dependency report at a time, including its response bytes.
+    pub(crate) dependency_report_slot: Arc<tokio::sync::Semaphore>,
     /// The course on `/learn`.
     pub course: Arc<crate::course::Course>,
     /// How often a page that follows a live run asks for its steps.
@@ -73,6 +75,7 @@ impl AppState {
             metrics: Metrics::default(),
             blobs: None,
             downloads: Arc::default(),
+            dependency_report_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             course: Arc::new(crate::course::Course::builtin()),
             live_poll: Duration::from_secs(5),
             published_keys: Mutex::new(Vec::new()),
