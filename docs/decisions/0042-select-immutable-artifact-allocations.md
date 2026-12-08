@@ -209,6 +209,11 @@ policy. It reads no environment credentials, metadata service or proxy.
 It accepts only an HTTPS origin, without an additional path, user information,
 query or fragment (loopback HTTP exists only in unit tests). The adapter
 cannot construct a key outside its resolved scope or use another store ID.
+The access key ID has a bounded ASCII credential-field syntax. A session
+token must be a bounded visible ASCII HTTP header value; malformed
+credentials never reach the pinned signer's header construction. Signed
+authorization and token headers are marked sensitive before transport,
+without changing their signed bytes.
 
 The custom connector installs the already locked reqwest 0.13.5 client with
 redirects and retries disabled. HTTP/1 is forced and the idle pool is disabled.
@@ -229,7 +234,8 @@ headers and nonempty PUT response bodies fail.
 
 A GET carries only the exact signed `versionId` query. HTTP 200 must carry
 one actual matching version header and one content length equal to the
-descriptor. Partial responses, content ranges and unexpected encoding fail.
+descriptor. Partial responses, content ranges and any encoding other than
+one identity header or no encoding header fail.
 The library's location metadata comes from the requested path; it is not an
 independent assertion by the provider. The signed request path, exact response
 version and size, full bounded stream at EOF and independent SHA-256 check

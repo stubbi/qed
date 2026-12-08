@@ -86,12 +86,12 @@ impl S3AllocationPort {
             || !scope_valid(config.scope)
             || !dns_component(&config.bucket, 3, 63)
             || !dns_component(&config.region, 1, 64)
-            || credentials.access_key_id.is_empty()
+            || !valid_access_key(&credentials.access_key_id)
             || credentials.secret_access_key.is_empty()
             || credentials
                 .session_token
-                .as_ref()
-                .is_some_and(String::is_empty)
+                .as_deref()
+                .is_some_and(|token| !valid_session_token(token))
         {
             return Err(ArtifactError::InvalidIdentity(
                 "S3 allocation configuration",
@@ -170,6 +170,29 @@ fn dns_component(s: &str, minimum: usize, maximum: usize) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+// The pinned signer inserts the key ID in the SigV4 Credential field, and constructs the
+// token and full Authorization as HeaderValues. Refuse malformed inputs before reaching it.
+fn valid_access_key(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn valid_session_token(value: &str) -> bool {
+    (1..=8192).contains(&value.len())
+        && value.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        && reqwest13::header::HeaderValue::from_str(value).is_ok()
+}
+
+fn mark_signed_headers(headers: &mut reqwest13::header::HeaderMap) {
+    for (name, value) in headers.iter_mut() {
+        if matches!(name.as_str(), "authorization" | "x-amz-security-token") {
+            value.set_sensitive(true);
+        }
+    }
+}
+
 /// object_store's own retry cap does not configure its underlying reqwest redirect or retry
 /// policy. This connector supplies our explicitly configured client and constrains the response
 /// before the library can infer metadata or buffer an unbounded error body.
@@ -194,7 +217,7 @@ fn invalid_response() -> HttpError {
 
 #[async_trait]
 impl HttpService for ExactHttp {
-    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+    async fn call(&self, mut request: HttpRequest) -> Result<HttpResponse, HttpError> {
         let put = request.method() == reqwest13::Method::PUT;
         let get = request.method() == reqwest13::Method::GET;
         let url =
@@ -216,6 +239,7 @@ impl HttpService for ExactHttp {
         if !(ordinary_put || versioned_get) {
             return Err(invalid_response());
         }
+        mark_signed_headers(request.headers_mut());
         let response = HttpService::call(&self.0, request).await?;
         if response.status() != reqwest13::StatusCode::OK {
             // Return a bounded error immediately. In particular, never follow a redirect or
@@ -231,11 +255,14 @@ impl HttpService for ExactHttp {
             return Err(invalid_response());
         }
         if get {
+            let mut encodings = headers.get_all("content-encoding").iter();
+            let encoding_ok = match encodings.next() {
+                None => true,
+                Some(value) => value == "identity" && encodings.next().is_none(),
+            };
             if headers.get_all("content-length").iter().count() != 1
                 || headers.contains_key("content-range")
-                || headers
-                    .get("content-encoding")
-                    .is_some_and(|v| v != "identity")
+                || !encoding_ok
             {
                 return Err(invalid_response());
             }
