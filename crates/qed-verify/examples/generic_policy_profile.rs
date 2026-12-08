@@ -1,9 +1,11 @@
-//! Held, fixture-only exercise of the actual standalone/project verification pipeline.
+//! Held, fixture-only exercise of the actual project verification pipeline.
 //! It has no worker, registry, database or signing credentials. The output is a research artifact,
 //! not a public QED verdict or an admitted library.
 
 #[path = "generic_policy_profile/sandbox.rs"]
 mod sandbox;
+#[path = "generic_policy_profile/sealed.rs"]
+mod sealed;
 
 use anyhow::{Context as _, Result, ensure};
 use async_trait::async_trait;
@@ -11,12 +13,11 @@ use qed_core::{
     blob::LocalBlobStore,
     run::{RunResult, StepVerdict},
 };
-use qed_source::Revision;
 use qed_verify::{
     env::{Environment, KernelInput, Reference},
     local::{Command, Outcome, Stage},
     pipeline::{self, Context, Executor, PrintObserver, RunOutput},
-    spec::{ProjectSpec, SourceSpec, Spec},
+    spec::ProjectSpec,
 };
 use serde::Serialize;
 use std::{
@@ -24,13 +25,17 @@ use std::{
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Mutex, atomic::AtomicBool},
-    time::Instant,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
 const VERIFY: &str = "ghcr.io/stubbi/qed-verify@sha256:a0e8853863e28e16fc32d9ba3212a56eff216278df47468ff226f5b4b8227b4b";
 const ENVIRONMENT: &str = "/opt/qed/environments/env-v4.33.1-core.json";
+const BASE_PACKAGE: &str = "qed_generic_base";
 const MODULE_A: &str = "QedDependencyA";
 const MODULE_B: &str = "QedDependencyB";
 const A: &str = r#"import Init
@@ -124,6 +129,64 @@ fn inventory(dir: &Path, names: &[&str]) -> Result<Vec<Part>> {
     Ok(parts)
 }
 
+/// The actual project pipeline marks dependency resolution networked even when every pin is
+/// already provided. Only this exact offline fixture link command may enter the stricter adapter.
+const LINK_SCRIPT: &str = "set -e; mkdir -p .lake/packages; for l in \"$@\"; do ln -sfn \"${l#*=}\" \".lake/packages/${l%%=*}\"; done; \
+             lake env true";
+
+struct LinkedProject<'a> {
+    package: &'a sealed::Package,
+    packages_dir: &'a Path,
+    project: PathBuf,
+    config: &'a LinkedConfig,
+    linked: AtomicBool,
+}
+
+impl LinkedProject<'_> {
+    fn check(&self) -> Result<()> {
+        self.package.check()?;
+        if self.linked.load(Ordering::SeqCst) {
+            self.config.check(&self.project)?;
+            let packages = self.project.join(".lake/packages");
+            ensure!(
+                packages.canonicalize()? == packages,
+                "linked packages directory changed"
+            );
+            let mut entries = fs::read_dir(&packages)?;
+            let entry = entries.next().context("missing linked dependency")??;
+            ensure!(
+                entries.next().is_none()
+                    && entry.file_name() == BASE_PACKAGE
+                    && entry.file_type()?.is_symlink()
+                    && fs::read_link(entry.path())? == self.package.root,
+                "the immutable dependency link changed"
+            );
+        }
+        Ok(())
+    }
+
+    fn allow_offline_fetch(&self, cmd: &Command) -> Result<()> {
+        ensure!(
+            !self.linked.load(Ordering::SeqCst)
+                && cmd.stage == Stage::Fetch
+                && cmd.cwd == self.project
+                && cmd.rw == [self.project.clone()]
+                && cmd.ro.iter().any(|p| p == self.packages_dir)
+                && cmd.argv
+                    == [
+                        "/bin/sh".to_string(),
+                        "-c".into(),
+                        LINK_SCRIPT.into(),
+                        "fetch-dependencies".into(),
+                        format!("{BASE_PACKAGE}={}", self.package.root.display())
+                    ],
+            "unexpected network-requested fixture command"
+        );
+        self.config.check(&self.project)?;
+        Ok(())
+    }
+}
+
 /// The exact ordinary A/B bytes must be identical at each base reader, not simply a matching
 /// package name or a successful but unrelated base attestation.
 struct Audited<'a> {
@@ -132,6 +195,7 @@ struct Audited<'a> {
     names: &'a [&'a str],
     before_build: bool,
     expected: Mutex<Option<Vec<Part>>>,
+    linked_project: Option<LinkedProject<'a>>,
 }
 
 impl Audited<'_> {
@@ -162,6 +226,9 @@ impl Audited<'_> {
                 "fixture library inventory/bytes changed"
             );
         }
+        if let Some(linked) = &self.linked_project {
+            linked.check()?;
+        }
         Ok(())
     }
     fn snapshot(&self) -> Result<Vec<Part>> {
@@ -176,10 +243,27 @@ impl Audited<'_> {
 
 #[async_trait]
 impl Executor for Audited<'_> {
-    async fn run(&self, cmd: Command, log: mpsc::Sender<Vec<u8>>) -> Result<Outcome> {
+    async fn run(&self, mut cmd: Command, log: mpsc::Sender<Vec<u8>>) -> Result<Outcome> {
         self.check()?;
         let build = cmd.stage == Stage::Build;
+        let linked_fetch = if cmd.network {
+            let link = self
+                .linked_project
+                .as_ref()
+                .context("unexpected online fixture command")?;
+            link.allow_offline_fetch(&cmd)?;
+            // The real link/fetch command is unchanged. The hosted adapter never grants network.
+            cmd.network = false;
+            Some(link)
+        } else {
+            None
+        };
         let outcome = self.executor.run(cmd, log).await?;
+        if let Some(link) = linked_fetch
+            && outcome.ok()
+        {
+            link.linked.store(true, Ordering::SeqCst);
+        }
         if self.before_build && build && outcome.ok() {
             let mut expected = self
                 .expected
@@ -231,8 +315,12 @@ fn fixture_repo(path: &Path, env: &Environment) -> Result<ProjectSpec> {
     )?;
     fs::write(
         path.join("lake-manifest.json"),
-        r#"{"version":"1.1.0","packagesDir":".lake/packages","packages":[],"name":"qed_generic_base","lakeDir":".lake"}"#,
+        r#"{"version":"1.2.0","fixedToolchain":false,"packagesDir":".lake/packages","packages":[],"name":"qed_generic_base","lakeDir":".lake"}"#,
     )?;
+    commit_fixture(path, "generic-policy-base")
+}
+
+fn commit_fixture(path: &Path, name: &str) -> Result<ProjectSpec> {
     git(path, &["init", "--quiet"])?;
     git(path, &["add", "."])?;
     git(
@@ -251,12 +339,119 @@ fn fixture_repo(path: &Path, env: &Environment) -> Result<ProjectSpec> {
     let commit = git(path, &["rev-parse", "HEAD"])?;
     Ok(ProjectSpec {
         source: "research-fixture".into(),
-        external_id: "generic-policy-base".into(),
+        external_id: name.into(),
         repo: path.display().to_string(),
         commit,
         path: None,
         comparators: Vec::new(),
     })
+}
+
+struct LinkedConfig {
+    files: Vec<(&'static str, Vec<u8>)>,
+}
+
+impl LinkedConfig {
+    fn write(&self, path: &Path) -> Result<()> {
+        for (name, bytes) in &self.files {
+            fs::write(path.join(name), bytes)?;
+        }
+        Ok(())
+    }
+    fn check(&self, path: &Path) -> Result<()> {
+        ensure!(path.canonicalize()? == path, "linked fixture project path");
+        for (name, bytes) in &self.files {
+            let full = path.join(name);
+            ensure!(
+                fs::symlink_metadata(&full)?.is_file()
+                    && fs::metadata(&full)?.len() == bytes.len() as u64
+                    && pipeline::file_sha256(&full)? == qed_core::sha256_hex(bytes),
+                "fixture source pin changed: {name}"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn linked_config(toolchain: &str, i: usize, original: &Path, commit: &str) -> Result<LinkedConfig> {
+    let url = original.to_str().context("local fixture path")?;
+    let lakefile = format!(
+        "name = \"qed_generic_proof\"\ndefaultTargets = [\"Proof\"]\n\n[[require]]\nname = \"{BASE_PACKAGE}\"\ngit = {}\nrev = {}\n\n[[lean_lib]]\nname = \"Proof\"\n",
+        serde_json::to_string(url)?,
+        serde_json::to_string(commit)?
+    );
+    let manifest = serde_json::json!({
+        "version":"1.2.0", "fixedToolchain":false, "packagesDir":".lake/packages", "name":"qed_generic_proof", "lakeDir":".lake",
+        "packages":[{"url":url,"type":"git","subDir":null,"scope":"","rev":commit,"name":BASE_PACKAGE,
+            "manifestFile":"lake-manifest.json","inputRev":commit,"inherited":false,"configFile":"lakefile.toml"}]
+    });
+    Ok(LinkedConfig {
+        files: vec![
+            ("Proof.lean", fresh_source(i).into_bytes()),
+            ("lean-toolchain", format!("{toolchain}\n").into_bytes()),
+            ("lakefile.toml", lakefile.into_bytes()),
+            ("lake-manifest.json", serde_json::to_vec(&manifest)?),
+        ],
+    })
+}
+
+async fn no_build_base(
+    executor: &sandbox::Gvisor<'_>,
+    env: &Environment,
+    package: &sealed::Package,
+    packages_dir: &Path,
+    report: &Path,
+) -> Result<()> {
+    package.check()?;
+    let mut ro = env.mounts();
+    ro.push(packages_dir.to_path_buf());
+    let cmd = Command {
+        argv: vec![
+            env.toolchain_dir.join("bin/lake").display().to_string(),
+            "--no-cache".into(),
+            "--no-build".into(),
+            "build".into(),
+        ],
+        env: vec![
+            (
+                "PATH".into(),
+                format!("{}/bin:/usr/bin:/bin", env.toolchain_dir.display()),
+            ),
+            ("LEAN_PATH".into(), env.lean_path(&[], &[])),
+            (
+                "LEAN_SYSROOT".into(),
+                env.toolchain_dir.display().to_string(),
+            ),
+            ("LEAN_ABORT_ON_PANIC".into(), "1".into()),
+            ("LANG".into(), "C.UTF-8".into()),
+        ],
+        cwd: package.root.clone(),
+        ro,
+        timeout: Duration::from_secs(120),
+        max_file_bytes: 1 << 20,
+        ..Default::default()
+    };
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
+    let drain = async {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            bytes.extend(chunk);
+        }
+        bytes
+    };
+    let (out, bytes) = tokio::join!(executor.run(cmd, tx), drain);
+    fs::write(report.join("base-no-build.log"), bytes)?;
+    let out = out?;
+    json(
+        &report.join("base-no-build.json"),
+        &serde_json::json!({"exit_code":out.exit_code,"timed_out":out.timed_out,"wall_ms":out.wall_ms,"cpu_ms":out.cpu_ms,"peak_memory_bytes":out.peak_memory_bytes}),
+    )?;
+    ensure!(
+        out.ok() && out.out_of_memory.is_none(),
+        "the exact immutable base failed Lake no-build"
+    );
+    package.check()?;
+    Ok(())
 }
 
 fn hosted() -> Result<()> {
@@ -395,7 +590,7 @@ async fn run(
     env: &Environment,
     executor: &dyn Executor,
     work: &Path,
-    spec: &Spec,
+    spec: &ProjectSpec,
     report: &Path,
     base_coverage_sha256: Option<&str>,
 ) -> Result<RunOutput> {
@@ -421,11 +616,7 @@ async fn run(
         modules: None,
     };
     let started = Instant::now();
-    let out = match spec {
-        Spec::Project(p) => pipeline::run_project(&context, p).await?,
-        Spec::Source(s) => pipeline::run_source(&context, s).await?,
-        _ => anyhow::bail!("fixture uses no comparator pair"),
-    };
+    let out = pipeline::run_project(&context, spec).await?;
     json(
         report,
         &Trial {
@@ -496,14 +687,14 @@ async fn main() -> Result<()> {
         "unexpected image mount"
     );
     json(&report.join("core-profile.json"), &core)?;
-    let blobs = LocalBlobStore::new(root.join("blobs"));
+    let blobs = LocalBlobStore::new(report.join("blobs"));
     let bench = Bench {
         reference: &reference,
         reference_sha256: &reference_sha256,
         blobs: &blobs,
     };
     let repo = root.join("git-base");
-    let base_spec = Spec::Project(fixture_repo(&repo, &core)?);
+    let base_project = fixture_repo(&repo, &core)?;
     let base_work = root.join("base-run");
     fs::create_dir(&base_work)?;
     let library = base_work.join("fetch-tmp/src/.lake/build/lib/lean");
@@ -512,7 +703,7 @@ async fn main() -> Result<()> {
             image: VERIFY,
             image_id,
             run: &base_work,
-            fixture_reads: BTreeSet::from([repo]),
+            fixture_reads: BTreeSet::from([repo.clone()]),
             image_reads: image_reads.clone(),
             uid,
             gid,
@@ -522,13 +713,14 @@ async fn main() -> Result<()> {
         names: &[MODULE_A, MODULE_B],
         before_build: true,
         expected: Mutex::new(None),
+        linked_project: None,
     };
     let result = run(
         &bench,
         &core,
         &base,
         &base_work,
-        &base_spec,
+        &base_project,
         &report.join("base-attestation.json"),
         None,
     )
@@ -539,24 +731,36 @@ async fn main() -> Result<()> {
         &["QedDependencyA.f_eq", "QedDependencyB.twice"],
     )?;
     let parts = base.snapshot()?;
-    let sealed = root.join("immutable-base");
-    fs::create_dir(&sealed)?;
-    for part in &parts {
-        ensure!(
-            qed_verify::local::seal_file(
-                &library.join(&part.name),
-                &sealed.join(&part.name),
-                2 << 30
-            )? == part.sha256,
-            "base copy digest mismatch"
-        );
-        fs::set_permissions(sealed.join(&part.name), fs::Permissions::from_mode(0o444))?;
-    }
-    fs::set_permissions(&sealed, fs::Permissions::from_mode(0o555))?;
+    // Preserve source and every Lake output/trace/hash file from the exact checked checkout.
+    let checkout = base_work.join("fetch-tmp/src");
     ensure!(
-        inventory(&sealed, &[MODULE_A, MODULE_B])? == parts,
-        "sealed base differs"
+        git(&checkout, &["rev-parse", "HEAD"])? == base_project.commit,
+        "base source commit changed"
     );
+    git(&checkout, &["diff", "--exit-code", "HEAD", "--"])?;
+    let packages_dir = root.join("immutable-packages");
+    fs::create_dir(&packages_dir)?;
+    let sealed = sealed::Package::copy(&checkout, packages_dir.join(BASE_PACKAGE))?;
+    let sealed_lib = sealed.root.join(".lake/build/lib/lean");
+    ensure!(
+        inventory(&sealed_lib, &[MODULE_A, MODULE_B])? == parts,
+        "sealed base modules differ"
+    );
+    let preflight_work = root.join("base-no-build");
+    fs::create_dir(&preflight_work)?;
+    let preflight = sandbox::Gvisor {
+        image: VERIFY,
+        image_id,
+        run: &preflight_work,
+        fixture_reads: BTreeSet::from([packages_dir.clone()]),
+        image_reads: image_reads.clone(),
+        uid,
+        gid,
+        failed: AtomicBool::new(false),
+    };
+    json(&report.join("base-package-tree.json"), &sealed.inventory)?;
+    no_build_base(&preflight, &core, &sealed, &packages_dir, &report).await?;
+    let sealed_tree_sha256 = qed_core::canonical::sha256_of_serializable(&sealed.inventory)?;
     let coverage = serde_json::json!({
         "research_only": true,
         "base_attestation_sha256": result.attestation.attestation_sha256,
@@ -565,6 +769,7 @@ async fn main() -> Result<()> {
         "image_id": image_id,
         "reference_sha256": reference_sha256,
         "modules": parts,
+        "lake_package": {"name": BASE_PACKAGE, "source_url":base_project.repo,"commit":base_project.commit,"tree_sha256":sealed_tree_sha256},
         "ordered_edges": [[MODULE_A, "Init"], [MODULE_B, MODULE_A]],
     });
     let base_coverage_sha256 = qed_core::canonical::sha256_of(&coverage)?;
@@ -575,7 +780,15 @@ async fn main() -> Result<()> {
     )?;
     let mut full = core.clone();
     full.id = "v4.33.1-research-immutable-fixture-fresh".into();
-    full.lean_path.push(sealed.clone());
+    full.packages
+        .insert(BASE_PACKAGE.into(), base_project.commit.clone());
+    full.packages_dir = Some(packages_dir.clone());
+    full.read_only.push(sealed_lib.clone());
+    // The native pipeline adds the linked dependency's library to env_libs. Do not duplicate it
+    // in lean_path. Check its one-directory roots against the toolchain explicitly here.
+    let mut root_check = full.clone();
+    root_check.lean_path.push(sealed_lib.clone());
+    root_check.check_one_dir_per_root()?;
     full.roots.extend([MODULE_A.into(), MODULE_B.into()]);
     full.check_one_dir_per_root()?;
     let mut delta = full.clone();
@@ -584,9 +797,11 @@ async fn main() -> Result<()> {
     json(&report.join("full-profile.json"), &full)?;
     json(&report.join("delta-profile.json"), &delta)?;
     for i in 0..2 {
-        let spec = Spec::Source(SourceSpec {
-            revision: Revision::new(core.toolchain.clone(), fresh_source(i), None)?,
-        });
+        let config = linked_config(&core.toolchain, i, &repo, &base_project.commit)?;
+        let c_repo = root.join(format!("git-c-{i}"));
+        fs::create_dir(&c_repo)?;
+        config.write(&c_repo)?;
+        let spec = commit_fixture(&c_repo, &format!("generic-policy-c-{i}"))?;
         let name = format!("fresh{i}");
         let mut outputs = Vec::new();
         // Alternate order to reduce a systematic page-cache advantage. Both builds are fresh.
@@ -603,16 +818,27 @@ async fn main() -> Result<()> {
                     image: VERIFY,
                     image_id,
                     run: &work,
-                    fixture_reads: BTreeSet::from([sealed.clone()]),
+                    fixture_reads: BTreeSet::from([
+                        c_repo.clone(),
+                        packages_dir.clone(),
+                        sealed_lib.clone(),
+                    ]),
                     image_reads: image_reads.clone(),
                     uid,
                     gid,
                     failed: AtomicBool::new(false),
                 },
-                library: sealed.clone(),
+                library: sealed_lib.clone(),
                 names: &[MODULE_A, MODULE_B],
                 before_build: false,
                 expected: Mutex::new(Some(parts.clone())),
+                linked_project: Some(LinkedProject {
+                    package: &sealed,
+                    packages_dir: &packages_dir,
+                    project: work.join("fetch-tmp/src"),
+                    config: &config,
+                    linked: AtomicBool::new(false),
+                }),
             };
             let out = run(
                 &bench,
@@ -626,6 +852,30 @@ async fn main() -> Result<()> {
             .await?;
             audited.check()?;
             qualify(&out, env, &[&name])?;
+            let fetch = out
+                .attestation
+                .steps
+                .iter()
+                .find(|s| s.name == "fetch:dependencies")
+                .context("missing linked dependency fetch")?;
+            ensure!(
+                fetch.counts
+                    && fetch.verdict == StepVerdict::Ok
+                    && fetch.outputs.get("from_environment")
+                        == Some(&serde_json::json!([BASE_PACKAGE]))
+                    && fetch.outputs.get("packages")
+                        == Some(
+                            &serde_json::json!([{"name":BASE_PACKAGE,"rev":base_project.commit,"url":base_project.repo}])
+                        ),
+                "trial did not use the exact declared environment dependency"
+            );
+            ensure!(
+                audited
+                    .linked_project
+                    .as_ref()
+                    .is_some_and(|p| p.linked.load(Ordering::SeqCst)),
+                "missing linked dependency check"
+            );
             outputs.push((
                 out,
                 inventory(&work.join("fetch-tmp/src/.lake/build/lib/lean"), &["Proof"])?,
@@ -648,7 +898,8 @@ async fn main() -> Result<()> {
     }
     // The directory stays RO until no proof process remains. Restore only owner write permission
     // for cleanup of the private experiment's temporary copy.
-    fs::set_permissions(&sealed, fs::Permissions::from_mode(0o755))?;
+    sealed.check()?;
+    sealed.cleanup_permissions()?;
     json(
         &report.join("completed.json"),
         &serde_json::json!({
@@ -681,5 +932,94 @@ mod tests {
     fn matched_source_repetitions_are_distinct() {
         assert!(fresh_source(0).starts_with("import QedDependencyB\n"));
         assert_ne!(fresh_source(0), fresh_source(1));
+    }
+}
+
+#[cfg(test)]
+mod linked_tests {
+    use super::*;
+
+    #[test]
+    fn linked_dependency_config_pins_source_commit() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dep = root.path().join("git-base");
+        let checkout = root.path().join("git-c");
+        let commit = "0123456789012345678901234567890123456789";
+        let config = linked_config("leanprover/lean4:v4.33.1", 0, &dep, commit)?;
+        fs::create_dir(&checkout)?;
+        config.write(&checkout)?;
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(checkout.join("lake-manifest.json"))?)?;
+        assert_eq!(manifest["packages"][0]["name"], BASE_PACKAGE);
+        assert_eq!(manifest["packages"][0]["rev"], commit);
+        assert_eq!(
+            manifest["packages"][0]["url"],
+            dep.to_str().context("path")?
+        );
+        assert!(fs::read_to_string(checkout.join("lakefile.toml"))?.contains("[[require]]"));
+        assert!(
+            fs::read_to_string(checkout.join("Proof.lean"))?.starts_with("import QedDependencyB")
+        );
+        Ok(())
+    }
+    #[test]
+    fn linked_fixture_only_accepts_actual_offline_link_command_and_unchanged_pin() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let source = root.join("source");
+        fs::create_dir(&source)?;
+        fs::write(source.join("readme"), b"ordinary fixture")?;
+        let packages_dir = root.join("packages");
+        fs::create_dir(&packages_dir)?;
+        let package = sealed::Package::copy(&source, packages_dir.join(BASE_PACKAGE))?;
+        let project = root.join("project");
+        fs::create_dir(&project)?;
+        let config = linked_config(
+            "leanprover/lean4:v4.33.1",
+            0,
+            &source,
+            "0123456789012345678901234567890123456789",
+        )?;
+        config.write(&project)?;
+        let linked = LinkedProject {
+            package: &package,
+            packages_dir: &packages_dir,
+            project: project.clone(),
+            config: &config,
+            linked: AtomicBool::new(false),
+        };
+        linked.check()?;
+        let mut cmd = Command {
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                LINK_SCRIPT.into(),
+                "fetch-dependencies".into(),
+                format!("{BASE_PACKAGE}={}", package.root.display()),
+            ],
+            cwd: project.clone(),
+            ro: vec![packages_dir.clone()],
+            rw: vec![project.clone()],
+            network: true,
+            stage: Stage::Fetch,
+            ..Default::default()
+        };
+        linked.allow_offline_fetch(&cmd)?;
+        cmd.argv.push("extra".into());
+        assert!(linked.allow_offline_fetch(&cmd).is_err());
+        fs::create_dir_all(project.join(".lake/packages"))?;
+        std::os::unix::fs::symlink(
+            &package.root,
+            project.join(".lake/packages").join(BASE_PACKAGE),
+        )?;
+        linked.linked.store(true, Ordering::SeqCst);
+        linked.check()?;
+        fs::write(
+            project.join("Proof.lean"),
+            b"theorem ordinary : True := trivial",
+        )?;
+        assert!(linked.check().is_err());
+        package.cleanup_permissions()?;
+        Ok(())
     }
 }
