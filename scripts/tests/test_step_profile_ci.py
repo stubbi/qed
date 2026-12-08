@@ -1,5 +1,9 @@
 """Resource profiling is a public, read-only PR measurement, not a release job."""
+import json
+import os
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -7,6 +11,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/step-profile.yaml"
 SCRIPT = ROOT / "scripts/bench/step-profile/hosted-ci.sh"
+RUNTIME = ROOT / "scripts/bench/gvisor-imports/hosted-runtime.sh"
 
 
 class StepProfileCI(unittest.TestCase):
@@ -28,7 +33,7 @@ class StepProfileCI(unittest.TestCase):
         for step in job["steps"]:
             if "uses" in step:
                 self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
-        for text in (WORKFLOW.read_text(), SCRIPT.read_text()):
+        for text in (WORKFLOW.read_text(), SCRIPT.read_text(), RUNTIME.read_text()):
             self.assertNotRegex(text, r"secrets\[|secrets\.|docker (login|push)|cosign sign|gh api|kubectl")
 
     def test_profile_completion_wakes_train_but_does_not_expand_release_gate(self):
@@ -56,11 +61,47 @@ class StepProfileCI(unittest.TestCase):
         self.assertIn('"${GITHUB_EVENT_NAME:-}" == pull_request', text)
         self.assertIn("scripts/free-runner-disk.sh", text)
         self.assertIn("scripts/install-ci-tools.sh cosign", text)
-        self.assertIn("from setup import install_runsc_tree, runsc", text)
-        self.assertIn("install_runsc_tree(runsc()", text)
+        self.assertIn('scripts/bench/gvisor-imports/hosted-runtime.sh "$report/runtime"', text)
+        self.assertIn("from setup import install_runsc_tree, runsc", RUNTIME.read_text())
+        self.assertIn("install_runsc_tree(runsc()", RUNTIME.read_text())
         self.assertIn("scripts/bench/step-profile/profile.py", text)
         self.assertIn("--runtime runc --runtime runsc", text)
+        self.assertIn("--measure-compression", text)
+        self.assertIn("--fdlimit=$nofile", RUNTIME.read_text())
         self.assertIn("d27fb97538f2b9a189795a59e0dd9a4e1833951e2b056e447554a1dbc5e4ff00", text)
         self.assertIn("04289421c7562cc751760107dbb85b76a80e7236", text)
         self.assertIn("55057dd838ca4ad97a4743b55655f3c0084e1267a05ed02a78465b0f01e723e6", text)
         self.assertIn("3806fb83ecaf3dcba09f975f56f3d8b927de472e", text)
+
+    def test_summary_keeps_failed_and_partial_attempts(self):
+        steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["profile"]["steps"]
+        run = next(s["run"] for s in steps if "GITHUB_STEP_SUMMARY" in s.get("run", ""))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            result = root / "step-profile/results"
+            result.mkdir(parents=True)
+            row = dict(runtime="runsc", step="export:solution", process={"wall_s": 12.34},
+                       cgroup={"memory_peak_bytes": 1234567}, cgroup_peak_complete=True,
+                       export={"bytes": 500000}, exit=0, successful=True,
+                       compression={"compressed_bytes": 6000, "compression_wall_s": 0.2,
+                                    "decompression_wall_s": 0.1, "roundtrip_verified": True})
+            failed = dict(runtime="runsc", step="compare:comparator", process={"wall_s": 5},
+                          cgroup=None, cgroup_peak_complete=False, exit=1, successful=False)
+            (result / "steps.jsonl").write_text(json.dumps(row) + "\n" + json.dumps(failed) + "\n{partial")
+            summary = root / "step-summary.md"
+            subprocess.run(["bash", "-eo", "pipefail", "-c", run], check=True,
+                           env=dict(os.environ, RUNNER_TEMP=temp, GITHUB_STEP_SUMMARY=str(summary),
+                                    PROFILE_OUTCOME="failure"))
+            text = summary.read_text()
+            self.assertIn("| runsc | export:solution | 12.34 | 1234567 | true | 500000 | 0 | true |", text)
+            self.assertIn("| runsc | compare:comparator | 5 | n/a | false | n/a | 1 | false |", text)
+            self.assertIn("| runsc | export:solution | 6000 | 0.2 | 0.1 | true |", text)
+            self.assertIn("Profile outcome: failure", text)
+            self.assertEqual(text, (root / "step-profile/summary.md").read_text())
+
+    def test_host_setup_does_nothing_off_disposable_runner(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = subprocess.run(["bash", str(SCRIPT)], cwd=ROOT, capture_output=True, text=True,
+                                    env=dict(os.environ, RUNNER_TEMP=temp, GITHUB_ACTIONS="false"))
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(list(Path(temp).iterdir()), [])

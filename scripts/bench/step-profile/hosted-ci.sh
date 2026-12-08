@@ -21,32 +21,11 @@ export TOOLS_DIR="$RUNNER_TEMP/profile-tools"
 scripts/install-ci-tools.sh cosign
 export PATH="$TOOLS_DIR/bin:$PATH"
 
-# Keep the checksum-verified gVisor release and its executable sidecars together.
-export GVI_WORK="$RUNNER_TEMP/step-profile-gvisor"
-[[ ! -e "$GVI_WORK" ]]
-runtime="$(PYTHONPATH=scripts/bench/gvisor-imports python3 -c '
-from pathlib import Path
-from setup import install_runsc_tree, runsc
-print(install_runsc_tree(runsc(), Path("/usr/local/lib/qed-profile-gvisor"), ("sudo", "install")))
-')"
-"$runtime" --version > "$report/runsc-version.txt"
-conf="$(mktemp)"
-trap 'rm -f "$conf" "$conf.new"' EXIT
-if sudo test -f /etc/docker/daemon.json; then
-  # The input may be readable only by root; the temporary copy is ours.
-  # shellcheck disable=SC2024
-  sudo cat /etc/docker/daemon.json > "$conf"
-else
-  printf '{}\n' > "$conf"
-fi
-jq --arg executable "$runtime" \
-  '.runtimes.runsc = {"path":$executable,"runtimeArgs":["--platform=systrap"]}' \
-  "$conf" > "$conf.new"
-sudo install -m 0644 "$conf.new" /etc/docker/daemon.json
-sudo systemctl restart docker
-docker info --format '{{json .Runtimes}}' > "$report/docker-runtimes.json"
+# Reuse kernel qualification's pinned gVisor, sidecars, and finite host FD limits.
+# The measured commands themselves provide the runtime check after signature verification.
+bash scripts/bench/gvisor-imports/hosted-runtime.sh "$report/runtime"
 
 python3 scripts/bench/step-profile/profile.py \
   --verify "$verify" --verify-commit "$verify_commit" \
   --library "$library" --library-commit "$library_commit" \
-  --runtime runc --runtime runsc --runs 1 --timeout 600 --out "$report/results"
+  --runtime runc --runtime runsc --runs 1 --timeout 600 --measure-compression --out "$report/results"

@@ -23,8 +23,10 @@ can reuse its installed `runsc` runtime and pinned Cosign. Do not run this on a 
 
 For a native-only run, use `--runtime runc`. To measure both native and gVisor (the default),
 Docker must register `runsc` from the exact 20261012.0 release pinned in `gvisor-imports/common.py`.
-If the kernel-replay qualification has not already set it up, on a **fresh disposable hosted
-runner only** obtain the pinned complete runtime bundle and register it:
+The hosted workflow uses the same `gvisor-imports/hosted-runtime.sh` helper as kernel-replay
+qualification. It installs the complete checksum-verified runtime, configures finite FD limits
+and records the before and after daemon limits. For a separate disposable Linux host outside
+GitHub Actions, obtain the pinned complete runtime bundle and register it:
 
 ```sh
 runtime=/usr/local/lib/qed-profile-gvisor
@@ -41,10 +43,11 @@ sudo docker info --format '{{json .Runtimes}}'
 
 Use the existing qualification job's Docker runtime configuration, or add the following entry
 under `runtimes` in `/etc/docker/daemon.json` without replacing other settings, then restart
-Docker on that disposable host:
+Docker on that disposable host. Configure host Docker and containerd service file-descriptor
+limits to at least 1,048,576, and verify the running services inherited them:
 
 ```json
-{"runsc":{"path":"/usr/local/lib/qed-profile-gvisor/runsc","runtimeArgs":["--platform=systrap"]}}
+{"runsc":{"path":"/usr/local/lib/qed-profile-gvisor/runsc","runtimeArgs":["--platform=systrap","--fdlimit=1048576"]}}
 ```
 
 From a clean repository checkout, provide the registry digest and full signing commit of each
@@ -59,7 +62,7 @@ python3 scripts/bench/step-profile/profile.py \
   --verify-commit 04289421c7562cc751760107dbb85b76a80e7236 \
   --library ghcr.io/stubbi/qed-env@sha256:55057dd838ca4ad97a4743b55655f3c0084e1267a05ed02a78465b0f01e723e6 \
   --library-commit 3806fb83ecaf3dcba09f975f56f3d8b927de472e \
-  --runs 1 --timeout 600 --out "$RUNNER_TEMP/step-profile"
+  --runs 1 --timeout 600 --measure-compression --out "$RUNNER_TEMP/step-profile"
 ```
 
 No Docker login is needed for the public images. Cosign verifies the exact signing workflow,
@@ -72,6 +75,17 @@ and output directories, and a fresh container for every step. The host checks th
 cgroup's exact `memory.peak` and `memory.events` after the command exits and before the
 container is removed. The child command's monotonic wall time and RSS come from `wait4`; the
 host also records wall time from Docker start to the final sample and the cgroup CPU accounting.
+
+## Optional export compression measurement
+
+`--measure-compression` measures gzip level 1 of each complete generated export on the host,
+separately from step timing. It uses the standard-library codec, records the compressed byte
+count, compression wall time and decompression plus hash-check wall time, verifies the decoded
+byte count and SHA-256 against the original export, then discards the temporary gzip file.
+The hosted PR job requests it. A failed roundtrip or codec error marks the compression measurement
+invalid and makes the requested profile fail, while retaining step timings. The measurement is
+native host CPU and file I/O without the step cgroup limit. It includes no network, object store,
+archive framing or transfer, and does not estimate production savings or change QED's protocol.
 
 ## Evidence and interpretation
 
@@ -88,7 +102,8 @@ Compare successful steps only, on the same machine and with the same inputs. Rep
 variance and report the generated exports' sizes. This fixture's export sizes have not yet been
 measured. Compare them with the 70 to 96 MB examples described in ADR 0024 before treating its
 comparator peak as representative. A substantially smaller or larger export has different costs.
-The whole Mathlib import relies on the high open-file limit, as in the kernel-replay qualification.
+The whole Mathlib import relies on the high open-file limit, as in the kernel-replay qualification. Each step records the actual guest soft
+and hard limits and refuses to measure if either differs from 1,048,576.
 Page caches are not flushed; the runtimes alternate order across repetitions. These measurements
 do not include Kubernetes scheduling, image pulling, collect Jobs, transfer, staging volume I/O,
 or the trusted analysis. The Docker gVisor setup is not a containerd pod and need not charge

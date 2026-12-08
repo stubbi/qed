@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Measure the commands of an ordinary Lean pair on a disposable Linux amd64 Docker host."""
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import zlib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -24,6 +26,7 @@ CHALLENGE, SOLUTION = "QedProfileChallenge", "QedSubmission"
 THEOREM = "QedResourceProfile.target"
 MEMORY = 10 * 2**30
 CPUS = 2
+NOFILE = 1048576
 PRIMITIVES = (
     "propext", "Classical.choice", "Quot.sound", "Quot", "Quot.mk", "Quot.lift",
     "Quot.ind", "Nat.add", "Nat.sub", "Nat.mul", "Nat.pow", "Nat.gcd", "Nat.div",
@@ -107,7 +110,7 @@ def lean_path(dirs):
 def sandbox(runtime):
     return ["--runtime", runtime, "--platform", "linux/amd64", "--network", "none",
             "--cpus", str(CPUS), "--memory", str(MEMORY), "--memory-swap", str(MEMORY),
-            "--ulimit", "nofile=1048576:1048576", "--user", "65534:65534", "--cap-drop", "ALL",
+            "--ulimit", f"nofile={NOFILE}:{NOFILE}", "--user", "65534:65534", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp:rw,size=4g",
             "--workdir", "/tmp"]
 
@@ -183,7 +186,11 @@ def trial(image, runtime, name, command, mounts, env, timer, result, timeout):
     for key, value in env.items():
         args.extend(["-e", f"{key}={value}"])
     # Keep the completed container alive just long enough to read its final peak.
-    shell = ('/timer /result/stdout "$@" >/result/timing.json 2>/result/stderr; rc=$?; '
+    shell = ('soft=$(ulimit -Sn); hard=$(ulimit -Hn); '
+             'printf "%s\\n%s\\n" "$soft" "$hard" >/result/guest-nofile.txt; '
+             f'if [ "$soft" = "{NOFILE}" ] && [ "$hard" = "{NOFILE}" ]; then '
+             '/timer /result/stdout "$@" >/result/timing.json 2>/result/stderr; rc=$?; '
+             'else rc=125; fi; '
              'printf "%s\\n" "$rc" >/result/done.tmp; mv /result/done.tmp /result/done; sleep 120; exit "$rc"')
     container = output("create", *args, "--entrypoint", "/bin/sh", image, "-c", shell, "step", *command)
     start = time.monotonic()
@@ -228,16 +235,52 @@ def trial(image, runtime, name, command, mounts, env, timer, result, timeout):
         timing = json.loads((result / "timing.json").read_text())
     except (OSError, ValueError):
         timing = {}
+    try:
+        guest_nofile = [int(n) for n in (result / "guest-nofile.txt").read_text().split()]
+    except (OSError, ValueError):
+        guest_nofile = None
+    if guest_nofile != [NOFILE, NOFILE] and error is None:
+        error = "guest nofile limits not confirmed"
     return {"step": name, "runtime": runtime, "command": command, "exit": code,
             "process": timing, "host_wall_s": elapsed, "cgroup": sample,
             "cgroup_peak_complete": exact, "docker_oom_killed": state.get("OOMKilled", False),
-            "successful": complete(code, timing, sample, exact, state.get("OOMKilled", False)),
+            "guest_nofile": guest_nofile,
+            "successful": guest_nofile == [NOFILE, NOFILE] and complete(
+                code, timing, sample, exact, state.get("OOMKilled", False)),
             "error": error, "evidence_directory": str(result)}
 
 
 def hash_file(path):
     with path.open("rb") as f:
         return {"bytes": path.stat().st_size, "sha256": hashlib.file_digest(f, "sha256").hexdigest()}
+
+
+def compression_profile(path, raw):
+    """Report host gzip-1 cost separately from a measured step; check every decoded byte."""
+    with tempfile.TemporaryFile() as compressed:
+        started = time.monotonic()
+        with path.open("rb") as source, gzip.GzipFile(filename="", mode="wb", fileobj=compressed,
+                                                       compresslevel=1, mtime=0) as target:
+            shutil.copyfileobj(source, target, length=1 << 20)
+        compressed.flush()
+        compression_wall = time.monotonic() - started
+        compressed_bytes = compressed.tell()
+        compressed.seek(0)
+        started = time.monotonic()
+        digest = hashlib.sha256()
+        decoded_bytes = 0
+        with gzip.GzipFile(mode="rb", fileobj=compressed) as decoded:
+            while chunk := decoded.read(1 << 20):
+                digest.update(chunk)
+                decoded_bytes += len(chunk)
+        decompression_wall = time.monotonic() - started
+        decoded_hash = digest.hexdigest()
+        if decoded_bytes != raw["bytes"] or decoded_hash != raw["sha256"]:
+            raise ValueError("gzip export roundtrip differs from the full original")
+    return {"codec": "gzip", "level": 1, "zlib_version": zlib.ZLIB_RUNTIME_VERSION,
+            "compressed_bytes": compressed_bytes, "decoded_bytes": decoded_bytes,
+            "decoded_sha256": decoded_hash, "roundtrip_verified": True,
+            "compression_wall_s": compression_wall, "decompression_wall_s": decompression_wall}
 
 
 def step_artifacts(name, dest, desc):
@@ -258,7 +301,7 @@ def step_artifacts(name, dest, desc):
     return {}
 
 
-def run_pair(image, runtime, library, desc, timer, root, report, timeout):
+def run_pair(image, runtime, library, desc, timer, root, report, timeout, measure_compression=False):
     inputs = root / "input"
     inputs.mkdir(parents=True)
     for module, text in sources().items():
@@ -282,7 +325,14 @@ def run_pair(image, runtime, library, desc, timer, root, report, timeout):
                 row.update(step_artifacts(name, dest, desc))
             except (OSError, ValueError, KeyError) as exc:
                 row.update(successful=False, error=f"missing or invalid output: {exc}")
-        report.write(json.dumps(row) + "\n"); report.flush()
+        if measure_compression and row["successful"] and "export" in row:
+            try:
+                row["compression"] = compression_profile(dest / "stdout", row["export"])
+            except (OSError, EOFError, ValueError, zlib.error) as exc:
+                row["compression"] = {"codec": "gzip", "level": 1, "roundtrip_verified": False,
+                                      "error": str(exc)}
+        report.write(json.dumps(row) + "\n")
+        report.flush()
         print(f"{runtime} {name}: {row['process'].get('wall_s')} s; "
               f"peak={row['cgroup']['memory_peak_bytes'] if row['cgroup'] else None}; exit={row['exit']}", flush=True)
         return row["successful"], dest
@@ -316,7 +366,8 @@ def run_pair(image, runtime, library, desc, timer, root, report, timeout):
     step("compare:comparator", comparator_command(), [(ch_export, "/bench/challenge-export"),
          (sol_export, "/bench/solution-export")], extra_env={"PATH": f"{COMP_TOOLCHAIN}/bin:/usr/bin:/bin",
          "TMPDIR": "/tmp", "HOME": "/tmp", "LEAN_ABORT_ON_PANIC": "1", "LANG": "C.UTF-8"})
-    return all(row["successful"] for row in entries)
+    return all(row["successful"] and ("compression" not in row or row["compression"]["roundtrip_verified"])
+               for row in entries)
 
 
 def main():
@@ -326,6 +377,8 @@ def main():
     a.add_argument("--runtime", choices=["runc", "runsc"], action="append")
     a.add_argument("--runs", type=int, default=1)
     a.add_argument("--timeout", type=int, default=900)
+    a.add_argument("--measure-compression", action="store_true",
+                   help="report host gzip-1 size and time of each full export, with a verified roundtrip")
     a.add_argument("--out", type=Path, required=True)
     args = a.parse_args()
     if platform.system() != "Linux" or platform.machine() != "x86_64":
@@ -376,14 +429,14 @@ def main():
             "runtimes": runtime_info, "host": platform.platform(), "logical_cpus": len(os.sched_getaffinity(0)),
             "profile_tree": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(), "cpu_limit": CPUS,
             "memory_limit_bytes": MEMORY, "swap_limit_bytes": 0, "runs": args.runs,
-            "timeout_s": args.timeout}, indent=2) + "\n")
+            "timeout_s": args.timeout, "measure_compression": args.measure_compression}, indent=2) + "\n")
         success = True
         with (args.out / "steps.jsonl").open("w") as report:
             for n in range(1, args.runs + 1):
                 # Interleave runtimes between repetitions; do not claim a cold-cache measurement.
                 for runtime in runtimes if n % 2 else reversed(runtimes):
                     ok = run_pair(images["verify"]["id"], runtime, library, desc, timer,
-                                  args.out / f"{runtime}-{n}", report, args.timeout)
+                                  args.out / f"{runtime}-{n}", report, args.timeout, args.measure_compression)
                     success = success and ok
     return 0 if success else 1
 

@@ -100,6 +100,7 @@ class StepProfile(unittest.TestCase):
                 if args[0] == "create":
                     (dest / "timing.json").write_text('{"exit":0,"wall_s":1.2,"rss_kib":7}')
                     (dest / "done").write_text("0")
+                    (dest / "guest-nofile.txt").write_text(f"{p.NOFILE}\n{p.NOFILE}\n")
                     return "a" * 64
                 if args[2] == "{{.HostConfig.Runtime}}":
                     return "runsc"
@@ -114,5 +115,23 @@ class StepProfile(unittest.TestCase):
                               Path("/timer"), dest, 10)
             self.assertTrue(row["successful"])
             self.assertTrue(row["cgroup_peak_complete"])
+            self.assertEqual(row["guest_nofile"], [p.NOFILE, p.NOFILE])
             self.assertEqual(row["cgroup"]["memory_peak_bytes"], 2000)
             docker.assert_any_call("rm", "-f", "a" * 64)
+
+    def test_report_only_gzip_uses_entire_export_and_verifies_hash(self):
+        with tempfile.TemporaryDirectory() as d:
+            export = Path(d) / "export.ndjson"
+            export.write_bytes(b'{"proof":"same text"}\n' * 10000)
+            raw = p.hash_file(export)
+            result = p.compression_profile(export, raw)
+            self.assertEqual((result["codec"], result["level"]), ("gzip", 1))
+            self.assertLess(result["compressed_bytes"], raw["bytes"])
+            self.assertEqual(result["decoded_bytes"], raw["bytes"])
+            self.assertEqual(result["decoded_sha256"], raw["sha256"])
+            self.assertTrue(result["roundtrip_verified"])
+            self.assertGreater(result["compression_wall_s"], 0)
+            self.assertGreater(result["decompression_wall_s"], 0)
+            self.assertEqual(p.hash_file(export), raw)
+            with self.assertRaises(ValueError):
+                p.compression_profile(export, dict(raw, sha256="0" * 64))

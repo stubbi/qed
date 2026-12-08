@@ -44,6 +44,10 @@ jobs:
               printf '| Runtime | Step | Process wall (s) | Cgroup peak (bytes) | Exact peak | Export (bytes) | Exit | Successful |\n'
               printf '| --- | --- | ---: | ---: | --- | ---: | ---: | --- |\n'
               jq -Rr 'fromjson? | "| \(.runtime) | \(.step) | \(.process.wall_s // "n/a") | \(.cgroup.memory_peak_bytes // "n/a") | \(.cgroup_peak_complete) | \(.export.bytes // "n/a") | \(.exit // "n/a") | \(.successful) |"' "$report/results/steps.jsonl"
+              printf '\nHost gzip level 1; separate from step times.\n\n'
+              printf '| Runtime | Export step | Compressed (bytes) | Compress (s) | Decompress + SHA-256 (s) | Roundtrip verified |\n'
+              printf '| --- | --- | ---: | ---: | ---: | --- |\n'
+              jq -Rr 'fromjson? | select(.compression) | "| \(.runtime) | \(.step) | \(.compression.compressed_bytes // "n/a") | \(.compression.compression_wall_s // "n/a") | \(.compression.decompression_wall_s // "n/a") | \(.compression.roundtrip_verified) |"' "$report/results/steps.jsonl"
             else
               printf 'No completed step record. See the job log and the partial evidence.\n'
             fi
