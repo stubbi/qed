@@ -204,7 +204,7 @@ const PARAMS: &[(&str, &[&str])] = &[
     ("/modules/{key}/compiled", &["verification_id"]),
     (
         "/verification-batches/{id}/items/{item}/verification",
-        &["verification_id"],
+        &["verification_id", "report"],
     ),
 ];
 
