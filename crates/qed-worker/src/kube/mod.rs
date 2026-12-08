@@ -11,6 +11,8 @@
 mod assignment_observation;
 pub mod cluster;
 pub(crate) mod early_reader_seed;
+#[cfg(test)]
+mod exact_readback;
 mod first_spread;
 #[cfg(test)]
 mod placement_intent;

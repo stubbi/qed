@@ -104,6 +104,33 @@ Bound read calls, recheck the absolute submission deadline, and read
 a short-lived Pod before deletion. Invalidate a disputed hint, including
 late conflicting evidence, rather than fabricating a current placement.
 
+The held `kube/exact_readback.rs` primitive is compiled only in tests. It
+takes the trusted expected namespace, Job name and exact QED label set
+with the API-created Job receipt. It remembers that Job UID and complete
+API-returned JobSpec. It reads the exact named Job before and after one
+bounded consistent namespace Pod list. The list has a maximum of 64
+items. Missing version, continuation, nonzero remaining count, duplicate
+identity or inconsistent namespace makes it unavailable. No selector
+prefix or continued page establishes a sole Pod. Exactly one relevant
+Pod must have one controller reference to the expected Job name and UID,
+a distinct nonempty Pod UID, and exact expected labels. An unassigned Pod,
+absent Job/Pod, ambiguous read, API error and timeout are distinct.
+The total observation is bounded by the smaller of two seconds and
+the caller's remaining budget; a zero budget makes no request.
+
+The helper checks the current JobSpec against the API create response.
+It does not establish that every API-defaulted field matches the original
+intended JobSpec. Admission-normalization checks remain an integration
+prerequisite. Nor does it bind a subsequent Pod status or log request to
+the observed UID. That needs separate exact readback at the relevant
+boundary, including the expected container and immutable admitted spec.
+A successful observation is historical as of the list, not a live lock,
+drain proof, artifact authorization or verdict. An absent observation is
+not proof of namespace absence or closure. No raw identities or Job specs
+should be recorded in sealed evidence. Existing Role get/list permissions
+suffice; the additional three read requests and bounded list response
+size/latency must be measured before any trial calls it.
+
 The adapter must not hold a run's path or placement mutex while waiting
 for another run to finish. The selected gate holder needs no lock owned
 by a waiting peer. Release or abandon the gate on cancellation,
