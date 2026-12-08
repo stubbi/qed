@@ -201,6 +201,8 @@ pub struct Context<'a> {
     pub comparator_derive_canary: bool,
     /// Trusted exact-pair soft first-placement hint; never a candidate setting.
     pub warm_placement_canary: bool,
+    /// Exact advisory pair trial: prepare both reader configurations before dispatch.
+    pub pair_readers_prestage_canary: bool,
     /// Where a pair looks for challenge modules an earlier run compiled (ADR 0023). `None` builds
     /// every module.
     pub modules: Option<&'a dyn crate::reuse::ModuleRegistry>,
@@ -1305,6 +1307,20 @@ impl Kernels {
     }
 }
 
+struct PreparedKernel {
+    idx: u32,
+    name: String,
+    counts: bool,
+    cmd: Command,
+    outputs: BTreeMap<String, Value>,
+    fallback: Option<Vec<String>>,
+}
+
+struct PreparedKernels {
+    records: Vec<StepRecord>,
+    commands: Vec<PreparedKernel>,
+}
+
 /// Kernel steps for the exports and modules of a run, the profile's kernels from place `first`
 /// on, in the profile's order. The selected kernels run at once, as far as the executor has
 /// places: each is an independent check, so none waits for or skips because of another's verdict.
@@ -1327,6 +1343,30 @@ async fn kernels(
     scratch: &Path,
     axioms: &[String],
 ) -> Vec<StepRecord> {
+    let prepared = prepare_kernels(
+        rec, ctx, first, which, blocked, export, modules, root, compared, lean_path, scratch,
+        axioms,
+    )
+    .await;
+    dispatch_kernels(rec, prepared).await
+}
+
+/// Finish all trusted input preparation before any of these commands can be dispatched.
+#[allow(clippy::too_many_arguments)]
+async fn prepare_kernels(
+    rec: &Recorder<'_>,
+    ctx: &Context<'_>,
+    first: u32,
+    which: Kernels,
+    blocked: bool,
+    export: Option<&Path>,
+    modules: &[String],
+    root: Option<&Path>,
+    compared: &ComparisonExports,
+    lean_path: &str,
+    scratch: &Path,
+    axioms: &[String],
+) -> PreparedKernels {
     let mut inputs: Vec<_> = export
         .into_iter()
         .map(|path| (None, path))
@@ -1579,12 +1619,33 @@ async fn kernels(
                 c
             }
         };
-        commands.push((idx, name, k.counts, cmd, outputs, fallback));
+        commands.push(PreparedKernel {
+            idx,
+            name,
+            counts: k.counts,
+            cmd,
+            outputs,
+            fallback,
+        });
     }
     drop(turn);
-    let runs = commands
-        .into_iter()
-        .map(|(idx, name, counts, cmd, outputs, fallback)| async move {
+    PreparedKernels { records, commands }
+}
+
+async fn dispatch_kernels(rec: &Recorder<'_>, prepared: PreparedKernels) -> Vec<StepRecord> {
+    let PreparedKernels {
+        mut records,
+        commands,
+    } = prepared;
+    let runs = commands.into_iter().map(
+        |PreparedKernel {
+             idx,
+             name,
+             counts,
+             cmd,
+             outputs,
+             fallback,
+         }| async move {
             let ran = rec
                 .run_with_fallback(
                     idx,
@@ -1599,7 +1660,8 @@ async fn kernels(
                 .await;
             rec.announce(&ran.record).await;
             ran.record
-        });
+        },
+    );
     records.extend(futures::future::join_all(runs).await);
     records
 }
@@ -2790,7 +2852,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                 let blocked = blocked || decides(&analysis.record);
                 // The comparator's inputs are written before it or a kernel starts: both read
                 // the exports' directory.
-                let compare = match (&ctx.env.comparator, places.comparator) {
+                let mut compare = match (&ctx.env.comparator, places.comparator) {
                     (Some(cmp), Some(idx)) => Some((
                         cmp,
                         idx,
@@ -2806,8 +2868,21 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                     )),
                     _ => None,
                 };
-                let (kernels, comparator) = tokio::join!(
-                    kernels(
+                // The exact trial is limited to advisory readers. Its shared collector must
+                // not start until the comparator and every export reader's inputs are ready.
+                // Every other run retains the established concurrent preparation/dispatch.
+                let prepared = if ctx.pair_readers_prestage_canary
+                    && spec.style == PairStyle::Statement
+                    && compare.as_ref().is_some_and(|(cmp, _, step)| {
+                        !cmp.counts && matches!(step, CompareStep::Run(..))
+                    })
+                    && ctx
+                        .env
+                        .kernels
+                        .iter()
+                        .all(|k| k.input != KernelInput::Export || !k.counts)
+                {
+                    let mut prepared = prepare_kernels(
                         r,
                         ctx,
                         places.kernels,
@@ -2820,7 +2895,43 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                         &sol_lp,
                         &scratch,
                         &standard,
-                    ),
+                    )
+                    .await;
+                    if prepared.records.is_empty()
+                        && !prepared.commands.is_empty()
+                        && let Some((_, _, CompareStep::Run(c, _))) = &mut compare
+                    {
+                        c.prestage = Some(Prestage::PairExportReaders);
+                        for kernel in &mut prepared.commands {
+                            kernel.cmd.prestage = c.prestage;
+                        }
+                    }
+                    Some(prepared)
+                } else {
+                    None
+                };
+                let (kernels, comparator) = tokio::join!(
+                    async {
+                        if let Some(prepared) = prepared {
+                            dispatch_kernels(r, prepared).await
+                        } else {
+                            kernels(
+                                r,
+                                ctx,
+                                places.kernels,
+                                Kernels::Exports,
+                                blocked,
+                                Some(&sol_export),
+                                &modules,
+                                None,
+                                &no_comparisons,
+                                &sol_lp,
+                                &scratch,
+                                &standard,
+                            )
+                            .await
+                        }
+                    },
                     async {
                         let (cmp, idx, step) = compare?;
                         let name = "compare:comparator";

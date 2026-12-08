@@ -935,6 +935,34 @@ async fn initial_pair_steps_share_one_input_copy_in_either_order() {
         } else {
             tokio::join!(run(&exec, export), run(&exec, build))
         };
+        let stages = [&first.0, &second.0]
+            .map(|outcome| &outcome.kubernetes_timing.as_ref().unwrap().attempts[0].staging);
+        for phases in stages {
+            let expected_phases = if batch {
+                vec![StagingPhase::Prestage, StagingPhase::In, StagingPhase::Out]
+            } else {
+                vec![StagingPhase::In, StagingPhase::Out]
+            };
+            assert_eq!(
+                phases.iter().map(|p| p.phase).collect::<Vec<_>>(),
+                expected_phases
+            );
+        }
+        if batch {
+            let preparations: Vec<_> = [&first.0, &second.0]
+                .iter()
+                .filter_map(|outcome| {
+                    outcome.kubernetes_timing.as_ref().unwrap().attempts[0].staging[0]
+                        .collector
+                        .as_ref()
+                })
+                .collect();
+            assert_eq!(
+                preparations.len(),
+                1,
+                "only the actual preparation records a collector"
+            );
+        }
         let samples: Vec<_> = [first.0, second.0]
             .into_iter()
             .filter_map(|outcome| outcome.kubernetes_timing.unwrap().attempts[0].stage_in_archive)
@@ -1007,6 +1035,186 @@ async fn initial_pair_steps_share_one_input_copy_in_either_order() {
             assert_eq!(mounts.contains(&"exports/describe-challenge"), is_export);
         }
     }
+}
+
+/// Reader preparation is independent of the initial batch. It copies only the two prepared
+/// roots, once, with the existing wire checks. Each reader still has its isolated mount list.
+#[tokio::test]
+async fn pair_export_readers_share_one_config_copy_in_either_order() {
+    for (codec, comparator_first) in [
+        (Codec::Raw, false),
+        (Codec::Raw, true),
+        (Codec::Gzip1, false),
+        (Codec::Gzip1, true),
+    ] {
+        let cluster = Arc::new(HoldingCluster::new(
+            Duration::from_millis(30),
+            Duration::from_millis(10),
+        ));
+        let (_root, mut exec, dir) = holding(cluster.clone(), |s| {
+            many(s);
+            s.stage_codec_canary = codec == Codec::Gzip1;
+        });
+        let staging = Arc::new(MemoryStaging::default());
+        exec.staging = staging.clone();
+        for path in [
+            "sealed/challenge",
+            "in/solution",
+            "build/solution",
+            "exports/describe-challenge",
+        ] {
+            std::fs::create_dir_all(dir.join(path)).unwrap();
+        }
+        let volume = exec.volume_of(&dir, codec, false).await.unwrap();
+        assert!(
+            exec.prestage(
+                &dir,
+                &volume,
+                Prestage::PairStart,
+                &mut None,
+                &mut StageMeasurement::new(StagingPhase::Prestage)
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .is_some()
+        );
+        std::fs::write(dir.join("exports/solution.ndjson"), b"compiled export").unwrap();
+        let mut seed = step_in(&dir, &["exports"], &[], Some(2 << 30));
+        seed.stage_codec_canary = codec == Codec::Gzip1;
+        assert!(run(&exec, seed).await.0.ok());
+        let copies_before = cluster.jobs("in").len();
+        std::fs::create_dir_all(dir.join("scratch")).unwrap();
+        std::fs::create_dir_all(dir.join("comparator/tmp")).unwrap();
+        std::fs::write(dir.join("scratch/kernel.json"), b"{}").unwrap();
+        std::fs::write(dir.join("comparator/comparator.json"), b"{}").unwrap();
+        let mut kernel = step_in(&dir, &["exports", "scratch"], &[], Some(2 << 30));
+        kernel.argv.push("kernel".into());
+        kernel.stage_codec_canary = codec == Codec::Gzip1;
+        kernel.prestage = Some(Prestage::PairExportReaders);
+        let mut cmp = step_in(&dir, &["exports", "comparator"], &[], Some(2 << 30));
+        cmp.argv.push("comparator".into());
+        cmp.stage_codec_canary = kernel.stage_codec_canary;
+        cmp.prestage = kernel.prestage;
+        let (a, b) = if comparator_first {
+            tokio::join!(run(&exec, cmp), run(&exec, kernel))
+        } else {
+            tokio::join!(run(&exec, kernel), run(&exec, cmp))
+        };
+        assert!(a.0.ok() && b.0.ok());
+        let attempts = [&a.0, &b.0].map(|o| &o.kubernetes_timing.as_ref().unwrap().attempts[0]);
+        for attempt in attempts {
+            let [prep, own] = attempt.staging.as_slice() else {
+                panic!("reader prep and input phases")
+            };
+            assert_eq!(prep.phase, StagingPhase::ReaderPrestage);
+            assert_eq!(own.phase, StagingPhase::In);
+            assert!(own.collector.is_none());
+            assert_eq!(
+                attempt.stage_in_elapsed_ms,
+                Some(prep.elapsed_ms + own.elapsed_ms)
+            );
+        }
+        assert_eq!(
+            attempts
+                .iter()
+                .filter(|a| a.staging[0].collector.is_some())
+                .count(),
+            1
+        );
+        let samples: Vec<_> = [a.0, b.0]
+            .into_iter()
+            .filter_map(|o| o.kubernetes_timing.unwrap().attempts[0].stage_in_archive)
+            .collect();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].codec, codec);
+        let copies = cluster.jobs("in");
+        assert_eq!(copies.len(), copies_before + 1);
+        let name = copies.last().unwrap().job["metadata"]["name"]
+            .as_str()
+            .unwrap();
+        let archives = staging.0.lock().unwrap();
+        let key = format!("{}/{name}.archive", volume.id);
+        let data = &archives[&key];
+        let plan: Plan =
+            serde_json::from_slice(&archives[&key.replace(".archive", ".plan")]).unwrap();
+        let Plan::In {
+            archive_sha256,
+            archive_size,
+            codec: actual_codec,
+            wire,
+            ..
+        } = plan
+        else {
+            panic!("expected input plan")
+        };
+        assert_eq!(actual_codec, codec);
+        assert_eq!(samples[0].raw_bytes, archive_size);
+        assert_eq!(samples[0].wire_bytes, data.len() as u64);
+        let digest = wire::ArchiveDigest {
+            raw: wire::Digest {
+                size: archive_size,
+                sha256: archive_sha256,
+            },
+            wire,
+        };
+        let mut archive = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut archive, data).unwrap();
+        let mut reader = wire::verified(&mut archive, codec, &digest, u64::MAX).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let items =
+            transfer::read_archive(&mut reader, dest.path(), None, &Limits::default()).unwrap();
+        assert_eq!(
+            items.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "comparator",
+                "comparator/comparator.json",
+                "comparator/tmp",
+                "scratch",
+                "scratch/kernel.json"
+            ]
+        );
+        for step in cluster.jobs("step").iter().skip(1) {
+            let c = &step.job["spec"]["template"]["spec"]["containers"][0];
+            let is_kernel = c["command"][1] == "kernel";
+            let paths: Vec<_> = c["volumeMounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|m| m["subPath"].as_str())
+                .collect();
+            assert!(paths.contains(&"exports"));
+            assert_eq!(paths.contains(&"scratch"), is_kernel);
+            assert_eq!(paths.contains(&"comparator"), !is_kernel);
+        }
+    }
+}
+
+#[tokio::test]
+async fn reader_batch_preserves_advisory_full_limit_retry() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    *cluster.out_of_memory.lock().unwrap() = 1;
+    let (_root, exec, dir) = holding(cluster.clone(), |_| {});
+    for path in ["exports", "scratch", "comparator"] {
+        std::fs::create_dir_all(dir.join(path)).unwrap();
+    }
+    std::fs::write(dir.join("scratch/kernel.json"), b"{}").unwrap();
+    std::fs::write(dir.join("comparator/comparator.json"), b"{}").unwrap();
+    let mut cmd = step_in(&dir, &["exports", "scratch"], &[], Some(2 << 30));
+    cmd.prestage = Some(Prestage::PairExportReaders);
+    let (o, _) = run(&exec, cmd).await;
+    assert!(o.ok());
+    assert_eq!(o.ran_out_of_memory_at, Some(2 << 30));
+    let t = o.kubernetes_timing.unwrap();
+    assert_eq!(t.attempts.len(), 2);
+    assert_eq!(t.attempts[0].memory_limit_bytes, 2 << 30);
+    assert_eq!(t.attempts[1].memory_limit_bytes, 14 << 30);
+    assert!(t.attempts[0].stage_in_archive.is_some());
+    assert!(t.attempts[1].stage_in_archive.is_none());
+    assert_eq!(t.attempts[0].staging[0].phase, StagingPhase::ReaderPrestage);
+    assert!(t.attempts[0].staging[0].collector.is_some());
+    assert_eq!(t.attempts[1].staging[0].phase, StagingPhase::ReaderPrestage);
+    assert!(t.attempts[1].staging[0].collector.is_none());
 }
 
 #[tokio::test]
@@ -1083,7 +1291,8 @@ async fn initial_pair_preparation_waits_for_claims_and_skips_nonempty_outputs() 
         .unwrap();
     let writing = run.steps.claim(vec![], vec!["build/solution".into()]).await;
     let mut warm = None;
-    let prep = exec.prestage(&dir, &run, Prestage::PairStart, &mut warm);
+    let mut measurement = StageMeasurement::new(StagingPhase::Prestage);
+    let prep = exec.prestage(&dir, &run, Prestage::PairStart, &mut warm, &mut measurement);
     tokio::pin!(prep);
     assert!(
         futures::poll!(&mut prep).is_pending(),
@@ -1145,7 +1354,18 @@ async fn a_copy_in_signs_its_urls_only_after_placement() {
     let claimed = run.steps.claim(vec!["input".into()], vec![]).await;
     let paths = vec!["input".into()];
     let mut warm = None;
-    let copy = exec.stage_in(&dir, &run, &claimed, 1, &paths, &[], &mut warm);
+    let mut measurement = StageMeasurement::new(StagingPhase::In);
+    let copy = exec.stage_in(
+        &dir,
+        &run,
+        &claimed,
+        1,
+        &paths,
+        &[],
+        false,
+        &mut warm,
+        &mut measurement,
+    );
     tokio::pin!(copy);
     assert!(futures::poll!(&mut copy).is_pending());
     assert!(
@@ -1170,7 +1390,17 @@ async fn a_copy_out_signs_its_urls_only_after_placement() {
     let (_place, _live) = run.placement.enter().await;
     let paths = vec!["output".into()];
     let mut warm = None;
-    let copy = exec.stage_out(&dir, &run, 1, &paths, vec![], 1 << 20, &mut warm);
+    let mut measurement = StageMeasurement::new(StagingPhase::Out);
+    let copy = exec.stage_out(
+        &dir,
+        &run,
+        1,
+        &paths,
+        vec![],
+        1 << 20,
+        &mut warm,
+        &mut measurement,
+    );
     tokio::pin!(copy);
     assert!(futures::poll!(&mut copy).is_pending());
     assert!(
@@ -1306,6 +1536,32 @@ async fn step_timings_separate_worker_phases_without_inventing_container_time() 
     assert_eq!(attempt.api_wait_elapsed_ms, Some(o.wall_ms));
     assert_eq!(attempt.container_wall_ms, None);
     assert!(attempt.total_elapsed_ms >= attempt.job_elapsed_ms.unwrap());
+    let [stage] = attempt.staging.as_slice() else {
+        panic!("expected the input phase, got {:?}", attempt.staging);
+    };
+    assert_eq!(stage.phase, qed_verify::telemetry::StagingPhase::In);
+    assert_eq!(stage.elapsed_ms, attempt.stage_in_elapsed_ms.unwrap());
+    assert!(stage.copy_wait_ms.is_some());
+    assert!(stage.placement_wait_ms.is_some());
+    let collector = stage.collector.as_ref().unwrap();
+    assert!(collector.job_elapsed_ms >= 20);
+    assert_eq!(collector.job_exit_code, Some(0));
+    assert_eq!(collector.job_timed_out, Some(false));
+    assert_eq!(collector.job_out_of_memory, Some(false));
+    assert_eq!(collector.container_wall_ms, None);
+    assert_eq!(collector.pod_timing, None);
+
+    let (again, _) = run(&exec, step_in(&dir, &["in"], &[], None)).await;
+    let again = &again.kubernetes_timing.unwrap().attempts[0];
+    let [stage] = again.staging.as_slice() else {
+        panic!("expected the no-op input phase, got {:?}", again.staging);
+    };
+    assert_eq!(stage.phase, qed_verify::telemetry::StagingPhase::In);
+    assert!(stage.copy_wait_ms.is_some());
+    assert!(
+        stage.collector.is_none(),
+        "no collector for unchanged input"
+    );
 }
 
 #[tokio::test]
@@ -1322,6 +1578,18 @@ async fn step_timings_include_attempted_output_collection_even_if_it_fails() {
     let attempt = &o.kubernetes_timing.as_ref().unwrap().attempts[0];
     assert_eq!(attempt.job_exit_code, Some(0));
     assert!(attempt.stage_out_elapsed_ms.unwrap() >= 20);
+    let [input, output] = attempt.staging.as_slice() else {
+        panic!("expected input then output phases");
+    };
+    assert_eq!(input.phase, qed_verify::telemetry::StagingPhase::In);
+    assert_eq!(output.phase, qed_verify::telemetry::StagingPhase::Out);
+    assert_eq!(output.elapsed_ms, attempt.stage_out_elapsed_ms.unwrap());
+    assert_eq!(output.copy_wait_ms, None);
+    assert_eq!(output.collector.as_ref().unwrap().job_exit_code, Some(0));
+    assert!(
+        attempt.stage_out_archive.is_none(),
+        "collector succeeded, download did not"
+    );
 }
 
 /// A step that asked for its measured need and ran out of it runs once more with
@@ -1929,6 +2197,7 @@ async fn the_good_pair_passes_when_every_step_is_a_job() {
         stage_codec_canary: false,
         comparator_derive_canary: false,
         warm_placement_canary: false,
+        pair_readers_prestage_canary: false,
         modules: None,
     };
     let a = pipeline::run_pair(&ctx, &spec).await.unwrap().attestation;
@@ -2128,6 +2397,35 @@ fn in_and_out(dir: &Path) -> Command {
     }
 }
 
+#[tokio::test]
+async fn reader_preparation_preserves_typed_room_refusal() {
+    let (_root, cluster, _, exec, dir) = room_executor(RoomCluster {
+        refuse_jobs: Some("-in"),
+        ..Default::default()
+    });
+    for path in ["exports", "scratch", "comparator"] {
+        std::fs::create_dir_all(dir.join(path)).unwrap();
+    }
+    std::fs::write(dir.join("scratch/kernel.json"), b"{}").unwrap();
+    std::fs::write(dir.join("comparator/comparator.json"), b"{}").unwrap();
+    let mut cmd = step_in(&dir, &["exports", "scratch"], &[], Some(2 << 30));
+    cmd.prestage = Some(Prestage::PairExportReaders);
+    let (log, _) = tokio::sync::mpsc::channel(8);
+    let error = exec.run(cmd, log).await.unwrap_err();
+    assert!(crate::room::no_room(&error).is_some());
+    let timing = qed_verify::telemetry::KubernetesTimingError::timing(&error).unwrap();
+    let [phase] = timing.attempts[0].staging.as_slice() else {
+        panic!("refusal occurred in reader prep")
+    };
+    assert_eq!(phase.phase, StagingPhase::ReaderPrestage);
+    let collector = phase.collector.as_ref().unwrap();
+    assert_eq!(collector.job_exit_code, None);
+    assert_eq!(collector.api_wait_elapsed_ms, None);
+    let jobs = cluster.jobs.lock().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].ends_with("-in"));
+}
+
 /// A run the cluster has no room for ends with the refusal itself, never with a step fault that
 /// would count as an attempt: whether the quota refuses its volume or the Job that copies a step's
 /// outputs back.
@@ -2163,6 +2461,17 @@ async fn a_step_the_cluster_has_no_room_for_ends_with_the_refusal() {
         crate::room::no_room(&e).is_some_and(|n| n.why.ends_with("-0001-out")),
         "{e:#}"
     );
+    let timing = KubernetesTimingError::timing(&e).unwrap();
+    let [input, output] = timing.attempts[0].staging.as_slice() else {
+        panic!("expected the attempted input and output phases");
+    };
+    assert_eq!(input.phase, StagingPhase::In);
+    assert_eq!(output.phase, StagingPhase::Out);
+    let refused = output.collector.as_ref().unwrap();
+    assert_eq!(refused.job_exit_code, None);
+    assert_eq!(refused.job_timed_out, None);
+    assert_eq!(refused.api_wait_elapsed_ms, None);
+    assert_eq!(refused.pod_timing, None);
     let jobs = cluster.jobs.lock().unwrap();
     let kinds: Vec<&str> = jobs.iter().map(|j| j.rsplit('-').next().unwrap()).collect();
     assert_eq!(kinds, ["in", "step", "out"]);

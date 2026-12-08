@@ -14,6 +14,7 @@ mod prestage;
 mod replay_memory;
 pub mod spec;
 mod stage_codec;
+mod stage_timing;
 pub mod staging;
 mod timing;
 mod warm_placement;
@@ -30,11 +31,12 @@ use qed_verify::local::{self, Command, LOG_QUEUE_CHUNKS, Outcome, Prestage, Stag
 use qed_verify::pipeline::Executor;
 use qed_verify::telemetry::{
     CanaryDisposition, KubernetesAttemptTiming, KubernetesStepTiming, KubernetesTimingError,
-    ReplayMemoryCanaryTiming, StageArchiveSize, WarmPlacementTiming,
+    ReplayMemoryCanaryTiming, StageArchiveSize, StagingPhase, WarmPlacementTiming,
 };
 use qed_verify::transfer::{self, Item, Limits};
 use qed_verify::wire::{self, Codec};
 use sha2::{Digest, Sha256};
+use stage_timing::StageMeasurement;
 use tokio::sync::mpsc::{Sender, channel};
 
 pub use cluster::{Cluster, KubeCluster, Labelled, Quota, Ran, RunPod};
@@ -62,9 +64,9 @@ struct Run {
     volume: tokio::sync::Mutex<RunVolume>,
     /// One copy onto the volume at a time, so that two steps never copy the same file there.
     copying_in: tokio::sync::Mutex<()>,
-    /// True once the initial pair batch has copied or found its preconditions did not hold.
-    /// Held before normal step path claims, to ensure neither step blocks the batch's claims.
-    prestage_checked: tokio::sync::Mutex<bool>,
+    /// Each optional pair batch is checked once, before normal step path claims so no reader
+    /// holds a conflicting claim while waiting for preparation. Initial and reader batches differ.
+    prestage_checked: tokio::sync::Mutex<HashSet<Prestage>>,
     steps: places::Steps,
     placement: places::Placement,
 }
@@ -280,7 +282,7 @@ impl KubeExecutor {
                 first_warm_observed: false,
             }),
             copying_in: tokio::sync::Mutex::new(()),
-            prestage_checked: tokio::sync::Mutex::new(false),
+            prestage_checked: tokio::sync::Mutex::new(HashSet::new()),
             steps: places::Steps::new(spec::memory_bytes(&self.settings.run_memory)?),
             placement: places::Placement::default(),
         });
@@ -495,6 +497,7 @@ impl KubeExecutor {
         plan: &Plan,
         placement: (places::Place, places::Entered<'_>),
         warm_evidence: &mut Option<WarmPlacementTiming>,
+        measurement: &mut StageMeasurement,
     ) -> anyhow::Result<Result<(), String>> {
         let (place, _live) = placement;
         let bytes = serde_json::to_vec(plan)?;
@@ -534,7 +537,9 @@ impl KubeExecutor {
                 tail.extend(&chunk[chunk.len() - keep..]);
             }
         };
+        let started = Instant::now();
         let (outcome, ()) = tokio::join!(run, drain);
+        measurement.collected(started, outcome.as_ref().ok());
         let o = outcome?;
         if o.exit_code == Some(0) && !o.timed_out {
             return Ok(Ok(()));
@@ -577,45 +582,62 @@ impl KubeExecutor {
         }
     }
 
-    /// Prepare both initial pair steps once, before either takes its own path claims. All four
-    /// roots are fixed by the trusted pipeline; no mount or claim persists from this batch after
-    /// its transfer. Each step still compares its own mounts with the volume before running.
+    /// Prepare a fixed pair batch before either step takes its own path claims. No mount or claim
+    /// persists from the batch. Each step still compares its own mounts before running.
     async fn prestage(
         &self,
         dir: &Path,
         run: &Run,
         preparation: Prestage,
         warm_evidence: &mut Option<WarmPlacementTiming>,
+        measurement: &mut StageMeasurement,
     ) -> anyhow::Result<Result<Option<StageArchiveSize>, String>> {
+        let start = Instant::now();
         let mut checked = run.prestage_checked.lock().await;
-        if *checked {
+        measurement.copy_wait(start);
+        if checked.contains(&preparation) {
             return Ok(Ok(None));
         }
-        let (reads, fresh_dirs) = match preparation {
+        let (reads, fresh_dirs): (&[&str], &[&str]) = match preparation {
             Prestage::PairStart => (
-                ["sealed/challenge", "in/solution"],
-                ["build/solution", "exports/describe-challenge"],
+                &["sealed/challenge", "in/solution"],
+                &["build/solution", "exports/describe-challenge"],
             ),
+            // Both readers already require one of these roots. Exports are checked and copied
+            // by each ordinary step, as before. No new paths become visible in either pod.
+            Prestage::PairExportReaders => (prestage::READER_ROOTS, &[]),
         };
-        let reads: Vec<String> = reads.into_iter().map(String::from).collect();
-        let fresh_dirs: Vec<String> = fresh_dirs.into_iter().map(String::from).collect();
+        let reads: Vec<String> = reads.iter().copied().map(String::from).collect();
+        let fresh_dirs: Vec<String> = fresh_dirs.iter().copied().map(String::from).collect();
         let paths: Vec<String> = reads.iter().chain(&fresh_dirs).cloned().collect();
         for path in &paths {
             transfer::check_rel(path)?;
         }
         // Read claims keep other steps from writing the inputs, and write claims keep any step
         // from using the prospective output directories while the batch prepares them.
+        let start = Instant::now();
         let claimed = run.steps.claim(reads, fresh_dirs.clone()).await;
+        measurement.copy_wait(start);
         let seq = {
             let mut vol = run.volume.lock().await;
             vol.seq += 1;
             vol.seq
         };
         let result = self
-            .stage_in(dir, run, &claimed, seq, &paths, &fresh_dirs, warm_evidence)
+            .stage_in(
+                dir,
+                run,
+                &claimed,
+                seq,
+                &paths,
+                &fresh_dirs,
+                preparation == Prestage::PairExportReaders,
+                warm_evidence,
+                measurement,
+            )
             .await?;
         if result.is_ok() {
-            *checked = true;
+            checked.insert(preparation);
         }
         Ok(result)
     }
@@ -633,14 +655,23 @@ impl KubeExecutor {
         seq: u32,
         paths: &[String],
         fresh_dirs: &[String],
+        reader_batch: bool,
         warm_evidence: &mut Option<WarmPlacementTiming>,
+        measurement: &mut StageMeasurement,
     ) -> anyhow::Result<Result<Option<StageArchiveSize>, String>> {
         let (_turn, send, removed) = loop {
             let released = run.steps.released();
             tokio::pin!(released);
             released.as_mut().enable();
+            let start = Instant::now();
             let turn = run.copying_in.lock().await;
-            let Some(now) = prestage::snapshot(dir, paths, fresh_dirs)? else {
+            measurement.copy_wait(start);
+            let snapshot = if reader_batch {
+                prestage::reader_snapshot(dir, paths)
+            } else {
+                prestage::snapshot(dir, paths, fresh_dirs)?
+            };
+            let Some(now) = snapshot else {
                 return Ok(Ok(None));
             };
             let (send, removed) = {
@@ -655,7 +686,9 @@ impl KubeExecutor {
                 break (turn, send, removed);
             }
             drop(turn);
+            let start = Instant::now();
             released.await;
+            measurement.copy_wait(start);
         };
         if send.is_empty() && removed.is_empty() {
             return Ok(Ok(None));
@@ -686,7 +719,9 @@ impl KubeExecutor {
         self.staging.put_file(&key, local.path()).await?;
         drop(local);
         // All URLs in the plan must have their full validity when the Job is submitted.
+        let start = Instant::now();
         let placement = run.placement.enter().await;
+        measurement.placement_wait(start);
         let plan = Plan::In {
             archive_url: self
                 .staging
@@ -703,7 +738,7 @@ impl KubeExecutor {
             },
         };
         let r = self
-            .collect(run, &name, &plan, placement, warm_evidence)
+            .collect(run, &name, &plan, placement, warm_evidence, measurement)
             .await?;
         if r.is_ok() {
             let mut vol = run.volume.lock().await;
@@ -735,6 +770,7 @@ impl KubeExecutor {
         place: Vec<(String, String)>,
         max_file_bytes: u64,
         warm_evidence: &mut Option<WarmPlacementTiming>,
+        measurement: &mut StageMeasurement,
     ) -> anyhow::Result<Result<StageArchiveSize, String>> {
         let name = format!("qed-{}-{seq:04}-out", short(&run.id));
         let chunks = self
@@ -743,7 +779,9 @@ impl KubeExecutor {
             .div_ceil(self.settings.chunk_bytes)
             + 1;
         // Placement can wait for another Job's node. Only sign after that wait.
+        let start = Instant::now();
         let placement = run.placement.enter().await;
+        measurement.placement_wait(start);
         let mut chunk_urls = Vec::new();
         for i in 0..chunks {
             chunk_urls.push(
@@ -776,7 +814,7 @@ impl KubeExecutor {
                 .any(|p| k == p || k.starts_with(&format!("{p}/")))
         });
         if let Err(e) = self
-            .collect(run, &name, &plan, placement, warm_evidence)
+            .collect(run, &name, &plan, placement, warm_evidence, measurement)
             .await?
         {
             return Ok(Err(e));
@@ -969,16 +1007,44 @@ impl KubeExecutor {
         let _memory = run.steps.memory(memory).await;
         timing.memory_wait_ms = Some(elapsed_ms(start));
         if let Some(preparation) = cmd.prestage {
-            let start = Instant::now();
+            if preparation == Prestage::PairExportReaders {
+                anyhow::ensure!(
+                    cmd.stage == Stage::Replay
+                        && writes.is_empty()
+                        && !cmd.network
+                        && !cmd.replay_memory_canary
+                        && cmd.replay_retry_deadline.is_none()
+                        && rels.len() == 2
+                        && rels.iter().any(|p| p == "exports")
+                        && rels.iter().any(|p| p == "scratch" || p == "comparator"),
+                    "pair reader preparation requires an ordinary read-only reader"
+                );
+            }
+            let mut measurement = StageMeasurement::new(match preparation {
+                Prestage::PairStart => StagingPhase::Prestage,
+                Prestage::PairExportReaders => StagingPhase::ReaderPrestage,
+            });
             let prepared = self
-                .prestage(&dir, &run, preparation, &mut timing.first_warm_placement)
+                .prestage(
+                    &dir,
+                    &run,
+                    preparation,
+                    &mut timing.first_warm_placement,
+                    &mut measurement,
+                )
                 .await;
-            timing.stage_in_elapsed_ms = Some(elapsed_ms(start));
+            let phase = measurement.finish();
+            timing.stage_in_elapsed_ms = Some(phase.elapsed_ms);
+            timing.staging.push(phase);
             match prepared? {
                 Ok(size) => timing.add_stage_in_archive(size),
                 Err(why) => {
                     return Ok(fault(format!(
-                        "the pair's initial files could not be copied to its volume: {why}"
+                        "{} could not be copied to its volume: {why}",
+                        match preparation {
+                            Prestage::PairStart => "the pair's initial files",
+                            Prestage::PairExportReaders => "the pair's reader inputs",
+                        }
                     )));
                 }
             }
@@ -991,7 +1057,7 @@ impl KubeExecutor {
             vol.seq += 1;
             vol.seq
         };
-        let start = Instant::now();
+        let mut measurement = StageMeasurement::new(StagingPhase::In);
         let staged = self
             .stage_in(
                 &dir,
@@ -1000,15 +1066,19 @@ impl KubeExecutor {
                 seq,
                 &rels,
                 &[],
+                false,
                 &mut timing.first_warm_placement,
+                &mut measurement,
             )
             .await;
+        let phase = measurement.finish();
         timing.stage_in_elapsed_ms = Some(
             timing
                 .stage_in_elapsed_ms
                 .unwrap_or(0)
-                .saturating_add(elapsed_ms(start)),
+                .saturating_add(phase.elapsed_ms),
         );
+        timing.staging.push(phase);
         match staged? {
             Ok(size) => timing.add_stage_in_archive(size),
             Err(why) => {
@@ -1048,7 +1118,7 @@ impl KubeExecutor {
         if writes.is_empty() || outcome.timed_out || outcome.sandbox_error.is_some() {
             return Ok(outcome);
         }
-        let start = Instant::now();
+        let mut measurement = StageMeasurement::new(StagingPhase::Out);
         let staged = self
             .stage_out(
                 &dir,
@@ -1058,9 +1128,12 @@ impl KubeExecutor {
                 place,
                 cmd.max_file_bytes,
                 &mut timing.first_warm_placement,
+                &mut measurement,
             )
             .await;
-        timing.stage_out_elapsed_ms = Some(elapsed_ms(start));
+        let phase = measurement.finish();
+        timing.stage_out_elapsed_ms = Some(phase.elapsed_ms);
+        timing.staging.push(phase);
         match staged {
             Ok(Ok(size)) => {
                 timing.stage_out_archive = Some(size);

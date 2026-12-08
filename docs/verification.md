@@ -407,6 +407,23 @@ Pod, the log-follow interval (which includes running time), and polling after lo
 terminal status or the deadline. These are monotonic worker measurements, within the existing
 API wait; they are not extra time to add to it. No guest log supplies these timings.
 
+Each new attempt also records an ordered `staging` list of at most three phases:
+`prestage` (initial pair preparation) or `reader_prestage` (advisory reader preparation, ADR 0037),
+then `in` (the step's own copy-in), and `out` (copy-back) when needed.
+A phase appears when it was attempted, even if it was a no-op or returned an error. Its
+`elapsed_ms` covers the whole phase. `copy_wait_ms` measures waiting for the input-copy lock,
+earlier readers of changed paths, and the preparation lock and claims during shared preparation. `placement_wait_ms` measures waiting for the node of the run's live
+Pods before collector submission. A phase with no collector Job operation has a null
+`collector` field. Otherwise the collector records its start offset within the phase,
+the inclusive Job operation duration, and the same API wall, container wall, Pod timing,
+exit, signal, timeout and memory status as a main step. These values come from the already
+read API data. The collector also records whether the adapter reported a sandbox fault.
+A typed cluster error retains the Job operation interval and leaves unavailable status
+fields null. The phase may still fail after a successful collector, during download or
+validation. The offsets and durations distinguish worker time before and after the Job
+operation from the Job interval; lock, placement, API and Pod intervals are included in
+these durations, not extra time. Parallel steps' staging intervals can overlap.
+
 The Kubernetes API does not supply a trusted sample of
 CPU time or peak cgroup memory, which remain null in the timing output. The legacy top-level
 CPU and peak memory fields remain zero for compatibility; they are not measurements. The
@@ -470,7 +487,7 @@ length named in the plan. A receiver verifies both byte streams before unpacking
 the unchanged archive and path checks. When completed, staging records `stage_in_archive` or
 `stage_out_archive` in that step attempt's timing evidence. They identify `codec`, `raw_bytes`
 and `wire_bytes`, excluding plan and index bytes and retransmissions. Input sizes sum copies
-completed by the attempt, including the initial pair batch if this attempt ran it. Another
+completed by the attempt, including a shared pair batch if this attempt ran it. Another
 step waiting for that batch records no bytes for the same copy. Missing fields are not
 measurements. Keep raw as the default pending actual production measurements. The optional gzip
 staging trial requires the exact shared replay canary (ADR 0034). The worker fixes its codec for

@@ -1,4 +1,4 @@
-//! Preconditions for batching the first two steps of a pair run.
+//! Preconditions for the fixed pair staging batches.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -39,6 +39,30 @@ pub(super) fn snapshot(
     Ok(Some(now))
 }
 
+pub(super) const READER_ROOTS: &[&str] = &["scratch", "comparator"];
+
+/// Optional reader preparation may copy only completed ordinary input trees. If either root is
+/// missing or cannot be scanned as expected, the normal step-local copies keep their checks.
+pub(super) fn reader_snapshot(root: &Path, paths: &[String]) -> Option<BTreeMap<String, Item>> {
+    if !paths
+        .iter()
+        .map(String::as_str)
+        .eq(READER_ROOTS.iter().copied())
+    {
+        return None;
+    }
+    let now = transfer::scan(root, paths).ok()?;
+    (paths.iter().all(|path| now.get(path) == Some(&Item::Dir))
+        && matches!(
+            now.get("comparator/comparator.json"),
+            Some(Item::File { .. })
+        )
+        && now
+            .values()
+            .all(|item| matches!(item, Item::Dir | Item::File { .. })))
+    .then_some(now)
+}
+
 /// The batch must never copy a step's existing outputs, even if a later trusted caller would
 /// normally stage those outputs. Allow only fresh, empty directories. Run this against the
 /// very snapshot that would become the archive, while the batch holds the path claims and the
@@ -64,6 +88,25 @@ mod tests {
     use super::*;
     use qed_verify::transfer::{self, Limits};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn reader_batch_snapshots_only_prepared_roots_or_defers_to_ordinary_staging() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("scratch")).unwrap();
+        std::fs::write(root.path().join("scratch/kernel.json"), "{}").unwrap();
+        let paths = vec!["scratch".to_string(), "comparator".to_string()];
+        assert!(reader_snapshot(root.path(), &paths).is_none());
+        std::fs::create_dir_all(root.path().join("comparator/tmp")).unwrap();
+        std::fs::write(root.path().join("comparator/comparator.json"), "{}").unwrap();
+        std::fs::create_dir(root.path().join("exports")).unwrap();
+        std::fs::write(root.path().join("exports/solution.ndjson"), "export").unwrap();
+        let snap = reader_snapshot(root.path(), &paths).unwrap();
+        assert!(reader_snapshot(root.path(), &["exports".to_string()]).is_none());
+        assert!(snap.contains_key("scratch/kernel.json"));
+        assert!(snap.contains_key("comparator/comparator.json"));
+        assert!(snap.contains_key("comparator/tmp"));
+        assert!(!snap.keys().any(|p| p.starts_with("exports")));
+    }
 
     #[test]
     fn only_fresh_empty_directories_can_be_prepared() {

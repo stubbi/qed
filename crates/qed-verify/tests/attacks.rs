@@ -153,6 +153,7 @@ fn attempt_at_once(
         stage_codec_canary: false,
         comparator_derive_canary: false,
         warm_placement_canary: false,
+        pair_readers_prestage_canary: false,
         modules: None,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -943,6 +944,7 @@ fn attempt_project_at(
         stage_codec_canary: false,
         comparator_derive_canary: false,
         warm_placement_canary: false,
+        pair_readers_prestage_canary: false,
         modules: None,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();

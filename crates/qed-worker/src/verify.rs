@@ -329,6 +329,8 @@ async fn run_created(
             && app.config.allows_comparator_derive_canary(env, spec),
         warm_placement_canary: app.kube.is_some()
             && app.config.allows_warm_placement_canary(env, spec),
+        pair_readers_prestage_canary: app.kube.is_some()
+            && app.config.allows_pair_readers_prestage_canary(env, spec),
         modules: module_registry
             .as_ref()
             .filter(|_| !rechecks)
