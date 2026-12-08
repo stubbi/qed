@@ -6,6 +6,7 @@
 
 pub mod accounts;
 pub mod backup;
+pub mod dependency_base_capture;
 pub mod dependency_evidence;
 pub mod discussions;
 pub mod follows;
