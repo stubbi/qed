@@ -1,0 +1,66 @@
+name: Collector wire qualification
+
+on:
+  pull_request:
+    paths:
+      - scripts/bench/collector-wire/**
+      - .github/workflows/collector-wire.yaml
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  collector-wire:
+    if: github.repository == 'stubbi/qed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Measure exact collector source with disk-backed mock under gVisor
+        id: qualification
+        timeout-minutes: 165
+        run: bash scripts/bench/collector-wire/hosted-ci.sh
+
+      - name: Summarize observed collector transfers
+        if: ${{ always() }}
+        env:
+          QUALIFICATION_OUTCOME: ${{ steps.qualification.outcome }}
+        run: |
+          report="$RUNNER_TEMP/collector-wire"
+          mkdir -p "$report"
+          {
+            printf '## Collector wire qualification\n\n'
+            printf 'Exact b199 collector library with a disk-backed Http mock, not the signed collect CLI or HTTPS transport. 512 MiB, no swap, hosted runsc; 0.25 and 2 CPU enforced caps.\n\n'
+            if [[ -s "$report/results/cases.json" ]]; then
+              printf '| Case | Raw bytes | Wire bytes | Chunks | Out | In | Extracted equal |\n| --- | ---: | ---: | ---: | --- | --- | --- |\n'
+              jq -r '.[] | "| \(.case) | \(.raw.size // "n/a") | \(.wire.size // "n/a") | \(.chunks // "n/a") | \(.out_successful) | \(if .in_attempted then .in_successful else "not attempted" end) | \(.extracted_equal // false) |"' "$report/results/cases.json"
+              printf '\n| Attempt | Process wall (s) | Cgroup peak (bytes) | Exact peak | OOM killed | Exit | Passed |\n| --- | ---: | ---: | --- | --- | --- | --- |\n'
+              for attempt in "$report"/results/*cpu*/*/attempt.json; do
+                [[ -f "$attempt" ]] || continue
+                name="${attempt#"$report/results/"}"
+                jq -r --arg name "$name" '"| \($name) | \(.process.wall_s // "n/a") | \(.cgroup.memory_peak_bytes // "n/a") | \(.cgroup_peak_complete // false) | \(.docker_oom_killed // false) | \(.exit // "n/a") | \(.successful) |"' "$attempt"
+              done
+            else
+              printf 'No completed case; see partial build and transfer evidence.\n'
+            fi
+            printf '\nQualification outcome: %s. Raw evidence: collector-wire artifact.\n' "$QUALIFICATION_OUTCOME"
+          } | tee "$report/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: collector-wire
+          path: ${{ runner.temp }}/collector-wire
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 3
