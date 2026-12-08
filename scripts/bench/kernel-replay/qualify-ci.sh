@@ -72,9 +72,16 @@ scope=(--certificate-oidc-issuer "$issuer" --certificate-github-workflow-reposit
 # Reuse the checked release and SHA-512 already in the gVisor benchmark.
 # This modifies only the disposable runner. No workload container is privileged.
 export GVI_WORK="$RUNNER_TEMP/qed-gvisor"
-PYTHONPATH=scripts/bench/gvisor-imports python3 -c 'from setup import runsc; runsc()'
-sudo install -m 0755 "$GVI_WORK/runsc/runsc" /usr/local/bin/runsc
-runsc --version > "$report/runsc-version.txt"
+[[ ! -e "$GVI_WORK" ]] # The hosted runner must use a freshly checked archive.
+# runsc in this release requires its sibling gvisor-bin executables. Install
+# the complete checked bundle into an accessible, root-owned directory.
+runtime="$(PYTHONPATH=scripts/bench/gvisor-imports python3 -c '
+from pathlib import Path
+from setup import install_runsc_tree, runsc
+print(install_runsc_tree(runsc(), Path("/usr/local/lib/qed-qualification-gvisor"),
+                         ("sudo", "install")))
+')"
+"$runtime" --version > "$report/runsc-version.txt"
 conf="$(mktemp)"
 if sudo test -f /etc/docker/daemon.json; then
   # Read the daemon configuration as root into a user-owned temporary file.
@@ -83,7 +90,8 @@ if sudo test -f /etc/docker/daemon.json; then
 else
   printf '{}\n' > "$conf"
 fi
-jq '.runtimes.runsc = {"path":"/usr/local/bin/runsc","runtimeArgs":["--platform=systrap"]}' \
+jq --arg executable "$runtime" \
+  '.runtimes.runsc = {"path":$executable,"runtimeArgs":["--platform=systrap"]}' \
   "$conf" > "$conf.new"
 sudo install -m 0644 "$conf.new" /etc/docker/daemon.json
 rm -f "$conf" "$conf.new"
