@@ -1,0 +1,6 @@
+name = "inventory-fixture"
+version = "0.1.0"
+defaultTargets = ["Inventory"]
+
+[[lean_lib]]
+name = "Inventory"
