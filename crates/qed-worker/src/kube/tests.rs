@@ -1042,15 +1042,20 @@ async fn initial_pair_steps_share_one_input_copy_in_either_order() {
     }
 }
 
-/// Reader preparation is independent of the initial batch. It copies only the two prepared
-/// roots, once, with the existing wire checks. Each reader still has its isolated mount list.
+/// Reader preparation is independent of the initial batch and polling policy. It copies the
+/// prepared files and common parent metadata once, with the existing wire checks. Each reader
+/// still has its isolated mount list.
 #[tokio::test]
 async fn pair_export_readers_share_one_config_copy_in_either_order() {
-    for (codec, comparator_first) in [
-        (Codec::Raw, false),
-        (Codec::Raw, true),
-        (Codec::Gzip1, false),
-        (Codec::Gzip1, true),
+    for (codec, comparator_first, fast_poll) in [
+        (Codec::Raw, false, false),
+        (Codec::Raw, true, false),
+        (Codec::Gzip1, false, false),
+        (Codec::Gzip1, true, false),
+        (Codec::Raw, false, true),
+        (Codec::Raw, true, true),
+        (Codec::Gzip1, false, true),
+        (Codec::Gzip1, true, true),
     ] {
         let cluster = Arc::new(HoldingCluster::new(
             Duration::from_millis(30),
@@ -1070,7 +1075,9 @@ async fn pair_export_readers_share_one_config_copy_in_either_order() {
         ] {
             std::fs::create_dir_all(dir.join(path)).unwrap();
         }
-        let volume = exec.volume_of(&dir, codec, false, false).await.unwrap();
+        let fast = exec.fast_terminal_poll();
+        let executor: &dyn Executor = if fast_poll { &fast } else { &exec };
+        let volume = exec.volume_of(&dir, codec, false, fast_poll).await.unwrap();
         assert!(
             exec.prestage(
                 &dir,
@@ -1104,7 +1111,7 @@ async fn pair_export_readers_share_one_config_copy_in_either_order() {
             Some(2 << 30),
         );
         seed.stage_codec_canary = codec == Codec::Gzip1;
-        assert!(run(&exec, seed).await.0.ok());
+        assert!(run(executor, seed).await.0.ok());
         {
             let known = volume.volume.lock().await;
             assert!(!known.on_volume.contains_key("exports"));
@@ -1130,9 +1137,9 @@ async fn pair_export_readers_share_one_config_copy_in_either_order() {
         cmp.stage_codec_canary = kernel.stage_codec_canary;
         cmp.prestage = kernel.prestage;
         let (a, b) = if comparator_first {
-            tokio::join!(run(&exec, cmp), run(&exec, kernel))
+            tokio::join!(run(executor, cmp), run(executor, kernel))
         } else {
-            tokio::join!(run(&exec, kernel), run(&exec, cmp))
+            tokio::join!(run(executor, kernel), run(executor, cmp))
         };
         assert!(a.0.ok() && b.0.ok());
         let attempts = [&a.0, &b.0].map(|o| &o.kubernetes_timing.as_ref().unwrap().attempts[0]);
@@ -1207,6 +1214,14 @@ async fn pair_export_readers_share_one_config_copy_in_either_order() {
                 "scratch",
                 "scratch/kernel.json"
             ]
+        );
+        assert!(
+            cluster
+                .jobs
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|job| job.fast_terminal_poll == fast_poll)
         );
         for step in cluster.jobs("step").iter().skip(1) {
             let c = &step.job["spec"]["template"]["spec"]["containers"][0];
