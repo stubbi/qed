@@ -26,7 +26,7 @@ pub const VOLUME_MOUNT: &str = "/volume";
 /// volume (`.qed/steps/<n>`), and nothing else of the volume it does not mount.
 pub const STEP_OUT: &str = "/qed-step";
 
-const MIN_POD_DEADLINE: Duration = Duration::from_secs(60);
+pub(super) const MIN_POD_DEADLINE: Duration = Duration::from_secs(60);
 /// How much longer a Job may live than its pod: the time to find a node and pull the image.
 pub(super) const JOB_STARTUP_MARGIN: Duration = Duration::from_secs(600);
 /// What a `collect` Job's container requests, and limits for memory.

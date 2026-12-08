@@ -20,6 +20,8 @@ pub(super) struct Replay {
     pub outcome: anyhow::Result<Outcome>,
     pub evidence: Option<Value>,
     pub retried: bool,
+    /// Resource use to retain if the second executor invocation returns an error.
+    pub prior_usage: Outcome,
 }
 
 fn attempt(outcome: &Outcome) -> Value {
@@ -45,6 +47,7 @@ pub(super) async fn run(
         outcome,
         evidence: None,
         retried: false,
+        prior_usage: Outcome::default(),
     };
     let Some(fallback) = fallback else {
         return plain(executor.run(cmd, log).await);
@@ -59,7 +62,8 @@ pub(super) async fn run(
     }
 
     // The second attempt shares the first attempt's budget. Round down to whole seconds, as a
-    // Kubernetes Job's deadline is specified in seconds; never start a zero-deadline Job.
+    // Kubernetes Job's deadline is specified in seconds. Some executors raise short deadlines;
+    // do not retry when the remaining budget is below the executor's enforceable minimum.
     let elapsed = start.elapsed().max(Duration::from_millis(first.wall_ms));
     let remaining = cmd.timeout.saturating_sub(elapsed).as_secs();
     let mut evidence = json!({
@@ -68,12 +72,15 @@ pub(super) async fn run(
         "timeout_remaining_secs": remaining,
         "second": null,
     });
-    if remaining == 0 {
-        evidence["skipped_reason"] = json!("no step time remains");
+    let minimum = executor.minimum_step_timeout();
+    if remaining == 0 || Duration::from_secs(remaining) < minimum {
+        evidence["skipped_reason"] = json!("insufficient enforceable step time remains");
+        evidence["minimum_timeout_secs"] = json!(minimum.as_secs());
         return Replay {
             outcome: Ok(first),
             evidence: Some(evidence),
             retried: false,
+            prior_usage: Outcome::default(),
         };
     }
 
@@ -119,6 +126,7 @@ pub(super) async fn run(
         outcome,
         evidence: Some(evidence),
         retried: true,
+        prior_usage: first,
     }
 }
 
@@ -135,6 +143,7 @@ mod tests {
     struct Fake {
         outcomes: Mutex<VecDeque<Outcome>>,
         commands: Mutex<Vec<Command>>,
+        minimum: Duration,
     }
 
     #[async_trait]
@@ -146,6 +155,10 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .ok_or_else(|| anyhow::anyhow!("unexpected attempt"))
+        }
+
+        fn minimum_step_timeout(&self) -> Duration {
+            self.minimum
         }
 
         fn sandbox(&self) -> String {
@@ -183,9 +196,18 @@ mod tests {
     }
 
     async fn execute(outcomes: Vec<Outcome>, capable: bool) -> (Replay, Vec<Command>) {
+        execute_with_minimum(outcomes, capable, Duration::ZERO).await
+    }
+
+    async fn execute_with_minimum(
+        outcomes: Vec<Outcome>,
+        capable: bool,
+        minimum: Duration,
+    ) -> (Replay, Vec<Command>) {
         let fake = Fake {
             outcomes: Mutex::new(outcomes.into()),
             commands: Mutex::new(vec![]),
+            minimum,
         };
         let command = Command {
             argv: vec!["kernel".into(), "One".into(), "Two".into()],
@@ -267,11 +289,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_must_fit_the_executors_actual_minimum_deadline() {
+        let (run, commands) =
+            execute_with_minimum(vec![oom(3000)], true, Duration::from_secs(8)).await;
+        assert_eq!(commands.len(), 1);
+        assert!(!run.retried);
+        assert_eq!(run.outcome.unwrap(), oom(3000));
+        let evidence = run.evidence.unwrap();
+        assert_eq!(evidence["timeout_remaining_secs"], 7);
+        assert_eq!(evidence["minimum_timeout_secs"], 8);
+    }
+
+    #[tokio::test]
     async fn a_refused_second_attempt_is_not_replaced_by_the_first_outcome() {
         let (run, commands) = execute(vec![oom(3000)], true).await;
         assert_eq!(commands.len(), 2);
         assert!(run.outcome.is_err());
         assert!(run.retried);
+        assert_eq!(run.prior_usage.wall_ms, 3000);
+        assert_eq!(run.prior_usage.cpu_ms, 1200);
+        assert_eq!(run.prior_usage.peak_memory_bytes, 10 << 30);
         assert_eq!(run.evidence.unwrap()["second"], Value::Null);
     }
 }

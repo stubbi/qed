@@ -129,8 +129,8 @@ every module into that one environment. The questions it raises, and the answers
   lean4lean still refuses a module with none that does not declare the quotient (case `QedP0`). A
   module file that is missing or unreadable still fails the step.
 
-No case was found in which the shared import gives a module another environment. The current
-shared replay does not fall back to a process per module on a resource fault. What changes:
+No case was found in which the shared import gives a module another environment. A resource
+fault in a shared replay can trigger the bounded per-module fallback below. What changes:
 
 - **Memory.** A process keeps every file it read. If a pair's solution imports all its challenge
   modules, the union of their import closures is the solution's closure. That is not a requirement
@@ -211,7 +211,9 @@ module replays fit but whose combined replay would exhaust memory.
 
 On an executor-reported memory-limit fault, the capable module kernel runs the whole ordered
 module list again, one process per module, using the same binary, sealed files, read-only
-mounts and memory limit. It retries once only when time remains in the original step budget.
+mounts and memory limit. It retries once only when enough time remains for the executor to enforce the original
+budget. The Kubernetes executor cannot enforce a pod deadline below 60 seconds; the
+fallback observes that minimum instead of letting the executor extend its remaining time.
 The step holds its graph place until both attempts end. No partial success from the first
 attempt satisfies a check. A kernel rejection, timeout or unrelated fault is final.
 

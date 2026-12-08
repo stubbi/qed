@@ -59,6 +59,10 @@ pub trait Executor: Send + Sync {
     fn steps_at_once(&self) -> usize {
         1
     }
+    /// The smallest deadline this executor can enforce without extending it.
+    fn minimum_step_timeout(&self) -> Duration {
+        Duration::ZERO
+    }
     /// How steps are isolated, for the record.
     fn sandbox(&self) -> String;
     /// The image the steps run in, by digest, or `local:<sha256 of qed-verify>`.
@@ -483,6 +487,7 @@ impl<'a> Recorder<'a> {
             () = persist => capture_run.await,
         };
         let retried = outcome.retried;
+        let prior_usage = outcome.prior_usage;
         if let Some(evidence) = outcome.evidence {
             outputs.insert("shared_module_fallback".into(), evidence);
         }
@@ -529,6 +534,9 @@ impl<'a> Recorder<'a> {
             }
             Err(e) => (
                 Outcome {
+                    wall_ms: prior_usage.wall_ms,
+                    cpu_ms: prior_usage.cpu_ms,
+                    peak_memory_bytes: prior_usage.peak_memory_bytes,
                     log_incomplete: true,
                     log_transport_interrupted: true,
                     ..Outcome::default()

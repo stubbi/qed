@@ -760,6 +760,10 @@ impl Executor for KubeExecutor {
         self.settings.run_steps
     }
 
+    fn minimum_step_timeout(&self) -> Duration {
+        spec::MIN_POD_DEADLINE
+    }
+
     fn sandbox(&self) -> String {
         format!("job:{}", self.settings.runtime_class)
     }
