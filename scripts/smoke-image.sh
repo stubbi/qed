@@ -75,6 +75,26 @@ for k in leanchecker leanchecker-paranoid lean4lean nanoda_bin con-leche con-ron
 done
 test -x /opt/qed-export/v4.33.1/bin/qed-leanchecker
 test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean
+test -x /opt/qed-export/v4.33.1/bin/qed-view-report
+test -x /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report
+# Qualify the exact pinned readers on ordinary, freshly built compiled bytes. No
+# verifier mode or trust decision changes here.
+mkdir -p /tmp/qed-view-smoke/objects /tmp/qed-view-smoke/root
+printf "import Init\ntheorem qedViewSmoke : True := True.intro\n" > /tmp/qed-view-smoke/QedSmokeView.lean
+export LEAN_SYSROOT=/opt/lean/v4.33.1
+export LEAN_PATH=/opt/lean/v4.33.1/lib/lean:/tmp/qed-view-smoke/objects:/tmp/qed-view-smoke/root
+/opt/lean/v4.33.1/bin/lean -R /tmp/qed-view-smoke -o /tmp/qed-view-smoke/objects/QedSmokeView.olean /tmp/qed-view-smoke/QedSmokeView.lean
+/opt/qed-export/v4.33.1/bin/qed-modcheck --root /tmp/qed-view-smoke/root/QedRoot.olean QedSmokeView
+for reader in /opt/qed-export/v4.33.1/bin/qed-view-report /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report; do
+  for target in QedRoot QedSmokeView; do
+    mode=--module
+    [ "$target" != QedRoot ] || mode=--fresh
+    "$reader" "$mode" "$target" --root /opt/lean/v4.33.1/lib/lean --root /tmp/qed-view-smoke/objects --root /tmp/qed-view-smoke/root > /tmp/qed-view-smoke/report.json
+    grep -q "\"ordinary_names_disjoint\":true" /tmp/qed-view-smoke/report.json
+    grep -q "\"ordinary_selected_constants_match\":true" /tmp/qed-view-smoke/report.json
+    grep -q "module-import-observation/v2" /tmp/qed-view-smoke/report.json
+  done
+done
 echo toolchains'
 out="$(confined --tmpfs /tmp --env HOME=/tmp --entrypoint /bin/sh "$ref" -c "$checks")" ||
   fail "the shell, git or a toolchain does not start in $ref: $out"
