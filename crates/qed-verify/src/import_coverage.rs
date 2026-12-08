@@ -951,6 +951,62 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires QED_PLANNED_COVERAGE_SAMPLE exact ordinary pilot fixture"]
+    fn planned_pilot_views_bind_both_full_and_incremental_inputs() {
+        use crate::import_observation::{Root, bind_with, read};
+        let dir = PathBuf::from(std::env::var("QED_PLANNED_COVERAGE_SAMPLE").unwrap());
+        let base_roles = [
+            RootRole::Toolchain,
+            RootRole::Solution,
+            RootRole::Dependency,
+            RootRole::Synthetic,
+        ];
+        let trial_roles = [
+            RootRole::Dependency,
+            RootRole::Toolchain,
+            RootRole::Solution,
+            RootRole::Challenge,
+        ];
+        for observer in [Observer::Lean, Observer::Lean4Lean] {
+            let prefix = if observer == Observer::Lean {
+                "lean"
+            } else {
+                "lean4lean"
+            };
+            let bound = |case: &str, name: &str, mode: Mode, roles: &[RootRole]| {
+                let observation = read(
+                    &dir.join(case)
+                        .join("reports")
+                        .join(format!("{prefix}-{name}.json")),
+                )
+                .unwrap();
+                let roots = observation
+                    .roots
+                    .iter()
+                    .cloned()
+                    .zip(roles)
+                    .map(|(path, role)| Root { path, role: *role })
+                    .collect::<Vec<_>>();
+                assert_eq!(roots.len(), observation.roots.len());
+                bind_with(observation, &roots, mode, name, observer).unwrap()
+            };
+            let base = bound("base", "QedRoot", Mode::Fresh, &base_roles);
+            for name in ["QedRegistryBaseA20261208", "QedRegistryBaseB20261208"] {
+                let calibration = bound("base", name, Mode::Module, &base_roles);
+                check_covered_imports(&base, &calibration, None, observer).unwrap();
+            }
+            for revision in [1, 2] {
+                let case = format!("fresh-{revision}");
+                let target = format!("QedRegistryFresh{revision}20261208");
+                let challenge = bound(&case, &target, Mode::Module, &trial_roles);
+                let solution = bound(&case, "QedSubmission", Mode::Module, &trial_roles);
+                check_covered_imports(&base, &challenge, None, observer).unwrap();
+                check_covered_imports(&base, &solution, Some(&challenge), observer).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn challenge_must_be_fresh_exact_target_and_its_own_imports_covered() {
         let observer = Observer::Lean;
         let (base, _, challenge, solution) = reports(observer);
