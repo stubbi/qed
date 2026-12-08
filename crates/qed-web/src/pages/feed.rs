@@ -18,6 +18,8 @@ use super::{Chrome, Meta, PageResult, html};
 use crate::state::Shared;
 use crate::util;
 
+mod return_path;
+
 /// The days Home looks back.
 const DAYS: i32 = 30;
 /// Results read for one Home page.
@@ -179,7 +181,7 @@ pub async fn post(
     // Only a path on this site, never another host.
     let back = f
         .back
-        .filter(|b| b.starts_with('/') && !b.starts_with("//") && !b.contains('\\'))
+        .filter(|b| return_path::allowed(b, &st.cfg.origin))
         .unwrap_or_else(|| format!("/@{handle}"));
     private(Redirect::to(&back).into_response())
 }

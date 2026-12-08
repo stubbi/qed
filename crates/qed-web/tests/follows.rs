@@ -125,6 +125,36 @@ async fn following_fills_home_and_the_mark_leads_there() {
     )
     .await;
     assert_eq!(away.headers[header::LOCATION], "/@leanprover-community");
+    // Form decoding must not turn a return path into a browser-normalized host.
+    for back in [
+        "%2F%09%2Fevil.example",
+        "%2F%0D%2Fevil.example",
+        "%2F%0A%2Fevil.example",
+        "%2F%5Cevil.example",
+        "%2Fhome%00",
+        "%2Fhome%20next",
+    ] {
+        let response = post(
+            &a,
+            "/follows",
+            &format!("handle=leanprover-community&follow=0&back={back}"),
+            &me,
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::SEE_OTHER, "{back}");
+        assert_eq!(response.headers[header::LOCATION], "/@leanprover-community");
+    }
+    let local = post(
+        &a,
+        "/follows",
+        "handle=leanprover-community&follow=0&back=%2Fexplore%3Fq%3DLean%2520proof%23results",
+        &me,
+    )
+    .await;
+    assert_eq!(
+        local.headers[header::LOCATION],
+        "/explore?q=Lean%20proof#results"
+    );
     assert!(
         get(&a, "/home", &me)
             .await
