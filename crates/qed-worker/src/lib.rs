@@ -9,6 +9,7 @@ pub mod kube;
 pub mod metrics;
 pub mod modules;
 pub mod pisa;
+pub mod private_dependencies;
 pub mod room;
 pub mod signer;
 pub mod sweep;

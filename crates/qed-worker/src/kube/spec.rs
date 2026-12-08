@@ -369,6 +369,7 @@ pub fn run_dir(work_root: &Path, cmd: &Command) -> Option<PathBuf> {
 /// The step's mounts of the run's volume, parents first; a path both read and written is written.
 /// Paths outside the run's directory are the image's own (toolchains, environments).
 pub fn mounts(dir: &Path, cmd: &Command) -> anyhow::Result<Vec<Mount>> {
+    crate::private_dependencies::validate_mounts(dir, cmd)?;
     let mut out: Vec<Mount> = Vec::new();
     for (p, writable) in cmd
         .rw
