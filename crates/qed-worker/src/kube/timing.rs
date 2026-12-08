@@ -69,6 +69,7 @@ impl Observed {
             api_wait_until_non_pending_ms: self.api_wait_until_non_pending_ms,
             log_follow_elapsed_ms: self.log_follow_elapsed_ms,
             terminal_status_poll_elapsed_ms: self.terminal_status_poll_elapsed_ms,
+            strict_dependency_readback: None,
         }
     }
 }

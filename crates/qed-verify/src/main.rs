@@ -438,6 +438,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 replay_retry_deadline: None,
                 stage_codec_canary: false,
                 warm_placement_canary: false,
+                strict_dependency_readback: false,
             };
             let o = qed_verify::local::run(sandbox, &cmd, &mut |b| {
                 eprint!("{}", String::from_utf8_lossy(b))

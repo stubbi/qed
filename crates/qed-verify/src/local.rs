@@ -58,6 +58,8 @@ pub struct Command {
     pub stage_codec_canary: bool,
     /// Trusted exact-pair soft first-placement hint; never a candidate setting.
     pub warm_placement_canary: bool,
+    /// Trusted selected private base/trial only; never a submitted proof option.
+    pub strict_dependency_readback: bool,
 }
 
 /// Fixed sets of files the trusted pipeline can prepare together before independent steps.

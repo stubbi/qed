@@ -923,6 +923,7 @@ impl<'a> Context<'a> {
             replay_retry_deadline: None,
             stage_codec_canary: self.stage_codec_canary,
             warm_placement_canary: self.warm_placement_canary,
+            strict_dependency_readback: false,
         }
     }
 

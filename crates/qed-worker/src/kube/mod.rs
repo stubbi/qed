@@ -19,6 +19,7 @@ pub mod spec;
 mod stage_codec;
 mod stage_timing;
 pub mod staging;
+mod strict_dependency;
 mod terminal_poll;
 mod timing;
 mod warm_placement;
@@ -1263,7 +1264,7 @@ impl KubeExecutor {
         }
         timing.api_wait_elapsed_ms = Some(outcome.wall_ms);
         timing.container_wall_ms = outcome.container_wall_ms;
-        timing.pod_timing = outcome.kubernetes_pod_timing;
+        timing.pod_timing = outcome.kubernetes_pod_timing.clone();
         timing.job_exit_code = outcome.exit_code;
         timing.job_signal = outcome.signal;
         timing.job_timed_out = Some(outcome.timed_out);
