@@ -6,6 +6,8 @@ set -euo pipefail
 [[ $# == 2 ]] || exit 2
 changed="$(git diff --name-only "$1" "$2" -- \
   scripts/bench/kernel-replay/ \
+  scripts/bench/gvisor-imports/hosted-runtime.sh \
+  scripts/bench/gvisor-imports/fd_evidence.py \
   deploy/lean/replay/QedModules.lean \
   deploy/lean/replay/leanchecker.patch \
   deploy/lean/replay/lean4lean.patch)"

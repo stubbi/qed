@@ -18,11 +18,9 @@ library=ghcr.io/stubbi/qed-env@sha256:55057dd838ca4ad97a4743b55655f3c0084e1267a0
 report="${RUNNER_TEMP:?}/kernel-qualification"
 mkdir "$report"
 
-conf=""
 summary() {
   result=$?
   trap - EXIT
-  if [[ -n "$conf" ]]; then rm -f "$conf" "$conf.new"; fi
   # Preserve the failure status, and show the raw evidence even for a fault.
   {
     printf '\n## Shared import replay on a hosted runner\n\n'
@@ -71,38 +69,8 @@ scope=(--certificate-oidc-issuer "$issuer" --certificate-github-workflow-reposit
 "$cosign" verify "${scope[@]}" --certificate-identity "$identity/library-images.yaml@refs/heads/main" \
   --certificate-github-workflow-sha "$library_commit" "$library" > "$report/library-signature.json"
 
-# Reuse the checked release and SHA-512 already in the gVisor benchmark.
-# This modifies only the disposable runner. No workload container is privileged.
-export GVI_WORK="$RUNNER_TEMP/qed-gvisor"
-[[ ! -e "$GVI_WORK" ]] # The hosted runner must use a freshly checked archive.
-# runsc in this release requires its sibling gvisor-bin executables. Install
-# the complete checked bundle into an accessible, root-owned directory.
-runtime="$(PYTHONPATH=scripts/bench/gvisor-imports python3 -c '
-from pathlib import Path
-from setup import install_runsc_tree, runsc
-print(install_runsc_tree(runsc(), Path("/usr/local/lib/qed-qualification-gvisor"),
-                         ("sudo", "install")))
-')"
-"$runtime" --version > "$report/runsc-version.txt"
-conf="$(mktemp)"
-if sudo test -f /etc/docker/daemon.json; then
-  # Read the daemon configuration as root into a user-owned temporary file.
-  # shellcheck disable=SC2024
-  sudo cat /etc/docker/daemon.json > "$conf"
-else
-  printf '{}\n' > "$conf"
-fi
-jq --arg executable "$runtime" \
-  '.runtimes.runsc = {"path":$executable,"runtimeArgs":["--platform=systrap"]}' \
-  "$conf" > "$conf.new"
-sudo install -m 0644 "$conf.new" /etc/docker/daemon.json
-rm -f "$conf" "$conf.new"
-conf=""
-sudo systemctl restart docker
-docker info --format '{{json .Runtimes}}' > "$report/docker-runtimes.json"
-docker run --rm --runtime runsc --network none --cap-drop ALL --security-opt no-new-privileges \
-  --read-only --user 65534:65534 --cpus 2 --memory 10g --memory-swap 10g \
-  --entrypoint /bin/true "$candidate"
+# Configure and diagnose host runtime nofile separately from the guest limit.
+scripts/bench/gvisor-imports/hosted-runtime.sh "$report" "$candidate"
 
 python3 scripts/bench/kernel-replay/qualify.py \
   --library "$library" --before "$before" --after "$candidate" \

@@ -1,5 +1,7 @@
 """The pinned gVisor runtime must keep its executable sidecars beside runsc."""
 import importlib.util
+import os
+import subprocess
 from pathlib import Path
 import shutil
 import tempfile
@@ -17,6 +19,18 @@ FILES = ("runsc", "containerd-shim-runsc-v1",
 
 
 class GvisorRuntimeTests(unittest.TestCase):
+    def test_hosted_runtime_refuses_local_or_main_runs(self):
+        script = SETUP.with_name("hosted-runtime.sh")
+        for env in ({"GITHUB_ACTIONS": "false", "RUNNER_ENVIRONMENT": "",
+                     "GITHUB_EVENT_NAME": "pull_request"},
+                    {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+                     "GITHUB_EVENT_NAME": "push"}):
+            result = subprocess.run(["bash", str(script), "unused"],
+                                    env=dict(os.environ, **env), text=True,
+                                    capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("disposable GitHub-hosted pull request", result.stderr)
+
     def bundle(self, root):
         (root / "gvisor-bin").mkdir(parents=True)
         for name in FILES:
