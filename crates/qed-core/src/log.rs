@@ -24,6 +24,11 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod inclusion;
+pub use inclusion::{
+    InclusionError, InclusionTarget, MAX_INCLUSION_SUFFIX, VerifiedInclusion, verify_inclusion,
+};
+
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 pub const HEAD_DOMAIN: &str = "qed-log-head/v1";
 
