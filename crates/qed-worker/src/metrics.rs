@@ -63,7 +63,7 @@ static KUBERNETES_PHASE_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
         HistogramVec::new(
             HistogramOpts::new(
                 "qed_kubernetes_phase_seconds",
-                "Observed durations per Kubernetes step attempt; some intervals overlap",
+                "Observed durations per Kubernetes step attempt, by the first announced verdict; some intervals overlap",
             )
             .buckets(vec![0.01, 0.1, 1.0, 5.0, 15.0, 60.0, 300.0, 1800.0, 3600.0]),
             &["kind", "verdict", "phase"],
