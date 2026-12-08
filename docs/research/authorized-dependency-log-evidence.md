@@ -26,8 +26,11 @@ a previously authenticated and resolved verification-client owner
 or the public scope. The exact SQL row must be:
 
 - Public in the module, verification and finished run, and public
-  in any linked candidate, build or project. A private batch does
-  not become public through this path.
+  in any linked candidate, build or project. Neither the candidate
+  nor the run's job may be linked to a private batch. The two
+  links are checked independently because their foreign keys do
+  not establish a pairing. A private batch does not become
+  public through this path.
 - Private in the module, verification, candidate and finished run,
   with the same supplied owner on the module, candidate and batch,
   and the same batch item job on the finished run. Any populated
@@ -69,8 +72,8 @@ may still need to examine a stored JSON value to measure its size.
 
 The reader checks exact typed JSON round-trip, schema, attestation
 seal, named digest, QED operation and run UUID, passing result and
-the result implied by the sealed steps, environment and subject
-hash. The displayed steps in `read::runs::steps` may come from
+the result implied by the sealed steps, environment, subject
+kind and subject hash. The displayed steps in `read::runs::steps` may come from
 `run_steps`; this reader uses only the sealed attestation's steps.
 The round-trip rejects unknown fields rather than silently
 omitting them from the seal check. It requires the target
