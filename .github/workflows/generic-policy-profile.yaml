@@ -16,15 +16,17 @@ concurrency:
 
 jobs:
   profile:
-    # No hosted resources or qualification are triggered by default. The repository
-    # operator must explicitly enable this research workflow after review.
-    if: github.repository == 'stubbi/qed' && vars.QED_GENERIC_POLICY_RESEARCH == '1'
+    # One owned, reviewed research branch only. No fork, main or other PR runs.
+    if: >-
+      github.repository == 'stubbi/qed' &&
+      github.event.pull_request.head.repo.full_name == 'stubbi/qed' &&
+      github.head_ref == 'bench/generic-policy-replay-codex'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
       contents: read
     env:
-      QED_GENERIC_POLICY_RESEARCH: ${{ vars.QED_GENERIC_POLICY_RESEARCH }}
+      QED_GENERIC_POLICY_RESEARCH: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
