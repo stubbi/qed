@@ -77,3 +77,11 @@ allocation coordinator specify this separate model. The actual database allocati
 selection transactions, configured provider version IDs, write-once allocation fencing,
 exact reads, permissions and retention remain qualification gates. It does not authorize
 additional paid infrastructure. Neither alternative is activated here.
+
+The held Postgres adapter in `qed_core::db::package_artifacts` now supplies the allocation,
+receipt and selection transactions in migration 0404. It binds each instance to one
+trusted resolved scope and store. Its dedicated writer leases are independent of current
+verification jobs. The future library-run coordinator must establish the authority to acquire
+them, and the future provider adapter must qualify exact-version writes and reads. No
+web role can read these ledger tables. No current verifier, package API or provider uses
+the adapter.
