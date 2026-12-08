@@ -8,6 +8,7 @@
 //! objects, valid for minutes. No Job holds a credential, and the step's exit code comes from the
 //! API server, never from the step.
 
+mod assignment_observation;
 pub mod cluster;
 pub(crate) mod early_reader_seed;
 mod places;
@@ -32,8 +33,9 @@ use qed_verify::collect::{Index, Plan, PlanLimits};
 use qed_verify::local::{self, Command, LOG_QUEUE_CHUNKS, Outcome, Prestage, Stage};
 use qed_verify::pipeline::Executor;
 use qed_verify::telemetry::{
-    CanaryDisposition, KubernetesAttemptTiming, KubernetesStepTiming, KubernetesTimingError,
-    ReplayMemoryCanaryTiming, StageArchiveSize, StagingPhase, WarmPlacementTiming,
+    AssignmentOverlapTiming, CanaryDisposition, KubernetesAttemptTiming, KubernetesStepTiming,
+    KubernetesTimingError, ReplayMemoryCanaryTiming, StageArchiveSize, StagingPhase,
+    WarmPlacementTiming,
 };
 use qed_verify::transfer::{self, Item, Limits};
 use qed_verify::wire::{self, Codec};
@@ -98,6 +100,7 @@ struct JobPlacement<'a> {
     place: places::Place,
     retry: Option<RetrySubmission<'a>>,
     warm_evidence: &'a mut Option<WarmPlacementTiming>,
+    assignment_evidence: &'a mut Option<AssignmentOverlapTiming>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -111,6 +114,7 @@ pub struct KubeExecutor {
     staging: Arc<dyn Staging>,
     pub settings: JobSettings,
     runs: Mutex<HashMap<PathBuf, Arc<Run>>>,
+    assignments: assignment_observation::Tracker,
 }
 
 fn var(name: &str) -> Option<String> {
@@ -254,6 +258,7 @@ impl KubeExecutor {
             staging,
             settings,
             runs: Mutex::new(HashMap::new()),
+            assignments: assignment_observation::Tracker::default(),
         })
     }
 
@@ -330,13 +335,12 @@ impl KubeExecutor {
         });
         // Two first steps of a run at once both get the one that went in first. Check the
         // winning codec too; a concurrent mismatch may not stage anything on this volume.
-        let run = self
-            .runs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(dir.to_path_buf())
-            .or_insert(v)
-            .clone();
+        let run = {
+            let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+            let run = runs.entry(dir.to_path_buf()).or_insert(v).clone();
+            self.assignments.register(&run.id);
+            run
+        };
         stage_codec::check_fixed(run.codec, codec)?;
         anyhow::ensure!(
             run.fast_terminal_poll == policy.fast_terminal_poll,
@@ -419,6 +423,7 @@ impl KubeExecutor {
                     place,
                     retry,
                     warm_evidence: &mut timing.first_warm_placement,
+                    assignment_evidence: &mut timing.assignment_overlap,
                 },
             )
             .await;
@@ -446,6 +451,7 @@ impl KubeExecutor {
             place,
             retry,
             warm_evidence,
+            assignment_evidence,
         } = placement;
         let mut warm_snapshot = None;
         match &place {
@@ -514,16 +520,22 @@ impl KubeExecutor {
             );
             wait = wait.min(remaining.saturating_add(Duration::from_secs(900)));
         }
+        // Observations never change the placement or the result of a Job. Use the readbacks we
+        // already make, including the late readback when a Job ended before polling saw a node.
+        let observed_from = Instant::now();
+        let mut assignment = self.assignments.begin(&run.id);
+        let mut observed = AssignmentOverlapTiming::default();
         let running = self
             .cluster
             .run_job(&job, wait, log, run.fast_terminal_poll);
         tokio::pin!(running);
         let ran = loop {
             tokio::select! {
-                ran = &mut running => break ran?,
+                ran = &mut running => break ran,
                 () = tokio::time::sleep(Duration::from_millis(250)), if !placed => {
                     if let Ok(Some(node)) = self.cluster.node_of(&name).await {
                         run.placement.placed(&node);
+                        observed.early = Some(assignment.early(&node, elapsed_ms(observed_from)));
                         if let Some(snapshot) = &warm_snapshot {
                             *warm_evidence = Some(snapshot.evidence(Some(&node)));
                         }
@@ -532,6 +544,12 @@ impl KubeExecutor {
                 }
             }
         };
+        observed.terminal = Some(assignment.terminal(
+            ran.as_ref().ok().and_then(|r| r.node.as_deref()),
+            elapsed_ms(observed_from),
+        ));
+        *assignment_evidence = Some(observed);
+        let ran = ran?;
         if let Some(node) = ran.node {
             if let Some(snapshot) = &warm_snapshot {
                 *warm_evidence = Some(snapshot.evidence(Some(&node)));
@@ -563,6 +581,8 @@ impl KubeExecutor {
         let job = spec::collect_job(&self.settings, name, &run.id, &run.claim, &url, &sha)?;
         let (tx, mut rx) = channel(LOG_QUEUE_CHUNKS);
         let wait = spec::job_deadline(self.settings.collect_timeout);
+        let mut assignment_evidence = None;
+        let assignment = &mut assignment_evidence;
         let run = async move {
             self.run_placed(
                 run,
@@ -573,6 +593,7 @@ impl KubeExecutor {
                     place,
                     retry: None,
                     warm_evidence,
+                    assignment_evidence: assignment,
                 },
             )
             .await
@@ -591,7 +612,7 @@ impl KubeExecutor {
         };
         let started = Instant::now();
         let (outcome, ()) = tokio::join!(run, drain);
-        measurement.collected(started, outcome.as_ref().ok());
+        measurement.collected(started, outcome.as_ref().ok(), assignment_evidence);
         let o = outcome?;
         if o.exit_code == Some(0) && !o.timed_out {
             return Ok(Ok(()));
@@ -1481,6 +1502,8 @@ impl Executor for KubeExecutor {
             .unwrap_or_else(|e| e.into_inner())
             .remove(work);
         let Some(vol) = vol else { return };
+        // Keep the run observable during local cleanup, without claiming actual object drain.
+        let _cleanup = self.assignments.cleanup(&vol.id);
         let _known = vol.volume.lock().await;
         if let Err(e) = self.cluster.delete_volume(&vol.claim).await {
             tracing::warn!(claim = %vol.claim, error = %e, "the run's volume stays until the reaper removes it");

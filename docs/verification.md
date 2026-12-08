@@ -424,6 +424,34 @@ validation. The offsets and durations distinguish worker time before and after t
 operation from the Job interval; lock, placement, API and Pod intervals are included in
 these durations, not extra time. Parallel steps' staging intervals can overlap.
 
+The main attempt and each actual collector Job operation may also record
+`assignment_overlap`. Its `early` sample uses the existing node readback during
+placement. Its `terminal` sample uses the adapter's returned node, if any, after
+the Job operation. A typed error can leave that node unknown. A quick Job or a
+Job that did not require intermediate node polling can have only the latter
+sample. Each offset is measured from the start of that Job operation.
+
+These samples count distinct other runs tracked by the same worker process.
+Tracking starts when the worker registers a run's volume and ends when its own
+cleanup operation returns or is cancelled. Between Jobs use the run's last
+actual assignment readback. A submitted Job with unknown assignment, conflicting
+readbacks or missing terminal readback leaves the assignment incomplete. Several
+Jobs of one run count once. `other_runs_with_unknown_assignment` names the
+incomplete count. `other_runs_on_node_lower_bound` counts observed matches even
+when some other assignments are unknown; zero means no match observed.
+`other_runs_on_node` is null unless the selected node and all other tracked
+assignments are known. Both overlap counts are null if the selected node is
+unknown.
+
+The samples describe worker-local observations, not simultaneous execution,
+available node capacity, a namespace census, or confirmed deletion of objects.
+They cannot establish exclusivity across workers, restarts or orphan objects.
+No node name or other run ID is published. There are no additional API reads,
+permissions, placement decisions or verdict conditions. Compare repeated
+isolated and concurrent workloads using these observations alongside the
+scheduler and container timing. Do not infer colocation from incomplete
+measurements or attribute all scheduling delay to colocation.
+
 The Kubernetes API does not supply a trusted sample of
 CPU time or peak cgroup memory, which remain null in the timing output. The legacy top-level
 CPU and peak memory fields remain zero for compatibility; they are not measurements. The
