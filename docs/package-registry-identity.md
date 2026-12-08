@@ -47,11 +47,11 @@ limits are not changes to the running service or evidence of capacity.
 
 The next data adapter must use the same scoped build key and immutable manifest digest
 on both the worker and external reads. Existing log and module blob methods do not
-establish exact object version publication. Introduce a held artifact port with exact
-staged and final object versions, checked length and SHA-256, conditional create without
-overwrite, exact-version read, and refusal of a missing or different version. Test
-ordinary publication, repeat, interruption, competing writes and reconciliation before
-qualifying the production provider. A verified byte read is not a proof verdict.
+establish exact object version publication. The [held artifact port](package-artifact-port.md)
+models conditional creation and exact-version verification, without claiming provider
+support. The existing provider does not support conditional writes on versioned buckets.
+A separate reviewed allocation and database-selection protocol is needed before enabling
+that provider. A verified byte read is not a proof verdict.
 
 The database migration and lookup should be additive. Record immutable package manifests,
 scoped build keys, exact artifact versions and admission evidence separately. The
