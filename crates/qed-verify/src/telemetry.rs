@@ -72,6 +72,51 @@ pub struct WarmPlacementTiming {
     pub other_active_runs_on_selected: Option<u64>,
 }
 
+/// The order in which one step can prepare and transfer files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StagingPhase {
+    /// Initial pair preparation.
+    Prestage,
+    /// Optional advisory pair reader inputs (ADR 0037).
+    ReaderPrestage,
+    In,
+    Out,
+}
+
+/// Observations of a collector Job, using the same trusted API data as the main step.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct KubernetesCollectorTiming {
+    /// Offset from the beginning of this staging phase to its Job operation.
+    pub start_offset_ms: u64,
+    /// Includes Job submission, waiting, log drain, node lookup and deletion request.
+    pub job_elapsed_ms: u64,
+    pub api_wait_elapsed_ms: Option<u64>,
+    pub container_wall_ms: Option<u64>,
+    pub pod_timing: Option<KubernetesPodTiming>,
+    pub job_exit_code: Option<i32>,
+    pub job_signal: Option<i32>,
+    pub job_timed_out: Option<bool>,
+    pub job_out_of_memory: Option<bool>,
+    pub job_sandbox_fault: Option<bool>,
+}
+
+/// One attempted staging phase, including a no-op or failure before any collector ran.
+/// Each attempt can enter at most one of the preparations, and ordinary input and output once.
+/// Intervals within it overlap; these are not additional time on top of stage-in/out.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct KubernetesStageTiming {
+    pub phase: StagingPhase,
+    pub elapsed_ms: u64,
+    /// Waiting on preparation/input-copy locks, preparation claims and prior readers of changed paths.
+    pub copy_wait_ms: Option<u64>,
+    /// Worker wait for placement on the run's volume, when needed.
+    pub placement_wait_ms: Option<u64>,
+    /// Absent when no Job operation was attempted. If the cluster returned a typed error,
+    /// durations are retained but its process status and API observations remain null.
+    pub collector: Option<KubernetesCollectorTiming>,
+}
+
 /// Observed phases of one Kubernetes step attempt, in order of execution. A value of zero
 /// is a measurement below a millisecond. Null means the measurement is not available or the
 /// phase was not attempted. The recorded phase intervals can be shorter than the total.
@@ -107,6 +152,9 @@ pub struct KubernetesAttemptTiming {
     pub full_retry_timeout_remaining_secs: Option<u64>,
     /// Inclusive output transfer, if attempted.
     pub stage_out_elapsed_ms: Option<u64>,
+    /// Ordered staging phases, including no-op and failed phases. Old evidence omits these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staging: Vec<KubernetesStageTiming>,
     /// Completed input copies, including a shared pair preparation by this attempt.
     /// None when no copy completed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -214,6 +262,36 @@ impl std::error::Error for KubernetesTimingError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_evidence_is_ordered_optional_and_preserves_no_outcome() {
+        let mut json = serde_json::to_value(KubernetesAttemptTiming::default()).unwrap();
+        assert!(json.get("staging").is_none());
+        let stages = serde_json::json!([
+            {"phase":"prestage", "elapsed_ms":23, "copy_wait_ms":0, "placement_wait_ms":2,
+             "collector":{"start_offset_ms":5, "job_elapsed_ms":15, "api_wait_elapsed_ms":10,
+                          "container_wall_ms":1, "pod_timing":null, "job_exit_code":0,
+                          "job_signal":null, "job_timed_out":false, "job_out_of_memory":false,
+                          "job_sandbox_fault":false}},
+            {"phase":"in", "elapsed_ms":0, "copy_wait_ms":0, "placement_wait_ms":null,
+             "collector":null},
+            {"phase":"out", "elapsed_ms":8, "copy_wait_ms":null, "placement_wait_ms":0,
+             "collector":{"start_offset_ms":1, "job_elapsed_ms":7, "api_wait_elapsed_ms":null,
+                          "container_wall_ms":null, "pod_timing":null, "job_exit_code":null,
+                          "job_signal":null, "job_timed_out":null, "job_out_of_memory":null,
+                          "job_sandbox_fault":null}}
+        ]);
+        json["staging"] = stages.clone();
+        let attempt: KubernetesAttemptTiming = serde_json::from_value(json).unwrap();
+        let roundtrip = serde_json::to_value(attempt).unwrap();
+        assert_eq!(roundtrip["staging"], stages);
+        // Reader prep is distinct from initial prep; the same old fields round-trip unchanged.
+        let mut reader = roundtrip;
+        reader["staging"][0]["phase"] = serde_json::json!("reader_prestage");
+        let observed: KubernetesAttemptTiming = serde_json::from_value(reader.clone()).unwrap();
+        assert_eq!(observed.staging[0].phase, StagingPhase::ReaderPrestage);
+        assert_eq!(serde_json::to_value(observed).unwrap(), reader);
+    }
 
     #[test]
     fn stage_in_samples_keep_completed_batch_and_step_transfers() {
