@@ -15,10 +15,13 @@ import platform
 import re
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "gvisor-imports"))
+from fd_evidence import runtime_limits_ok
 ENV_ID = "v4.33.1-fc-9097e2f9"
 ENV_ROOT = f"/opt/env/{ENV_ID}"
 TOOLCHAIN = "/opt/lean/v4.33.1"
@@ -33,6 +36,12 @@ CPUS = 2
 # uses the same image as shared mode, but starts one process per module just like production.
 MODE_IMAGES = {"before": "before", "candidate-per-module": "after", "after": "after"}
 MODES = tuple(MODE_IMAGES)
+NOFILE = 1048576
+# The exact parts named by the failed broad-import replay of run 47984892749.
+FD_FAILURE_FILES = tuple(
+    "workspace/.lake/packages/mathlib/.lake/build/lib/lean/Mathlib/Geometry/RingedSpace/" + suffix
+    for suffix in ("Stalks.olean", "Stalks.olean.server", "PresheafedSpace.ir")
+)
 CASES = {
     "overlap-one": ["QBenchB1"],
     "overlap-seven": [f"QBenchB{i}" for i in range(1, 7)] + ["QBenchS7"],
@@ -119,7 +128,7 @@ def extract_library(image, directory):
 def sandbox(runtime):
     return ["--runtime", runtime, "--platform", "linux/amd64", "--network", "none",
             "--cpus", str(CPUS), "--memory", str(MEMORY), "--memory-swap", str(MEMORY),
-            "--ulimit", "nofile=1048576:1048576",
+            "--ulimit", f"nofile={NOFILE}:{NOFILE}",
             "--user", "65534:65534", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--read-only",
             "--tmpfs", "/tmp:rw,size=4g", "--workdir", "/tmp"]
@@ -213,7 +222,75 @@ def assess(modules, log, processes, exit_code, sample, mode, oom_killed):
             "process_wall_s": sum(p["wall_s"] for p in processes)}
 
 
-def trial(image, runtime, mode, kernel, case, library, work, lean_path, result, timeout):
+def guest_nofile(path):
+    try:
+        soft, hard = map(int, path.read_text().split())
+    except (OSError, ValueError):
+        return None
+    return {"soft": soft, "hard": hard}
+
+
+def file_probe_matches(expected, status, stdout):
+    try:
+        got = {path.strip(): digest for digest, path in
+               (line.split(maxsplit=1) for line in stdout.splitlines())}
+    except ValueError:
+        return False
+    return status == 0 and bool(expected) and got == expected
+
+
+def probe_library_files(image, runtimes, library, work, lean_path, report):
+    """Compare named immutable host files to fresh native and gVisor mounts."""
+    expected = {}
+    missing = []
+    paths = [f"{ENV_ROOT}/{rel}" for rel in FD_FAILURE_FILES]
+    for rel, mounted in zip(FD_FAILURE_FILES, paths):
+        try:
+            expected[mounted] = hashlib.sha256((library / rel).read_bytes()).hexdigest()
+        except OSError as exc:
+            missing.append(str(exc))
+    result = {"host_sha256": expected, "host_errors": missing, "runtimes": {}}
+    for runtime in runtimes:
+        command = ["docker", "run", "--rm", *sandbox(runtime),
+                   *binds(library, work, lean_path), "--entrypoint", "/usr/bin/sha256sum", image, *paths]
+        try:
+            p = subprocess.run(command, capture_output=True, text=True, timeout=120)
+            result["runtimes"][runtime] = {
+                "exit": p.returncode, "stdout": p.stdout, "stderr": p.stderr,
+                "matched": not missing and file_probe_matches(expected, p.returncode, p.stdout),
+            }
+        except (OSError, subprocess.SubprocessError) as exc:
+            result["runtimes"][runtime] = {"error": str(exc), "matched": False}
+    report.write_text(json.dumps(result, indent=2) + "\n")
+    return not missing and all(r["matched"] for r in result["runtimes"].values())
+
+
+def sample_host_fds(container, cgroup, sentry_pid):
+    command = ["sudo", "-n", "python3", str(HERE.parent / "gvisor-imports/fd_evidence.py"),
+               "--container", container, "--cgroup", str(cgroup), "--sentry-pid", str(sentry_pid)]
+    try:
+        result = subprocess.run(command, check=True, text=True, capture_output=True, timeout=15)
+        return json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return {"error": str(exc)}
+
+
+def summarize_fds(samples):
+    rows = [row for sample in samples for row in sample.get("processes", [])]
+    roles = {row["role"] for row in rows}
+    return {
+        "samples": len(samples),
+        "roles_not_observed": sorted({"shim", "sentry", "gofer"} - roles),
+        "sampled_peak_open_fds": {
+            role: max(row["open_fds"] for row in rows if row["role"] == role) for role in sorted(roles)
+        },
+        "limits_ok": all("error" not in sample for sample in samples)
+                     and runtime_limits_ok(rows, NOFILE),
+    }
+
+
+def trial(image, runtime, mode, kernel, case, library, work, lean_path, result, timeout,
+          fd_diagnostics=False):
     result.mkdir(mode=0o777)
     result.chmod(0o777)  # the image runs as nobody, even on a root-owned runner
     modules = CASES[case]
@@ -222,7 +299,8 @@ def trial(image, runtime, mode, kernel, case, library, work, lean_path, result, 
     # Hold the container briefly after the commands finish, so Docker has not
     # yet removed the cgroup when memory.peak is read. Result files are outside
     # the container. No kernel output is interpreted as resource evidence.
-    shell = '/bench/wait4 "$@" >/result/timing.jsonl 2>/result/kernel.log; ' \
+    shell = '(ulimit -Sn; ulimit -Hn) >/result/guest-nofile.txt || exit 125; ' \
+            '/bench/wait4 "$@" >/result/timing.jsonl 2>/result/kernel.log; ' \
             'rc=$?; printf "%s\\n" "$rc" >/result/done.tmp; ' \
             'mv /result/done.tmp /result/done; sleep 120; exit "$rc"'
     container = output("create", *sandbox(runtime), *binds(library, work, lean_path),
@@ -236,6 +314,7 @@ def trial(image, runtime, mode, kernel, case, library, work, lean_path, result, 
     exit_code = None
     cgroup = None
     done = result / "done"
+    fd_samples = []
     try:
         if output("inspect", "--format", "{{.HostConfig.Runtime}}", container) != runtime:
             raise ValueError("Docker selected a different runtime")
@@ -249,6 +328,12 @@ def trial(image, runtime, mode, kernel, case, library, work, lean_path, result, 
                 if cgroup is None:
                     cgroup = container_cgroup(state["Pid"], container)
                 sample = cgroup_sample(cgroup)
+                if fd_diagnostics and (result / "guest-nofile.txt").exists():
+                    fds = sample_host_fds(container, cgroup, state["Pid"])
+                    fds["elapsed_s"] = time.monotonic() - start
+                    fd_samples.append(fds)
+                    with (result / "host-fd-samples.jsonl").open("a") as evidence:
+                        evidence.write(json.dumps(fds) + "\n")
             except (OSError, ValueError) as exc:
                 error = str(exc)
                 # A cgroup may not yet be visible at the very first sample.
@@ -286,6 +371,12 @@ def trial(image, runtime, mode, kernel, case, library, work, lean_path, result, 
         expected_counts = 1 if mode == "after" else len(modules)
         if len(row["declaration_counts"]) != expected_counts or not row["checked_declarations"]:
             row["qualified"] = False
+    limits = guest_nofile(result / "guest-nofile.txt")
+    row["guest_nofile"] = limits
+    row["guest_nofile_ok"] = limits == {"soft": NOFILE, "hard": NOFILE}
+    row["qualified"] = row["qualified"] and row["guest_nofile_ok"]
+    if fd_diagnostics:
+        row["host_fd_diagnostics"] = summarize_fds(fd_samples)
     oom = state.get("OOMKilled", False) or (sample and sample["oom_kill"] > 0)
     outcome = ("resource_fault" if oom else "deadline" if error == "step deadline expired"
                else "completed" if exit_code == 0 else "nonzero" if exit_code is not None
@@ -347,6 +438,8 @@ def main():
     a.add_argument("--runs", type=int, default=3)
     a.add_argument("--timeout", type=int, default=1800, help="step deadline, seconds")
     a.add_argument("--out", type=Path, required=True, help="new evidence directory")
+    a.add_argument("--fd-diagnostics", action="store_true",
+                   help="check exact failing file hashes and sample host FDs in an untimed runsc replay")
     args = a.parse_args()
     for ref in (args.library, args.before, args.after):
         pinned(ref)
@@ -412,8 +505,13 @@ def main():
                                             if line.startswith("model name")), None),
                     "runtimes": runtime_info,
                     "memory_limit_bytes": MEMORY, "cpu_limit": CPUS, "timeout_s": args.timeout,
+                    "guest_nofile": NOFILE, "fd_diagnostics": args.fd_diagnostics,
                     "runs": args.runs, "cases": CASES, "mode_images": MODE_IMAGES}
         (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        files_ok = True
+        if args.fd_diagnostics:
+            files_ok = probe_library_files(images["before"]["id"], runtimes, library, work,
+                                           lean_path, args.out / "fd-file-probe.json")
         rows = []
         with (args.out / "results.jsonl").open("w") as out:
             for runtime in runtimes:
@@ -436,7 +534,21 @@ def main():
         summary = compare(rows)
         (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps(summary, indent=2))
-        return 0 if all(r["qualified"] for r in summary) else 1
+        diagnostics_ok = True
+        if args.fd_diagnostics and "runsc" in runtimes:
+            # Sample a broad legacy replay and a seven-module shared replay
+            # separately. Host /proc iteration cannot affect measured timings.
+            diagnostics = []
+            for mode, kernel, case in (("before", "leanchecker", "overlap-one"),
+                                       ("after", "lean4lean", "overlap-seven")):
+                diagnostic = trial(images[mode]["id"], "runsc", mode, kernel, case,
+                                   library, work, lean_path, args.out / f"fd-replay-{mode}",
+                                   args.timeout, fd_diagnostics=True)
+                diagnostics.append(diagnostic)
+            (args.out / "fd-diagnostic.json").write_text(json.dumps(diagnostics, indent=2) + "\n")
+            diagnostics_ok = all(r["qualified"] and r["host_fd_diagnostics"]["limits_ok"]
+                                 for r in diagnostics)
+        return 0 if files_ok and diagnostics_ok and all(r["qualified"] for r in summary) else 1
 
 
 if __name__ == "__main__":

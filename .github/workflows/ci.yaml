@@ -166,7 +166,7 @@ jobs:
         run: zizmor --format plain .github/workflows
 
       - name: Lint the shell scripts
-        run: shellcheck scripts/*.sh scripts/tests/fakes/curl scripts/bench/kernel-replay/*.sh
+        run: shellcheck scripts/*.sh scripts/tests/fakes/curl scripts/bench/kernel-replay/*.sh scripts/bench/gvisor-imports/hosted-runtime.sh
 
       - name: Lint the Dockerfiles
         run: hadolint deploy/*/Dockerfile deploy/environment/Repack.Dockerfile

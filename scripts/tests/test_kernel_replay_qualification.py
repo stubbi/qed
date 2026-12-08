@@ -14,6 +14,23 @@ SPEC.loader.exec_module(q)
 
 
 class QualificationTests(unittest.TestCase):
+    def test_guest_nofile_is_measured_and_must_match_the_finite_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            p = Path(directory) / "guest"
+            self.assertIsNone(q.guest_nofile(p))
+            p.write_text("1048576\n1048576\n")
+            self.assertEqual(q.guest_nofile(p), {"soft": 1048576, "hard": 1048576})
+            p.write_text("unlimited\n1048576\n")
+            self.assertIsNone(q.guest_nofile(p))
+
+    def test_file_probe_requires_every_expected_digest(self):
+        expected = {"/library/Stalks.olean": "a" * 64, "/library/PresheafedSpace.ir": "b" * 64}
+        lines = f"{'a' * 64}  /library/Stalks.olean\n{'b' * 64}  /library/PresheafedSpace.ir\n"
+        self.assertTrue(q.file_probe_matches(expected, 0, lines))
+        self.assertFalse(q.file_probe_matches(expected, 1, lines))
+        self.assertFalse(q.file_probe_matches(expected, 0, lines.splitlines()[0]))
+        self.assertFalse(q.file_probe_matches(expected, 0, lines.replace("b" * 64, "c" * 64)))
+
     def test_images_need_an_immutable_digest(self):
         self.assertEqual(q.pinned("ghcr.io/stubbi/qed-verify@sha256:" + "a" * 64),
                          "ghcr.io/stubbi/qed-verify@sha256:" + "a" * 64)

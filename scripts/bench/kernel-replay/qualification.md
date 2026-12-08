@@ -128,3 +128,34 @@ failed attempts. Unrelated PRs and main pushes do not pull the library.
 The runner has no publishing permission and logs in to no registry.
 This smaller qualification does not replace the production step limit test,
 the actual pair inputs or the exact pod measurements in ADR 0026.
+
+### Host descriptor limits
+
+Hosted run 47984892749 reached all replay cases. Both kernels passed the native
+cases and the independent-import gVisor cases. Both legacy and shared kernels
+failed broad Mathlib imports under gVisor. Some errors said a module file did
+not exist; others explicitly reported `Too many open files` on
+`Stalks.olean.server` and `PresheafedSpace.ir`. The broad gVisor cases did not
+qualify.
+
+The guest's OCI nofile limit does not set the host Sentry or Gofer limit. In
+the pinned gVisor release, `--fdlimit` defaults to -1 (inherited host limits).
+On the disposable hosted runner, `hosted-runtime.sh` records the actual
+dockerd/containerd process limits and system FD budget before and after
+configuration. It raises a service limit only when its measured limit is
+below 1,048,576, and registers runsc with the finite host
+`--fdlimit=1048576`. The guest limit is still explicitly 1,048,576.
+Nothing changes in the production runtime.
+
+The hosted benchmark uses `--fd-diagnostics`. The file probe hashes the exact
+reported parts on the host, in runc and in runsc. Every replay records its
+actual guest limits. After the measured runs, two additional broad gVisor
+replays sample the actual containerd shim, Sentry and any Gofer processes
+from the sandbox cgroup and matching shim. Their process limits and
+sampled descriptor high-water counts are in `fd-diagnostic.json` and the
+`fd-replay-*/host-fd-samples.jsonl` files. An unobserved Gofer is labelled as
+such. These replays are not used for latency comparisons, because counting
+host descriptors can take time. A missing limit or mismatched file hash
+fails qualification. The original broad import workload, memory and CPU
+limits and sandbox protections stay unchanged. No result yet establishes
+whether the hosted limit change resolves the failure.

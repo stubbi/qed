@@ -74,4 +74,4 @@ scripts/bench/gvisor-imports/hosted-runtime.sh "$report" "$candidate"
 
 python3 scripts/bench/kernel-replay/qualify.py \
   --library "$library" --before "$before" --after "$candidate" \
-  --runs 1 --timeout 600 --out "$report/results"
+  --runs 1 --timeout 600 --fd-diagnostics --out "$report/results"
