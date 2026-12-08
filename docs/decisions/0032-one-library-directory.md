@@ -116,14 +116,16 @@ toolchain changes no file that any module name resolves to.
    directories: a project that links an environment package builds against them with Lake as
    before. The image holds each file once: BuildKit's `COPY` keeps hard links within one copy
    (fsutil's inode map), and a layer stores the second name as a link.
-2. **The library first.** `Environment::lean_path` is the library, the toolchain's `lib/lean`, the
-   linked packages, then the run's libraries. A library closure has more of the library's modules
-   than of the toolchain's: 8,690 against 1,808 for `import Mathlib`.
+2. **The library first when there is one library directory.** `Environment::lean_path` is the
+   library, the toolchain's `lib/lean`, the linked packages, then the run's libraries. A library
+   closure has more of the library's modules than of the toolchain's: 8,690 against 1,808 for
+   `import Mathlib`. Images with multiple library directories retain the toolchain-first order and
+   Lake's order of library directories.
 3. **One directory per root, checked.** The worker refuses an environment in which a root is in
    two of its directories (item 3 of the proof). `the_library_comes_first_then_the_toolchain_then_the_run`,
-   `a_module_root_is_in_one_library_directory`, the library image test in `config.rs` and
-   `OneLibraryDirectoryTests` fail when the order, the check or the merge is lost, and when the
-   recipe writes more than one library directory again.
+   `multiple_library_directories_keep_the_toolchain_first`, `a_module_root_is_in_one_library_directory`,
+   the library image test in `config.rs` and `OneLibraryDirectoryTests` fail when either order, the
+   check or the merge is lost, and when the recipe writes more than one library directory again.
 
 ## Consequences
 
@@ -132,21 +134,23 @@ toolchain changes no file that any module name resolves to.
   stay. These counts do not depend on the machine.
 - **Time under gVisor.** On the shared VM the lookups of `import Mathlib` took about half the CPU
   in the sandbox, in each of eight paired rounds between 0.39 and 0.68 of today's. The production
-  effect is to be read from the CPU and wall time of build and export steps in their attestations,
-  before and after the new image is pinned.
+  effect is to be read from the wall time of comparable build and export steps in their
+  attestations, before and after the new image is pinned. The Kubernetes executor does not record
+  CPU time in attestations; use sandbox cgroup CPU measurements separately if available.
 - **The toolchain's place.** With the library first, each toolchain module costs four failed calls
   (7,232 for `import Mathlib`'s 1,808 toolchain modules); with the toolchain first, each library
   module does (34,760 for its 8,690). A closure that is mostly the toolchain's pays the other way:
   `import Mathlib.Algebra.Ring.Basic`, 1,203 toolchain and 337 library modules, makes 3,464 more
   `statx` calls with the library first. QED's library steps import Formal Conjectures statements,
   which import Mathlib.
-- **Until the new image is pinned** the worker reads today's image, whose nine directories now come
-  before the toolchain: 341,637 `statx` calls for `import Mathlib`, 10 % more than today. Pin the new
-  library image before, or with, the worker release that has this change.
+- **Until the new image is pinned** today's nine-directory image keeps the same order and lookup
+  count. The library image build and the worker release can proceed independently. If the new image
+  is pinned first, the old worker uses layout `c` until the new worker is deployed.
 - **The image.** Each file gets a second name and no second copy; the layer gains one link entry per
-  file. Not verified: an image built from this recipe (it needs the full source build of the
-  `Library images` workflow), its size, and `lake --no-build build` of a project linking its
-  packages.
+  file. This has not yet been verified on an image built by the full source build in the
+  `Library images` workflow. Before pinning that image, check its size, its merged directory and
+  hard links, and build a project linking its read-only packages. Confirm that a repeat
+  `lake --no-build build` succeeds.
 - **Symbolic links instead of hard links** (`lib/roots`, layout `d`) give the same calls; Lean's
   `statx` follows the link, and the Sentry resolves it. They are not used: `module_roots` reads entry
   types without following links, so a root that is only a linked directory (`ProofWidgets`,

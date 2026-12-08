@@ -219,19 +219,21 @@ impl Environment {
         v
     }
 
-    /// `LEAN_PATH` for a run: the environment's library, then the toolchain's, then `env_libs`
-    /// (its packages a project links), then the run's own libraries. Lean takes a module root from
-    /// the first directory that has it, so with the environment first a run can never put its copy
-    /// in place of one of the environment's modules; [`Environment::module_roots`] faults a run
-    /// that tries. Lean v4.33.1 tries every directory before the one with a module's root, for each
-    /// module, and a library closure has more of the library's modules than of the toolchain's, so
-    /// the library goes first (ADR 0032). Each root is in one of the environment's directories
-    /// ([`Environment::check_one_dir_per_root`]), so this order resolves every name to the file the
-    /// toolchain-first order did.
+    /// `LEAN_PATH` for a run: the environment's libraries (including the toolchain), then
+    /// `env_libs` (its packages a project links), then the run's own libraries. Lean takes a module
+    /// root from the first directory that has it, so with the environment first a run can never put
+    /// its copy in place of one of the environment's modules; [`Environment::module_roots`] faults a
+    /// run that tries. Lean v4.33.1 tries every directory before the one with a module's root, for
+    /// each module. A single library directory holds more of an import closure's modules than the
+    /// toolchain's, so it goes first. Older images with several directories keep the toolchain first
+    /// until rebuilt (ADR 0032). Each root is in one of the environment's directories
+    /// ([`Environment::check_one_dir_per_root`]), so the order does not change module resolution.
     pub fn lean_path(&self, env_libs: &[PathBuf], run: &[PathBuf]) -> String {
-        self.lean_path
-            .iter()
-            .chain(std::iter::once(&self.toolchain_dir.join("lib/lean")))
+        let mut dirs = self.library_dirs();
+        if self.lean_path.len() == 1 {
+            dirs.swap(0, 1);
+        }
+        dirs.iter()
             .chain(env_libs)
             .chain(run)
             .map(|p| p.display().to_string())
@@ -684,6 +686,22 @@ mod tests {
         );
         let core = env_at(Path::new("/tc"), vec![]);
         assert_eq!(core.lean_path(&[], &[]), "/tc/lib/lean");
+    }
+
+    /// Older library images keep the toolchain first until they are rebuilt and pinned.
+    #[test]
+    fn multiple_library_directories_keep_the_toolchain_first() {
+        let legacy = env_at(
+            Path::new("/tc"),
+            vec![
+                PathBuf::from("/env/batteries"),
+                PathBuf::from("/env/mathlib"),
+            ],
+        );
+        assert_eq!(
+            legacy.lean_path(&[PathBuf::from("/env/pkg")], &[PathBuf::from("/run/lib")]),
+            "/tc/lib/lean:/env/batteries:/env/mathlib:/env/pkg:/run/lib"
+        );
     }
 
     /// ADR 0032: with each root in one directory, the order of `LEAN_PATH` cannot change the file a
