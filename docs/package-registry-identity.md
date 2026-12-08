@@ -70,7 +70,7 @@ source types and declared inputs; do not infer compatibility from those fields a
 
 The planner rejects missing exact transitive pins, unused selections, duplicate build or
 package identities, multiple manifests for one selected build key, duplicate dependency
-or import names, package/source identity conflicts, cycles, and overlapping module roots
+names, package/source identity conflicts, cycles, and overlapping module roots
 including the toolchain and QED's synthetic replay root. For each module it compares every
 selected external import part to the exact module record of a reachable pinned dependency
 or the exact toolchain inventory, preserving import order in the immutable manifest. Local
@@ -81,6 +81,13 @@ opaque labels; checking a matching selected subset does not prove that it is the
 view Lean or a checker reads. The trusted admission adapter still has to establish that
 coverage and the `module.closure_sha256` graph digest under a qualified mode. The planner
 neither invents that digest's schema nor turns a matching part into kernel evidence.
+
+The closure planner preserves every ordered module import entry. Native Lean
+4.33.1 ordinary and module-system fixture headers contain both runtime and
+meta imports of Init. Repeated explicit imports also retain identical adjacent
+entries. Each entry must match the exact selected module and part hashes.
+Do not deduplicate by module name or mode. The measured import-view admission
+still establishes the actual flags and complete part selection.
 
 ADR 0031's graph limits apply: 256 distinct packages, longest path of 32 packages,
 4,096 edges including the root edges, and 16 MiB of compact descriptor metadata.
@@ -114,10 +121,3 @@ scoped build keys, exact artifact versions and admission evidence separately. Th
 worker and web must use one shared authorized lookup, never a direct public lookup by
 unentitled digest. Until that path is reviewed and qualified, the descriptors remain
 unused by verification and listing.
-
-The closure planner preserves every ordered module import entry. Native Lean
-4.33.1 ordinary and module-system fixture headers contain both runtime and
-meta imports of Init. Repeated explicit imports also retain identical adjacent
-entries. Each entry must match the exact selected module and part hashes.
-Do not deduplicate by module name or mode. The measured import-view admission
-still establishes the actual flags and complete part selection.
