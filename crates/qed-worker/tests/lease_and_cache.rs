@@ -227,6 +227,8 @@ fn config(work_root: PathBuf, blobs: PathBuf, lease_secs: i64, module_cache_secs
         shared_module_replay: Default::default(),
         replay_memory_canary: false,
         stage_codec_canary: false,
+        comparator_derive_canary: None,
+        warm_placement_canary: false,
         default_environment: None,
         projects: vec![],
         sweep_sample_secs: 86_400,

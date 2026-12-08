@@ -7,6 +7,7 @@
 pub mod analysis;
 pub mod collect;
 pub mod comparator;
+pub mod comparator_derivation;
 pub mod env;
 pub mod export;
 pub mod libraries;

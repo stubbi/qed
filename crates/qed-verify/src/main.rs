@@ -58,6 +58,67 @@ struct RunArgs {
     steps_at_once: u16,
 }
 
+/// Internal arguments written by the trusted worker for one advisory comparator Job.
+#[derive(clap::Args)]
+struct ComparatorDeriveArgs {
+    #[arg(long)]
+    source: PathBuf,
+    #[arg(long)]
+    source_sha256: String,
+    #[arg(long)]
+    source_bytes: u64,
+    #[arg(long)]
+    renamed: PathBuf,
+    #[arg(long)]
+    renamed_sha256: String,
+    #[arg(long)]
+    renamed_bytes: u64,
+    #[arg(long)]
+    from: String,
+    #[arg(long)]
+    to: String,
+    #[arg(last = true, required = true)]
+    argv: Vec<String>,
+}
+
+impl ComparatorDeriveArgs {
+    fn exec(&self) -> anyhow::Result<()> {
+        use qed_verify::comparator_derivation::{self, Identity};
+        use std::os::unix::process::CommandExt;
+        // Keep the actual lake comparator arguments in the recorded command.
+        anyhow::ensure!(
+            self.argv.len() == 9
+                && self.argv[1] == "comparator"
+                && self.argv[2] == "--challenge-from-export"
+                && self.argv[4] == "--solution-from-export"
+                && Path::new(&self.argv[5]) == self.renamed
+                && self.argv[6] == "--config"
+                && self.argv[8] == "--inadvisably-no-sandbox",
+            "the comparator command does not match the derivation"
+        );
+        comparator_derivation::derive_file(
+            &self.source,
+            &Identity {
+                sha256: self.source_sha256.clone(),
+                bytes: self.source_bytes,
+            },
+            &self.from,
+            &self.to,
+            &self.renamed,
+            &Identity {
+                sha256: self.renamed_sha256.clone(),
+                bytes: self.renamed_bytes,
+            },
+        )?;
+        // A successful exec replaces the wrapper, preserving the comparator's exit and signal.
+        // Only prep or exec failures remain in this process.
+        Err(std::process::Command::new(&self.argv[0])
+            .args(&self.argv[1..])
+            .exec()
+            .into())
+    }
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Verify a candidate and write its attestation.
@@ -100,6 +161,9 @@ enum Cmd {
         #[arg(last = true, required = true)]
         argv: Vec<String>,
     },
+    /// Prepare the exact comparator export in the Job scratch, then exec lake (internal).
+    #[command(hide = true)]
+    ComparatorDerive(ComparatorDeriveArgs),
     /// Witness tools: make a key, or run a candidate and sign the result.
     #[command(subcommand)]
     Witness(WitnessCmd),
@@ -199,6 +263,8 @@ async fn run(
         allow_shared_module_replay: false,
         replay_memory_canary: false,
         stage_codec_canary: false,
+        comparator_derive_canary: false,
+        warm_placement_canary: false,
         modules: None,
     };
     let out = match &spec {
@@ -224,12 +290,22 @@ fn main() -> anyhow::Result<()> {
     if let Cmd::Measure { stats, argv } = &cli.cmd {
         qed_verify::local::measure_main(stats, argv);
     }
+    if let Cmd::ComparatorDerive(args) = &cli.cmd {
+        // An ordinary anyhow main error uses exit 1, which the comparator classifier can
+        // interpret as rejection. Only the comparator itself may exit that way.
+        if let Err(error) = args.exec() {
+            eprintln!("comparator preparation: {error:#}");
+        }
+        std::process::exit(70);
+    }
     tokio::runtime::Runtime::new()?.block_on(async_main(cli))
 }
 
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
     match cli.cmd {
-        Cmd::Measure { .. } => unreachable!("handled before the runtime starts"),
+        Cmd::Measure { .. } | Cmd::ComparatorDerive(_) => {
+            unreachable!("handled before the runtime starts")
+        }
         Cmd::Collect {
             plan,
             plan_sha256,
@@ -272,6 +348,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 allow_shared_module_replay: false,
                 replay_memory_canary: false,
                 stage_codec_canary: false,
+                comparator_derive_canary: false,
+                warm_placement_canary: false,
                 modules: None,
             };
             let roots = if roots.is_empty() {
@@ -357,6 +435,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 replay_memory_canary: false,
                 replay_retry_deadline: None,
                 stage_codec_canary: false,
+                warm_placement_canary: false,
             };
             let o = qed_verify::local::run(sandbox, &cmd, &mut |b| {
                 eprint!("{}", String::from_utf8_lossy(b))

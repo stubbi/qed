@@ -56,6 +56,8 @@ pub struct Command {
     pub replay_retry_deadline: Option<Instant>,
     /// Trusted run metadata; every step and retry of a selected pair uses the same codec.
     pub stage_codec_canary: bool,
+    /// Trusted exact-pair soft first-placement hint; never a candidate setting.
+    pub warm_placement_canary: bool,
 }
 
 /// The one set of files the trusted pipeline can prepare together before independent steps.
