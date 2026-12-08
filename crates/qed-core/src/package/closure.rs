@@ -479,11 +479,10 @@ fn check_imports(
     tc: &ToolchainSelection<'_>,
 ) -> Result<()> {
     for module in &manifest.modules {
-        let mut imported = BTreeSet::new();
+        // A real Lean header may contain repeated module names with distinct import
+        // modes (for example Init runtime and meta). Preserve each ordered edge;
+        // the qualified measured view establishes the complete mode and part selection.
         for import in &module.imports {
-            if !imported.insert(&import.module) {
-                return Err(ClosureError::Conflict);
-            }
             match &import.origin {
                 // PackageVersion::validate has already checked local part identity and cycles.
                 ImportOrigin::Local => {}

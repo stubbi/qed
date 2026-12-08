@@ -114,3 +114,10 @@ scoped build keys, exact artifact versions and admission evidence separately. Th
 worker and web must use one shared authorized lookup, never a direct public lookup by
 unentitled digest. Until that path is reviewed and qualified, the descriptors remain
 unused by verification and listing.
+
+The closure planner preserves every ordered module import entry. Native Lean
+4.33.1 ordinary and module-system fixture headers contain both runtime and
+meta imports of Init. Repeated explicit imports also retain identical adjacent
+entries. Each entry must match the exact selected module and part hashes.
+Do not deduplicate by module name or mode. The measured import-view admission
+still establishes the actual flags and complete part selection.
