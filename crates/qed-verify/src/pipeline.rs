@@ -41,6 +41,8 @@ mod dependency_capture;
 pub use dependency_capture::{
     BASE_CAPTURE_STEP, BaseBundle, BasePart, BaseReport, MAX_REPORT_BYTES, MeasuredView,
 };
+mod dependency_trial;
+pub use dependency_trial::{DependencyTrial, DependencyTrialMode, TRIAL_REPORT_STEP};
 mod replay_fallback;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -215,6 +217,9 @@ pub struct Context<'a> {
 /// What a run produced.
 pub struct RunOutput {
     pub attestation: Attestation,
+    /// Trusted pipeline result, separate from the attestation marker. The worker must still
+    /// match the independently selected dependency recording intent.
+    pub dependency_record: Option<qed_core::attestation::ResearchDependencyEvidence>,
     pub declarations: Vec<Listed>,
     pub pair: Option<PairVerdict>,
     /// For a project: the commit and up to [`MAX_ANCESTRY`] of its ancestors, newest first, as git
@@ -1783,6 +1788,7 @@ async fn check_modules(
         modules,
         lean_path,
         mode,
+        false,
     )
     .await?;
     if let Some(step) = step {
@@ -1801,6 +1807,7 @@ async fn check_modules_at(
     modules: &[String],
     lean_path: &str,
     mode: ModuleCheck,
+    bind_root: bool,
 ) -> anyhow::Result<(Option<StepRecord>, Option<PathBuf>)> {
     let name = match mode {
         ModuleCheck::Replay => "check:modules",
@@ -1862,7 +1869,7 @@ async fn check_modules_at(
     if fresh {
         c.rw.push(dir.clone());
     }
-    let ran = rec
+    let mut ran = rec
         .run(
             idx,
             name,
@@ -1893,8 +1900,29 @@ async fn check_modules_at(
             BTreeMap::new(),
         )
         .await;
+    if bind_root && fresh && ran.outcome.ok() {
+        let path = dir.join(format!("{}.olean", crate::env::ROOT_MODULE));
+        match file_sha256(&path).and_then(|sha| Ok((sha, std::fs::metadata(&path)?.len()))) {
+            Ok((sha, bytes)) => {
+                ran.record
+                    .outputs
+                    .insert("root_olean_sha256".into(), json!(sha));
+                ran.record
+                    .outputs
+                    .insert("root_olean_bytes".into(), json!(bytes));
+                ran.record
+                    .outputs
+                    .insert("root_imports".into(), json!(modules));
+            }
+            Err(error) => {
+                ran.record.verdict = StepVerdict::Fault;
+                ran.record.reason =
+                    format!("the synthetic replay root could not be bound: {error}");
+            }
+        }
+    }
     rec.announce(&ran.record).await;
-    let root = (ran.outcome.ok() && fresh).then_some(dir);
+    let root = (ran.outcome.ok() && fresh && ran.record.verdict == StepVerdict::Ok).then_some(dir);
     Ok((Some(ran.record), root))
 }
 
@@ -2029,6 +2057,7 @@ struct PairPlaces {
     export_challenge: u32,
     build_solution: u32,
     check_modules: Option<u32>,
+    trial_views: Option<u32>,
     export_solution: u32,
     analyze: u32,
     /// The first kernel's; the profile's kernels follow in its order.
@@ -2037,15 +2066,23 @@ struct PairPlaces {
 }
 
 impl PairPlaces {
-    fn new(first: u32, env: &Environment, modules: &[String]) -> PairPlaces {
+    fn new(first: u32, env: &Environment, modules: &[String], trial: bool) -> PairPlaces {
         let check = checks_modules(env, modules);
-        let export_solution = first + 2 + u32::from(check);
+        let after_check = first + 2 + u32::from(check);
+        let trial_views = trial.then_some(after_check);
+        let export_solution = after_check
+            + if trial {
+                dependency_trial::OBSERVATION_STEPS
+            } else {
+                0
+            };
         let analyze = export_solution + 1;
         let kernels = analyze + 1;
         PairPlaces {
             export_challenge: first,
             build_solution: first + 1,
             check_modules: check.then_some(first + 2),
+            trial_views,
             export_solution,
             analyze,
             kernels,
@@ -2382,7 +2419,7 @@ fn challenge_source_root(w: &Path, k: usize) -> PathBuf {
 
 /// Verify a pair.
 pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunOutput> {
-    run_pair_inner(ctx, spec, false).await
+    run_pair_inner(ctx, spec, false, None).await
 }
 
 /// The worker's exact private base-capture selection. Never selected by a submitted spec.
@@ -2390,13 +2427,25 @@ pub async fn run_pair_capture_dependency_base(
     ctx: &Context<'_>,
     spec: &PairSpec,
 ) -> anyhow::Result<RunOutput> {
-    run_pair_inner(ctx, spec, true).await
+    run_pair_inner(ctx, spec, true, None).await
+}
+
+/// Run a selected, already authorized immutable-dependency trial. All existing proof checks
+/// remain, with per-module replay restricted by actual measured import coverage.
+pub async fn run_pair_verified_dependencies(
+    ctx: &Context<'_>,
+    spec: &PairSpec,
+    trial: &DependencyTrial<'_>,
+) -> anyhow::Result<RunOutput> {
+    trial.check_context(ctx, spec)?;
+    run_pair_inner(ctx, spec, false, Some(trial)).await
 }
 
 async fn run_pair_inner(
     ctx: &Context<'_>,
     spec: &PairSpec,
     capture_dependency_base: bool,
+    trial: Option<&DependencyTrial<'_>>,
 ) -> anyhow::Result<RunOutput> {
     let started = now();
     let mut rec = Recorder::new(ctx);
@@ -2648,7 +2697,7 @@ async fn run_pair_inner(
     let scratch = w.join("scratch");
     let standard: Vec<String> = STANDARD_AXIOMS.iter().map(|a| a.to_string()).collect();
     let no_comparisons = ComparisonExports::default();
-    let places = PairPlaces::new(rec.next_idx(), ctx.env, &modules);
+    let places = PairPlaces::new(rec.next_idx(), ctx.env, &modules, trial.is_some());
     let earlier = rec.decided();
     let (xc, after_build) = {
         let r = &rec;
@@ -2791,12 +2840,29 @@ async fn run_pair_inner(
                             &modules,
                             &sol_lp,
                             ModuleCheck::Replay,
+                            capture_dependency_base || trial.is_some(),
                         )
                         .await?
                     }
                     None => (None, None),
                 };
                 let blocked = blocked || check.as_ref().is_some_and(decides);
+                let trial_views = if let (Some(trial), Some(first)) = (trial, places.trial_views) {
+                    dependency_trial::observe(
+                        r,
+                        ctx,
+                        trial,
+                        spec,
+                        first,
+                        blocked || check.is_none(),
+                        &sol_lp,
+                        &bs,
+                    )
+                    .await
+                } else {
+                    dependency_trial::TrialViews::default()
+                };
+                let blocked = blocked || (trial.is_some() && !trial_views.covered);
                 let kernels = kernels(
                     r,
                     ctx,
@@ -2812,7 +2878,7 @@ async fn run_pair_inner(
                     &standard,
                 )
                 .await;
-                anyhow::Ok((check, kernels))
+                anyhow::Ok((check, kernels, trial_views))
             };
             // 6-8. Export the solution, QED's own analysis of the two exports, then the kernels
             // that read the export and the comparator.
@@ -2996,9 +3062,11 @@ async fn run_pair_inner(
         };
         tokio::join!(export_challenge.clone(), after_build)
     };
-    let (bs, (check, module_kernels), (xs, analysis, export_kernels, comparator)) = after_build?;
+    let (bs, (check, module_kernels, mut trial_views), (xs, analysis, export_kernels, comparator)) =
+        after_build?;
     let mut ran = vec![xc, bs, xs, analysis.record];
     ran.extend(check);
+    ran.append(&mut trial_views.records);
     ran.extend(module_kernels);
     ran.extend(export_kernels);
     ran.extend(comparator);
@@ -3013,6 +3081,21 @@ async fn run_pair_inner(
     if capture_dependency_base {
         dependency_capture::capture_base(&mut rec, ctx, spec, &sol_lp, &ch_export).await;
     }
+    let dependency_record = if let Some(trial) = trial {
+        Some(
+            dependency_trial::finish(
+                &mut rec,
+                ctx,
+                trial,
+                spec,
+                trial_views,
+                [&ch_export, &sol_export],
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     // 9. Seal.
     // The theorem a pair lists is the solution's, as Lean checked it, and its statement is the
     // challenge's: the target's own for a proof, its negation for a disproof (docs/verification.md,
@@ -3070,7 +3153,7 @@ async fn run_pair_inner(
     let lean_githash = exports_githash(w);
     let attestation = Attestation {
         schema: SCHEMA.into(),
-        research_dependency: None,
+        research_dependency: dependency_record.clone(),
         subject: Subject::Pair(PairSubject {
             source: spec.source.clone(),
             external_id: spec.external_id.clone(),
@@ -3108,6 +3191,7 @@ async fn run_pair_inner(
     .seal()?;
     Ok(RunOutput {
         attestation,
+        dependency_record,
         declarations,
         pair,
         ancestry: vec![],
@@ -4025,6 +4109,7 @@ async fn run_project_input(
     .seal()?;
     Ok(RunOutput {
         attestation,
+        dependency_record: None,
         declarations: listed,
         pair: None,
         ancestry,

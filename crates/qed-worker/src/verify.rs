@@ -307,8 +307,46 @@ async fn run_created(
         .await
         .inspect_err(|error| tracing::warn!(run = %run_id, %error, "could not tell whether the run re-checks a verdict; building every module"))
         .unwrap_or(true);
-    let fast_terminal = app.config.allows_fast_terminal_poll_canary(env, spec);
-    let seed = if app.config.allows_early_reader_seed_canary(env, spec) {
+    // Private capture and trial selection is independent of caller input beyond the exact
+    // operator allowlist. Admission failure precedes any proof stage and leaves ordinary policy.
+    let base_capture = crate::dependency_base_capture::select(
+        &app.config,
+        &app.pool,
+        env,
+        spec,
+        input,
+        job.id,
+        run_id,
+    )
+    .await
+    .is_some();
+    let selected_trial = crate::dependency_base_capture::select_trial(
+        &app.config,
+        &app.pool,
+        env,
+        spec,
+        input,
+        job.id,
+        run_id,
+    )
+    .await;
+    let admitted_trial = match selected_trial {
+        Some(selected) => {
+            match crate::dependency_trial::admit(app, selected, env, reference_sha256, spec, run_id)
+                .await
+            {
+                Ok(admitted) => Some(admitted),
+                Err(_) => {
+                    tracing::warn!(run = %run_id, "private dependency admission was not established; using ordinary verification");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let private_policy = base_capture || admitted_trial.is_some();
+    let fast_terminal = !private_policy && app.config.allows_fast_terminal_poll_canary(env, spec);
+    let seed = if !private_policy && app.config.allows_early_reader_seed_canary(env, spec) {
         match spec {
             Spec::Pair(pair) => crate::kube::early_reader_seed::Seed::for_pair(&work, env, pair),
             _ => None,
@@ -316,7 +354,7 @@ async fn run_created(
     } else {
         None
     };
-    let spread = app.config.first_placement_spread.allows(env, spec);
+    let spread = !private_policy && app.config.first_placement_spread.allows(env, spec);
     let selected = app
         .kube
         .as_ref()
@@ -327,11 +365,25 @@ async fn run_created(
         None => app.executor.as_ref(),
     };
     let executor = crate::room::Watched::new(inner);
+    let guarded = admitted_trial
+        .as_ref()
+        .map(|trial| crate::dependency_trial::GuardedExecutor {
+            inner: &executor,
+            bundle: &trial.materialized,
+        });
+    let effective_executor: &dyn pipeline::Executor = match &guarded {
+        Some(guarded) => guarded,
+        None => &executor,
+    };
+    let effective_env = admitted_trial
+        .as_ref()
+        .map(|trial| &trial.environment)
+        .unwrap_or(env);
     let ctx = Context {
-        env,
+        env: effective_env,
         reference,
         reference_sha256: reference_sha256.to_string(),
-        executor: &executor,
+        executor: effective_executor,
         blobs: app.blobs.as_ref(),
         observer: &observer,
         work: work.clone(),
@@ -340,27 +392,39 @@ async fn run_created(
         operated_by: "qed".into(),
         keep_exports_up_to: app.config.keep_exports_up_to,
         limits: Default::default(),
-        allow_shared_module_replay: app.config.shared_module_replay.allows(env, spec),
-        replay_memory_canary: app.kube.is_some()
+        allow_shared_module_replay: !private_policy
+            && app.config.shared_module_replay.allows(env, spec),
+        replay_memory_canary: !private_policy
+            && app.kube.is_some()
             && app.config.allows_replay_memory_canary(env, spec),
-        stage_codec_canary: app.kube.is_some() && app.config.allows_stage_codec_canary(env, spec),
-        comparator_derive_canary: app.kube.is_some()
+        stage_codec_canary: !private_policy
+            && app.kube.is_some()
+            && app.config.allows_stage_codec_canary(env, spec),
+        comparator_derive_canary: !private_policy
+            && app.kube.is_some()
             && app.config.allows_comparator_derive_canary(env, spec),
-        warm_placement_canary: app.kube.is_some()
+        warm_placement_canary: !private_policy
+            && app.kube.is_some()
             && app.config.allows_warm_placement_canary(env, spec),
-        pair_readers_prestage_canary: app.kube.is_some()
+        pair_readers_prestage_canary: !private_policy
+            && app.kube.is_some()
             && app.config.allows_pair_readers_prestage_canary(env, spec),
         modules: module_registry
             .as_ref()
-            .filter(|_| !rechecks)
+            .filter(|_| !rechecks && !private_policy)
             .map(|r| r as &dyn qed_verify::reuse::ModuleRegistry),
     };
-    // The recording intent must come from trusted selection, independently of the attestation.
-    // The private dependency trial has no selector or activation path yet.
-    let record_intent = record::RecordIntent::Ordinary;
     let started = std::time::Instant::now();
     let out = match spec {
-        Spec::Pair(p) => pipeline::run_pair(&ctx, p).await,
+        Spec::Pair(p) => {
+            if let Some(admitted) = &admitted_trial {
+                pipeline::run_pair_verified_dependencies(&ctx, p, &admitted.policy()).await
+            } else if base_capture {
+                pipeline::run_pair_capture_dependency_base(&ctx, p).await
+            } else {
+                pipeline::run_pair(&ctx, p).await
+            }
+        }
         Spec::Project(p) => pipeline::run_project(&ctx, p).await,
         Spec::Source(s) => pipeline::run_source(&ctx, s).await,
     };
@@ -374,6 +438,17 @@ async fn run_created(
         anyhow::bail!("the job's lease was lost during the run; another worker has it");
     }
     let att = &out.attestation;
+    let record_intent = match &admitted_trial {
+        Some(trial) => {
+            trial.check_record(&out)?;
+            record::RecordIntent::PrivateDependencyTrial {
+                owner_id: trial.owner(),
+                job_id: job.id,
+                expected: out.dependency_record.as_ref(),
+            }
+        }
+        None => record::RecordIntent::Ordinary,
+    };
     record_intent.check_attestation(att)?;
     let bytes = att.canonical_bytes()?;
     app.blobs.put(bytes).await?;
@@ -408,7 +483,7 @@ async fn run_created(
     }
     tx.commit().await?;
     crate::metrics::run_finished(att.claim.result.as_str(), started.elapsed().as_secs_f64());
-    crate::modules::count_outcomes(att, module_registry.as_ref(), rechecks);
+    crate::modules::count_outcomes(att, module_registry.as_ref(), rechecks || private_policy);
     tracing::info!(candidate = %external_id, run = %run_id, result = att.claim.result.as_str(), seq = recorded.log_entry.seq,
         attestation = %att.attestation_sha256, "recorded");
     // Only now, with the verdict recorded and the job done, the compiled modules a later run may

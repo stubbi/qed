@@ -112,6 +112,7 @@ impl BaseReport {
         bundle_sha256: &str,
         check_report_sha256: &str,
     ) -> anyhow::Result<()> {
+        validate_core_env(env)?;
         ensure!(
             self.schema == REPORT_SCHEMA
                 && self.bundle.schema == BUNDLE_SCHEMA
@@ -121,6 +122,8 @@ impl BaseReport {
                 && self.bundle.reference_sha256 == reference_sha256
                 && self.bundle.reference_sha256 == a.evidence.reference_sha256
                 && a.environment.id == env.id
+                && a.environment.toolchain == env.toolchain
+                && a.environment.lean_githash == import_observation::LEAN_PIN
                 && a.environment.images == env.images
                 && a.environment.kernel_profile == env.kernel_profile
                 && env.images.get("verify") == Some(&self.image)
@@ -141,6 +144,7 @@ impl BaseReport {
                 && capture.sandbox == "trusted"
                 && capture.verdict == StepVerdict::Ok
                 && capture.exit_code == Some(0)
+                && capture.command == ["qed-verify", "capture-dependency-base"]
                 && digest_output(capture, "bundle_sha256")? == bundle_sha256
                 && digest_output(capture, "check_report_sha256")? == check_report_sha256
                 && capture.outputs.get("parts") == Some(&json!(self.bundle.parts))
@@ -162,7 +166,13 @@ impl BaseReport {
                     .map(canonical::sha256_of_serializable)
                     .collect::<Result<Vec<_>, _>>()?
                     == self.preceding_step_sha256
-                && a.steps.get(capture.idx as usize) == Some(capture),
+                && a.steps.get(capture.idx as usize) == Some(capture)
+                && a.steps.len() == prior.len() + 2
+                && a.steps.last().is_some_and(|s| s.name == "seal"
+                    && s.kind == StepKind::Seal
+                    && s.verdict == StepVerdict::Ok
+                    && s.counts
+                    && s.sandbox == "trusted"),
             "base report does not bind its actual preceding step records"
         );
         let records = module::recordable(a);
@@ -181,6 +191,50 @@ impl BaseReport {
                 "base part identity differs from the sealed build record"
             );
         }
+        let names = self
+            .bundle
+            .parts
+            .iter()
+            .map(|p| p.module.clone())
+            .collect::<Vec<_>>();
+        let qed_core::attestation::Subject::Pair(subject) = &a.subject else {
+            anyhow::bail!("base verification is not an ordinary pair")
+        };
+        ensure!(
+            subject.source == "verification-requests"
+                && subject
+                    .inputs
+                    .iter()
+                    .filter(|i| i.role == "challenge")
+                    .map(|i| i.module.as_str())
+                    .eq(names.iter().map(String::as_str))
+                && subject
+                    .inputs
+                    .iter()
+                    .filter(|i| i.role == "solution" && i.module == SUBMISSION)
+                    .count()
+                    == 1,
+            "base signed subject differs from captured ordinary pair"
+        );
+        check_completed(env, &names, prior, &self.image)?;
+        for expected in
+            std::iter::once(("lean", env.lean())).chain(env.kernels.iter().filter_map(|k| {
+                k.argv
+                    .first()
+                    .map(|p| (k.name.as_str(), std::path::PathBuf::from(p)))
+            }))
+        {
+            let (name, path) = expected;
+            ensure!(
+                a.environment
+                    .tools
+                    .iter()
+                    .filter(|t| t.name == name && t.sha256 == tool_sha256(&path))
+                    .count()
+                    == 1,
+                "base signed tool identity differs from the current exact image"
+            );
+        }
         ensure!(
             self.fresh.len() == 2
                 && self.modules.len() == 4
@@ -194,37 +248,159 @@ impl BaseReport {
                     .eq(self.bundle.parts.iter().map(|p| p.module.as_str())),
             "base report is missing its full views or declarations"
         );
+        let fresh = self.fresh_for(Observer::Lean)?;
+        let raw_roots = &fresh.observation.roots;
+        ensure!(
+            raw_roots.len() == 4 && raw_roots[0] == env.toolchain_dir.join("lib/lean"),
+            "base historical roots differ from the core image"
+        );
+        let work = raw_roots[3]
+            .parent()
+            .context("base historical work root missing")?;
+        ensure!(
+            work.file_name().and_then(|n| n.to_str()) == Some(&format!("qed-run-{}", self.run_id))
+                && raw_roots[1] == work.join("sealed/solution")
+                && raw_roots[2] == work.join("sealed/challenge")
+                && raw_roots[3] == work.join("root"),
+            "base historical roots differ from the exact run"
+        );
         let mut observed_steps = BTreeSet::new();
-        for view in self.fresh.iter().chain(&self.modules) {
+        for (view, mode) in self
+            .fresh
+            .iter()
+            .map(|v| (v, Mode::Fresh))
+            .chain(self.modules.iter().map(|v| (v, Mode::Module)))
+        {
             let s = prior
                 .get(view.step as usize)
                 .context("base observation step missing")?;
+            let observation = &view.view.observation;
+            let target = observation.target.as_str();
+            let (label, reader) = reader_path(env, view.observer)?;
+            let flag = if mode == Mode::Fresh {
+                "--fresh"
+            } else {
+                "--module"
+            };
+            let mut expected = vec![reader.display().to_string(), flag.into(), target.into()];
+            for path in raw_roots {
+                expected.extend([
+                    "--root".into(),
+                    path.display()
+                        .to_string()
+                        .replace(&work.display().to_string(), "/work"),
+                ]);
+            }
+            expected.push(format!(
+                "> /work/exports/dependency-view-{label}-{target}.json"
+            ));
+            let schema = if view.observer == Observer::Lean {
+                import_observation::SCHEMA
+            } else {
+                import_observation::LEAN4LEAN_SCHEMA
+            };
             ensure!(
                 observed_steps.insert(view.step)
                     && s.idx == view.step
-                    && s.name.starts_with("observe:dependency-view:")
+                    && s.name == view_name(view.observer, target)
+                    && s.command == expected
                     && s.kind == StepKind::Analyze
                     && s.counts
+                    && observation.mode == mode
+                    && observation.schema == schema
+                    && observation.roots == *raw_roots
+                    && observation.lean_githash == import_observation::LEAN_PIN
+                    && (if mode == Mode::Fresh {
+                        target == ROOT_MODULE
+                    } else {
+                        names.iter().any(|n| n == target)
+                    })
                     && digest_output(s, "binary_sha256")? == view.binary_sha256
+                    && view.binary_sha256 == tool_sha256(&reader)
                     && digest_output(s, "bound_view_sha256")?
                         == canonical::sha256_of_serializable(&view.view)?,
-                "base observation was not bound by its actual step"
+                "base observation was not bound by its actual exact step"
             );
             isolated_ok(s, &self.image)?;
         }
-        for observer in [Observer::Lean, Observer::Lean4Lean] {
-            self.fresh_for(observer)?;
-            for part in &self.bundle.parts {
-                ensure!(
-                    self.modules
+        let mut declared = BTreeSet::new();
+        for (part, module) in self.bundle.parts.iter().zip(&self.axioms.modules) {
+            let measured = fresh
+                .observation
+                .modules
+                .iter()
+                .find(|m| m.module == part.module)
+                .context("base module observation missing")?;
+            let names = measured
+                .run_declared_names
+                .as_ref()
+                .context("base declaration inventory missing")?;
+            ensure!(
+                !names.is_empty()
+                    && names
                         .iter()
-                        .filter(
-                            |v| v.observer == observer && v.view.observation.target == part.module
+                        .map(String::as_str)
+                        .eq(module.declarations.iter().map(|d| d.name.as_str())),
+                "base declaration evidence does not cover the observed inventory"
+            );
+            for d in &module.declarations {
+                ensure!(
+                    !d.name.is_empty()
+                        && declared.insert(&d.name)
+                        && matches!(
+                            d.kind.as_str(),
+                            "def"
+                                | "theorem"
+                                | "opaque"
+                                | "quot"
+                                | "inductive"
+                                | "constructor"
+                                | "recursor"
                         )
-                        .count()
-                        == 1,
-                    "base standalone observation missing or repeated"
+                        && [
+                            d.type_sha256.as_str(),
+                            d.statement_sha256.as_str(),
+                            d.local_sha256.as_str()
+                        ]
+                        .iter()
+                        .all(|h| module::is_sha256(h))
+                        && d.value_sha256.as_deref().is_none_or(module::is_sha256)
+                        && (!matches!(d.kind.as_str(), "def" | "theorem" | "opaque")
+                            || d.value_sha256.is_some())
+                        && d.axioms
+                            .iter()
+                            .all(|a| crate::export::STANDARD_AXIOMS.contains(&a.as_str()))
+                        && d.axioms.windows(2).all(|w| w[0] < w[1]),
+                    "base declaration evidence is incomplete or conditional"
                 );
+            }
+        }
+        check_fresh_root(fresh, &names, prior)?;
+        let mut normalized = self.fresh_for(Observer::Lean4Lean)?.clone();
+        normalized.observation.schema = import_observation::SCHEMA.into();
+        normalized.observation.lean4lean_commit = None;
+        normalized.observation.finalized_main_module = None;
+        ensure!(
+            normalized == *fresh,
+            "base actual full-fresh observations differ"
+        );
+        for observer in [Observer::Lean, Observer::Lean4Lean] {
+            let full = self.fresh_for(observer)?;
+            check_fresh_root(full, &names, prior)?;
+            for part in &self.bundle.parts {
+                let mut matching = self
+                    .modules
+                    .iter()
+                    .filter(|v| v.observer == observer && v.view.observation.target == part.module);
+                let view = matching
+                    .next()
+                    .context("base standalone observation missing")?;
+                ensure!(
+                    matching.next().is_none(),
+                    "base standalone observation repeated"
+                );
+                crate::import_coverage::check_covered_imports(full, &view.view, None, observer)
+                    .map_err(anyhow::Error::msg)?;
             }
         }
         Ok(())
@@ -305,6 +481,19 @@ fn profile(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<String> {
                 .is_some_and(|(_, sha)| module::is_sha256(sha)),
         "base executor does not use the exact immutable verifier image"
     );
+    validate_core_env(env)?;
+    Ok(image.clone())
+}
+
+fn validate_core_env(env: &crate::env::Environment) -> anyhow::Result<()> {
+    ensure!(
+        env.id == "v4.33.1-core"
+            && env.toolchain == "leanprover/lean4:v4.33.1"
+            && env.kernel_profile == "v4.33-fresh+v4.36-advisory"
+            && env.packages.is_empty()
+            && env.lean_path.is_empty(),
+        "base is outside the pinned ordinary core descriptor"
+    );
     let counted: BTreeSet<_> = env
         .kernels
         .iter()
@@ -346,12 +535,12 @@ fn profile(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<String> {
             ]),
         "base profile does not contain every qualified export reader"
     );
-    Ok(image.clone())
+    Ok(())
 }
 
 fn check_completed(
-    ctx: &Context<'_>,
-    spec: &PairSpec,
+    env: &crate::env::Environment,
+    modules: &[String],
     steps: &[StepRecord],
     image: &str,
 ) -> anyhow::Result<()> {
@@ -359,9 +548,9 @@ fn check_completed(
         RunResult::of_steps(steps) == RunResult::Pass,
         "base verification did not pass"
     );
-    for f in &spec.challenge {
+    for name in modules {
         check_build(
-            step(steps, &format!("{}{}", module::BUILD_STEP_PREFIX, f.module))?,
+            step(steps, &format!("{}{}", module::BUILD_STEP_PREFIX, name))?,
             image,
         )?;
     }
@@ -374,8 +563,7 @@ fn check_completed(
         isolated_ok(step(steps, name)?, image)?;
     }
     let check = step(steps, "check:modules")?;
-    let module_tool = ctx
-        .env
+    let module_tool = env
         .module_check
         .as_ref()
         .context("base module checker missing")?;
@@ -385,14 +573,14 @@ fn check_completed(
         "/work/root/QedRoot.olean".into(),
     ]
     .into_iter()
-    .chain(spec.challenge.iter().map(|f| f.module.clone()))
+    .chain(modules.iter().cloned())
     .chain(std::iter::once(SUBMISSION.into()))
     .collect::<Vec<_>>();
     ensure!(
         check.command == expected_check && check.counts,
         "base module check command differs"
     );
-    for k in &ctx.env.kernels {
+    for k in &env.kernels {
         let s = step(steps, &format!("kernel:{}", k.name))?;
         isolated_ok(s, image)?;
         let binary = k.argv.first().context("kernel binary missing")?;
@@ -412,13 +600,10 @@ fn check_completed(
                 k.name
             );
         } else {
-            ensure!(
-                s.outputs.get("input").and_then(Value::as_str) == Some("export"),
-                "base advisory kernel did not read its export"
-            );
+            check_advisory(env, k, steps, s)?;
         }
     }
-    if ctx.env.comparator.is_some() {
+    if env.comparator.is_some() {
         let cmp = step(steps, "compare:comparator")?;
         ensure!(
             matches!(cmp.verdict, StepVerdict::Ok | StepVerdict::NotApplicable),
@@ -428,6 +613,40 @@ fn check_completed(
             isolated_ok(cmp, image)?;
         }
     }
+    Ok(())
+}
+
+pub(super) fn check_advisory(
+    env: &crate::env::Environment,
+    k: &crate::env::KernelSpec,
+    steps: &[StepRecord],
+    s: &StepRecord,
+) -> anyhow::Result<()> {
+    let expected = k
+        .argv
+        .iter()
+        .map(|arg| {
+            arg.replace("{export}", "/work/exports/solution.ndjson")
+                .replace("{config}", &format!("/work/scratch/{}.json", k.name))
+        })
+        .collect::<Vec<_>>();
+    let solution_sha = digest_output(step(steps, "analyze")?, "solution_export_sha256")?;
+    ensure!(
+        env.kernels.iter().any(|spec| spec == k)
+            && k.input == KernelInput::Export
+            && s.outputs.get("input").and_then(Value::as_str) == Some("export")
+            && digest_output(s, "export_sha256")? == solution_sha
+            && s.command == expected
+            && ![
+                "checked_export_sha256",
+                "left_out_unsafe",
+                "left_out_partial",
+                "left_out"
+            ]
+            .iter()
+            .any(|key| s.outputs.contains_key(*key)),
+        "the selected ordinary advisory reader did not replay the complete exact export"
+    );
     Ok(())
 }
 
@@ -443,25 +662,20 @@ fn view_name(observer: Observer, target: &str) -> String {
     )
 }
 
-fn view_command(
-    ctx: &Context<'_>,
-    roots: &[Root],
-    mode: Mode,
-    target: &str,
+fn reader_path(
+    env: &crate::env::Environment,
     observer: Observer,
-) -> anyhow::Result<(crate::local::Command, std::path::PathBuf, String)> {
-    let (name, reader) = match observer {
+) -> anyhow::Result<(&'static str, std::path::PathBuf)> {
+    Ok(match observer {
         Observer::Lean => (
             "lean",
-            ctx.env
-                .exporter
+            env.exporter
                 .parent()
                 .context("view reader directory missing")?
                 .join("qed-view-report"),
         ),
         Observer::Lean4Lean => {
-            let k = ctx
-                .env
+            let k = env
                 .kernels
                 .iter()
                 .find(|k| k.name == "lean4lean-4.33.1")
@@ -478,7 +692,17 @@ fn view_command(
                     .join("qed-lean4lean-view-report"),
             )
         }
-    };
+    })
+}
+
+fn view_command(
+    ctx: &Context<'_>,
+    roots: &[Root],
+    mode: Mode,
+    target: &str,
+    observer: Observer,
+) -> anyhow::Result<(crate::local::Command, std::path::PathBuf, String)> {
+    let (name, reader) = reader_path(ctx.env, observer)?;
     let binary_sha256 = tool_sha256(&reader);
     ensure!(
         module::is_sha256(&binary_sha256),
@@ -598,6 +822,52 @@ pub(super) async fn observe_view(
     result
 }
 
+fn check_fresh_root(
+    view: &BoundObservation,
+    modules: &[String],
+    steps: &[StepRecord],
+) -> anyhow::Result<()> {
+    let root = view
+        .observation
+        .modules
+        .iter()
+        .find(|m| m.module == ROOT_MODULE)
+        .context("full fresh synthetic root missing")?;
+    let names = modules
+        .iter()
+        .cloned()
+        .chain(std::iter::once(SUBMISSION.into()))
+        .collect::<Vec<_>>();
+    let imports = names
+        .iter()
+        .map(|module| import_observation::Import {
+            module: module.clone(),
+            import_all: false,
+            is_exported: true,
+            is_meta: false,
+        })
+        .collect::<Vec<_>>();
+    let part = view
+        .parts
+        .iter()
+        .find(|p| p.role == RootRole::Synthetic && p.region.path == "QedRoot.olean")
+        .context("full fresh root file missing")?;
+    let check = step(steps, "check:modules")?;
+    ensure!(
+        root.declared_imports == imports
+            && root.run_declared_names.as_deref() == Some(&[])
+            && part.sha256 == digest_output(check, "root_olean_sha256")?
+            && check
+                .outputs
+                .get("root_olean_bytes")
+                .and_then(Value::as_u64)
+                == Some(part.region.bytes)
+            && check.outputs.get("root_imports") == Some(&json!(names)),
+        "actual full fresh root does not bind the checked module list and pre-dispatch digest"
+    );
+    Ok(())
+}
+
 fn base_parts(
     spec: &PairSpec,
     steps: &[StepRecord],
@@ -669,7 +939,16 @@ pub(super) async fn capture_base(
 ) {
     let result = async {
         let image = profile(ctx, spec)?;
-        check_completed(ctx, spec, &rec.steps, &image)?;
+        check_completed(
+            ctx.env,
+            &spec
+                .challenge
+                .iter()
+                .map(|f| f.module.clone())
+                .collect::<Vec<_>>(),
+            &rec.steps,
+            &image,
+        )?;
         let root_dir = ctx.work.join("root");
         let tc = ctx.env.toolchain_dir.join("lib/lean");
         let expected_roots = [
@@ -728,6 +1007,15 @@ pub(super) async fn capture_base(
             "the actual two full-fresh import observations differ"
         );
         let (parts, observed) = base_parts(spec, &rec.steps, &fresh.view)?;
+        check_fresh_root(
+            &fresh.view,
+            &spec
+                .challenge
+                .iter()
+                .map(|f| f.module.clone())
+                .collect::<Vec<_>>(),
+            &rec.steps,
+        )?;
         let solution = fresh
             .view
             .parts
@@ -747,7 +1035,9 @@ pub(super) async fn capture_base(
             .find(|p| p.role == RootRole::Synthetic && p.region.path == "QedRoot.olean")
             .context("synthetic root is missing")?;
         ensure!(
-            root.sha256 == file_sha256(&root_dir.join("QedRoot.olean"))?,
+            root.sha256 == file_sha256(&root_dir.join("QedRoot.olean"))?
+                && root.sha256
+                    == digest_output(step(&rec.steps, "check:modules")?, "root_olean_sha256")?,
             "fresh root changed"
         );
         let mut modules = Vec::new();
@@ -769,6 +1059,13 @@ pub(super) async fn capture_base(
                             == Some(&names.names),
                     "standalone base target differs from the full fresh view"
                 );
+                let full = if observer == Observer::Lean {
+                    &fresh.view
+                } else {
+                    &l4_fresh.view
+                };
+                crate::import_coverage::check_covered_imports(full, &view.view, None, observer)
+                    .map_err(anyhow::Error::msg)?;
                 modules.push(view);
             }
         }
