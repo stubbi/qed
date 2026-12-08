@@ -4,6 +4,12 @@
 --
 -- A row is evidence derived from a sealed verification: the worker appends it once the
 -- verification is recorded, and nobody but the owner changes or removes it.
+-- An internal index digest, not a module key. Ordered JSON of a concrete text[] is
+-- deterministic; UTF-8 fixes its encoding. The original array is always compared too.
+create function module_imports_digest(text[]) returns bytea
+    language sql immutable strict parallel safe
+    return sha256(convert_to(array_to_json($1)::text, 'UTF8'));
+
 create table module_records (
     key                 text not null check (key ~ '^[0-9a-f]{64}$'),
     environment_id      text not null references environments(id),
@@ -14,6 +20,7 @@ create table module_records (
     lean_sha256         text not null check (lean_sha256 ~ '^[0-9a-f]{64}$'),
     -- The compiled SHA-256 of each module the run sealed before this one, in build order.
     imports             text[] not null default '{}' check (cardinality(imports) <= 64),
+    imports_digest      bytea generated always as (module_imports_digest(imports)) stored,
     compiled_sha256     text not null check (compiled_sha256 ~ '^[0-9a-f]{64}$'),
     compiled_bytes      bigint not null check (compiled_bytes between 1 and 67108864),
     -- The verification whose build step compiled it, and that step's name.
@@ -37,9 +44,12 @@ create unique index module_records_key on module_records (key, owner_id) nulls n
 -- POST /api/v1/modules/find: look up the inputs within the public or requester's ownership
 -- range, newest first, regardless of how many other clients compiled the same module.
 create index module_records_public_inputs on module_records
-    (environment_id, source_sha256, module, created_at desc) where owner_id is null;
+    (environment_id, source_sha256, module, imports_digest, created_at desc) where owner_id is null;
 create index module_records_private_inputs on module_records
-    (owner_id, environment_id, source_sha256, module, created_at desc) where owner_id is not null;
+    (owner_id, environment_id, source_sha256, module, imports_digest, created_at desc)
+    where owner_id is not null;
+-- Rebuild diagnostics seek to distinct differing digests without scanning identical owners.
+create index module_records_compiled on module_records (key, compiled_sha256);
 create index module_records_verification on module_records (verification_id);
 
 -- The worker appends; it never changes or removes a record (0401_access_roles.sql gave it every

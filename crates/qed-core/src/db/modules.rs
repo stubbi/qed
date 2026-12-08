@@ -95,7 +95,7 @@ fn key_sql() -> String {
 fn inputs_sql() -> String {
     lookup_sql(
         "m.environment_id = $1 and m.source_sha256 = $2 and m.module = $3
-         and m.imports = $4
+         and m.imports_digest = module_imports_digest($4) and m.imports = $4
          and ($6::text is null or m.lean_sha256 = $6)
          and ($7::text is null or m.environment_image = $7)",
         5,
@@ -246,6 +246,32 @@ pub async fn record(
     Ok(added)
 }
 
+// Seek to the next distinct digest on either side of the built one. Even when many clients
+// hold identical bytes, each step is one bounded range read of the (key, compiled_sha256) index.
+const OTHER_BUILDS_SQL: &str = "with recursive lower_hashes(compiled_sha256, n) as (
+         (select compiled_sha256, 1 from module_records
+          where key = $1 and compiled_sha256 < $2 order by compiled_sha256 desc limit 1)
+         union all
+         select next.compiled_sha256, h.n + 1 from lower_hashes h
+         cross join lateral (
+             select compiled_sha256 from module_records
+             where key = $1 and compiled_sha256 < h.compiled_sha256
+             order by compiled_sha256 desc limit 1
+         ) next where h.n < 4
+     ), upper_hashes(compiled_sha256, n) as (
+         (select compiled_sha256, 1 from module_records
+          where key = $1 and compiled_sha256 > $2 order by compiled_sha256 limit 1)
+         union all
+         select next.compiled_sha256, h.n + 1 from upper_hashes h
+         cross join lateral (
+             select compiled_sha256 from module_records
+             where key = $1 and compiled_sha256 > h.compiled_sha256
+             order by compiled_sha256 limit 1
+         ) next where h.n < 4
+     )
+     select compiled_sha256 from lower_hashes
+     union all select compiled_sha256 from upper_hashes limit 4";
+
 /// The compiled SHA-256s, other than `compiled_sha256`, that records of `key` hold, whoever may
 /// see them. A key names everything its build reads, so another SHA-256 means a build that is not
 /// reproducible or a record that is wrong: a signal for QED's operators, never shown to readers.
@@ -254,14 +280,11 @@ pub async fn other_builds(
     key: &str,
     compiled_sha256: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(
-        "select distinct compiled_sha256 from module_records
-         where key = $1 and compiled_sha256 <> $2 limit 4",
-    )
-    .bind(key)
-    .bind(compiled_sha256)
-    .fetch_all(pool)
-    .await
+    sqlx::query_scalar(OTHER_BUILDS_SQL)
+        .bind(key)
+        .bind(compiled_sha256)
+        .fetch_all(pool)
+        .await
 }
 
 #[cfg(test)]
@@ -655,20 +678,6 @@ mod tests {
             .await
             .unwrap();
 
-        // This budget measures the scan, not the planner's choice of index name.
-        fn filtered_rows(plan: &Value) -> u64 {
-            match plan {
-                Value::Array(a) => a.iter().map(filtered_rows).sum(),
-                Value::Object(o) => {
-                    o.get("Rows Removed by Filter")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                        + o.values().map(filtered_rows).sum::<u64>()
-                }
-                _ => 0,
-            }
-        }
-
         for viewer in [None, Some(owner)] {
             let plan: Value = sqlx::query_scalar(&format!(
                 "explain (analyze, buffers, format json) {}",
@@ -684,10 +693,193 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-            let root = &plan[0]["Plan"];
-            let buffers = root["Shared Hit Blocks"].as_u64().unwrap()
-                + root["Shared Read Blocks"].as_u64().unwrap();
-            assert!(filtered_rows(&plan) < 100 && buffers < 100, "{plan}");
+            assert_bounded_plan(&plan);
         }
+    }
+
+    // This budget measures the scan, not the planner's choice of index name.
+    fn assert_bounded_plan(plan: &Value) {
+        fn filtered_rows(plan: &Value) -> u64 {
+            match plan {
+                Value::Array(a) => a.iter().map(filtered_rows).sum(),
+                Value::Object(o) => {
+                    o.get("Rows Removed by Filter")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        + o.values().map(filtered_rows).sum::<u64>()
+                }
+                _ => 0,
+            }
+        }
+        let root = &plan[0]["Plan"];
+        let buffers = root["Shared Hit Blocks"].as_u64().unwrap()
+            + root["Shared Read Blocks"].as_u64().unwrap();
+        assert!(filtered_rows(plan) < 100 && buffers < 100, "{plan}");
+    }
+
+    /// A single requester may build the same module after many different earlier modules.
+    #[tokio::test]
+    async fn input_plans_are_bounded_for_distinct_imports_of_one_owner() {
+        let Some(pool) = testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let owner = identity(&pool, "requester").await;
+        let vid = verification(&pool, 1, "private", Some(owner)).await;
+        let public = verification(&pool, 2, "public", None).await;
+        let mut m = new_module("Statements.Common", OLEAN);
+        m.inputs.imports = vec![SRC.into(), OLEAN.into()];
+        assert_eq!(record_one(&pool, vid, &m).await, 1);
+        // Public and private variants of the same inputs, each compiled after a different import.
+        for (visibility, owner, verification) in
+            [("public", None, public), ("private", Some(owner), vid)]
+        {
+            sqlx::query(
+                "insert into module_records (key, environment_id, module, source_sha256,
+                     lean_sha256, imports, compiled_sha256, compiled_bytes, verification_id,
+                     attestation_sha256, step, status, visibility, owner_id)
+                 select encode(sha256(i::text::bytea), 'hex'), $1, $2, $3, $4,
+                        array[encode(sha256(i::text::bytea), 'hex'), $3], $5, 1, $6, $3,
+                        'build:challenge:Statements.Common', 'kernels_accepted', $7, $8
+                 from generate_series(1, 20000) i",
+            )
+            .bind(ENV)
+            .bind(&m.inputs.module)
+            .bind(SRC)
+            .bind(LEAN)
+            .bind(OLEAN)
+            .bind(verification)
+            .bind(visibility)
+            .bind(owner)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("analyze module_records")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Order matters, even when the imports contain the same digests.
+        for (imports, expected) in [
+            (vec![SRC.into(), OLEAN.into()], Some(vid)),
+            (vec![OLEAN.into(), SRC.into()], None),
+        ] {
+            let lookup = Lookup::Inputs {
+                environment: ENV,
+                module: &m.inputs.module,
+                source_sha256: SRC,
+                imports: &imports,
+                lean_sha256: None,
+                environment_image: None,
+            };
+            let got = find(&pool, &lookup, Some(owner)).await.unwrap();
+            assert_eq!(got.map(|m| m.verification_id), expected);
+            let plan: Value = sqlx::query_scalar(&format!(
+                "explain (analyze, buffers, format json) {}",
+                inputs_sql()
+            ))
+            .bind(ENV)
+            .bind(SRC)
+            .bind(&m.inputs.module)
+            .bind(&imports)
+            .bind(Some(owner))
+            .bind(None::<String>)
+            .bind(None::<String>)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_bounded_plan(&plan);
+        }
+    }
+
+    /// Comparing a fresh build's digest does not scan the identical records of other owners.
+    #[tokio::test]
+    async fn other_builds_reads_only_differing_digest_ranges() {
+        let Some(pool) = testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let owner = identity(&pool, "requester").await;
+        let vid = verification(&pool, 1, "private", Some(owner)).await;
+        let m = new_module("Statements.Common", OLEAN);
+        let key = m.inputs.key();
+        assert_eq!(record_one(&pool, vid, &m).await, 1);
+        sqlx::query(
+            "with owners as (
+                insert into identities (kind, handle, display_name)
+                select 'agent', 'private-' || i, 'Private ' || i
+                from generate_series(1, 20000) i returning id
+             )
+             insert into module_records (key, environment_id, environment_image, module,
+                 source_sha256, lean_sha256, compiled_sha256, compiled_bytes, verification_id,
+                 attestation_sha256, step, status, visibility, owner_id)
+             select $1, $2, $3, $4, $5, $6, $7, 1, $8, $5,
+                    'build:challenge:Statements.Common', 'kernels_accepted', 'private', id
+             from owners",
+        )
+        .bind(&key)
+        .bind(ENV)
+        .bind(&m.inputs.environment_image)
+        .bind(&m.inputs.module)
+        .bind(SRC)
+        .bind(LEAN)
+        .bind(OLEAN)
+        .bind(vid)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("analyze module_records")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(other_builds(&pool, &key, OLEAN).await.unwrap().is_empty());
+        let plan: Value = sqlx::query_scalar(&format!(
+            "explain (analyze, buffers, format json) {OTHER_BUILDS_SQL}"
+        ))
+        .bind(&key)
+        .bind(OLEAN)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_bounded_plan(&plan);
+
+        // The same large group can also be a differing digest. Skip all its duplicates.
+        for compiled in [SRC, OTHER] {
+            assert_eq!(
+                other_builds(&pool, &key, compiled).await.unwrap(),
+                vec![OLEAN.to_string()]
+            );
+            let plan: Value = sqlx::query_scalar(&format!(
+                "explain (analyze, buffers, format json) {OTHER_BUILDS_SQL}"
+            ))
+            .bind(&key)
+            .bind(compiled)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_bounded_plan(&plan);
+        }
+
+        // Repeated differing digests on both sides of the queried one.
+        for (n, compiled) in [(1, SRC), (2, SRC), (3, OTHER), (4, OTHER)] {
+            let owner = identity(&pool, &format!("different-{n}")).await;
+            let vid = verification(&pool, n + 1, "private", Some(owner)).await;
+            let mut different = m.clone();
+            different.compiled_sha256 = compiled.into();
+            assert_eq!(record_one(&pool, vid, &different).await, 1);
+        }
+        let mut got = other_builds(&pool, &key, OLEAN).await.unwrap();
+        got.sort();
+        assert_eq!(got, vec![SRC.to_string(), OTHER.to_string()]);
+        let plan: Value = sqlx::query_scalar(&format!(
+            "explain (analyze, buffers, format json) {OTHER_BUILDS_SQL}"
+        ))
+        .bind(&key)
+        .bind(OLEAN)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_bounded_plan(&plan);
     }
 }

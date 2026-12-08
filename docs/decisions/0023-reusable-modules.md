@@ -223,7 +223,11 @@ of runs at once (`QED_CLASSES`), and a lookup reads at most one index range per 
 its imports at most 64, each checked in the code and by the table. Key and input lookups read the
 public range and, for a private client, its own range. Each is limited to one record before the
 evidence is joined (tests `a_lookup_by_key_uses_its_index` and
-`common_module_inputs_use_owner_specific_index_ranges`). `POST /api/v1/modules/find` counts against the read limit,
+`common_module_inputs_use_owner_specific_index_ranges`). The inputs indexes hold a generated
+32-byte digest of the ordered imports. An exact array comparison remains (test
+`input_plans_are_bounded_for_distinct_imports_of_one_owner`). Rebuild diagnostics seek at most
+four distinct other compiled digests in indexed ranges, skipping identical owners (test
+`other_builds_reads_only_differing_digest_ranges`). `POST /api/v1/modules/find` counts against the read limit,
 as reads do. A download streams from the blob store, checked against the SHA-256 as it goes, with at
 most two chunks held ahead of the client (test `a_download_streams_with_bounded_memory`). Each chunk
 of an object in the bucket is a ranged read of at most 256 KiB, made when the client asks for it, so
