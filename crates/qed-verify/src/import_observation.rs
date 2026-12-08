@@ -98,8 +98,12 @@ pub struct Observation {
     pub lean_githash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lean4lean_commit: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finalized_main_module: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nullable"
+    )]
+    pub finalized_main_module: Option<Option<String>>,
     pub mode: Mode,
     pub target: String,
     pub roots: Vec<PathBuf>,
@@ -145,6 +149,14 @@ where
     T: Deserialize<'de>,
 {
     Option::<T>::deserialize(d)
+}
+
+fn present_nullable<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(d)?))
 }
 
 pub fn read(path: &Path) -> anyhow::Result<Observation> {
@@ -316,7 +328,10 @@ pub fn bind_with(
         Observer::Lean4Lean => {
             report.schema == LEAN4LEAN_SCHEMA
                 && report.lean4lean_commit.as_deref() == Some(LEAN4LEAN_PIN)
-                && report.finalized_main_module.as_deref() == l4_module.then_some(target)
+                && report
+                    .finalized_main_module
+                    .as_ref()
+                    .is_some_and(|main| main.as_deref() == l4_module.then_some(target))
         }
     };
     ensure!(
@@ -667,6 +682,13 @@ mod tests {
                     ""
                 };
                 let observed = read(&dir.join(format!("{prefix}{target}.json"))).unwrap();
+                let temp = tempfile::NamedTempFile::new().unwrap();
+                std::fs::write(
+                    temp.path(),
+                    qed_core::canonical::to_vec_of(&observed).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(read(temp.path()).unwrap(), observed);
                 let roles = [
                     RootRole::Toolchain,
                     RootRole::Dependency,
@@ -712,7 +734,7 @@ mod tests {
         let (mut r, roots) = fixture(&path);
         r.schema = LEAN4LEAN_SCHEMA.into();
         r.lean4lean_commit = Some(LEAN4LEAN_PIN.into());
-        r.finalized_main_module = Some("Base".into());
+        r.finalized_main_module = Some(Some("Base".into()));
         r.finalized_is_module = false;
         r.finalizer = "Lean.Kernel.Environment.finalizeImport".into();
         r.modules[0].ir_data_candidates = None;

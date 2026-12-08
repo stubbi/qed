@@ -658,6 +658,7 @@ pub(super) async fn capture_base(
         let mut normalized = l4_fresh.view.clone();
         normalized.observation.schema = import_observation::SCHEMA.into();
         normalized.observation.lean4lean_commit = None;
+        normalized.observation.finalized_main_module = None;
         ensure!(
             normalized == fresh.view,
             "the actual two full-fresh import observations differ"
