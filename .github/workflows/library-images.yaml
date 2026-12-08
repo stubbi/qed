@@ -14,6 +14,11 @@ on:
         description: Signed QED verifier image by immutable digest
         required: true
         type: string
+      repack_existing:
+        description: Repack the reviewed source-built Formal Conjectures library (ADR 0033)
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -71,15 +76,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
 
-      - name: Build from pinned source, publish and sign the library
+      - name: Build or repack, qualify and sign the library
         if: steps.gate.outputs.publish == 'true'
         env:
           ID: ${{ inputs.environment_id }}
           VERIFY_IMAGE: ${{ inputs.verify_image }}
+          REPACK_EXISTING: ${{ inputs.repack_existing }}
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          digest="$(scripts/build-library-image.sh "$ID" "$VERIFY_IMAGE" "$SHA")"
+          digest="$(scripts/build-library-image.sh "$ID" "$VERIFY_IMAGE" "$SHA" "$REPACK_EXISTING")"
           ref="ghcr.io/stubbi/qed-env@$digest"
           scripts/sign-library-image.sh "$ref" "$SHA"
-          printf 'Environment: %s\n\nSigned library image: %s\n\nVerifier base: %s\n' "$ID" "$ref" "$VERIFY_IMAGE" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Environment: %s\n\nSigned library image: %s\n\nVerifier base: %s\n\nLayout-only repack: %s\n' "$ID" "$ref" "$VERIFY_IMAGE" "$REPACK_EXISTING" >> "$GITHUB_STEP_SUMMARY"
