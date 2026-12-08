@@ -128,8 +128,14 @@ A successful observation is historical as of the list, not a live lock,
 drain proof, artifact authorization or verdict. An absent observation is
 not proof of namespace absence or closure. No raw identities or Job specs
 should be recorded in sealed evidence. Existing Role get/list permissions
-suffice; the additional three read requests and bounded list response
-size/latency must be measured before any trial calls it.
+suffice. Measure the three additional reads before any trial calls it.
+The 64-item limit and two-second budget do not independently limit HTTP
+response bytes. Before runtime use, set and enforce a response-byte cap
+before kube deserializes the body. The typed kube ObjectList also decodes
+`items: null` as an empty vector. A stronger exact empty-list observation
+for transport or reconciliation must first validate the raw list shape,
+including that `items` is a present JSON array. This prototype never treats
+its absent result as closure or artifact authority.
 
 The adapter must not hold a run's path or placement mutex while waiting
 for another run to finish. The selected gate holder needs no lock owned

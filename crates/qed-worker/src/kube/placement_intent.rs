@@ -164,6 +164,9 @@ impl Intent {
     }
 
     fn created(&mut self, receipt: &Receipt, now: u64) -> Observation {
+        if !self.selected.contains_key(&receipt.run) {
+            return Observation::Stale;
+        }
         self.expire(now);
         if self.disabled {
             return Observation::Unavailable;
@@ -195,6 +198,9 @@ impl Intent {
     }
 
     fn observe(&mut self, receipt: &Receipt, pods: &[Pod], now: u64) -> Observation {
+        if !self.selected.contains_key(&receipt.run) {
+            return Observation::Stale;
+        }
         self.expire(now);
         if self.disabled {
             return Observation::Unavailable;
@@ -260,7 +266,11 @@ impl Intent {
     /// Subsequent free Job: invalidate the peer hint until an exact new assignment.
     /// It never takes or waits for the first gate.
     fn later_free(&mut self, run: &str, job: &str) -> bool {
-        if self.disabled || self.gate.as_deref() == Some(run) || job.is_empty() {
+        if self.selected.get(run).is_none_or(|a| a.job.is_none())
+            || self.disabled
+            || self.gate.as_deref() == Some(run)
+            || job.is_empty()
+        {
             return false;
         }
         if self
@@ -274,9 +284,6 @@ impl Intent {
         let Some(active) = self.selected.get_mut(run) else {
             return false;
         };
-        if active.job.is_none() {
-            return false;
-        }
         active.job = Some(job.into());
         active.receipt = None;
         active.seen = None;
@@ -506,5 +513,29 @@ mod tests {
         assert_eq!(t.first("b", "b1", 2), Decision::Ordinary);
         assert_eq!(t.first("unselected", "ordinary", 3), Decision::Ordinary);
         assert_eq!(t.hint("a"), None);
+    }
+
+    #[test]
+    fn unselected_callbacks_cannot_expire_or_disable_the_selected_gate() {
+        let mut t = Intent::default();
+        assert!(t.enqueue("a", 10));
+        assert!(t.enqueue("b", 30));
+        t.first("a", "a1", 1);
+        assert_eq!(t.first("unselected", "a1", 20), Decision::Ordinary);
+        assert!(!t.later_free("unselected", "a1"));
+        let other = receipt("unselected", "a1");
+        assert_eq!(t.created(&other, 20), Observation::Stale);
+        assert_eq!(
+            t.observe(&other, &[pod(&other, "node-other")], 20),
+            Observation::Stale
+        );
+        t.abandon_first("unselected");
+        t.finish("unselected");
+        assert!(!t.disabled);
+        assert_eq!(t.gate.as_deref(), Some("a"));
+        assert_eq!(t.queue.front().map(String::as_str), Some("b"));
+        // A selected callback still enforces the same absolute deadline.
+        assert_eq!(t.created(&receipt("a", "a1"), 20), Observation::Unavailable);
+        assert!(t.disabled);
     }
 }
