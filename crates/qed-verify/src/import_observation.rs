@@ -8,6 +8,8 @@ use std::{
 
 use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 pub const SCHEMA: &str = "qed.module-import-observation/v1";
 pub const LEAN_PIN: &str = "819816b2e0a3bf405af45ae5c7af2491d8f5bee6";
@@ -201,6 +203,51 @@ fn ordinary_part(module: &str, r: &Region, roots: &[Root]) -> anyhow::Result<()>
     Ok(())
 }
 
+fn hash_exact(path: &Path, expected: &std::fs::Metadata, bytes: u64) -> anyhow::Result<String> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let identity = |m: &std::fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    let before = file.metadata()?;
+    ensure!(
+        identity(expected) == identity(&before) && before.is_file(),
+        "observed file changed before read"
+    );
+    let mut reader = (&file).take(bytes + 1);
+    let mut hash = Sha256::new();
+    let mut total = 0;
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        hash.update(&buf[..n]);
+    }
+    let after = file.metadata()?;
+    let path_after = path.symlink_metadata()?;
+    ensure!(
+        total == bytes
+            && identity(&before) == identity(&after)
+            && identity(&before) == identity(&path_after)
+            && path_after.is_file(),
+        "observed file changed during read"
+    );
+    Ok(hex::encode(hash.finalize()))
+}
+
 /// The report records what Lean loaded, not a verdict. Reject unsupported views and hash every
 /// exact region in the trusted worker copy; even toolchain candidate aliases remain explicit.
 /// Callers separately bind the measured release and actual successful kernel invocations.
@@ -270,7 +317,10 @@ pub fn bind(
         ensure!(
             portable(&m.module)
                 && names.insert(m.module.as_str())
-                && matches!(m.ir_phases.as_str(), "runtime" | "comptime" | "all"),
+                && m.import_all
+                && !m.is_exported
+                && m.has_data
+                && m.ir_phases == "all",
             "import observation has an invalid effective module"
         );
         check_imports(&m.declared_imports)?;
@@ -387,7 +437,10 @@ pub fn bind(
                     && report.target_replay_part_index.is_none()
                     && report.target_run_declared_names.is_none()
                     && report.direct_imports.len() == 1
-                    && report.direct_imports[0].module == target,
+                    && report.direct_imports[0].module == target
+                    && !report.direct_imports[0].import_all
+                    && report.direct_imports[0].is_exported
+                    && !report.direct_imports[0].is_meta,
                 "import observation does not identify the fresh root"
             );
             let root = report
@@ -442,7 +495,7 @@ pub fn bind(
             "observed file does not match the independently inspected slot"
         );
         parts.push(BoundPart {
-            sha256: crate::pipeline::file_sha256(&path)?,
+            sha256: hash_exact(&path, &meta, region.bytes)?,
             region,
             role: root.role,
         });
