@@ -15,6 +15,7 @@ pub mod lookup;
 pub mod modules;
 pub mod native;
 pub mod native_graph;
+pub mod placement;
 pub mod record;
 pub mod registry;
 #[cfg(test)]

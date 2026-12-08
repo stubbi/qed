@@ -300,7 +300,15 @@ async fn every_relation_has_the_privileges_of_its_kind() {
         let evidence = EVIDENCE.contains(&table.as_str());
         let migrations = table == "_sqlx_migrations";
         let writable = kind == "r" || kind == "p";
-        let ordinary = writable && !evidence && !migrations;
+        let placement = [
+            "run_placement_scopes",
+            "run_placement_reservations",
+            "run_placement_grants",
+            "run_placement_specs",
+            "run_placement_objects",
+        ]
+        .contains(&table.as_str());
+        let ordinary = writable && !evidence && !migrations && !placement;
         for role in [WEB, WORKER, SIGNER] {
             for privilege in [
                 "select",
@@ -320,8 +328,11 @@ async fn every_relation_has_the_privileges_of_its_kind() {
                     (SIGNER, "select") => SIGNER_READS.contains(&table.as_str()),
                     (SIGNER, "insert") => SIGNER_APPENDS.contains(&table.as_str()),
                     (SIGNER, _) => false,
+                    (WEB, "select") => !placement,
                     (_, "select") => true,
-                    (WORKER, "insert") => ordinary || WORKER_APPENDS.contains(&table.as_str()),
+                    (WORKER, "insert") => {
+                        ordinary || placement || WORKER_APPENDS.contains(&table.as_str())
+                    }
                     (WORKER, "update" | "delete") => ordinary,
                     (WEB, "insert" | "update" | "delete") => web_writes(table, privilege),
                     // Only the summary views it refreshes: MAINTAIN on a table allows LOCK TABLE.

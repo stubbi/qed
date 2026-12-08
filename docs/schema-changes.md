@@ -226,3 +226,14 @@ input generation and finish time. The migration leaves existing sealed attestati
 Adds operator-provisioned verification clients, credential hashes, owner-scoped request batches and
 items. Each item points to a private candidate and its existing verify job. The client row serializes
 admission across replicas. A credential cannot authorize native drafts or a contributor claim. Reported contributors and source references are recorded on each item, separate from account ownership. No existing verdict or attestation changes.
+
+## 0405_run_placement_grants.sql
+
+Adds a held run placement grant ledger with a monotone scope writer,
+retained unique reservations, immutable Job and rendered-spec grants,
+and shared scoped Job/Pod UID identities. The worker may advance a
+writer and record a conservative assignment, but cannot open a scope
+or retire a reservation. No worker dispatch uses the ledger and no
+existing verification, verdict or access route changes. External
+create-authority closure and drain remain unimplemented. Migration
+0404 is reserved for the independently reviewed artifact ledger.
