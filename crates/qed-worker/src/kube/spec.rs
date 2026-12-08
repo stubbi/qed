@@ -104,6 +104,8 @@ pub struct JobSettings {
     pub stage_codec: qed_verify::wire::Codec,
     /// Whether trusted exact-pair gzip selection is permitted with a raw global codec.
     pub stage_codec_canary: bool,
+    /// Environment ID and exact image pin for the trusted first-placement canary.
+    pub warm_library: Option<(String, String)>,
     /// The Secret the kubelet pulls the private verifier image with (`QED_VERIFY_PULL_SECRET`,
     /// ADR 0007). Pods name it in `imagePullSecrets` only, so no container can read it.
     pub pull_secret: Option<String>,
@@ -285,28 +287,34 @@ fn job(
 /// each time. The affinity is a preference: when that node is full or gone, the pod runs elsewhere
 /// and the volume follows it.
 pub fn prefer_node(job: &mut Job, node: &str) {
+    prefer_nodes(job, &[node.into()]);
+}
+
+/// Only a scheduling preference. Empty candidates leave all existing constraints alone.
+pub fn prefer_nodes(job: &mut Job, nodes: &[String]) {
+    if nodes.is_empty() {
+        return;
+    }
     let Some(pod) = job.spec.as_mut().and_then(|s| s.template.spec.as_mut()) else {
         return;
     };
-    pod.affinity = Some(Affinity {
-        node_affinity: Some(NodeAffinity {
-            preferred_during_scheduling_ignored_during_execution: Some(vec![
-                PreferredSchedulingTerm {
-                    weight: 100,
-                    preference: NodeSelectorTerm {
-                        match_fields: Some(vec![NodeSelectorRequirement {
-                            key: "metadata.name".into(),
-                            operator: "In".into(),
-                            values: Some(vec![node.into()]),
-                        }]),
-                        ..Default::default()
-                    },
-                },
-            ]),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
+    pod.affinity
+        .get_or_insert_with(Affinity::default)
+        .node_affinity
+        .get_or_insert_with(NodeAffinity::default)
+        .preferred_during_scheduling_ignored_during_execution
+        .get_or_insert_with(Vec::new)
+        .push(PreferredSchedulingTerm {
+            weight: 100,
+            preference: NodeSelectorTerm {
+                match_fields: Some(vec![NodeSelectorRequirement {
+                    key: "metadata.name".into(),
+                    operator: "In".into(),
+                    values: Some(nodes.to_vec()),
+                }]),
+                ..Default::default()
+            },
+        });
 }
 
 /// Require the node of the run's live pods, where its volume is attached: a pod of the run on
@@ -571,6 +579,7 @@ pub(crate) fn test_settings(work_root: &Path) -> JobSettings {
         chunk_bytes: 64 << 20,
         stage_codec: qed_verify::wire::Codec::Raw,
         stage_codec_canary: false,
+        warm_library: None,
         pull_secret: None,
     }
 }
@@ -619,6 +628,39 @@ mod tests {
         assert_eq!(s.step_memory_of(&cmd).unwrap(), reserved);
         assert_eq!(run_need(&s).unwrap()["requests.memory"], reserved as i64);
         assert_eq!(s.step_reservation_of(&cmd).unwrap(), reserved);
+    }
+
+    #[test]
+    fn soft_node_hint_keeps_existing_constraints() {
+        let s = settings();
+        let mut job = collect_job(
+            &s,
+            "qed-x-in",
+            "x",
+            "qed-run-x",
+            "https://example.test",
+            "sha",
+        )
+        .unwrap();
+        require_node(&mut job, "volume-node");
+        let before = serde_json::to_value(&job).unwrap();
+        let base = &before["spec"]["template"]["spec"];
+        prefer_nodes(&mut job, &[]);
+        assert_eq!(serde_json::to_value(&job).unwrap(), before);
+        prefer_nodes(&mut job, &["warm-a".into(), "warm-b".into()]);
+        let after = serde_json::to_value(&job).unwrap();
+        let pod = &after["spec"]["template"]["spec"];
+        assert_eq!(pod["nodeSelector"], base["nodeSelector"]);
+        let affinity = "requiredDuringSchedulingIgnoredDuringExecution";
+        assert_eq!(
+            pod["affinity"]["nodeAffinity"][affinity],
+            base["affinity"]["nodeAffinity"][affinity],
+        );
+        assert_eq!(
+            pod["affinity"]["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"][0]["preference"]
+                ["matchFields"][0]["values"],
+            serde_json::json!(["warm-a", "warm-b"]),
+        );
     }
 
     #[test]

@@ -382,6 +382,7 @@ mod tests {
             memory: Some(crate::local::REPLAY_MEMORY_CANARY_BYTES),
             replay_memory_canary: true,
             stage_codec_canary: true,
+            warm_placement_canary: true,
             timeout: Duration::from_secs(10),
             ..Default::default()
         };
@@ -399,6 +400,7 @@ mod tests {
         assert_eq!(commands[1].memory, None);
         assert!(!commands[1].replay_memory_canary);
         assert!(commands[1].stage_codec_canary);
+        assert!(commands[1].warm_placement_canary);
         let deadline = commands[1]
             .replay_retry_deadline
             .expect("full singleton fallback keeps the absolute budget");

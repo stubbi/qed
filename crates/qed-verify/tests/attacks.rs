@@ -152,6 +152,7 @@ fn attempt_at_once(
         replay_memory_canary: false,
         stage_codec_canary: false,
         comparator_derive_canary: false,
+        warm_placement_canary: false,
         modules: None,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -941,6 +942,7 @@ fn attempt_project_at(
         replay_memory_canary: false,
         stage_codec_canary: false,
         comparator_derive_canary: false,
+        warm_placement_canary: false,
         modules: None,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();

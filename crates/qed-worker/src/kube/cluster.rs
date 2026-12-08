@@ -74,6 +74,11 @@ pub trait Cluster: Send + Sync {
     async fn quotas(&self) -> anyhow::Result<Vec<Quota>>;
     /// The pods labelled with a run that the quotas count: those that have not ended.
     async fn run_pods(&self) -> anyhow::Result<Vec<RunPod>>;
+    /// One optional bounded namespace snapshot for a scheduling hint. An incomplete list
+    /// is unavailable; never use a prefix as a complete observation.
+    async fn placement_pods(&self) -> anyhow::Result<Option<Vec<Pod>>> {
+        Ok(None)
+    }
 }
 
 /// How long the adapter waits on the cluster.
@@ -808,6 +813,22 @@ impl Cluster for KubeCluster {
             Err(e) if gone(&e) => Ok(()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    async fn placement_pods(&self) -> anyhow::Result<Option<Vec<Pod>>> {
+        let page = self.pods.list(&ListParams::default().limit(128)).await?;
+        Ok(
+            if page
+                .metadata
+                .continue_
+                .as_deref()
+                .is_some_and(|c| !c.is_empty())
+            {
+                None
+            } else {
+                Some(page.items)
+            },
+        )
     }
 
     async fn labelled(&self) -> anyhow::Result<Vec<Labelled>> {

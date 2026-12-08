@@ -34,6 +34,8 @@ pub struct Config {
     pub stage_codec_canary: bool,
     /// Exact verifier image qualified for local advisory comparator derivation.
     pub comparator_derive_canary: Option<String>,
+    /// Exact operator-selected first-placement observation and soft hint.
+    pub warm_placement_canary: bool,
     pub default_environment: Option<String>,
     /// Repositories QED verifies at pinned commits (`QED_PROJECTS`, crate::declared).
     pub projects: Vec<crate::declared::Declared>,
@@ -252,6 +254,16 @@ impl Config {
             && env.comparator.as_ref().is_some_and(|cmp| !cmp.counts)
     }
 
+    pub fn allows_warm_placement_canary(&self, env: &Environment, spec: &Spec) -> bool {
+        self.warm_placement_canary
+            && self.executor == "kube"
+            && matches!(
+                &self.shared_module_replay,
+                SharedModuleReplay::Canary { .. }
+            )
+            && self.shared_module_replay.allows(env, spec)
+    }
+
     pub fn from_env() -> anyhow::Result<Config> {
         Self::from_env_values(var)
     }
@@ -322,6 +334,18 @@ impl Config {
                 "QED_COMPARATOR_DERIVE_CANARY requires the exact shared Kubernetes canary and immutable verifier reference"
             );
         }
+        let warm_placement_canary = match var("QED_WARM_PLACEMENT_CANARY").as_deref() {
+            None => false,
+            Some("on") => {
+                anyhow::ensure!(
+                    executor == "kube"
+                        && matches!(&shared_module_replay, SharedModuleReplay::Canary { .. }),
+                    "QED_WARM_PLACEMENT_CANARY requires the kube executor and exact QED_SHARED_MODULE_REPLAY canary"
+                );
+                true
+            }
+            Some(_) => anyhow::bail!("QED_WARM_PLACEMENT_CANARY must be unset or on"),
+        };
         Ok(Config {
             database_url: var("DATABASE_URL")
                 .ok_or_else(|| anyhow::anyhow!("DATABASE_URL is not set"))?,
@@ -337,6 +361,7 @@ impl Config {
             replay_memory_canary,
             stage_codec_canary,
             comparator_derive_canary,
+            warm_placement_canary,
             default_environment: var("QED_DEFAULT_ENVIRONMENT"),
             projects: crate::declared::parse(&var("QED_PROJECTS").unwrap_or_default())?,
             sweep_sample_secs: var("QED_SWEEP_SAMPLE_SECS")
@@ -881,6 +906,31 @@ mod tests {
         newer_env.images.insert("verify".into(), newer);
         assert!(!moved.allows_comparator_derive_canary(&newer_env, &spec));
         assert!(derive(&canary, Some("latest"), "kube", "latest").is_err());
+        let warm = |policy: &str, trial: Option<&str>, executor: &str| {
+            Config::from_env_values(|name| {
+                match name {
+                    "DATABASE_URL" => Some("postgresql://localhost/qed"),
+                    "QED_SHARED_MODULE_REPLAY" => Some(policy),
+                    "QED_WARM_PLACEMENT_CANARY" => trial,
+                    "QED_EXECUTOR" => Some(executor),
+                    _ => None,
+                }
+                .map(str::to_owned)
+            })
+        };
+        assert!(!warm(&canary, None, "kube")?.allows_warm_placement_canary(&env, &spec));
+        let warm_policy = warm(&canary, Some("on"), "kube")?;
+        assert!(warm_policy.allows_warm_placement_canary(&env, &spec));
+        for policy in ["off", "all"] {
+            assert!(warm(policy, Some("on"), "kube").is_err());
+        }
+        assert!(warm(&canary, Some("on"), "local").is_err());
+        assert!(warm(&canary, Some("all"), "kube").is_err());
+        let mut changed = p.clone();
+        changed.solution.text.push(' ');
+        assert!(!warm_policy.allows_warm_placement_canary(&env, &Spec::Pair(changed)));
+        assert!(!warm_policy.allows_warm_placement_canary(&changed_env, &spec));
+        assert!(!warm_policy.allows_warm_placement_canary(&env, &unrelated_project));
         let tier = memory(&canary, Some("5Gi"), "kube")?;
         assert!(tier.allows_replay_memory_canary(&env, &spec));
         for policy in ["off", "all"] {

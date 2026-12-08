@@ -594,6 +594,8 @@ struct HoldingCluster {
     volume_barrier: Option<tokio::sync::Barrier>,
     made: Mutex<BTreeMap<String, std::time::Instant>>,
     jobs: Mutex<Vec<Held>>,
+    placement_fixture: Option<Vec<k8s_openapi::api::core::v1::Pod>>,
+    placement_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl HoldingCluster {
@@ -606,6 +608,8 @@ impl HoldingCluster {
             volume_barrier: None,
             made: Mutex::default(),
             jobs: Mutex::default(),
+            placement_fixture: None,
+            placement_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -704,6 +708,11 @@ impl Cluster for HoldingCluster {
     }
     async fn run_pods(&self) -> anyhow::Result<Vec<RunPod>> {
         Ok(vec![])
+    }
+    async fn placement_pods(&self) -> anyhow::Result<Option<Vec<k8s_openapi::api::core::v1::Pod>>> {
+        self.placement_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(self.placement_fixture.clone())
     }
     async fn node_of(&self, job: &str) -> anyhow::Result<Option<String>> {
         let made = self.made.lock().unwrap().get(job).copied();
@@ -1036,8 +1045,8 @@ async fn a_run_keeps_its_codec_and_a_different_run_is_independent() {
     racing.volume_barrier = Some(tokio::sync::Barrier::new(2));
     let (_root, racing_exec, dir) = holding(Arc::new(racing), |s| s.stage_codec_canary = true);
     let (raw, gzip) = tokio::join!(
-        racing_exec.volume_of(&dir, Codec::Raw),
-        racing_exec.volume_of(&dir, Codec::Gzip1)
+        racing_exec.volume_of(&dir, Codec::Raw, false),
+        racing_exec.volume_of(&dir, Codec::Gzip1, false)
     );
     match (raw, gzip) {
         (Ok(run), Err(error)) => {
@@ -1069,11 +1078,12 @@ async fn initial_pair_preparation_waits_for_claims_and_skips_nonempty_outputs() 
         std::fs::create_dir_all(dir.join(path)).unwrap();
     }
     let run = exec
-        .volume_of(&dir, exec.settings.stage_codec)
+        .volume_of(&dir, exec.settings.stage_codec, false)
         .await
         .unwrap();
     let writing = run.steps.claim(vec![], vec!["build/solution".into()]).await;
-    let prep = exec.prestage(&dir, &run, Prestage::PairStart);
+    let mut warm = None;
+    let prep = exec.prestage(&dir, &run, Prestage::PairStart, &mut warm);
     tokio::pin!(prep);
     assert!(
         futures::poll!(&mut prep).is_pending(),
@@ -1128,13 +1138,14 @@ async fn a_copy_in_signs_its_urls_only_after_placement() {
     exec.staging = staging.clone();
     std::fs::write(dir.join("input"), b"x").unwrap();
     let run = exec
-        .volume_of(&dir, exec.settings.stage_codec)
+        .volume_of(&dir, exec.settings.stage_codec, false)
         .await
         .unwrap();
     let (_place, _live) = run.placement.enter().await;
     let claimed = run.steps.claim(vec!["input".into()], vec![]).await;
     let paths = vec!["input".into()];
-    let copy = exec.stage_in(&dir, &run, &claimed, 1, &paths, &[]);
+    let mut warm = None;
+    let copy = exec.stage_in(&dir, &run, &claimed, 1, &paths, &[], &mut warm);
     tokio::pin!(copy);
     assert!(futures::poll!(&mut copy).is_pending());
     assert!(
@@ -1153,12 +1164,13 @@ async fn a_copy_out_signs_its_urls_only_after_placement() {
     let staging = Arc::new(MemoryStaging::default());
     exec.staging = staging.clone();
     let run = exec
-        .volume_of(&dir, exec.settings.stage_codec)
+        .volume_of(&dir, exec.settings.stage_codec, false)
         .await
         .unwrap();
     let (_place, _live) = run.placement.enter().await;
     let paths = vec!["output".into()];
-    let copy = exec.stage_out(&dir, &run, 1, &paths, vec![], 1 << 20);
+    let mut warm = None;
+    let copy = exec.stage_out(&dir, &run, 1, &paths, vec![], 1 << 20, &mut warm);
     tokio::pin!(copy);
     assert!(futures::poll!(&mut copy).is_pending());
     assert!(
@@ -1187,6 +1199,86 @@ async fn oom_evidence_reports_the_actual_pod_limit() {
     let limit = |job: &Held| spec::bytes(job.memory().as_str().unwrap()).unwrap();
     assert_eq!(o.ran_out_of_memory_at, Some(limit(&asked[0])));
     assert_eq!(o.out_of_memory, Some(limit(&asked[1])));
+}
+
+/// The first collection, rather than the step that follows, owns this observation.
+#[tokio::test]
+async fn warm_placement_is_one_soft_hint_and_preserves_unknown_evidence() {
+    let settings = spec::test_settings(Path::new("/var/lib/qed"));
+    let id = "env";
+    let pin = "ghcr.io/stubbi/qed-env@sha256:abc";
+    let pods = vec![
+        warm_placement::ready_fixture(
+            &settings,
+            "qed-verify-warm",
+            "node-a",
+            &settings.image,
+            true,
+            None,
+        ),
+        warm_placement::ready_fixture(
+            &settings,
+            "qed-library-warm",
+            "node-a",
+            &settings.image,
+            true,
+            Some((id, pin)),
+        ),
+    ];
+    for (selected, available) in [(true, true), (true, false), (false, true)] {
+        let mut cluster = HoldingCluster::new(Duration::ZERO, Duration::ZERO);
+        cluster.placement_fixture = available.then(|| pods.clone());
+        let cluster = Arc::new(cluster);
+        let (_root, exec, dir) = holding(cluster.clone(), |s| {
+            s.environment_images.insert(id.into(), pin.into());
+            s.warm_library = Some((id.into(), pin.into()));
+        });
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        std::fs::write(dir.join("in/f"), b"input").unwrap();
+        let mut cmd = step_in(&dir, &["in"], &[], None);
+        cmd.warm_placement_canary = selected;
+        let (outcome, _) = run(&exec, cmd.clone()).await;
+        assert!(outcome.ok());
+        let [attempt] = outcome
+            .kubernetes_timing
+            .as_ref()
+            .unwrap()
+            .attempts
+            .as_slice()
+        else {
+            panic!("expected one attempt");
+        };
+        let expected = if selected && available {
+            Some(WarmPlacementTiming {
+                warm_candidate_nodes: Some(1),
+                idle_warm_candidate_nodes: Some(1),
+                selected_warm: Some(true),
+                other_active_runs_on_selected: Some(0),
+            })
+        } else {
+            selected.then(WarmPlacementTiming::default)
+        };
+        assert_eq!(attempt.first_warm_placement, expected);
+        let first = cluster.jobs("in");
+        assert_eq!(first.len(), 1);
+        let job: Job = serde_json::from_value(first[0].job.clone()).unwrap();
+        assert_eq!(
+            preferred_node(&job).as_deref(),
+            (selected && available).then_some("node-a")
+        );
+        let (second, _) = run(&exec, cmd).await;
+        assert!(second.ok());
+        assert_eq!(
+            second.kubernetes_timing.as_ref().unwrap().attempts[0].first_warm_placement,
+            None
+        );
+        assert_eq!(
+            cluster
+                .placement_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            usize::from(selected)
+        );
+    }
 }
 
 #[tokio::test]
@@ -1366,7 +1458,7 @@ async fn the_full_retry_checks_its_budget_after_the_last_volume_lock() {
     let mut cmd = step_in(&dir, &["sealed"], &[], None);
     cmd.timeout = Duration::from_secs(120);
     let run = exec
-        .volume_of(&dir, exec.settings.stage_codec)
+        .volume_of(&dir, exec.settings.stage_codec, false)
         .await
         .unwrap();
     let lock = run.volume.lock().await;
@@ -1836,6 +1928,7 @@ async fn the_good_pair_passes_when_every_step_is_a_job() {
         replay_memory_canary: false,
         stage_codec_canary: false,
         comparator_derive_canary: false,
+        warm_placement_canary: false,
         modules: None,
     };
     let a = pipeline::run_pair(&ctx, &spec).await.unwrap().attestation;

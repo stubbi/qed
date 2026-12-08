@@ -62,6 +62,16 @@ pub struct ReplayMemoryCanaryTiming {
     pub disposition: CanaryDisposition,
 }
 
+/// An optional, bounded observation before the first free placement of an exact canary run.
+/// Counts describe a snapshot of warm Pods and other known active runs, not capacity or page cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct WarmPlacementTiming {
+    pub warm_candidate_nodes: Option<u64>,
+    pub idle_warm_candidate_nodes: Option<u64>,
+    pub selected_warm: Option<bool>,
+    pub other_active_runs_on_selected: Option<u64>,
+}
+
 /// Observed phases of one Kubernetes step attempt, in order of execution. A value of zero
 /// is a measurement below a millisecond. Null means the measurement is not available or the
 /// phase was not attempted. The recorded phase intervals can be shorter than the total.
@@ -88,6 +98,8 @@ pub struct KubernetesAttemptTiming {
     /// More detail for the main step's API wait, when supplied by its cluster adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_timing: Option<KubernetesPodTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_warm_placement: Option<WarmPlacementTiming>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_memory_canary: Option<ReplayMemoryCanaryTiming>,
     /// Recomputed full retry budget before the main Job would be submitted.

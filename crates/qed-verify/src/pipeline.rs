@@ -199,6 +199,8 @@ pub struct Context<'a> {
     pub stage_codec_canary: bool,
     /// Trusted, exact advisory Statement pair trial with a compatible pinned verifier.
     pub comparator_derive_canary: bool,
+    /// Trusted exact-pair soft first-placement hint; never a candidate setting.
+    pub warm_placement_canary: bool,
     /// Where a pair looks for challenge modules an earlier run compiled (ADR 0023). `None` builds
     /// every module.
     pub modules: Option<&'a dyn crate::reuse::ModuleRegistry>,
@@ -909,6 +911,7 @@ impl<'a> Context<'a> {
             replay_memory_canary: false,
             replay_retry_deadline: None,
             stage_codec_canary: self.stage_codec_canary,
+            warm_placement_canary: self.warm_placement_canary,
         }
     }
 

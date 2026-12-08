@@ -327,6 +327,8 @@ async fn run_created(
         stage_codec_canary: app.kube.is_some() && app.config.allows_stage_codec_canary(env, spec),
         comparator_derive_canary: app.kube.is_some()
             && app.config.allows_comparator_derive_canary(env, spec),
+        warm_placement_canary: app.kube.is_some()
+            && app.config.allows_warm_placement_canary(env, spec),
         modules: module_registry
             .as_ref()
             .filter(|_| !rechecks)

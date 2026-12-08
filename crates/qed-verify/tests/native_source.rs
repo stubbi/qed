@@ -101,6 +101,7 @@ async fn run(
         replay_memory_canary: false,
         stage_codec_canary: false,
         comparator_derive_canary: false,
+        warm_placement_canary: false,
         modules: None,
     };
     pipeline::run_source(&context, spec).await

@@ -16,6 +16,7 @@ pub mod spec;
 mod stage_codec;
 pub mod staging;
 mod timing;
+mod warm_placement;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -29,7 +30,7 @@ use qed_verify::local::{self, Command, LOG_QUEUE_CHUNKS, Outcome, Prestage, Stag
 use qed_verify::pipeline::Executor;
 use qed_verify::telemetry::{
     CanaryDisposition, KubernetesAttemptTiming, KubernetesStepTiming, KubernetesTimingError,
-    ReplayMemoryCanaryTiming, StageArchiveSize,
+    ReplayMemoryCanaryTiming, StageArchiveSize, WarmPlacementTiming,
 };
 use qed_verify::transfer::{self, Item, Limits};
 use qed_verify::wire::{self, Codec};
@@ -54,6 +55,8 @@ struct Run {
     claim: String,
     /// Fixed before the run's first copy. Never selected by a sandbox or changed on retry.
     codec: Codec,
+    /// Trusted optional scheduling hint, fixed for the run.
+    warm_placement_canary: bool,
     /// Held only while the worker reads or changes what it knows of the volume, never for a
     /// step's Job: the run's steps may run at once (ADR 0024).
     volume: tokio::sync::Mutex<RunVolume>,
@@ -74,12 +77,20 @@ struct RunVolume {
     /// The node of the run's last Job whose node is known: where the volume is attached, and
     /// where the run's next Job should go.
     node: Option<String>,
+    /// At most one optional Pod snapshot per run, even if its first Job never gets a node.
+    first_warm_observed: bool,
 }
 
 /// A full-limit retry's deadline, recorded where its Job would actually be submitted.
 struct RetrySubmission<'a> {
     deadline: Instant,
     remaining_secs: &'a mut Option<u64>,
+}
+
+struct JobPlacement<'a> {
+    place: places::Place,
+    retry: Option<RetrySubmission<'a>>,
+    warm_evidence: &'a mut Option<WarmPlacementTiming>,
 }
 
 pub struct KubeExecutor {
@@ -147,6 +158,16 @@ impl KubeExecutor {
                 _ => anyhow::bail!("QED_STAGE_CODEC must be raw or gzip1"),
             },
             stage_codec_canary: config.stage_codec_canary,
+            warm_library: match &config.shared_module_replay {
+                crate::config::SharedModuleReplay::Canary {
+                    environment,
+                    library_image,
+                    ..
+                } if config.warm_placement_canary => {
+                    Some((environment.clone(), library_image.clone()))
+                }
+                _ => None,
+            },
             pull_secret: var("QED_VERIFY_PULL_SECRET"),
         };
         if config.replay_memory_canary {
@@ -227,7 +248,12 @@ impl KubeExecutor {
         self.settings.work_root.join(".qed-staging")
     }
 
-    async fn volume_of(&self, dir: &Path, codec: Codec) -> anyhow::Result<Arc<Run>> {
+    async fn volume_of(
+        &self,
+        dir: &Path,
+        codec: Codec,
+        warm_placement_canary: bool,
+    ) -> anyhow::Result<Arc<Run>> {
         if let Some(v) = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(dir) {
             stage_codec::check_fixed(v.codec, codec)?;
             return Ok(v.clone());
@@ -246,10 +272,12 @@ impl KubeExecutor {
             id: run,
             claim,
             codec,
+            warm_placement_canary: warm_placement_canary && self.settings.warm_library.is_some(),
             volume: tokio::sync::Mutex::new(RunVolume {
                 on_volume: BTreeMap::new(),
                 seq: 0,
                 node: None,
+                first_warm_observed: false,
             }),
             copying_in: tokio::sync::Mutex::new(()),
             prestage_checked: tokio::sync::Mutex::new(false),
@@ -267,6 +295,47 @@ impl KubeExecutor {
             .clone();
         stage_codec::check_fixed(run.codec, codec)?;
         Ok(run)
+    }
+
+    /// The query is optional and has one small, total timeout. No node API or new permissions.
+    /// Do not wait for another run's volume lock, or confuse a partial assignment with idle.
+    async fn warm_snapshot(&self, run: &Run) -> Option<warm_placement::Snapshot> {
+        let (id, image) = self.settings.warm_library.as_ref()?;
+        if self.settings.environment_images.get(id) != Some(image) {
+            return None;
+        }
+        let pods = tokio::time::timeout(Duration::from_secs(1), self.cluster.placement_pods())
+            .await
+            .ok()?
+            .ok()??;
+        if pods.len() > 128 {
+            return None;
+        }
+        let others: Vec<_> = self
+            .runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|r| r.id != run.id)
+            .cloned()
+            .collect();
+        let mut assigned = Vec::new();
+        let mut complete = true;
+        for other in others {
+            if let Ok(volume) = other.volume.try_lock() {
+                assigned.push((other.id.clone(), volume.node.clone()));
+            } else {
+                complete = false;
+            }
+        }
+        Some(warm_placement::observe(
+            &pods,
+            &self.settings,
+            (id, image),
+            &run.id,
+            assigned,
+            complete,
+        ))
     }
 
     /// Run `job` for `run`: on the node of the run's live pods while it has any, and otherwise
@@ -288,7 +357,19 @@ impl KubeExecutor {
             deadline,
             remaining_secs: &mut timing.full_retry_timeout_remaining_secs,
         });
-        let result = self.run_placed(run, job, wait, log, place, retry).await;
+        let result = self
+            .run_placed(
+                run,
+                job,
+                wait,
+                log,
+                JobPlacement {
+                    place,
+                    retry,
+                    warm_evidence: &mut timing.first_warm_placement,
+                },
+            )
+            .await;
         // An expired retry never submitted a Job. Keep the other attempt phases and the final
         // budget, without claiming a Job interval or process status.
         if timing
@@ -307,14 +388,38 @@ impl KubeExecutor {
         mut job: k8s_openapi::api::batch::v1::Job,
         mut wait: Duration,
         log: &Sender<Vec<u8>>,
-        place: places::Place,
-        retry: Option<RetrySubmission<'_>>,
+        placement: JobPlacement<'_>,
     ) -> anyhow::Result<Outcome> {
+        let JobPlacement {
+            place,
+            retry,
+            warm_evidence,
+        } = placement;
+        let mut warm_snapshot = None;
         match &place {
             places::Place::Required(node) => spec::require_node(&mut job, node),
             places::Place::Free => {
-                if let Some(node) = run.volume.lock().await.node.clone() {
+                let (node, observe) = {
+                    let mut volume = run.volume.lock().await;
+                    let observe = run.warm_placement_canary
+                        && volume.node.is_none()
+                        && !volume.first_warm_observed;
+                    if observe {
+                        volume.first_warm_observed = true;
+                    }
+                    (volume.node.clone(), observe)
+                };
+                if let Some(node) = node {
                     spec::prefer_node(&mut job, &node);
+                } else if observe {
+                    // The first Job may be a collect Job. Preserve the observation on the
+                    // attempt that actually submitted it. An unavailable observation is null.
+                    *warm_evidence = Some(WarmPlacementTiming::default());
+                    if let Some(snapshot) = self.warm_snapshot(run).await {
+                        spec::prefer_nodes(&mut job, &snapshot.preferred());
+                        *warm_evidence = Some(snapshot.evidence(None));
+                        warm_snapshot = Some(snapshot);
+                    }
                 }
             }
         }
@@ -322,8 +427,8 @@ impl KubeExecutor {
         // a time leaves no other pod to place.
         let mut placed = place != places::Place::Free || self.settings.run_steps == 1;
         let name = job.metadata.name.clone().unwrap_or_default();
-        // The volume lock above is the last await before submission. Check here, so neither a
-        // wait for placement nor the node lookup can spend the remaining time unnoticed.
+        // Check after placement, the final volume lock and any optional warm snapshot,
+        // immediately before submission.
         if let Some(retry) = retry {
             let remaining = Duration::from_secs(
                 retry
@@ -365,13 +470,19 @@ impl KubeExecutor {
                 () = tokio::time::sleep(Duration::from_millis(250)), if !placed => {
                     if let Ok(Some(node)) = self.cluster.node_of(&name).await {
                         run.placement.placed(&node);
+                        if let Some(snapshot) = &warm_snapshot {
+                            *warm_evidence = Some(snapshot.evidence(Some(&node)));
+                        }
                         placed = true;
                     }
                 }
             }
         };
-        if ran.node.is_some() {
-            run.volume.lock().await.node = ran.node;
+        if let Some(node) = ran.node {
+            if let Some(snapshot) = &warm_snapshot {
+                *warm_evidence = Some(snapshot.evidence(Some(&node)));
+            }
+            run.volume.lock().await.node = Some(node);
         }
         Ok(ran.outcome)
     }
@@ -383,6 +494,7 @@ impl KubeExecutor {
         name: &str,
         plan: &Plan,
         placement: (places::Place, places::Entered<'_>),
+        warm_evidence: &mut Option<WarmPlacementTiming>,
     ) -> anyhow::Result<Result<(), String>> {
         let (place, _live) = placement;
         let bytes = serde_json::to_vec(plan)?;
@@ -396,7 +508,20 @@ impl KubeExecutor {
         let job = spec::collect_job(&self.settings, name, &run.id, &run.claim, &url, &sha)?;
         let (tx, mut rx) = channel(LOG_QUEUE_CHUNKS);
         let wait = spec::job_deadline(self.settings.collect_timeout);
-        let run = async move { self.run_placed(run, job, wait, &tx, place, None).await };
+        let run = async move {
+            self.run_placed(
+                run,
+                job,
+                wait,
+                &tx,
+                JobPlacement {
+                    place,
+                    retry: None,
+                    warm_evidence,
+                },
+            )
+            .await
+        };
         const COLLECT_LOG_CAP: usize = 64 << 10;
         let mut tail = VecDeque::new();
         let mut clipped = false;
@@ -460,6 +585,7 @@ impl KubeExecutor {
         dir: &Path,
         run: &Run,
         preparation: Prestage,
+        warm_evidence: &mut Option<WarmPlacementTiming>,
     ) -> anyhow::Result<Result<Option<StageArchiveSize>, String>> {
         let mut checked = run.prestage_checked.lock().await;
         if *checked {
@@ -486,7 +612,7 @@ impl KubeExecutor {
             vol.seq
         };
         let result = self
-            .stage_in(dir, run, &claimed, seq, &paths, &fresh_dirs)
+            .stage_in(dir, run, &claimed, seq, &paths, &fresh_dirs, warm_evidence)
             .await?;
         if result.is_ok() {
             *checked = true;
@@ -498,6 +624,7 @@ impl KubeExecutor {
     /// Waits while a running step of the run reads a path the copy would change. A batch with
     /// nonempty `fresh_dirs` skips the whole extra copy if any of those directories is no longer
     /// fresh and empty, leaving normal copies of individual step mounts to do the work.
+    #[allow(clippy::too_many_arguments)]
     async fn stage_in(
         &self,
         dir: &Path,
@@ -506,6 +633,7 @@ impl KubeExecutor {
         seq: u32,
         paths: &[String],
         fresh_dirs: &[String],
+        warm_evidence: &mut Option<WarmPlacementTiming>,
     ) -> anyhow::Result<Result<Option<StageArchiveSize>, String>> {
         let (_turn, send, removed) = loop {
             let released = run.steps.released();
@@ -574,7 +702,9 @@ impl KubeExecutor {
                 max_entries: limits.max_entries,
             },
         };
-        let r = self.collect(run, &name, &plan, placement).await?;
+        let r = self
+            .collect(run, &name, &plan, placement, warm_evidence)
+            .await?;
         if r.is_ok() {
             let mut vol = run.volume.lock().await;
             vol.on_volume.retain(|k, _| {
@@ -595,6 +725,7 @@ impl KubeExecutor {
 
     /// Copy back into the run's directory what the step left under `paths`, after moving its
     /// standard output to `place`.
+    #[allow(clippy::too_many_arguments)]
     async fn stage_out(
         &self,
         dir: &Path,
@@ -603,6 +734,7 @@ impl KubeExecutor {
         paths: &[String],
         place: Vec<(String, String)>,
         max_file_bytes: u64,
+        warm_evidence: &mut Option<WarmPlacementTiming>,
     ) -> anyhow::Result<Result<StageArchiveSize, String>> {
         let name = format!("qed-{}-{seq:04}-out", short(&run.id));
         let chunks = self
@@ -643,7 +775,10 @@ impl KubeExecutor {
                 .iter()
                 .any(|p| k == p || k.starts_with(&format!("{p}/")))
         });
-        if let Err(e) = self.collect(run, &name, &plan, placement).await? {
+        if let Err(e) = self
+            .collect(run, &name, &plan, placement, warm_evidence)
+            .await?
+        {
             return Ok(Err(e));
         }
         let index: Index =
@@ -799,7 +934,7 @@ impl KubeExecutor {
             cmd.stage_codec_canary,
         )?;
         let start = Instant::now();
-        let volume = self.volume_of(&dir, codec).await;
+        let volume = self.volume_of(&dir, codec, cmd.warm_placement_canary).await;
         timing.volume_elapsed_ms = Some(elapsed_ms(start));
         let run = volume?;
         let rels: Vec<String> = mounts
@@ -835,7 +970,9 @@ impl KubeExecutor {
         timing.memory_wait_ms = Some(elapsed_ms(start));
         if let Some(preparation) = cmd.prestage {
             let start = Instant::now();
-            let prepared = self.prestage(&dir, &run, preparation).await;
+            let prepared = self
+                .prestage(&dir, &run, preparation, &mut timing.first_warm_placement)
+                .await;
             timing.stage_in_elapsed_ms = Some(elapsed_ms(start));
             match prepared? {
                 Ok(size) => timing.add_stage_in_archive(size),
@@ -855,7 +992,17 @@ impl KubeExecutor {
             vol.seq
         };
         let start = Instant::now();
-        let staged = self.stage_in(&dir, &run, &claimed, seq, &rels, &[]).await;
+        let staged = self
+            .stage_in(
+                &dir,
+                &run,
+                &claimed,
+                seq,
+                &rels,
+                &[],
+                &mut timing.first_warm_placement,
+            )
+            .await;
         timing.stage_in_elapsed_ms = Some(
             timing
                 .stage_in_elapsed_ms
@@ -903,7 +1050,15 @@ impl KubeExecutor {
         }
         let start = Instant::now();
         let staged = self
-            .stage_out(&dir, &run, seq, &writes, place, cmd.max_file_bytes)
+            .stage_out(
+                &dir,
+                &run,
+                seq,
+                &writes,
+                place,
+                cmd.max_file_bytes,
+                &mut timing.first_warm_placement,
+            )
             .await;
         timing.stage_out_elapsed_ms = Some(elapsed_ms(start));
         match staged {
