@@ -200,7 +200,7 @@ step limit is a failed qualification. The production measurements and the bounde
 qualification below are required before merging: normal image publication from main
 automatically sends the verifier to the deployment repository.
 
-### Open: bounded memory for independent closures
+### Bounded memory for independent closures
 
 The previous command never retained the memory of more than one module replay at a time.
 A list of target names is not enough to tell how much memory the shared import will retain,
@@ -209,22 +209,30 @@ Before enabling shared replay for general runs, qualify an ordinary workload wit
 import closures in the actual sandbox. Preserve the legacy behavior for inputs whose individual
 module replays fit but whose combined replay would exhaust memory.
 
-One possible design is a bounded retry on a resource fault. Run the whole kernel step again,
-one process per module, with the same binary, module list, sealed files and read-only mounts.
-No previous replay's partial success satisfies a check. A kernel rejection is final; a resource
-fault is not a verdict of rejection. The fallback must record both attempts, enforce the step's
-time and memory budgets, and record success only when the complete second attempt succeeds.
-The step graph and runtime retry handling of ADR 0024 need to account for this second attempt.
-A preflight grouping strategy is another option, but must establish the bound inside the
-sandbox without trusting a declaration of dependencies by the submitted build.
+On an executor-reported memory-limit fault, the capable module kernel runs the whole ordered
+module list again, one process per module, using the same binary, sealed files, read-only
+mounts and memory limit. It retries once only when time remains in the original step budget.
+The step holds its graph place until both attempts end. No partial success from the first
+attempt satisfies a check. A kernel rejection, timeout or unrelated fault is final.
 
-Acceptance tests use ordinary compiled modules with overlapping and disjoint dependencies.
-Compare both kernels' verdicts and replay coverage with a process per module. Include a
-bounded-memory run where the complete shared replay does not fit but each individual replay
-does; the complete second attempt must pass without dropping a module. Include one where
-the second attempt also exceeds its limit; the step must stay a fault. Record resource usage
-under the production limits. Exercise both the legacy and capable descriptors, with the
-step executor's sequential and concurrent settings.
+The step's command records the first attempt. Its outputs record `module_replay_mode` and,
+where a memory-limit fault triggered the fallback, `shared_module_fallback`: the first attempt's
+result and resource use, the fallback command and remaining whole-second budget, and the
+second attempt's result and resource use when it ran. The log contains the output of both
+attempts in order. The step's verdict and exit code are those of the second attempt, if run;
+CPU and wall time sum the attempts, and peak memory is their maximum. If the executor
+refuses an attempt for lack of room, ADR 0029 defers the whole run without sealing or
+registering a verdict. The older descriptor never retries a per-module replay in this way.
+
+The fake executor tests cover this path in both sequential and concurrent graphs. They do
+not establish real gVisor memory use; that qualification below remains required.
+
+The remaining qualification uses ordinary compiled modules with overlapping and disjoint
+dependencies. Compare both kernels' verdicts and replay coverage with a process per module.
+Measure a bounded-memory run where the complete shared replay does not fit but each
+individual replay does; the complete second attempt must pass without dropping a module.
+Record resource use under the production limits. An executor-reported second fault must
+stay a fault, as the graph tests assert.
 
 ## Consequences
 

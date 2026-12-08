@@ -101,6 +101,9 @@ struct Fake {
     places: usize,
     script: Script,
     exports: bool,
+    // When set, the capable kernel A runs out of memory in shared mode. Its standalone
+    // second attempt has this exit status (or OUT_OF_MEMORY).
+    replay_fallback: Option<i32>,
     commands: Mutex<Vec<Command>>,
 }
 
@@ -121,7 +124,17 @@ impl Executor for Fake {
             };
             std::fs::write(p, text)?;
         }
-        Ok(match (self.script)(step) {
+        let code = match (step, self.replay_fallback) {
+            ("kernel:module-a", Some(second)) => {
+                if cmd.argv.first().is_some_and(|a| a == "/bin/sh") {
+                    second
+                } else {
+                    OUT_OF_MEMORY
+                }
+            }
+            _ => (self.script)(step),
+        };
+        Ok(match code {
             OUT_OF_MEMORY => Outcome {
                 signal: Some(9),
                 out_of_memory: Some(2 << 30),
@@ -149,7 +162,10 @@ impl Executor for Fake {
 
 /// When each step started and finished, as the live record saw it.
 #[derive(Default)]
-struct Times(Mutex<BTreeMap<String, (Instant, Option<Instant>)>>);
+struct Times(
+    Mutex<BTreeMap<String, (Instant, Option<Instant>)>>,
+    Mutex<BTreeMap<String, usize>>,
+);
 
 #[async_trait]
 impl Observer for Times {
@@ -158,6 +174,7 @@ impl Observer for Times {
             .lock()
             .unwrap()
             .insert(name.into(), (Instant::now(), None));
+        *self.1.lock().unwrap().entry(name.into()).or_default() += 1;
     }
     async fn step_finished(&self, s: &StepRecord) {
         if let Some(t) = self.0.lock().unwrap().get_mut(&s.name) {
@@ -191,6 +208,7 @@ fn kernel(name: &str, input: KernelInput, arg: &str, counts: bool) -> KernelSpec
         name: name.into(),
         input,
         argv: vec![format!("{BIN}/{}", &name[name.len() - 1..]), arg.into()],
+        shared_module_imports: false,
         from: "test".into(),
         version: "1".into(),
         counts,
@@ -282,7 +300,26 @@ impl Run {
 
 /// A pair through the whole pipeline with [`Fake`], in a work directory of its own under `root`.
 async fn run_in(root: &Path, places: usize, script: Script, exports: bool) -> Run {
-    let env = environment(root);
+    run_in_mode(root, places, script, exports, None).await
+}
+
+async fn run_in_mode(
+    root: &Path,
+    places: usize,
+    script: Script,
+    exports: bool,
+    replay_fallback: Option<i32>,
+) -> Run {
+    let mut env = environment(root);
+    if replay_fallback.is_some() {
+        let kernel = env
+            .kernels
+            .iter_mut()
+            .find(|k| k.name == "module-a")
+            .unwrap();
+        kernel.shared_module_imports = true;
+        kernel.argv[1] = "{modules}".into();
+    }
     let reference = Reference {
         toolchain: env.toolchain.clone(),
         lean_githash: String::new(),
@@ -293,6 +330,7 @@ async fn run_in(root: &Path, places: usize, script: Script, exports: bool) -> Ru
         places,
         script,
         exports,
+        replay_fallback,
         commands: Mutex::default(),
     };
     let blobs = LocalBlobStore::new(root.join("blobs"));
@@ -433,6 +471,70 @@ async fn independent_steps_run_at_once_and_each_waits_for_its_inputs() {
             r.times.before(first, then),
             "{then} started before {first} ended"
         );
+    }
+}
+
+#[tokio::test]
+async fn shared_replay_resource_fault_runs_the_same_ordered_modules_again_at_one_step_index() {
+    for places in [1, 8] {
+        for (second, verdict) in [
+            (0, StepVerdict::Ok),
+            (1, StepVerdict::Rejected),
+            (OUT_OF_MEMORY, StepVerdict::Fault),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let run = run_in_mode(root.path(), places, all_exit_0, true, Some(second)).await;
+            let step = run.step("kernel:module-a");
+            assert_eq!(step.verdict, verdict);
+            assert_eq!(step.outputs["module_replay_mode"], "shared");
+            let evidence = &step.outputs["shared_module_fallback"];
+            assert_eq!(evidence["first"]["out_of_memory_limit_bytes"], 2u64 << 30);
+            assert!(evidence["second"].is_object());
+            assert_eq!(run.step("kernel:module-b").verdict, StepVerdict::Ok);
+            assert_eq!(run.times.1.lock().unwrap()["kernel:module-a"], 1);
+            let commands: Vec<_> = run
+                .commands
+                .iter()
+                .filter(|c| step_of(c) == "kernel:module-a")
+                .collect();
+            assert_eq!(commands.len(), 2);
+            let (first, retry) = (commands[0], commands[1]);
+            assert_eq!(first.argv[1..], ["QedStatement", SUBMISSION]);
+            assert_eq!(retry.argv[0], "/bin/sh");
+            assert_eq!(
+                &retry.argv[4..],
+                [
+                    first.argv[0].as_str(),
+                    "QedStatement",
+                    first.argv[0].as_str(),
+                    SUBMISSION
+                ]
+            );
+            assert_eq!(first.ro, retry.ro);
+            assert_eq!(first.env, retry.env);
+            assert_eq!(first.memory, retry.memory);
+            assert!(retry.timeout < first.timeout);
+            assert_eq!(evidence["fallback_command"], json!(retry.argv));
+            assert_eq!(
+                run.attestation
+                    .steps
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>(),
+                ORDER
+            );
+            assert!(
+                run.attestation
+                    .steps
+                    .iter()
+                    .enumerate()
+                    .all(|(i, s)| i as u32 == s.idx)
+            );
+            assert_eq!(
+                run.attestation.claim.result == RunResult::Pass,
+                verdict == StepVerdict::Ok
+            );
+        }
     }
 }
 
@@ -616,6 +718,7 @@ async fn kernels_run_at_once_in_their_places() {
         places: 8,
         script: all_exit_0,
         exports: true,
+        replay_fallback: None,
         commands: Mutex::default(),
     };
     let blobs = LocalBlobStore::new(root.path().join("blobs"));

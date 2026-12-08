@@ -37,6 +37,8 @@ use crate::spec::{
     PairSpec, PairStyle, ProjectSpec, SUBMISSION, SourceSpec, check_challenge_module, module_path,
 };
 
+mod replay_fallback;
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Where steps run.
@@ -388,10 +390,27 @@ impl<'a> Recorder<'a> {
         idx: u32,
         name: &str,
         kind: StepKind,
+        cmd: Command,
+        counts: bool,
+        classify: impl FnOnce(&Outcome, &[u8], &Path) -> (StepVerdict, String),
+        outputs: BTreeMap<String, Value>,
+    ) -> Ran {
+        self.run_with_fallback(idx, name, kind, cmd, counts, classify, outputs, None)
+            .await
+    }
+
+    /// Run a step with an optional bounded retry of the same kernel's entire module list.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_with_fallback(
+        &self,
+        idx: u32,
+        name: &str,
+        kind: StepKind,
         mut cmd: Command,
         counts: bool,
         classify: impl FnOnce(&Outcome, &[u8], &Path) -> (StepVerdict, String),
         mut outputs: BTreeMap<String, Value>,
+        fallback_argv: Option<Vec<String>>,
     ) -> Ran {
         cmd.stage = match kind {
             StepKind::Fetch => Stage::Fetch,
@@ -419,7 +438,14 @@ impl<'a> Recorder<'a> {
         let truncated = &live_truncated;
         let header = format!("$ {}\n", command.join(" ")).into_bytes();
         let observer = self.ctx.observer;
-        let run = self.ctx.executor.run(cmd, tx);
+        let fallback = fallback_argv.map(|argv| replay_fallback::Fallback {
+            recorded_argv: argv
+                .iter()
+                .map(|a| a.replace(&self.ctx.work.display().to_string(), "/work"))
+                .collect(),
+            argv,
+        });
+        let run = replay_fallback::run(self.ctx.executor, cmd, fallback, tx);
         let drain = async move {
             let mut capture = LogCapture::default();
             capture.push(&header);
@@ -456,7 +482,11 @@ impl<'a> Recorder<'a> {
             result = &mut capture_run => result,
             () = persist => capture_run.await,
         };
-        let (outcome, verdict, reason) = match outcome {
+        let retried = outcome.retried;
+        if let Some(evidence) = outcome.evidence {
+            outputs.insert("shared_module_fallback".into(), evidence);
+        }
+        let (outcome, verdict, reason) = match outcome.outcome {
             Ok(o) => {
                 let (v, r) = if let Some(e) = &o.sandbox_error {
                     (
@@ -486,6 +516,10 @@ impl<'a> Recorder<'a> {
                         } else {
                             recent.as_slice()
                         }
+                    } else if retried {
+                        // The captured prefix may be from the unsuccessful first attempt. The
+                        // verdict is the second attempt's; its diagnostics remain in the log.
+                        &[]
                     } else {
                         head.as_slice()
                     };
@@ -726,15 +760,20 @@ fn classify_kernel(o: &Outcome, head: &[u8], _work: &Path) -> (StepVerdict, Stri
         .find(|l| !l.trim().is_empty())
         .map(|l| l.chars().take(200).collect::<String>())
         .unwrap_or_default();
+    let detail = if first.is_empty() {
+        String::new()
+    } else {
+        format!(": {first}")
+    };
     match (o.exit_code, o.signal) {
         (Some(0), _) => (StepVerdict::Ok, String::new()),
         (Some(1), _) => (
             StepVerdict::Rejected,
-            format!("the kernel rejected it (exit 1): {first}"),
+            format!("the kernel rejected it (exit 1){detail}"),
         ),
         (Some(c), _) => (
             StepVerdict::Fault,
-            format!("the kernel exited with {c}, which is no verdict: {first}"),
+            format!("the kernel exited with {c}, which is no verdict{detail}"),
         ),
         (None, Some(s)) => (
             StepVerdict::Fault,
@@ -1351,6 +1390,7 @@ async fn kernels(
         );
         outputs.insert("own".into(), json!(k.own));
         outputs.insert("standard_axioms_only".into(), json!(k.standard_axioms_only));
+        let mut fallback = None;
         let cmd = match k.input {
             KernelInput::Export => {
                 // There is a turn exactly when the run has an export.
@@ -1453,6 +1493,17 @@ async fn kernels(
                         continue;
                     }
                 };
+                outputs.insert(
+                    "module_replay_mode".into(),
+                    json!(if k.shared_module_imports {
+                        "shared"
+                    } else {
+                        "per-module"
+                    }),
+                );
+                if k.shared_module_imports && modules.len() > 1 {
+                    fallback = Some(per_module_commands(&k.argv, modules, crate::env::MODULES));
+                }
                 let mut c = ctx.base_cmd(argv, Path::new("/tmp"));
                 c.env = ctx.lean_env(lean_path);
                 for p in lean_path.split(':') {
@@ -1501,14 +1552,14 @@ async fn kernels(
                 c
             }
         };
-        commands.push((idx, name, k.counts, cmd, outputs));
+        commands.push((idx, name, k.counts, cmd, outputs, fallback));
     }
     drop(turn);
     let runs = commands
         .into_iter()
-        .map(|(idx, name, counts, cmd, outputs)| async move {
+        .map(|(idx, name, counts, cmd, outputs, fallback)| async move {
             let ran = rec
-                .run(
+                .run_with_fallback(
                     idx,
                     &name,
                     StepKind::Kernel,
@@ -1516,6 +1567,7 @@ async fn kernels(
                     counts,
                     classify_kernel,
                     outputs,
+                    fallback,
                 )
                 .await;
             rec.announce(&ran.record).await;
@@ -1531,23 +1583,7 @@ async fn kernels(
 fn module_commands(k: &KernelSpec, modules: &[String]) -> anyhow::Result<Vec<String>> {
     k.check_placeholders()?;
     if !k.shared_module_imports {
-        return Ok(kernel_commands(
-            modules
-                .iter()
-                .map(|m| {
-                    k.argv
-                        .iter()
-                        .map(|a| {
-                            if a == crate::env::MODULE {
-                                m.clone()
-                            } else {
-                                a.clone()
-                            }
-                        })
-                        .collect()
-                })
-                .collect(),
-        ));
+        return Ok(per_module_commands(&k.argv, modules, crate::env::MODULE));
     }
     Ok(k.argv
         .iter()
@@ -1559,6 +1595,26 @@ fn module_commands(k: &KernelSpec, modules: &[String]) -> anyhow::Result<Vec<Str
             }
         })
         .collect())
+}
+
+/// Run the same trusted command once per module. The capable binary also accepts one name.
+fn per_module_commands(argv: &[String], modules: &[String], placeholder: &str) -> Vec<String> {
+    kernel_commands(
+        modules
+            .iter()
+            .map(|m| {
+                argv.iter()
+                    .map(|a| {
+                        if a == placeholder {
+                            m.clone()
+                        } else {
+                            a.clone()
+                        }
+                    })
+                    .collect()
+            })
+            .collect(),
+    )
 }
 
 /// Each process checks one independent input. Only positional references enter the shell

@@ -133,6 +133,7 @@ if [ "$last" = QedSubmission ]; then cat {r}/sol.ndjson; else cat {r}/ch.ndjson;
             root.join("tools").join(name).display().to_string(),
             "{module}".into(),
         ],
+        shared_module_imports: false,
         from: "fake".into(),
         version: "1".into(),
         counts: true,
