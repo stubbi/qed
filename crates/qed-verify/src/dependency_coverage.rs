@@ -1,0 +1,195 @@
+//! Trusted evidence from the parsed export and the measured declarations of ordinary modules.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::export::{Export, Kind, STANDARD_AXIOMS, hx};
+
+/// Names reported by the measured Lean module reader. They are not inferred from descriptions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedModuleDeclarations {
+    pub module: String,
+    pub names: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaseDeclarationEvidence {
+    pub name: String,
+    pub kind: String,
+    pub type_sha256: String,
+    pub statement_sha256: String,
+    pub value_sha256: Option<String>,
+    pub local_sha256: String,
+    pub axioms: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaseModuleEvidence {
+    pub module: String,
+    pub declarations: Vec<BaseDeclarationEvidence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaseAxiomEvidence {
+    pub export_sha256: String,
+    pub modules: Vec<BaseModuleEvidence>,
+}
+
+/// Bind every measured declaration of the selected, ordinary base modules to the parsed export.
+/// This does not establish completeness of the module observation or kernel coverage; the caller
+/// must establish those separately before the evidence can authorize any incremental replay.
+pub fn checked_base_declarations(
+    export: &Export,
+    expected_modules: &[String],
+    observed: &[ObservedModuleDeclarations],
+) -> Result<BaseAxiomEvidence, String> {
+    const MAX_MODULES: usize = 16;
+    const MAX_DECLARATIONS: usize = 4096;
+    const MAX_NAME_BYTES: usize = 512;
+    if expected_modules.is_empty()
+        || expected_modules.len() > MAX_MODULES
+        || expected_modules.len() != observed.len()
+    {
+        return Err("base module observation does not match selected modules".into());
+    }
+    let mut seen_modules = BTreeSet::new();
+    let mut seen_names = BTreeSet::new();
+    let mut modules = Vec::with_capacity(observed.len());
+    for (expected, observed) in expected_modules.iter().zip(observed) {
+        if expected != &observed.module
+            || expected.is_empty()
+            || expected.len() > MAX_NAME_BYTES
+            || !seen_modules.insert(expected)
+            || observed.names.is_empty()
+        {
+            return Err("base module observation is missing, repeated or out of order".into());
+        }
+        let mut declarations = Vec::new();
+        for name in &observed.names {
+            if name.is_empty()
+                || name.len() > MAX_NAME_BYTES
+                || seen_names.len() >= MAX_DECLARATIONS
+                || !seen_names.insert(name)
+            {
+                return Err("base declaration names are missing, repeated or exceed limits".into());
+            }
+            let index = export
+                .index_of(name)
+                .ok_or_else(|| format!("base declaration {name} is missing from the export"))?;
+            let c = &export.consts[index];
+            let axioms = export.axioms(index);
+            if c.kind == Kind::Axiom
+                || export.is_unchecked(index)
+                || export.statement_rests_on_sorry(index)
+                || export.proof_mentions_sorry(index)
+                || axioms
+                    .iter()
+                    .any(|a| !STANDARD_AXIOMS.contains(&a.as_str()))
+            {
+                return Err(format!(
+                    "base declaration {name} is not unconditionally checked"
+                ));
+            }
+            let value = export.value_hash(c);
+            if matches!(c.kind, Kind::Def | Kind::Thm | Kind::Opaque) && value.is_none() {
+                return Err(format!("base declaration {name} has no exported value"));
+            }
+            declarations.push(BaseDeclarationEvidence {
+                name: name.clone(),
+                kind: c.kind.as_str().into(),
+                type_sha256: hx(&export.type_hash(c)),
+                statement_sha256: hx(&export.statement_hash(index)),
+                value_sha256: value.as_ref().map(hx),
+                local_sha256: hx(&export.local_hash(index)),
+                axioms,
+            });
+        }
+        modules.push(BaseModuleEvidence {
+            module: observed.module.clone(),
+            declarations,
+        });
+    }
+    Ok(BaseAxiomEvidence {
+        export_sha256: export.sha256.clone(),
+        modules,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::export::{Export, Limits};
+
+    const ORDINARY: &str = r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"fixture","version":"4.33.1"}}}
+{"in":1,"str":{"pre":0,"str":"Base"}}
+{"in":2,"str":{"pre":1,"str":"identity"}}
+{"in":3,"str":{"pre":0,"str":"P"}}
+{"in":4,"str":{"pre":0,"str":"h"}}
+{"ie":0,"sort":0}
+{"ie":1,"bvar":0}
+{"ie":2,"bvar":1}
+{"ie":3,"forallE":{"name":4,"type":1,"body":2,"binderInfo":"default"}}
+{"ie":4,"forallE":{"name":3,"type":0,"body":3,"binderInfo":"default"}}
+{"ie":5,"lam":{"name":4,"type":1,"body":1,"binderInfo":"default"}}
+{"ie":6,"lam":{"name":3,"type":0,"body":5,"binderInfo":"default"}}
+{"thm":{"name":2,"levelParams":[],"type":4,"value":6,"all":[2]}}
+"#;
+
+    fn module(names: &[&str]) -> ObservedModuleDeclarations {
+        ObservedModuleDeclarations {
+            module: "Base".into(),
+            names: names.iter().map(|n| (*n).into()).collect(),
+        }
+    }
+
+    #[test]
+    fn exact_observed_base_declarations_bind_values_and_axioms() {
+        let export = Export::parse(ORDINARY.as_bytes(), Limits::default()).unwrap();
+        let evidence =
+            checked_base_declarations(&export, &["Base".into()], &[module(&["Base.identity"])])
+                .unwrap();
+        assert_eq!(evidence.export_sha256, export.sha256);
+        assert_eq!(evidence.modules.len(), 1);
+        let actual = &evidence.modules[0].declarations[0];
+        assert_eq!(actual.name, "Base.identity");
+        assert_eq!(actual.kind, "theorem");
+        assert!(actual.axioms.is_empty());
+        assert_eq!(actual.value_sha256.as_ref().unwrap().len(), 64);
+        assert_eq!(actual.local_sha256.len(), 64);
+    }
+
+    #[test]
+    fn missing_duplicate_or_wrong_module_does_not_establish_coverage() {
+        let export = Export::parse(ORDINARY.as_bytes(), Limits::default()).unwrap();
+        for bad in [
+            vec![],
+            vec![module(&[])],
+            vec![module(&["Base.absent"])],
+            vec![module(&["Base.identity", "Base.identity"])],
+        ] {
+            assert!(checked_base_declarations(&export, &["Base".into()], &bad).is_err());
+        }
+        assert!(
+            checked_base_declarations(&export, &["Other".into()], &[module(&["Base.identity"])])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_declared_axiom_is_not_an_unconditional_dependency() {
+        let ordinary = ORDINARY.replace(
+            r#"{"thm":{"name":2,"levelParams":[],"type":4,"value":6,"all":[2]}}"#,
+            r#"{"axiom":{"name":2,"levelParams":[],"type":4,"isUnsafe":false}}"#,
+        );
+        let export = Export::parse(ordinary.as_bytes(), Limits::default()).unwrap();
+        assert!(
+            checked_base_declarations(&export, &["Base".into()], &[module(&["Base.identity"])])
+                .is_err()
+        );
+    }
+}
