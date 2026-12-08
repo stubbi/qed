@@ -1482,14 +1482,17 @@ async fn kernels(
                 let argv = match module_commands(k, modules) {
                     Ok(argv) => argv,
                     Err(e) => {
-                        rec.unrun(
-                            &name,
-                            StepKind::Kernel,
-                            k.counts,
-                            StepVerdict::Fault,
-                            &format!("{e:#}"),
-                        )
-                        .await;
+                        records.push(
+                            rec.unrun_at(
+                                idx,
+                                &name,
+                                StepKind::Kernel,
+                                k.counts,
+                                StepVerdict::Fault,
+                                &format!("{e:#}"),
+                            )
+                            .await,
+                        );
                         continue;
                     }
                 };
