@@ -1485,9 +1485,10 @@ async fn a_run_keeps_its_codec_and_a_different_run_is_independent() {
     let mut racing = HoldingCluster::new(Duration::ZERO, Duration::ZERO);
     racing.volume_barrier = Some(tokio::sync::Barrier::new(2));
     let (_root, racing_exec, dir) = holding(Arc::new(racing), |s| s.stage_codec_canary = true);
+    let policy = RunPolicy::default();
     let (raw, gzip) = tokio::join!(
-        racing_exec.volume_of(&dir, Codec::Raw, false, &RunPolicy::default()),
-        racing_exec.volume_of(&dir, Codec::Gzip1, false, &RunPolicy::default())
+        racing_exec.volume_of(&dir, Codec::Raw, false, &policy),
+        racing_exec.volume_of(&dir, Codec::Gzip1, false, &policy)
     );
     match (raw, gzip) {
         (Ok(run), Err(error)) => {
