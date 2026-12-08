@@ -1,0 +1,63 @@
+name: Kernel memory tiers
+
+on:
+  pull_request:
+    paths:
+      - scripts/bench/memory-tiers/**
+      - .github/workflows/memory-tiers.yaml
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  memory-tiers:
+    if: github.repository == 'stubbi/qed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Measure replay at 5, 8 and 10 GiB under gVisor
+        id: experiment
+        timeout-minutes: 165
+        run: bash scripts/bench/memory-tiers/hosted-ci.sh
+
+      - name: Summarize all observed attempts
+        if: ${{ always() }}
+        env:
+          EXPERIMENT_OUTCOME: ${{ steps.experiment.outcome }}
+        run: |
+          report="$RUNNER_TEMP/memory-tiers"
+          mkdir -p "$report"
+          {
+            printf '## Kernel memory tiers\n\n'
+            printf 'Hosted Docker runsc, 2 CPU, no swap; first replay follows library extraction, build and module check. No caches were cleared.\n\n'
+            if [[ -s "$report/results/attempts.jsonl" ]]; then
+              printf '| Order | Kernel | Limit (GiB) | Process wall (s) | Cgroup peak (bytes) | Exact peak | Exit | Observation |\n| ---: | --- | ---: | ---: | ---: | --- | --- | --- |\n'
+              jq -Rr 'fromjson? | select(.sequence) | "| \(.sequence) | \(.kernel) | \(.memory_gib) | \(.process.wall_s // "n/a") | \(.cgroup.memory_peak_bytes // "n/a") | \(.cgroup_peak_complete) | \(.exit // "n/a") | \(.disposition) |"' "$report/results/attempts.jsonl"
+            else
+              printf 'No completed attempt; see the partial evidence.\n'
+            fi
+            if [[ -s "$report/results/summary.json" ]]; then
+              printf '\n'
+              jq -r '"All attempts observed: \(.all_attempts_observed)\n\nAll attempts passed by memory tier: \(.tier_all_passed)"' "$report/results/summary.json"
+            fi
+            printf '\nExperiment outcome: %s. Raw evidence: memory-tiers artifact.\n' "$EXPERIMENT_OUTCOME"
+          } | tee "$report/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: memory-tiers
+          path: ${{ runner.temp }}/memory-tiers
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 3
