@@ -1,0 +1,164 @@
+# 0042: Select immutable artifact allocations in Postgres
+
+Status: proposed, 8 Dec 2026.
+
+Amends the shared physical key publication proposal in ADR 0028 and ADR 0030 for
+providers that support immutable object versions but not conditional creation of
+a versioned key. It changes neither the current verifier nor its existing blobs.
+
+## Context
+
+The package registry needs exact bytes, immutable publication and the same
+artifact identity on the worker and external interfaces. The held conditional
+artifact port requires conditional writes without overwrite and reads by exact
+provider version.
+
+Hetzner's [supported actions](https://docs.hetzner.com/storage/object-storage/supported-actions/)
+state that conditional PUT and DELETE operations on versioned buckets are
+unsupported. Its [object versioning guide](https://docs.hetzner.com/storage/object-storage/howto-protect-objects/protect-versioning/)
+describes reads of a specified version ID. A versioned conditional-write port
+cannot assume both features are available from that provider. Cloud's declared
+object-locking setting is not proof of the actual bucket configuration,
+version receipts, permissions or retention.
+
+## Decision
+
+Keep the conditional-create model for a provider that independently qualifies it.
+For the existing versioned provider, use a separate held model. It has two
+identities:
+
+- A logical artifact is the exact visibility scope, SHA-256 and byte length.
+  Scope is resolved and authorized by the trusted side. A private digest confers
+  no access and public entitlement is established separately.
+- A physical allocation is a globally unique generation UUID, scope, expected
+  digest and byte length, configured store identity, and one actual immutable
+  provider version ID. The store identity binds the concrete bucket, provider
+  and versioning policy. The generation is separate from the library run's
+  writer fence. It is never reassigned or reused across attempts or scopes.
+
+The initial route stays public only. Private records have disjoint keys and
+selection scope in the model and need their own qualified entitlement and
+retention policy before activation.
+
+A worker with a current fenced library run first checks its authorized selected
+record. On a miss it prepares a new allocation request. In one trusted database
+transaction, verify the lease, fence and scope and insert a globally unique
+allocation marked dispatched. That is the only write grant for that allocation.
+It is committed before the provider receives the request. A returned dispatch
+must match the issued store, key, generation, scope, expected bytes and writer.
+If the transaction fails or its outcome is uncertain, do not write. Retry only
+with a new allocation generation.
+
+Write to the allocated key once. No conditional PUT at a shared digest key is
+required. The provider receives the one-use dispatch and a checked input stream.
+The input must reach EOF with the expected length and SHA-256 before the write
+can yield an acceptable receipt. A successful write response must contain the
+actual non-null immutable version ID. An ETag, current key, listed version or
+inferred response is insufficient. Do not retry that allocation key, including
+automatic retries after ambiguous transport failure. A failed or missing response
+burns that generation; a subsequent request uses a new allocation.
+
+Retain the exact returned receipt before selection under the writer fence.
+Reconciliation can use only that receipt and the exact response identity. Read
+its exact version independently, checking the response version, length, SHA-256
+and EOF, with finite timeouts and bounded chunks. Failed readback does not lead to
+a selection. A known receipt can resume verification without rewriting its object.
+
+After the exact read succeeds, append its checked receipt and atomically insert
+the logical selection in Postgres. A unique key on scope and SHA-256 chooses one
+verified immutable allocation. The row binds its exact length and provider
+version. A conflicting row is not a second selection; require identical scope,
+digest and byte length, verify the authorized selected exact version's bytes,
+and return that version. No existing selection is updated. A missing or corrupt
+selected version faults; an unchecked alternative is not silently substituted.
+Provider migration requires a separately reviewed record and policy.
+
+A subsequent read obtains the same scoped database selection and reads the exact
+version. Neither a miss nor a hit consults the provider's mutable current object.
+The losing allocations remain unreferenced by selection. Scope lookup alone
+does not authorize package delivery, admission or a verdict.
+
+## Durable records and transactions
+
+Use additive migrations, after the planned library leases and writer fences exist.
+The names below are the proposed durable schema, not a migration in this change.
+
+| Table | Immutable identity and constraints |
+| --- | --- |
+| `registry_artifact_scopes` | `id` primary key; public singleton or owner identity; unique visibility and owner scope. Public has no owner, private has a non-null authorized owner. |
+| `registry_artifact_allocations` | `generation` UUID primary key globally, never deleted or reassigned; scope FK, store identity digest, expected SHA-256 and length, canonical allocated object key, library run FK and positive writer fence, dispatch timestamp. Unique store and physical key. |
+| `registry_artifact_receipts` | `generation` primary key/FK, exact non-null immutable provider version, receipt time and recorded writer fence; append once, with a unique generation/version pair. |
+| `registry_artifact_byte_checks` | generation and exact version FK, independently measured SHA-256 and length, trusted check time, applicable writer fence; immutable successful byte-check evidence. |
+| `registry_artifact_selections` | primary key scope and SHA-256; fixed length, generation, store and exact version; FK binds the exact matching retained receipt and byte check, selected time. No update or replacement. |
+
+Use composite foreign keys or equivalent constraints to bind scope, digest,
+length, store, generation and version throughout the selection. A second
+descriptor with the same digest and a different length is refused, not placed
+in a separate content address. A generation's dispatch and receipt identities
+remain immutable; lifecycle events and adoption are append-only records. Retain
+the generation identity even after an unreferenced object is reclaimed.
+
+Transactions lock the current library lease row and require its unexpired
+fencing value for dispatch, receipt retention and selection. Dispatch inserts a
+new allocation rather than updating a previous one. Receipt retention inserts
+the one returned version or confirms the exact same existing row. The selection
+transaction checks the retained receipt and trusted verified bytes, then inserts
+the scoped selection with a unique constraint. On conflict return the already
+selected exact row only after authorization and identity checks. Revoke update
+and delete for immutable records from ordinary worker access. No process can
+set a verification verdict through these tables.
+
+If a lease is superseded, its worker cannot retain a receipt or select an
+allocation. A later worker can adopt an already recorded exact receipt only
+through a separate fenced adoption transaction after the earlier writer is
+fenced. It does not rewrite the object or change its returned version. A
+receipt absent after an ambiguous write is never inferred during adoption.
+Unknown write outcomes remain unselected allocated keys.
+
+A dispatch is a trusted protocol guarantee, not a provider-enforced one-use
+PUT. The concrete adapter must establish that no authorized code path reissues
+a write grant or retries a dispatched key; disable implicit transport write
+retries. Constrain writer credentials to their allocated keys and finite
+lifetime, keep them outside submitted code, and qualify cancellation and stale
+writer handling. A write already in flight when a lease changes may leave an
+unselected object but may not publish a record. If a provider unexpectedly
+contains additional versions of a key, an exact selected version cannot be
+replaced by them. Treat duplicate writes as a policy failure; no code may
+select a newer version from the key. Hold activation if these controls or exact
+version retention cannot be established.
+
+## Qualification
+
+The held core alternative models this coordinator and fake database and
+versioned provider ports. Tests cover competing allocations for the same
+content, private scope isolation, incomplete and ambiguous responses,
+interrupted readback and selection, fencing, immutable record conflicts and
+lookup of an exact selected version. A fake port does not establish real
+provider or database behavior.
+
+Before enabling a production route:
+
+1. Implement and review the additive durable schema and allocation transactions.
+   Test concurrent writers, unique generations across all scopes, same-digest
+   length conflict, stale writers, lease adoption, ambiguous commits, retry and
+   restart. A losing allocation must not overwrite the winning selection.
+2. Qualify the configured provider using disposable authorized fixtures: actual
+   versioned PUT responses, non-null immutable version IDs, exact version GET
+   and response identity, retention and permissions. Check writer scope and
+   transport retries. Unknown, unsupported or unversioned behavior holds the
+   route. No fallback to mutable latest, conditional versioned PUT or overwrite.
+3. Measure bounded chunks, timeouts, request and storage overhead, failed write
+   and readback behavior, and cleanup of unreferenced allocations. Bound pending
+   allocation count and bytes per writer and scope. Backpressure precedes new
+   paid storage. Retain every referenced version and prove restore. Reclaim only
+   exact unreferenced versions after closed writers, no references and applicable
+   retention are checked; an unknown write stays unselected. Do not reclaim the
+   generation identity. If retention prevents bounded safe cleanup, leave held.
+4. Bind immutable package manifests and artifact selections into the common
+   authorized worker, API and Lake lookup, with checks and delivery admission as
+   separate evidence. Test the non-Mathlib dependency milestone. No artifact
+   digest, checked byte or selection establishes a proof verdict.
+
+The existing approved infrastructure and budget remain unchanged. This is a
+proposed data and storage protocol; it activates no provider, database
+migration, API route, verification job, delivery mount or additional spend.

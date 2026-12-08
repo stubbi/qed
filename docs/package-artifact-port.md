@@ -72,7 +72,8 @@ tested policy. The selection must not rely on successful overwrites or condition
 on versioned keys. Public and private scopes remain separate. A provider adapter must
 establish exact version access and prevent stale workers from reusing an allocated key.
 
-This would amend ADR 0028 and ADR 0030's shared-key publication decision. It requires a
-reviewed ADR, database allocation and selection tests, then qualification of actual provider
-version IDs, write-once allocation fencing, exact reads, permissions and retention. It does
-not authorize additional paid infrastructure. Neither alternative is activated here.
+[Proposed ADR 0042](decisions/0042-select-immutable-artifact-allocations.md) and the held
+allocation coordinator specify this separate model. The actual database allocation and
+selection transactions, configured provider version IDs, write-once allocation fencing,
+exact reads, permissions and retention remain qualification gates. It does not authorize
+additional paid infrastructure. Neither alternative is activated here.

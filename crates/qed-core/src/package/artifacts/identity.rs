@@ -15,7 +15,7 @@ fn sha256(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn scope_valid(scope: Scope) -> bool {
+pub(super) fn scope_valid(scope: Scope) -> bool {
     match scope {
         Scope::Public => true,
         Scope::Owner { owner_id } => !owner_id.is_nil(),
@@ -75,7 +75,7 @@ impl ArtifactDigest {
     }
 }
 
-fn scoped_path(scope: Scope, key: &str) -> String {
+pub(super) fn scoped_path(scope: Scope, key: &str) -> String {
     match scope {
         Scope::Public => key.into(),
         Scope::Owner { owner_id } => format!("owners/{owner_id}/{key}"),
