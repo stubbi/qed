@@ -1,7 +1,7 @@
 //! Bind the sandboxed, pinned Lean import observation to the worker's exact input files.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::Read,
     path::{Path, PathBuf},
 };
@@ -333,6 +333,47 @@ pub fn bind(
         oleans.extend(m.oleans.iter().cloned());
         ir_parts.extend(m.ir_parts.iter().cloned());
     }
+    // The qualified ordinary view has exact depth-first dependency-before-dependent order.
+    // Preserve repeated declared edges and require the full reachable set, not only files
+    // reported by the reader. Other import-phase shapes remain outside this pilot.
+    let indices: BTreeMap<_, _> = report
+        .modules
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.module.as_str(), i))
+        .collect();
+    for (index, m) in report.modules.iter().enumerate() {
+        ensure!(
+            m.declared_imports.iter().all(|edge| indices
+                .get(edge.module.as_str())
+                .is_some_and(|i| *i < index)),
+            "import observation is missing a declared dependency or has a different order"
+        );
+    }
+    let mut reachable = BTreeSet::new();
+    let mut todo: Vec<_> = report
+        .direct_imports
+        .iter()
+        .map(|e| e.module.as_str())
+        .collect();
+    while let Some(name) = todo.pop() {
+        if reachable.insert(name) {
+            let i = *indices
+                .get(name)
+                .context("import observation is missing a direct dependency")?;
+            todo.extend(
+                report.modules[i]
+                    .declared_imports
+                    .iter()
+                    .map(|e| e.module.as_str()),
+            );
+        }
+    }
+    ensure!(
+        reachable.len() == report.modules.len(),
+        "import observation includes an unreachable module"
+    );
+
     oleans.extend(ir_parts);
     ensure!(
         oleans == report.finalized_regions && ambiguous == report.ambiguous_loaded_data_choices,
@@ -517,6 +558,20 @@ mod tests {
         let mut incomplete = r.clone();
         incomplete.finalized_regions.clear();
         assert!(bind(incomplete, &roots, Mode::Module, "Base").is_err());
+        let mut missing_direct = r.clone();
+        missing_direct.direct_imports[0].module = "Absent".into();
+        assert!(bind(missing_direct, &roots, Mode::Module, "Base").is_err());
+        let mut missing_transitive = r.clone();
+        missing_transitive.modules[0].declared_imports = vec![Import {
+            module: "Absent".into(),
+            import_all: false,
+            is_meta: false,
+            is_exported: true,
+        }];
+        assert!(bind(missing_transitive, &roots, Mode::Module, "Base").is_err());
+        let mut unreachable = r.clone();
+        unreachable.direct_imports.clear();
+        assert!(bind(unreachable, &roots, Mode::Module, "Base").is_err());
         let mut order = r.clone();
         order.effective_search_order = vec![1, 0, 0];
         assert!(bind(order, &roots, Mode::Module, "Base").is_err());
