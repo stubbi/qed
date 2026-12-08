@@ -31,10 +31,12 @@ CPU and has a 512 MiB memory limit.
   Refuse extra gzip members and unsupported variable-length gzip headers. All
   existing archive parsing and file checks still run. The transport does not change
   which kernel results or proof bytes are trusted.
-- Record the codec and raw and wire archive sizes of each completed staging
-  operation in that attempt's sealed Kubernetes timing evidence. An absent sample
-  means no archive was transferred or staging did not complete. These are packed
-  payload sizes, excluding plans, indexes and retries, not network byte counters.
+- Record the codec and raw and wire archive sizes for completed staging in that
+  attempt's sealed Kubernetes timing evidence. Sum completed input copies if an
+  attempt performs both shared pair preparation and its own copy. Only the attempt
+  performing the preparation records its bytes. An absent sample means no copy
+  completed. These are packed payload sizes, excluding plans, indexes and retries,
+  not network byte counters.
 
 ## Qualification and rollout
 
@@ -61,3 +63,16 @@ CPU and has a 512 MiB memory limit.
 The local tests compare ordinary archives in raw and gzip mode and check their exact
 lengths and digests. They do not establish production throughput, resource costs,
 or a speedup on the GitHub comparison. No production qualification has run.
+
+## Coordinated release
+
+The staging codec, pair preparation and advisory comparator memory hint (ADR 0024)
+share the release with qualified shared replay (ADR 0026). Pair preparation uses
+the same archive writer and verified receiver as other input copies. The fresh
+output-directory checks and individual step mounts still apply. The preparation's
+completed archive sizes do not disappear when a step needs no subsequent copy.
+The comparator retains the full limit when counted. Raw staging and process-per-module
+replay remain the production defaults. Hosted profile run [47989372369](https://github.com/stubbi/qed/actions/runs/47989372369)
+and the failed broad-import hosted run [47984892749](https://github.com/stubbi/qed/actions/runs/47984892749)
+are prior measurements, not qualifications of this integrated tree. Require its
+own CI, review and the production gates before enabling either optional mode.

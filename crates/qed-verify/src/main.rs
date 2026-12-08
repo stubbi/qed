@@ -348,6 +348,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 max_file_bytes: 8 << 30,
                 stage: qed_verify::local::Stage::Replay,
                 scratch: vec![],
+                prestage: None,
                 memory: None,
             };
             let o = qed_verify::local::run(sandbox, &cmd, &mut |b| {

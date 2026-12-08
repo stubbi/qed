@@ -31,7 +31,7 @@ use futures::FutureExt;
 use crate::env::{Environment, KernelInput, KernelSpec, Reference};
 use crate::export::{Export, Kind, Limits, STANDARD_AXIOMS};
 use crate::libraries::{self, Rules};
-use crate::local::{self, Command, Outcome, Sandbox, Stage};
+use crate::local::{self, Command, Outcome, Prestage, Sandbox, Stage};
 use crate::reuse;
 use crate::spec::{
     PairSpec, PairStyle, ProjectSpec, SUBMISSION, SourceSpec, check_challenge_module, module_path,
@@ -894,6 +894,7 @@ impl<'a> Context<'a> {
             max_file_bytes: 8 << 30,
             stage: Stage::Replay,
             scratch: vec![],
+            prestage: None,
             memory: None,
         }
     }
@@ -2490,6 +2491,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
             c.env = ctx.lean_env(&ctx.env.lean_path(&[], std::slice::from_ref(&sealed_c)));
             c.ro.push(sealed_c.clone());
             c.rw.push(ch_described_dir.clone());
+            c.prestage = Some(Prestage::PairStart);
             c.stdout_to = Some(ch_export.clone());
             let ran = r
                 .run(
@@ -2536,6 +2538,7 @@ pub async fn run_pair(ctx: &Context<'_>, spec: &PairSpec) -> anyhow::Result<RunO
                 c.env = ctx.lean_env(&ctx.env.lean_path(&[], std::slice::from_ref(&sealed_c)));
                 c.ro.extend([w.join("in/solution"), sealed_c.clone()]);
                 c.rw.push(out_dir.clone());
+                c.prestage = Some(Prestage::PairStart);
                 let mut ran = r
                     .run(
                         idx,

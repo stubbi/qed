@@ -426,7 +426,13 @@ named hosts. Build and replay pods have no egress.
 **Moving files without a credential.** Before a step, the worker compares what it has under the
 step's mounts with what it last put on the volume. When anything differs, it writes an archive of
 the difference (`qed-archive/v1`, `crates/qed-verify/src/transfer.rs`), stores it in the staging
-bucket under `tmp/runs/<id>/` with its own key, and starts a `collect` Job. Set `QED_STAGING_BUCKET`
+bucket under `tmp/runs/<id>/` with its own key, and starts a `collect` Job. The first export
+and solution build of a pair can share one copy. The batch holds read claims on the sealed
+challenge and solution source, and write claims on the two fresh output directories. The
+directories must be empty on the worker and absent from its volume inventory. The batch copies
+only their directory entries, never existing output files. Each step still stages and mounts its
+own paths under its own claims. If the batch's preconditions fail, the steps copy their inputs
+separately. Set `QED_STAGING_BUCKET`
 to use a separate bucket for these transfers. It defaults to `QED_ARTIFACTS_BUCKET`. After a step
 that may write, a second `collect` Job packs exactly the paths the step could write and uploads them;
 its scratch directories are not among them. A
@@ -448,7 +454,9 @@ representations must fit the packed output limit. Input transfers are bounded by
 length named in the plan. A receiver verifies both byte streams before unpacking, then applies
 the unchanged archive and path checks. When completed, staging records `stage_in_archive` or
 `stage_out_archive` in that step attempt's timing evidence. They identify `codec`, `raw_bytes`
-and `wire_bytes`, excluding plan and index bytes and retransmissions. Missing fields are not
+and `wire_bytes`, excluding plan and index bytes and retransmissions. Input sizes sum copies
+completed by the attempt, including the initial pair batch if this attempt ran it. Another
+step waiting for that batch records no bytes for the same copy. Missing fields are not
 measurements. Keep raw as the default pending actual production measurements.
 
 **What the trusted side reads.** The exit code or signal comes from the container's status in the

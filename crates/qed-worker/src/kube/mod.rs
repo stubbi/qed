@@ -10,6 +10,7 @@
 
 pub mod cluster;
 mod places;
+mod prestage;
 pub mod spec;
 pub mod staging;
 
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use object_store::signer::Method;
 use qed_verify::collect::{Index, Plan, PlanLimits};
-use qed_verify::local::{Command, LOG_QUEUE_CHUNKS, Outcome};
+use qed_verify::local::{Command, LOG_QUEUE_CHUNKS, Outcome, Prestage};
 use qed_verify::pipeline::Executor;
 use qed_verify::telemetry::{
     KubernetesAttemptTiming, KubernetesStepTiming, KubernetesTimingError, StageArchiveSize,
@@ -52,6 +53,9 @@ struct Run {
     volume: tokio::sync::Mutex<RunVolume>,
     /// One copy onto the volume at a time, so that two steps never copy the same file there.
     copying_in: tokio::sync::Mutex<()>,
+    /// True once the initial pair batch has copied or found its preconditions did not hold.
+    /// Held before normal step path claims, to ensure neither step blocks the batch's claims.
+    prestage_checked: tokio::sync::Mutex<bool>,
     steps: places::Steps,
     placement: places::Placement,
 }
@@ -224,6 +228,7 @@ impl KubeExecutor {
                 node: None,
             }),
             copying_in: tokio::sync::Mutex::new(()),
+            prestage_checked: tokio::sync::Mutex::new(false),
             steps: places::Steps::new(spec::memory_bytes(&self.settings.run_memory)?),
             placement: places::Placement::default(),
         });
@@ -372,8 +377,52 @@ impl KubeExecutor {
         }
     }
 
+    /// Prepare both initial pair steps once, before either takes its own path claims. All four
+    /// roots are fixed by the trusted pipeline; no mount or claim persists from this batch after
+    /// its transfer. Each step still compares its own mounts with the volume before running.
+    async fn prestage(
+        &self,
+        dir: &Path,
+        run: &Run,
+        preparation: Prestage,
+    ) -> anyhow::Result<Result<Option<StageArchiveSize>, String>> {
+        let mut checked = run.prestage_checked.lock().await;
+        if *checked {
+            return Ok(Ok(None));
+        }
+        let (reads, fresh_dirs) = match preparation {
+            Prestage::PairStart => (
+                ["sealed/challenge", "in/solution"],
+                ["build/solution", "exports/describe-challenge"],
+            ),
+        };
+        let reads: Vec<String> = reads.into_iter().map(String::from).collect();
+        let fresh_dirs: Vec<String> = fresh_dirs.into_iter().map(String::from).collect();
+        let paths: Vec<String> = reads.iter().chain(&fresh_dirs).cloned().collect();
+        for path in &paths {
+            transfer::check_rel(path)?;
+        }
+        // Read claims keep other steps from writing the inputs, and write claims keep any step
+        // from using the prospective output directories while the batch prepares them.
+        let claimed = run.steps.claim(reads, fresh_dirs.clone()).await;
+        let seq = {
+            let mut vol = run.volume.lock().await;
+            vol.seq += 1;
+            vol.seq
+        };
+        let result = self
+            .stage_in(dir, run, &claimed, seq, &paths, &fresh_dirs)
+            .await?;
+        if result.is_ok() {
+            *checked = true;
+        }
+        Ok(result)
+    }
+
     /// Copy onto the volume what differs under `paths` between the run's directory and the volume.
-    /// Waits while a running step of the run reads a path the copy would change.
+    /// Waits while a running step of the run reads a path the copy would change. A batch with
+    /// nonempty `fresh_dirs` skips the whole extra copy if any of those directories is no longer
+    /// fresh and empty, leaving normal copies of individual step mounts to do the work.
     async fn stage_in(
         &self,
         dir: &Path,
@@ -381,14 +430,23 @@ impl KubeExecutor {
         claimed: &places::Claimed<'_>,
         seq: u32,
         paths: &[String],
+        fresh_dirs: &[String],
     ) -> anyhow::Result<Result<Option<StageArchiveSize>, String>> {
         let (_turn, send, removed) = loop {
             let released = run.steps.released();
             tokio::pin!(released);
             released.as_mut().enable();
             let turn = run.copying_in.lock().await;
-            let now = transfer::scan(dir, paths)?;
-            let (send, removed) = transfer::diff(&now, &run.volume.lock().await.on_volume, paths);
+            let Some(now) = prestage::snapshot(dir, paths, fresh_dirs)? else {
+                return Ok(Ok(None));
+            };
+            let (send, removed) = {
+                let vol = run.volume.lock().await;
+                if !prestage::can_prepare(&now, &vol.on_volume, fresh_dirs) {
+                    return Ok(Ok(None));
+                }
+                transfer::diff(&now, &vol.on_volume, paths)
+            };
             let changed: Vec<String> = send.keys().chain(&removed).cloned().collect();
             if !run.steps.read_while_running(&changed, claimed) {
                 break (turn, send, removed);
@@ -687,6 +745,19 @@ impl KubeExecutor {
         let start = Instant::now();
         let _memory = run.steps.memory(memory).await;
         timing.memory_wait_ms = Some(elapsed_ms(start));
+        if let Some(preparation) = cmd.prestage {
+            let start = Instant::now();
+            let prepared = self.prestage(&dir, &run, preparation).await;
+            timing.stage_in_elapsed_ms = Some(elapsed_ms(start));
+            match prepared? {
+                Ok(size) => timing.add_stage_in_archive(size),
+                Err(why) => {
+                    return Ok(fault(format!(
+                        "the pair's initial files could not be copied to its volume: {why}"
+                    )));
+                }
+            }
+        }
         let start = Instant::now();
         let claimed = run.steps.claim(reads, writes.clone()).await;
         timing.path_wait_ms = Some(elapsed_ms(start));
@@ -696,10 +767,15 @@ impl KubeExecutor {
             vol.seq
         };
         let start = Instant::now();
-        let staged = self.stage_in(&dir, &run, &claimed, seq, &rels).await;
-        timing.stage_in_elapsed_ms = Some(elapsed_ms(start));
+        let staged = self.stage_in(&dir, &run, &claimed, seq, &rels, &[]).await;
+        timing.stage_in_elapsed_ms = Some(
+            timing
+                .stage_in_elapsed_ms
+                .unwrap_or(0)
+                .saturating_add(elapsed_ms(start)),
+        );
         match staged? {
-            Ok(size) => timing.stage_in_archive = size,
+            Ok(size) => timing.add_stage_in_archive(size),
             Err(why) => {
                 return Ok(fault(format!(
                     "the step's inputs could not be copied to its volume: {why}"

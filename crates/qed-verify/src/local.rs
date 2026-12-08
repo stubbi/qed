@@ -41,9 +41,19 @@ pub struct Command {
     /// files). The Kubernetes executor gives each an empty directory of the pod's own and copies
     /// nothing back; the local sandbox binds them like `rw`.
     pub scratch: Vec<PathBuf>,
+    /// Trusted pipeline metadata for a shared copy-in to a Kubernetes run's volume. It never
+    /// adds a path to a command's mounts and is ignored by the local executor.
+    pub prestage: Option<Prestage>,
     /// The most memory the step is expected to need, in bytes, where QED measured it. The
     /// Kubernetes executor requests this instead of its per-step default; `None` takes the default.
     pub memory: Option<u64>,
+}
+
+/// The one set of files the trusted pipeline can prepare together before independent steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prestage {
+    /// The pair's sealed challenge, solution source, and the two fresh empty output directories.
+    PairStart,
 }
 
 /// What a command does, for the cluster: the Kubernetes executor labels each step pod

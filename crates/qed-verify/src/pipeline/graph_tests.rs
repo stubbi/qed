@@ -723,6 +723,39 @@ async fn a_step_that_ran_out_of_memory_says_so() {
     );
 }
 
+/// Only the two initial, independent pair steps request shared file preparation.
+#[tokio::test]
+async fn pair_preparation_does_not_change_step_mounts() {
+    let r = run(8, all_exit_0, true).await;
+    for c in &r.commands {
+        let step = step_of(c);
+        assert_eq!(
+            c.prestage,
+            match step {
+                "export:challenge" | "build:solution" => Some(local::Prestage::PairStart),
+                _ => None,
+            },
+            "{step}",
+        );
+        if step == "export:challenge" {
+            assert!(
+                !c.ro
+                    .iter()
+                    .chain(&c.rw)
+                    .any(|p| p.ends_with("in/solution") || p.ends_with("build/solution"))
+            );
+        }
+        if step == "build:solution" {
+            assert!(
+                !c.ro
+                    .iter()
+                    .chain(&c.rw)
+                    .any(|p| p.ends_with("exports/describe-challenge"))
+            );
+        }
+    }
+}
+
 /// In module replay `check:modules` writes nothing, so the Kubernetes executor copies nothing back.
 /// Only advisory export readers ask for less than the executor's default memory.
 #[tokio::test]

@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Packed payload sizes of a completed staging operation, excluding plans, indexes and
+/// Packed payload sizes of completed staging operations, excluding plans, indexes and
 /// retransmissions. This is not a count of network traffic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StageArchiveSize {
@@ -37,7 +37,8 @@ pub struct KubernetesAttemptTiming {
     pub container_wall_ms: Option<u64>,
     /// Inclusive output transfer, if attempted.
     pub stage_out_elapsed_ms: Option<u64>,
-    /// None when there was nothing to transfer or staging did not complete.
+    /// Completed input copies, including a shared pair preparation by this attempt.
+    /// None when no copy completed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_in_archive: Option<StageArchiveSize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,6 +51,21 @@ pub struct KubernetesAttemptTiming {
 }
 
 impl KubernetesAttemptTiming {
+    /// Record only a completed input copy. Preparation and the step's own copy use the same
+    /// executor codec. A later no-op must not erase the preparation's bytes.
+    pub fn add_stage_in_archive(&mut self, sample: Option<StageArchiveSize>) {
+        if let Some(sample) = sample {
+            self.stage_in_archive = Some(match self.stage_in_archive {
+                None => sample,
+                Some(previous) => StageArchiveSize {
+                    codec: sample.codec,
+                    raw_bytes: previous.raw_bytes.saturating_add(sample.raw_bytes),
+                    wire_bytes: previous.wire_bytes.saturating_add(sample.wire_bytes),
+                },
+            });
+        }
+    }
+
     /// A fixed set of labels. Inclusive job, API wait and container wall intervals overlap;
     /// they must not be added together.
     pub fn phase_samples(&self) -> [(&'static str, Option<u64>); 10] {
@@ -128,6 +144,24 @@ impl std::error::Error for KubernetesTimingError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_in_samples_keep_completed_batch_and_step_transfers() {
+        use crate::wire::Codec;
+        let mut timing = KubernetesAttemptTiming::default();
+        timing.add_stage_in_archive(None);
+        assert!(timing.stage_in_archive.is_none());
+        let sample = |raw_bytes, wire_bytes| StageArchiveSize {
+            codec: Codec::Gzip1,
+            raw_bytes,
+            wire_bytes,
+        };
+        timing.add_stage_in_archive(Some(sample(10, 5)));
+        timing.add_stage_in_archive(None);
+        assert_eq!(timing.stage_in_archive, Some(sample(10, 5)));
+        timing.add_stage_in_archive(Some(sample(20, 7)));
+        assert_eq!(timing.stage_in_archive, Some(sample(30, 12)));
+    }
 
     #[test]
     fn timing_errors_keep_the_original_error_and_its_display() {
