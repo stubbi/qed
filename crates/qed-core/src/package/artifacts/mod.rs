@@ -6,6 +6,7 @@
 //! is public only; owner scope is modelled and isolated here but requires future entitlement rules.
 //! A byte check establishes neither admission nor a verdict.
 
+pub mod allocated;
 mod coordinator;
 mod identity;
 mod stream;
@@ -47,6 +48,12 @@ pub enum ArtifactError {
     UnrecordedStageConflict,
     #[error("the final key is occupied without an authorized exact artifact record")]
     UnrecordedFinalConflict,
+    #[error("the returned allocation reservation differs from the issued request")]
+    ReservationMismatch,
+    #[error("the allocation generation has already been dispatched")]
+    ReusedAllocation,
+    #[error("the writer lease fence is no longer current")]
+    FenceRejected,
     #[error("the exact recorded artifact does not match the requested scope, key or version")]
     RecordMismatch,
 }
