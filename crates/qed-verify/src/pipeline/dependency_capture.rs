@@ -323,6 +323,31 @@ impl BaseReport {
             );
             isolated_ok(s, &self.image)?;
         }
+        // The historical signed capture must bind the same bytes that the v1 transport names.
+        // Rechecking only declaration names would allow an inconsistent report about an unused part.
+        let dependency_parts: Vec<_> = fresh
+            .parts
+            .iter()
+            .filter(|p| p.role == RootRole::Dependency)
+            .collect();
+        ensure!(
+            dependency_parts.len() == self.bundle.parts.len(),
+            "base signed view has a different dependency part set"
+        );
+        let solution_parts: Vec<_> = fresh
+            .parts
+            .iter()
+            .filter(|p| p.role == RootRole::Solution)
+            .collect();
+        ensure!(
+            solution_parts.len() == 1
+                && solution_parts[0].region.path == "QedSubmission.olean"
+                && solution_parts[0].region.part == "olean"
+                && solution_parts[0].region.root_index == 1
+                && solution_parts[0].sha256
+                    == digest_output(step(prior, "build:solution")?, "olean_sha256")?,
+            "base signed solution view differs from its sealed build"
+        );
         let mut declared = BTreeSet::new();
         for (part, module) in self.bundle.parts.iter().zip(&self.axioms.modules) {
             let measured = fresh
@@ -331,6 +356,22 @@ impl BaseReport {
                 .iter()
                 .find(|m| m.module == part.module)
                 .context("base module observation missing")?;
+            let mut observed_parts = dependency_parts
+                .iter()
+                .filter(|p| p.region.path == part.path);
+            let observed_part = observed_parts
+                .next()
+                .context("base signed dependency part missing")?;
+            ensure!(
+                observed_parts.next().is_none()
+                    && observed_part.region.root_index == 2
+                    && observed_part.region.part == "olean"
+                    && observed_part.region.bytes == part.bytes
+                    && observed_part.sha256 == part.sha256
+                    && measured.oleans.as_slice() == [observed_part.region.clone()]
+                    && measured.ir_parts.is_empty(),
+                "base signed dependency view differs from its sealed part"
+            );
             let names = measured
                 .run_declared_names
                 .as_ref()
