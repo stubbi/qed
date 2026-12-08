@@ -764,6 +764,139 @@ async fn copies_onto_the_volume_take_turns_and_wait_for_running_readers() {
     );
 }
 
+/// The two initial pair steps share one input transfer regardless of which starts first. Their
+/// pods still mount only their own inputs and outputs.
+#[tokio::test]
+async fn initial_pair_steps_share_one_input_copy_in_either_order() {
+    for (solution_first, batch, expected) in [
+        (false, false, 2),
+        (true, false, 2),
+        (false, true, 1),
+        (true, true, 1),
+    ] {
+        let cluster = Arc::new(HoldingCluster::new(
+            Duration::from_millis(300),
+            Duration::from_millis(20),
+        ));
+        let (_root, mut exec, dir) = holding(cluster.clone(), many);
+        let staging = Arc::new(MemoryStaging::default());
+        exec.staging = staging.clone();
+        for path in [
+            "sealed/challenge",
+            "in/solution",
+            "exports/describe-challenge",
+            "build/solution",
+        ] {
+            std::fs::create_dir_all(dir.join(path)).unwrap();
+        }
+        std::fs::write(dir.join("sealed/challenge/Statement.olean"), b"compiled").unwrap();
+        std::fs::write(
+            dir.join("in/solution/Solution.lean"),
+            b"theorem t : True := True.intro",
+        )
+        .unwrap();
+        let memory = Some(2 << 30);
+        let mut export = step_in(
+            &dir,
+            &["sealed/challenge"],
+            &["exports/describe-challenge"],
+            memory,
+        );
+        let mut build = step_in(
+            &dir,
+            &["sealed/challenge", "in/solution"],
+            &["build/solution"],
+            memory,
+        );
+        if batch {
+            export.prestage = Some(Prestage::PairStart);
+            build.prestage = export.prestage;
+        }
+        let export_argv = vec!["/bin/true".into(), "export".into()];
+        export.argv = export_argv;
+        if solution_first {
+            tokio::join!(run(&exec, build), run(&exec, export));
+        } else {
+            tokio::join!(run(&exec, export), run(&exec, build));
+        }
+        assert_eq!(
+            cluster.jobs("in").len(),
+            expected,
+            "solution_first={solution_first}, batch={batch}"
+        );
+        if batch {
+            let archives = staging.0.lock().unwrap();
+            let (_, bytes) = archives
+                .iter()
+                .find(|(k, _)| k.ends_with("-in.archive"))
+                .unwrap();
+            let destination = tempfile::tempdir().unwrap();
+            let items = transfer::read_archive(
+                &mut std::io::Cursor::new(bytes),
+                destination.path(),
+                None,
+                &Limits::default(),
+            )
+            .unwrap();
+            assert_eq!(items.len(), 6, "{items:?}");
+            for path in ["build/solution", "exports/describe-challenge"] {
+                assert_eq!(items.get(path), Some(&Item::Dir));
+            }
+        }
+        let steps = cluster.jobs("step");
+        assert_eq!(steps.len(), 2);
+        for step in &steps {
+            let c = &step.job["spec"]["template"]["spec"]["containers"][0];
+            let mounts: Vec<&str> = c["volumeMounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|m| m["subPath"].as_str())
+                .collect();
+            let is_export = c["command"][1] == "export";
+            assert!(mounts.contains(&"sealed/challenge"));
+            assert_eq!(mounts.contains(&"in/solution"), !is_export);
+            assert_eq!(mounts.contains(&"build/solution"), !is_export);
+            assert_eq!(mounts.contains(&"exports/describe-challenge"), is_export);
+        }
+    }
+}
+
+/// The shared preparation cannot reserve or change a fresh directory another step is using.
+/// If it has ceased to be fresh, preparation does nothing.
+#[tokio::test]
+async fn initial_pair_preparation_waits_for_claims_and_skips_nonempty_outputs() {
+    let cluster = Arc::new(HoldingCluster::new(Duration::ZERO, Duration::ZERO));
+    let (_root, mut exec, dir) = holding(cluster.clone(), many);
+    let staging = Arc::new(MemoryStaging::default());
+    exec.staging = staging.clone();
+    for path in [
+        "sealed/challenge",
+        "in/solution",
+        "exports/describe-challenge",
+        "build/solution",
+    ] {
+        std::fs::create_dir_all(dir.join(path)).unwrap();
+    }
+    let run = exec.volume_of(&dir).await.unwrap();
+    let writing = run.steps.claim(vec![], vec!["build/solution".into()]).await;
+    let prep = exec.prestage(&dir, &run, Prestage::PairStart);
+    tokio::pin!(prep);
+    assert!(
+        futures::poll!(&mut prep).is_pending(),
+        "the existing write claim must block preparation"
+    );
+    assert!(staging.0.lock().unwrap().is_empty());
+    std::fs::write(dir.join("build/solution/out.olean"), b"compiled").unwrap();
+    drop(writing);
+    assert!(prep.await.unwrap().is_ok());
+    assert!(
+        staging.0.lock().unwrap().is_empty(),
+        "no extra data copied on fallback"
+    );
+    assert!(run.volume.lock().await.on_volume.is_empty());
+}
+
 /// While a pod of the run is live, the run's next Job must go to its node, where the volume is
 /// attached; it waits until that pod is placed. With no pod live, a Job may go anywhere.
 #[tokio::test]
@@ -805,7 +938,7 @@ async fn a_copy_in_signs_its_urls_only_after_placement() {
     let (_place, _live) = run.placement.enter().await;
     let claimed = run.steps.claim(vec!["input".into()], vec![]).await;
     let paths = vec!["input".into()];
-    let copy = exec.stage_in(&dir, &run, &claimed, 1, &paths);
+    let copy = exec.stage_in(&dir, &run, &claimed, 1, &paths, &[]);
     tokio::pin!(copy);
     assert!(futures::poll!(&mut copy).is_pending());
     assert!(
