@@ -43,7 +43,8 @@ prefer warm nodes without any observed other active run; if there are none,
 prefer all observed warm nodes. With an incomplete assignment observation,
 prefer only on warmth. With no warm candidate, do not add a preference.
 
-The preference is soft node affinity. Keep the existing node selectors,
+The preference is soft node affinity, with one equal-weight singleton node-name
+term per candidate. Keep the existing node selectors,
 required affinity for live steps and historical volume placement preference.
 Do not reserve a node, delay a run until a warm node appears, query nodes, or
 change autoscaler policy, budgets, mounts, isolation, scheduling limits or

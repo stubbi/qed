@@ -304,17 +304,19 @@ pub fn prefer_nodes(job: &mut Job, nodes: &[String]) {
         .get_or_insert_with(NodeAffinity::default)
         .preferred_during_scheduling_ignored_during_execution
         .get_or_insert_with(Vec::new)
-        .push(PreferredSchedulingTerm {
+        // A node field selector accepts exactly one value for In. Each node gets
+        // its own equal-weight preference, leaving every existing term intact.
+        .extend(nodes.iter().map(|node| PreferredSchedulingTerm {
             weight: 100,
             preference: NodeSelectorTerm {
                 match_fields: Some(vec![NodeSelectorRequirement {
                     key: "metadata.name".into(),
                     operator: "In".into(),
-                    values: Some(nodes.to_vec()),
+                    values: Some(vec![node.clone()]),
                 }]),
                 ..Default::default()
             },
-        });
+        }));
 }
 
 /// Require the node of the run's live pods, where its volume is attached: a pod of the run on
@@ -643,6 +645,7 @@ mod tests {
         )
         .unwrap();
         require_node(&mut job, "volume-node");
+        prefer_node(&mut job, "existing-node");
         let before = serde_json::to_value(&job).unwrap();
         let base = &before["spec"]["template"]["spec"];
         prefer_nodes(&mut job, &[]);
@@ -656,11 +659,21 @@ mod tests {
             pod["affinity"]["nodeAffinity"][affinity],
             base["affinity"]["nodeAffinity"][affinity],
         );
-        assert_eq!(
-            pod["affinity"]["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"][0]["preference"]
-                ["matchFields"][0]["values"],
-            serde_json::json!(["warm-a", "warm-b"]),
-        );
+        let preference = "preferredDuringSchedulingIgnoredDuringExecution";
+        let terms = pod["affinity"]["nodeAffinity"][preference]
+            .as_array()
+            .unwrap();
+        assert_eq!(terms.len(), 3);
+        assert_eq!(terms[0], base["affinity"]["nodeAffinity"][preference][0]);
+        for (term, node) in terms[1..].iter().zip(["warm-a", "warm-b"]) {
+            assert_eq!(term["weight"], 100);
+            assert_eq!(
+                term["preference"]["matchFields"],
+                serde_json::json!([
+                    {"key": "metadata.name", "operator": "In", "values": [node]}
+                ])
+            );
+        }
     }
 
     #[test]

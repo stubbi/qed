@@ -931,6 +931,25 @@ mod tests {
         assert!(!warm_policy.allows_warm_placement_canary(&env, &Spec::Pair(changed)));
         assert!(!warm_policy.allows_warm_placement_canary(&changed_env, &spec));
         assert!(!warm_policy.allows_warm_placement_canary(&env, &unrelated_project));
+        // The two trials compose without sharing their qualification or fallback policy.
+        let both = Config::from_env_values(|name| {
+            match name {
+                "DATABASE_URL" => Some("postgresql://localhost/qed"),
+                "QED_EXECUTOR" => Some("kube"),
+                "QED_SHARED_MODULE_REPLAY" => Some(canary.as_str()),
+                "QED_WARM_PLACEMENT_CANARY" => Some("on"),
+                "QED_COMPARATOR_DERIVE_CANARY" => Some(verify.as_str()),
+                "QED_VERIFY_IMAGE" => Some(verify.as_str()),
+                _ => None,
+            }
+            .map(str::to_owned)
+        })?;
+        assert!(both.allows_comparator_derive_canary(&advisory, &spec));
+        assert!(both.allows_warm_placement_canary(&advisory, &spec));
+        assert!(!both.allows_comparator_derive_canary(&newer_env, &spec));
+        assert!(both.allows_warm_placement_canary(&newer_env, &spec));
+        assert!(!both.allows_comparator_derive_canary(&changed_env, &spec));
+        assert!(!both.allows_warm_placement_canary(&changed_env, &spec));
         let tier = memory(&canary, Some("5Gi"), "kube")?;
         assert!(tier.allows_replay_memory_canary(&env, &spec));
         for policy in ["off", "all"] {
