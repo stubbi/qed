@@ -537,7 +537,11 @@
       d.appendChild(sum);
       d.appendChild(body);
       li.appendChild(d);
-      list.appendChild(li);
+      // An independent step can start before a step with a lower index.
+      var next = Array.prototype.find.call(list.children, function (row) {
+        return Number(row.id.slice(5)) > s.index;
+      });
+      list.insertBefore(li, next || null);
       var empty = document.getElementById("steps-empty");
       if (empty) empty.remove();
       return li;

@@ -1,0 +1,680 @@
+//! The pipeline's step graph (ADR 0024): steps that do not read each other's outputs run at once
+//! where the executor has places, a step waits for the steps it reads from, each keeps its place
+//! in the record, and the attestation does not depend on how many steps ran at once.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use qed_core::attestation::Attestation;
+use qed_core::blob::LocalBlobStore;
+use qed_core::run::{RunResult, StepKind, StepRecord, StepVerdict};
+use tokio::sync::mpsc::Sender;
+
+use super::*;
+use crate::env::ComparatorSpec;
+use crate::spec::SourceFile;
+
+const HOLD: Duration = Duration::from_millis(100);
+
+/// The tools of the test environment. The fake executor runs none of them.
+const BIN: &str = "/opt/graph-test/bin";
+
+/// What a command of [`Fake`] is, from its arguments.
+fn step_of(cmd: &Command) -> &'static str {
+    let out = cmd
+        .stdout_to
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    // A kernel given several modules runs under `/bin/sh`, with its program among the arguments.
+    let program = cmd
+        .argv
+        .iter()
+        .find_map(|a| a.strip_prefix(BIN).and_then(|p| p.strip_prefix('/')))
+        .unwrap_or_default();
+    if out.ends_with("challenge.ndjson") {
+        "export:challenge"
+    } else if out.ends_with("solution.ndjson") {
+        "export:solution"
+    } else if cmd
+        .argv
+        .iter()
+        .any(|a| a.ends_with("build/solution/out.olean"))
+    {
+        "build:solution"
+    } else if cmd.argv.iter().any(|a| a.ends_with("out.olean")) {
+        "build:challenge"
+    } else {
+        match program {
+            "qed-modcheck" => "check:modules",
+            "a" => "kernel:module-a",
+            "b" => "kernel:module-b",
+            "c" => "kernel:export-c",
+            "lake" => "compare:comparator",
+            _ => "kernel",
+        }
+    }
+}
+
+/// How long each step takes, in [`HOLD`]s. The challenge's export is the slowest, so that a step
+/// that waits for it is seen to wait.
+fn holds(step: &str) -> u32 {
+    match step {
+        "export:challenge" => 6,
+        "export:solution" | "kernel:export-c" | "compare:comparator" => 2,
+        _ => 1,
+    }
+}
+
+/// The theorem `name : ∀ (x : Prop), x → x := fun x h => h`: the challenge states it as `T`, the
+/// solution proves it as `S`.
+fn identity(name: &str) -> String {
+    let decl = r#"{"thm":{"name":3,"levelParams":[],"type":4,"value":6,"all":[3]}}"#;
+    format!(
+        r#"{{"meta":{{"exporter":{{"name":"lean4export","version":"3.1.0"}},"format":{{"version":"3.1.0"}},"lean":{{"githash":"x","version":"4.33.1"}}}}}}
+{{"in":1,"str":{{"pre":0,"str":"x"}}}}
+{{"in":2,"str":{{"pre":0,"str":"h"}}}}
+{{"in":3,"str":{{"pre":0,"str":"{name}"}}}}
+{{"ie":0,"sort":0}}
+{{"ie":1,"bvar":0}}
+{{"ie":2,"bvar":1}}
+{{"ie":3,"forallE":{{"name":2,"type":1,"body":2,"binderInfo":"default"}}}}
+{{"ie":4,"forallE":{{"name":1,"type":0,"body":3,"binderInfo":"default"}}}}
+{{"ie":5,"lam":{{"name":2,"type":1,"body":1,"binderInfo":"default"}}}}
+{{"ie":6,"lam":{{"name":1,"type":0,"body":5,"binderInfo":"default"}}}}
+{decl}
+"#
+    )
+}
+
+/// How each step ends: an exit code, or [`OUT_OF_MEMORY`].
+type Script = fn(&str) -> i32;
+
+/// Ends a step as the Kubernetes executor reports a container the kernel killed for memory.
+const OUT_OF_MEMORY: i32 = -9;
+
+/// Runs no process. Each command waits its [`holds`], writes the file a build names after `-o`,
+/// writes the exports (real ones where `exports` says so), and ends as `script` says.
+struct Fake {
+    places: usize,
+    script: Script,
+    exports: bool,
+    commands: Mutex<Vec<Command>>,
+}
+
+#[async_trait]
+impl Executor for Fake {
+    async fn run(&self, cmd: Command, _log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
+        self.commands.lock().unwrap().push(cmd.clone());
+        let step = step_of(&cmd);
+        tokio::time::sleep(HOLD * holds(step)).await;
+        if let Some(i) = cmd.argv.iter().position(|a| a == "-o") {
+            std::fs::write(&cmd.argv[i + 1], b"compiled")?;
+        }
+        if let Some(p) = &cmd.stdout_to {
+            let text = match (self.exports, step) {
+                (true, "export:challenge") => identity("T"),
+                (true, _) => identity("S"),
+                (false, _) => "not an export\n".into(),
+            };
+            std::fs::write(p, text)?;
+        }
+        Ok(match (self.script)(step) {
+            OUT_OF_MEMORY => Outcome {
+                signal: Some(9),
+                out_of_memory: Some(2 << 30),
+                ..Default::default()
+            },
+            code => Outcome {
+                exit_code: Some(code),
+                ..Default::default()
+            },
+        })
+    }
+    fn steps_at_once(&self) -> usize {
+        self.places
+    }
+    fn sandbox(&self) -> String {
+        "test".into()
+    }
+    fn image(&self) -> String {
+        "test".into()
+    }
+    fn host(&self) -> String {
+        "test".into()
+    }
+}
+
+/// When each step started and finished, as the live record saw it.
+#[derive(Default)]
+struct Times(Mutex<BTreeMap<String, (Instant, Option<Instant>)>>);
+
+#[async_trait]
+impl Observer for Times {
+    async fn step_started(&self, _idx: u32, name: &str, _kind: StepKind, _command: &[String]) {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(name.into(), (Instant::now(), None));
+    }
+    async fn step_finished(&self, s: &StepRecord) {
+        if let Some(t) = self.0.lock().unwrap().get_mut(&s.name) {
+            t.1 = Some(Instant::now());
+        }
+    }
+}
+
+impl Times {
+    fn span(&self, step: &str) -> (Instant, Instant) {
+        let t = self.0.lock().unwrap();
+        match t.get(step) {
+            Some(&(start, Some(end))) => (start, end),
+            _ => panic!("{step} did not run: {:?}", t.keys()),
+        }
+    }
+
+    fn overlap(&self, a: &str, b: &str) -> bool {
+        let (sa, ea) = self.span(a);
+        let (sb, eb) = self.span(b);
+        sa < eb && sb < ea
+    }
+
+    fn before(&self, first: &str, then: &str) -> bool {
+        self.span(first).1 <= self.span(then).0
+    }
+}
+
+fn kernel(name: &str, input: KernelInput, arg: &str, counts: bool) -> KernelSpec {
+    KernelSpec {
+        name: name.into(),
+        input,
+        argv: vec![format!("{BIN}/{}", &name[name.len() - 1..]), arg.into()],
+        from: "test".into(),
+        version: "1".into(),
+        counts,
+        note: String::new(),
+        toolchain_dir: None,
+        standard_axioms_only: false,
+        family: None,
+        own: false,
+    }
+}
+
+/// A module-replay profile: two counted module kernels, an advisory export kernel and an advisory
+/// comparator, as v4.33.1 with a library has.
+fn environment(root: &Path) -> Environment {
+    let toolchain_dir = root.join("lean");
+    std::fs::create_dir_all(toolchain_dir.join("lib/lean")).unwrap();
+    Environment {
+        id: "graph-test".into(),
+        toolchain: "leanprover/lean4:v4.33.1".into(),
+        toolchain_dir: toolchain_dir.clone(),
+        lean_path: vec![],
+        read_only: vec![],
+        packages: Default::default(),
+        packages_dir: None,
+        roots: vec![],
+        exporter: PathBuf::from(format!("{BIN}/qed-export")),
+        module_check: Some(PathBuf::from(format!("{BIN}/qed-modcheck"))),
+        reference: root.join("reference.json"),
+        kernel_profile: "test".into(),
+        kernels: vec![
+            kernel("module-a", KernelInput::Module, "{module}", true),
+            kernel("module-b", KernelInput::Module, "{module}", true),
+            kernel("export-c", KernelInput::Export, "{export}", false),
+        ],
+        comparator: Some(ComparatorSpec {
+            lake: PathBuf::from(format!("{BIN}/lake")),
+            toolchain_dir,
+            from: "test".into(),
+            counts: false,
+            note: String::new(),
+        }),
+        images: Default::default(),
+        step_timeout_secs: 60,
+    }
+}
+
+fn pair() -> PairSpec {
+    PairSpec {
+        source: "graph-test".into(),
+        external_id: "pair".into(),
+        origin: None,
+        challenge: vec![SourceFile {
+            module: "QedStatement".into(),
+            path: "Statement.lean".into(),
+            text: "theorem T : ∀ (x : Prop), x → x := fun _ h => h\n".into(),
+        }],
+        solution: SourceFile {
+            module: SUBMISSION.into(),
+            path: "Proof.lean".into(),
+            text: "import QedStatement\ntheorem S : ∀ (x : Prop), x → x := fun _ h => h\n".into(),
+        },
+        target: "T".into(),
+        target_module: "QedStatement".into(),
+        candidates: vec!["S".into()],
+        style: PairStyle::Statement,
+        theorem_names: vec![],
+    }
+}
+
+struct Run {
+    attestation: Attestation,
+    times: Times,
+    commands: Vec<Command>,
+}
+
+impl Run {
+    fn verdict(&self, step: &str) -> StepVerdict {
+        self.step(step).verdict
+    }
+
+    fn step(&self, step: &str) -> &StepRecord {
+        self.attestation
+            .steps
+            .iter()
+            .find(|s| s.name == step)
+            .unwrap_or_else(|| panic!("no step {step}"))
+    }
+}
+
+/// A pair through the whole pipeline with [`Fake`], in a work directory of its own under `root`.
+async fn run_in(root: &Path, places: usize, script: Script, exports: bool) -> Run {
+    let env = environment(root);
+    let reference = Reference {
+        toolchain: env.toolchain.clone(),
+        lean_githash: String::new(),
+        export_sha256: String::new(),
+        constants: Default::default(),
+    };
+    let executor = Fake {
+        places,
+        script,
+        exports,
+        commands: Mutex::default(),
+    };
+    let blobs = LocalBlobStore::new(root.join("blobs"));
+    let work = root.join(format!("work-{places}"));
+    std::fs::create_dir_all(&work).unwrap();
+    let times = Times::default();
+    let ctx = Context {
+        env: &env,
+        reference: &reference,
+        reference_sha256: String::new(),
+        executor: &executor,
+        blobs: &blobs,
+        observer: &times,
+        work,
+        run_id: "graph-test".into(),
+        runner: "qed".into(),
+        operated_by: "qed".into(),
+        keep_exports_up_to: 0,
+        limits: Default::default(),
+        modules: None,
+    };
+    let attestation = run_pair(&ctx, &pair()).await.unwrap().attestation;
+    Run {
+        attestation,
+        times,
+        commands: executor.commands.into_inner().unwrap(),
+    }
+}
+
+async fn run(places: usize, script: Script, exports: bool) -> Run {
+    let root = tempfile::tempdir().unwrap();
+    run_in(root.path(), places, script, exports).await
+}
+
+/// The attestation without what differs from one run to the next of the same pair: times, logs
+/// and resource use, and the seal over them.
+fn blanked(a: &Attestation) -> serde_json::Value {
+    let mut v = serde_json::to_value(a).unwrap();
+    v["attestation_sha256"] = json!("");
+    v["run"]["started_at"] = json!("");
+    v["run"]["finished_at"] = json!("");
+    for s in v["steps"].as_array_mut().unwrap() {
+        for key in [
+            "started_at",
+            "finished_at",
+            "wall_ms",
+            "cpu_ms",
+            "peak_memory_bytes",
+            "log",
+        ] {
+            s[key] = serde_json::Value::Null;
+        }
+    }
+    v
+}
+
+fn all_exit_0(_: &str) -> i32 {
+    0
+}
+
+fn rejects_the_proof(step: &str) -> i32 {
+    i32::from(step == "build:solution")
+}
+
+fn rejects_the_modules(step: &str) -> i32 {
+    i32::from(step == "check:modules")
+}
+
+fn faults_the_challenges_export(step: &str) -> i32 {
+    if step == "export:challenge" { 2 } else { 0 }
+}
+
+fn a_module_kernel_rejects(step: &str) -> i32 {
+    i32::from(step == "kernel:module-a")
+}
+
+fn the_export_kernel_runs_out_of_memory(step: &str) -> i32 {
+    if step == "kernel:export-c" {
+        OUT_OF_MEMORY
+    } else {
+        0
+    }
+}
+
+/// The order of a run that takes its steps one after another.
+const ORDER: [&str; 12] = [
+    "fetch:inputs",
+    "build:challenge:QedStatement",
+    "export:challenge",
+    "build:solution",
+    "check:modules",
+    "export:solution",
+    "analyze",
+    "kernel:module-a",
+    "kernel:module-b",
+    "kernel:export-c",
+    "compare:comparator",
+    "seal",
+];
+
+/// If this fails, steps that do not read each other's outputs run one after another again, or a
+/// step no longer waits for a step it reads from.
+#[tokio::test]
+async fn independent_steps_run_at_once_and_each_waits_for_its_inputs() {
+    let r = run(8, all_exit_0, true).await;
+    let a = &r.attestation;
+    assert_eq!(a.claim.result, RunResult::Pass, "{}", a.claim.reason);
+    let names: Vec<&str> = a.steps.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ORDER);
+    for (i, s) in a.steps.iter().enumerate() {
+        assert_eq!(s.idx as usize, i, "{}", s.name);
+        assert_ne!(s.verdict, StepVerdict::Skipped, "{}: {}", s.name, s.reason);
+    }
+    for (x, y) in [
+        ("export:challenge", "build:solution"),
+        ("check:modules", "export:solution"),
+        ("kernel:module-a", "kernel:module-b"),
+        ("kernel:module-a", "export:solution"),
+        ("kernel:module-b", "export:solution"),
+        ("kernel:export-c", "compare:comparator"),
+        ("export:challenge", "kernel:module-a"),
+    ] {
+        assert!(r.times.overlap(x, y), "{x} and {y} ran one after another");
+    }
+    for (first, then) in [
+        ("build:challenge:QedStatement", "export:challenge"),
+        ("build:challenge:QedStatement", "build:solution"),
+        ("build:solution", "check:modules"),
+        ("build:solution", "export:solution"),
+        ("check:modules", "kernel:module-a"),
+        ("check:modules", "kernel:module-b"),
+        ("export:challenge", "analyze"),
+        ("export:solution", "analyze"),
+        ("analyze", "kernel:export-c"),
+        ("analyze", "compare:comparator"),
+    ] {
+        assert!(
+            r.times.before(first, then),
+            "{then} started before {first} ended"
+        );
+    }
+}
+
+#[tokio::test]
+async fn with_one_place_the_steps_run_one_after_another() {
+    let r = run(1, all_exit_0, true).await;
+    assert_eq!(r.attestation.claim.result, RunResult::Pass);
+    let ran: Vec<&StepRecord> = r
+        .attestation
+        .steps
+        .iter()
+        .filter(|s| s.sandbox != "trusted" && s.verdict == StepVerdict::Ok)
+        .collect();
+    assert_eq!(ran.len(), 9);
+    for (i, a) in ran.iter().enumerate() {
+        for b in &ran[i + 1..] {
+            assert!(
+                !r.times.overlap(&a.name, &b.name),
+                "{} and {} overlapped with one place",
+                a.name,
+                b.name
+            );
+        }
+    }
+}
+
+/// The whole attestation, but for times, logs and resource use, is the same however many steps
+/// ran at once, in passing, failing and faulting runs.
+#[tokio::test]
+async fn the_attestation_does_not_depend_on_how_many_steps_run_at_once() {
+    for (script, exports) in [
+        (all_exit_0 as Script, true),
+        (rejects_the_proof, true),
+        (rejects_the_modules, true),
+        (faults_the_challenges_export, true),
+        (a_module_kernel_rejects, false),
+        (the_export_kernel_runs_out_of_memory, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let one = run_in(root.path(), 1, script, exports).await;
+        let many = run_in(root.path(), 8, script, exports).await;
+        assert_eq!(
+            blanked(&one.attestation),
+            blanked(&many.attestation),
+            "{:?}",
+            many.attestation.claim
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_proof_skips_what_reads_it_and_not_the_challenges_export() {
+    let r = run(8, rejects_the_proof, true).await;
+    assert_eq!(r.attestation.claim.result, RunResult::Fail);
+    assert_eq!(r.verdict("build:solution"), StepVerdict::Rejected);
+    assert_eq!(r.verdict("export:challenge"), StepVerdict::Ok);
+    for later in &ORDER[4..11] {
+        assert_eq!(r.verdict(later), StepVerdict::Skipped, "{later}");
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_module_check_skips_only_the_module_kernels() {
+    let r = run(8, rejects_the_modules, true).await;
+    assert_eq!(r.attestation.claim.result, RunResult::Fail);
+    for (step, v) in [
+        ("check:modules", StepVerdict::Rejected),
+        ("export:solution", StepVerdict::Ok),
+        ("analyze", StepVerdict::Ok),
+        ("kernel:module-a", StepVerdict::Skipped),
+        ("kernel:module-b", StepVerdict::Skipped),
+        ("kernel:export-c", StepVerdict::Ok),
+        ("compare:comparator", StepVerdict::Ok),
+    ] {
+        assert_eq!(r.verdict(step), v, "{step}: {}", r.step(step).reason);
+    }
+}
+
+/// The analysis reads both exports: when the challenge's faults, it and what follows it are
+/// skipped, while the solution's build and the module side run.
+#[tokio::test]
+async fn a_faulted_challenge_export_skips_the_analysis_and_what_follows_it() {
+    let r = run(8, faults_the_challenges_export, true).await;
+    assert_eq!(r.attestation.claim.result, RunResult::Fault);
+    for (step, v) in [
+        ("export:challenge", StepVerdict::Fault),
+        ("build:solution", StepVerdict::Ok),
+        ("check:modules", StepVerdict::Ok),
+        ("export:solution", StepVerdict::Ok),
+        ("kernel:module-a", StepVerdict::Ok),
+        ("kernel:module-b", StepVerdict::Ok),
+        ("analyze", StepVerdict::Skipped),
+        ("kernel:export-c", StepVerdict::Skipped),
+        ("compare:comparator", StepVerdict::Skipped),
+    ] {
+        assert_eq!(r.verdict(step), v, "{step}: {}", r.step(step).reason);
+    }
+}
+
+/// ADR 0024, decision 3: a counted kernel on another branch that rejects makes a run fail whose
+/// analysis faulted; when steps ran one after another, the fault would have skipped it.
+#[tokio::test]
+async fn a_rejection_on_another_branch_turns_a_fault_into_a_fail() {
+    let r = run(8, a_module_kernel_rejects, false).await;
+    assert_eq!(r.verdict("analyze"), StepVerdict::Fault);
+    assert_eq!(r.verdict("kernel:module-a"), StepVerdict::Rejected);
+    assert_eq!(r.verdict("kernel:module-b"), StepVerdict::Ok);
+    assert_eq!(r.attestation.claim.result, RunResult::Fail);
+    assert!(
+        r.attestation.claim.reason.starts_with("kernel:module-a"),
+        "{}",
+        r.attestation.claim.reason
+    );
+}
+
+/// A step the executor ended for its memory faults and says so, with the limit it had.
+#[tokio::test]
+async fn a_step_that_ran_out_of_memory_says_so() {
+    let r = run(8, the_export_kernel_runs_out_of_memory, true).await;
+    let k = r.step("kernel:export-c");
+    assert_eq!(k.verdict, StepVerdict::Fault);
+    assert_eq!(
+        k.reason,
+        "out of memory: the step used all of the 2048 MiB it may use"
+    );
+    assert_eq!(k.outputs["out_of_memory_limit_bytes"], json!(2u64 << 30));
+    assert_eq!(
+        r.attestation.claim.result,
+        RunResult::Pass,
+        "an advisory kernel decides nothing"
+    );
+}
+
+/// In module replay `check:modules` writes nothing, so the Kubernetes executor copies nothing back.
+/// Counted steps and the comparator ask for the executor's default memory.
+#[tokio::test]
+async fn the_module_check_writes_nothing_and_only_advisory_kernels_are_sized() {
+    let r = run(8, all_exit_0, true).await;
+    let of = |step: &str| {
+        r.commands
+            .iter()
+            .find(|c| step_of(c) == step)
+            .unwrap_or_else(|| panic!("no {step}"))
+    };
+    assert!(
+        of("check:modules").rw.is_empty(),
+        "{:?}",
+        of("check:modules").rw
+    );
+    for step in [
+        "check:modules",
+        "build:solution",
+        "kernel:module-a",
+        "compare:comparator",
+    ] {
+        assert_eq!(of(step).memory, None, "{step}");
+    }
+    assert!(of("kernel:export-c").memory.is_some());
+    let cmp = of("compare:comparator");
+    assert!(cmp.rw.is_empty() && cmp.scratch.len() == 1, "{cmp:?}");
+}
+
+/// The kernels that read an export run at once, each at its place in the profile's order; an
+/// advisory one asks for memory in proportion to the export, a counted one for the default.
+#[tokio::test]
+async fn kernels_run_at_once_in_their_places() {
+    let root = tempfile::tempdir().unwrap();
+    let mut env = environment(root.path());
+    env.kernels = vec![
+        kernel("x", KernelInput::Export, "{export}", true),
+        kernel("y", KernelInput::Export, "{export}", true),
+        kernel("z", KernelInput::Export, "{export}", false),
+    ];
+    let reference = Reference {
+        toolchain: env.toolchain.clone(),
+        lean_githash: String::new(),
+        export_sha256: String::new(),
+        constants: Default::default(),
+    };
+    let executor = Fake {
+        places: 8,
+        script: all_exit_0,
+        exports: true,
+        commands: Mutex::default(),
+    };
+    let blobs = LocalBlobStore::new(root.path().join("blobs"));
+    let work = root.path().join("work");
+    let scratch = work.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let export = work.join("export.ndjson");
+    std::fs::write(&export, super::tests::EXPORT).unwrap();
+    let times = Times::default();
+    let ctx = Context {
+        env: &env,
+        reference: &reference,
+        reference_sha256: String::new(),
+        executor: &executor,
+        blobs: &blobs,
+        observer: &times,
+        work,
+        run_id: "graph-test".into(),
+        runner: "qed".into(),
+        operated_by: "qed".into(),
+        keep_exports_up_to: 0,
+        limits: Default::default(),
+        modules: None,
+    };
+    let rec = Recorder::new(&ctx);
+    let none = ComparisonExports::default();
+    let args = |blocked| {
+        kernels(
+            &rec,
+            &ctx,
+            5,
+            Kernels::All,
+            blocked,
+            Some(&export),
+            &[],
+            None,
+            &none,
+            "",
+            &scratch,
+            &[],
+        )
+    };
+    let steps = args(false).await;
+    let places: Vec<(u32, &str)> = steps.iter().map(|s| (s.idx, s.name.as_str())).collect();
+    assert_eq!(places, [(5, "kernel:x"), (6, "kernel:y"), (7, "kernel:z")]);
+    assert!(steps.iter().all(|s| s.verdict == StepVerdict::Ok));
+    assert!(times.overlap("kernel:x", "kernel:y") && times.overlap("kernel:y", "kernel:z"));
+    let bytes = super::tests::EXPORT.len() as u64;
+    let asked: Vec<Option<u64>> = executor
+        .commands
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| c.memory)
+        .collect();
+    assert_eq!(asked, [None, None, Some((512 << 20) + 8 * bytes)]);
+    // Blocked kernels are skipped at their places, and none runs.
+    let ran = executor.commands.lock().unwrap().len();
+    let skipped = args(true).await;
+    assert!(skipped.iter().all(|s| s.verdict == StepVerdict::Skipped));
+    assert_eq!(executor.commands.lock().unwrap().len(), ran);
+}

@@ -213,6 +213,12 @@ fn step_from(index: usize, v: &serde_json::Value) -> Step {
 /// (`kernel:lean-default`), `kind`, `state`, `verdict`, `counts`, times in milliseconds, memory in
 /// bytes, the command as a list, and the log's digest and sizes.
 fn engine_step(index: usize, run: Option<Uuid>, v: &serde_json::Value) -> Step {
+    // Parallel steps may start out of order. Their indices and log links must not move when a
+    // missing earlier step appears. Older records without idx keep their display position.
+    let index = ji64(v, "idx")
+        .and_then(|idx| usize::try_from(idx).ok())
+        .and_then(|idx| idx.checked_add(1))
+        .unwrap_or(index);
     let key = jstr(v, "name").unwrap_or_else(|| format!("step-{index}"));
     let name = match key.split_once(':') {
         Some((kind, rest)) => format!("{}: {rest}", title_case(kind)),
@@ -602,6 +608,26 @@ mod tests {
         assert_eq!(s[1].status, StepStatus::Failed);
         assert_eq!(s[1].seconds, Some(15.2));
         assert_eq!(s[1].name, "Compile");
+    }
+
+    #[test]
+    fn engine_indices_are_stable_and_legacy_stages_use_their_position() {
+        let att = serde_json::json!({"steps": [
+            {"idx": 3, "name": "kernel:module", "kind": "kernel", "verdict": "ok"}
+        ]});
+        assert_eq!(steps_from_attestation(&att)[0].index, 4);
+        let att = serde_json::json!({"steps": [
+            {"idx": 2, "name": "export:solution", "kind": "export", "verdict": "ok"},
+            {"idx": 3, "name": "kernel:module", "kind": "kernel", "verdict": "ok"}
+        ]});
+        let steps = steps_from_attestation(&att);
+        assert_eq!(steps[0].index, 3);
+        assert_eq!(steps[1].index, 4);
+
+        let legacy = serde_json::json!({"run": {"stages": [
+            {"stage": "compile", "ok": true, "idx": 3}
+        ]}});
+        assert_eq!(steps_from_attestation(&legacy)[0].index, 1);
     }
 
     #[test]

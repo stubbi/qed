@@ -103,6 +103,11 @@ jobs:
       - name: Test
         run: cargo test --all --locked
 
+      - name: Check live run interactions
+        run: |
+          node --check web/static/site.js
+          node web/tests/live-run.test.mjs
+
       - name: Check the landing renderer and interactions
         run: |
           python3 scripts/build-hero.py --check
