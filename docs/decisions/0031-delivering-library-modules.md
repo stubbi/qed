@@ -1,25 +1,32 @@
 # 0031: Delivering library modules to steps and to users
 
-Status: proposed, 7 Dec 2026. Delivers the files ADR 0028 records and ADR 0030's runs build. Takes
-ADR 0032's layout (#178) for registry environments. Amends ADR 0008, section 3 (the worker's
-library mounts) and ADR 0025, items 8 and 11 of its order of work, which assume today's library
-image. Builds on ADR 0025 (decisions 2 and 6) and ADR 0027 (#173). The order of work is #175.
+Status: proposed, 7 Dec 2026; revised for #181. Delivers the files ADR 0028 records and ADR 0030's
+runs build. Takes ADR 0032's layout (#178) for registry environments. Amends ADR 0008, section 3
+(the worker's library mounts), ADR 0019 (library images) and ADR 0025, items 8 and 11 of its order of
+work, which assume today's library image. Builds on ADR 0025 (decisions 2 and 6) and ADR 0027
+(#173). The order of work is #175.
 
 ## Context
 
-- **Image volumes.** Every step of a run in a library environment mounts the library image
-  read-only, and so does the worker (ADR 0008, section 3). Pod Security `restricted` allows `image`
-  volumes and refuses `hostPath` (Kubernetes v1.36.0 `check_restrictedVolumes.go:94-109`). The
-  admission policy in `qed-verify` admits only the library digests listed in its parameter
-  (stubbi/cloud `deploy/apps/qed/verify.yaml:33-34, 135-143`), and `qed-library-warm` proves each
-  mount by reading `library.json` (`warm.yaml:102`).
+- **Arbitrary packages.** Mathlib and Formal Conjectures are the first large workloads (#181).
+  They have no special place in the proposed resolver. A proof using a different library or
+  only the toolchain takes the same path. At present an operator chooses and admits an environment
+  image for each closure. Rebuilding or admitting an entire image for every dependency combination
+  would put the number of supported environments behind both a storage limit and a human queue.
+- **Image volumes.** Today a library image is mounted read-only in each step and the worker
+  (ADR 0008, section 3). Pod Security `restricted` allows `image` and `csi` volumes and refuses
+  `hostPath` (Kubernetes v1.36.0 `check_restrictedVolumes.go:94-109`). The admission policy in
+  `qed-verify` admits only the library digests in its parameter (stubbi/cloud
+  `deploy/apps/qed/verify.yaml:33-34, 135-143`); `qed-library-warm` reads `library.json`
+  (`warm.yaml:102`).
 - **Lookups.** Lean finds a module in the first search-path entry that holds a directory `<Root>`
-  or a file `<Root>.olean` (v4.33.1 `src/Lean/Util/Path.lean:61-65`). ADR 0032 measured
-  `import Mathlib` under gVisor: 269,316 failed `statx` calls with one directory per package, 7,232
-  with one directory for the whole library placed first.
+  or a file `<Root>.olean` (v4.33.1 `src/Lean/Util/Path.lean:61-65`). ADR 0032's native trace
+  of `import Mathlib` counted 269,316 failed `statx` calls with one directory per package, 7,232
+  with one directory for the whole library placed first. The proposed delivery must retain that
+  layout. Its own timing and disk cost have yet to be measured.
 - **Page cache.** A read under gVisor fills the node's page cache, and the pages outlive the
-  sandbox. Under a 64 MiB limit the reader's cgroup reclaims its own pages as it reads, so
-  `qed-library-warm` leaves almost nothing cached; under 2 GiB it left the whole closure (ADR 0027).
+  sandbox. Under a 64 MiB limit the reader's cgroup reclaimed its own pages as it read; under
+  2 GiB it left the whole measured closure (ADR 0027).
 - **Lake's cache** at v4.33.1 and v4.36.0 checks a download only against a 64-bit hash
   (`src/lake/Lake/Build/Trace.lean:100-101`, `Config/Cache.lean:553-559`). v4.33.1's
   `lake cache get <mappings>` writes the mappings into the root package's scope (`CLI/Main.lean:497`)
@@ -27,100 +34,305 @@ image. Builds on ADR 0025 (decisions 2 and 6) and ADR 0027 (#173). The order of 
 
 ## Decision
 
-### 1. One image per environment, assembled from records
+### 1. Resolve a pinned closure from the registry
 
-A registry environment is one image holding its whole closure in one layer, as ADR 0032 decides for
-today's recipe:
+A submission names a Lean toolchain and its dependencies, explicitly for a standalone proof or
+from a native project's source and Lake manifest. The resolver records the toolchain's exact
+binary SHA-256 and Lean Git hash. It resolves each repository, commit, package name and subdirectory
+against immutable source and dependency pins; a tag or branch is resolved to a commit before any
+build is queued. Every transitive dependency has an immutable identity. No implicit package is
+added. The resolver never executes a lakefile on the worker.
 
-- each package version under `packages/<name>/`, at the paths its manifest names, with its Lake
-  `.hash` files written from the manifest and its `.lake/packages/<dependency>` links, each a
-  relative symbolic link to that dependency's directory, as the manifest names it;
-- `lib/lean/`, one directory with every module file of the library, each a hard link to the file in
-  its package directory, so each file is stored once (ADR 0032, decision 1);
-- `environment.json`: the environment id, its manifests' SHA-256s and the library directory. It
-  takes the place of `library.json`, and `qed-library-warm` reads it.
+The resolver uses Lake inside an isolated resolution step when discovery needs to run package
+configuration. That step has no network or credentials. Fetches needed during resolution are new,
+bounded fetch Jobs under ADR 0030's source-fetch policy. They return pinned inputs and hashes.
+The resolver checks those results against the requested sources and manifests before expanding
+the graph. An unsupported fetch scheme, unresolved toolchain or configuration that cannot be
+resolved within these rules gives a recorded error and next step, never a substitute dependency.
 
-The `Library images` workflow stops building. Given the manifests, it checks that a sealed
-attestation under a signed head names each, downloads each file by its SHA-256 and checks it, and
-writes the layer deterministically: sorted paths, the manifest's modes, fixed owners and mtimes, a
-pinned compressor at a fixed level. It pushes, signs and attests the image with the manifests'
-SHA-256s as annotations, and runs no package code. One set of manifests gives one digest; a test
-fails when it does not. Environments share no layers; "Open questions" says when that matters.
+The initial limits proposed for #175's resolver acceptance test are 256 distinct packages, depth
+32, 4,096 dependency edges, 16 MiB of graph metadata, 512 fetch allocations and 30 minutes of
+active resolution per request. The source-size, concurrency and retry limits are finite settings
+of the fetch and resolution Jobs. Package build hours are bounded separately by ADR 0030. The
+resolver stops at exhaustion of any budget and records which one. Cycles, conflicting
+package identities, duplicate module roots and path escapes are refused. A repeated identity
+shares one build key (ADR 0028, section 1). The limits are policy, not estimates of capacity;
+measure them with ordinary mixed dependency graphs before raising them.
 
-### 2. Admission, once per digest
+Missing build keys queue source builds in dependency order, once per key, under ADR 0030. Each
+build is sealed and its modules checked independently under ADR 0028. A user's run waits in
+`pending_dependencies` with the missing build or check and its status. The API and MCP expose
+that state. A dependency build that did not seal leaves a recorded error and blocks dependent
+work. A rejected module keeps its recorded rejection (section 3). A known closure reuses its exact
+admitted bytes and current checks. New toolchains need their own
+measured kernel profile and checked toolchain records. An unknown toolchain remains pending or
+unsupported until that path exists.
 
-1. **Roots.** Before any step mounts an environment, the worker checks that the module roots of all
-   its manifests, the toolchain's included, are disjoint. Otherwise Lean would load a root from
-   whichever directory comes first, and the accepted record could be another package's. ADR 0032's
-   check of one directory per root (decision 3) then reads `lib/lean`.
-2. **Files.** stubbi/cloud adds the digest to the admitted list and to `qed-library-warm`. An `admit`
-   Job in `qed-library` mounts the image read-only, runs only QED's code, and outputs each name's
-   path, type, mode, size, SHA-256, inode and link target, in pages (ADR 0028, section 6). The
-   library worker derives the expected listing from the manifests: their files, the `lib/lean`
-   names of the same inodes, the `.hash` files with the Lake hashes the manifests hold, the links the
-   manifests name, and `environment.json`. Any other name, or any difference, refuses the digest.
-   The result is recorded per digest and verifier release.
-3. **The worker** mounts no library image any more: it learns environments from manifests, and its
-   pod template does not change per digest (ADR 0008, section 3 is amended). Its
-   `QED_ENVIRONMENT_IMAGES` stays the admitted list. Guarantee line 55 of stubbi/cloud
-   `docs/guarantees.md`, which describes the worker's mounts, changes, and so do the tests that
-   compare the worker's list and `qed-library-warm`'s mounts with the admitted list
-   (`qed.test.mjs:731, 1481`).
+The resolved `qed.closure/v1` manifest is canonical RFC 8785 JSON, addressed by SHA-256. It
+contains the toolchain identity, exact package manifest SHA-256s in dependency order, the edge
+pins, module roots and layout version. It names the same build records for the worker, API and
+Lake client. Before general resolution, ADR 0028's package build key must bind the canonical
+package subdirectory and source tree as well as its repository, commit, exact toolchain,
+dependency manifests and build inputs. Version the key if fields are added; never reinterpret
+old keys. A changed input invalidates that package and dependent keys, not unrelated packages.
+The closure's content identity does not change when a new kernel checks the same bytes.
 
-### 3. What a step sees
+### 2. Reusable package layers and one read-only image volume
 
-`LEAN_PATH` is `lib/lean`, then the toolchain's library, then the packages a project links, then the
-run's own libraries (ADR 0032, decision 2). Projects link `.lake/packages/<name>` to
-`packages/<name>/`. Lake counts a module built when its `.trace` holds the input hash Lake computes
-and its outputs exist: for a module-system file all five parts, `.ilean` and `.c`
-(`src/lake/Lake/Build/Module.lean:812-823, 1068-1078`), with a `.hash` beside each, which Lake
-would otherwise write into the read-only mount (`Build/Common.lean:401-409`). Lake decides up to
-date by hash and reads mtimes only with `--old` (`Build/Common.lean:213-223`), so fixed mtimes keep
-a package built. A module a kernel rejected stays in the image so that its package stays whole for
-Lake; ADR 0028, section 4 keeps runs that import it from listing. `environment_image` in #168's
-key and ADR 0025's run key becomes the SHA-256 of the closure's manifests.
+The artifacts bucket and package manifests of ADR 0028 are the source of library bytes. A
+trusted assembler replaces the library build workflow after the pilot. It downloads each file
+by its SHA-256, checks its size and hash, and runs no package code. It writes an OCI layer once
+per package manifest and layout version:
 
-### 4. Page cache
+- `packages/<name>/` holds the package's files at the manifest's paths and modes, with Lake's
+  derived `.hash` files. The `.lake/packages/<dependency>` entries are relative symbolic links
+  to the named dependency within the assembled closure.
+- `lib/lean/` holds the package's module parts as hard links to the corresponding package
+  files in the same layer. Every layer uses the same parent directory modes. Module roots
+  are disjoint across the whole closure and the toolchain (ADR 0032).
 
-`qed-library-warm` keeps pulling each admitted image onto each Lean node; at 64 MiB it warms no page
-cache, and nothing relies on it doing so. If ADR 0025, decision 2 shows that steps wait for reads,
-the warm-up is a `qed-library` Job per node and digest, with a memory limit at least the size of
-what it reads, that reads every module part once and exits. Its pages outlive it, it holds no
-memory afterwards, and ADR 0030's lease gate and class apply to it.
+Layers are deterministic: sorted paths, manifest modes, fixed owners and mtimes, pinned
+compression at a fixed level. No whiteouts or unexpected names are allowed. A new closure
+composes existing layers in dependency order (ties by manifest SHA-256), with a small metadata layer
+containing
+`environment.json` (the exact closure manifest). A scratch data image's OCI manifest names
+those layer digests. The assembler publishes it by digest in `ghcr.io/stubbi/qed-library`.
+The controller signs the delivery reference after checking the sealed input records; the
+signature binds the image digest and closure and package manifest SHA-256s. It is outside
+the image it signs and attests assembly only. Admission is a separate check.
+A given set of manifests and layout version yields the same digest. Tests enforce this and
+show that two closures sharing a package reuse its identical layer. No package code or whole
+closure repack runs for an already built package.
+
+The step mounts the image read-only at the fixed path `/opt/env/registry`, independent of the
+closure's identity, using the existing Kubernetes image-volume machinery ([Kubernetes image
+volumes](https://v1-36.docs.kubernetes.io/docs/tasks/configure-pod-container/image-volumes/)).
+New package builds use that same layout and path. A legacy manifest with another path keeps its
+original identity; prove relocation or build a new record before using it here.
+`pullPolicy: IfNotPresent` uses the node's
+local image store when the digest is present. Kubelet and the container runtime pull and
+verify image digests on cold nodes; no dependency fetch runs in the step.
+
+The expected view listing is derived from the manifests: path, type, mode, size, SHA-256 and
+link target; the `lib/lean` entries share inodes with their package files. An admit Job checks
+the complete listing, including derived `.hash` files and allowed links. Unexpected names,
+escaping links, missing parts, disagreeing hashes or missing hard links refuse the image.
+Inode equality is checked within the view; raw inode numbers are not in its portable listing
+digest. The trusted side reads the bounded listing in pages (ADR 0028, section 6). It never
+parses a compiled module to discover imports.
+
+**Storage choices.** The OCI content store shares blobs by layer digest. This alone does not
+prove that containerd's unpacked snapshots share package bytes across different layer chains.
+The first production-representative qualification measures both compressed and unpacked unique
+bytes, inodes, pull/unpack and mount times, and supported layer counts. Bound retention with
+kubelet image garbage collection and prove it preserves active mounts. Bound concurrent cold
+provisioning by room on the node and do not warm every admitted digest.
+Capacity exhaustion waits or faults explicitly, without losing an artifact or attestation in
+the registry. Set a measured, finite delivery-layer limit as well as the resolver limits. No excess
+layer or dependency is dropped.
+
+If chain snapshots duplicate too much storage, next qualify separate read-only package image
+volumes at fixed sibling paths plus a small sealed view with one `lib/lean` of symbolic links
+to those exact mounts. ADR 0032 measured the same lookup counts for this link layout. Kubernetes
+volumes cannot be nested or hard-linked across mounts; the alternative needs its own tested
+mount layout, deterministic listing and signature, including the package path and Lake trace
+compatibility. Measure startup cost and mount limits as well as storage. It still uses the
+existing runtime and signed admission, with every volume digest bound to the grant.
+
+A node-local content-addressed filesystem cache behind an inline read-only CSI driver is an
+alternative only if both image-volume layouts fail their measured scale or latency bounds.
+It could keep one verified inode per content digest and mode, build bounded hard-link views
+for active closures, reserve bytes and inodes before fetching, and reconcile live mount pins
+before evicting inactive views. It would require a privileged node component with cache and
+kubelet mount access. That increases the trusted code and host privileges. A separate reviewed
+ADR must decide its narrowly scoped CSI API, grant and Pod UID validation, immutable mount
+receipt, crash recovery and eviction tests before enabling it. This ADR grants no CSI or
+hostPath permission.
+
+### 3. Admission is automatic, scoped and fail-closed
+
+A trusted `qed-library-controller` in a dedicated infrastructure namespace verifies the
+closure, each package's seal and inclusion in the attestation chain under a signed log head.
+It checks the exact toolchain and dependency identities, root uniqueness, ADR 0028's file rules, the
+signed
+delivery image and the check records required for the requested purpose. A separate
+inspection grant permits only a QED `admit` Job in `qed-library` to mount the candidate digest
+and check its listing as above; no package code runs and it cannot give a verdict. A matching
+listing creates a signed, immutable `qed.library-admission/v1` record binding the closure SHA-256,
+image and layer digests, listing digest, verifier image and tool table, runtime and layout
+version, policy version and package attestations. Each new digest or runtime layout is admitted
+this way automatically before use. A new kernel binary needs current checks before a user
+run can list, without rebuilding unchanged package bytes.
+
+For a package build or replay, a separate build/check-only admission may name sealed
+dependencies with checks still pending. It never grants a listing. Failed modules stay in
+their sealed package so Lake has a whole package; an ordinary run requires recorded current
+checks and still lists only if its exact module import closure satisfies ADR 0028, section 4.
+A failure or a pending check is never an acceptance.
+
+GitOps pins the controller and assembler images, their public verification keys, namespace
+scope and policy. It changes policy when reviewed, not for each digest. The assembler has scoped
+artifact read and write access to `ghcr.io/stubbi/qed-library` only; the separate signing key is
+available only to the trusted controller. The controller can read package, check and fenced
+Job records and write admission records, never verdicts or attestations. The closure, delivery
+and grant signatures use Ed25519 over domain-separated canonical JSON with a named key and
+schema. Only an admitted closure is served as usable to clients. For each fenced Job
+allocation (ADR 0030, decision 6) it issues a signed, expiring mount grant binding the admission
+(or inspection) record, closure, exact volume digest, run and step, namespace, Job name and
+allocation token, verifier image, service account, volume name, read-only flag and fixed
+mount path. A new allocation needs a new grant.
+
+A `ValidatingAdmissionWebhook` calls the controller's TLS endpoint
+`/validate-qed-library-mounts`, with `failurePolicy: Fail`, `matchPolicy: Equivalent` and a
+bounded timeout. It matches CREATE and UPDATE of `batch/v1` Jobs and `core/v1` Pods in
+`qed-verify` and `qed-library`, selected by the immutable namespace name label. Match conditions
+inspect the actual volume references in the old and new Job template or Pod spec for the
+`ghcr.io/stubbi/qed-library` repository. They never depend on a pod label. The static policy
+and webhook predicates must agree; an error fails closed. Core and legacy image Jobs need no
+new grant. Only the existing worker identities may create the dynamic Jobs; a Pod must have the
+admitted Job's real UID as owner and match its template and
+grant. The controller checks the signature, expiry, current admission and fenced allocation.
+Unknown or outdated records, mismatches and unavailable validation refuse the request.
+The webhook does not admit its own infrastructure or other namespaces.
+
+The existing sandbox policy adds one dynamic route to the legacy digest list: an image volume
+reference of `ghcr.io/stubbi/qed-library@sha256:<64 lowercase hex digits>`, mounted read-only
+at `/opt/env/registry`, under the webhook's additional validation. Tags, other repositories,
+extra environment mounts, mount propagation, host paths and arbitrary OCI references are
+refused. Install the fail-closed webhook before enabling the dynamic reference policy. The step's
+own verifier image,
+runtime, Pod Security and network restrictions do not change. No signing key, bucket or
+registry credential or service account token enters a build or replay pod. A grant authorizes
+only its named immutable data volume, never the running image or a writable path.
+
+A grant's expiry covers its Job's bounded lifetime. Expiry or revocation bars new Jobs and
+Pods. A Pod already admitted may start later, so the controller cancels expired or revoked
+allocations, and the worker checks the current admission and grant again before accepting a
+result. Revocations are separate records, never edits to an admission or attestation. Its
+recorded read-back of the actual Pod's image volume and mount spec, Job UID and allocation
+binds the kernel's result to the admitted bytes. The kubelet and runtime are the
+same trusted components that mount image volumes today. Historical attestations remain
+immutable. No validation outage turns a pending dependency into a passed run.
+
+The controller and assembler have scoped identities and network policies. Build/replay steps
+perform no dependency fetch; ADR 0030's isolated source-fetch and collection Jobs retain their
+existing boundaries. A change to the trust boundary in `docs/verification.md` or to the
+cluster's admission policies needs a second reviewer and tests before enabling dynamic admission.
+
+### 4. What a step sees
+
+`LEAN_PATH` is `lib/lean`, the toolchain's library, the packages a project links, then the run's
+own libraries (ADR 0032, decision 2). The worker refuses project root collisions before
+building and rechecks the built module roots (ADR 0005, ADR 0028). Projects link
+`.lake/packages/<name>` to the exact
+`packages/<name>/` in the mounted view. Lake counts a module built when its `.trace` holds the
+input hash Lake computes and its outputs exist: for a module-system file all five parts, `.ilean`
+and `.c` (`src/lake/Lake/Build/Module.lean:812-823, 1068-1078`), with a `.hash` beside each,
+which Lake would otherwise write into the read-only mount (`Build/Common.lean:401-409`). Lake
+decides up to date by hash and reads mtimes only with `--old` (`Build/Common.lean:213-223`).
+
+The worker mounts no library tree. It learns the roots, package paths and toolchain from the signed
+manifest. The run key names the closure manifest SHA-256 instead of `environment_image` for
+registry delivery. ADR 0028's module reuse key still binds the precise import closure and
+toolchain, so an unrelated dependency does not invalidate that module. Attestations record
+the manifest, admission, exact volume digest and Pod record, verifier image and the package
+and kernel checks they relied on. Historic image-based records keep their original digest
+fields and interpretation. No check counts for
+different bytes, imports, kernel binary or arguments (ADR 0028).
 
 ### 5. For people and agents
 
-- **API and MCP.** `GET /api/v1/packages/{name}` lists the versions QED built and their checks;
+- **API and MCP.** `GET /api/v1/packages/{name}` lists versions QED built and their checks;
   `.../{manifest}` gives the manifest, with `?format=sha256sum` for a build directory (without
-  `.trace`, which Lake writes on restore) or for Lake's cache directory; `.../closure` gives every
-  dependency's manifest in build order; `.../lake-mappings` gives Lake's mappings, generated from
-  the manifest with no `.ltar`. Files come from `GET /api/v2/artifacts/{sha256}` (ADR 0025,
-  decision 6, moved earlier), which answers for a public object with a short-lived pre-signed GET
-  of that one object; package bytes never pass through the app nodes. The MCP server gets the same.
-- **Images** are public, signed, and annotated with their manifests' SHA-256s.
-- **Lake.** The mappings' input hashes come from the build's traces, which nothing checks, and Lake
-  runs library code once it elaborates. So, for each package of the closure, the user downloads
-  every artifact by its SHA-256 from `/api/v2/artifacts` into Lake's cache directory under the
-  name the list gives, checks each with `sha256sum -c`, and only then adds the mappings, without a
-  service (`lake cache add`). A Lake build before that finds no mappings and restores nothing.
-  Then `lake build --no-build`, which fails instead of compiling (`Build/Common.lean:314-318`),
-  restores the packages, the user checks the restored build directories by path, and builds.
-- **Checking.** The manifest's SHA-256 is in a package run's attestation under a signed head; each
-  file passes `sha256sum -c`; each module record names the steps that checked it, whose commands
-  can be run again on the downloaded closure. `.c`, `.ilean`, traces and `js` files are served as
-  the build wrote them, and say so.
+  `.trace`, which Lake writes on restore) or Lake's cache directory; `.../closure` names its
+  closure, and `GET /api/v1/closures/{sha256}` gives the same immutable manifest and signature
+  used by the worker. `.../lake-mappings` gives Lake's mappings,
+  generated from the manifests with no `.ltar`. Files come from `GET /api/v2/artifacts/{sha256}`
+  (ADR 0025, decision 6, moved earlier), which answers for a public object with a short-lived
+  pre-signed GET of that one object. Package bytes never pass through the app nodes. The MCP
+  server gets the same records and pending and failed states. The signed data images are
+  public delivery artifacts; they do not carry a verdict.
+- **Lake.** The mappings' input hashes come from the build's traces, which nothing checks,
+  and Lake runs library code once it elaborates. The client checks the closure signature and the
+  package attestations under a signed head, then downloads each artifact by its SHA-256 into
+  Lake's cache directory under the name the manifest gives. After checking each with
+  `sha256sum -c`, it adds the mappings without a service (`lake cache add`). A Lake build
+  before that finds no mappings and restores nothing. Then `lake build --no-build`, which fails
+  instead of compiling (`Build/Common.lean:314-318`), restores the packages; the client checks
+  the restored build directories by path, and builds.
+- **Checking.** Each module record names the steps that checked it, whose commands can be run
+  again on the downloaded closure. `.c`, `.ilean`, traces and JS files are served as the build
+  wrote them, and say so. A delivery signature does not claim that every file was kernel checked.
 
-## Open questions
+### 6. Rollout, page cache and rollback
 
-- **Lake input hashes.** Whether Lake computes the same input hashes in a user's workspace at
-  another path, which decides whether the mappings serve users at all.
-- **Scale.** One layer per environment stores a package version once per environment on each node.
-  Past about 30 Mathlib environments on a node's 480 GB, or one stubbi/cloud pull request per digest,
-  a node-local store behind a CSI node plugin (`csi` volumes are allowed) would replace images. It
-  is a privileged component of QED's own and needs its own ADR.
+The initial signed library image and its manual digest admission remain a bridge for the current
+pilot and its timings. The general resolver and reusable delivery need not block the reviewed
+speed changes or that ingestion. No new arbitrary closure uses the bridge. Keep old mounts and
+records readable until in-flight jobs drain and the registry delivers the same bytes. Compare
+the pilot's files and verdicts against the ADR 0019 image; retire that recipe's build workflow,
+`QED_ENVIRONMENT_IMAGES` and `qed-library-warm` only after the new path qualifies. Guarantee line
+55 of stubbi/cloud `docs/guarantees.md` (worker mounts), line 76 (library recipe), and the tests
+`qed.test.mjs:731, 1481` change with this rollout.
+
+The node's local image store is separate from page-cache warming. Warm only if the timings
+of ADR 0025, decision 2 justify it, using a bounded `qed-library` Job on each node to read the
+needed module parts and then exit. Its memory limit covers what it reads; it uses library room
+(ADR 0030). Do not preload all closures or claim that a cached artifact implies a resident page.
+On rollback, close the dynamic reference policy, stop new grants and drain live mounts before
+removing the webhook. Only an already admitted legacy image of the exact requested inputs may take
+work; other requests wait. Never
+roll a new closure back to unchecked or mismatched bytes. Retain the immutable manifests, files,
+checks, signatures and attestations. Re-admission after an image, policy or key change follows
+the same checks. Install a new verification key before issuing grants with it; retire the old
+key from new grants after its allocations drain. Retain the key identifiers for historical
+evidence.
+
+## Acceptance and order of work (#175)
+
+The bridge and package checks can proceed in parallel. These requirements amend steps 40 to 43,
+46 to 48 and 54 of #175, with new resolver work before general user-run dispatch:
+
+- Implement reusable package layers and signed closure manifests (step 40), with deterministic
+  views, byte and link checks; a tampered object, extra file, duplicate root, wrong toolchain or
+  mismatched manifest is refused (steps 42, 43).
+- Review the controller, webhook and static cloud policy (step 41). Test grants for the wrong
+  namespace, service account, Job, fence, Pod UID, digest or mount path; expiry, revocation and
+  controller failure. Test that the static policy cannot admit a dynamic volume without the
+  webhook and that core and bridge Jobs still work. Test read-only image volumes under gVisor. No
+  per-digest cloud pull
+  requests are required to admit a valid new closure.
+- Resolve an ordinary native project using two previously unseen packages, one a transitive
+  dependency of the other, neither importing Mathlib (#181). Bound the resolver in tests, build
+  and check both once, show pending dependency state and reuse them for a second project.
+  Change a dependency or toolchain pin and check which keys change. Verify that failed, unchecked
+  and mismatched records never list. The external client restores the same file SHA-256s and
+  signed manifests (steps 36, 44, 47).
+- Before retiring the pilot (steps 46, 48), compare its bytes, checks and ordinary pair verdicts
+  with the new path. Demonstrate bounded eviction without losing a live mount or an attestation.
+  Measure cold resolution, build, provisioning and import separately; report p50/p95 cold and
+  warm timings, end-to-end latency and throughput for mixed library closures; shared bytes, disk and
+  inode costs
+  versus closure count, including unpacked snapshots and layer limits. Set storage and latency
+  budgets from those measurements. Verify the one-directory import layout under the actual step
+  runtime. If the composed image fails the bounds, qualify the independent package mounts; a CSI
+  alternative needs its own measured justification and reviewed ADR. Step 54 measures page
+  warming separately. Report before and after, including failures. ADR 0032's measurements are
+  evidence for the layout only.
+
+## Open question
+
+Whether Lake computes the same input hashes in a user's workspace at another path, which decides
+whether its mappings serve users at all. Qualify the restore path on supported toolchains before
+claiming it works. The manifest and exact files remain available independently of that outcome.
 
 ## Consequences
 
-- The worker's library mounts end; guarantee line 55 and its tests change with them.
-- Every new environment costs one stubbi/cloud pull request for its digest.
-- People and agents get verified compiled Mathlib with evidence they can check with standard tools.
+- A package version and its exact build inputs have one registry identity and reusable layer,
+  shared by unrelated closures and external clients. Unpacked node storage and latency are
+  qualification gates; no new privileged node plugin is part of this decision.
+- The worker's library mounts and manual per-closure GitOps admissions end after the pilot.
+  The controller and assembler become part of the trusted delivery path and must be operated,
+  monitored and reviewed as such; neither decides a run's verdict.
+- General dependency support is a measured acceptance gate, not a claim about the current
+  image-based pilot.
