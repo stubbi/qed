@@ -20,3 +20,21 @@ class ViewReportWiring(unittest.TestCase):
         self.assertEqual(dockerfile.count("build-view-report.sh"), 1)
         for environment in (ROOT / "deploy/verify/environments").glob("*.json"):
             self.assertNotIn("qed-view-report", environment.read_text())
+
+    def test_independent_observer_uses_existing_pinned_kernel_build_stage(self):
+        dockerfile = (ROOT / "deploy/verify/Dockerfile").read_text()
+        command = ('PATH="/opt/lean/v4.33.1/bin:$PATH" sh '
+                   '/src/deploy/lean/build-lean4lean-view-report.sh /opt/lean4lean/v4.33.1')
+        self.assertIn(command, dockerfile)
+        self.assertLess(
+            dockerfile.index("same-verdicts.sh bin/lean4lean bin/qed-lean4lean"),
+            dockerfile.index(command),
+        )
+        self.assertLess(dockerfile.index(command), dockerfile.index("    rm -rf .git"))
+        self.assertIn(
+            "COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report "
+            "/opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report",
+            dockerfile,
+        )
+        for environment in (ROOT / "deploy/verify/environments").glob("*.json"):
+            self.assertNotIn("qed-lean4lean-view-report", environment.read_text())

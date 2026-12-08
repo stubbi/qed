@@ -1,8 +1,8 @@
 # Private import observation in the verifier image
 
-Status: held v4.33.1 ordinary-module prerequisite. The image build adds one
-separate executable. No environment selects it, no verifier step invokes it,
-and no existing check or attestation changes.
+Status: held v4.33.1 ordinary-module prerequisite. The image build adds
+separate pinned observer executables. No environment selects them, no verifier
+step invokes them, and no existing check or attestation changes.
 
 The observer follows the isolated import paths of pinned Lean commit
 `819816b2e0a3bf405af45ae5c7af2491d8f5bee6`. The image builds it from
@@ -133,3 +133,82 @@ twice, the per-module A, per-module B and fresh root observations covered
 each. This fixture exhibited multiple main/server pointer candidates for
 Init. The ordinary run modules each had one part and one candidate per
 selection. These are native observations only.
+
+## Independent kernel import observation
+
+The image also builds `/opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report`
+inside the existing verifier kernel's pinned source checkout
+`61ff34ddcc852e9cec61a73f3e688b6b2011b78e`. Its separate build script
+checks the Lean and Lean4Lean source pins and the unchanged tracked kernel
+sources and dependency manifest before the build. Like the first observer,
+it is not selected by an environment and no verifier step invokes it.
+
+The source paths differ in the two modes. The pinned
+`Lean4Lean.Replay.replayFromFresh` invokes
+`Lean.withImportModules #[module] {} (trustLevel := 0)` and takes
+`env.constants.map₁` as the declarations for replay into its independent
+empty kernel environment. That import path uses the same Lean finalizer
+as the first fresh observer. The observer records the fresh import state,
+not the independent kernel's new replay environment or its replay result.
+
+The pinned `Lean4Lean.Replay.replayFromImports` reads the last actual target
+olean part, invokes `importModulesCore` with that part's imports, and calls
+`Lean.Kernel.Environment.finalizeImport s mod.imports module 0` as defined
+in `Lean4Lean/Environment/Basic.lean`. Under the held ordinary one-part
+profile, both target readers take the same sole target part. The independent
+observer invokes this actual foreign finalizer. It checks the resulting
+header's ordered imports, modules, selected data and loaded region paths.
+It does not substitute Lean's environment finalizer or a copied
+implementation.
+
+The independent observer takes the same CLI and emits
+`qed.lean4lean-module-import-observation/v1`. Its schema has the same fields
+and bounds as the Lean import observation, with two additional fields:
+
+- `lean4lean_commit` is the pinned source commit above.
+- `finalized_main_module` is the actual header's main module, null for the
+  fresh import, the exact target for the independent module finalizer.
+
+In fresh mode the finalizer field is
+`Lean.Environment.finalizeImport`; the remaining common fields follow the
+Lean fresh observation. In module mode the finalizer field is
+`Lean.Kernel.Environment.finalizeImport`. This finalizer sets
+`finalized_is_module=false`, selects each module's private data via
+`getData? mod .private`, and retains only the ordered olean part regions in
+its environment header. The module rows still report every IR region that
+the actual import state read, and the trusted hash handoff must cover those
+too. `finalized_regions` contains only the flattened olean groups in module
+mode. The actual independent kernel finalizer does not select IR or server
+data; `ir_data_candidates` and `server_data_candidates` are null in that
+mode, not inferred empty arrays or fabricated choices. The ambiguity flag
+covers all the candidate arrays that apply. Ordered target declarations and
+ordinary run names still come from the actual data objects.
+
+The source also differs in how its constant-to-module map is made: the
+independent finalizer uses each selected module data's `extraConstNames`;
+Lean's finalizer uses the selected IR data's extra names. These names are
+code-generator metadata outside the actual kernel declaration array, and
+neither observer treats them as replayed declarations. The exact file
+hashes still cover their bytes. Similar observed import views do not prove
+equal final kernel environments, replay coverage, outcome equivalence, or
+permission to omit a check.
+
+The native developer check builds the actual independent observer from a
+copy of an exact checkout, with the pinned dependency lock, and calls both
+actual finalizers on the same ordinary fixture:
+
+```sh
+QED_RESEARCH_LEAN_ROOT=/absolute/pinned/lean-4.33.1 \
+QED_RESEARCH_LEAN4LEAN_SOURCE=/absolute/lean4lean-at-pin \
+  python3 -B scripts/bench/view-report/test_lean4lean_view_report.py
+```
+
+On the same native fixture described above, the independent module
+finalizer recorded 1,893 olean regions for A and 1,894 for B. It had the
+same ordered import-state module rows as the Lean module observation
+except for the non-applicable IR and server candidate fields. The fresh
+observer had the same 634 modules and 3,158 regions as the Lean fresh
+observation. Each observation still needs its own exact tool hash,
+sandbox and counted checker invocation identity. No checker-process
+instrumentation, hosted qualification or production activation has
+happened here.

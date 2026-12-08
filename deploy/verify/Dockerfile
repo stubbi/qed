@@ -94,6 +94,7 @@ RUN git clone --quiet https://github.com/digama0/lean4lean .; \
     install -D -m 0755 .lake/build/bin/qed-lean4lean bin/qed-lean4lean; \
     PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/replay/same-modules.sh bin/lean4lean bin/qed-lean4lean; \
     PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/replay/same-verdicts.sh bin/lean4lean bin/qed-lean4lean; \
+    PATH="/opt/lean/v4.33.1/bin:$PATH" sh /src/deploy/lean/build-lean4lean-view-report.sh /opt/lean4lean/v4.33.1; \
     sha256sum bin/*; \
     rm -rf .git
 
@@ -125,6 +126,7 @@ COPY --from=lean /opt/qed-view-report/v4.33.1/bin/qed-view-report /opt/qed-expor
 COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-export /opt/qed-export/v4.36.0/bin/qed-export
 COPY --from=lean /opt/qed-export/v4.36.0/bin/qed-modcheck /opt/qed-export/v4.36.0/bin/qed-modcheck
 COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean
+COPY --from=lean /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report /opt/lean4lean/v4.33.1/bin/qed-lean4lean-view-report
 COPY --from=environments /opt/qed/environments /opt/qed/environments
 COPY --from=verify /out/qed-verify /usr/local/bin/qed-verify
 ENV QED_VERIFY_BIN=/usr/local/bin/qed-verify

@@ -18,11 +18,15 @@ defaultTargets = ["qed-view-report"]
 [[lean_lib]]
 name = "QedModules"
 
+[[lean_lib]]
+name = "QedViewObservation"
+
 [[lean_exe]]
 name = "qed-view-report"
 root = "QedViewReport"
 EOF
 cp "$here/replay/QedModules.lean" QedModules.lean
+cp "$here/view-report/QedViewObservation.lean" QedViewObservation.lean
 cp "$here/view-report/QedViewReport.lean" QedViewReport.lean
 lake build qed-view-report
 mkdir -p bin
