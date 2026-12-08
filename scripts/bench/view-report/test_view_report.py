@@ -11,7 +11,7 @@ import unittest
 REPO = Path(__file__).resolve().parents[3]
 PIN = "819816b2e0a3bf405af45ae5c7af2491d8f5bee6"
 LEAN_ROOT = os.environ.get("QED_RESEARCH_LEAN_ROOT")
-SCHEMA = "qed.module-import-observation/v1"
+SCHEMA = "qed.module-import-observation/v2"
 
 
 @unittest.skipUnless(LEAN_ROOT, "provide the pinned native Lean with QED_RESEARCH_LEAN_ROOT")
@@ -92,6 +92,8 @@ class ViewReportTests(unittest.TestCase):
 
     def check_regions(self, report):
         self.assertEqual(report["schema"], SCHEMA)
+        self.assertIs(report["ordinary_names_disjoint"], True)
+        self.assertIs(report["ordinary_selected_constants_match"], True)
         self.assertEqual(report["lean_githash"], PIN)
         self.assertEqual(report["roots"], list(map(str, self.roots)))
         self.assertEqual(report["toolchain_root_index"], 0)
@@ -194,6 +196,31 @@ class ViewReportTests(unittest.TestCase):
             for file in nested.iterdir():
                 file.unlink()
             nested.rmdir()
+
+    def test_refuses_ordinary_pair_with_two_equal_declared_names(self):
+        # A benign pair can independently declare the same true theorem.
+        # The held selected-inventory profile cannot assign that name to
+        # both ordinary modules in a single fresh view.
+        left = self.work / "equal-left"
+        right = self.work / "equal-right"
+        root = self.work / "equal-root"
+        for d in (left, right, root):
+            d.mkdir()
+        text = "theorem common_name : True := trivial\n"
+        (left / "Left.lean").write_text(text)
+        (right / "Right.lean").write_text(text)
+        self.compile_module(left, "Left", [self.toolchain])
+        self.compile_module(right, "Right", [self.toolchain])
+        subprocess.run(
+            [str(self.lean), "--run", str(REPO / "deploy/lean/qed-export/QedModcheck.lean"),
+             "--root", str(root / "QedRoot.olean"), "Left", "Right"],
+            cwd=self.work, env=self.lean_env([self.toolchain, left, right]),
+            check=True, capture_output=True, timeout=60,
+        )
+        result = self.invoke("--fresh", "QedRoot", [self.toolchain, left, right, root])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn("ordinary declaration", result.stderr.decode(errors="replace"))
 
     def test_refuses_unexpected_environment_roots_without_partial_output(self):
         cases = [

@@ -62,7 +62,7 @@ qualification before any replay is omitted.
 ## Observation and hash handoff
 
 On success the observer emits one JSON line of schema
-`qed.module-import-observation/v1`. On refusal it exits nonzero without a
+`qed.module-import-observation/v2`. On refusal it exits nonzero without a
 report. The fields include:
 
 - The source pin, mode, target, explicit roots and toolchain root index,
@@ -90,6 +90,38 @@ report. The fields include:
   including auxiliary or private names, checked against the constants'
   own names one to one with no duplicates. Toolchain declaration names
   are not repeated. The synthetic root must declare nothing.
+- The mandatory `ordinary_names_disjoint` and
+  `ordinary_selected_constants_match` fields are true only after the
+  additional actual selected-declaration inventory checks below.
+
+The v2 observer retains the actual finalized `Kernel.Environment`. For
+Lean's finalizer this is `env.toKernelEnv`, the same kernel map backing
+`env.constants.map₁` used by both pinned fresh replays. For the independent
+module finalizer it is the actual returned kernel environment.
+
+All ordinary `ModuleData` declaration names must be mutually disjoint
+across every imported ordinary module and the separate standalone target.
+The observer checks both actual Lean names and their emitted strings. It
+scans the actual selected toolchain declaration arrays without emitting their
+names. An ordinary name may not overlap any selected toolchain declaration
+or the actual selected toolchain module-index metadata. This scan permits
+at most 1,000,000 selected toolchain declaration and extra-name entries.
+All ordinary declared constants must be neither unsafe nor partial, because
+both counted replay implementations skip those categories.
+
+For each ordinary imported declaration, the actual finalized map₁ entry and
+kernel lookup must be the exact same live `ConstantInfo` object as that
+module's own actual constant in its selected `ModuleData`; its actual
+`const2ModIdx` entry must identify that same module row. The local map
+must not contain another entry for that name. This is a pointer identity
+check on live objects, not structural or semantic equivalence. No pointers
+are emitted. If a standalone ordinary target is separately loaded for later
+replay, each of its names must be absent from the actual finalized import
+constant and module-index maps. The separate target is not yet in a kernel
+environment and is not described as replayed. These checks refuse an
+ordinary declaration inventory that cannot be assigned to its own exact
+selected constant, even if two modules declare the same name and both
+declarations are valid.
 
 The observer reports actual resolved part identity and byte length; it does
 not hash bytes itself. This is an explicit trusted-side hash handoff. The
@@ -122,7 +154,8 @@ ordinary A and B fixtures using the exact native Lean, and writes the fresh
 root using the unchanged module checker. It observes the actual fresh and
 isolated module import views, duplicate import declarations, declaration
 inventories (including a private theorem), split toolchain candidates and
-independent file lengths and hashes. It also checks refusal of unsupported invocations. This is a native
+independent file lengths and hashes. It also checks refusal of unsupported invocations and an ordinary pair
+that independently declares the same benign theorem name twice. This is a native
 developer check, not a qualification of the future sandbox or a production
 latency measurement.
 
@@ -162,7 +195,7 @@ It does not substitute Lean's environment finalizer or a copied
 implementation.
 
 The independent observer takes the same CLI and emits
-`qed.lean4lean-module-import-observation/v1`. Its schema has the same fields
+`qed.lean4lean-module-import-observation/v2`. Its schema has the same fields
 and bounds as the Lean import observation, with two additional fields:
 
 - `lean4lean_commit` is the pinned source commit above.

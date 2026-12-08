@@ -18,6 +18,9 @@ private def maxPartBytes : Nat := 32 * 1024 * 1024
 private def maxRegionBytes : Nat := 512 * 1024 * 1024
 private def maxReportBytes : Nat := 16 * 1024 * 1024
 private def maxRunNames : Nat := 8192
+-- A bounded scan of the actual selected toolchain declaration arrays. No
+-- toolchain declaration names or pointers are included in the report.
+private def maxToolchainNames : Nat := 1000000
 
 private def refuse (message : String) : IO α :=
   throw <| IO.userError message
@@ -178,8 +181,13 @@ private def checkedNames (data : ModuleData) : IO (Array String) := do
   let mut names := #[]
   for h : i in [:data.constNames.size] do
     let n := data.constNames[i]
-    unless n == data.constants[i]!.name && !seen.contains n do
+    let c := data.constants[i]!
+    unless n == c.name && !seen.contains n do
       refuse "ordinary run module names and constants disagree"
+    -- Both counted replay implementations skip unsafe and partial constants.
+    -- Refuse them here so this inventory contains only eligible declarations.
+    unless !c.isUnsafe && !c.isPartial do
+      refuse "ordinary run declaration is outside the counted replay inventory"
     seen := seen.insert n
     let text := n.toString
     unless !text.isEmpty && text.utf8ByteSize <= 2048 && !seenText.contains text do
@@ -229,18 +237,18 @@ private def reportBudget (value : Json) (used : Nat) : IO Nat := do
 -- mode uses Lean's own import path for both pinned checker sources.
 structure ForeignFinalizer where
   commit : String
-  finalize : ImportState → Array Import → Name → IO EnvironmentHeader
+  finalize : ImportState → Array Import → Name → IO Kernel.Environment
 
 private def readView (imports : Array Import) (target : Name) (fresh : Bool)
-    (foreign : Option ForeignFinalizer) : IO (ImportState × EnvironmentHeader) := do
+    (foreign : Option ForeignFinalizer) : IO (ImportState × Kernel.Environment) := do
   let read := do
     let (_, s) ← (importModulesCore imports).run
-    let header ← if fresh then
-      (·.header) <$> Lean.finalizeImport s imports {} 0 false false
+    let env ← if fresh then
+      (·.toKernelEnv) <$> Lean.finalizeImport s imports {} 0 false false
     else match foreign with
       | some f => f.finalize s imports target
-      | none => (·.header) <$> Lean.finalizeImport s imports {} 0 false false (isModule := true)
-    pure (s, header)
+      | none => (·.toKernelEnv) <$> Lean.finalizeImport s imports {} 0 false false (isModule := true)
+    pure (s, env)
   -- withImportModules uses importModules, which wraps its body in this flag.
   -- The isolated per-module checker directly calls the two operations instead.
   if fresh then withImporting read else read
@@ -257,7 +265,8 @@ private unsafe def measureView (ctx : PathContext) (mode : String) (target : Nam
   let imports ← if fresh then pure #[{ module := target }] else do
     let some (data, _) := targetData[0]? | refuse "target data missing"
     pure data.imports
-  let (s, header) ← readView imports target fresh foreign
+  let (s, env) ← readView imports target fresh foreign
+  let header := env.header
   let map := (qed_private% Lean.Environment Lean.ImportState.moduleNameMap) s
   let names := (qed_private% Lean.Environment Lean.ImportState.moduleNames) s
   let main? := qed_private% Lean.Environment Lean.ImportedModule.mainModule?
@@ -283,6 +292,11 @@ private unsafe def measureView (ctx : PathContext) (mode : String) (target : Nam
   let mut reportBytes := 0
   let mut regionBytes := targetParts.foldl (fun acc r => acc + r.bytes) 0
   let mut runNames := 0
+  -- Ordinary names remain unique over imported data and the standalone
+  -- target. Collect actual Names, not just their display strings.
+  let mut ordinaryNames : NameHashSet := {}
+  let mut ordinaryPrinted : Std.HashSet String := {}
+  let mut toolchainRows : Array Nat := #[]
   let mut ambiguous := false
   let mut foundTarget := false
   for h : i in [:names.size] do
@@ -326,13 +340,34 @@ private unsafe def measureView (ctx : PathContext) (mode : String) (target : Nam
     if mainChoices.size != 1 || irChoices.any (·.size != 1) ||
         serverChoices.any (·.size != 1) then
       ambiguous := true
-    let declaredNames ← if first.rootIndex == ctx.toolchain then pure Json.null else do
+    let declaredNames ← if first.rootIndex == ctx.toolchain then do
+      toolchainRows := toolchainRows.push i
+      pure Json.null
+    else do
       let otherExpected := if usesLeanFinalizer then some #[0] else none
       unless mainChoices == #[0] && irChoices == otherExpected && serverChoices == otherExpected do
         refuse "ordinary run module has ambiguous data selection"
       let decls ← ordinaryRunPart ctx name observedO observedI data
       runNames := runNames + decls.size
       unless runNames <= maxRunNames do refuse "run declaration inventory exceeds its aggregate bound"
+      for h : j in [:data.constNames.size] do
+        let n := data.constNames[j]
+        let c := data.constants[j]!
+        let text := n.toString
+        unless !ordinaryNames.contains n && !ordinaryPrinted.contains text do
+          refuse "ordinary declarations are not disjoint across selected modules"
+        ordinaryNames := ordinaryNames.insert n
+        ordinaryPrinted := ordinaryPrinted.insert text
+        -- Lean's actual fresh replay uses env.constants.map₁. Per-module
+        -- kernel lookup uses the actual kernel Environment. Require identity
+        -- of the live selected ConstantInfo in both, plus its actual index.
+        -- A subsumed/replaced object or ambiguous module ownership is not
+        -- evidence of coverage even if the two declarations look equivalent.
+        unless (env.constants.map₁[n]?).any (ptrEq c) &&
+            (env.find? n).any (ptrEq c) &&
+            (env.const2ModIdx[n]?).any (fun idx => idx.toNat == i) &&
+            (env.constants.map₂.find? n).isNone do
+          refuse "ordinary declaration differs from actual finalized constant selection"
       if name == target then
         unless !fresh || decls.isEmpty do refuse "synthetic root has declarations"
         foundTarget := true
@@ -381,11 +416,43 @@ private unsafe def measureView (ctx : PathContext) (mode : String) (target : Nam
     | some (data, _) => do
       let decls ← checkedNames data
       unless runNames + decls.size <= maxRunNames do refuse "run declaration inventory exceeds its aggregate bound"
+      for n in data.constNames do
+        let text := n.toString
+        unless !ordinaryNames.contains n && !ordinaryPrinted.contains text &&
+            !env.constants.contains n && !env.const2ModIdx.contains n do
+          refuse "standalone target declaration overlaps the finalized import view"
+        ordinaryNames := ordinaryNames.insert n
+        ordinaryPrinted := ordinaryPrinted.insert text
       pure (toJson decls)
     | none => pure Json.null
+  -- A selected toolchain declaration can be subsumed by another module's
+  -- declaration; checking only the finalized name map would miss that
+  -- overlap. Inspect every actual selected toolchain ModuleData inventory.
+  -- The two finalizers also use different actual arrays of codegen metadata
+  -- for their constant-to-module index, so reject those collisions too.
+  let mut tcNames := 0
+  for idx in toolchainRows do
+    let some data := header.moduleData[idx]? | refuse "selected toolchain data missing"
+    let some modName := names[idx]? | refuse "selected toolchain module missing"
+    let some mod := map[modName]? | refuse "selected toolchain state missing"
+    let extraData ← if usesLeanFinalizer then do
+      let some irData := irData? mod false | refuse "selected toolchain IR data missing"
+      pure irData
+    else pure data
+    tcNames := tcNames + data.constNames.size + extraData.extraConstNames.size
+    unless data.constNames.size == data.constants.size && tcNames <= maxToolchainNames do
+      refuse "selected toolchain declaration inventory differs or exceeds its bound"
+    for h : j in [:data.constNames.size] do
+      let n := data.constNames[j]
+      unless n == data.constants[j]!.name && !ordinaryNames.contains n &&
+          !ordinaryPrinted.contains n.toString do
+        refuse "ordinary declaration overlaps the selected toolchain inventory"
+    for n in extraData.extraConstNames do
+      if ordinaryNames.contains n then
+        refuse "ordinary declaration overlaps selected toolchain module-index metadata"
   let replayPart : Option Nat := if fresh then none else some 0
-  let schema := if foreign.isSome then "qed.lean4lean-module-import-observation/v1"
-    else "qed.module-import-observation/v1"
+  let schema := if foreign.isSome then "qed.lean4lean-module-import-observation/v2"
+    else "qed.module-import-observation/v2"
   let finalizer := if usesLeanFinalizer then "Lean.Environment.finalizeImport"
     else "Lean.Kernel.Environment.finalizeImport"
   let report := [
@@ -408,7 +475,9 @@ private unsafe def measureView (ctx : PathContext) (mode : String) (target : Nam
     ("target_run_declared_names", declaredNames),
     ("modules", .arr modules),
     ("finalized_regions", .arr (finalized.map regionJson)),
-    ("ambiguous_loaded_data_choices", toJson ambiguous)
+    ("ambiguous_loaded_data_choices", toJson ambiguous),
+    ("ordinary_names_disjoint", toJson true),
+    ("ordinary_selected_constants_match", toJson true)
   ]
   return Json.mkObj <| report ++ (match foreign with
     | none => []

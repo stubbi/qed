@@ -8,9 +8,9 @@ import Lean4Lean.Environment.Basic
 open Lean
 
 private def finalize (s : ImportState) (imports : Array Import) (target : Name) :
-    IO EnvironmentHeader := do
+    IO Kernel.Environment := do
   match Kernel.Environment.finalizeImport s imports target 0 with
-  | .ok env => return env.header
+  | .ok env => return env
   | .error e => throw <| IO.userError <| ← (e.toMessageData {}).toString
 
 -- The common reader compares live object identities inside the caller's

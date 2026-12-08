@@ -40,8 +40,10 @@ class Lean4leanViewReportTests(unittest.TestCase):
         )
         self.assertEqual(run.returncode, 0, run.stderr.decode(errors="replace"))
         report = json.loads(run.stdout)
-        self.assertEqual(report["schema"], "qed.lean4lean-module-import-observation/v1")
+        self.assertEqual(report["schema"], "qed.lean4lean-module-import-observation/v2")
         self.assertEqual(report["lean4lean_commit"], PIN)
+        self.assertIs(report["ordinary_names_disjoint"], True)
+        self.assertIs(report["ordinary_selected_constants_match"], True)
         return report
 
     def test_fresh_actual_import_path_matches_lean_observation(self):
