@@ -1,0 +1,401 @@
+/- Held private view observation for the exact Lean 4.33.1 pin.
+   This tool is a separate pinned verifier step, not a kernel or admission verdict.
+   The caller must supply only exact read-only sealed roots, sandbox the reader,
+   independently hash its observed files, and bind the actual checker invocation.
+-/
+import QedModules
+import Lean.Data.Json
+
+open Lean QedModules System
+
+private def pin : String := "819816b2e0a3bf405af45ae5c7af2491d8f5bee6"
+private def maxRoots : Nat := 8
+private def maxModules : Nat := 2048
+private def maxRegions : Nat := 10240
+private def maxPartBytes : Nat := 32 * 1024 * 1024
+private def maxRegionBytes : Nat := 512 * 1024 * 1024
+private def maxReportBytes : Nat := 16 * 1024 * 1024
+private def maxRunNames : Nat := 8192
+
+private def refuse (message : String) : IO α :=
+  throw <| IO.userError message
+
+-- The initial pilot accepts only ordinary portable module components. The reported
+-- part paths are constructed from the actual Name, never from a display-only path.
+private def portableComponent (s : String) : Bool :=
+  !s.isEmpty && s.utf8ByteSize <= 128 && s.toList.all fun c =>
+    let n := c.toNat
+    (65 <= n && n <= 90) || (97 <= n && n <= 122) || (48 <= n && n <= 57) || c == '_'
+
+private def moduleParts : Name → Option (List String)
+  | .anonymous => some []
+  | .num .. => none
+  | .str p s => if portableComponent s then (moduleParts p).map (· ++ [s]) else none
+
+private def moduleString (name : Name) : IO String := do
+  let some parts := moduleParts name | refuse "unsupported module name in private-view report"
+  let text := String.intercalate "." parts
+  unless !parts.isEmpty && text.utf8ByteSize <= 512 && text.toName == name do
+    refuse "module name is outside the private-view profile"
+  return text
+
+private def importJson (i : Import) : IO Json := do
+  return Json.mkObj [
+    ("module", toJson (← moduleString i.module)),
+    ("import_all", toJson i.importAll),
+    ("is_exported", toJson i.isExported),
+    ("is_meta", toJson i.isMeta)
+  ]
+
+private def importsJson (imports : Array Import) : IO Json := do
+  unless imports.size <= 256 do refuse "too many direct import declarations"
+  return .arr (← imports.mapM importJson)
+
+private def canonicalDirectory (text : String) : IO FilePath := do
+  let path := FilePath.mk text
+  unless path.isAbsolute && text.utf8ByteSize <= 1024 && !text.contains ':' &&
+      !text.toList.any (fun c => c.toNat < 32 || c.toNat == 127) do
+    refuse "search root must be a bounded absolute path"
+  unless (← IO.FS.realPath path) == path &&
+      (← path.symlinkMetadata).type == .dir && text != "/" do
+    refuse "search root must be a canonical real directory"
+  return path
+
+private def rootArguments : List String → IO (List String)
+  | [] => pure []
+  | "--root" :: path :: rest => do
+    return path :: (← rootArguments rest)
+  | _ => refuse "expected repeated --root ABS arguments"
+
+private structure PathContext where
+  roots : Array FilePath
+  toolchain : Nat
+
+private def checkedRoots (args : List String) : IO PathContext := do
+  unless args.length <= maxRoots * 2 do refuse "too many root arguments"
+  let roots ← rootArguments args
+  unless 1 <= roots.length && roots.length <= maxRoots do
+    refuse "unsupported search root count"
+  -- Context::lean_env supplies these values. Do not accept a different ambient
+  -- LEAN_PATH or use findSysroot's executable-search fallback.
+  unless (← IO.getEnv "LEAN_PATH") == some (String.intercalate ":" roots) do
+    refuse "explicit roots must exactly match LEAN_PATH"
+  let some sysroot ← IO.getEnv "LEAN_SYSROOT" | refuse "explicit LEAN_SYSROOT is required"
+  let tc ← canonicalDirectory ((FilePath.mk sysroot / "lib" / "lean").toString)
+  let roots ← roots.toArray.mapM canonicalDirectory
+  for h : i in [:roots.size] do
+    for j in [i+1:roots.size] do
+      let a := roots[i].toString
+      let b := roots[j]!.toString
+      unless a != b && !(a ++ "/").isPrefixOf b && !(b ++ "/").isPrefixOf a do
+        refuse "duplicate or overlapping search roots"
+  let some tcIndex := roots.findIdx? (· == tc) | refuse "explicit roots must include the toolchain lib/lean"
+  -- This is LeanChecker's exact order: LEAN_PATH followed by the same built-in
+  -- directory once more. The appended root is not a fallback outside the list.
+  searchPathRef.set (roots.toList ++ [tc])
+  return ⟨roots, tcIndex⟩
+
+private def phases (p : IRPhases) : String :=
+  match p with
+  | .runtime => "runtime"
+  | .comptime => "comptime"
+  | .all => "all"
+
+-- A selected data object can share region roots. Keep all matching indices.
+-- The ImportState and environment retain these live objects for this process;
+-- pointer equality compares addresses only. No address is dereferenced or emitted.
+private unsafe def candidates (data : ModuleData)
+    (all : Array (ModuleData × CompactedRegion)) : Array Nat := Id.run do
+  let mut result := #[]
+  for h : i in [:all.size] do
+    if ptrEq data all[i].1 then
+      result := result.push i
+  return result
+
+private structure ObservedRegion where
+  rootIndex : Nat
+  path : String
+  part : String
+  bytes : Nat
+  deriving BEq, Inhabited
+
+private def regionJson (r : ObservedRegion) : Json :=
+  Json.mkObj [
+    ("root_index", toJson r.rootIndex),
+    ("path", toJson r.path),
+    ("part", toJson r.part),
+    ("bytes", toJson r.bytes)
+  ]
+
+private def observeRegion (ctx : PathContext) (name : Name) (part : String)
+    (region : CompactedRegion) : IO ObservedRegion := do
+  let text ← moduleString name
+  let some components := moduleParts name | refuse "invalid module path"
+  let relative := String.intercalate "/" components ++ "." ++ part
+  let size := region.size.toNat
+  unless 0 < size && size <= maxPartBytes do refuse "observed region exceeds the part bound"
+  let some i := ctx.roots.findIdx? fun root =>
+    root / relative == region.filePath
+    | refuse s!"observed {text} part is outside its exact declared root/slot"
+  let path := ctx.roots[i]! / relative
+  -- The actual Lean import happened inside the caller's sandbox. This post-read
+  -- identity check rejects aliases or unexpected region paths; it is not a
+  -- standalone path-opening sandbox for arbitrary compiled input.
+  unless (← IO.FS.realPath path) == path do
+    refuse "observed file is not its canonical expected path"
+  let metadata ← path.symlinkMetadata
+  unless metadata.type == .file && metadata.byteSize.toNat == size do
+    refuse "observed region differs from the exact regular file length"
+  return ⟨i, relative, part, size⟩
+
+private def observeGroup (ctx : PathContext) (name : Name) (roles : Array String)
+    (parts : Array (ModuleData × CompactedRegion)) : IO (Array ObservedRegion) := do
+  unless parts.size <= roles.size do refuse "unexpected observed part count"
+  let mut result := #[]
+  for h : i in [:parts.size] do
+    result := result.push (← observeRegion ctx name roles[i]! parts[i].2)
+  return result
+
+private def oleanRoles : Array String := #["olean", "olean.server", "olean.private"]
+private def irRoles : Array String := #["ir.sig", "ir"]
+
+private def existsWithoutFollowing (file : FilePath) : IO Bool := do
+  try
+    let _ ← file.symlinkMetadata
+    pure true
+  catch
+    | .noFileOrDirectory .. => pure false
+    | e => throw e
+
+private def checkedNames (data : ModuleData) : IO (Array String) := do
+  unless !data.isModule && data.constNames.size == data.constants.size &&
+      data.constNames.size <= maxRunNames do
+    refuse "ordinary run module declaration inventory is incomplete or exceeds its bound"
+  let mut seen : NameHashSet := {}
+  let mut seenText : Std.HashSet String := {}
+  let mut names := #[]
+  for h : i in [:data.constNames.size] do
+    let n := data.constNames[i]
+    unless n == data.constants[i]!.name && !seen.contains n do
+      refuse "ordinary run module names and constants disagree"
+    seen := seen.insert n
+    let text := n.toString
+    unless !text.isEmpty && text.utf8ByteSize <= 2048 && !seenText.contains text do
+      refuse "ordinary run declaration name is ambiguous or exceeds the profile"
+    seenText := seenText.insert text
+    names := names.push text
+  return names
+
+private def ordinaryRunPart (ctx : PathContext) (name : Name)
+    (parts : Array ObservedRegion) (ir : Array ObservedRegion) (data : ModuleData) : IO (Array String) := do
+  unless parts.size == 1 && parts[0]!.rootIndex != ctx.toolchain && ir.isEmpty && !data.isModule do
+    refuse "ordinary run view requires exactly one compiled part"
+  let path := ctx.roots[parts[0]!.rootIndex]! / parts[0]!.path
+  let some components := moduleParts name | refuse "invalid module name"
+  let base := ctx.roots[parts[0]!.rootIndex]! / String.intercalate "/" components
+  -- Reject even unselected split parts belonging to an observed run module.
+  for suffix in ["olean.server", "olean.private", "ir.sig", "ir"] do
+    if (← existsWithoutFollowing (base.addExtension suffix)) then
+      refuse "unexpected additional part in ordinary run root"
+  unless path == base.addExtension "olean" do refuse "ordinary run part mismatch"
+  checkedNames data
+
+private def targetParts (ctx : PathContext) (name : Name) :
+    IO (Array ObservedRegion × Array (ModuleData × CompactedRegion)) := do
+  -- Kernel CLI treats a module as a prefix in module mode. The pilot allows
+  -- exactly one target; refuse any nested directory instead of enumerating it.
+  let some components := moduleParts name | refuse "invalid target path"
+  let relative := String.intercalate "/" components
+  for root in ctx.roots do
+    if (← (root / relative).isDir) then
+      refuse "module target may expand to multiple kernel replay targets"
+  let main ← findOLean name
+  unless (← main.pathExists) do refuse "target object missing"
+  let parts ← readModuleDataParts #[main]
+  unless parts.size == 1 do refuse "unexpected target region count"
+  let some (data, r) := parts[0]? | refuse "target object data missing"
+  let measured ← observeRegion ctx name "olean" r
+  let _ ← ordinaryRunPart ctx name #[measured] #[] data
+  return (#[measured], parts)
+
+private def reportBudget (value : Json) (used : Nat) : IO Nat := do
+  let total := used + value.compress.utf8ByteSize
+  unless total <= maxReportBytes do refuse "private-view report exceeds the output bound"
+  return total
+
+private def readView (imports : Array Import) (fresh : Bool) : IO (ImportState × Environment) := do
+  let read := do
+    let (_, s) ← (importModulesCore imports).run
+    let env ← finalizeImport s imports {} 0 false false (isModule := !fresh)
+    pure (s, env)
+  -- withImportModules uses importModules, which wraps its body in this flag.
+  -- The isolated per-module checker directly calls the two operations instead.
+  if fresh then withImporting read else read
+
+-- This declaration permits the live-object pointer comparison above. No
+-- region is freed before the report is complete; imported data must remain
+-- within the caller's existing process isolation.
+private unsafe def measureView (ctx : PathContext) (mode : String) (target : Name) : IO Json := do
+  let fresh := mode == "fresh"
+  let (targetParts, targetData) ←
+    if fresh then pure (#[], #[]) else targetParts ctx target
+  let imports ← if fresh then pure #[{ module := target }] else do
+    let some (data, _) := targetData[0]? | refuse "target data missing"
+    pure data.imports
+  let (s, env) ← readView imports fresh
+  let map := (qed_private% Lean.Environment Lean.ImportState.moduleNameMap) s
+  let names := (qed_private% Lean.Environment Lean.ImportState.moduleNames) s
+  let main? := qed_private% Lean.Environment Lean.ImportedModule.mainModule?
+  let parts := qed_private% Lean.Environment Lean.ImportedModule.parts
+  let irParts := qed_private% Lean.Environment Lean.ImportedModule.irParts
+  let irData? := qed_private% Lean.Environment Lean.ImportedModule.irData?
+  let serverData? := qed_private% Lean.Environment Lean.ImportedModule.serverData?
+  let needsIRTrans := qed_private% Lean.Environment Lean.ImportedModule.needsIRTrans
+  unless names.size <= maxModules && env.header.modules.size == names.size &&
+      env.header.moduleData.size == names.size && env.header.moduleNames == names &&
+      env.header.regions.size <= maxRegions && env.header.isModule == !fresh &&
+      env.header.trustLevel == 0 do
+    refuse "unexpected finalized module order or research bound"
+  let mut modules := #[]
+  let mut seenNames : NameHashSet := {}
+  let mut seenRegions : Std.HashSet (Nat × String) := {}
+  let mut observedOleans : Array ObservedRegion := #[]
+  let mut observedIr : Array ObservedRegion := #[]
+  let mut actualOleans : Array CompactedRegion := #[]
+  let mut actualIr : Array CompactedRegion := #[]
+  let mut reportBytes := 0
+  let mut regionBytes := targetParts.foldl (fun acc r => acc + r.bytes) 0
+  let mut runNames := 0
+  let mut ambiguous := false
+  let mut foundTarget := false
+  for h : i in [:names.size] do
+    let name := names[i]
+    if seenNames.contains name then refuse "duplicate effective module name"
+    seenNames := seenNames.insert name
+    let some mod := map[name]? | refuse "module state missing"
+    let some eff := env.header.modules[i]? | refuse "effective import missing"
+    let some data := env.header.moduleData[i]? | refuse "finalized data missing"
+    unless eff.module == name && (main? mod).any (ptrEq data) do
+      refuse "finalized view differs from selected import state"
+    let o := parts mod
+    let ir := irParts mod
+    let observedO ← observeGroup ctx name oleanRoles o
+    let observedI ← observeGroup ctx name irRoles ir
+    let all := o ++ ir
+    let observed := observedO ++ observedI
+    let some first := observed[0]? | refuse "module has no loaded region"
+    unless observed.all (·.rootIndex == first.rootIndex) do
+      refuse "module regions do not belong to one explicit root"
+    for r in observed do
+      if seenRegions.contains (r.rootIndex, r.path) then refuse "duplicate observed region"
+      seenRegions := seenRegions.insert (r.rootIndex, r.path)
+      regionBytes := regionBytes + r.bytes
+      unless regionBytes <= maxRegionBytes && seenRegions.size + targetParts.size <= maxRegions do
+        refuse "private-view region inventory exceeds its bound"
+    let some irData := irData? mod false | refuse "IR data missing"
+    let serverData := (serverData? mod .private).getD data
+    let mainChoices := candidates data all
+    let irChoices := candidates irData all
+    let serverChoices := candidates serverData all
+    unless !mainChoices.isEmpty && !irChoices.isEmpty && !serverChoices.isEmpty do
+      refuse "loaded data is missing from observed region choices"
+    if mainChoices.size != 1 || irChoices.size != 1 || serverChoices.size != 1 then
+      ambiguous := true
+    let declaredNames ← if first.rootIndex == ctx.toolchain then pure Json.null else do
+      unless mainChoices == #[0] && irChoices == #[0] && serverChoices == #[0] do
+        refuse "ordinary run module has ambiguous data selection"
+      let decls ← ordinaryRunPart ctx name observedO observedI data
+      runNames := runNames + decls.size
+      unless runNames <= maxRunNames do refuse "run declaration inventory exceeds its aggregate bound"
+      if name == target then
+        unless !fresh || decls.isEmpty do refuse "synthetic root has declarations"
+        foundTarget := true
+      pure (toJson decls)
+    let declared ← importsJson data.imports
+    let row := Json.mkObj [
+      ("module", toJson (← moduleString name)),
+      ("import_all", toJson eff.importAll),
+      ("is_exported", toJson eff.isExported),
+      ("is_meta", toJson eff.isMeta),
+      ("has_data", toJson eff.hasData),
+      ("ir_phases", toJson (phases eff.irPhases)),
+      ("needs_ir_trans", toJson (needsIRTrans mod)),
+      ("data_is_module", toJson data.isModule),
+      ("declared_imports", declared),
+      ("oleans", .arr (observedO.map regionJson)),
+      ("ir_parts", .arr (observedI.map regionJson)),
+      ("main_data_candidates", toJson mainChoices),
+      ("ir_data_candidates", toJson irChoices),
+      ("server_data_candidates", toJson serverChoices),
+      ("run_declared_names", declaredNames)
+    ]
+    reportBytes ← reportBudget row reportBytes
+    modules := modules.push row
+    observedOleans := observedOleans ++ observedO
+    observedIr := observedIr ++ observedI
+    actualOleans := actualOleans ++ o.map (·.2)
+    actualIr := actualIr ++ ir.map (·.2)
+  if fresh then
+    unless foundTarget do refuse "fresh root is not an ordinary run module"
+  else
+    unless !seenNames.contains target do refuse "module target appears in its own dependency view"
+  let actual := actualOleans ++ actualIr
+  unless actual.size == env.header.regions.size do refuse "finalized region inventory differs"
+  for h : i in [:actual.size] do
+    let a := actual[i]
+    let some b := env.header.regions[i]? | refuse "missing finalized region"
+    unless a.filePath == b.filePath && a.size == b.size do
+      refuse "finalized region order differs from observed groups"
+  let direct ← importsJson imports
+  let declaredNames ← match targetData[0]? with
+    | some (data, _) => do
+      let decls ← checkedNames data
+      unless runNames + decls.size <= maxRunNames do refuse "run declaration inventory exceeds its aggregate bound"
+      pure (toJson decls)
+    | none => pure Json.null
+  let replayPart : Option Nat := if fresh then none else some 0
+  let report := Json.mkObj [
+    ("schema", toJson ("qed.module-import-observation/v1" : String)),
+    ("lean_githash", toJson Lean.githash),
+    ("mode", toJson mode),
+    ("target", toJson (← moduleString target)),
+    ("roots", toJson (ctx.roots.map (·.toString))),
+    ("toolchain_root_index", toJson ctx.toolchain),
+    ("effective_search_order", toJson (Array.range ctx.roots.size |>.push ctx.toolchain)),
+    ("global_level", toJson ("private" : String)),
+    ("import_state", toJson ("isolated-core" : String)),
+    ("finalizer", toJson ("Lean.Environment.finalizeImport" : String)),
+    ("load_ir_sig", toJson false),
+    ("finalized_is_module", toJson env.header.isModule),
+    ("trust_level", toJson env.header.trustLevel.toNat),
+    ("direct_imports", direct),
+    ("target_loaded_oleans", .arr (targetParts.map regionJson)),
+    ("target_replay_part_index", toJson replayPart),
+    ("target_run_declared_names", declaredNames),
+    ("modules", .arr modules),
+    ("finalized_regions", .arr ((observedOleans ++ observedIr).map regionJson)),
+    ("ambiguous_loaded_data_choices", toJson ambiguous)
+  ]
+  return report
+
+-- The measured imports can have unsafe compacted data. This process is
+-- isolated by the verifier; its result supplies observations only.
+unsafe def main (args : List String) : IO UInt32 := do
+  unless Lean.githash == pin do refuse "qed-view-report requires the exact Lean commit"
+  let flag :: targetText :: roots := args |
+    refuse "usage: qed-view-report (--fresh QedRoot | --module MODULE) --root ABS [--root ABS ...]"
+  let mode ← match flag with
+    | "--fresh" => pure "fresh"
+    | "--module" => pure "module"
+    | _ => refuse "unsupported private-view mode"
+  let target := targetText.toName
+  unless (← moduleString target) == targetText &&
+      ((mode == "fresh" && targetText == "QedRoot") || (mode == "module" && targetText != "QedRoot")) do
+    refuse "unsupported target for private-view mode"
+  let ctx ← checkedRoots roots
+  let report ← measureView ctx mode target
+  let text := report.compress
+  unless text.utf8ByteSize + 1 <= maxReportBytes do
+    refuse "private-view report exceeds the output bound"
+  IO.println text
+  return 0
