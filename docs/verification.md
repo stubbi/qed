@@ -210,9 +210,10 @@ operator registered for it, and so do submissions of the library's repository.
 
 In the module-replay profile a run re-checks its own declarations on top of the environment's
 compiled modules. `qed-verify env-replay` checks those modules once per environment: every counting
-kernel replays every module under the environment's roots in one process (`qed-leanchecker Mathlib`
-replays each `Mathlib.*` module on top of its imports), and, when the profile has export kernels, one export of
-every declaration under the roots goes through each of them. `qed-worker record-env-replay` stores
+kernel replays every module under the environment's roots (`qed-leanchecker Mathlib` replays
+each `Mathlib.*` module on top of its imports), and, when the profile has export kernels, one export
+of every declaration under the roots goes through each of them. With shared imports the module
+kernel receives all roots in one process; a legacy descriptor starts one process per root. `qed-worker record-env-replay` stores
 the result (its SHA-256, result, roots and each step) on the environment's row in
 `environments.profile`, and the full record in the blob store. It cannot yet replay a library image,
 and no attestation names a replay. So runs in a library environment whose counted kernels replay

@@ -3689,23 +3689,28 @@ mod tests {
             &[
                 "/bin/sh",
                 "-c",
-                "test \"$#\" = 1 && test \"$1\" != Bad",
+                "test \"$#\" = 1 && printf '%s\\n' \"$1\" && test \"$1\" != Bad",
                 "kernel",
                 "{module}",
             ],
             false,
         );
-        for (run, expected) in [
-            (vec!["One"], 0),
-            (vec!["One", "Two", "QedSubmission"], 0),
-            (vec!["One", "Bad", "QedSubmission"], 1),
+        for (run, expected, output) in [
+            (vec!["One"], 0, "One\n"),
+            (
+                vec!["One", "Two", "QedSubmission"],
+                0,
+                "One\nTwo\nQedSubmission\n",
+            ),
+            (vec!["One", "Bad", "QedSubmission"], 1, "One\nBad\n"),
         ] {
             let argv = module_commands(&legacy, &modules(&run)).unwrap();
-            let status = std::process::Command::new(&argv[0])
+            let result = std::process::Command::new(&argv[0])
                 .args(&argv[1..])
-                .status()
+                .output()
                 .unwrap();
-            assert_eq!(status.code(), Some(expected), "{run:?}");
+            assert_eq!(result.status.code(), Some(expected), "{run:?}");
+            assert_eq!(result.stdout, output.as_bytes(), "{run:?}");
         }
         // A command cannot use a placeholder inconsistent with its declared capability.
         for argv in [
