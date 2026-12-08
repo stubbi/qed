@@ -160,9 +160,10 @@ it, so a run cannot put its copy of an environment module in front of the enviro
 library image has one library directory, `lib/lean`, which holds every package's modules as hard links
 and comes before the toolchain's. Old images with several directories keep the toolchain first
 (ADR 0032). The worker refuses an environment in which a module root is in two of its directories,
-the toolchain's included (`Environment::check_one_dir_per_root`), so the order of the environment's
-directories does not change the file a name resolves to. After the build the trusted side lists
-every module of the run's libraries and faults the run when:
+the toolchain's included (`Environment::check_one_dir_per_root`), or a module root entry is a symbolic
+link. The order of the environment's directories therefore does not change the file a name resolves
+to. After the build the trusted side lists every module of the run's libraries and faults the run
+when:
 
 - a module's root is `Init`, `Std`, `Lean`, `Lake`, a declared root of the environment, or the name
   of a module file or directory at the top of one of the environment's libraries (the attacks

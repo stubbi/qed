@@ -90,8 +90,9 @@ links (`d-tlast`) cost about what hard links do. The VM's open-file limit keeps 
    or that the toolchain's `lib/lean` has (`deploy/environments/merge-libraries.sh`), and the worker
    refuses to load an environment whose directories, the toolchain's included, share a root
    (`Environment::check_one_dir_per_root`, called when a library image or an environment file is
-   loaded). The current image's nine directories have eleven roots and no root twice; the
-   toolchain's eight roots are none of them (measured).
+   loaded). The root scan refuses symbolic links at module root entries. The current image's nine
+   directories have eleven roots and no root twice; the toolchain's eight roots are none of them
+   (measured).
 4. The run's directories come after all of the environment's. The existing guards keep their roots
    apart from the environment's and from each other: a run module under any root of the
    environment's directories, a declared root or `Init`, `Std`, `Lean`, `Lake` faults the run, and
@@ -152,10 +153,10 @@ toolchain changes no file that any module name resolves to.
   hard links, and build a project linking its read-only packages. Confirm that a repeat
   `lake --no-build build` succeeds.
 - **Symbolic links instead of hard links** (`lib/roots`, layout `d`) give the same calls; Lean's
-  `statx` follows the link, and the Sentry resolves it. They are not used: `module_roots` reads entry
-  types without following links, so a root that is only a linked directory (`ProofWidgets`,
-  `ImportGraph`) would escape the guard that keeps a run's modules off the environment's roots, and
-  ADR 0022's module lookup assumes no linked module directory.
+  `statx` follows the link, and the Sentry resolves it. They are not used: ADR 0022's module lookup
+  assumes no linked module directory. The worker's root scan refuses symbolic links at module
+  root entries, rather than overlooking linked roots. The recipe refuses links in the merged tree.
+  A project can still link a whole Lake package directory.
 - **For #172 (ADR 0028).** One image per package version, mounted side by side, puts one directory
   per package on `LEAN_PATH`. With Lean v4.33.1 each directory costs two failed `statx` calls for
   every module whose root comes later, twice: Lake's nine directories cost 269,316 failed calls for
@@ -164,6 +165,6 @@ toolchain changes no file that any module name resolves to.
   version can hold its modules under `lib/lean/<root>`, the union of the layers is one directory,
   and a check like `check_one_dir_per_root` refuses two layers with one root. A Lake project that
   links a package reads the package's own directory; how an assembled image provides it is #172's
-  to decide, and symbolic links there would meet the two limits of the previous point. From Lean
+  to decide, and links at module root entries would be refused as described above. From Lean
   v4.36.0 a directory costs two calls per root and process (`oleanRootCacheRef`), so side-by-side
   mounts cost little there.

@@ -359,7 +359,8 @@ impl Environment {
 }
 
 /// The module roots at the top of a library directory: the name of each directory, and of each
-/// file `<root>.olean…`.
+/// file `<root>.olean…`. Module root entries must not be symbolic links (ADR 0022, ADR 0032).
+/// The library directory itself can be reached through a link, as with a linked Lake package.
 fn roots_in(dir: &Path) -> anyhow::Result<BTreeSet<String>> {
     let mut out = BTreeSet::new();
     let entries = std::fs::read_dir(dir)
@@ -367,16 +368,25 @@ fn roots_in(dir: &Path) -> anyhow::Result<BTreeSet<String>> {
     for e in entries {
         let e = e.with_context(|| format!("read module root in {}", dir.display()))?;
         let name = e.file_name().to_string_lossy().to_string();
-        let is_dir = e
+        let kind = e
             .file_type()
-            .with_context(|| format!("inspect module root {}", e.path().display()))?
-            .is_dir();
-        if let Some((root, ext)) = name.split_once('.') {
-            if !is_dir && ext.starts_with("olean") && !root.is_empty() {
-                out.insert(root.to_string());
+            .with_context(|| format!("inspect module root {}", e.path().display()))?;
+        let root = match name.split_once('.') {
+            Some((root, ext)) if !kind.is_dir() && ext.starts_with("olean") && !root.is_empty() => {
+                Some(root)
             }
-        } else if is_dir {
-            out.insert(name);
+            // Lean follows directory links during lookup. Refuse any extensionless link that
+            // could be a root instead of silently omitting it from this scan.
+            None if kind.is_dir() || kind.is_symlink() => Some(name.as_str()),
+            _ => None,
+        };
+        if let Some(root) = root {
+            anyhow::ensure!(
+                !kind.is_symlink(),
+                "module root {} must not be a symbolic link",
+                e.path().display()
+            );
+            out.insert(root.to_string());
         }
     }
     Ok(out)
@@ -749,6 +759,50 @@ mod tests {
             env_at(&tc, vec![merged, unrelated])
                 .check_one_dir_per_root()
                 .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_module_root_entries_are_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let library = t.path().join("lib");
+        let target = t.path().join("modules");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let link = library.join("Example");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = roots_in(&library).unwrap_err().to_string();
+        assert!(
+            err.contains("symbolic link") && err.contains("Example"),
+            "{err}"
+        );
+        std::fs::remove_file(link).unwrap();
+
+        let module = target.join("Example.olean");
+        std::fs::write(&module, b"").unwrap();
+        std::os::unix::fs::symlink(module, library.join("Example.olean")).unwrap();
+        let err = roots_in(&library).unwrap_err().to_string();
+        assert!(
+            err.contains("symbolic link") && err.contains("Example.olean"),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn library_path_and_native_artifact_links_are_allowed() {
+        let t = tempfile::tempdir().unwrap();
+        let library = t.path().join("lib");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::write(library.join("Example.olean"), b"").unwrap();
+        std::fs::write(library.join("libExample.so.1"), b"").unwrap();
+        std::os::unix::fs::symlink("libExample.so.1", library.join("libExample.so")).unwrap();
+        let linked = t.path().join("linked");
+        std::os::unix::fs::symlink(library, &linked).unwrap();
+        assert_eq!(
+            roots_in(&linked).unwrap(),
+            BTreeSet::from(["Example".to_string()])
         );
     }
 

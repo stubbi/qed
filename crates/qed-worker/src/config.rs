@@ -506,6 +506,23 @@ mod tests {
         assert_eq!(loaded.images["environment"], pins[id]);
         assert!(loaded.provides("Example"));
         envs.by_id.remove(id);
+        // Older descriptors list several disjoint library directories in Lake's order.
+        std::fs::create_dir_all(root.join("other-lib/Other"))?;
+        descriptor["lean_path"] = serde_json::json!(["lib", "other-lib"]);
+        std::fs::write(&p, serde_json::to_vec(&descriptor)?)?;
+        envs.load_images_at(temp.path(), &pins)?;
+        let (loaded, _, _) = &envs.by_id[id];
+        assert!(loaded.provides("Example") && loaded.provides("Other"));
+        assert_eq!(
+            loaded.lean_path(&[], &[]),
+            format!(
+                "{}:{}:{}",
+                tc_lib.display(),
+                root.join("lib").display(),
+                root.join("other-lib").display()
+            )
+        );
+        envs.by_id.remove(id);
         descriptor["lean_githash"] = "d".repeat(40).into();
         std::fs::write(&p, serde_json::to_vec(&descriptor)?)?;
         assert!(envs.load_images_at(temp.path(), &pins).is_err());
