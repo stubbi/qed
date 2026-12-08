@@ -1,0 +1,60 @@
+name: Linked library gVisor qualification
+
+on:
+  pull_request:
+    paths:
+      - scripts/bench/linked-project/**
+      - .github/workflows/linked-project.yaml
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linked-project:
+    if: github.repository == 'stubbi/qed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Qualify the signed repacked library under gVisor
+        id: qualification
+        timeout-minutes: 50
+        run: bash scripts/bench/linked-project/hosted-ci.sh
+
+      - name: Summarize qualification evidence
+        if: ${{ always() }}
+        env:
+          QUALIFICATION_OUTCOME: ${{ steps.qualification.outcome }}
+        run: |
+          report="$RUNNER_TEMP/linked-project"
+          mkdir -p "$report"
+          {
+            printf '## Linked library gVisor qualification\n\n'
+            printf 'Hosted Docker runsc, 2 CPU, 10 GiB, no swap; not a Kubernetes image-volume canary.\n\n'
+            if [[ -s "$report/results/qualification.json" ]]; then
+              jq -r '"- Passed: \(.successful)\n- Exact cgroup peak: \(.cgroup_peak_complete)\n- Peak bytes: \(.cgroup.memory_peak_bytes // "n/a")\n- Process wall (s): \(.process.wall_s // "n/a")\n- Workspace unchanged: \(.workspace_unchanged // false)"' "$report/results/qualification.json"
+              printf '\n| Phase | Process wall (s) | Process RSS (KiB) | Exit |\n| --- | ---: | ---: | ---: |\n'
+              jq -r '(.phases // {}) | to_entries[] | "| \(.key) | \(.value.wall_s) | \(.value.rss_kib) | \(.value.exit) |"' "$report/results/qualification.json"
+            else
+              printf 'No completed trial; see the partial evidence.\n'
+            fi
+            printf '\nQualification outcome: %s. Raw evidence: linked-project artifact.\n' "$QUALIFICATION_OUTCOME"
+          } | tee "$report/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: linked-project
+          path: ${{ runner.temp }}/linked-project
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 3
