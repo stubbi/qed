@@ -63,9 +63,40 @@ const COLUMNS: &str =
      m.imports, m.compiled_sha256, m.compiled_bytes, m.verification_id, m.attestation_sha256, m.step,
      m.status, m.visibility, v.result as verification_result, v.finished_at,
      i.batch_id, i.candidate_id as batch_item
-     from module_records m join verifications v on v.id = m.verification_id
+     from matched_modules m join verifications v on v.id = m.verification_id
      left join verification_batch_items i
        on i.candidate_id = v.candidate_id and m.visibility = 'private'";
+
+/// Limit each ownership range before joining the evidence. Otherwise a query for shared inputs
+/// can read every private record of those inputs, even when the caller owns none of them.
+fn lookup_sql(predicate: &str, owner_parameter: u8, order: &str) -> String {
+    format!(
+        "with matched_modules as (
+             (select * from module_records m where {predicate} and m.owner_id is null
+              order by m.created_at {order} limit 1)
+             union all
+             (select * from module_records m where {predicate} and m.owner_id = ${owner_parameter}
+              order by m.created_at {order} limit 1)
+         )
+         select {COLUMNS}
+         order by m.owner_id is not null, m.created_at {order} limit 1"
+    )
+}
+
+fn key_sql() -> String {
+    lookup_sql("m.key = $1", 2, "asc")
+}
+
+fn inputs_sql() -> String {
+    lookup_sql(
+        "m.environment_id = $1 and m.source_sha256 = $2 and m.module = $3
+         and m.imports = $4
+         and ($6::text is null or m.lean_sha256 = $6)
+         and ($7::text is null or m.environment_image = $7)",
+        5,
+        "desc",
+    )
+}
 
 /// The record `lookup` names that `viewer` may see: a public one first, else the viewer's own
 /// private one. `viewer` is the identity of a verification client, or `None` for everyone else.
@@ -76,15 +107,11 @@ pub async fn find(
 ) -> Result<Option<Record>, sqlx::Error> {
     match lookup {
         Lookup::Key(key) => {
-            sqlx::query_as(&format!(
-                "select {COLUMNS}
-                 where m.key = $1 and (m.owner_id is null or m.owner_id = $2)
-                 order by m.owner_id is not null, m.created_at limit 1"
-            ))
-            .bind(key)
-            .bind(viewer)
-            .fetch_optional(pool)
-            .await
+            sqlx::query_as(&key_sql())
+                .bind(key)
+                .bind(viewer)
+                .fetch_optional(pool)
+                .await
         }
         Lookup::Inputs {
             environment,
@@ -94,23 +121,16 @@ pub async fn find(
             lean_sha256,
             environment_image,
         } => {
-            sqlx::query_as(&format!(
-                "select {COLUMNS}
-                 where m.environment_id = $1 and m.source_sha256 = $2 and m.module = $3
-                   and m.imports = $4 and (m.owner_id is null or m.owner_id = $5)
-                   and ($6::text is null or m.lean_sha256 = $6)
-                   and ($7::text is null or m.environment_image = $7)
-                 order by m.owner_id is not null, m.created_at desc limit 1"
-            ))
-            .bind(environment)
-            .bind(source_sha256)
-            .bind(module)
-            .bind(imports)
-            .bind(viewer)
-            .bind(lean_sha256)
-            .bind(environment_image)
-            .fetch_optional(pool)
-            .await
+            sqlx::query_as(&inputs_sql())
+                .bind(environment)
+                .bind(source_sha256)
+                .bind(module)
+                .bind(imports)
+                .bind(viewer)
+                .bind(lean_sha256)
+                .bind(environment_image)
+                .fetch_optional(pool)
+                .await
         }
     }
 }
@@ -535,20 +555,10 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        for sql in [
-            format!(
-                "explain select {COLUMNS} where m.key = $1 and (m.owner_id is null or m.owner_id = $2)
-                 order by m.owner_id is not null, m.created_at limit 1"
-            ),
-            format!(
-                "explain select {COLUMNS}
-                 where m.environment_id = $1 and m.source_sha256 = $2 and m.module = $3
-                   and m.imports = $4 and (m.owner_id is null or m.owner_id = $5)
-                 order by m.owner_id is not null, m.created_at desc limit 1"
-            ),
-        ] {
+        for (is_key, sql) in [(true, key_sql()), (false, inputs_sql())] {
+            let sql = format!("explain {sql}");
             let q = sqlx::query_scalar::<_, String>(&sql);
-            let q = if sql.contains("m.key = $1") {
+            let q = if is_key {
                 q.bind(SRC).bind(None::<Uuid>)
             } else {
                 q.bind(ENV)
@@ -556,12 +566,107 @@ mod tests {
                     .bind("M1")
                     .bind(Vec::<String>::new())
                     .bind(None::<Uuid>)
+                    .bind(None::<String>)
+                    .bind(None::<String>)
             };
             let plan = q.fetch_all(&pool).await.unwrap().join("\n");
             assert!(
                 plan.contains("Index") && !plan.contains("Seq Scan on module_records"),
                 "{plan}"
             );
+        }
+    }
+
+    /// Lookups of common inputs do not scan other clients' records.
+    #[tokio::test]
+    async fn common_module_inputs_use_owner_specific_index_ranges() {
+        let Some(pool) = testdb::pool().await else {
+            eprintln!("DATABASE_URL not set; skipped");
+            return;
+        };
+        let owner = identity(&pool, "requester").await;
+        let vid = verification(&pool, 1, "private", Some(owner)).await;
+        let m = new_module("Statements.Common", OLEAN);
+        assert_eq!(record_one(&pool, vid, &m).await, 1);
+        // Model a common challenge submitted independently by many private clients.
+        // Only the module key, source, owner and the input index are relevant to this plan.
+        sqlx::query(
+            "with owners as (
+                insert into identities (kind, handle, display_name)
+                select 'agent', 'private-' || i, 'Private ' || i
+                from generate_series(1, 20000) i returning id
+             )
+             insert into module_records (key, environment_id, module, source_sha256, lean_sha256,
+                 compiled_sha256, compiled_bytes, verification_id, attestation_sha256, step,
+                 status, visibility, owner_id)
+             select $1, $2, $3, $4, $5, $6, 1, $7, $4,
+                    'build:challenge:Statements.Common', 'kernels_accepted', 'private', id
+             from owners",
+        )
+        .bind(m.inputs.key())
+        .bind(ENV)
+        .bind(&m.inputs.module)
+        .bind(SRC)
+        .bind(LEAN)
+        .bind(OLEAN)
+        .bind(vid)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Other keys prevent a skip scan of the key index from standing in for an inputs index.
+        let public = verification(&pool, 2, "public", None).await;
+        sqlx::query(
+            "insert into module_records (key, environment_id, module, source_sha256, lean_sha256,
+                 compiled_sha256, compiled_bytes, verification_id, attestation_sha256, step,
+                 status, visibility)
+             select encode(sha256(i::text::bytea), 'hex'), $1, 'Other' || i, $2, $2, $2, 1, $3, $2,
+                    'build:challenge:Other', 'kernels_accepted', 'public'
+             from generate_series(1, 20000) i",
+        )
+        .bind(ENV)
+        .bind(SRC)
+        .bind(public)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("analyze module_records")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // This budget measures the scan, not the planner's choice of index name.
+        fn filtered_rows(plan: &Value) -> u64 {
+            match plan {
+                Value::Array(a) => a.iter().map(filtered_rows).sum(),
+                Value::Object(o) => {
+                    o.get("Rows Removed by Filter")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        + o.values().map(filtered_rows).sum::<u64>()
+                }
+                _ => 0,
+            }
+        }
+
+        for viewer in [None, Some(owner)] {
+            let plan: Value = sqlx::query_scalar(&format!(
+                "explain (analyze, buffers, format json) {}",
+                inputs_sql()
+            ))
+            .bind(ENV)
+            .bind(SRC)
+            .bind(&m.inputs.module)
+            .bind(&m.inputs.imports)
+            .bind(viewer)
+            .bind(None::<String>)
+            .bind(None::<String>)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let root = &plan[0]["Plan"];
+            let buffers = root["Shared Hit Blocks"].as_u64().unwrap()
+                + root["Shared Read Blocks"].as_u64().unwrap();
+            assert!(filtered_rows(&plan) < 100 && buffers < 100, "{plan}");
         }
     }
 }

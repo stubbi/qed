@@ -49,14 +49,27 @@ pub struct Progress {
 }
 
 impl Progress {
-    fn expired(&self, now: Instant) -> bool {
-        let last = *self.last.lock().unwrap_or_else(|e| e.into_inner());
-        now.duration_since(last) > self.limits.idle
-            || now.duration_since(self.started) > self.limits.total
+    fn deadline_from(&self, last: Instant) -> Instant {
+        (last + self.limits.idle).min(self.started + self.limits.total)
     }
 
-    fn touch(&self) {
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    fn deadline(&self) -> Instant {
+        self.deadline_from(*self.last.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        now >= self.deadline()
+    }
+
+    /// Do not revive a slot that has already passed its deadline.
+    fn touch(&self) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if now >= self.deadline_from(*last) {
+            return false;
+        }
+        *last = now;
+        true
     }
 }
 
@@ -140,18 +153,28 @@ pub fn bounded(
 ) -> impl Stream<Item = Result<Vec<u8>, std::io::Error>> + Send {
     futures::stream::unfold(Some((inner, progress)), |state| async move {
         let (mut inner, progress) = state?;
-        if progress.expired(Instant::now()) {
+        let timeout = || {
             let e = std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "the download passed its deadline",
             );
-            return Some((Err(e), None));
+            Some((Err(e), None))
+        };
+        let deadline = progress.deadline();
+        if Instant::now() >= deadline {
+            return timeout();
         }
-        match inner.next().await? {
-            Ok(chunk) => {
-                progress.touch();
-                Some((Ok(chunk), Some((inner, progress))))
-            }
+        // A storage read may wait past either deadline. Check again on completion because
+        // timeout_at can deliver a ready result even after its deadline.
+        let Ok(next) = tokio::time::timeout_at(deadline.into(), inner.next()).await else {
+            return timeout();
+        };
+        if progress.expired(Instant::now()) {
+            return timeout();
+        }
+        match next? {
+            Ok(chunk) if progress.touch() => Some((Ok(chunk), Some((inner, progress)))),
+            Ok(_) => timeout(),
             Err(e) => Some((Err(std::io::Error::other(e.to_string())), None)),
         }
     })
@@ -253,6 +276,34 @@ mod tests {
         let e = s.next().await.unwrap().unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
         assert!(s.next().await.is_none());
+    }
+
+    /// A pending storage read is subject to both download deadlines.
+    #[tokio::test]
+    async fn a_pending_storage_read_obeys_the_deadline() {
+        for limits in [
+            limits(30),
+            Limits {
+                idle: Duration::from_secs(60),
+                total: Duration::from_millis(30),
+                ..limits(30)
+            },
+        ] {
+            let d = Downloads::new(limits);
+            let p = d.start("a").unwrap();
+            let slow: BlobStream = Box::pin(futures::stream::once(async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(vec![0; 4])
+            }));
+            let mut stream = Box::pin(bounded(slow, p));
+            let e = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .expect("the read is bounded")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+            assert!(stream.next().await.is_none());
+        }
     }
 
     /// A client that keeps taking chunks, each within the idle limit, is never cut off for being

@@ -34,8 +34,12 @@ create table module_records (
 -- One public record per key (no owner), and one private record per key and owner: the first one
 -- recorded stays. A lookup by key reads this index's rows of that key.
 create unique index module_records_key on module_records (key, owner_id) nulls not distinct;
--- POST /api/v1/modules/find without lean_sha256: the inputs other than the compiler.
-create index module_records_inputs on module_records (environment_id, source_sha256, module);
+-- POST /api/v1/modules/find: look up the inputs within the public or requester's ownership
+-- range, newest first, regardless of how many other clients compiled the same module.
+create index module_records_public_inputs on module_records
+    (environment_id, source_sha256, module, created_at desc) where owner_id is null;
+create index module_records_private_inputs on module_records
+    (owner_id, environment_id, source_sha256, module, created_at desc) where owner_id is not null;
 create index module_records_verification on module_records (verification_id);
 
 -- The worker appends; it never changes or removes a record (0401_access_roles.sql gave it every

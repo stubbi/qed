@@ -215,18 +215,21 @@ A public run looks up as nobody. A private record needs an owner, or it is not w
 
 **Cache stampedes.** Nothing waits for a build another run has under way. Two runs that need the
 same module at once both build it, and the first record stays. The cost is bounded by the number
-of runs at once (`QED_CLASSES`), and a lookup is one index read.
+of runs at once (`QED_CLASSES`), and a lookup reads at most one index range per owner.
 
 **Size and abuse.** A record's compiled module is 1 byte to 64 MiB, its name at most 512 bytes and
-its imports at most 64, each checked in the code and by the table. A key lookup reads one index
-(test `a_lookup_by_key_uses_its_index`). `POST /api/v1/modules/find` counts against the read limit,
+its imports at most 64, each checked in the code and by the table. Key and input lookups read the
+public range and, for a private client, its own range. Each is limited to one record before the
+evidence is joined (tests `a_lookup_by_key_uses_its_index` and
+`common_module_inputs_use_owner_specific_index_ranges`). `POST /api/v1/modules/find` counts against the read limit,
 as reads do. A download streams from the blob store, checked against the SHA-256 as it goes, with at
 most two chunks held ahead of the client (test `a_download_streams_with_bounded_memory`). Each chunk
 of an object in the bucket is a ranged read of at most 256 KiB, made when the client asks for it, so
 no storage request waits on a slow client. A download is never compressed and `HEAD` reads nothing.
 A web process sends at most 16 at once, and a download that goes 60 seconds without its client
 taking a chunk, or runs for 15 minutes, gives up its place at once and ends with an error when next
-read (test `downloads_are_bounded_and_a_stalled_one_frees_its_slot`). One client, an IPv4 address or
+read (test `downloads_are_bounded_and_a_stalled_one_frees_its_slot`). A pending storage read
+ends at the earlier deadline too (test `a_pending_storage_read_obeys_the_deadline`). One client, an IPv4 address or
 an IPv6 /64, has at most 2 open, stalled ones included, until their bodies are dropped (test
 `one_client_cannot_fill_the_stalled_bound`). The site closes a connection whose client takes
 nothing of a response for 60 seconds, as nginx's `send_timeout` does, which drops the body (tests

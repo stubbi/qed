@@ -12,7 +12,8 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
   of ADR 0023. The bytes are in the blob store under `compiled_sha256`. `status` is
   `kernels_accepted` or `unchecked`: what the run's kernels did, nothing about axioms or `sorry`.
   One public record per key and one private record per key and owner (unique `(key, owner_id) nulls
-  not distinct`); indexes on the inputs and on `verification_id`. Writer: worker, insert only,
+  not distinct`); separate public and private indexes on the inputs, with the private index
+  beginning at `owner_id`, and an index on `verification_id`. Writer: worker, insert only,
   after the transaction that records the verification. The site reads it.
 - A pair's `build:challenge:<M>` step has new outputs: `module_key` (its key), and, when the run
   used a record instead of building, `reused_from` (the earlier attestation's SHA-256) and
