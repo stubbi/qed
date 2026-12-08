@@ -1263,6 +1263,7 @@ fn a_challenge_kernel_rejection_decides_the_project() {
                 k.name = "test-challenge-kernel".into();
                 k.counts = true;
                 k.input = input;
+                k.shared_module_imports = input == KernelInput::Module;
                 let placeholder = if input == KernelInput::Fresh {
                     "{root}"
                 } else {

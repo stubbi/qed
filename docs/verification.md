@@ -546,14 +546,16 @@ v4.33 and v4.36. A kernel that accepts a foreign export may still be wrong about
   builds, `qed-leanchecker` and `qed-lean4lean`, which find the modules a name covers from that
   name's own file and directory instead of listing and resolving every file of the search path
   (ADR 0022). Under runsc, dropping the listing took a replay of one Mathlib module from 28.8 s to
-  2.3 s for `leanchecker` and from 24.6 s to 2.0 s for lean4lean. Each kernel step is one process
-  given every run module. It reads each compiled file once and replays the modules one after
-  another, each against the environment of its own import closure, which `finalizeImport` builds
+  2.3 s for `leanchecker` and from 24.6 s to 2.0 s for lean4lean. Where the verifier descriptor
+  declares `shared_module_imports`, the kernel step is one process given every run module.
+  It shares imported files and replays the modules one after another, each against the
+  environment of its own import closure, which `finalizeImport` builds
   from exactly the modules a process of its own would list, in its order (ADR 0026). The image build
   compares the verdicts with those of upstream's programs run once per module, on chains, a diamond,
   unconnected modules, name clashes and forged modules, each in both orders
-  (`deploy/lean/replay/same-verdicts.sh`). A kernel command that names `{module}`, one module per
-  process, is refused.
+  (`deploy/lean/replay/same-verdicts.sh`). A capable descriptor names `{modules}` in the
+  command; an older descriptor names `{module}`, and its binary runs one process per module.
+  This lets the worker and verifier images roll out in either order.
   Under runsc, six modules that import `Lean.Meta` took 8.0 s instead of 34.3 s for `leanchecker`
   and 5.7 s instead of 31.7 s for lean4lean (`scripts/bench/kernel-replay`).
 - **Advisory:** the five v4.36 export kernels that start, and `lake comparator` from v4.36. It

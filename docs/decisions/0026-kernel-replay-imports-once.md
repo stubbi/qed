@@ -32,12 +32,17 @@ for `leanchecker` and 4 to 6 s for lean4lean, against about 2 minutes each insid
 
 ## Decision
 
-1. **One process for all of a run's modules.** Both counted kernels get every run module in one
-   process: `qed-leanchecker M1 … Mn`, `qed-lean4lean M1 … Mn` (`{modules}` in the profile,
-   `Environment::library_profile`). The environment replay passes its roots the same way. A
-   command that names `{module}`, one module per process, is refused where an environment is
-   loaded and where a step builds its command (`KernelSpec::check_placeholders`); a module
-   kernel's command names `{modules}` once.
+1. **One process for all of a run's modules on a binary that supports it.** The verifier image's
+   core descriptor marks each capable binary with `shared_module_imports: true`. In its library
+   profile the kernel gets every run module in one process: `qed-leanchecker M1 … Mn`,
+   `qed-lean4lean M1 … Mn` (`{modules}` in `Environment::library_profile`). The environment
+   replay passes its roots the same way. The worker and verifier images are released
+   independently. If the mounted descriptor has no capability, the worker continues to give the
+   older binary one process per module (`{module}`, ADR 0021). An older worker ignores the new
+   capability and continues to give the newer binary one module at a time. Both orders of rollout
+   work. A module kernel's command must name the placeholder for its capability once, and
+   neither form can appear in an export or fresh kernel's command
+   (`KernelSpec::check_placeholders`).
 2. **One import, an environment per module.** The programs replay the modules one after another.
    For each module, `QedModules.Imports.state` (deploy/lean/replay/QedModules.lean) runs Lean's
    `importModulesCore` on top of every module the process has read already, so only files new to
@@ -124,12 +129,15 @@ every module into that one environment. The questions it raises, and the answers
   lean4lean still refuses a module with none that does not declare the quotient (case `QedP0`). A
   module file that is missing or unreadable still fails the step.
 
-No case was found in which the shared import gives a module another environment, so there is no
-fallback to a process per module. What changes:
+No case was found in which the shared import gives a module another environment. The current
+shared replay does not fall back to a process per module on a resource fault. What changes:
 
-- **Memory.** A process keeps every file it read. A pair's solution imports its challenge modules,
-  so the union of the closures is the solution's closure; a project's root module imports the rest.
-  Two run modules with large disjoint closures would hold both.
+- **Memory.** A process keeps every file it read. If a pair's solution imports all its challenge
+  modules, the union of their import closures is the solution's closure. That is not a requirement
+  for a pair, and same-name comparator modules are evaluated separately. A project need not
+  have a root that imports every module, including fetched packages. Modules with disjoint
+  closures retain the union of those closures, as well as the data of every replayed module.
+  Their peak memory can exceed that of the largest process in a legacy module replay.
 - **A run module that another run module imports** is read twice, once to replay it and once as an
   import, the second time into memory. lean4lean frees no module data in this mode: the shared
   import keeps the import names of the module that named them, which live in that module's data.
@@ -182,21 +190,52 @@ python3 scripts/bench/kernel-replay/measure.py --toolchain /opt/lean/v4.33.1 \
 ```
 
 Formal Conjectures was not measured with this change. Its library image (2.8 GB compressed, about
-5 GB of compiled modules) did not fit the disk budget of the machine the change was made on. ADR 0021 measured one process of the pair
-`mo-327780` at 5.3 GiB. One process now holds the union of the run modules' closures, which for a
-pair is the solution's closure, so the step should stay near that peak, under `QED_STEP_MEMORY`
-(10 GiB). That, and the wall time of `mo-327780` and the 8-module Erdős 142 pair natively with the
-library image on 2 CPU, are measured before the image with this change serves runs.
+5 GB of compiled modules) did not fit the disk budget of the machine the change was made on.
+ADR 0021 measured one process of the pair `mo-327780` at 5.3 GiB. The hypothesis for these pairs
+is that the shared import will stay near that peak, under production's `QED_STEP_MEMORY`
+(10 GiB). Run both kernels on `mo-327780` and the 8-module Erdős 142 pair natively with the
+library image on 2 CPU and under the actual gVisor step limits. Record before and after wall
+time, peak RSS and the step's peak cgroup memory for each. A measurement that exceeds the
+step limit is a failed qualification. The production measurements and the bounded-memory
+qualification below are required before merging: normal image publication from main
+automatically sends the verifier to the deployment repository.
+
+### Open: bounded memory for independent closures
+
+The previous command never retained the memory of more than one module replay at a time.
+A list of target names is not enough to tell how much memory the shared import will retain,
+and parsing untrusted compiled modules on the worker is outside the trust boundary.
+Before enabling shared replay for general runs, qualify an ordinary workload with independent
+import closures in the actual sandbox. Preserve the legacy behavior for inputs whose individual
+module replays fit but whose combined replay would exhaust memory.
+
+One possible design is a bounded retry on a resource fault. Run the whole kernel step again,
+one process per module, with the same binary, module list, sealed files and read-only mounts.
+No previous replay's partial success satisfies a check. A kernel rejection is final; a resource
+fault is not a verdict of rejection. The fallback must record both attempts, enforce the step's
+time and memory budgets, and record success only when the complete second attempt succeeds.
+The step graph and runtime retry handling of ADR 0024 need to account for this second attempt.
+A preflight grouping strategy is another option, but must establish the bound inside the
+sandbox without trusting a declaration of dependencies by the submitted build.
+
+Acceptance tests use ordinary compiled modules with overlapping and disjoint dependencies.
+Compare both kernels' verdicts and replay coverage with a process per module. Include a
+bounded-memory run where the complete shared replay does not fit but each individual replay
+does; the complete second attempt must pass without dropping a module. Include one where
+the second attempt also exceeds its limit; the step must stay a fault. Record resource usage
+under the production limits. Exercise both the legacy and capable descriptors, with the
+step executor's sequential and concurrent settings.
 
 ## Consequences
 
-- A counted kernel step in a library environment costs one import of the run's closure, a
-  `finalizeImport` per module, and the replay of the run's own declarations. ADR 0021's limit of
-  about 80 modules for a project within the 30-minute step goes with the per-module import.
-- Peak memory stays that of the largest single import when one run module imports the others.
-- The environment replay passes all roots to one process per kernel. Each root's modules are
-  replayed one after another with one import, where upstream replayed them in tasks that read the
-  closure again for each module.
+- A shared counted kernel step in a library environment costs one import of the run's closure,
+  a `finalizeImport` per module, and the replay of the run's own declarations. Removing the
+  per-module import reduces one of the costs behind ADR 0021's estimate of about 80 modules
+  within the 30-minute step. The new limit has not been measured.
+- When one run module imports the others, the import closure stays bounded by that module's
+  closure. The other target module data also stays resident, so peak memory must be measured.
+- On a capable binary the environment replay passes all roots to one process per kernel. Each
+  root's modules are replayed one after another with shared imports.
 - The core environment's `fresh` kernels run the same binaries with `--fresh`, whose path this
   change leaves as it was. Its attestations name the new binaries and `from`.
 - The image build runs `same-verdicts.sh` twice, about 30 s each on 2 vCPU.

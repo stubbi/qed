@@ -1299,14 +1299,30 @@ async fn kernels(
     }
 }
 
-/// A module kernel's command: one process given every module. QED's builds of `leanchecker` and
-/// lean4lean import the modules' imports once and replay each module, one after another, against
-/// the import state a process of its own would build (`QedModules.Imports`, ADR 0026). A process
-/// per module imported the library again for each one, 25 to 30 s each under gVisor. A command
-/// that does not name `{modules}` once, or names the retired `{module}`, is refused: it would replay
-/// the wrong thing.
+/// The module kernel's command. An ADR 0026 binary imports dependencies once for all the modules;
+/// the descriptor of an older binary omits that capability, so it gets one process per module
+/// (ADR 0021). The worker and verifier images can roll out independently.
 fn module_commands(k: &KernelSpec, modules: &[String]) -> anyhow::Result<Vec<String>> {
     k.check_placeholders()?;
+    if !k.shared_module_imports {
+        return Ok(kernel_commands(
+            modules
+                .iter()
+                .map(|m| {
+                    k.argv
+                        .iter()
+                        .map(|a| {
+                            if a == crate::env::MODULE {
+                                m.clone()
+                            } else {
+                                a.clone()
+                            }
+                        })
+                        .collect()
+                })
+                .collect(),
+        ));
+    }
     Ok(k.argv
         .iter()
         .flat_map(|a| {
@@ -3623,10 +3639,11 @@ mod tests {
     /// code: it fails when any module does not pass.
     #[test]
     fn a_module_kernel_replays_every_module_in_one_process() {
-        let kernel = |argv: &[&str]| KernelSpec {
+        let kernel = |argv: &[&str], shared_module_imports| KernelSpec {
             name: "test-module-kernel".into(),
             input: KernelInput::Module,
             argv: argv.iter().map(|a| a.to_string()).collect(),
+            shared_module_imports,
             from: "test".into(),
             version: "0".into(),
             counts: true,
@@ -3636,15 +3653,18 @@ mod tests {
             family: None,
             own: false,
         };
-        let k = kernel(&[
-            "/bin/sh",
-            "-c",
-            "test \"$1\" = --flag && shift && test \"$*\" = \"$EXPECT\" && \
+        let k = kernel(
+            &[
+                "/bin/sh",
+                "-c",
+                "test \"$1\" = --flag && shift && test \"$*\" = \"$EXPECT\" && \
              for m do test \"$m\" != Bad || exit 1; done",
-            "kernel",
-            "--flag",
-            "{modules}",
-        ]);
+                "kernel",
+                "--flag",
+                "{modules}",
+            ],
+            true,
+        );
         let modules = |m: &[&str]| m.iter().map(|m| m.to_string()).collect::<Vec<_>>();
         assert_eq!(
             module_commands(&k, &modules(&["One", "QedSubmission"])).unwrap(),
@@ -3663,15 +3683,38 @@ mod tests {
                 .unwrap();
             assert_eq!(status.code(), Some(expected), "{run:?}");
         }
-        // One module per process was `{module}`; a command that still names it would hand the
-        // kernel the text `{module}`. A command without `{modules}` would replay nothing given.
+        // A legacy binary receives one argument per invocation and the shell loop stops on a
+        // failing module. Both descriptor forms work without depending on image rollout order.
+        let legacy = kernel(
+            &[
+                "/bin/sh",
+                "-c",
+                "test \"$#\" = 1 && test \"$1\" != Bad",
+                "kernel",
+                "{module}",
+            ],
+            false,
+        );
+        for (run, expected) in [
+            (vec!["One"], 0),
+            (vec!["One", "Two", "QedSubmission"], 0),
+            (vec!["One", "Bad", "QedSubmission"], 1),
+        ] {
+            let argv = module_commands(&legacy, &modules(&run)).unwrap();
+            let status = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(expected), "{run:?}");
+        }
+        // A command cannot use a placeholder inconsistent with its declared capability.
         for argv in [
             &["/bin/kernel", "{module}"][..],
             &["/bin/kernel", "{modules}", "{module}"],
             &["/bin/kernel"],
             &["/bin/kernel", "{modules}", "{modules}"],
         ] {
-            let e = module_commands(&kernel(argv), &modules(&["One"])).unwrap_err();
+            let e = module_commands(&kernel(argv, true), &modules(&["One"])).unwrap_err();
             assert!(e.to_string().contains("{modules}"), "{argv:?}: {e}");
         }
     }
@@ -3827,6 +3870,7 @@ mod tests {
             name: "nanoda".into(),
             input: KernelInput::Export,
             argv: vec!["nanoda_bin".into(), "{config}".into()],
+            shared_module_imports: false,
             from: "leanprover/lean4:v4.36.0".into(),
             version: "0.4.17".into(),
             counts: true,
