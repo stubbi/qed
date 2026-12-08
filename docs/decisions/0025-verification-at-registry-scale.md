@@ -4,7 +4,8 @@ Status: proposed, 7 Dec 2026. Builds on ADR 0018 (warm capacity), ADR 0021 (libr
 replay the run's modules), ADR 0023 (module records reused by pair runs, branch
 `feat/reusable-modules`, #168) and ADR 0024 (a run's steps as a graph, branch `perf/parallel-steps`,
 #169). Sets targets for the time and cost of a verification, and the order of the work that
-follows #167, #168 and #169.
+follows #167, #168 and #169. ADRs 0028, 0030 and 0031 (#172, #179 and #180) define package identity,
+checks, bounded resolution and delivery. #175 orders that work.
 
 ## Context
 
@@ -43,23 +44,24 @@ known about it:
 - **gVisor.** #163 measured one `build:challenge` at 56 to 64 s in the cluster against 18 to 23 s
   outside it, about three times native. ADR 0024's model takes 1.5 times.
 
-How these split inside a production step is not recorded. Under the Kubernetes executor a step's
-record has its wall time, which includes the wait for its pod (`crates/qed-worker/src/kube/cluster.rs`,
-`outcome_of`), and leaves CPU time and peak memory at zero.
+At the time of this measurement, their split inside a production step was unrecorded. The
+Kubernetes executor's wall time included the wait for its pod (`crates/qed-worker/src/kube/cluster.rs`,
+`outcome_of`). Its legacy CPU and peak memory fields were zero, not measurements.
 
-**Capacity.** The QED Lean pool autoscales from one to four cpx52 nodes, at most 48 vCPU and
-4 × 22.3 GiB. The `qed-verify` quota holds 16 pods, 24 CPU and 80 GiB. Since stubbi/cloud#294
-the worker runs up to eight runs, and each step requests 10 GiB. Beside the warm DaemonSets' pods,
-the memory quota holds seven such steps (ADR 0024). The v4.36 export kernels peaked at 156 to
-369 MiB natively on a 96 MB export. With ADR 0024's settings (six steps of a run at once), the
+**Capacity at that measurement.** The QED Lean pool autoscales from one to four cpx52 nodes,
+at most 48 vCPU and 4 × 22.3 GiB. The `qed-verify` quota holds 16 pods, 24 CPU and 80 GiB.
+Since stubbi/cloud#294 the worker runs up to eight runs, and each step requests 10 GiB. Beside
+the warm DaemonSets' pods, the memory quota holds seven such steps (ADR 0024). The v4.36 export
+kernels peaked at 156 to 369 MiB natively on a 96 MB export. With ADR 0024's settings (six steps of a run at once), the
 16-pod quota holds one run, and 26 pods would hold three.
 
 **A model for planning.** Take 100 million accounts, and 1% of them submitting one proof a day:
 1 million proofs a day, 11.6 a second on average. Plan for ten times that at peak, 116 a second. At
 552 s of one reserved CPU a proof, the average alone needs about 6,400 CPUs. At 30 CPU seconds a
 proof it needs about 350, and 3,500 at peak. The cost of a proof has to come down by an order of
-magnitude before more nodes make sense. These numbers are assumptions to plan with. The budgets
-below are what QED measures.
+magnitude before more nodes make sense. These numbers are assumptions to plan with. They do not
+authorize more nodes. Stay within the approved cluster and cost ceiling; the budgets below are
+what QED measures.
 
 ## Decision
 
@@ -70,21 +72,26 @@ command's own wall time. It reads them from the pod's status and its own clock, 
 the step's record in the attestation. This changes `kube/cluster.rs`, which #167 and #169 also
 change, so it follows them.
 
-A step's CPU time and peak memory come from the cluster's container metrics, which VictoriaMetrics
-already scrapes, joined by the pod's name. They never come from the step. A stats file the
-measuring shim (`qed-verify measure`) wrote inside the pod would be the step's own claim, since the
-step can create the file first. The worker exports the wait for a log entry (decision 5) as a
-metric of its own, since it happens after the attestation is sealed.
+Where a trusted sample exists, a step's CPU time and peak memory come from the cluster's container
+metrics, which VictoriaMetrics already scrapes. Match the sample to the exact Pod UID and its
+attempt, not just a name. Leave an unavailable sample null. They never come from the step. A
+stats file the measuring shim (`qed-verify measure`) wrote inside the pod would be the step's
+own claim, since the step can create the file first. The worker exports the wait for a log entry
+(decision 5) as a metric of its own, since it happens after the attestation is sealed.
 
 A scheduled production check then reads the last day's attestations and metrics and reports these
 budgets, first as reports and as failures once a week of runs meets them:
 
 | Request | Budget |
 | --- | --- |
-| A request answered from an earlier run (decision 3) | under 1 s |
-| A pair in a library environment | p50 under 120 s and p95 under 240 s from submission to sealed result |
-| A standalone file that imports the library | p50 under 60 s |
+| A fully resolved, authorized request answered from an earlier run (decision 3) | under 1 s |
+| A pair with its exact closure already admitted | p50 under 120 s and p95 under 240 s from submission to sealed result |
+| A standalone file with its exact closure already admitted | p50 under 60 s |
 | A step's time outside its command | under 10% of the step |
+
+Measure the end-to-end time of unresolved requests too. Report resolution, dependency work,
+checks, admission, mount readiness, verification and log wait separately. A request held for a
+new dependency is still waiting for an answer. Do not count a pending receipt as a completed run.
 
 In ADR 0024's graph the native critical path of a pair is about 96 s, so the pair's p50 leaves
 about 24 s for everything outside the commands. A standalone file's native work is about 46 s:
@@ -95,7 +102,9 @@ more. A pair cannot cost less than that without reuse (decision 3).
 ### 2. Measure the library's reads before changing the nodes
 
 Decision 1 shows whether a step waits for reads: its wall time far above its CPU time. If build
-and export steps do, the next change keeps each admitted library in the Lean nodes' page cache.
+and export steps do, measure reuse of the admitted closure on the existing Lean nodes before
+changing capacity. ADR 0031 delivers reusable package layers, so measure actual pulls, unpacked
+bytes and warm paths across closures as well as page cache. Do not warm every closure.
 Two facts bound that change. Page cache is charged to the memory cgroup of the process that reads
 it. So `qed-library-warm` at its 64Mi limit keeps about 64 MiB cached. A limit large enough for
 5 GB counts against the `qed-verify` quota, which the steps fill. On the other hand, pages a
@@ -104,50 +113,153 @@ help on a new node. The measurement decides between these. The runsc settings #1
 the library's image volume (directfs, `overlay2`, file access mode for mounts) are measured in the
 same window, one at a time.
 
-### 3. A result is reused by its run key
+### 3. A request is accepted before its verification identity is known
 
-ADR 0023 reuses compiled challenge modules. This decision reuses whole results.
+ADR 0023 reuses compiled challenge modules. This decision reuses whole sealed results, after
+ADR 0028's package records and ADR 0031's pinned closure resolution and delivery. Mathlib, Formal
+Conjectures and every other Lean package use the same records and rules. No package is added by
+name or assumed present. The existing source-built library image is a bridge for its exact
+admitted inputs only; it cannot resolve a new arbitrary closure.
 
-1. **The run key.** The SHA-256 of the RFC 8785 canonical JSON of:
-   - the spec the run checked (`spec.json`, `crates/qed-verify/src/spec.rs`) without its
-     provenance fields (`source`, `external_id`, `origin`). Each source file keeps its module and
-     its place in the list, and its text is replaced by the text's SHA-256. For a pair that keeps
-     `target`, `target_module`, `candidates`, `style` and `theorem_names`, some of which the
-     attestation's subject does not hold. For a project it keeps the repository, the full commit
-     and the path, which fix what the checkout holds, and the comparator configurations. For a
-     native revision it keeps the revision;
-   - the attestation's whole environment record (`environment`), its `tools` and `verifier`
-     included. `verifier` names the binary that ran the pipeline: in production that is the
-     worker's, which can be released without a new verifier image. The record also names the
-     verifier image and the library image by digest, and a library rebuilt at the same revisions
-     changes the digest while the environment id stays (ADR 0023);
-   - `evidence.reference_sha256`, the toolchain's reference table;
-   - once #158 lands, the environment replay record that the run names.
+**Receipt idempotency.** A request has a receipt identity as soon as QED accepts its bounded
+payload. A client may supply an idempotency key, scoped to its authenticated owner. Bind it to
+the SHA-256 of the RFC 8785 canonical `qed.verification-request/v1` payload, including the input
+bytes or their hashes, requested source and dependency references, toolchain, requested visibility,
+provenance and `fresh`. A retry of the same key and payload returns the same request resource
+and its current state. The
+same key with a different payload is a conflict (`409`). Without a key the server creates a new receipt.
+A new receipt can request a fresh run; retrying that receipt does not queue another. A receipt
+key is not a verdict key, a build identity or proof that dependencies are present. Return the
+receipt while resolution or dependency work remains.
 
-   Every input the pipeline reads to decide a verdict is in the key, and so is the replay that
-   decides a listing. A field that changes the key and not the verdict only costs a miss. A test
-   fails when `spec.rs` or the environment record gains a field that the key leaves out. A lookup
-   needs no fetch: everything in the key is known when the request arrives.
-2. **Which run answers.** The latest sealed QED run (`runner: qed`) with that key whose result is
-   `pass` or `fail`. A run that faulted never answers. The response names it as `reused_from`,
-   with its verification, attestation and date. No job is queued.
-3. **Who sees which run.** A public run answers every request. A private run answers only its
-   owner. For anyone else a private run is a miss, and the request queues as usual, so the time of
-   an answer says nothing about what another owner submitted.
-4. **When a run is fresh.** Re-verification sweeps never reuse a run. A client may ask for a fresh
-   run (`fresh: true`), which counts against its quota.
+**Resolution and pending work.** The resolver pins the source tree, package subdirectories,
+repository commits, exact toolchain and build profile manifests and every transitive dependency
+edge under ADRs 0028 and 0031. It does not run a lakefile in the worker. Bounded, isolated
+resolution and fetch Jobs use ADR 0030's network and credential boundaries. Build and replay
+steps fetch no dependencies and have no credentials. A missing or unsupported
+input gives a recorded state and reason, never a substituted package or a privileged fallback.
+Unknown but resolvable packages queue the missing builds in dependency order. A toolchain whose
+checker profile or toolchain records are not yet qualified remains pending or unsupported.
+Cycles, conflicting pins, duplicate module roots and path escapes are resolution errors under
+ADR 0031. Admission is automatic under its signed, fail-closed policy, with no per-digest GitOps
+approval or manual verdict.
 
-Module records for project runs and native revisions are not decided here. Both build every
-module with one `lake build` that can read the whole checkout or the generated project, so
-ADR 0023's key, which names one statement file and the modules sealed before it, does not cover
-them.
+| Request state | What remains |
+| --- | --- |
+| `pending_resolution` | Resolve references to immutable source, toolchain and dependency pins. |
+| `pending_dependencies`, phase `build` | Build the missing package keys and seal their exact output manifests. |
+| `pending_dependencies`, phase `check` | Record the current checks and required replay records on those bytes. |
+| `pending_dependencies`, phase `admit` | Qualify and admit the exact signed closure delivery for the intended platform and runtime. |
+| `pending_dependencies`, phase `mount` | Secure an eligible delivery route for the exact admitted read-only view. A step later records and checks its actual mount. |
+| `queued` | The resolved lookup has no reusable result (or a fresh run was requested). All required checks, entitlement and admission are known. A verify job is eligible to wait for room. |
+| `running` | Verify the sealed inputs under the required checker policy, binding each step to its actual admitted mount. |
+| `finished` | The sealed result or a named reused run. |
+| `blocked`, `unsupported` | The receipt cannot proceed, with a reason and next step. It has no verification verdict. |
 
-**The environment replay record.** ADR 0021 lists nothing from a library environment until QED
-records a passing replay of the library with the run's kernel profile. `qed-verify env-replay`
-and `qed-worker record-env-replay` exist. They cannot yet replay a library image, check its
-modules, bind the record to the image digest and profile, or split Mathlib by module root
-(#158). Once they can, the worker replays each admitted library, and each run's attestation names
-the passing replay, so that the library's results can be listed.
+The phases expose a bounded summary of missing dependencies and their status within the
+requester's visibility scope. A failed build, unresolvable package or unsupported private route
+stays blocked with a reason and next step. A pending or rejected check is never acceptance.
+An admitted whole package may contain a recorded rejected module. ADR 0028 requires current
+acceptance of every module of the run's actual import closure before listing.
+Only a ready verification consumes a user verify slot, lease or PVC. Recheck current admission
+and entitlement before leasing it and before accepting a step's read-back and result. The
+dependency worker uses ADR 0030's durable, fair gate: background work uses spare capacity, and
+demanded dependency work gets a bounded turn even while ready user runs wait. The existing
+approved resources bound both kinds of work. If those bounds cannot meet a target, report it or
+hold the route. No new infrastructure purchase follows from accepting a request.
+
+**Bounded batches.** ADR 0031 proposes initial per-request limits of 256 distinct packages,
+depth 32, 4,096 edges, 16 MiB graph metadata, 512 fetch allocations and 30 minutes of active
+resolution. The 100-input batch limit alone does not bound dependency expansion. For the first
+qualification, cap the aggregate graph of a batch at 1,024 distinct package identities, 16,384 edges,
+64 MiB metadata, 2,048 fetch allocations and 120 minutes of active resolution summed over its
+Jobs, while each member still has its own limits. Enforce finite per-owner concurrent receipts,
+graphs, build hours and queued dependency work before expansion. These are pilot policy bounds,
+not measured capacity.
+Count receipts, graph metadata and requested dependencies against the caller's quotas regardless
+of reuse. Within an authorized scope, one exact build key shares one pending build; that saving
+cannot bypass the batch or owner limits. On exhaustion record the limit and stop expansion,
+without dropping a dependency or queuing an incomplete verification.
+
+**Resolved verification key.** After resolution, form a separate SHA-256 of RFC 8785 canonical
+`qed.verification-key/v1` JSON. It binds:
+
+- the exact normalized spec the run will check (`spec.json`, `crates/qed-verify/src/spec.rs`),
+  excluding provenance fields only (`source`, `external_id`, `origin`). Preserve each source file's
+  module, path, place in the list and text SHA-256. For a pair keep `target`, `target_module`,
+  `candidates`, `style` and `theorem_names`. For a project keep the repository, full commit,
+  canonical path, checked-out source tree and file digests, and comparator configurations. For a
+  native revision keep the complete pinned/generated inputs, not a revision label alone;
+- the SHA-256 of the exact signed closure manifest (`qed.closure/v1`, ADR 0031), including the full
+  toolchain manifest (`qed.toolchain-manifest/v1`) and build profile
+  (`qed.package-build-profile/v1`) digests, platform, ordered selected package manifest digests,
+  dependency edges, module roots and file hashes. ADR 0028 separates package build keys
+  (`qed.package-build/v2`) and output manifests (`qed.package-version/v2`). Two byte-distinct
+  builds of an input key are distinct choices. Pin the eligible manifest selected by the recorded
+  policy; retries and adoption use that choice. Bind the signed delivery and admission record
+  digests (`qed.library-admission/v1`), including the concrete OCI leaf, config, ordered layers,
+  expected file listing and runtime/layout fingerprint. Do not substitute a platform, a new
+  build or a tag;
+- the complete checker policy and attestation environment record: verifier binaries and images
+  by digest, toolchain, kernel binaries, arguments, counted/advisory policy, comparator and axiom
+  policy, and the selected replay policy, including its allowed modes and fallback rules. The
+  worker's verifier binary can change without the step image changing. Include both. Actual
+  replay attempts and modes are recorded in the attestation; a result outside the selected
+  policy cannot answer a request. The bridge for an old library uses its exact image, file and
+  tool identities and current required replay evidence;
+- `evidence.reference_sha256` and the exact required sealed module-check, package replay and
+  listing-check record identities under the current profile (ADR 0028), including exact import
+  view mode and module part coverage. Bind the selected immutable check records and the
+  admission policy version. Use the closure's required records
+  conservatively if the final import subset is not known before the build. A changed relevant
+  check, reference table, policy, dependency, delivery or file digest is a different identity.
+
+Version the key schema when the inputs change. Test that a new input-bearing spec or environment
+field cannot be silently omitted. An exact supplied closure may be resolved at receipt if all
+records and current admissions already exist. The key is looked up only within the authorized
+visibility and entitlement scope; digest possession is not authorization. Otherwise resolution
+and dependency work precede the lookup. Do not claim a cache hit, reuse an earlier verdict or
+promise a fast answer before the exact key and its current authorizations, checks and admissions
+are known. A valid signed record that was later revoked is historical evidence, not authority
+to run or reuse new results.
+
+**Which run answers.** Use the latest sealed QED run (`runner: qed`) with the exact resolved key
+and authorized visibility, whose result is `pass` or `fail`. A fault never answers. The response
+names the original verification, attestation and date as `reused_from`; no new verdict is made.
+The same scope may coalesce identical non-fresh pending verification work after the exact identity
+is known. Sweeps and new `fresh: true` receipts never reuse or coalesce a verification and count
+against quota. They may still share eligible dependency builds. The receipt's own idempotent retry
+returns that receipt.
+
+**Visibility.** The request, resolved-key lookup and dependency deduplication carry their
+visibility and entitlement scope. Public reuse requires explicit public visibility and rights to
+redistribute the input, the closure, every transitive package and its artifacts and the result.
+A fetchable repository or a digest is not evidence of such rights. A private request may use an
+independently public admitted closure without publishing its submission, association or result.
+Private full-result and graph lookups remain owner- and entitlement-scoped. An unauthorized
+private hit follows the same lookup and response path as a miss, without an existence or timing
+hint, including lookup by digest. Never query another owner's private cache as part of that path.
+ADR 0031's initial delivery route is public; a private or nonredistributable closure waits or is
+unsupported until its separate private delivery route is qualified. This does not exclude an
+ordinary public package because of its name.
+
+Module records for project runs and native revisions are not decided here. Both can build many
+modules while reading the whole checkout or generated project, so ADR 0023's narrow per-file key
+is insufficient. Whole-result reuse needs the resolved identity above even when no per-module
+reuse is available.
+
+**Acceptance.** Repeat a receipt before and after resolution and show that it returns the same
+resource. Reject a different payload under the same receipt key. A new fresh receipt must run
+again, while an idempotent retry of it must not. Resolve two projects with an
+ordinary shared package and different transitive pins, and build the common eligible package
+once. Show separate keys for changed toolchain artifacts, build profile, source path, selected
+byte-distinct manifests, checker policy, module import-view mode and part coverage, reference
+and replay records; pin the first selected manifest during retries and adoption. Hold a request
+with an unresolved dependency, pending check, unadmitted delivery or expired admission; none
+may claim a cache hit or lease a verifier. Exhaust a batch graph limit without a verification
+slot being used. Verify that public or other-owner lookup cannot distinguish a private digest
+from a missing one. Assert that the API, MCP, Lake client and worker consume the same signed
+closure and file digests. An old attestation remains immutable; it cannot be used to satisfy a changed or revoked identity.
 
 ### 4. What a warm path must keep
 
@@ -164,8 +276,9 @@ Whatever adapter is proposed has its own ADR and keeps these rules:
 - the same network, runtime and admission constraints as a step pod, and the `qed-verify` quota
   for every sandbox, ready or busy (ADR 0018, decisions 2 and 4);
 - files move in and out under gVisor, as `collect` Jobs do, never through a process on the node;
-- a sandbox holds only QED's pinned images and the environment's library image before its step,
-  with no run data and no credential.
+- a sandbox holds only QED's pinned images and the exact admitted library delivery before its
+  step, with no run data and no credential. ADR 0031 defines the package-layer delivery's
+  qualification. A warm sandbox is a separate decision.
 
 Its gate is ADR 0018's qualification: start time and memory measured on a Lean node, the attack
 corpus through it, verdicts equal to the cold path's on the same inputs, and the sandbox baseline
@@ -180,6 +293,8 @@ run's own modules.
 the recording transaction commits, after it has written the run's theorem rows. One recording waits
 for the one before it, however many workers run.
 
+For public recordings:
+
 - The recording transaction inserts a pending entry, the verification id and its attestation's
   SHA-256, in the same transaction as the verdict.
 - One appender, a loop of the worker under its own advisory lock, finds the pending entries that
@@ -190,28 +305,42 @@ for the one before it, however many workers run.
 - A verification is listed, and shown as logged, once its log entry exists.
 - `verify-log` also fails when a verification has no log entry an hour after it was recorded.
 
-The log keeps every recorded verification: decision 5 moves the moment an entry gets its place.
+The public log keeps every public recorded verification: decision 5 moves the moment an entry
+gets its place. No new private evidence route is decided here. That route needs a separate
+reviewed design under ADR 0031; no private manifest or association enters the public log.
 A Merkle tree log with tiles replaces the chain when appends outgrow one appender, or when clients
 need an inclusion proof for one entry. Heads are anchored in Rekor as now. That change needs its
 own decision.
 
 ### 6. One verification resource in the API
 
-`/api/v1` stays. `/api/v2` adds one resource for every kind of input:
+`/api/v1` stays. `/api/v2` adds one resource for every kind of input. The API accepts an exact
+closure digest, or the inputs from which the resolver pins the closure (decision 3). The existing
+admitted image bridge may identify its exact known inputs. `auto` resolves the submitted
+references and does not add packages by convention.
 
 | Request | Answer |
 | --- | --- |
-| `POST /api/v2/verifications` with an input (`source`, `pair` or `project`), an environment id or `auto`, a visibility and optional `fresh` | `200` with a reused run (decision 3), or `202` with a queued one and its `Location` |
-| `GET /api/v2/verifications/{id}` | state, result, steps, attestation, `reused_from` |
-| `GET /api/v2/verifications/{id}/events` | server-sent events for each step's start and end, as the run page has |
-| `POST /api/v2/batches` | up to 100 of the same inputs, with one signed webhook for the batch |
-| `GET /api/v2/artifacts/{sha256}` | any object a visible attestation names: export, log, compiled module, attestation |
+| `POST /api/v2/verifications` with an input (`source`, `pair` or `project`), toolchain and dependency pins or an exact closure, visibility, optional receipt idempotency key and `fresh` | `200` with an idempotent receipt's current state or a reused sealed result after the exact authorized resolved lookup; otherwise `202` with a receipt and its `Location` (decision 3) |
+| `GET /api/v2/verifications/{id}` | Receipt state, pending dependency phase and reason, exact resolved identity when known, result, steps, attestation, `reused_from` |
+| `GET /api/v2/verifications/{id}/events` | Server-sent state transitions and each step's start and end, as the run page has |
+| `POST /api/v2/batches` | Up to 100 of the same inputs subject to the aggregate graph and owner quotas, with one signed webhook for the batch |
+| `GET /api/v2/artifacts/{sha256}` | An object a visible attestation or authorized admitted manifest names: export, log, compiled module, file or attestation |
 
-An object the viewer may not see answers exactly as an object that does not exist, with the same
-status, body and timing path, as ADR 0023's module lookup does. One token type with scopes
-(`verify`, `publish`, `read:private`) and quotas covers new tokens. Existing `qed_` and `qedv_`
-tokens keep working. Every error keeps its code, message and next step. The MCP server gets the
-same operations.
+Package manifests, closure manifests and Lake mappings use ADR 0031's endpoints. The worker,
+API, MCP and Lake client use the same signed canonical manifest SHA-256s, module roots and exact
+file SHA-256s. Return the same visibility-scoped dependency states and immutable identities to
+people and agents. Lake verifies the manifest and each downloaded file by SHA-256 before using
+its mappings; the Lake hash alone is insufficient. The worker binds its actual mounted delivery
+and read-back to the same admission. Neither a client-supplied compiled file nor a build cache's
+claim of acceptance establishes a verdict. Source builds and checks stay in QED's isolated path.
+
+An object the viewer may not see follows the same status, body and lookup path as an object
+that does not exist, as ADR 0023's module lookup does. Private byte identity permits neither a
+public lookup nor reuse across unauthorized owners. One token type with scopes (`verify`,
+`publish`, `read:private`) and quotas covers new tokens. Existing `qed_` and `qedv_` tokens keep
+working. Every error keeps its code, message and next step. The MCP server gets the same
+operations, not a separate resolver or evidence path.
 
 ### 7. One database until a measurement needs more
 
@@ -221,20 +350,26 @@ The queue stays in Postgres. Each of these is a trigger for its own decision:
 - the p99 wait for a log entry exceeds 1 s after decision 5;
 - a query plan of one of the busiest pages degrades as a table grows.
 
-Content-addressed public objects (artifacts and attestations named by their SHA-256) are served
-through a CDN with long cache lifetimes. A verification's page and its API answer change after the
-run ends, when a witness arrives or its log entry is placed, so they get short lifetimes. A private
-object is never cached outside the site (`Cache-Control: private, no-store`). The Lean pool's autoscaling ceiling follows
-the budget, and the production check reports the cost of a pair in CPU seconds and GiB seconds.
+Only explicitly public, redistributable content-addressed objects (artifacts and attestations
+named by their SHA-256) are served through a CDN with long cache lifetimes. A verification's page
+and its API answer change after the run ends, when a witness arrives or its log entry is placed,
+so they get short lifetimes. A private object or association never enters public images,
+manifests, indexes, logs or caches. An approved private delivery path uses
+`Cache-Control: private, no-store`. Keep the existing approved Lean pool ceiling. Measure the
+costs and queue states before a separate reviewed capacity decision.
+The production check reports the cost of a pair in CPU seconds and GiB seconds where trusted
+samples exist.
 
 ## What the trust model keeps
 
 - Every verdict still comes from a QED run of `qed-verify` with one sandbox per step. A reused
-  result is that run, found by a key that holds every input of the verdict and shown with its date.
-- A private input answers only its owner. Another owner's request for the same input takes as long
-  as any new request.
+  result is that run, found by its exact fully resolved key and current checks and admission,
+  shown with its date. A receipt or pending dependency never decides a verdict.
+- A private input answers only its entitled owner. Other owners see no hit or existence hint.
+  Public reuse requires public entitlement for the entire closure and result.
 - A warm path, when one is decided, keeps every rule of decision 4.
-- The log keeps every recorded verification, and nothing is listed before its entry exists.
+- The public log keeps every recorded public verification. Nothing is listed before its entry
+  exists. An unapproved private delivery or evidence path supplies no public listing.
 
 ## Order of work
 
@@ -245,19 +380,22 @@ the budget, and the production check reports the cost of a pair in CPU seconds a
 | 3 | #167, wait for room | no fault when the quota is full | stubbi/qed | in review |
 | 4 | #169, steps as a graph | 552 s to 266 s a pair, modeled | stubbi/qed | in review |
 | 5 | #168, challenge module records | up to 158 of 366 builds in the batch | stubbi/qed | in review |
-| 6 | #158, the environment replay record | lets the library's results be listed | stubbi/qed | open; changes `run_env_replay`, which #169 changes |
+| 6 | #175, exact package records, resolution, checks and admitted delivery (ADRs 0028, 0030, 0031; replaces #158) | reuse checked packages across closures without substituting dependencies | stubbi/qed, stubbi/cloud | proposed; includes pending states and artifact endpoints |
 | 7 | Decision 1, step timings and budgets | shows each miss and its cause | stubbi/qed | after #167 and #169 |
 | 8 | Decision 2, the library's reads | build and export steps, if they wait for reads | stubbi/cloud | after 7 |
-| 9 | Decision 3, results reused by key | a repeated input in under 1 s | stubbi/qed | after #167, #168 and #169 |
+| 9 | Decision 3, receipt and resolved verification keys | target: a fully resolved, authorized hit in under 1 s | stubbi/qed | receipt and pending states with 6; whole-result reuse after 6 and its required records |
 | 10 | Decision 5, log appends outside the recording | recordings no longer wait for each other | stubbi/qed | after the worker's metric shows the wait |
 | 11 | A warm path that keeps decision 4 | pod starts and copies | stubbi/qed, stubbi/cloud | needs its own ADR |
-| 12 | Decision 6, `/api/v2` | one resource, webhooks, artifacts | stubbi/qed | after 9 |
+| 12 | Decision 6, `/api/v2` | one resource, pending states, webhooks and artifacts | stubbi/qed | receipt/dependency and artifact API with 6; reused result once 9 is qualified |
 
 ## Consequences
 
 - The production check adds one scheduled job, one query over the last day's attestations and one
   over its container metrics.
-- Result reuse needs one index on the run key. A miss costs one index read.
+- Receipt idempotency and authorized exact verification keys need separate indexes. Package and
+  closure identities support bounded dependency lookups. A resolved-key lookup is index-backed
+  after checking current scope, checks and admission. Unresolved work also needs resolution,
+  builds, checks and admission. Measure both paths.
 - Pending log entries change `docs/verification.md`, "The log": a verification's entry is written
   by the appender after the recording, and listing waits for it.
 - `/api/v2` doubles the API surface for a while. The OpenAPI test covers both versions.
