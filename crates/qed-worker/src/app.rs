@@ -236,15 +236,15 @@ async fn run_job(app: Arc<App>, job: jobs::Job) {
     }
 }
 
+const RUNNING_RUNS_SQL: &str = "select id::text from runs where state = 'running'";
+
 /// The runs that are running, by id.
 async fn running_runs(pool: &sqlx::PgPool) -> anyhow::Result<HashSet<String>> {
-    Ok(
-        sqlx::query_scalar("select id::text from runs where state = 'running'")
-            .fetch_all(pool)
-            .await?
-            .into_iter()
-            .collect(),
-    )
+    Ok(sqlx::query_scalar(RUNNING_RUNS_SQL)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect())
 }
 
 /// Delete the Jobs and volumes of runs that are not running: what a worker that stopped mid-run
@@ -518,6 +518,41 @@ mod tests {
     use object_store::signer::Method;
     use qed_verify::local::{Command, Outcome};
     use std::path::Path;
+
+    /// Reading the room must cost only what is running, even after many runs have ended.
+    #[tokio::test]
+    async fn running_runs_do_not_scan_history() -> anyhow::Result<()> {
+        let Some(pool) = crate::testing::pool().await else {
+            return Ok(());
+        };
+        sqlx::query(
+            "insert into runs (id, kind, state)
+             select gen_random_uuid(), 'pair', 'abandoned' from generate_series(1, 100000)",
+        )
+        .execute(&pool)
+        .await?;
+        let active: uuid::Uuid = sqlx::query_scalar(
+            "insert into runs (id, kind, state) values (gen_random_uuid(), 'pair', 'running')
+             returning id",
+        )
+        .fetch_one(&pool)
+        .await?;
+        sqlx::query("analyze runs").execute(&pool).await?;
+        let plan: serde_json::Value = sqlx::query_scalar(&format!(
+            "explain (analyze, buffers, format json) {RUNNING_RUNS_SQL}"
+        ))
+        .fetch_one(&pool)
+        .await?;
+        let root = &plan[0]["Plan"];
+        let buffers = root["Shared Hit Blocks"].as_u64().unwrap()
+            + root["Shared Read Blocks"].as_u64().unwrap();
+        assert!(buffers < 100, "{buffers} buffers: {plan}");
+        assert_eq!(
+            running_runs(&pool).await?,
+            HashSet::from([active.to_string()])
+        );
+        Ok(())
+    }
 
     /// Never finishes a step, so that a claimed job stays running.
     struct Stuck;

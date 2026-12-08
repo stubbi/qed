@@ -22,11 +22,24 @@ use crate::kube::{Labelled, Quota, RunPod};
 /// The cluster had no room for a run: a quota refused its volume, a step's Job or a step's pod,
 /// or no node took a step's pod in time. Nothing about the run's inputs is wrong.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NoRoom(pub String);
+pub struct NoRoom {
+    pub why: String,
+    /// Time spent waiting for the refused operation, excluding successful work and cleanup.
+    pub waited: Duration,
+}
+
+impl NoRoom {
+    pub fn new(why: impl Into<String>, waited: Duration) -> Self {
+        Self {
+            why: why.into(),
+            waited,
+        }
+    }
+}
 
 impl std::fmt::Display for NoRoom {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.why)
     }
 }
 
@@ -43,14 +56,7 @@ pub fn no_room(e: &anyhow::Error) -> Option<&NoRoom> {
 /// too, so the run leaves nothing new in the cluster.
 pub struct Watched<'a> {
     inner: &'a dyn Executor,
-    refused: Mutex<Option<Refusal>>,
-}
-
-/// What the cluster refused a run, and how long the refused step waited before it gave up.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Refusal {
-    pub why: String,
-    pub waited: Duration,
+    refused: Mutex<Option<NoRoom>>,
 }
 
 impl<'a> Watched<'a> {
@@ -62,7 +68,7 @@ impl<'a> Watched<'a> {
     }
 
     /// What the cluster refused, when it had no room for a step of this run.
-    pub fn refused(&self) -> Option<Refusal> {
+    pub fn refused(&self) -> Option<NoRoom> {
         self.refused
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -74,20 +80,16 @@ impl<'a> Watched<'a> {
 impl Executor for Watched<'_> {
     async fn run(&self, cmd: Command, log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
         if let Some(r) = self.refused() {
-            return Err(NoRoom(r.why).into());
+            return Err(r.into());
         }
-        let started = Instant::now();
         let result = self.inner.run(cmd, log).await;
         if let Err(e) = &result
-            && let Some(NoRoom(why)) = no_room(e)
+            && let Some(refusal) = no_room(e)
         {
             self.refused
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert_with(|| Refusal {
-                    why: why.clone(),
-                    waited: started.elapsed(),
-                });
+                .get_or_insert_with(|| refusal.clone());
         }
         result
     }
@@ -342,14 +344,14 @@ mod tests {
         let quota = "the cluster refused the run's volume: exceeded quota: qed-verify";
         let inner = scripted(vec![
             Ok(Outcome::default()),
-            Err(anyhow::Error::new(NoRoom(quota.into())).context("collect")),
+            Err(anyhow::Error::new(NoRoom::new(quota, Duration::ZERO)).context("collect")),
             Ok(Outcome::default()),
         ]);
         let watched = Watched::new(&inner);
         step(&watched).await.unwrap();
         assert_eq!(watched.refused(), None);
         let e = step(&watched).await.unwrap_err();
-        assert_eq!(no_room(&e), Some(&NoRoom(quota.into())));
+        assert_eq!(no_room(&e), Some(&NoRoom::new(quota, Duration::ZERO)));
         assert_eq!(watched.refused().map(|r| r.why).as_deref(), Some(quota));
         let e = step(&watched).await.unwrap_err();
         assert!(no_room(&e).is_some());
@@ -373,7 +375,7 @@ mod tests {
     impl Executor for Slow {
         async fn run(&self, _cmd: Command, _log: Sender<Vec<u8>>) -> anyhow::Result<Outcome> {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            Err(NoRoom("no node had room".into()).into())
+            Err(NoRoom::new("no node had room", Duration::from_millis(200)).into())
         }
         fn sandbox(&self) -> String {
             "slow".into()
@@ -393,7 +395,7 @@ mod tests {
         assert!(step(&watched).await.is_err());
         let r = watched.refused().unwrap();
         assert_eq!(r.why, "no node had room");
-        assert!(r.waited >= Duration::from_millis(200), "{:?}", r.waited);
+        assert_eq!(r.waited, Duration::from_millis(200));
     }
 
     fn volume(run: &str) -> Labelled {

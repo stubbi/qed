@@ -49,3 +49,9 @@ create table room_readings (
 -- The worker counts running verify jobs on every claim, and the metrics read the waiting ones.
 create index jobs_running_kind on jobs (kind) where state = 'running';
 create index jobs_waiting_for_room on jobs (waiting_since) where state = 'queued' and waiting_since is not null;
+
+-- A full room must not scan the verify backlog to find other work. The room loop also reads only
+-- active runs, not the history of verification.
+create index jobs_ready_without_verify on jobs (cost_class, priority, run_after)
+    where state = 'queued' and kind <> 'verify';
+create index runs_running on runs (id) where state = 'running';

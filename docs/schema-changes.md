@@ -19,6 +19,8 @@ are `00NN_*.sql`, site migrations `01NN_web_*.sql`.
 - New partial indexes: `jobs_running_kind` on `kind` of running jobs, which each claim within the
   room the quotas leave counts; `jobs_waiting_for_room` on `waiting_since` of queued jobs. Writer:
   worker.
+- New partial indexes: `jobs_ready_without_verify` on ready other work when at the verify budget,
+  and `runs_running` on active runs for room measurements.
 
 ## 0314_native_learn.sql (native, 6 Dec 2026)
 

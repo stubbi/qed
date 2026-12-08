@@ -846,6 +846,7 @@ struct RoomCluster {
     listings: std::sync::atomic::AtomicUsize,
     refuse_volume: bool,
     refuse_jobs: Option<&'static str>,
+    successful_step_delay: Duration,
     jobs: Mutex<Vec<String>>,
     deleted: Mutex<Vec<String>>,
 }
@@ -858,7 +859,7 @@ const QUOTA_REFUSAL: &str = "the cluster refused the run's volume: persistentvol
 impl Cluster for RoomCluster {
     async fn create_volume(&self, _pvc: &PersistentVolumeClaim) -> anyhow::Result<()> {
         if self.refuse_volume {
-            return Err(crate::room::NoRoom(QUOTA_REFUSAL.into()).into());
+            return Err(crate::room::NoRoom::new(QUOTA_REFUSAL, Duration::ZERO).into());
         }
         Ok(())
     }
@@ -877,7 +878,14 @@ impl Cluster for RoomCluster {
         if let Some(end) = self.refuse_jobs
             && name.ends_with(end)
         {
-            return Err(crate::room::NoRoom(format!("the cluster refused {name}")).into());
+            return Err(crate::room::NoRoom::new(
+                format!("the cluster refused {name}"),
+                Duration::ZERO,
+            )
+            .into());
+        }
+        if name.ends_with("-step") {
+            tokio::time::sleep(self.successful_step_delay).await;
         }
         Ok(Ran {
             outcome: Outcome {
@@ -952,7 +960,7 @@ async fn a_step_the_cluster_has_no_room_for_ends_with_the_refusal() {
     let (log, _) = tokio::sync::mpsc::channel(8);
     let e = exec.run(in_and_out(&dir), log).await.unwrap_err();
     assert_eq!(
-        crate::room::no_room(&e).map(|n| n.0.as_str()),
+        crate::room::no_room(&e).map(|n| n.why.as_str()),
         Some(QUOTA_REFUSAL)
     );
     assert!(
@@ -967,12 +975,27 @@ async fn a_step_the_cluster_has_no_room_for_ends_with_the_refusal() {
     let (log, _) = tokio::sync::mpsc::channel(8);
     let e = exec.run(in_and_out(&dir), log).await.unwrap_err();
     assert!(
-        crate::room::no_room(&e).is_some_and(|n| n.0.ends_with("-0001-out")),
+        crate::room::no_room(&e).is_some_and(|n| n.why.ends_with("-0001-out")),
         "{e:#}"
     );
     let jobs = cluster.jobs.lock().unwrap();
     let kinds: Vec<&str> = jobs.iter().map(|j| j.rsplit('-').next().unwrap()).collect();
     assert_eq!(kinds, ["in", "step", "out"]);
+}
+
+/// Successful work does not count toward the limit on time refused for room.
+#[tokio::test]
+async fn a_collect_refusal_does_not_count_successful_step_time() {
+    let (_root, _, _, exec, dir) = room_executor(RoomCluster {
+        refuse_jobs: Some("-out"),
+        successful_step_delay: Duration::from_millis(200),
+        ..Default::default()
+    });
+    let watched = crate::room::Watched::new(&exec);
+    let (log, _) = tokio::sync::mpsc::channel(8);
+    let e = watched.run(in_and_out(&dir), log).await.unwrap_err();
+    assert!(crate::room::no_room(&e).is_some());
+    assert_eq!(watched.refused().unwrap().waited, Duration::ZERO);
 }
 
 fn listed(job: bool, name: &str, run: &str) -> Labelled {

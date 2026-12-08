@@ -364,7 +364,7 @@ async fn wait_for_room(
     app: &App,
     job: &jobs::Job,
     run: Uuid,
-    refusal: &crate::room::Refusal,
+    refusal: &crate::room::NoRoom,
 ) -> anyhow::Result<()> {
     let why = refusal.why.as_str();
     let refused_secs = i64::try_from(refusal.waited.as_secs()).unwrap_or(i64::MAX);
@@ -403,10 +403,11 @@ mod tests {
             _cmd: Command,
             _log: tokio::sync::mpsc::Sender<Vec<u8>>,
         ) -> anyhow::Result<Outcome> {
-            Err(
-                NoRoom("the cluster refused the run's volume: exceeded quota: qed-verify".into())
-                    .into(),
+            Err(NoRoom::new(
+                "the cluster refused the run's volume: exceeded quota: qed-verify",
+                Duration::ZERO,
             )
+            .into())
         }
         fn sandbox(&self) -> String {
             "full".into()

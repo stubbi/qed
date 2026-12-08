@@ -234,10 +234,13 @@ impl KubeCluster {
                             });
                         }
                         if started.elapsed() > self.patience.placement {
-                            return Err(NoRoom(format!(
-                                "the cluster refused the step's pod for {}: {why}",
-                                minutes(self.patience.placement)
-                            ))
+                            return Err(NoRoom::new(
+                                format!(
+                                    "the cluster refused the step's pod for {}: {why}",
+                                    minutes(self.patience.placement)
+                                ),
+                                started.elapsed(),
+                            )
                             .into());
                         }
                     }
@@ -263,10 +266,13 @@ impl KubeCluster {
                     if started.elapsed() > self.patience.placement
                         && let Some(why) = no_node(&p)
                     {
-                        return Err(NoRoom(format!(
-                            "no node had room for the step's pod for {}: {why}",
-                            minutes(self.patience.placement)
-                        ))
+                        return Err(NoRoom::new(
+                            format!(
+                                "no node had room for the step's pod for {}: {why}",
+                                minutes(self.patience.placement)
+                            ),
+                            started.elapsed(),
+                        )
                         .into());
                     }
                     waiting = Some(p);
@@ -530,10 +536,10 @@ pub(crate) fn amount(resource: &str, value: &str) -> Option<i64> {
 /// `e` as [`NoRoom`] when a quota had no room for `what`, else as it is.
 fn refused(e: kube::Error, what: &str) -> anyhow::Error {
     match e {
-        kube::Error::Api(s) if s.code == 403 && exceeded_quota(&s.message) => NoRoom(format!(
-            "the cluster refused {what}: {}",
-            clip(&s.message, 400)
-        ))
+        kube::Error::Api(s) if s.code == 403 && exceeded_quota(&s.message) => NoRoom::new(
+            format!("the cluster refused {what}: {}", clip(&s.message, 400)),
+            Duration::ZERO,
+        )
         .into(),
         e => e.into(),
     }
@@ -1298,8 +1304,9 @@ mod tests {
         }))
         .unwrap();
         let e = cluster.create_volume(&pvc).await.unwrap_err();
+        assert_eq!(crate::room::no_room(&e).unwrap().waited, Duration::ZERO);
         assert_eq!(
-            crate::room::no_room(&e).map(|n| n.0.clone()),
+            crate::room::no_room(&e).map(|n| n.why.clone()),
             Some(format!(
                 "the cluster refused the run's volume: {CLAIM_QUOTA}"
             ))
@@ -1328,7 +1335,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(
-            crate::room::no_room(&e).map(|n| n.0.clone()),
+            crate::room::no_room(&e).map(|n| n.why.clone()),
             Some(format!("the cluster refused the step's Job: {quota}"))
         );
     }
@@ -1373,7 +1380,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(started.elapsed() >= placement, "it waited for room");
-        let why = crate::room::no_room(&e).expect("no room").0.clone();
+        let refusal = crate::room::no_room(&e).expect("no room");
+        assert!(refusal.waited >= placement);
+        assert!(refusal.waited <= started.elapsed());
+        let why = &refusal.why;
         assert!(
             why.starts_with("the cluster refused the step's pod for ") && why.ends_with(quota),
             "{why}"
@@ -1436,7 +1446,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(started.elapsed() >= placement, "it waited for a node");
-        let why = crate::room::no_room(&e).expect("no room").0.clone();
+        let refusal = crate::room::no_room(&e).expect("no room");
+        assert!(refusal.waited >= placement);
+        assert!(refusal.waited <= started.elapsed());
+        let why = &refusal.why;
         assert!(
             why.starts_with("no node had room for the step's pod for ") && why.ends_with(full),
             "{why}"

@@ -390,7 +390,9 @@ the run, puts the candidate back to `queued` with the reason `waiting for room i
 minutes. A wait lasts across every run it refuses, until the job ends or a run of it ends any other
 way; a trigger on `jobs` ends it then, whichever code moves the job
 (`migrations/0006_engine_room_waits.sql`). It counts only the time refusals took: each refused
-step's own wait for room and each backoff. The time a job spends queued does not count: a refused
+step's own wait for room and each backoff. A refusal of a collect Job counts its wait alone,
+not the work the step finished before it. A quota refusal at creation counts no placement wait.
+The time a job spends queued does not count: a refused
 job queues behind the jobs that were ready before its backoff ended, as a faulted one does, and a
 job that a room of zero keeps back (below) was never refused. A wait that reaches
 `QED_ROOM_WAIT_SECS` (six hours) ends the job `failed`, and its candidate `fault` with the reason

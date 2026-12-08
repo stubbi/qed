@@ -135,6 +135,30 @@ pub async fn claim(
 /// last place.
 pub const CLAIM_LOCK: &str = "qed:claim-verify";
 
+// Choose the eligible queue before scanning it. When verify jobs cannot be claimed, the extra
+// predicate uses the partial index on other ready work, regardless of the verify backlog.
+macro_rules! claim_sql {
+    ($extra:literal) => {
+        concat!(
+            "update jobs set state = 'running', locked_by = $1, locked_at = now(),
+                    lease_expires_at = now() + make_interval(secs => $3), attempts = attempts + 1,
+                    waiting_since = null, updated_at = now()
+             where id = (
+                 select id from jobs
+                 where state = 'queued' and run_after <= now()
+                   and kind = any($2) and cost_class = any($4) ",
+            $extra,
+            " order by priority, cost_class, run_after
+                 for update skip locked
+                 limit 1)
+             returning id, kind, payload, attempts, max_attempts"
+        )
+    };
+}
+
+const CLAIM_ANY: &str = claim_sql!("");
+const CLAIM_WITHOUT_VERIFY: &str = claim_sql!("and kind <> 'verify'");
+
 /// [`claim`], taking a `verify` job only while fewer than `verify_budget` verify jobs run, across
 /// all workers: the room the cluster's quotas leave for runs. `None` sets no budget. Other kinds
 /// are claimed either way.
@@ -147,34 +171,33 @@ pub async fn claim_within(
     verify_budget: Option<i64>,
 ) -> anyhow::Result<Option<Job>> {
     let mut tx = pool.begin().await?;
-    if verify_budget.is_some() {
+    let statement = if let Some(budget) = verify_budget {
         sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(CLAIM_LOCK)
             .execute(&mut *tx)
             .await?;
-    }
-    // The count is read after the lock, so it sees every claim committed under it.
-    let row = sqlx::query(
-        "update jobs set state = 'running', locked_by = $1, locked_at = now(),
-                lease_expires_at = now() + make_interval(secs => $3), attempts = attempts + 1,
-                waiting_since = null, updated_at = now()
-         where id = (
-             select id from jobs
-             where state = 'queued' and run_after <= now() and kind = any($2) and cost_class = any($4)
-               and (kind <> 'verify' or $5::bigint is null
-                    or (select count(*) from jobs where state = 'running' and kind = 'verify') < $5)
-             order by priority, cost_class, run_after
-             for update skip locked
-             limit 1)
-         returning id, kind, payload, attempts, max_attempts",
-    )
-    .bind(worker)
-    .bind(kinds)
-    .bind(lease_secs as f64)
-    .bind(classes)
-    .bind(verify_budget)
-    .fetch_optional(&mut *tx)
-    .await?;
+        // Read the count after the lock, so it sees every claim committed under it.
+        let within: bool = sqlx::query_scalar(
+            "select count(*) < $1 from jobs where state = 'running' and kind = 'verify'",
+        )
+        .bind(budget)
+        .fetch_one(&mut *tx)
+        .await?;
+        if within {
+            CLAIM_ANY
+        } else {
+            CLAIM_WITHOUT_VERIFY
+        }
+    } else {
+        CLAIM_ANY
+    };
+    let row = sqlx::query(statement)
+        .bind(worker)
+        .bind(kinds)
+        .bind(lease_secs as f64)
+        .bind(classes)
+        .fetch_optional(&mut *tx)
+        .await?;
     tx.commit().await?;
     row.map(|r| {
         Ok(Job {
@@ -1488,6 +1511,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((left, jobs.len()), (0, 3));
+    }
+
+    /// A worker at its verify budget finds other work without reading the verification backlog.
+    #[tokio::test]
+    async fn claims_without_room_do_not_scan_the_verify_backlog() -> anyhow::Result<()> {
+        let Some(pool) = crate::db::testdb::pool().await else {
+            return Ok(());
+        };
+        sqlx::query(
+            "insert into jobs (kind, state)
+             select 'verify', 'queued' from generate_series(1, 100000)",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query("analyze jobs").execute(&pool).await?;
+        let kinds = ["verify", "sweep", "ingest"].map(String::from);
+        let classes = ["M".to_string()];
+        let plan: Value = sqlx::query_scalar(&format!(
+            "explain (analyze, buffers, format json) {CLAIM_WITHOUT_VERIFY}"
+        ))
+        .bind("w")
+        .bind(&kinds[..])
+        .bind(60.0)
+        .bind(&classes[..])
+        .fetch_one(&pool)
+        .await?;
+        let root = &plan[0]["Plan"];
+        let buffers = root["Shared Hit Blocks"].as_u64().unwrap()
+            + root["Shared Read Blocks"].as_u64().unwrap();
+        assert!(buffers < 100, "{buffers} buffers: {plan}");
+        assert!(
+            claim_within(&pool, "w", &kinds, &classes, 60, Some(0))
+                .await?
+                .is_none()
+        );
+        enqueue(&pool, NewJob::new("sweep", json!({}))).await?;
+        assert_eq!(
+            claim_within(&pool, "w", &kinds, &classes, 60, Some(0))
+                .await?
+                .unwrap()
+                .kind,
+            "sweep"
+        );
+        Ok(())
     }
 
     /// Two workers that claim at once cannot both take the last place: a claim within a budget
