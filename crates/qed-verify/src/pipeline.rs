@@ -497,6 +497,7 @@ impl<'a> Recorder<'a> {
                 Outcome {
                     log_incomplete: true,
                     log_transport_interrupted: true,
+                    kubernetes_timing: crate::telemetry::KubernetesTimingError::timing(&e).cloned(),
                     ..Outcome::default()
                 },
                 StepVerdict::Fault,
@@ -522,6 +523,9 @@ impl<'a> Recorder<'a> {
         }
         if let Some(limit) = outcome.ran_out_of_memory_at {
             outputs.insert("earlier_attempt_out_of_memory_bytes".into(), json!(limit));
+        }
+        if let Some(timing) = &outcome.kubernetes_timing {
+            outputs.insert("kubernetes_timing".into(), json!(timing));
         }
         let record = StepRecord {
             idx,

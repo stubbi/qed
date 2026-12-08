@@ -657,6 +657,16 @@ pub fn outcome_of(pod: &Pod, wall_ms: u64, log_eof: bool) -> Outcome {
         Some(t) => {
             let oom = t.reason.as_deref() == Some("OOMKilled");
             let signal = t.signal.or(if oom { Some(9) } else { None });
+            let container_wall_ms = (|| {
+                let start = t.started_at.as_ref()?.0;
+                let finish = t.finished_at.as_ref()?.0;
+                // A missing time may be represented as a sentinel rather than null. The two
+                // timestamps come from the same container/runtime, never from two hosts.
+                if start.as_second() <= 0 || finish < start {
+                    return None;
+                }
+                u64::try_from(finish.duration_since(start).as_millis()).ok()
+            })();
             Outcome {
                 exit_code: if signal.is_some() {
                     None
@@ -667,6 +677,7 @@ pub fn outcome_of(pod: &Pod, wall_ms: u64, log_eof: bool) -> Outcome {
                 out_of_memory: oom.then_some(0),
                 timed_out: deadline,
                 wall_ms,
+                container_wall_ms,
                 log_incomplete: true,
                 log_transport_interrupted: !log_eof,
                 ..Default::default()
@@ -1241,6 +1252,31 @@ mod tests {
         let (log, mut messages) = tokio::sync::mpsc::channel(2);
         assert!(!follow_pod_logs(stream, &log).await);
         assert_eq!(messages.recv().await.as_deref(), Some(&b"first chunk"[..]));
+    }
+
+    #[test]
+    fn container_duration_comes_from_ordered_runtime_timestamps_only() {
+        let pod = |start, finish| {
+            serde_json::from_value::<Pod>(json!({"status": {"phase": "Succeeded", "containerStatuses": [
+                {"name": "step", "ready": false, "restartCount": 0, "image": "i", "imageID": "",
+                 "state": {"terminated": {"exitCode": 0, "startedAt": start, "finishedAt": finish}}}]}}))
+            .unwrap()
+        };
+        let timed = pod(Some("2026-01-02T03:04:05Z"), Some("2026-01-02T03:04:07Z"));
+        let outcome = outcome_of(&timed, 9876, true);
+        assert_eq!(outcome.wall_ms, 9876);
+        assert_eq!(outcome.container_wall_ms, Some(2000));
+        for (start, finish) in [
+            (None, Some("2026-01-02T03:04:07Z")),
+            (Some("2026-01-02T03:04:05Z"), None),
+            (Some("2026-01-02T03:04:07Z"), Some("2026-01-02T03:04:05Z")),
+            (Some("0001-01-01T00:00:00Z"), Some("2026-01-02T03:04:07Z")),
+        ] {
+            assert_eq!(
+                outcome_of(&pod(start, finish), 9876, true).container_wall_ms,
+                None
+            );
+        }
     }
 
     #[test]
