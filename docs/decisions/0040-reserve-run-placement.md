@@ -76,20 +76,31 @@ until assignment or drain is established. Reconcile with bounded retries and
 an alert on stuck cleanup. Known assignments can drain independently.
 If the worker restarts, reconstruct or conservatively drain the old runs
 from namespaced objects and lease state before making new assignments.
-Uncertain assignments prevent reuse. If the singleton lifecycle cannot
-fence stale writers and reconstruct reservations, require durable fenced
-reservations in Postgres before widening the trial or adding workers.
+Uncertain assignments prevent reuse. Before enabling even the initial trial,
+establish that the singleton lifecycle fences stale writers and reconciles
+reservations on restart. If it cannot, require durable fenced reservations
+in Postgres first. An unresolved restart or ownership ambiguity blocks new
+reservations and unsafe placement until reconciliation; it cannot silently
+fall back to ordinary scheduling.
 
-The trial uses the existing trusted exact-pair canary selection and a
-separate default-off switch. First qualify a controlled cohort in which all
-admitted runs participate. An unselected run can still land on a reserved
-node, so mixed traffic cannot claim exclusivity. Do not make the trial
-displace or indefinitely hold unselected work. Defer the isolated trial if
-there is mixed active work; measure any overlap and make broader admission
-changes only after qualification. A production guarantee requires every
-admitted run in the pool to honor the reservations. Preserve the fair class
-queue, namespace quota and maximum room wait. Do not increase admitted
-concurrency merely because a node is available.
+Use a separate default-off, trusted placement-only allowlist of at most
+three distinct exact tuples: environment ID, admitted library image digest
+and sealed pair input fingerprint. Validate the configuration on startup;
+reject malformed or duplicate entries. Select only after matching the
+trusted resolved identities. This setting neither requires nor activates
+shared replay, lower replay memory, the wire codec or any other canary.
+Their existing exact selectors and defaults remain independent. Repeated
+submissions of one pair may test scheduling, but do not qualify three
+distinct workloads.
+
+First qualify a controlled cohort in which all admitted runs participate.
+An unselected run can still land on a reserved node, so mixed traffic
+cannot claim exclusivity. Do not make the trial displace or indefinitely
+hold unselected work. Defer the isolated trial if there is mixed active
+work; mark any subsequent mixed cohort as such. A production guarantee
+requires every admitted run in the pool to honor the reservations.
+Preserve the fair class queue, namespace quota and maximum room wait.
+Do not increase admitted concurrency merely because a node is available.
 
 No new anchor Pods, inflated collector requests, Node RBAC, host mounts,
 node agent, persistent service or changes to gVisor isolation are required.
@@ -114,13 +125,18 @@ Test concurrent first placements, fast Job completion, missing or conflicting
 readback, and reservations across idle gaps. Test one-step runs and parallel
 retries, cancellation before assignment, lost nodes, elapsed deadlines and
 failed or delayed deletion. Test restart with orphan Jobs, pending Pods and
-stale leases. No queued run may acquire an overlapping reservation on
-ambiguous readback. Test mixed traffic, FIFO progress, unchanged unselected
-and default-off behavior, and unchanged resource and proof checks.
+stale leases, including failure to establish fencing. No queued run may
+acquire an overlapping reservation on ambiguous readback. Test zero,
+one and three allowlist entries, reject duplicates and malformed entries,
+and test mismatches of each identity. Test mixed traffic, FIFO progress,
+unchanged unselected and default-off behavior, independence from other
+canary settings, and unchanged resource and proof checks.
 
-Measure repeated single-run and three-run cohorts on the same release,
-using the same sealed pair, admitted images, flags, limits and warmed
-challenge. Compare before and after on ready nodes and from a cold pool.
+Measure repeated isolated runs and three-run cohorts of three distinct
+exact pair keys on the same release. Match each key's admitted images,
+flags, limits and warmed challenge between serial and concurrent samples.
+Compare before and after on ready nodes and during natural scale-up to
+new or unwarmed nodes. Do not force image or page-cache eviction.
 Record queue wait, assignment, scheduling, mount and container intervals,
 scale-up time, cohort wall time, completed runs per hour, median and maximum
 run latency. Keep failed attempts and unavailable measurements in the
@@ -128,11 +144,16 @@ record. Require identical required check results, hashes and evidence
 coverage, no new capacity or permission, no starvation, and confirmed
 distinct reservations for the selected cohort.
 
-The initial warm-cohort goal is at least 1.5 times the measured same-release
-baseline throughput, with a maximum run time at most twice the matched
-single-run median. Report the cold-cohort cost separately. Do not widen
-the trial without meeting the measured goals and reviewing the cold
-scale-up, cleanup and mixed-traffic results. Roll back by removing the
+The initial warm-cohort qualification goal is at least 1.5 times the
+measured same-release concurrent baseline throughput, with each run time
+at most twice its matched isolated median. For sustained scaling, aim for
+at least 1.8 times the measured serial throughput of the same three
+workloads. Across repeated cohorts, aim for each key's maximum and
+95th-percentile latency at most 1.5 times its isolated median. Report sample
+counts and maximums; a small initial cohort cannot establish a percentile.
+Report the cold-cohort cost separately. Do not widen the trial without
+meeting the measured initial goals and reviewing the cold scale-up,
+cleanup and mixed-traffic results. Roll back by removing the
 trusted switch and draining reservations from the previous configuration.
 This proposal changes no live resource or authorization and makes no
 claim of a single-run speedup.
