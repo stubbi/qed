@@ -122,6 +122,20 @@ esac
                          "--no-cache env true", "--no-cache build QedLinkedSmoke",
                          "--no-cache --no-build build QedLinkedSmoke"])
 
+    def test_smoke_does_not_need_read_access_to_compiler_internals(self):
+        # The real compiler has an unreadable leanmake for uid 65534. Full
+        # compiler identity is checked by the preceding offline root stage.
+        self.prepare_qualification()
+        for toolchain in (self.compiler, self.previous_compiler):
+            locked = toolchain / "bin/leanmake"
+            locked.write_bytes(b"compiler file")
+            locked.chmod(0)
+            self.addCleanup(locked.chmod, 0o600)
+        result = self.run_repack("qualify")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        if os.geteuid() != 0:
+            self.verify(False)
+
     def test_qualification_rejects_writable_packages(self):
         self.prepare_qualification(readonly=False)
         result = self.run_repack("qualify")
@@ -225,6 +239,23 @@ class RepackPublicationTests(unittest.TestCase):
         self.assertIn("scripts/sign-library-image.sh", workflow)
         self.assertIn("default: false", workflow)
 
+    def test_full_identity_check_precedes_the_unprivileged_smoke(self):
+        docker = (ROOT / "deploy/environment/Repack.Dockerfile").read_text()
+        final = docker.split(" AS qualify\n", 1)[1]
+        instructions = final.replace("\\\n", " ").splitlines()
+        instructions = [line for line in instructions if line.startswith(("RUN ", "USER "))]
+        self.assertEqual(len(instructions), 4)
+        root, identity, unprivileged, smoke = instructions
+        self.assertEqual(root, "USER 0")
+        self.assertEqual(unprivileged, "USER 65534:65534")
+        self.assertIn("/recipe/repack.sh verify ", identity)
+        self.assertIn("/recipe/repack.sh qualify ", smoke)
+        for step in (identity, smoke):
+            self.assertIn("RUN --network=none", step)
+            self.assertIn("target=/source,readonly", step)
+            self.assertIn("target=/source-toolchain,readonly", step)
+            self.assertIn("target=/opt/env/v4.33.1-fc-9097e2f9,readonly", step)
+
     def test_source_signature_attestation_and_packaged_qualification_gate_digest(self):
         # Fake only external commands; run the real build script to assert failure
         # has no digest to give to the workflow's existing signer.
@@ -239,7 +270,8 @@ class RepackPublicationTests(unittest.TestCase):
 case "$1" in
   rev-parse) echo "$TEST_COMMIT" ;;
   status) ;;
-  diff) [[ "$FAIL_STAGE" != recipe ]] ;;
+  diff) [[ "$FAIL_STAGE" != recipe ]] &&
+    [[ "$FAIL_STAGE" != resume_recipe || "$3" != fcec8c6f47d25c462e084820823b75a17adbb546 ]] ;;
   *) exit 1 ;;
 esac
 """)
@@ -256,6 +288,8 @@ if [[ "$*" == *'--target qualify'* ]]; then
 elif [[ "$*" == *'--metadata-file'* ]]; then
   while [[ "$1" != --metadata-file ]]; do shift; done
   printf '{"containerimage.digest":"%s"}\\n' "$TEST_DIGEST" > "$2"
+elif [[ "$*" == *'imagetools inspect'* && "$*" == *'--format'* ]]; then
+  printf '%s\\n' "$TEST_IMAGE_CONFIG"
 elif [[ "$*" == *'imagetools inspect'* ]]; then
   echo '{"layers":[{"size":1024}]}'
 else
@@ -284,3 +318,46 @@ fi
                         self.assertEqual(result.stdout, "")
                         if failure != "qualify":
                             self.assertNotIn("docker buildx build", calls)
+
+            base = "ghcr.io/stubbi/qed-verify@sha256:db04094b6aacbec03908f59eac2751a13c54ffd972f3a0e8adaff8d296f64fae"
+            resume_digest = "sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef"
+            labels = {
+                "org.opencontainers.image.base.name": base,
+                "org.opencontainers.image.revision": "fcec8c6f47d25c462e084820823b75a17adbb546",
+                "org.opencontainers.image.source": "https://github.com/stubbi/qed",
+                "org.opencontainers.image.version": "v4.33.1-fc-9097e2f9-main-20261208041605-fcec8c6",
+                "so.qed.repack.source": "ghcr.io/stubbi/qed-env@sha256:55057dd838ca4ad97a4743b55655f3c0084e1267a05ed02a78465b0f01e723e6",
+            }
+            config = {"architecture": "amd64", "os": "linux", "config": {"Labels": labels}}
+            for failure in ("recipe", "resume_recipe", "signature", "attestation", "label", "platform", "qualify", "none"):
+                with self.subTest(resume_failure=failure):
+                    log.write_text("")
+                    current = json.loads(json.dumps(config))
+                    if failure == "label":
+                        current["config"]["Labels"]["org.opencontainers.image.revision"] = "bad"
+                    if failure == "platform":
+                        current["architecture"] = "arm64"
+                    result = subprocess.run(["bash", str(ROOT / "scripts/build-library-image.sh"),
+                                             RECIPE.name, base, env["TEST_COMMIT"], "true", "true"], cwd=ROOT,
+                                            env=dict(env, FAIL_STAGE=failure,
+                                                     TEST_IMAGE_CONFIG=json.dumps(current)),
+                                            capture_output=True, text=True)
+                    calls = log.read_text()
+                    self.assertNotIn("--metadata-file", calls)
+                    if failure == "none":
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stdout.strip(), resume_digest)
+                        self.assertLess(calls.index("cosign verify-attestation"), calls.index("docker buildx build"))
+                        self.assertIn("QED_CANDIDATE_IMAGE=ghcr.io/stubbi/qed-env@" + resume_digest, calls)
+                    else:
+                        self.assertNotEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.stdout, "")
+                        if failure != "qualify":
+                            self.assertNotIn("docker buildx build", calls)
+            for repack, verify in (("false", base), ("true", "ghcr.io/stubbi/qed-verify@sha256:" + "c" * 64)):
+                result = subprocess.run(["bash", str(ROOT / "scripts/build-library-image.sh"),
+                                         RECIPE.name, verify, env["TEST_COMMIT"], repack, "true"], cwd=ROOT,
+                                        env=dict(env, FAIL_STAGE="none", TEST_IMAGE_CONFIG=json.dumps(config)),
+                                        capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "")

@@ -27,18 +27,34 @@ source build.
 - Copy the library and apply `merge-libraries.sh`, the same root-disjointness check and hard-link
   merge used in the source build. Keep the full workspace at its old absolute path. Change
   only the `lean_path` in `library.json` from the nine recorded directories to `lib/lean`.
-- The unsigned new digest is then mounted from the registry in an offline qualification step.
-  Compare SHA-256 digests of canonical tar streams of both complete workspaces, including
+- The unsigned new digest is then mounted from the registry in two offline qualification steps.
+  The first runs as root with read-only image mounts, with no Lake or package execution. It
+  compares SHA-256 digests of canonical tar streams of both complete workspaces, including
   the file names, bytes, links, modes, owners and modification times. Check the old and new
   compiler trees the same way (their extraction timestamps may differ). Check both exact
   `library.json` files, the Lean Git hash, the complete merged name set and that every merged
-  file shares its original package file's inode. Run `lake --no-cache --no-build build` with
-  the new image mounted read-only. In a separate writable scratch project, copy the pinned
+  file shares its original package file's inode. Full compiler identity includes files that uid
+  65534 cannot read, such as `bin/leanmake`. The second step runs as uid and gid 65534, with
+  the same immutable read-only image mounts. Measure the workspace SHA-256 before running
+  `lake --no-cache --no-build build`. In a separate writable scratch project, copy the pinned
   toolchain, manifest and dependency declarations and link all nine read-only packages into
   `.lake/packages`. Build only the new `QedLinkedSmoke` library, which imports
   `Mathlib.Algebra.Ring.Basic`, then repeat `lake --no-cache --no-build build QedLinkedSmoke`.
   Verify the project's compiled module exists, its manifest and links stay unchanged, and the
   original workspace still has the measured SHA-256. Record both images' compressed layer sizes.
+- The one unsigned candidate pushed by [run 47984748391](https://github.com/stubbi/qed/actions/runs/47984748391)
+  at `fcec8c6f47d25c462e084820823b75a17adbb546` may be qualified again without repacking. The
+  run established workspace equality but stopped when the unprivileged tar could not read
+  `bin/leanmake`. A main-only dispatch with both `repack_existing` and `resume_failed_repack`
+  enabled requires its original signed verifier,
+  `ghcr.io/stubbi/qed-verify@sha256:db04094b6aacbec03908f59eac2751a13c54ffd972f3a0e8adaff8d296f64fae`.
+  The unsigned candidate is fixed in reviewed code at
+  `ghcr.io/stubbi/qed-env@sha256:ab24a654715d0caee764798551fe6d3aa2d2f7680a308a05b0193e5225cfabef`.
+  Require the original recipe, linux/amd64, source, revision, version, verifier base and repack
+  source labels. Verify the source signatures as before. Repeat both qualification steps without
+  using the earlier result or accepting a caller-supplied candidate digest. The revision label
+  still identifies the original repack; the signature and SBOM attestation identify the tested
+  main workflow that finally qualified it.
 - A failed check leaves the candidate unsigned. A passing candidate uses the normal library
   image signature and SBOM attestation, and its OCI label names the source image digest.
   This is not a verification of any submitted result. The attestation for each actual
@@ -54,5 +70,6 @@ the read-only packages and a repeat no-build check in the production runtime. Th
 offline linked-project check runs before signing. Production gVisor qualification remains a
 separate gate. Review the size and the qualification logs first. The local fixture tests cover
 changed files, names, timestamps, manifest and toolchain, missing hard links, linked-project
-build failures and post-build changes. The real registry repack and gVisor qualification have
-not run yet.
+build failures, post-build changes, unreadable compiler files in the smoke step and resumed
+candidate identity. The real registry repack completed, but the first offline qualification
+failed before signing. Full offline and production gVisor qualification remain outstanding.
