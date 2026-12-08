@@ -19,6 +19,29 @@ reader seeding and 139.984 seconds with it. Both passed the exact pair.
 These are close to the GitHub reference. The cohort is from an older release
 and is not a controlled concurrency comparison with these samples.
 
+A subsequent matched comparison on 7e0abf8 and Cloud cf8dd107 used
+three distinct prepared workloads under the same pinned versions, flags
+and resources. The isolated A samples took 139.984 and 148.770 seconds;
+B and C each have one isolated sample. All reused the challenge build.
+Only A has the source-qualified GitHub comparison.
+
+| Workload | Isolated execution median (s) | Concurrent execution (s) | Slowdown |
+| --- | ---: | ---: | ---: |
+| A | 144.377 | 304.989 | 2.112× |
+| B | 199.197 | 744.208 | 3.736× |
+| C | 118.588 | 453.201 | 3.822× |
+
+The three-run cohort `canary-scale-three-a-20261208T124838Z` passed all
+three without restart. Its makespan was 745.401 seconds (14.49 completed
+runs per hour), compared with a matched serial total wall time of
+465.144 seconds (23.22 per hour). The concurrent throughput was 0.624
+times serial throughput. The wall totals include time outside the
+execution intervals in the table. A waited 167 seconds for scheduling
+its module check and 159 seconds for scheduling its export. B waited
+138 seconds for scheduling its build. The warm overlap observation
+was unknown. The earlier contention hypothesis is stronger under this
+same-release comparison; node colocation is still unconfirmed.
+
 The Lean pool in Cloud has a minimum of one and a maximum of four nodes.
 The worker currently admits three whole runs under the namespace quota.
 Each run has a 20 GiB memory budget and its own ReadWriteOnce volume.
@@ -35,7 +58,11 @@ Before changing placement, record actual assigned-node overlap across each
 run, including gaps between Jobs and draining runs, with the existing
 namespaced Job and Pod reads. Record incomplete observations as unknown.
 Keep node identities internal. The number of warm candidates is not the
-number of nodes.
+number of nodes. The aggregate assignment observation draft (#204)
+would add worker-local early and terminal readback counts to main and
+collector Job timing without changing placement. It does not establish
+a complete namespace census or completed PVC drain. It is the first
+evidence step before any reservation implementation.
 
 ## Proposed trial
 
@@ -148,8 +175,11 @@ The initial warm-cohort qualification goal is at least 1.5 times the
 measured same-release concurrent baseline throughput, with each run time
 at most twice its matched isolated median. For sustained scaling, aim for
 at least 1.8 times the measured serial throughput of the same three
-workloads. Across repeated cohorts, aim for each key's maximum and
-95th-percentile latency at most 1.5 times its isolated median. Report sample
+workloads. Against the current serial baseline, that means a cohort
+makespan of at most 258 seconds. Across repeated cohorts, aim for each
+key's maximum and 95th-percentile latency at most 1.5 times its isolated
+median (approximately 216.566, 298.796 and 177.882 seconds for A, B and C
+on the current samples). Report sample
 counts and maximums; a small initial cohort cannot establish a percentile.
 Report the cold-cohort cost separately. Do not widen the trial without
 meeting the measured initial goals and reviewing the cold scale-up,
