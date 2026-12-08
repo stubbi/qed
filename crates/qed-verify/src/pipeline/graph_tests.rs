@@ -311,7 +311,39 @@ async fn run_in_mode(
     replay_fallback: Option<i32>,
     allow_shared_module_replay: bool,
 ) -> Run {
+    run_with_options(
+        root,
+        places,
+        script,
+        exports,
+        replay_fallback,
+        allow_shared_module_replay,
+        false,
+    )
+    .await
+}
+
+async fn run_with_comparator(
+    root: &Path,
+    places: usize,
+    script: Script,
+    exports: bool,
+    counts: bool,
+) -> Run {
+    run_with_options(root, places, script, exports, None, false, counts).await
+}
+
+async fn run_with_options(
+    root: &Path,
+    places: usize,
+    script: Script,
+    exports: bool,
+    replay_fallback: Option<i32>,
+    allow_shared_module_replay: bool,
+    counts: bool,
+) -> Run {
     let mut env = environment(root);
+    env.comparator.as_mut().unwrap().counts = counts;
     if replay_fallback.is_some() {
         let kernel = env
             .kernels
@@ -692,10 +724,11 @@ async fn a_step_that_ran_out_of_memory_says_so() {
 }
 
 /// In module replay `check:modules` writes nothing, so the Kubernetes executor copies nothing back.
-/// Counted steps and the comparator ask for the executor's default memory.
+/// Only advisory export readers ask for less than the executor's default memory.
 #[tokio::test]
-async fn the_module_check_writes_nothing_and_only_advisory_kernels_are_sized() {
-    let r = run(8, all_exit_0, true).await;
+async fn the_module_check_writes_nothing_and_only_advisory_readers_are_sized() {
+    let root = tempfile::tempdir().unwrap();
+    let r = run_in(root.path(), 8, all_exit_0, true).await;
     let of = |step: &str| {
         r.commands
             .iter()
@@ -707,17 +740,43 @@ async fn the_module_check_writes_nothing_and_only_advisory_kernels_are_sized() {
         "{:?}",
         of("check:modules").rw
     );
-    for step in [
-        "check:modules",
-        "build:solution",
-        "kernel:module-a",
-        "compare:comparator",
-    ] {
+    for step in ["check:modules", "build:solution", "kernel:module-a"] {
         assert_eq!(of(step).memory, None, "{step}");
     }
     assert!(of("kernel:export-c").memory.is_some());
     let cmp = of("compare:comparator");
     assert!(cmp.rw.is_empty() && cmp.scratch.len() == 1, "{cmp:?}");
+    assert!(!r.step("compare:comparator").counts);
+    let argument_path = |flag: &str| {
+        let i = cmp.argv.iter().position(|a| a == flag).unwrap();
+        PathBuf::from(&cmp.argv[i + 1])
+    };
+    let challenge = argument_path("--challenge-from-export");
+    let solution = argument_path("--solution-from-export");
+    let size = |p: &Path| std::fs::metadata(p).unwrap().len();
+    assert_eq!(solution.file_name().unwrap(), "solution-as-target.ndjson");
+    assert_ne!(
+        size(&solution),
+        size(&solution.with_file_name("solution.ndjson")),
+        "the renamed export must exercise the actual comparator input size"
+    );
+    assert_eq!(
+        cmp.memory,
+        Some((512 << 20) + 8 * (size(&challenge) + size(&solution)))
+    );
+
+    // The v4.36 profile's counted comparator must still receive the full
+    // executor limit, even when the exports have identical sizes.
+    let required_root = tempfile::tempdir().unwrap();
+    let required = run_with_comparator(required_root.path(), 8, all_exit_0, true, true).await;
+    assert!(required.step("compare:comparator").counts);
+    assert_eq!(required.attestation.claim.result, RunResult::Pass);
+    let required_cmp = required
+        .commands
+        .iter()
+        .find(|c| step_of(c) == "compare:comparator")
+        .unwrap();
+    assert_eq!(required_cmp.memory, None);
 }
 
 /// The kernels that read an export run at once, each at its place in the profile's order; an
