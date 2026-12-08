@@ -166,7 +166,7 @@ jobs:
         run: zizmor --format plain .github/workflows
 
       - name: Lint the shell scripts
-        run: shellcheck scripts/*.sh scripts/tests/fakes/curl
+        run: shellcheck scripts/*.sh scripts/tests/fakes/curl scripts/bench/kernel-replay/*.sh
 
       - name: Lint the Dockerfiles
         run: hadolint deploy/*/Dockerfile
@@ -188,7 +188,8 @@ jobs:
         image: [web, worker, verify]
     runs-on: ubuntu-24.04
     # The verify image builds two Lean toolchains' tools and qed-verify, and loads about 7 GB.
-    timeout-minutes: 90
+    # The optional library qualification uses the same loaded verifier image.
+    timeout-minutes: ${{ matrix.image == 'verify' && 150 || 90 }}
     permissions:
       contents: read
       actions: read # proves that the ancestor baseline passed the complete CI contract
@@ -222,6 +223,7 @@ jobs:
 
       - name: Build and check the image
         id: build
+        timeout-minutes: 90
         if: steps.inputs.outputs.build == 'true'
         env:
           IMAGE: ${{ matrix.image }}
@@ -231,6 +233,30 @@ jobs:
           scripts/build-image.sh "$IMAGE" "$SHA" "$tag" load
           scripts/smoke-image.sh "$IMAGE" "ghcr.io/stubbi/qed-$IMAGE:$tag" "$SHA" "$tag"
           echo "tag=$tag" >>"$GITHUB_OUTPUT"
+
+      - name: Select shared import qualification
+        id: qualify
+        if: steps.inputs.outputs.build == 'true' && matrix.image == 'verify' && github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SHA: ${{ github.sha }}
+        run: scripts/bench/kernel-replay/qualification-needed.sh "$BASE_SHA" "$SHA" >>"$GITHUB_OUTPUT"
+
+      - name: Qualify shared imports on the library image
+        if: steps.inputs.outputs.build == 'true' && matrix.image == 'verify' && github.event_name == 'pull_request' && steps.qualify.outputs.requested == 'true'
+        timeout-minutes: 55
+        env:
+          SHA: ${{ github.sha }}
+          TAG: ${{ steps.build.outputs.tag }}
+        run: scripts/bench/kernel-replay/qualify-ci.sh "$SHA" "$TAG"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.inputs.outputs.build == 'true' && matrix.image == 'verify' && github.event_name == 'pull_request' && steps.qualify.outputs.requested == 'true' }}
+        with:
+          name: kernel-qualification
+          path: ${{ runner.temp }}/kernel-qualification/
+          if-no-files-found: error
+          retention-days: 7
 
       # PRs import main's cache. Only main can export, after this exact image passed its smoke test.
       # The verifier's multi-toolchain layers are too large for the repository cache budget.

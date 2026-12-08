@@ -94,3 +94,25 @@ cgroup cannot qualify. The benchmark does not implement or test resource
 fallback or qualify production runs; these remain separate requirements in
 ADR 0026. Record actual runner results before making any claim about speed
 or memory. Do not infer them from the core-only benchmark.
+
+## GitHub-hosted runner
+
+The verifier image job runs this benchmark after the existing build and
+smoke check when a pull request changes the replay implementation or
+`scripts/bench/kernel-replay/`, and the verifier image needed rebuilding.
+It takes the candidate from Docker's local store by image ID, checks the
+revision against the pull request's merge commit, removes the disposable
+BuildKit builder to make disk room, and verifies the published images with
+their normal signed main workflow identities.
+
+The baseline is the deployed `2125eba` verifier
+(`sha256:5a0d83d1a5fa05c0f031a4b4f230f1d19c5a5a0c902ffb2f6b9d7aa2c3187d4b`).
+The library is the existing source-built image
+(`sha256:55057dd838ca4ad97a4743b55655f3c0084e1267a05ed02a78465b0f01e723e6`).
+The job installs the same pinned gVisor archive as the import benchmark.
+It measures one repetition per case, with a 600 second step deadline.
+The job summary and `kernel-qualification` artifact carry completed and
+failed attempts. Unrelated PRs and main pushes do not pull the library.
+The runner has no publishing permission and logs in to no registry.
+This smaller qualification does not replace the production step limit test,
+the actual pair inputs or the exact pod measurements in ADR 0026.
