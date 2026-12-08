@@ -43,6 +43,62 @@ initial in-memory path also bounds metadata conservatively before canonical enco
 The large-package route needs a separate paged implementation and qualification. These
 limits are not changes to the running service or evidence of capacity.
 
+## Resolve an exact selected closure
+
+`package::resolve_closure` is a held, pure graph planner for the resolved selection
+part of ADR 0031. It is independent of the future authorized database lookup and never
+searches by name, follows a branch, selects a latest result, fetches source or reads
+artifacts. The caller supplies pinned direct edges, exact package manifests and the
+qualified toolchain's complete module and part inventory. A trusted access and
+admission adapter must establish, for each exact manifest and scoped build key,
+current admission, complete measured import coverage and public redistribution rights
+for all inputs and outputs. The `SelectedPackage` and `ToolchainSelection` inputs are
+not deserializable request records. The resolver cannot establish eligibility itself.
+Missing, unauthorized, revoked or wrong selected pins are unavailable; it does not
+look in a different scope or fall back to another manifest of the same build key.
+
+The initial planner accepts only public stored selections, including those separately
+authorized for a private request. The plan retains the request scope. A private
+request's association with those packages is not suitable for public publication.
+Private stored packages and private delivery are unsupported. Every selected package
+must have the exact requested toolchain manifest, platform, build profile and layout.
+Its manifest digest and canonical build key are checked; the source tree and subdirectory
+are bound by that key. This layer does not re-inspect source bytes. The conservative
+initial profile accepts only `lean` dependency edges with empty options and no declared
+external inputs. The later qualified adapter may support additional roles, options,
+source types and declared inputs; do not infer compatibility from those fields alone.
+
+The planner rejects missing exact transitive pins, unused selections, duplicate build or
+package identities, multiple manifests for one selected build key, duplicate dependency
+or import names, package/source identity conflicts, cycles, and overlapping module roots
+including the toolchain and QED's synthetic replay root. For each module it compares every
+selected external import part to the exact module record of a reachable pinned dependency
+or the exact toolchain inventory, preserving import order in the immutable manifest. Local
+part agreement and local acyclicity are checked by the manifest validator. A transitive
+package is available to its dependent, never an unrelated sibling merely present in the
+overall delivery. Plain and split-part descriptors are supported. Import modes are measured
+opaque labels; checking a matching selected subset does not prove that it is the complete
+view Lean or a checker reads. The trusted admission adapter still has to establish that
+coverage and the `module.closure_sha256` graph digest under a qualified mode. The planner
+neither invents that digest's schema nor turns a matching part into kernel evidence.
+
+ADR 0031's graph limits apply: 256 distinct packages, longest path of 32 packages,
+4,096 edges including the root edges, and 16 MiB of compact descriptor metadata.
+The metadata bound counts the complete supplied package descriptors and toolchain part
+inventory, conservatively including file listings, rather than only manifest digests.
+It is checked before canonical JSON allocation. Large closures need a separately qualified
+paged route. Fetch, active resolution time and build budgets belong to the later adapters.
+
+The result `qed.package-closure-plan/v1` has canonical bytes and a digest. It retains exact
+ordered root and per-package edges, pinned profile/toolchain/platform/layout and visibility,
+toolchain roots and the supplied toolchain module inventory digest. Package entries are in
+dependency-first order with ties by manifest SHA-256, independent of the order the caller
+supplied selections. The inventory digest supplements the independently qualified full
+toolchain manifest identity; it is not its replacement. No object is delivered, no
+signature is issued and no verdict or public entry is written. The held plan is not yet
+ADR 0031's final signed `qed.closure/v1` delivery record. Both future internal and external
+paths must use the same authorized selection and plan rather than separate resolution rules.
+
 ## Next implementation gate
 
 The next data adapter must use the same scoped build key and immutable manifest digest

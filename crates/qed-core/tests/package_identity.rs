@@ -425,3 +425,521 @@ fn local_import_records_match_exact_parts_and_are_acyclic() {
     b.modules[0].imports.push(local("C", digest('b')));
     assert!(b.digest().is_err());
 }
+
+// Held closure graph resolution. Inputs model an already authorized exact selection, never a
+// search across visibility scopes, and do not establish a real admission.
+use qed_core::package::{
+    ClosureError, ClosureRequest, SelectedPackage, ToolchainModuleParts, ToolchainSelection,
+    resolve_closure,
+};
+
+fn root_edge(v: &PackageVersion) -> DependencyEdge {
+    edge(&v.build.package, v.build_key.clone(), v.digest().unwrap())
+}
+
+fn closure_request(dependencies: Vec<DependencyEdge>, scope: Scope) -> ClosureRequest {
+    ClosureRequest {
+        scope,
+        toolchain_manifest_sha256: digest('2'),
+        build_profile_sha256: digest('3'),
+        platform: build("Root", vec![]).platform,
+        layout_version: "registry-v1".into(),
+        dependencies,
+    }
+}
+
+fn selected<'a>(v: &'a PackageVersion, hash: &'a str, scope: Scope) -> SelectedPackage<'a> {
+    SelectedPackage {
+        manifest_sha256: hash,
+        scoped_build: v.build.scoped(Scope::Public).unwrap(),
+        manifest: v,
+        authorized_for: scope,
+        admitted_and_redistributable: true,
+    }
+}
+
+fn toolchain_parts() -> Vec<ToolchainModuleParts> {
+    vec![ToolchainModuleParts {
+        module: "Init".into(),
+        parts: vec![ImportPart {
+            kind: PartKind::Olean,
+            sha256: digest('a'),
+        }],
+    }]
+}
+
+fn toolchain<'a>(
+    request: &'a ClosureRequest,
+    roots: &'a [String],
+    modules: &'a [ToolchainModuleParts],
+) -> ToolchainSelection<'a> {
+    ToolchainSelection {
+        manifest_sha256: &request.toolchain_manifest_sha256,
+        platform: &request.platform,
+        roots,
+        modules,
+        authorized_for: request.scope,
+        qualified: true,
+    }
+}
+
+fn tc_import(sha256: String) -> ModuleImport {
+    ModuleImport {
+        module: "Init".into(),
+        origin: ImportOrigin::Toolchain,
+        mode: "plain".into(),
+        parts: vec![ImportPart {
+            kind: PartKind::Olean,
+            sha256,
+        }],
+    }
+}
+
+#[test]
+fn closure_resolves_generic_diamond_and_preserves_pins_independent_of_input_order() {
+    let c = version(
+        build("C", vec![]),
+        digest('c'),
+        vec![tc_import(digest('a'))],
+    );
+    let c_sha = c.digest().unwrap();
+    let b = version(build("B", vec![root_edge(&c)]), digest('b'), vec![]);
+    let b_sha = b.digest().unwrap();
+    let a = version(
+        build("A", vec![root_edge(&b), root_edge(&c)]),
+        digest('d'),
+        vec![imported_b(b_sha.clone(), digest('b'))],
+    );
+    let a_sha = a.digest().unwrap();
+    let request = closure_request(vec![root_edge(&a)], Scope::Public);
+    let roots = vec!["Init".into()];
+    let parts = toolchain_parts();
+    let tc = toolchain(&request, &roots, &parts);
+    let a_sel = || selected(&a, &a_sha, Scope::Public);
+    let b_sel = || selected(&b, &b_sha, Scope::Public);
+    let c_sel = || selected(&c, &c_sha, Scope::Public);
+    let plan = resolve_closure(&request, &tc, &[a_sel(), c_sel(), b_sel()]).unwrap();
+    let again = resolve_closure(&request, &tc, &[b_sel(), a_sel(), c_sel()]).unwrap();
+    assert_eq!(plan.digest().unwrap(), again.digest().unwrap());
+    let got = plan.packages();
+    assert_eq!(
+        got.iter().map(|p| p.manifest_sha256()).collect::<Vec<_>>(),
+        vec![&*c_sha, &*b_sha, &*a_sha]
+    );
+    assert_eq!(got[2].dependency_edges(), &a.build.dependency_edges);
+    assert_eq!(plan.request(), &request);
+}
+
+#[test]
+fn closure_accepts_transitive_import_and_exact_toolchain_parts_but_rejects_wrong_or_unrelated_parts()
+ {
+    let b = version(build("B", vec![]), digest('b'), vec![]);
+    let b_sha = b.digest().unwrap();
+    let c = version(build("C", vec![root_edge(&b)]), digest('c'), vec![]);
+    let c_sha = c.digest().unwrap();
+    let a = version(
+        build("A", vec![root_edge(&c)]),
+        digest('d'),
+        vec![
+            imported_b(b_sha.clone(), digest('b')),
+            tc_import(digest('a')),
+        ],
+    );
+    let roots = vec!["Init".into()];
+    let parts = toolchain_parts();
+    for (candidate, expected) in [
+        (a.clone(), None),
+        (
+            {
+                let mut v = a.clone();
+                v.modules[0].imports[0].parts[0].sha256 = digest('8');
+                v
+            },
+            Some(ClosureError::ImportMismatch),
+        ),
+        (
+            {
+                let mut v = a.clone();
+                v.modules[0].imports[1].parts[0].sha256 = digest('8');
+                v
+            },
+            Some(ClosureError::ImportMismatch),
+        ),
+        (
+            {
+                let mut v = a.clone();
+                v.build.dependency_edges.clear();
+                v.build_key = v.build.key().unwrap();
+                v
+            },
+            Some(ClosureError::ImportMismatch),
+        ),
+        (
+            {
+                let mut v = a.clone();
+                let duplicate = v.modules[0].imports[0].clone();
+                v.modules[0].imports.push(duplicate);
+                v
+            },
+            Some(ClosureError::Conflict),
+        ),
+    ] {
+        // Every candidate is a new exact immutable selection, not a mutated manifest under an old digest.
+        let a_sha = candidate.digest().unwrap();
+        let request = closure_request(vec![root_edge(&candidate), root_edge(&c)], Scope::Public);
+        // Separate direct siblings do not make one another's imports reachable.
+        let tc = toolchain(&request, &roots, &parts);
+        let result = resolve_closure(
+            &request,
+            &tc,
+            &[
+                selected(&candidate, &a_sha, request.scope),
+                selected(&b, &b_sha, request.scope),
+                selected(&c, &c_sha, request.scope),
+            ],
+        );
+        if let Some(error) = expected {
+            assert_eq!(result.unwrap_err(), error);
+        } else {
+            assert!(result.is_ok());
+        }
+    }
+}
+
+#[test]
+fn closure_scopes_every_selection_and_does_not_disclose_private_or_revoked_hits() {
+    let b = version(build("B", vec![]), digest('b'), vec![]);
+    let b_sha = b.digest().unwrap();
+    let other = Scope::Owner {
+        owner_id: Uuid::from_u128(2),
+    };
+    let owner = Scope::Owner {
+        owner_id: Uuid::from_u128(1),
+    };
+    let request = closure_request(vec![root_edge(&b)], owner);
+    let roots = vec!["Init".into()];
+    let parts = toolchain_parts();
+    let tc = toolchain(&request, &roots, &parts);
+    assert!(resolve_closure(&request, &tc, &[selected(&b, &b_sha, owner)]).is_ok());
+    let missing = resolve_closure(&request, &tc, &[]).unwrap_err();
+    assert_eq!(missing, ClosureError::Unavailable);
+    let mut wrong_owner = selected(&b, &b_sha, other);
+    assert_eq!(
+        resolve_closure(&request, &tc, &[wrong_owner.clone()]).unwrap_err(),
+        missing
+    );
+    wrong_owner.authorized_for = owner;
+    wrong_owner.scoped_build = b.build.scoped(owner).unwrap();
+    assert_eq!(
+        resolve_closure(&request, &tc, &[wrong_owner]).unwrap_err(),
+        missing
+    );
+    let mut revoked = selected(&b, &b_sha, owner);
+    revoked.admitted_and_redistributable = false;
+    assert_eq!(
+        resolve_closure(&request, &tc, &[revoked]).unwrap_err(),
+        missing
+    );
+}
+
+#[test]
+fn closure_refuses_ambiguity_incompatible_pins_and_unselected_candidates() {
+    let b = version(build("B", vec![]), digest('b'), vec![]);
+    let b_sha = b.digest().unwrap();
+    let b_alt = version(b.build.clone(), digest('8'), vec![]);
+    let b_alt_sha = b_alt.digest().unwrap();
+    let roots = vec!["Init".into()];
+    let parts = toolchain_parts();
+    let request = closure_request(vec![root_edge(&b)], Scope::Public);
+    let tc = toolchain(&request, &roots, &parts);
+    assert_eq!(
+        resolve_closure(
+            &request,
+            &tc,
+            &[
+                selected(&b, &b_sha, request.scope),
+                selected(&b, &b_sha, request.scope)
+            ]
+        )
+        .unwrap_err(),
+        ClosureError::Conflict
+    );
+    assert_eq!(
+        resolve_closure(
+            &request,
+            &tc,
+            &[
+                selected(&b, &b_sha, request.scope),
+                selected(&b_alt, &b_alt_sha, request.scope)
+            ]
+        )
+        .unwrap_err(),
+        ClosureError::Conflict
+    );
+    let request = closure_request(vec![root_edge(&b)], Scope::Public);
+    let bad_hash = digest('f');
+    let tc = toolchain(&request, &roots, &parts);
+    let wrong = selected(&b, &bad_hash, request.scope);
+    assert_eq!(
+        resolve_closure(&request, &tc, &[wrong]).unwrap_err(),
+        ClosureError::Unavailable
+    );
+    let mut conflicting = version(build("D", vec![]), digest('d'), vec![]);
+    conflicting.mount_layout.module_roots = vec!["Init".into()];
+    conflicting.modules[0].identity.module = "Init".into();
+    conflicting.modules[0].key = conflicting.modules[0].identity.key().unwrap();
+    conflicting.modules[0].parts[0].path = "Init.olean".into();
+    conflicting.files[0].path = "Init.olean".into();
+    let conflict_sha = conflicting.digest().unwrap();
+    let request = closure_request(vec![root_edge(&conflicting)], Scope::Public);
+    let tc = toolchain(&request, &roots, &parts);
+    assert_eq!(
+        resolve_closure(
+            &request,
+            &tc,
+            &[selected(&conflicting, &conflict_sha, request.scope)]
+        )
+        .unwrap_err(),
+        ClosureError::Conflict
+    );
+    for changed in [
+        {
+            let mut b = build("B", vec![]);
+            b.build_profile_sha256 = digest('8');
+            b
+        },
+        {
+            let mut b = build("B", vec![]);
+            b.toolchain_manifest_sha256 = digest('8');
+            b
+        },
+        {
+            let mut b = build("B", vec![]);
+            b.platform.architecture = "arm64".into();
+            b
+        },
+    ] {
+        let b = version(changed, digest('b'), vec![]);
+        let b_sha = b.digest().unwrap();
+        let request = closure_request(vec![root_edge(&b)], Scope::Public);
+        let tc = toolchain(&request, &roots, &parts);
+        assert_eq!(
+            resolve_closure(&request, &tc, &[selected(&b, &b_sha, request.scope)]).unwrap_err(),
+            ClosureError::Incompatible
+        );
+    }
+}
+
+#[test]
+fn closure_refuses_missing_transitive_pin_unsupported_inputs_and_budget_exhaustion() {
+    let b = version(build("B", vec![]), digest('b'), vec![]);
+    let b_sha = b.digest().unwrap();
+    let a = version(build("A", vec![root_edge(&b)]), digest('a'), vec![]);
+    let a_sha = a.digest().unwrap();
+    let roots = vec!["Init".into()];
+    let parts = toolchain_parts();
+    let request = closure_request(vec![root_edge(&a)], Scope::Public);
+    let tc = toolchain(&request, &roots, &parts);
+    assert_eq!(
+        resolve_closure(&request, &tc, &[selected(&a, &a_sha, request.scope)]).unwrap_err(),
+        ClosureError::Unavailable
+    );
+    let request = closure_request(vec![root_edge(&b)], Scope::Public);
+    let tc = toolchain(&request, &roots, &parts);
+    assert_eq!(
+        resolve_closure(
+            &request,
+            &tc,
+            &[
+                selected(&b, &b_sha, request.scope),
+                selected(&a, &a_sha, request.scope)
+            ]
+        )
+        .unwrap_err(),
+        ClosureError::Conflict
+    );
+    assert_eq!(
+        resolve_closure(
+            &request,
+            &tc,
+            &vec![selected(&b, &b_sha, request.scope); 257]
+        )
+        .unwrap_err(),
+        ClosureError::Budget("packages")
+    );
+    let mut wrong = closure_request(vec![root_edge(&b)], Scope::Public);
+    wrong.dependencies[0].build_key = digest('f');
+    let tc = toolchain(&wrong, &roots, &parts);
+    assert_eq!(
+        resolve_closure(&wrong, &tc, &[selected(&b, &b_sha, wrong.scope)]).unwrap_err(),
+        ClosureError::Unavailable
+    );
+    let mut unsupported = closure_request(vec![root_edge(&b)], Scope::Public);
+    unsupported.dependencies[0]
+        .options
+        .insert("recipe".into(), json!("custom"));
+    let tc = toolchain(&unsupported, &roots, &parts);
+    assert_eq!(
+        resolve_closure(
+            &unsupported,
+            &tc,
+            &[selected(&b, &b_sha, unsupported.scope)]
+        )
+        .unwrap_err(),
+        ClosureError::Incompatible
+    );
+    let mut inputs = build("C", vec![]);
+    inputs
+        .declared_inputs
+        .push(qed_core::package::DeclaredInput {
+            role: "recipe".into(),
+            destination: "input".into(),
+            manifest_sha256: digest('b'),
+        });
+    let c = version(inputs, digest('c'), vec![]);
+    let c_sha = c.digest().unwrap();
+    let request = closure_request(vec![root_edge(&c)], Scope::Public);
+    let tc = toolchain(&request, &roots, &parts);
+    assert_eq!(
+        resolve_closure(&request, &tc, &[selected(&c, &c_sha, request.scope)]).unwrap_err(),
+        ClosureError::Incompatible
+    );
+}
+
+#[test]
+fn closure_matches_selected_parts_of_split_module() {
+    let mut b = version(build("B", vec![]), digest('b'), vec![]);
+    for (kind, suffix, d) in [
+        (PartKind::OleanServer, ".olean.server", 'c'),
+        (PartKind::OleanPrivate, ".olean.private", 'd'),
+        (PartKind::IrSig, ".ir.sig", 'e'),
+        (PartKind::Ir, ".ir", 'f'),
+    ] {
+        let path = format!(".lake/build/lib/lean/B{suffix}");
+        b.files.push(Artifact {
+            path: path.clone(),
+            mode: 0o644,
+            sha256: digest(d),
+            size: 12,
+            lake_hash: Some("0000000000000000".into()),
+            role: ArtifactRole::Module,
+        });
+        b.modules[0].parts.push(ModulePart {
+            kind,
+            path,
+            sha256: digest(d),
+        });
+    }
+    b.files.sort_by(|a, b| a.path.cmp(&b.path));
+    let b_sha = b.digest().unwrap();
+    let roots = vec!["Init".into()];
+    let parts = toolchain_parts();
+    let mut import = imported_b(b_sha.clone(), digest('b'));
+    import.mode = "measured-mode".into();
+    import.parts.push(ImportPart {
+        kind: PartKind::OleanPrivate,
+        sha256: digest('d'),
+    });
+    for (part_sha, expected) in [(digest('d'), true), (digest('c'), false)] {
+        import.parts[1].sha256 = part_sha;
+        let a = version(
+            build("A", vec![root_edge(&b)]),
+            digest('a'),
+            vec![import.clone()],
+        );
+        let a_sha = a.digest().unwrap();
+        let request = closure_request(vec![root_edge(&a)], Scope::Public);
+        let tc = toolchain(&request, &roots, &parts);
+        let result = resolve_closure(
+            &request,
+            &tc,
+            &[
+                selected(&a, &a_sha, request.scope),
+                selected(&b, &b_sha, request.scope),
+            ],
+        );
+        if expected {
+            assert!(result.is_ok());
+        } else {
+            assert_eq!(result.unwrap_err(), ClosureError::ImportMismatch);
+        }
+    }
+}
+
+#[test]
+fn closure_digest_binds_root_order_and_toolchain_inventory() {
+    let a = version(build("A", vec![]), digest('a'), vec![]);
+    let b = version(build("B", vec![]), digest('b'), vec![]);
+    let a_sha = a.digest().unwrap();
+    let b_sha = b.digest().unwrap();
+    let request = closure_request(vec![root_edge(&a), root_edge(&b)], Scope::Public);
+    let roots = vec!["Init".into()];
+    let parts = toolchain_parts();
+    let tc = toolchain(&request, &roots, &parts);
+    let selections = [
+        selected(&a, &a_sha, request.scope),
+        selected(&b, &b_sha, request.scope),
+    ];
+    let first = resolve_closure(&request, &tc, &selections).unwrap();
+    assert_eq!(
+        first.digest().unwrap(),
+        qed_core::sha256_hex(&first.canonical_bytes().unwrap())
+    );
+    assert_eq!(first.toolchain_roots(), roots.as_slice());
+    let mut reversed = request.clone();
+    reversed.dependencies.reverse();
+    let second = resolve_closure(&reversed, &tc, &selections).unwrap();
+    assert_eq!(first.packages(), second.packages());
+    assert_ne!(first.digest().unwrap(), second.digest().unwrap());
+    let mut changed_parts = parts.clone();
+    changed_parts[0].parts[0].sha256 = digest('9');
+    // Even differing trusted adapter inventories for the same claimed toolchain digest cannot
+    // silently produce one plan identity. The adapter must independently verify its full manifest.
+    let changed = toolchain(&request, &roots, &changed_parts);
+    let third = resolve_closure(&request, &changed, &selections).unwrap();
+    assert_ne!(
+        first.toolchain_inventory_sha256(),
+        third.toolchain_inventory_sha256()
+    );
+    assert_ne!(first.digest().unwrap(), third.digest().unwrap());
+    let mut unqualified = tc.clone();
+    unqualified.qualified = false;
+    assert_eq!(
+        resolve_closure(&request, &unqualified, &selections).unwrap_err(),
+        ClosureError::Unavailable
+    );
+}
+
+#[test]
+fn closure_refuses_overlapping_logical_dependencies_and_changed_selected_bytes() {
+    let a = version(build("A", vec![]), digest('a'), vec![]);
+    let b = version(build("B", vec![]), digest('b'), vec![]);
+    let a_sha = a.digest().unwrap();
+    let b_sha = b.digest().unwrap();
+    let mut edges = vec![root_edge(&a), root_edge(&b)];
+    edges[0].name = "dep".into();
+    edges[1].name = "dep/child".into();
+    let request = closure_request(edges, Scope::Public);
+    let roots = vec!["Init".into()];
+    let parts = toolchain_parts();
+    let tc = toolchain(&request, &roots, &parts);
+    assert_eq!(
+        resolve_closure(
+            &request,
+            &tc,
+            &[
+                selected(&a, &a_sha, request.scope),
+                selected(&b, &b_sha, request.scope)
+            ]
+        )
+        .unwrap_err(),
+        ClosureError::Conflict
+    );
+    let request = closure_request(vec![root_edge(&a)], Scope::Public);
+    let tc = toolchain(&request, &roots, &parts);
+    let changed = version(a.build.clone(), digest('d'), vec![]);
+    assert_eq!(
+        resolve_closure(&request, &tc, &[selected(&changed, &a_sha, request.scope)]).unwrap_err(),
+        ClosureError::Unavailable
+    );
+}
