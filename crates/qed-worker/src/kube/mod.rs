@@ -14,6 +14,7 @@ pub(crate) mod early_reader_seed;
 mod places;
 mod prestage;
 mod replay_memory;
+pub mod run_placement;
 pub mod spec;
 mod stage_codec;
 mod stage_timing;

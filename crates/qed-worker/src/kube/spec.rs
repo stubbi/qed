@@ -344,6 +344,69 @@ pub fn require_node(job: &mut Job, node: &str) {
     });
 }
 
+/// Add the pure allocator's placement to an ordinary Job. Keep all other affinity,
+/// selectors, tolerations and resources. Node field selectors accept singleton In/NotIn
+/// values; every exclusion must be ANDed in every existing OR term.
+pub fn placement_affinity(
+    job: &mut Job,
+    placement: &super::run_placement::Placement,
+) -> anyhow::Result<()> {
+    use super::run_placement::Placement;
+    let (operator, nodes) = match placement {
+        Placement::Exclude(nodes) => ("NotIn", nodes.as_slice()),
+        Placement::Require(node) => ("In", std::slice::from_ref(node)),
+    };
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        nodes.iter().all(|n| !n.is_empty()),
+        "placement has an empty node identity"
+    );
+    let fields = nodes
+        .iter()
+        .map(|node| NodeSelectorRequirement {
+            key: "metadata.name".into(),
+            operator: operator.into(),
+            values: Some(vec![node.clone()]),
+        })
+        .collect::<Vec<_>>();
+    let pod = job
+        .spec
+        .as_mut()
+        .and_then(|s| s.template.spec.as_mut())
+        .ok_or_else(|| anyhow::anyhow!("the placement Job has no pod spec"))?;
+    let node = pod
+        .affinity
+        .get_or_insert_with(Affinity::default)
+        .node_affinity
+        .get_or_insert_with(NodeAffinity::default);
+    match &mut node.required_during_scheduling_ignored_during_execution {
+        None => {
+            node.required_during_scheduling_ignored_during_execution = Some(NodeSelector {
+                node_selector_terms: vec![NodeSelectorTerm {
+                    match_fields: Some(fields),
+                    ..Default::default()
+                }],
+            })
+        }
+        Some(requirement) => {
+            for term in &mut requirement.node_selector_terms {
+                // Empty terms match no nodes. Adding fields to one would make it match.
+                if term.match_fields.as_ref().is_none_or(Vec::is_empty)
+                    && term.match_expressions.as_ref().is_none_or(Vec::is_empty)
+                {
+                    continue;
+                }
+                term.match_fields
+                    .get_or_insert_with(Vec::new)
+                    .extend(fields.iter().cloned());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A mount of the run's volume in a step: its path in the container, the path on the volume
 /// (empty for the whole volume), and whether the step may write there.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -672,6 +735,88 @@ mod tests {
                 serde_json::json!([
                     {"key": "metadata.name", "operator": "In", "values": [node]}
                 ])
+            );
+        }
+    }
+
+    #[test]
+    fn reserved_placement_ands_singleton_fields_without_broadening_existing_terms() {
+        use super::super::run_placement::Placement;
+        let s = settings();
+        let mut job = collect_job(
+            &s,
+            "qed-x-in",
+            "x",
+            "qed-run-x",
+            "https://example.test",
+            "sha",
+        )
+        .unwrap();
+        prefer_node(&mut job, "warm");
+        let pod = job.spec.as_mut().unwrap().template.spec.as_mut().unwrap();
+        pod.affinity
+            .as_mut()
+            .unwrap()
+            .node_affinity
+            .as_mut()
+            .unwrap()
+            .required_during_scheduling_ignored_during_execution = Some(NodeSelector {
+            node_selector_terms: vec![
+                NodeSelectorTerm {
+                    match_expressions: Some(vec![NodeSelectorRequirement {
+                        key: "pool".into(),
+                        operator: "In".into(),
+                        values: Some(vec!["lean-a".into()]),
+                    }]),
+                    ..Default::default()
+                },
+                NodeSelectorTerm {
+                    match_fields: Some(vec![NodeSelectorRequirement {
+                        key: "metadata.name".into(),
+                        operator: "In".into(),
+                        values: Some(vec!["candidate".into()]),
+                    }]),
+                    ..Default::default()
+                },
+                NodeSelectorTerm::default(), // an empty term matches no nodes
+            ],
+        });
+        let before = serde_json::to_value(&job).unwrap();
+        placement_affinity(&mut job, &Placement::Exclude(vec!["a".into(), "b".into()])).unwrap();
+        let after = serde_json::to_value(&job).unwrap();
+        let spec = |v: &Value| v["spec"]["template"]["spec"].clone();
+        let base = spec(&before);
+        let actual = spec(&after);
+        assert_eq!(actual["nodeSelector"], base["nodeSelector"]);
+        assert_eq!(actual["tolerations"], base["tolerations"]);
+        assert_eq!(actual["runtimeClassName"], base["runtimeClassName"]);
+        assert_eq!(
+            actual["affinity"]["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"],
+            base["affinity"]["nodeAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"]
+        );
+        let terms = |v: &Value| {
+            v["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"].as_array().unwrap().clone()
+        };
+        let old = terms(&base);
+        let new = terms(&actual);
+        assert_eq!(new.len(), old.len());
+        assert_eq!(new[2], old[2]);
+        assert_eq!(new[0]["matchExpressions"], old[0]["matchExpressions"]);
+        let excluded = serde_json::json!([
+            {"key":"metadata.name","operator":"NotIn","values":["a"]},
+            {"key":"metadata.name","operator":"NotIn","values":["b"]}
+        ]);
+        assert_eq!(new[0]["matchFields"], excluded);
+        let fields = new[1]["matchFields"].as_array().unwrap();
+        assert_eq!(fields[0], old[1]["matchFields"][0]);
+        assert_eq!(&fields[1..], excluded.as_array().unwrap().as_slice());
+        placement_affinity(&mut job, &Placement::Require("candidate".into())).unwrap();
+        let required = terms(&spec(&serde_json::to_value(&job).unwrap()));
+        assert_eq!(required[2], old[2]);
+        for term in &required[..2] {
+            assert_eq!(
+                term["matchFields"].as_array().unwrap().last().unwrap(),
+                &serde_json::json!({"key":"metadata.name","operator":"In","values":["candidate"]})
             );
         }
     }
