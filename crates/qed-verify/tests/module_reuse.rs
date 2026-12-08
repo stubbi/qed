@@ -272,6 +272,8 @@ fi"#
             keep_exports_up_to: 0,
             limits: Default::default(),
             allow_shared_module_replay: false,
+            replay_memory_canary: false,
+            stage_codec_canary: false,
             modules,
         };
         let out = pipeline::run_pair(&ctx, spec).await.unwrap();

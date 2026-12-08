@@ -289,6 +289,43 @@ individual replay does; the complete second attempt must pass without dropping a
 Record resource use under the production limits. An executor-reported second fault must
 stay a fault, as the graph tests assert.
 
+### Proposed memory tier for the exact canary
+
+Hosted run [48000618986](https://github.com/stubbi/qed/actions/runs/48000618986) ran both counted
+shared replay kernels at 5, 10, 8, 5 and 10 GiB on the same sealed modules. All ten runs accepted.
+The reported peak at 5 GiB was about 0.79 GB, with similar wall time at both limits. This is hosted
+evidence on that workload, not a production pod measurement or a limit for arbitrary imports.
+
+Leave `QED_REPLAY_MEMORY_CANARY` unset in production. The proposed `5Gi` setting is accepted only
+with the Kubernetes executor, its actual 10 GiB full step limit, and the exact environment,
+library digest and pair input fingerprint selected by `QED_SHARED_MODULE_REPLAY=canary:...`.
+It sizes only counted module commands that actually use shared import. Ordinary runs, counted
+non-module steps and the process-per-module fallback retain their original limits. Other replay
+and memory policies do not enable it.
+
+A successful 5 GiB invocation checks the same sealed inputs with the same counted kernel. Any
+unsuccessful returned outcome requires one complete invocation of the same command at 10 GiB;
+only that result may decide the check. An actual API-reported memory kill is recorded separately
+from another failure. Typed executor errors, including refusals for room, propagate. Deduct elapsed
+work from the original command budget, round down, and observe the 60 s enforceable pod floor.
+Carry an absolute deadline into each full-limit retry, including singleton replay. Recheck the
+remaining budget after staging, memory, placement and the final volume lock immediately before
+submitting the retry Job. Existing pod and Job deadlines and the Job's startup margin still apply. Insufficient
+retry budget is a fault, never a rejection or a reason to try singleton replay at 5 GiB.
+If the full shared attempt runs out of memory, its complete per-module fallback uses 10 GiB as
+before and takes the remaining budget. Keep all attempt timings and status in order. The
+`replay_memory_canary` evidence on the low attempt records its failure category, whether full
+retry was elected, and the remaining whole seconds. The full retry records its recomputed
+`full_retry_timeout_remaining_secs` before submission if that point is reached. The tier canary's
+final diagnostic uses only the last invocation's bounded prefix; the captured log keeps the
+observed bytes of all attempts.
+
+Before setting 5 GiB, verify this exact code, images and sealed pair in the production gVisor
+pool after a matched full-limit baseline. Check verdict, complete coverage, limits, fault
+handling and combined elapsed time, with fallback evidence for any unsuccessful trial. Leave
+unmeasured runtime resource values unavailable. Do not generalize the tier from this canary;
+revert the setting to return to full-limit replay.
+
 ## Consequences
 
 - A shared counted kernel step in a library environment costs one import of the run's closure,

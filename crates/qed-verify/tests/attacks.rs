@@ -149,6 +149,8 @@ fn attempt_at_once(
         keep_exports_up_to: 0,
         limits: Default::default(),
         allow_shared_module_replay: true,
+        replay_memory_canary: false,
+        stage_codec_canary: false,
         modules: None,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -935,6 +937,8 @@ fn attempt_project_at(
         keep_exports_up_to: 0,
         limits: Default::default(),
         allow_shared_module_replay: true,
+        replay_memory_canary: false,
+        stage_codec_canary: false,
         modules: None,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();

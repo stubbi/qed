@@ -102,6 +102,8 @@ pub struct JobSettings {
     pub chunk_bytes: u64,
     /// Staging wire encoding, raw unless explicitly enabled by the worker operator.
     pub stage_codec: qed_verify::wire::Codec,
+    /// Whether trusted exact-pair gzip selection is permitted with a raw global codec.
+    pub stage_codec_canary: bool,
     /// The Secret the kubelet pulls the private verifier image with (`QED_VERIFY_PULL_SECRET`,
     /// ADR 0007). Pods name it in `imagePullSecrets` only, so no container can read it.
     pub pull_secret: Option<String>,
@@ -568,6 +570,7 @@ pub(crate) fn test_settings(work_root: &Path) -> JobSettings {
         max_output_bytes: 4 << 30,
         chunk_bytes: 64 << 20,
         stage_codec: qed_verify::wire::Codec::Raw,
+        stage_codec_canary: false,
         pull_secret: None,
     }
 }

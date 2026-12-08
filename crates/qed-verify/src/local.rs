@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 pub const NOBODY: u32 = 65534;
 /// Maximum chunks buffered between a step's output reader and its consumer.
 pub const LOG_QUEUE_CHUNKS: usize = 16;
+/// Only the exact counted replay canary uses this lower tier and its full-limit retry.
+pub const REPLAY_MEMORY_CANARY_BYTES: u64 = 5 << 30;
+pub const REPLAY_MEMORY_FULL_BYTES: u64 = 10 << 30;
 
 /// A process to run in a sandbox.
 #[derive(Debug, Clone, Default)]
@@ -47,6 +50,12 @@ pub struct Command {
     /// The most memory the step is expected to need, in bytes, where QED measured it. The
     /// Kubernetes executor requests this instead of its per-step default; `None` takes the default.
     pub memory: Option<u64>,
+    /// Trusted pipeline-only canary. A reduced-memory failure cannot settle a counted replay.
+    pub replay_memory_canary: bool,
+    /// Trusted absolute deadline for a full-limit retry of this replay canary.
+    pub replay_retry_deadline: Option<Instant>,
+    /// Trusted run metadata; every step and retry of a selected pair uses the same codec.
+    pub stage_codec_canary: bool,
 }
 
 /// The one set of files the trusted pipeline can prepare together before independent steps.
@@ -91,14 +100,50 @@ pub struct Outcome {
     /// when either timestamp is unavailable; not the legacy worker/API wall interval. After a
     /// retry, this is the last attempt's value; see `kubernetes_timing` for all attempts.
     pub container_wall_ms: Option<u64>,
+    /// Extra Job and Pod timing observed by the Kubernetes adapter for this attempt only.
+    pub kubernetes_pod_timing: Option<crate::telemetry::KubernetesPodTiming>,
     /// Trusted worker phase measurements, including every attempt of a Kubernetes step.
     pub kubernetes_timing: Option<crate::telemetry::KubernetesStepTiming>,
+    /// Bounded diagnostic prefix from the final retry only; the authoritative log contains all
+    /// attempts. Never derive this boundary from the contents of a process's log.
+    pub retry_log_head: Option<Vec<u8>>,
 }
 
 impl Outcome {
     pub fn ok(&self) -> bool {
         self.exit_code == Some(0) && !self.timed_out
     }
+}
+
+/// Capture the final invocation's diagnostic prefix while preserving every byte in the
+/// original log stream. The producer owns its channel, so EOF joins the same invocation.
+pub async fn capture_retry_log<F, Fut>(
+    log: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    run: F,
+) -> anyhow::Result<Outcome>
+where
+    F: FnOnce(tokio::sync::mpsc::Sender<Vec<u8>>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Outcome>>,
+{
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(LOG_QUEUE_CHUNKS);
+    let drain = async {
+        let mut head = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            let keep = chunk
+                .len()
+                .min((256usize * 1024).saturating_sub(head.len()));
+            head.extend_from_slice(&chunk[..keep]);
+            let _ = log.send(chunk).await;
+        }
+        head
+    };
+    let (result, head) = tokio::join!(run(tx), drain);
+    result.map(|mut outcome| {
+        if outcome.retry_log_head.is_none() {
+            outcome.retry_log_head = Some(head);
+        }
+        outcome
+    })
 }
 
 /// Which isolation local steps get.
@@ -836,7 +881,9 @@ pub fn run(sandbox: Sandbox, cmd: &Command, log: &mut dyn FnMut(&[u8])) -> anyho
         out_of_memory: None,
         ran_out_of_memory_at: None,
         container_wall_ms: None,
+        kubernetes_pod_timing: None,
         kubernetes_timing: None,
+        retry_log_head: None,
     })
 }
 

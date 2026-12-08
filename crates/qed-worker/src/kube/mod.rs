@@ -11,8 +11,11 @@
 pub mod cluster;
 mod places;
 mod prestage;
+mod replay_memory;
 pub mod spec;
+mod stage_codec;
 pub mod staging;
+mod timing;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -22,10 +25,11 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use object_store::signer::Method;
 use qed_verify::collect::{Index, Plan, PlanLimits};
-use qed_verify::local::{Command, LOG_QUEUE_CHUNKS, Outcome, Prestage};
+use qed_verify::local::{self, Command, LOG_QUEUE_CHUNKS, Outcome, Prestage, Stage};
 use qed_verify::pipeline::Executor;
 use qed_verify::telemetry::{
-    KubernetesAttemptTiming, KubernetesStepTiming, KubernetesTimingError, StageArchiveSize,
+    CanaryDisposition, KubernetesAttemptTiming, KubernetesStepTiming, KubernetesTimingError,
+    ReplayMemoryCanaryTiming, StageArchiveSize,
 };
 use qed_verify::transfer::{self, Item, Limits};
 use qed_verify::wire::{self, Codec};
@@ -48,6 +52,8 @@ struct Run {
     /// The run's id, as `qed.so/run` labels it.
     id: String,
     claim: String,
+    /// Fixed before the run's first copy. Never selected by a sandbox or changed on retry.
+    codec: Codec,
     /// Held only while the worker reads or changes what it knows of the volume, never for a
     /// step's Job: the run's steps may run at once (ADR 0024).
     volume: tokio::sync::Mutex<RunVolume>,
@@ -68,6 +74,12 @@ struct RunVolume {
     /// The node of the run's last Job whose node is known: where the volume is attached, and
     /// where the run's next Job should go.
     node: Option<String>,
+}
+
+/// A full-limit retry's deadline, recorded where its Job would actually be submitted.
+struct RetrySubmission<'a> {
+    deadline: Instant,
+    remaining_secs: &'a mut Option<u64>,
 }
 
 pub struct KubeExecutor {
@@ -134,8 +146,17 @@ impl KubeExecutor {
                 "gzip1" => Codec::Gzip1,
                 _ => anyhow::bail!("QED_STAGE_CODEC must be raw or gzip1"),
             },
+            stage_codec_canary: config.stage_codec_canary,
             pull_secret: var("QED_VERIFY_PULL_SECRET"),
         };
+        if config.replay_memory_canary {
+            anyhow::ensure!(
+                spec::memory_bytes(&settings.step_memory)? == local::REPLAY_MEMORY_FULL_BYTES
+                    && spec::memory_bytes(&settings.step_memory_min)?
+                        <= local::REPLAY_MEMORY_CANARY_BYTES,
+                "QED_REPLAY_MEMORY_CANARY requires a 10Gi full limit and a minimum at most 5Gi"
+            );
+        }
         let client = kube::Client::try_default().await?;
         let cluster = Arc::new(KubeCluster::new(client, &settings.namespace));
         KubeExecutor::with(cluster, staging, settings)
@@ -180,6 +201,7 @@ impl KubeExecutor {
             settings.run_memory,
             settings.step_memory
         );
+        stage_codec::choose(settings.stage_codec, settings.stage_codec_canary, false)?;
         // What a run needs is measured against the quotas every few seconds.
         spec::run_need(&settings)?;
         // Refused at start-up, where the error names the setting; later a bad name would show only
@@ -205,8 +227,9 @@ impl KubeExecutor {
         self.settings.work_root.join(".qed-staging")
     }
 
-    async fn volume_of(&self, dir: &Path) -> anyhow::Result<Arc<Run>> {
+    async fn volume_of(&self, dir: &Path, codec: Codec) -> anyhow::Result<Arc<Run>> {
         if let Some(v) = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(dir) {
+            stage_codec::check_fixed(v.codec, codec)?;
             return Ok(v.clone());
         }
         let claim = dir
@@ -222,6 +245,7 @@ impl KubeExecutor {
         let v = Arc::new(Run {
             id: run,
             claim,
+            codec,
             volume: tokio::sync::Mutex::new(RunVolume {
                 on_volume: BTreeMap::new(),
                 seq: 0,
@@ -232,14 +256,17 @@ impl KubeExecutor {
             steps: places::Steps::new(spec::memory_bytes(&self.settings.run_memory)?),
             placement: places::Placement::default(),
         });
-        // Two first steps of a run at once both get the one that went in first.
-        Ok(self
+        // Two first steps of a run at once both get the one that went in first. Check the
+        // winning codec too; a concurrent mismatch may not stage anything on this volume.
+        let run = self
             .runs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(dir.to_path_buf())
             .or_insert(v)
-            .clone())
+            .clone();
+        stage_codec::check_fixed(run.codec, codec)?;
+        Ok(run)
     }
 
     /// Run `job` for `run`: on the node of the run's live pods while it has any, and otherwise
@@ -251,13 +278,25 @@ impl KubeExecutor {
         wait: Duration,
         log: &Sender<Vec<u8>>,
         timing: &mut KubernetesAttemptTiming,
+        retry_deadline: Option<Instant>,
     ) -> anyhow::Result<Outcome> {
         let start = Instant::now();
         let (place, _live) = run.placement.enter().await;
         timing.placement_wait_ms = Some(elapsed_ms(start));
         let start = Instant::now();
-        let result = self.run_placed(run, job, wait, log, place).await;
-        timing.job_elapsed_ms = Some(elapsed_ms(start));
+        let retry = retry_deadline.map(|deadline| RetrySubmission {
+            deadline,
+            remaining_secs: &mut timing.full_retry_timeout_remaining_secs,
+        });
+        let result = self.run_placed(run, job, wait, log, place, retry).await;
+        // An expired retry never submitted a Job. Keep the other attempt phases and the final
+        // budget, without claiming a Job interval or process status.
+        if timing
+            .full_retry_timeout_remaining_secs
+            .is_none_or(|secs| secs >= spec::MIN_POD_DEADLINE.as_secs())
+        {
+            timing.job_elapsed_ms = Some(elapsed_ms(start));
+        }
         result
     }
 
@@ -266,9 +305,10 @@ impl KubeExecutor {
         &self,
         run: &Run,
         mut job: k8s_openapi::api::batch::v1::Job,
-        wait: Duration,
+        mut wait: Duration,
         log: &Sender<Vec<u8>>,
         place: places::Place,
+        retry: Option<RetrySubmission<'_>>,
     ) -> anyhow::Result<Outcome> {
         match &place {
             places::Place::Required(node) => spec::require_node(&mut job, node),
@@ -282,6 +322,41 @@ impl KubeExecutor {
         // a time leaves no other pod to place.
         let mut placed = place != places::Place::Free || self.settings.run_steps == 1;
         let name = job.metadata.name.clone().unwrap_or_default();
+        // The volume lock above is the last await before submission. Check here, so neither a
+        // wait for placement nor the node lookup can spend the remaining time unnoticed.
+        if let Some(retry) = retry {
+            let remaining = Duration::from_secs(
+                retry
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs(),
+            );
+            *retry.remaining_secs = Some(remaining.as_secs());
+            if remaining < spec::MIN_POD_DEADLINE {
+                return Ok(fault("the counted replay's full-limit retry has insufficient enforceable time remaining".into()));
+            }
+            let job_spec = job
+                .spec
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("the retry Job has no spec"))?;
+            let pod = job_spec
+                .template
+                .spec
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("the retry Job has no pod spec"))?;
+            let seconds = i64::try_from(remaining.as_secs())?;
+            let job_seconds = i64::try_from(spec::job_deadline(remaining).as_secs())?;
+            pod.active_deadline_seconds = Some(
+                pod.active_deadline_seconds
+                    .map_or(seconds, |old| old.min(seconds)),
+            );
+            job_spec.active_deadline_seconds = Some(
+                job_spec
+                    .active_deadline_seconds
+                    .map_or(job_seconds, |old| old.min(job_seconds)),
+            );
+            wait = wait.min(remaining.saturating_add(Duration::from_secs(900)));
+        }
         let running = self.cluster.run_job(&job, wait, log);
         tokio::pin!(running);
         let ran = loop {
@@ -321,7 +396,7 @@ impl KubeExecutor {
         let job = spec::collect_job(&self.settings, name, &run.id, &run.claim, &url, &sha)?;
         let (tx, mut rx) = channel(LOG_QUEUE_CHUNKS);
         let wait = spec::job_deadline(self.settings.collect_timeout);
-        let run = async move { self.run_placed(run, job, wait, &tx, place).await };
+        let run = async move { self.run_placed(run, job, wait, &tx, place, None).await };
         const COLLECT_LOG_CAP: usize = 64 << 10;
         let mut tail = VecDeque::new();
         let mut clipped = false;
@@ -466,7 +541,7 @@ impl KubeExecutor {
             max_entries: Limits::default().max_entries,
         };
         // Inputs have no new project-size cap; the signed plan names both exact lengths.
-        let codec = self.settings.stage_codec;
+        let codec = run.codec;
         let digest = wire::pack(
             std::io::BufWriter::new(local.as_file_mut()),
             codec,
@@ -555,7 +630,7 @@ impl KubeExecutor {
             paths: paths.to_vec(),
             limits: self.limits(max_file_bytes),
             chunk_bytes: self.settings.chunk_bytes,
-            codec: self.settings.stage_codec,
+            codec: run.codec,
             chunk_urls,
             index_url: self
                 .staging
@@ -573,7 +648,7 @@ impl KubeExecutor {
         }
         let index: Index =
             serde_json::from_slice(&self.staging.get_bytes(&index_key, 4096).await?)?;
-        let codec = self.settings.stage_codec;
+        let codec = run.codec;
         let max = self.settings.max_output_bytes;
         let digest = index.checked(codec, max, self.settings.chunk_bytes)?;
         let wire_size = digest.wire_digest(codec, max)?.size;
@@ -688,6 +763,14 @@ impl KubeExecutor {
         let start = Instant::now();
         let mut timing = KubernetesAttemptTiming {
             memory_limit_bytes,
+            replay_memory_canary: cmd
+                .replay_memory_canary
+                .then_some(ReplayMemoryCanaryTiming {
+                    full_limit_bytes: local::REPLAY_MEMORY_FULL_BYTES,
+                    failure: None,
+                    retry_timeout_remaining_secs: None,
+                    disposition: CanaryDisposition::NoOutcome,
+                }),
             ..Default::default()
         };
         let result = self.run_measured(cmd, log, &mut timing).await;
@@ -710,8 +793,13 @@ impl KubeExecutor {
             )
         })?;
         let mounts = spec::mounts(&dir, cmd)?;
+        let codec = stage_codec::choose(
+            self.settings.stage_codec,
+            self.settings.stage_codec_canary,
+            cmd.stage_codec_canary,
+        )?;
         let start = Instant::now();
-        let volume = self.volume_of(&dir).await;
+        let volume = self.volume_of(&dir, codec).await;
         timing.volume_elapsed_ms = Some(elapsed_ms(start));
         let run = volume?;
         let rels: Vec<String> = mounts
@@ -792,10 +880,16 @@ impl KubeExecutor {
                 cmd.timeout + Duration::from_secs(900),
                 log,
                 timing,
+                cmd.replay_retry_deadline,
             )
             .await?;
+        if timing.job_elapsed_ms.is_none() {
+            // The full retry had insufficient time before submission; no process ran.
+            return Ok(outcome);
+        }
         timing.api_wait_elapsed_ms = Some(outcome.wall_ms);
         timing.container_wall_ms = outcome.container_wall_ms;
+        timing.pod_timing = outcome.kubernetes_pod_timing;
         timing.job_exit_code = outcome.exit_code;
         timing.job_signal = outcome.signal;
         timing.job_timed_out = Some(outcome.timed_out);
@@ -839,6 +933,33 @@ impl KubeExecutor {
         most: u64,
         timings: &mut KubernetesStepTiming,
     ) -> anyhow::Result<Outcome> {
+        let read_only_replay = cmd.stage == Stage::Replay
+            && cmd.rw.is_empty()
+            && cmd.stdout_to.is_none()
+            && cmd.prestage.is_none()
+            && !cmd.network;
+        if cmd.replay_retry_deadline.is_some() {
+            anyhow::ensure!(
+                read_only_replay
+                    && !cmd.replay_memory_canary
+                    && cmd.memory.is_none()
+                    && asked == most
+                    && most == local::REPLAY_MEMORY_FULL_BYTES,
+                "a counted replay retry requires the full 10Gi limit and no reduced tier"
+            );
+        }
+        if cmd.replay_memory_canary {
+            anyhow::ensure!(
+                asked == local::REPLAY_MEMORY_CANARY_BYTES
+                    && most == local::REPLAY_MEMORY_FULL_BYTES
+                    && read_only_replay
+                    && cmd.replay_retry_deadline.is_none(),
+                "the counted replay memory canary requires a read-only replay at 5Gi with a 10Gi full limit"
+            );
+            return self
+                .run_counted_replay_canary(cmd, log, asked, most, timings)
+                .await;
+        }
         let first = self.run_once(&cmd, log, asked, timings).await?;
         if first.out_of_memory.is_none() {
             return Ok(first);
@@ -877,6 +998,90 @@ impl KubeExecutor {
             out_of_memory: again.out_of_memory.map(|_| most),
             ran_out_of_memory_at: Some(asked),
             wall_ms: first.wall_ms + again.wall_ms,
+            ..again
+        })
+    }
+
+    async fn run_counted_replay_canary(
+        &self,
+        cmd: Command,
+        log: &Sender<Vec<u8>>,
+        asked: u64,
+        most: u64,
+        timings: &mut KubernetesStepTiming,
+    ) -> anyhow::Result<Outcome> {
+        let started = Instant::now();
+        // A typed error (including NoRoom) is not a process outcome and must propagate.
+        let first = self.run_once(&cmd, log, asked, timings).await?;
+        let evidence = timings
+            .attempts
+            .last_mut()
+            .and_then(|a| a.replay_memory_canary.as_mut())
+            .ok_or_else(|| anyhow::anyhow!("the reduced replay attempt has no timing record"))?;
+        let Some(failure) = replay_memory::failure(&first) else {
+            evidence.disposition = CanaryDisposition::Accepted;
+            return Ok(first);
+        };
+        evidence.failure = Some(failure);
+        let _ = log.send(format!("\n[qed: the counted replay at {} MiB did not succeed ({failure:?}); it needs a full-limit retry]\n", asked >> 20).into_bytes()).await;
+        let remaining = replay_memory::remaining(cmd.timeout, started.elapsed(), first.wall_ms);
+        evidence.retry_timeout_remaining_secs = Some(remaining.as_secs());
+        if remaining < spec::MIN_POD_DEADLINE {
+            evidence.disposition = CanaryDisposition::InsufficientBudget;
+            return Ok(Outcome {
+                exit_code: None,
+                signal: None,
+                out_of_memory: None,
+                timed_out: false,
+                sandbox_error: Some("the counted replay at 5Gi did not succeed and has insufficient enforceable time for its full-limit retry".into()),
+                ..first
+            });
+        }
+        evidence.disposition = CanaryDisposition::RetryFull;
+        let deadline = Instant::now()
+            .checked_add(remaining)
+            .ok_or_else(|| anyhow::anyhow!("the retry deadline is out of range"))?;
+        let retry = Command {
+            memory: None,
+            replay_memory_canary: false,
+            replay_retry_deadline: Some(deadline),
+            timeout: remaining,
+            ..cmd
+        };
+        let retry_timings = &mut *timings;
+        let again = local::capture_retry_log(log, |retry_log| async move {
+            self.run_once(&retry, &retry_log, most, retry_timings).await
+        })
+        .await?;
+        let submitted = timings
+            .attempts
+            .last()
+            .is_some_and(|t| t.job_elapsed_ms.is_some());
+        if timings
+            .attempts
+            .last()
+            .and_then(|t| t.full_retry_timeout_remaining_secs)
+            .is_some_and(|remaining| remaining < spec::MIN_POD_DEADLINE.as_secs())
+        {
+            // The retry attempted setup but could not submit its Job within the budget.
+            let first_index = timings.attempts.len().saturating_sub(2);
+            if let Some(evidence) = timings
+                .attempts
+                .get_mut(first_index)
+                .and_then(|t| t.replay_memory_canary.as_mut())
+            {
+                evidence.disposition = CanaryDisposition::InsufficientBudget;
+            }
+        }
+        Ok(Outcome {
+            out_of_memory: again.out_of_memory.map(|_| most),
+            ran_out_of_memory_at: (first.out_of_memory.is_some() && submitted).then_some(asked),
+            wall_ms: first.wall_ms.saturating_add(again.wall_ms),
+            cpu_ms: first.cpu_ms.saturating_add(again.cpu_ms),
+            peak_memory_bytes: first.peak_memory_bytes.max(again.peak_memory_bytes),
+            log_incomplete: first.log_incomplete || again.log_incomplete,
+            log_transport_interrupted: first.log_transport_interrupted
+                || again.log_transport_interrupted,
             ..again
         })
     }
